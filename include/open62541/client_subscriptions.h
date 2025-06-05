@@ -31,7 +31,7 @@ _UA_BEGIN_DECLS
  *
  * The client automatically processes PublishResponses (with a callback) in the
  * background and keeps enough PublishRequests in transit. The PublishResponses
- * may be recieved during a synchronous service call or in
+ * may be received during a synchronous service call or in
  * ``UA_Client_run_iterate``. See more about
  * :ref:`asynchronicity<client-async-services>`.
  */
@@ -147,7 +147,12 @@ UA_Client_Subscriptions_setPublishingMode(UA_Client *client,
  *
  * During the creation of a MonitoredItem, the server may return changed
  * adjusted parameters. Check the returned ``UA_CreateMonitoredItemsResponse``
- * to get the current parameters. */
+ * to get the current parameters.
+ *
+ * Be aware that the client may process incoming notifications before receiving
+ * the CreateMonitoredItemsResponse. This is due to the behavior of some server
+ * SDKs. Without this "early processing" we would miss the initial value, which
+ * can be an issue if the value changes at a slow rate. */
 
 /* Provides default values for a new monitored item. */
 static UA_INLINE UA_MonitoredItemCreateRequest
@@ -165,7 +170,8 @@ UA_MonitoredItemCreateRequest_default(UA_NodeId nodeId) {
 
 /**
  * The clientHandle parameter cannot be set by the user, any value will be
- * replaced by the client before sending the request to the server. */
+ * replaced by the client with a unique internal ClientHandle value before
+ * sending the request to the server. */
 
 /* Callback for the deletion of a MonitoredItem */
 typedef void (*UA_Client_DeleteMonitoredItemCallback)
@@ -182,7 +188,7 @@ typedef void (*UA_Client_DataChangeNotificationCallback)
 typedef void (*UA_Client_EventNotificationCallback)
     (UA_Client *client, UA_UInt32 subId, void *subContext,
      UA_UInt32 monId, void *monContext,
-     size_t nEventFields, UA_Variant *eventFields);
+     const UA_KeyValueMap eventFields);
 
 /* Don't use to monitor the EventNotifier attribute */
 UA_CreateMonitoredItemsResponse UA_EXPORT UA_THREADSAFE
@@ -257,7 +263,13 @@ UA_Client_MonitoredItems_deleteSingle(UA_Client *client,
 
 /**
  * The "ClientHandle" is part of the MonitoredItem configuration. The handle is
- * set internally and not exposed to the user. */
+ * set internally and not exposed to the user. A modification uses a new
+ * ClientHandle. Until the first notification with that handle arrives, queued
+ * notifications with the old handle are processed with the old settings.
+ *
+ * If the same MonitoredItem is modified again before a notification with the
+ * pending handle arrives, the newer modification supersedes the pending one.
+ * Notifications with the superseded handle are ignored. */
 
 UA_ModifyMonitoredItemsResponse UA_EXPORT UA_THREADSAFE
 UA_Client_MonitoredItems_modify(UA_Client *client,
@@ -266,7 +278,7 @@ UA_Client_MonitoredItems_modify(UA_Client *client,
 typedef void
 (*UA_ClientAsyncModifyMonitoredItemsCallback)(
     UA_Client *client, void *userdata, UA_UInt32 requestId,
-    UA_DeleteMonitoredItemsResponse *response);
+    UA_ModifyMonitoredItemsResponse *response);
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_MonitoredItems_modify_async(UA_Client *client,

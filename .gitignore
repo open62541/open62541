@@ -69,6 +69,8 @@ doc_src/
 /exampleClient_legacy
 /src_generated/
 **/build
+**/build_*
+**/build-*
 /cmake-build*
 /tools/certs/certs/*
 Pipfile
@@ -82,3 +84,29 @@ debian/*
 .cache/
 # project local vim settings
 .vim/
+# IDE specific settings
+.idea/
+*.iml
+*.iws
+*.ipr
+# Eclipse
+.metadata
+.recommenders
+# NetBeans
+nbproject/
+nbbuild/
+dist/
+nbdist/
+.nb-gradle/
+tests/interop/node-opcua/node_modules/
+
+# Python virtualenv
+.venv/
+
+# Local doc-review helper (not part of the project)
+gen_review_docs.sh
+
+# Coverage artifacts
+*.gcov
+*.gcda
+*.gcno

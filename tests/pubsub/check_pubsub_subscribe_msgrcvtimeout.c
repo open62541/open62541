@@ -6,6 +6,7 @@
 #include "testing_clock.h"
 #include "test_helpers.h"
 #include "ua_server_internal.h"
+#include "pubsub_test_helpers.h"
 #include "ua_pubsub_internal.h"
 
 #include <check.h>
@@ -14,7 +15,6 @@
 static UA_Server *server = NULL;
 
 /* global variables for fast-path configuration */
-static UA_Boolean UseFastPath = false;
 static UA_DataValue *pFastPathPublisherValue = 0;
 static UA_DataValue *pFastPathSubscriberValue = 0;
 
@@ -22,22 +22,20 @@ static UA_Boolean runtime;
 
 static void setup(void) {
     runtime = true;
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "setup");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "setup");
 
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
 
     UA_StatusCode res = UA_Server_run_startup(server);
     ck_assert(UA_STATUSCODE_GOOD == res);
-
-    UseFastPath = UA_FALSE;
 }
 
 static void teardown(void) {
     runtime = false;
     UA_ServerConfig *config = UA_Server_getConfig(server);
     config->pubSubConfig.stateChangeCallback = NULL;
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "teardown");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "teardown");
     ck_assert(UA_STATUSCODE_GOOD == UA_Server_run_shutdown(server));
     UA_Server_delete(server);
 }
@@ -52,10 +50,9 @@ AddConnection(char *pName, UA_UInt32 PublisherId, UA_NodeId *opConnectionId) {
     UA_PubSubConnectionConfig connectionConfig;
     memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
     connectionConfig.name = UA_STRING(pName);
-    connectionConfig.transportProfileUri =
-        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
-    UA_NetworkAddressUrlDataType networkAddressUrl =
-        {UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    connectionConfig.enabled = UA_TRUE;
+    connectionConfig.transportProfileUri = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_NetworkAddressUrlDataType networkAddressUrl = UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
     UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                          &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
 
@@ -138,25 +135,10 @@ AddPublishedDataSet(UA_NodeId *pWriterGroupId, char *pPublishedDataSetName,
     dataSetFieldConfig.field.variable.promotedField = UA_FALSE;
     dataSetFieldConfig.field.variable.publishParameters.publishedVariable = *opPublishedVarId;
     dataSetFieldConfig.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
-    if (UseFastPath) {
-        pFastPathPublisherValue = UA_DataValue_new();
-        ck_assert(pFastPathPublisherValue != 0);
-        UA_Int32 *pPublisherData  = UA_Int32_new();
-        ck_assert(pPublisherData != 0);
-        *pPublisherData = 42;
-        UA_Variant_setScalar(&pFastPathPublisherValue->value,
-                             pPublisherData, &UA_TYPES[UA_TYPES_INT32]);
-        /* add external value backend for fast-path */
-        UA_ValueBackend valueBackend;
-        memset(&valueBackend, 0, sizeof(valueBackend));
-        valueBackend.backendType = UA_VALUEBACKENDTYPE_EXTERNAL;
-        valueBackend.backend.external.value = &pFastPathPublisherValue;
-        ck_assert_int_eq(UA_STATUSCODE_GOOD,
-                         UA_Server_setVariableNode_valueBackend(server, *opPublishedVarId,
-                                                                valueBackend));
-    }
-    UA_DataSetFieldResult PdsFieldResult = UA_Server_addDataSetField(server, *opPublishedDataSetId,
-                              &dataSetFieldConfig, &dataSetFieldId);
+
+    UA_DataSetFieldResult PdsFieldResult =
+        UA_Server_addDataSetField(server, *opPublishedDataSetId,
+                                  &dataSetFieldConfig, &dataSetFieldId);
     ck_assert(PdsFieldResult.result == UA_STATUSCODE_GOOD);
 
     UA_DataSetWriterConfig dataSetWriterConfig;
@@ -240,25 +222,6 @@ AddDataSetReader(UA_NodeId *pReaderGroupId, char *pName, UA_UInt32 PublisherId,
                                         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                                         attr, NULL, opSubscriberVarId) == UA_STATUSCODE_GOOD);
 
-    if (UseFastPath) {
-        pFastPathSubscriberValue = UA_DataValue_new();
-        ck_assert(pFastPathSubscriberValue != 0);
-        UA_Int32 *pSubscriberData  = UA_Int32_new();
-        ck_assert(pSubscriberData != 0);
-        *pSubscriberData = 0;
-        UA_Variant_setScalar(&pFastPathSubscriberValue->value, pSubscriberData,
-                             &UA_TYPES[UA_TYPES_INT32]);
-        /* add external value backend for fast-path */
-        UA_ValueBackend valueBackend;
-        memset(&valueBackend, 0, sizeof(valueBackend));
-        valueBackend.backendType = UA_VALUEBACKENDTYPE_EXTERNAL;
-        valueBackend.backend.external.value = &pFastPathSubscriberValue;
-        ck_assert_int_eq(UA_STATUSCODE_GOOD,
-                         UA_Server_setVariableNode_valueBackend(server,
-                                                                *opSubscriberVarId,
-                                                                valueBackend));
-    }
-
     UA_FieldTargetDataType *pTargetVariables =  (UA_FieldTargetDataType *)
         UA_calloc(readerConfig.dataSetMetaData.fieldsSize, sizeof(UA_FieldTargetDataType));
     ck_assert(pTargetVariables != 0);
@@ -282,14 +245,14 @@ static void
 ServerDoProcess(const char *pMessage, const UA_UInt32 Sleep_ms,
                 const UA_UInt32 NoOfRunIterateCycles) {
     ck_assert(pMessage != 0);
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ServerDoProcess() sleep : %s", pMessage);
     UA_Server_run_iterate(server, true);
     for (UA_UInt32 i = 0; i < NoOfRunIterateCycles; i++) {
         UA_fakeSleep(Sleep_ms);
         UA_Server_run_iterate(server, true);
     }
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ServerDoProcess() wakeup : %s", pMessage);
 }
 
@@ -298,7 +261,7 @@ static void
 ValidatePublishSubscribe(UA_NodeId PublishedVarId, UA_NodeId SubscribedVarId,
                          UA_Int32 TestValue, UA_UInt32 Sleep_ms,
                          UA_UInt32 NoOfRunIterateCycles) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ValidatePublishSubscribe(): set variable to publish");
 
     /* set variable value to publish */
@@ -309,14 +272,14 @@ ValidatePublishSubscribe(UA_NodeId PublishedVarId, UA_NodeId SubscribedVarId,
 
     ServerDoProcess("ValidatePublishSubscribe()", Sleep_ms, NoOfRunIterateCycles);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ValidatePublishSubscribe(): read subscribed variable");
     UA_Variant SubscribedNodeData;
     UA_Variant_init(&SubscribedNodeData);
     retVal = UA_Server_readValue(server, SubscribedVarId, &SubscribedNodeData);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     ck_assert(SubscribedNodeData.data != 0);
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ValidatePublishSubscribe(): check value: %i vs. %i",
                 TestValue, *(UA_Int32 *)SubscribedNodeData.data);
     ck_assert_int_eq(TestValue, *(UA_Int32 *)SubscribedNodeData.data);
@@ -328,7 +291,7 @@ ValidatePublishSubscribe(UA_NodeId PublishedVarId, UA_NodeId SubscribedVarId,
 static void
 ValidatePublishSubscribe_fast_path(UA_Int32 TestValue, UA_UInt32 Sleep_ms,
                                    UA_UInt32 NoOfRunIterateCycles) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ValidatePublishSubscribe_fast_path(): set variable to publish");
 
     ck_assert(pFastPathPublisherValue != 0);
@@ -338,7 +301,7 @@ ValidatePublishSubscribe_fast_path(UA_Int32 TestValue, UA_UInt32 Sleep_ms,
 
     ServerDoProcess("ValidatePublishSubscribe_fast_path()", Sleep_ms, NoOfRunIterateCycles);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ValidatePublishSubscribe(): read subscribed variable");
     ck_assert(pFastPathSubscriberValue != 0);
 
@@ -347,7 +310,7 @@ ValidatePublishSubscribe_fast_path(UA_Int32 TestValue, UA_UInt32 Sleep_ms,
 
 /* simple test with 2 connections: 1 DataSetWriter and 1 DataSetReader */
 START_TEST(Test_basic) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "\n\nSTART: Test_basic");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "\n\nSTART: Test_basic");
 
     /* Connection 1: Writer 1  --> Connection 2: Reader 1 */
 
@@ -408,7 +371,7 @@ START_TEST(Test_basic) {
 
     /* now we disable the publisher WriterGroup and check if a MessageReceiveTimeout occurs at Subscriber */
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writergroup");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writergroup");
     ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
@@ -418,7 +381,7 @@ START_TEST(Test_basic) {
 
     ServerDoProcess("1", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "check state of datasetreader");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "check state of datasetreader");
 
     /* state of ReaderGroup should still be ok */
     ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
@@ -428,7 +391,7 @@ START_TEST(Test_basic) {
     ck_assert(state == UA_PUBSUBSTATE_ERROR);
 
     /* now we disable the reader */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable readergroup. writergroup is still working");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable readergroup. writergroup is still working");
 
     ck_assert(UA_Server_setReaderGroupDisabled(server, RGId_Conn2_RG1) == UA_STATUSCODE_GOOD);
 
@@ -440,7 +403,7 @@ START_TEST(Test_basic) {
     ServerDoProcess("4", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
 
     /* then we disable the writer -> no timeout shall occur, because the reader is disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writergroup");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writergroup");
 
     ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
@@ -452,20 +415,20 @@ START_TEST(Test_basic) {
 
     ServerDoProcess("5", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_basic\n\n");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_basic\n\n");
 } END_TEST
 
 /* Test different message receive timeouts */
 
 START_TEST(Test_different_timeouts) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "\n\nSTART: Test_different_timeouts");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "\n\nSTART: Test_different_timeouts");
 
     /*
         Connection 1: WG1 : DSW1 (pub interval = 20)    --> Connection 1: RG1 : DSR1 (msgrcvtimeout = 100)
                                                         --> Connection 1: RG1 : DSR2 (msgrcvtimeout = 200)
                                                         --> Connection 2: RG1 : DSR1 (msgrcvtimeout = 300)
     */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "prepare configuration");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "prepare configuration");
 
     /* setup Connection 1 */
     UA_NodeId ConnId_1;
@@ -506,7 +469,7 @@ START_TEST(Test_different_timeouts) {
     UA_String strId;
     UA_String_init(&strId);
     UA_NodeId_print(&DSRId_Conn1_RG1_DSR1, &strId);
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Conn1_RG1_DSR1 Id = %.*s", (UA_Int32) strId.length, strId.data);
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "Conn1_RG1_DSR1 Id = %.*s", (UA_Int32) strId.length, strId.data);
     UA_String_clear(&strId);
 
     /* setup Connection 2 */
@@ -529,11 +492,11 @@ START_TEST(Test_different_timeouts) {
                      &VarId_Conn2_RG1_DSR1, &DSRId_Conn2_RG1_DSR1);
     UA_String_init(&strId);
     UA_NodeId_print(&DSRId_Conn2_RG1_DSR1, &strId);
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "Conn2_RG1_DSR1 Id = %.*s", (UA_Int32) strId.length, strId.data);
     UA_String_clear(&strId);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "check normal pubsub operation");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "check normal pubsub operation");
 
     UA_Server_enableAllPubSubComponents(server);
 
@@ -556,30 +519,30 @@ START_TEST(Test_different_timeouts) {
     ValidatePublishSubscribe(VarId_Conn1_WG1_DS1, VarId_Conn2_RG1_DSR1, 47, PublishingInterval_Conn1_WG1, 20);
     ValidatePublishSubscribe(VarId_Conn1_WG1_DS1, VarId_Conn2_RG1_DSR1, 49, PublishingInterval_Conn1_WG1, 20);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writergroup");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writergroup");
 
     ck_assert(UA_STATUSCODE_GOOD == UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1));
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "check order and number of different message receive timeouts");
 
     ServerDoProcess("2", (UA_UInt32) (PublishingInterval_Conn1_WG1), 20);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "there should not be any additional timeouts");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "there should not be any additional timeouts");
 
     ServerDoProcess("3", (UA_UInt32) (PublishingInterval_Conn1_WG1), 20);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_different_timeouts\n\n");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_different_timeouts\n\n");
 } END_TEST
 
 START_TEST(Test_wrong_timeout) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "\n\nSTART: Test_wrong_timeout");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "\n\nSTART: Test_wrong_timeout");
 
     /*
       Connection 1: WG1 : DSW1    --> Connection 1: RG1 : DSR1
     */
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "prepare configuration");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "prepare configuration");
 
     /* setup Connection 1 */
     UA_NodeId ConnId_1;
@@ -619,7 +582,7 @@ START_TEST(Test_wrong_timeout) {
                      WGNo_Conn1_WG1, DSWNo_Conn1_WG1, MessageReceiveTimeout_Conn1_RG1_DSR1,
                      &VarId_Conn1_RG1_DSR1, &DSRId_Conn1_RG1_DSR1);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "set writer and reader to operational");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "set writer and reader to operational");
 
     UA_Server_enableAllPubSubComponents(server);
 
@@ -640,12 +603,12 @@ START_TEST(Test_wrong_timeout) {
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_ERROR);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_wrong_timeout\n\n");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_wrong_timeout\n\n");
 } END_TEST
 
 START_TEST(Test_update_config) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "\n\nSTART: Test_update_config");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "prepare configuration");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "\n\nSTART: Test_update_config");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "prepare configuration");
 
     /* Connection 1: Writer 1  --> Reader 1 */
 
@@ -693,7 +656,7 @@ START_TEST(Test_update_config) {
     ValidatePublishSubscribe(VarId_Conn1_WG1, VarId_Conn1_RG1_DSR1, 10, SleepTime, NoOfRunIterateCycles);
     ValidatePublishSubscribe(VarId_Conn1_WG1, VarId_Conn1_RG1_DSR1, 33, SleepTime, NoOfRunIterateCycles);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writer group");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writer group");
 
     ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
@@ -704,7 +667,7 @@ START_TEST(Test_update_config) {
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_ERROR);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "enable writer group");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "enable writer group");
     ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     /* re-enable the readergroup */
@@ -717,18 +680,18 @@ START_TEST(Test_update_config) {
 
     ValidatePublishSubscribe(VarId_Conn1_WG1, VarId_Conn1_RG1_DSR1, 50, SleepTime, NoOfRunIterateCycles);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writer group");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writer group");
 
     ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     ServerDoProcess("5", SleepTime, NoOfRunIterateCycles);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_update_config\n\n");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_update_config\n\n");
 } END_TEST
 
 START_TEST(Test_add_remove) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "\n\nSTART: Test_add_remove");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "prepare configuration");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "\n\nSTART: Test_add_remove");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "prepare configuration");
 
     /* Connection 1: Reader 1 */
     UA_NodeId ConnId_1;
@@ -750,146 +713,7 @@ START_TEST(Test_add_remove) {
     /* check for memory leaks */
     ck_assert(UA_STATUSCODE_GOOD == UA_Server_removeDataSetReader(server, DSRId_Conn1_RG1_DSR1));
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_add_remove\n\n");
-} END_TEST
-
-/* simple test with 2 connections: 1 DataSetWriter and 1 DataSetReader */
-START_TEST(Test_fast_path) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "\n\nSTART: Test_fast_path");
-
-    UseFastPath = UA_TRUE;
-
-    /* Connection 1: Writer 1  --> Connection 2: Reader 1 */
-
-    /* setup Connection 1: 1 writergroup, 1 writer */
-    UA_NodeId ConnId_1;
-    UA_NodeId_init(&ConnId_1);
-    AddConnection("Conn1", 1, &ConnId_1);
-
-    UA_NodeId WGId_Conn1_WG1;
-    UA_NodeId_init(&WGId_Conn1_WG1);
-    UA_Duration PublishingInterval_Conn1WG1 = 300.0;
-    AddWriterGroup(&ConnId_1, "Conn1_WG1", 1, PublishingInterval_Conn1WG1, &WGId_Conn1_WG1);
-
-    UA_NodeId DsWId_Conn1_WG1_DS1;
-    UA_NodeId_init(&DsWId_Conn1_WG1_DS1);
-    UA_NodeId VarId_Conn1_WG1;
-    UA_NodeId_init(&VarId_Conn1_WG1);
-    UA_NodeId PDSId_Conn1_WG1_PDS1;
-    UA_NodeId_init(&PDSId_Conn1_WG1_PDS1);
-
-    AddPublishedDataSet(&WGId_Conn1_WG1, "Conn1_WG1_PDS1", "Conn1_WG1_DS1",
-                        1, &PDSId_Conn1_WG1_PDS1, &VarId_Conn1_WG1, &DsWId_Conn1_WG1_DS1);
-
-    /* setup Connection 2: corresponding readergroup and reader for Connection 1 */
-
-    UA_NodeId ConnId_2;
-    UA_NodeId_init(&ConnId_2);
-    AddConnection("Conn2", 2, &ConnId_2);
-
-    UA_NodeId RGId_Conn2_RG1;
-    UA_NodeId_init(&RGId_Conn2_RG1);
-    AddReaderGroup(&ConnId_2, "Conn2_RG1", &RGId_Conn2_RG1);
-    UA_NodeId DSRId_Conn2_RG1_DSR1;
-    UA_NodeId_init(&DSRId_Conn2_RG1_DSR1);
-    UA_NodeId VarId_Conn2_RG1_DSR1;
-    UA_NodeId_init(&VarId_Conn2_RG1_DSR1);
-    UA_Duration MessageReceiveTimeout = 400.0;
-    AddDataSetReader(&RGId_Conn2_RG1, "Conn2_RG1_DSR1", 1, 1, 1,
-                     MessageReceiveTimeout, &VarId_Conn2_RG1_DSR1, &DSRId_Conn2_RG1_DSR1);
-
-    UA_PubSubState state;
-    /* check WriterGroup and DataSetWriter state */
-    ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-
-    UA_Server_enableAllPubSubComponents(server);
-
-    ServerDoProcess("0", (UA_UInt32) (PublishingInterval_Conn1WG1), 1);
-
-    ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-
-    /* check that publish/subscribe works -> set some test values */
-    ValidatePublishSubscribe_fast_path(10, (UA_UInt32) PublishingInterval_Conn1WG1, 3);
-
-    ValidatePublishSubscribe_fast_path(33, (UA_UInt32) PublishingInterval_Conn1WG1, 3);
-
-    ValidatePublishSubscribe_fast_path(44, (UA_UInt32) PublishingInterval_Conn1WG1, 3);
-
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-
-    /* now we disable the publisher WriterGroup and check if a MessageReceiveTimeout occurs at Subscriber */
-
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writergroup");
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
-
-    ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_enableDataSetWriter(server, DsWId_Conn1_WG1_DS1) == UA_STATUSCODE_GOOD);
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_PAUSED);
-
-    ServerDoProcess("1", (UA_UInt32) (PublishingInterval_Conn1WG1), 3);
-
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "check state of datasetreader");
-
-    /* state of ReaderGroup should still be ok */
-    ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-     /* but DataSetReader state shall be error */
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
-
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "enable writergroup");
-    ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
-    ck_assert(UA_Server_enableDataSetReader(server, DSRId_Conn2_RG1_DSR1) == UA_STATUSCODE_GOOD);
-
-    ServerDoProcess("2", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
-
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-
-    ServerDoProcess("3", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
-
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-
-    /* now we disable the reader */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable readergroup. writergroup is still working");
-
-    ck_assert(UA_Server_setReaderGroupDisabled(server, RGId_Conn2_RG1) == UA_STATUSCODE_GOOD);
-
-    ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_PAUSED);
-
-    ServerDoProcess("4", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
-
-    /* then we disable the writer -> no timeout shall occur, because the reader is disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable writergroup");
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
-    ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_PAUSED);
-
-    ServerDoProcess("5", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
-
-    UA_DataValue_clear(pFastPathPublisherValue);
-    UA_DataValue_delete(pFastPathPublisherValue);
-    UA_DataValue_clear(pFastPathSubscriberValue);
-    UA_DataValue_delete(pFastPathSubscriberValue);
-
-    UseFastPath = UA_FALSE;
-
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_fast_path\n\n");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_add_remove\n\n");
 } END_TEST
 
 int main(void) {
@@ -928,11 +752,6 @@ int main(void) {
     */
     tcase_add_test(tc_basic, Test_add_remove);
 
-    /* test case description:
-        - test message receive timeout with fast-path
-    */
-    tcase_add_test(tc_basic, Test_fast_path);
-
     Suite *s = suite_create("PubSub timeout test suite: message receive timeout");
     suite_add_tcase(s, tc_basic);
 
@@ -943,4 +762,3 @@ int main(void) {
     srunner_free(sr);
     return (number_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
-

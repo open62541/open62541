@@ -5,6 +5,7 @@
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
  */
 
+#include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/plugin/certificategroup_default.h>
 #include <open62541/plugin/securitypolicy_default.h>
@@ -26,6 +27,12 @@
 #define DEMO_MAXFUTUREKEYCOUNT 1
 #define DEMO_MAXPASTKEYCOUNT 1
 #define DEMO_SECURITYGROUPNAME "DemoSecurityGroup"
+#define DEMO_USERNAME "user1"
+#define DEMO_LOGIN_COUNT 1
+
+static UA_UsernamePasswordLogin demoLogins[DEMO_LOGIN_COUNT] = {
+    {UA_STRING_STATIC(DEMO_USERNAME), UA_STRING_STATIC("password")}
+};
 
 static void
 disableAnonymous(UA_ServerConfig *config) {
@@ -114,18 +121,30 @@ getUserExecutableOnObject_sks(UA_Server *server, UA_AccessControl *ac,
                               const UA_NodeId *sessionId, void *sessionContext,
                               const UA_NodeId *methodId, void *methodContext,
                               const UA_NodeId *objectId, void *objectContext) {
-    if(objectContext && sessionContext) {
-        UA_ByteString *username = (UA_ByteString *)objectContext;
-        UA_ByteString *sessionUsername = (UA_ByteString *)sessionContext;
-        if(!UA_ByteString_equal(username, sessionUsername))
-            return false;
-    }
-    return true;
+    /* No user name is configured for the object. Keep the default behaviour. */
+    if(!objectContext)
+        return true;
+
+    /* A user name is configured for the object. The method is only executable
+     * for a session that was activated with exactly that user name. The
+     * session context is not set by the default AccessControl plugin, so take
+     * the user name from the session attribute instead. */
+    UA_String sessionUsername = UA_STRING_NULL;
+    UA_StatusCode res =
+        UA_Server_getSessionAttribute_scalar(server, sessionId,
+                                             UA_QUALIFIEDNAME(0, "clientUserId"),
+                                             &UA_TYPES[UA_TYPES_STRING],
+                                             &sessionUsername);
+    if(res != UA_STATUSCODE_GOOD || sessionUsername.length == 0)
+        return false;
+
+    UA_String *username = (UA_String *)objectContext;
+    return UA_String_equal(username, &sessionUsername);
 }
 
 /**
  * We need to add a SecurityGroup for the management of security keys on SKS server.
- * The publishers/subcribers can requests the keys on SKS with their associated
+ * The publishers/subscribers can request the keys on SKS with their associated
  * security groups. The SKS will check if the user credentials used to establish
  * the session have the access to the requested security group managed by SKS.
  */
@@ -148,6 +167,11 @@ addSecurityGroup(UA_Server *server, UA_NodeId *outNodeId) {
     UA_Server_addSecurityGroup(server, securityGroupParent, &config, outNodeId);
 }
 
+/* The node context is stored as a bare pointer and is read again whenever the
+ * SecurityGroup object is accessed. It therefore has to outlive the function
+ * that sets it and cannot point into its stack frame. */
+static UA_String allowedUsername;
+
 /*
  * we need to set user access for the security groups. The allowed users can be
  * set in the node context of the SecurityGroup Object Node, which are checked
@@ -155,30 +179,27 @@ addSecurityGroup(UA_Server *server, UA_NodeId *outNodeId) {
  */
 static UA_StatusCode
 setSecurityGroupRolePermission(UA_Server *server, UA_NodeId securityGroupNodeId,
-                               void *nodeContext) {
-    if(!server && !nodeContext)
+                               const char *username) {
+    if(!server || !username)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_ByteString allowedUsername = UA_STRING((char *)nodeContext);
+    allowedUsername = UA_STRING((char *)(uintptr_t)username);
     return UA_Server_setNodeContext(server, securityGroupNodeId, &allowedUsername);
 }
 
 static void
 usage(char *progname) {
-    UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                    "Usage:\n"
 #ifndef UA_ENABLE_ENCRYPTION
                    "%s [<server-certificate.der>]\n"
 #else
                    "%s <server-certificate.der> <private-key.der>\n"
-#ifndef __linux__
                    "\t[--trustlist <tl1.ctl> <tl2.ctl> ... ]\n"
                    "\t[--issuerlist <il1.der> <il2.der> ... ]\n"
                    "\t[--revocationlist <rv1.crl> <rv2.crl> ...]\n"
-#else
-                   "\t[--trustlistFolder <folder>]\n"
-                   "\t[--issuerlistFolder <folder>]\n"
-                   "\t[--revocationlistFolder <folder>]\n"
+#ifdef __linux__
+                   "\t[--pkiFolder <folder>]\n"
 #endif
                    "\t[--enableUnencrypted]\n"
                    "\t[--enableOutdatedSecurityPolicy]\n"
@@ -206,7 +227,7 @@ main(int argc, char **argv) {
     if((size_t)argc >= pos + 1) {
         certificate = loadFile(argv[1]);
         if(certificate.length == 0) {
-            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                          "Unable to load file %s.", argv[pos]);
             return EXIT_FAILURE;
         }
@@ -219,7 +240,7 @@ main(int argc, char **argv) {
     if((size_t)argc >= pos + 1) {
         privateKey = loadFile(argv[2]);
         if(privateKey.length == 0) {
-            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                          "Unable to load file %s.", argv[pos]);
             return EXIT_FAILURE;
         }
@@ -230,16 +251,15 @@ main(int argc, char **argv) {
     UA_Boolean enableUnencr = false;
     UA_Boolean enableSec = false;
 
-#ifndef __linux__
     UA_ByteString trustList[100];
     size_t trustListSize = 0;
     UA_ByteString issuerList[100];
     size_t issuerListSize = 0;
     UA_ByteString revocationList[100];
     size_t revocationListSize = 0;
-#else
+#ifdef __linux__
     char *pkiFolder = NULL;
-#endif /* __linux__ */
+#endif
 
 #endif /* UA_ENABLE_ENCRYPTION */
 
@@ -283,7 +303,6 @@ main(int argc, char **argv) {
             continue;
         }
 
-#ifndef __linux__
         if(strcmp(argv[pos], "--trustlist") == 0) {
             filetype = 't';
             continue;
@@ -301,13 +320,13 @@ main(int argc, char **argv) {
 
         if(filetype == 't') {
             if(trustListSize >= 100) {
-                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                              "Too many trust lists");
                 return EXIT_FAILURE;
             }
             trustList[trustListSize] = loadFile(argv[pos]);
             if(trustList[trustListSize].data == NULL) {
-                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                              "Unable to load trust list %s", argv[pos]);
                 return EXIT_FAILURE;
             }
@@ -317,13 +336,13 @@ main(int argc, char **argv) {
 
         if(filetype == 'l') {
             if(issuerListSize >= 100) {
-                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                              "Too many trust lists");
                 return EXIT_FAILURE;
             }
             issuerList[issuerListSize] = loadFile(argv[pos]);
             if(issuerList[issuerListSize].data == NULL) {
-                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                              "Unable to load trust list %s", argv[pos]);
                 return EXIT_FAILURE;
             }
@@ -333,20 +352,21 @@ main(int argc, char **argv) {
 
         if(filetype == 'r') {
             if(revocationListSize >= 100) {
-                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                              "Too many revocation lists");
                 return EXIT_FAILURE;
             }
             revocationList[revocationListSize] = loadFile(argv[pos]);
             if(revocationList[revocationListSize].data == NULL) {
-                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                              "Unable to load revocationlist %s", argv[pos]);
                 return EXIT_FAILURE;
             }
             revocationListSize++;
             continue;
         }
-#else  /* __linux__ */
+
+#ifdef  __linux__
         if(strcmp(argv[pos], "--pkiFolder") == 0) {
             filetype = 't';
             continue;
@@ -365,27 +385,21 @@ main(int argc, char **argv) {
     }
 
     UA_Server *server = NULL;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
 
 #ifdef UA_ENABLE_ENCRYPTION
-#ifndef __linux__
-    UA_StatusCode res = UA_ServerConfig_setDefaultWithSecurityPolicies(
-        &config, port, &certificate, &privateKey, trustList, trustListSize, issuerList,
-        issuerListSize, revocationList, revocationListSize);
-    if(res != UA_STATUSCODE_GOOD)
-        goto cleanup;
-#else /* On Linux we can monitor the pki folder and reload when changes are made */
-    if(!pkiFolder) {
-        UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
-                                 "Path to the Pki folder must be specified.");
-        goto cleanup;
+#ifdef __linux__
+    if(pkiFolder) {
+        res = UA_ServerConfig_setDefaultWithFilestore(&config, port, &certificate, &privateKey, UA_STRING(pkiFolder));
+    } else
+#endif
+    {
+        res = UA_ServerConfig_setDefaultWithSecurityPolicies(&config, port, &certificate, &privateKey,
+                                                             trustList, trustListSize, issuerList,
+                                                             issuerListSize, revocationList, revocationListSize);
     }
-    UA_String pkiStoreFolder = UA_STRING(pkiFolder);
-    UA_StatusCode res = UA_ServerConfig_setDefaultWithFilestore(
-        &config, port, &certificate, &privateKey, pkiStoreFolder);
-    UA_String_clear(&pkiStoreFolder);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
-#endif /* __linux__ */
 
     if(!enableUnencr)
         disableUnencrypted(&config);
@@ -393,7 +407,7 @@ main(int argc, char **argv) {
         disableOutdatedSecurityPolicy(&config);
 
 #else  /* UA_ENABLE_ENCRYPTION */
-    UA_StatusCode res = UA_ServerConfig_setMinimal(&config, port, &certificate);
+    res = UA_ServerConfig_setMinimal(&config, port, &certificate);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 #endif /* UA_ENABLE_ENCRYPTION */
@@ -437,7 +451,14 @@ main(int argc, char **argv) {
     UA_PubSubSecurityPolicy_Aes256Ctr(config.pubSubConfig.securityPolicies,
                                       config.logging);
 
-    /* User Access Control */
+    /* User Access Control. Register the demo user so that a client can
+     * actually activate a session under the name the SecurityGroup below
+     * grants access to. */
+    config.accessControl.clear(&config.accessControl);
+    res = UA_AccessControl_default(&config, enableAnon, NULL,
+                                   DEMO_LOGIN_COUNT, demoLogins);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
     config.accessControl.getUserExecutableOnObject = getUserExecutableOnObject_sks;
 
     server = UA_Server_newWithConfig(&config);
@@ -449,8 +470,7 @@ main(int argc, char **argv) {
     UA_NodeId outNodeId;
     addSecurityGroup(server, &outNodeId);
 
-    char *username = "user1";
-    setSecurityGroupRolePermission(server, outNodeId, username);
+    setSecurityGroupRolePermission(server, outNodeId, DEMO_USERNAME);
 
     UA_Server_enableAllPubSubComponents(server);
     UA_Server_runUntilInterrupt(server);
@@ -464,14 +484,12 @@ cleanup:
     UA_ByteString_clear(&certificate);
 #if defined(UA_ENABLE_ENCRYPTION)
     UA_ByteString_clear(&privateKey);
-#ifndef __linux__
     for(size_t i = 0; i < trustListSize; i++)
         UA_ByteString_clear(&trustList[i]);
     for(size_t i = 0; i < issuerListSize; i++)
         UA_ByteString_clear(&issuerList[i]);
     for(size_t i = 0; i < revocationListSize; i++)
         UA_ByteString_clear(&revocationList[i]);
-#endif
 #endif
 
     return res == UA_STATUSCODE_GOOD ? EXIT_SUCCESS : EXIT_FAILURE;

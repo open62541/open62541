@@ -17,6 +17,34 @@
 
 #include <zephyr/posix/sys/eventfd.h>
 
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        UA_getnameinfo(address, (socklen_t)addressLength, host, sizeof(host),
+                       port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        const char *description = strerror(error);
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
+
 /*********/
 /* Timer */
 /*********/
@@ -29,7 +57,7 @@ UA_EventLoopZephyr_nextTimer(UA_EventLoop *public_el) {
 
 static UA_StatusCode
 UA_EventLoopZephyr_addTimer(UA_EventLoop *public_el, UA_Callback cb, void *application,
-                            void *data, UA_Double interval_ms, UA_DateTime *baseTime,
+                            void *data, UA_Double interval_ms, const UA_DateTime *baseTime,
                             UA_TimerPolicy timerPolicy, UA_UInt64 *callbackId) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr *)public_el;
     return UA_Timer_add(&el->timer, cb, application, data, interval_ms,
@@ -39,7 +67,7 @@ UA_EventLoopZephyr_addTimer(UA_EventLoop *public_el, UA_Callback cb, void *appli
 
 static UA_StatusCode
 UA_EventLoopZephyr_modifyTimer(UA_EventLoop *public_el, UA_UInt64 callbackId,
-                               UA_Double interval_ms, UA_DateTime *baseTime,
+                               UA_Double interval_ms, const UA_DateTime *baseTime,
                                UA_TimerPolicy timerPolicy) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr *)public_el;
     return UA_Timer_modify(&el->timer, callbackId, interval_ms,
@@ -56,11 +84,13 @@ UA_EventLoopZephyr_removeTimer(UA_EventLoop *public_el, UA_UInt64 callbackId) {
 void
 UA_EventLoopZephyr_addDelayedCallback(UA_EventLoop *public_el, UA_DelayedCallback *dc) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr *)public_el;
-    UA_DelayedCallback *old;
-    do {
-        old = el->delayedCallbacks;
+    for(;;) {
+        UA_DelayedCallback *old = el->delayedCallbacks;
         dc->next = old;
-    } while(UA_atomic_cmpxchg((void *volatile *)&el->delayedCallbacks, old, dc) != old);
+        UA_atomic_cmpxchg(&el->delayedCallbacks, &old, dc);
+        if(old == dc->next)
+            break;
+    }
 }
 
 static void
@@ -460,10 +490,9 @@ UA_StatusCode
 UA_EventLoopZephyr_allocNetworkBuffer(UA_ConnectionManager *cm, uintptr_t connectionId,
                                       UA_ByteString *buf, size_t bufSize) {
     UA_ZephyrConnectionManager *pcm = (UA_ZephyrConnectionManager *)cm;
-    if(pcm->txBuffer.length == 0)
-        return UA_ByteString_allocBuffer(buf, bufSize);
+    /* Reuse the static tx buffer; fall back to allocation for larger messages. */
     if(pcm->txBuffer.length < bufSize)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+        return UA_ByteString_allocBuffer(buf, bufSize);
     *buf = pcm->txBuffer;
     buf->length = bufSize;
     return UA_STATUSCODE_GOOD;
@@ -481,25 +510,19 @@ UA_EventLoopZephyr_freeNetworkBuffer(UA_ConnectionManager *cm, uintptr_t connect
 
 UA_StatusCode
 UA_EventLoopZephyr_allocateStaticBuffers(UA_ZephyrConnectionManager *pcm) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_UInt32 rxBufSize = 2u << 13; /* The default is 64kb */
-    const UA_UInt32 *configRxBufSize = (const UA_UInt32 *)UA_KeyValueMap_getScalar(
-        &pcm->cm.eventSource.params, UA_QUALIFIEDNAME(0, "recv-bufsize"),
-        &UA_TYPES[UA_TYPES_UINT32]);
-    if(configRxBufSize)
-        rxBufSize = *configRxBufSize;
-    if(pcm->rxBuffer.length != rxBufSize) {
-        UA_ByteString_clear(&pcm->rxBuffer);
-        res = UA_ByteString_allocBuffer(&pcm->rxBuffer, rxBufSize);
-    }
+    UA_StatusCode res =
+        UA_EventLoopCommon_allocStaticBuffer(&pcm->cm.eventSource.params,
+                                             UA_QUALIFIEDNAME(0, "recv-bufsize"),
+                                             1u << 13, /* The default is 8 kb */
+                                             &pcm->rxBuffer);
 
-    const UA_UInt32 *txBufSize = (const UA_UInt32 *)UA_KeyValueMap_getScalar(
-        &pcm->cm.eventSource.params, UA_QUALIFIEDNAME(0, "send-bufsize"),
-        &UA_TYPES[UA_TYPES_UINT32]);
-    if(txBufSize && pcm->txBuffer.length != *txBufSize) {
-        UA_ByteString_clear(&pcm->txBuffer);
-        res |= UA_ByteString_allocBuffer(&pcm->txBuffer, *txBufSize);
-    }
+    /* Default the tx buffer to the rx size so a dedicated static send buffer
+     * always exists. This avoids a malloc/free on every send without reusing
+     * the rx buffer (which may still hold unprocessed received data). */
+    res |= UA_EventLoopCommon_allocStaticBuffer(&pcm->cm.eventSource.params,
+                                                UA_QUALIFIEDNAME(0, "send-bufsize"),
+                                                (UA_UInt32)pcm->rxBuffer.length,
+                                                &pcm->txBuffer);
     return res;
 }
 
@@ -508,7 +531,7 @@ UA_EventLoopZephyr_allocateStaticBuffers(UA_ZephyrConnectionManager *pcm) {
 /******************/
 
 enum ZIP_CMP
-cmpFD(const UA_fd *a, const UA_fd *b) {
+cmpConnectionId(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
@@ -664,6 +687,16 @@ UA_EventLoopZephyr_pollFDs(UA_EventLoopZephyr *el, UA_DateTime listenTimeout) {
         return UA_STATUSCODE_GOOD;
     }
 
+    /* Consume the wakeup so the next iteration can block again. */
+    if(UA_FD_ISSET(el->ef, &readset)) {
+        eventfd_t count;
+        if(eventfd_read(el->ef, &count) < 0 && errno != EAGAIN) {
+            UA_LOG_SOCKET_ERRNO_WRAP(UA_LOG_WARNING(el->eventLoop.logger,
+                                      UA_LOGCATEGORY_EVENTLOOP,
+                                      "Error reading wakeup eventfd: %s", errno_str));
+        }
+    }
+
     /* Loop over all registered FD to see if an event arrived. Yes, this is why
      * select is slow for many open sockets. */
     for(size_t i = 0; i < el->fdsSize; i++) {
@@ -706,12 +739,12 @@ UA_EventLoopZephyr_cancel(UA_EventLoopZephyr *el) {
     if(!el->executing)
         return;
 
-    /* Trigger the self-pipe */
-    int err = eventfd_write(0, 0);
-    if(err <= 0) {
+    /* A saturated counter already has a wakeup pending. */
+    int err = eventfd_write(el->ef, 1);
+    if(err < 0 && errno != EAGAIN) {
         UA_LOG_SOCKET_ERRNO_WRAP(
             UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
-                           "Eventloop\t| Error signaling self-pipe (%s)", errno_str));
+                           "Eventloop\t| Error signaling wakeup eventfd (%s)", errno_str));
     }
 }
 

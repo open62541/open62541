@@ -10,14 +10,23 @@
  *    Copyright 2018 (c) Fabian Arndt, Root-Core
  *    Copyright 2019 (c) Kalycito Infotech Private Limited
  *    Copyright 2021 (c) Christian von Arnim, ISW University of Stuttgart (for VDW and umati)
- *    Copyright 2023 (c) Fraunhofer IOSB (Author: Andreas Ebner)
+ *    Copyright 2023-2025 (c) Fraunhofer IOSB (Author: Andreas Ebner)
  */
 
-#include "open62541/namespace0_generated.h"
-
 #include "ua_server_internal.h"
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+#include "open62541/namespace0_generated.h"
+#endif
+
 #include "ua_session.h"
 #include "ua_subscription.h"
+
+/* The ServerConfiguration Object is only present if the Server supports
+ * PushManagement (Part 12, 7.10.1). The GDS receiver driver implements it. */
+#if defined(UA_GENERATED_NAMESPACE_ZERO_FULL) && defined(UA_ENABLE_DRIVER_GDS_RECEIVER)
+#define UA_NS0_SERVERCONFIGURATION
+#endif
 
 static UA_StatusCode
 ns0_addNode_raw(UA_Server *server, UA_NodeClass nodeClass,
@@ -40,6 +49,9 @@ ns0_addNode_finish(UA_Server *server, UA_UInt32 nodeId,
     const UA_NodeId refTypeId = UA_NODEID_NUMERIC(0, referenceTypeId);
     const UA_NodeId targetId = UA_NODEID_NUMERIC(0, parentNodeId);
     UA_StatusCode retval = addRef(server, sourceId, refTypeId, targetId, false);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+    retval = callEarlyConstructors(server, &server->adminSession, &sourceId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     return addNode_finish(server, &server->adminSession, &sourceId);
@@ -305,6 +317,13 @@ writeStatus(UA_Server *server, const UA_NodeId *sessionId,
     return UA_STATUSCODE_GOOD;
 }
 
+static UA_UInt32
+secondsTillShutdown(UA_DateTime endTime, UA_DateTime now) {
+    if(endTime <= now)
+        return 0;
+    return (UA_UInt32)((endTime - now) / UA_DATETIME_SEC);
+}
+
 static UA_StatusCode
 readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
            const UA_NodeId *nodeId, void *nodeContext, UA_Boolean sourceTimestamp,
@@ -332,7 +351,7 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         if(!shutdown)
             return UA_STATUSCODE_BADOUTOFMEMORY;
         if(server->endTime != 0)
-            *shutdown = (UA_UInt32)((server->endTime - el->dateTime_now(el)) / UA_DATETIME_SEC);
+            *shutdown = secondsTillShutdown(server->endTime, el->dateTime_now(el));
         value->value.data = shutdown;
         value->value.type = &UA_TYPES[UA_TYPES_UINT32];
         value->hasValue = true;
@@ -362,9 +381,24 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         statustype->secondsTillShutdown = 0;
         if(server->endTime != 0) {
             statustype->state = UA_SERVERSTATE_SHUTDOWN;
-            statustype->secondsTillShutdown = (UA_UInt32)
-                ((server->endTime - el->dateTime_now(el)) / UA_DATETIME_SEC);
+            statustype->secondsTillShutdown =
+                secondsTillShutdown(server->endTime, statustype->currentTime);
         }
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+        /* The application sets the reason in the ShutdownReason Variable */
+        UA_ReadValueId rvi;
+        UA_ReadValueId_init(&rvi);
+        rvi.nodeId = UA_NS0ID(SERVER_SERVERSTATUS_SHUTDOWNREASON);
+        rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+        UA_DataValue reason = readWithSession(server, &server->adminSession, &rvi,
+                                              UA_TIMESTAMPSTORETURN_NEITHER);
+        if(UA_Variant_hasScalarType(&reason.value, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT])) {
+            statustype->shutdownReason = *(UA_LocalizedText*)reason.value.data;
+            UA_LocalizedText_init((UA_LocalizedText*)reason.value.data);
+        }
+        UA_DataValue_clear(&reason);
+#endif
 
         value->value.data = statustype;
         value->value.type = &UA_TYPES[UA_TYPES_SERVERSTATUSDATATYPE];
@@ -470,7 +504,7 @@ readAuditing(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
     UA_Boolean *boolean = UA_Boolean_new();
     if(!boolean)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    *boolean = false;
+    *boolean = server->config.auditingEnabled;
     value->value.data = boolean;
     value->value.arrayDimensionsSize = 0;
     value->value.arrayDimensions = NULL;
@@ -609,6 +643,18 @@ readOperationLimits(UA_Server *server, const UA_NodeId *sessionId, void *session
         case UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXMONITOREDITEMSPERCALL:
             retval = UA_Variant_setScalarCopy(&value->value, &server->config.maxMonitoredItemsPerCall, &UA_TYPES[UA_TYPES_UINT32]);
             break;
+        case UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE:
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+            retval = UA_Variant_setScalarCopy(&value->value, &server->config.queueSizeLimits.max,
+                                              &UA_TYPES[UA_TYPES_UINT32]);
+#else
+            {
+                UA_UInt32 maxQueueSize = 0;
+                retval = UA_Variant_setScalarCopy(&value->value, &maxQueueSize,
+                                                  &UA_TYPES[UA_TYPES_UINT32]);
+            }
+#endif
+            break;
         default:
             retval = UA_STATUSCODE_BADNOTSUPPORTED;
     }
@@ -646,7 +692,7 @@ readMinSamplingInterval(UA_Server *server, const UA_NodeId *sessionId, void *ses
 }
 #endif
 
-#if defined(UA_GENERATED_NAMESPACE_ZERO) && defined(UA_ENABLE_METHODCALLS) && defined(UA_ENABLE_SUBSCRIPTIONS)
+#if defined(UA_GENERATED_NAMESPACE_ZERO) && defined(UA_ENABLE_SUBSCRIPTIONS)
 static UA_StatusCode
 resendData(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
            const UA_NodeId *methodId, void *methodContext, const UA_NodeId *objectId,
@@ -684,11 +730,34 @@ resendData(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
+
+struct FillHandlesContext {
+    UA_UInt32 *clientHandles;
+    UA_UInt32 *serverHandles;
+    UA_UInt32 i;
+};
+
+static void *
+fillHandlesVisitor(void *context, UA_MonitoredItem *monitoredItem) {
+    struct FillHandlesContext *ctx = (struct FillHandlesContext*)context;
+    ctx->clientHandles[ctx->i] = monitoredItem->parameters.clientHandle;
+    ctx->serverHandles[ctx->i] = monitoredItem->monitoredItemId;
+    ctx->i++;
+    return NULL;
+}
+
 static UA_StatusCode
 readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                    const UA_NodeId *methodId, void *methodContext, const UA_NodeId *objectId,
                    void *objectContext, size_t inputSize, const UA_Variant *input,
                    size_t outputSize, UA_Variant *output) {
+    UA_StatusCode res = checkMethodOutputArguments(outputSize, 2);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(inputSize != 1 ||
+       !UA_Variant_hasScalarType(input, &UA_TYPES[UA_TYPES_UINT32]))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+
     /* Return two empty arrays by default */
     UA_Variant_setArray(&output[0], UA_Array_new(0, &UA_TYPES[UA_TYPES_UINT32]),
                         0, &UA_TYPES[UA_TYPES_UINT32]);
@@ -703,11 +772,6 @@ readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
         unlockServer(server);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    if(inputSize == 0 || !input[0].data) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
-    }
-
     /* Get the Subscription */
     UA_UInt32 subscriptionId = *((UA_UInt32*)(input[0].data));
     UA_Subscription *subscription = getSubscriptionById(server, subscriptionId);
@@ -723,11 +787,7 @@ readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
     }
 
     /* Count the MonitoredItems */
-    UA_UInt32 sizeOfOutput = 0;
-    UA_MonitoredItem* monitoredItem;
-    LIST_FOREACH(monitoredItem, &subscription->monitoredItems, listEntry) {
-        ++sizeOfOutput;
-    }
+    UA_UInt32 sizeOfOutput = subscription->monitoredItemsSize;
     if(sizeOfOutput == 0) {
         unlockServer(server);
         return UA_STATUSCODE_GOOD;
@@ -749,19 +809,17 @@ readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
     }
 
     /* Fill the array */
-    UA_UInt32 i = 0;
-    LIST_FOREACH(monitoredItem, &subscription->monitoredItems, listEntry) {
-        clientHandles[i] = monitoredItem->parameters.clientHandle;
-        serverHandles[i] = monitoredItem->monitoredItemId;
-        ++i;
-    }
+    struct FillHandlesContext ctx = {clientHandles, serverHandles, 0};
+    ZIP_ITER(UA_MonitoredItemIdTree, &subscription->monitoredItemsById,
+             fillHandlesVisitor, &ctx);
+    UA_assert(ctx.i == sizeOfOutput);
     UA_Variant_setArray(&output[0], serverHandles, sizeOfOutput, &UA_TYPES[UA_TYPES_UINT32]);
     UA_Variant_setArray(&output[1], clientHandles, sizeOfOutput, &UA_TYPES[UA_TYPES_UINT32]);
 
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
-#endif /* defined(UA_ENABLE_METHODCALLS) && defined(UA_ENABLE_SUBSCRIPTIONS) */
+#endif /* UA_GENERATED_NAMESPACE_ZERO && UA_ENABLE_SUBSCRIPTIONS */
 
 static UA_StatusCode
 writeNs0VariableArray(UA_Server *server, UA_UInt32 id, void *v,
@@ -772,6 +830,78 @@ writeNs0VariableArray(UA_Server *server, UA_UInt32 id, void *v,
     return writeValueAttribute(server, UA_NODEID_NUMERIC(0, id), &var);
 }
 
+/* Without a declaration, these write results leave the current value in place:
+ * the node has a read-only value source, or the application did not supply the
+ * node to a MINIMAL or NONE namespace zero. */
+static UA_Boolean
+keepsUndeclaredProfiles(UA_StatusCode res) {
+    if(res == UA_STATUSCODE_BADWRITENOTSUPPORTED || res == UA_STATUSCODE_BADNOTWRITABLE)
+        return true;
+#ifndef UA_GENERATED_NAMESPACE_ZERO
+    if(res == UA_STATUSCODE_BADNODEIDUNKNOWN)
+        return true;
+#endif
+    return false;
+}
+
+UA_StatusCode
+writeNs0ServerProfileArray(UA_Server *server, UA_Boolean startup) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_ServerConfig *config = &server->config;
+    size_t size = config->serverProfileArraySize;
+    if(size > 0 &&
+       (uintptr_t)config->serverProfileArray <= (uintptr_t)UA_EMPTY_ARRAY_SENTINEL) {
+        UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                     "ServerProfileArray has a nonzero size but no array");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+
+    /* Every entry is the URI of a Profile (Part 5, 6.3.2) */
+    for(size_t i = 0; i < size; i++) {
+        if(config->serverProfileArray[i].length == 0) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "ServerProfileArray entry %u is not a Profile URI",
+                         (unsigned)i);
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        }
+    }
+
+#ifndef UA_GENERATED_NAMESPACE_ZERO
+    /* The application or an external nodestore supplies the node. Keep its
+     * value unless profiles are declared or an earlier declaration is
+     * retracted. */
+    if(size == 0 && !server->serverProfileArrayDeclared)
+        return UA_STATUSCODE_GOOD;
+#endif
+
+    void *profiles = (size > 0) ? (void*)config->serverProfileArray : UA_EMPTY_ARRAY_SENTINEL;
+    UA_StatusCode res = writeNs0VariableArray(server,
+        UA_NS0ID_SERVER_SERVERCAPABILITIES_SERVERPROFILEARRAY, profiles,
+        size, &UA_TYPES[UA_TYPES_STRING]);
+    if(res == UA_STATUSCODE_GOOD) {
+        server->serverProfileArrayDeclared = (size > 0);
+        if(startup && size == 0)
+            UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                           "No Server Profiles are declared in the ServerProfileArray. "
+                           "Configure the Profiles supported by the server.");
+        return UA_STATUSCODE_GOOD;
+    }
+
+    if(size == 0 && keepsUndeclaredProfiles(res)) {
+        UA_LOG_INFO(config->logging, UA_LOGCATEGORY_SERVER,
+                    "ServerProfileArray keeps its current value (%s)",
+                    UA_StatusCode_name(res));
+        server->serverProfileArrayDeclared = false;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    if(res == UA_STATUSCODE_BADNODEIDUNKNOWN && size > 0)
+        res = UA_STATUSCODE_BADCONFIGURATIONERROR;
+    UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                 "Could not write ServerProfileArray (%s)", UA_StatusCode_name(res));
+    return res;
+}
+
 #ifdef UA_GENERATED_NAMESPACE_ZERO
 static UA_StatusCode
 writeNs0Variable(UA_Server *server, UA_UInt32 id, void *v, const UA_DataType *type) {
@@ -780,6 +910,69 @@ writeNs0Variable(UA_Server *server, UA_UInt32 id, void *v, const UA_DataType *ty
     UA_Variant_setScalar(&var, v, type);
     return writeValueAttribute(server, UA_NODEID_NUMERIC(0, id), &var);
 }
+
+#ifdef UA_NS0_SERVERCONFIGURATION
+/* The CertificateGroups are kept for the GDS receiver driver. Without the
+ * started driver, no Certificate can be assigned and no TrustList can be
+ * opened. While the driver runs, it writes the CertificateTypes and the
+ * LastUpdateTime and serves the FileType Properties of the TrustLists. The
+ * DefaultUserTokenGroup keeps the empty CertificateTypes (Part 12, 7.8.3.3). */
+static UA_StatusCode
+writeNs0CertificateGroups(UA_Server *server) {
+    static const struct {
+        UA_UInt32 certificateTypes;
+        UA_UInt32 size;
+        UA_UInt32 writable;
+        UA_UInt32 userWritable;
+        UA_UInt32 openCount;
+        UA_UInt32 lastUpdateTime;
+    } groups[2] = {
+        {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_SIZE,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_WRITABLE,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_USERWRITABLE,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENCOUNT,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_LASTUPDATETIME},
+        {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_CERTIFICATETYPES,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_SIZE,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_WRITABLE,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_USERWRITABLE,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPENCOUNT,
+         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_LASTUPDATETIME}
+    };
+
+    UA_Boolean writable = false;
+    UA_UInt16 openCount = 0;
+    /* DateTime.MinValue if the LastUpdateTime is unknown (Part 12, 7.8.2.1) */
+    UA_UtcTime lastUpdateTime = 0;
+    /* The Size has no meaning for a TrustList and returns the error code of
+     * Part 20, 4.2.1 (Part 12, 7.8.2.1) */
+    UA_DataValue size;
+    UA_DataValue_init(&size);
+    size.hasStatus = true;
+    size.status = UA_STATUSCODE_BADNOTSUPPORTED;
+
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < 2; i++) {
+        retVal |= writeNs0VariableArray(server, groups[i].certificateTypes,
+                                        UA_EMPTY_ARRAY_SENTINEL, 0,
+                                        &UA_TYPES[UA_TYPES_NODEID]);
+        UA_NodeId sizeId = UA_NODEID_NUMERIC(0, groups[i].size);
+        retVal |= writeAttribute(server, &server->adminSession, &sizeId,
+                                 UA_ATTRIBUTEID_VALUE, &size,
+                                 &UA_TYPES[UA_TYPES_DATAVALUE]);
+        retVal |= writeNs0Variable(server, groups[i].writable,
+                                   &writable, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        retVal |= writeNs0Variable(server, groups[i].userWritable,
+                                   &writable, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        retVal |= writeNs0Variable(server, groups[i].openCount,
+                                   &openCount, &UA_TYPES[UA_TYPES_UINT16]);
+        retVal |= writeNs0Variable(server, groups[i].lastUpdateTime,
+                                   &lastUpdateTime, &UA_TYPES[UA_TYPES_UTCTIME]);
+    }
+    return retVal;
+}
+#endif
 #endif
 
 #ifndef UA_GENERATED_NAMESPACE_ZERO
@@ -900,7 +1093,46 @@ addModellingRules(UA_Server *server) {
            UA_NS0ID(HASCOMPONENT), UA_NS0ID(MODELLINGRULE_OPTIONALPLACEHOLDER), true);
 }
 
+/* Add optional nodes that the Nodeset2.xml does not instantiate although the
+ * NodeIds are reserved. Workaround for missing nodes like `ApplicationNames`
+ * that we still want present unconditionally. */
+static UA_StatusCode
+addMissingOptionalNodes(UA_Server *server) {
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+#ifdef UA_NS0_SERVERCONFIGURATION
+    /* ServerConfiguration - ApplicationNames [optional] */
+    UA_NodeId applicationNamesId = UA_NS0ID(SERVERCONFIGURATION_APPLICATIONNAMES);
+    const UA_Node *node =
+        UA_NODESTORE_GET_SELECTIVE(server, &applicationNamesId,
+                                   UA_NODEATTRIBUTESMASK_NONE,
+                                   UA_REFERENCETYPESET_NONE,
+                                   UA_BROWSEDIRECTION_INVALID);
+    if(node) {
+        UA_NODESTORE_RELEASE(server, node);
+    } else {
+        UA_UInt32 arrayDimensions = 0;
+        UA_VariableAttributes attr = UA_VariableAttributes_default;
+        attr.displayName = UA_LOCALIZEDTEXT("", "ApplicationNames");
+        attr.dataType = UA_NS0ID(LOCALIZEDTEXT);
+        attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+        attr.arrayDimensionsSize = 1;
+        attr.arrayDimensions = &arrayDimensions;
+        attr.accessLevel = UA_ACCESSLEVELMASK_READ;
+        attr.userAccessLevel = UA_ACCESSLEVELMASK_READ;
+        retVal |= addNode(server, UA_NODECLASS_VARIABLE, applicationNamesId,
+                          UA_NS0ID(SERVERCONFIGURATION), UA_NS0ID(HASPROPERTY),
+                          UA_QUALIFIEDNAME(0, "ApplicationNames"),
+                          UA_NS0ID(PROPERTYTYPE), &attr,
+                          &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL, NULL);
+    }
 #endif
+    return retVal;
+}
+
+#endif
+
+static UA_StatusCode connectNS0_dataSources(UA_Server *server);
+static UA_StatusCode configureNS0(UA_Server *server);
 
 /* Initialize the nodeset 0 by using the generated code of the nodeset compiler.
  * This also initialized the data sources for various variables, such as for
@@ -917,6 +1149,7 @@ initNS0(UA_Server *server) {
 #ifdef UA_GENERATED_NAMESPACE_ZERO
     /* Load nodes and references generated from the XML ns0 definition */
     retVal |= namespace0_generated(server);
+    retVal |= addMissingOptionalNodes(server);
 #else
     /* Create a minimal server object */
     retVal |= minimalServerObject(server);
@@ -932,10 +1165,28 @@ initNS0(UA_Server *server) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* NamespaceArray */
-    UA_DataSource namespaceDataSource = {readNamespaces, writeNamespaces};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_NAMESPACEARRAY),
-                                         namespaceDataSource);
+    /* Connect data sources and configure NS0 (shared with ROM nodestore) */
+    retVal |= connectNS0_dataSources(server);
+    retVal |= configureNS0(server);
+
+    if(retVal != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Initialization of Namespace 0 (after bootstrapping) "
+                     "failed with %s. See previous outputs for any error messages.",
+                     UA_StatusCode_name(retVal));
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Configure NS0 nodes: write values, delete unused nodes, add references.
+ * This is called after nodes are created (initNS0) or loaded from ROM.
+ * Shared between initNS0() and initNS0_dataSources() to avoid duplication. */
+static UA_StatusCode
+configureNS0(UA_Server *server) {
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+
+    /* Additional attribute setup for NamespaceArray */
     retVal |= writeValueRankAttribute(server, UA_NS0ID(SERVER_NAMESPACEARRAY), 1);
 
     /* ServerArray */
@@ -944,70 +1195,19 @@ initNS0(UA_Server *server) {
                                     1, &UA_TYPES[UA_TYPES_STRING]);
     retVal |= writeValueRankAttribute(server, UA_NS0ID(SERVER_SERVERARRAY), 1);
 
-    /* ServerStatus */
-    UA_DataSource serverStatus = {readStatus, writeStatus};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERSTATUS), serverStatus);
-
     /* StartTime will be sampled in UA_Server_run_startup()*/
 
-    /* CurrentTime */
-    UA_DataSource currentTime = {readCurrentTime, NULL};
+    /* CurrentTime - additional attribute setup */
     UA_NodeId currTime = UA_NS0ID(SERVER_SERVERSTATUS_CURRENTTIME);
-    retVal |= setVariableNode_dataSource(server, currTime, currentTime);
     retVal |= writeMinimumSamplingIntervalAttribute(server, currTime, 100.0);
 
-    /* State */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERSTATUS_STATE),
-                                         serverStatus);
-
-    /* BuildInfo */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO),
-                                         serverStatus);
-
-    /* BuildInfo - ProductUri */
-    retVal |= setVariableNode_dataSource(server,
-                                         UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_PRODUCTURI),
-                                         serverStatus);
-
-    /* BuildInfo - ManufacturerName */
-    retVal |= setVariableNode_dataSource(server,
-                                         UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_MANUFACTURERNAME),
-                                         serverStatus);
-
-    /* BuildInfo - ProductName */
-    retVal |= setVariableNode_dataSource(server,
-                                         UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_PRODUCTNAME),
-                                         serverStatus);
-
-    /* BuildInfo - SoftwareVersion */
-    retVal |= setVariableNode_dataSource(server,
-                                         UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_SOFTWAREVERSION),
-                                         serverStatus);
-
-    /* BuildInfo - BuildNumber */
-    retVal |= setVariableNode_dataSource(server,
-                                         UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_BUILDNUMBER),
-                                         serverStatus);
-
-    /* BuildInfo - BuildDate */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_BUILDDATE),
-                                         serverStatus);
-
 #ifdef UA_GENERATED_NAMESPACE_ZERO
-
-    /* SecondsTillShutdown */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN),
-                                         serverStatus);
 
     /* ShutDownReason */
     UA_LocalizedText shutdownReason;
     UA_LocalizedText_init(&shutdownReason);
     retVal |= writeNs0Variable(server, UA_NS0ID_SERVER_SERVERSTATUS_SHUTDOWNREASON,
                                &shutdownReason, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
-
-    /* ServiceLevel */
-    UA_DataSource serviceLevel = {readServiceLevel, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVICELEVEL), serviceLevel);
 
     /* ServerDiagnostics - EnabledFlag */
 #ifdef UA_ENABLE_DIAGNOSTICS
@@ -1029,10 +1229,6 @@ initNS0(UA_Server *server) {
     retVal |= writeAccessLevelAttribute(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_ENABLEDFLAG),
                                         UA_ACCESSLEVELMASK_READ);
 
-    /* Auditing */
-    UA_DataSource auditing = {readAuditing, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_AUDITING), auditing);
-
     /* Redundancy Support */
     UA_RedundancySupport redundancySupport = UA_REDUNDANCYSUPPORT_NONE;
     retVal |= writeNs0Variable(server, UA_NS0ID_SERVER_SERVERREDUNDANCY_REDUNDANCYSUPPORT,
@@ -1047,7 +1243,6 @@ initNS0(UA_Server *server) {
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_CONFORMANCEUNITS), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMS), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSPERSUBSCRIPTION), true);
-    deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXSELECTCLAUSEPARAMETERS), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXSESSIONS), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXSUBSCRIPTIONS), true);
@@ -1064,20 +1259,6 @@ initNS0(UA_Server *server) {
     retVal |= writeNs0Variable(server, UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXBROWSECONTINUATIONPOINTS,
                                &maxBrowseContinuationPoints, &UA_TYPES[UA_TYPES_UINT16]);
 
-    /* ServerProfileArray */
-    UA_String profileArray[3];
-    UA_UInt16 profileArraySize = 0;
-#define ADDPROFILEARRAY(x) profileArray[profileArraySize++] = UA_STRING(x)
-    ADDPROFILEARRAY("http://opcfoundation.org/UA-Profile/Server/StandardUA2017");
-#ifdef UA_ENABLE_NODEMANAGEMENT
-    ADDPROFILEARRAY("http://opcfoundation.org/UA-Profile/Server/NodeManagement");
-#endif
-#ifdef UA_ENABLE_METHODCALLS
-    ADDPROFILEARRAY("http://opcfoundation.org/UA-Profile/Server/Methods");
-#endif
-    retVal |= writeNs0VariableArray(server, UA_NS0ID_SERVER_SERVERCAPABILITIES_SERVERPROFILEARRAY,
-                                    profileArray, profileArraySize, &UA_TYPES[UA_TYPES_STRING]);
-
     /* ServerCapabilities - MaxQueryContinuationPoints */
     UA_UInt16 maxQueryContinuationPoints = 0;
     retVal |= writeNs0Variable(server, UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXQUERYCONTINUATIONPOINTS,
@@ -1088,43 +1269,17 @@ initNS0(UA_Server *server) {
     retVal |= writeNs0Variable(server, UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXHISTORYCONTINUATIONPOINTS,
                                &maxHistoryContinuationPoints, &UA_TYPES[UA_TYPES_UINT16]);
 
-    /* ServerCapabilities - MinSupportedSampleRate */
-    UA_DataSource samplingInterval = {readMinSamplingInterval, NULL};
-    retVal |= setVariableNode_dataSource(server,
-                                         UA_NS0ID(SERVER_SERVERCAPABILITIES_MINSUPPORTEDSAMPLERATE),
-                                         samplingInterval);
-
-    /* ServerCapabilities - OperationLimits - MaxNodesPerRead */
-    UA_DataSource operationLimitRead = {readOperationLimits, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREAD), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - maxNodesPerWrite */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERWRITE), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - MaxNodesPerMethodCall */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERMETHODCALL), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - MaxNodesPerBrowse */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERBROWSE), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - MaxNodesPerRegisterNodes */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREGISTERNODES), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - MaxNodesPerTranslateBrowsePathsToNodeIds */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERTRANSLATEBROWSEPATHSTONODEIDS), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - MaxNodesPerNodeManagement */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERNODEMANAGEMENT), operationLimitRead);
-
-    /* ServerCapabilities - OperationLimits - MaxMonitoredItemsPerCall */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXMONITOREDITEMSPERCALL), operationLimitRead);
-
     /* Remove unused operation limit components */
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERHISTORYREADDATA), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERHISTORYREADEVENTS), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERHISTORYUPDATEDATA), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERHISTORYUPDATEEVENTS), true);
+#if !defined(UA_NODESET_INJECTOR_NEEDS_ROLESET) && !defined(UA_ENABLE_RBAC)
+    /* With RBAC the RoleSet with the well-known Role Objects and their
+     * standard NodeIds (Part 18 v1.05 §4.3) is kept; initNS0RBAC only fills
+     * the gaps and connects the data sources. */
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_ROLESET), true);
+#endif
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXSTRINGLENGTH), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXARRAYLENGTH), true);
     deleteNode(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXBYTESTRINGLENGTH), true);
@@ -1134,71 +1289,30 @@ initNS0(UA_Server *server) {
     deleteNode(server, UA_NS0ID(SERVER_LOCALTIME), true);
     deleteNode(server, UA_NS0ID(SERVER_REQUESTSERVERSTATECHANGE), true);
     deleteNode(server, UA_NS0ID(SERVER_SETSUBSCRIPTIONDURABLE), true);
+#ifdef UA_NS0ID_SERVERLOG
+    deleteNode(server, UA_NS0ID(SERVERLOG), true);
+#endif
+#ifdef UA_NS0ID_LLDP
+    deleteNode(server, UA_NS0ID(LLDP), true);
+#endif
+    deleteNode(server, UA_NS0ID(PROVISIONABLEDEVICE), true);
+    deleteNode(server, UA_NS0ID(USERMANAGEMENT), true);
+#ifdef UA_ENABLE_DRIVER_GDS_RECEIVER
+    /* Parts of the ServerConfiguration that the GDS receiver does not support */
     deleteNode(server, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTHTTPSGROUP), true);
-#ifndef UA_ENABLE_GDS_PUSHMANAGEMENT
-    deleteNode(server, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP), true);
-    deleteNode(server, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP), true);
+    deleteNode(server, UA_NS0ID(SERVERCONFIGURATION_TRANSACTIONDIAGNOSTICS), true);
+#ifdef UA_NS0ID_SERVERCONFIGURATION_CONFIGURATIONFILE
+    deleteNode(server, UA_NS0ID(SERVERCONFIGURATION_CONFIGURATIONFILE), true);
 #endif
-
-
-#ifdef UA_ENABLE_DIAGNOSTICS
-    /* ServerDiagnostics - ServerDiagnosticsSummary */
-    UA_DataSource serverDiagSummary = {readDiagnostics, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - ServerViewCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SERVERVIEWCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - CurrentSessionCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CURRENTSESSIONCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - CumulatedSessionCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CUMULATEDSESSIONCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - SecurityRejectedSessionCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SECURITYREJECTEDSESSIONCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - RejectedSessionCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_REJECTEDSESSIONCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - SessionTimeoutCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SESSIONTIMEOUTCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - SessionAbortCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SESSIONABORTCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - CurrentSubscriptionCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CURRENTSUBSCRIPTIONCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - CumulatedSubscriptionCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CUMULATEDSUBSCRIPTIONCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - PublishingIntervalCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_PUBLISHINGINTERVALCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - SecurityRejectedRequestsCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SECURITYREJECTEDREQUESTSCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - ServerDiagnosticsSummary - RejectedRequestsCount */
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_REJECTEDREQUESTSCOUNT), serverDiagSummary);
-
-    /* ServerDiagnostics - SubscriptionDiagnosticsArray */
-#ifdef UA_ENABLE_SUBSCRIPTIONS
-    UA_DataSource serverSubDiagSummary = {readSubscriptionDiagnosticsArray, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY), serverSubDiagSummary);
-#endif
-
-    /* ServerDiagnostics - SessionDiagnosticsSummary - SessionDiagnosticsArray */
-    UA_DataSource sessionDiagSummary = {readSessionDiagnosticsArray, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY_SESSIONDIAGNOSTICSARRAY), sessionDiagSummary);
-
-    /* ServerDiagnostics - SessionDiagnosticsSummary - SessionSecurityDiagnosticsArray */
-    UA_DataSource sessionSecDiagSummary = {readSessionSecurityDiagnostics, NULL};
-    retVal |= setVariableNode_dataSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY_SESSIONSECURITYDIAGNOSTICSARRAY), sessionSecDiagSummary);
-
 #else
+    /* Without PushManagement, the Server has no ServerConfiguration Object
+     * (Part 12, 7.10.1). Its Methods would have no implementation. */
+    deleteNode(server, UA_NS0ID(SERVERCONFIGURATION), true);
+#endif
+
+#ifndef UA_ENABLE_DIAGNOSTICS
     /* Removing these NodeIds make Server Object to be non-complaint with UA
-     * 1.03 in CTT (Base Inforamtion/Base Info Core Structure/ 001.js) In the
+     * 1.03 in CTT (Base Information/Base Info Core Structure/ 001.js) In the
      * 1.04 specification this has been resolved by allowing to remove these
      * static nodes as well */
     deleteNode(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY), true);
@@ -1214,8 +1328,60 @@ initNS0(UA_Server *server) {
     deleteNode(server, UA_NS0ID(PUBLISHSUBSCRIBE), true);
 #endif
 
+#ifdef UA_NS0_SERVERCONFIGURATION
+    /* ServerConfiguration - MulticastDnsEnabled */
+    retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_MULTICASTDNSENABLED,
+                               &server->config.serversOnNetworkEnabled,
+                               &UA_TYPES[UA_TYPES_BOOLEAN]);
+
+    /* ServerConfiguration - HasSecureElement [optional] */
+    {
+        UA_Boolean hasSecureElement = false;
+        retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_HASSECUREELEMENT,
+                                   &hasSecureElement, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    }
+
+#ifdef UA_NS0ID_SERVERCONFIGURATION_INAPPLICATIONSETUP
+    /* ServerConfiguration - InApplicationSetup [optional]. The server does not
+     * implement the application setup state (Part 12, 7.10.3 and G.2). Without
+     * a value, the Read of the Boolean returns BadWaitingForInitialData. */
+    {
+        UA_Boolean inApplicationSetup = false;
+        retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_INAPPLICATIONSETUP,
+                                   &inApplicationSetup, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    }
+#endif
+
+    /* The values below are the state without the started GDS receiver driver.
+     * The driver restores them when it stops. */
+
+    /* ServerConfiguration - SupportedPrivateKeyFormats [mandatory]. The array
+     * is empty if Clients cannot update the PrivateKey (Part 12, 7.10.3). */
+    retVal |= writeNs0VariableArray(server, UA_NS0ID_SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS,
+                                    UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_STRING]);
+
+    retVal |= writeNs0CertificateGroups(server);
+
+    /* ServerConfiguration - ApplicationUri, ProductUri and ApplicationType are
+     * written at startup by writeNs0ApplicationDescription. ServerCapabilities
+     * is written at startup by writeNs0ServerCapabilities. MaxTrustListSize is
+     * written at startup by writeNs0MaxTrustListSize. */
+#endif
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    /* OPCUANamespaceMetadata - DefaultAccessRestrictions */
+    {
+        UA_AccessRestrictionType defaultAccessRestrictions = UA_ACCESSRESTRICTIONTYPE_NONE;
+        retVal |= writeNs0Variable(server, UA_NS0ID_OPCUANAMESPACEMETADATA_DEFAULTACCESSRESTRICTIONS,
+                                   &defaultAccessRestrictions,
+                                   &UA_TYPES[UA_TYPES_ACCESSRESTRICTIONTYPE]);
+    }
+#endif
 #ifndef UA_ENABLE_HISTORIZING
     deleteNode(server, UA_NS0ID(HISTORYSERVERCAPABILITIES), true);
+#ifdef UA_NS0ID_DEFAULTHACONFIGURATION
+    deleteNode(server, UA_NS0ID(DEFAULTHACONFIGURATION), true);
+#endif
 #else
     /* ServerCapabilities - HistoryServerCapabilities - AccessHistoryDataCapability */
     retVal |= writeNs0Variable(server, UA_NS0ID_HISTORYSERVERCAPABILITIES_ACCESSHISTORYDATACAPABILITY,
@@ -1272,11 +1438,65 @@ initNS0(UA_Server *server) {
     /* ServerCapabilities - HistoryServerCapabilities - DeleteAtTimeDataCapability */
     retVal |= writeNs0Variable(server, UA_NS0ID_HISTORYSERVERCAPABILITIES_DELETEATTIMECAPABILITY,
                                &server->config.deleteAtTimeDataCapability, &UA_TYPES[UA_TYPES_BOOLEAN]);
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    /* HistoryServerCapabilities - ServerTimestampSupported */
+    {
+        UA_Boolean serverTimestampSupported = true;
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_HISTORYSERVERCAPABILITIES_SERVERTIMESTAMPSUPPORTED,
+                                   &serverTimestampSupported, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    }
 #endif
 
-#if defined(UA_ENABLE_METHODCALLS) && defined(UA_ENABLE_SUBSCRIPTIONS)
-    retVal |= setMethodNode_callback(server, UA_NS0ID(SERVER_GETMONITOREDITEMS), readMonitoredItems);
-    retVal |= setMethodNode_callback(server, UA_NS0ID(SERVER_RESENDDATA), resendData);
+    /* DefaultHAConfiguration */
+#ifdef UA_NS0ID_DEFAULTHACONFIGURATION_STEPPED
+    {
+        UA_Boolean bTrue = true, bFalse = false;
+        UA_Byte percentDataBad = 100, percentDataGood = 100;
+        UA_Duration zeroDuration = 0.0;
+        UA_Double zeroDouble = 0.0;
+        UA_UInt32 zeroUInt32 = 0;
+        UA_ExceptionDeviationFormat absValue = UA_EXCEPTIONDEVIATIONFORMAT_ABSOLUTEVALUE;
+
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_AGGREGATECONFIGURATION_TREATUNCERTAINASBAD,
+                                   &bTrue, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_AGGREGATECONFIGURATION_PERCENTDATABAD,
+                                   &percentDataBad, &UA_TYPES[UA_TYPES_BYTE]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_AGGREGATECONFIGURATION_PERCENTDATAGOOD,
+                                   &percentDataGood, &UA_TYPES[UA_TYPES_BYTE]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_AGGREGATECONFIGURATION_USESLOPEDEXTRAPOLATION,
+                                   &bFalse, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_STEPPED,
+                                   &bFalse, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_MAXTIMEINTERVAL,
+                                   &zeroDuration, &UA_TYPES[UA_TYPES_DOUBLE]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_MINTIMEINTERVAL,
+                                   &zeroDuration, &UA_TYPES[UA_TYPES_DOUBLE]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_EXCEPTIONDEVIATION,
+                                   &zeroDouble, &UA_TYPES[UA_TYPES_DOUBLE]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_EXCEPTIONDEVIATIONFORMAT,
+                                   &absValue, &UA_TYPES[UA_TYPES_EXCEPTIONDEVIATIONFORMAT]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_SERVERTIMESTAMPSUPPORTED,
+                                   &bTrue, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_MAXTIMESTOREDVALUES,
+                                   &zeroDuration, &UA_TYPES[UA_TYPES_DOUBLE]);
+        retVal |= writeNs0Variable(server,
+                                   UA_NS0ID_DEFAULTHACONFIGURATION_MAXCOUNTSTOREDVALUES,
+                                   &zeroUInt32, &UA_TYPES[UA_TYPES_UINT32]);
+    }
+#endif
 #endif
 
     /* The HasComponent references to the ModellingRules are not part of the
@@ -1285,12 +1505,186 @@ initNS0(UA_Server *server) {
 
 #endif /* UA_GENERATED_NAMESPACE_ZERO */
 
+    return retVal;
+}
+
+/* Connect data sources and callbacks to existing NS0 nodes.
+ * This is used when NS0 is loaded from an external source (e.g., ROM nodestore)
+ * and we only need to attach the dynamic data sources without creating nodes.
+ * Also called by initNS0() after node creation to avoid code duplication. */
+static UA_StatusCode
+connectNS0_dataSources(UA_Server *server) {
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+
+    /* NamespaceArray - dynamic callback */
+    UA_CallbackValueSource namespaceDataSource = {readNamespaces, writeNamespaces};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_NAMESPACEARRAY),
+                                                  namespaceDataSource);
+
+    /* ServerStatus - dynamic callback */
+    UA_CallbackValueSource serverStatus = {readStatus, writeStatus};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS), serverStatus);
+
+    /* CurrentTime */
+    UA_CallbackValueSource currentTime = {readCurrentTime, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_CURRENTTIME), currentTime);
+
+    /* State */
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_STATE), serverStatus);
+
+    /* BuildInfo and sub-components */
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO), serverStatus);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_PRODUCTURI), serverStatus);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_MANUFACTURERNAME), serverStatus);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_PRODUCTNAME), serverStatus);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_SOFTWAREVERSION), serverStatus);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_BUILDNUMBER), serverStatus);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_BUILDDATE), serverStatus);
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+    /* SecondsTillShutdown */
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN), serverStatus);
+
+    /* ServiceLevel */
+    UA_CallbackValueSource serviceLevel = {readServiceLevel, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVICELEVEL), serviceLevel);
+
+    /* Auditing */
+    UA_CallbackValueSource auditing = {readAuditing, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_AUDITING), auditing);
+
+    /* MinSupportedSampleRate */
+    UA_CallbackValueSource samplingInterval = {readMinSamplingInterval, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MINSUPPORTEDSAMPLERATE), samplingInterval);
+
+    /* OperationLimits */
+    UA_CallbackValueSource operationLimitRead = {readOperationLimits, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREAD), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERWRITE), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERMETHODCALL), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERBROWSE), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREGISTERNODES), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERTRANSLATEBROWSEPATHSTONODEIDS), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERNODEMANAGEMENT), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXMONITOREDITEMSPERCALL), operationLimitRead);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE), operationLimitRead);
+
+#ifdef UA_ENABLE_DIAGNOSTICS
+    /* ServerDiagnostics */
+    UA_CallbackValueSource serverDiagSummary = {readDiagnostics, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SERVERVIEWCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CURRENTSESSIONCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CUMULATEDSESSIONCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SECURITYREJECTEDSESSIONCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_REJECTEDSESSIONCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SESSIONTIMEOUTCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SESSIONABORTCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CURRENTSUBSCRIPTIONCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_CUMULATEDSUBSCRIPTIONCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_PUBLISHINGINTERVALCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SECURITYREJECTEDREQUESTSCOUNT), serverDiagSummary);
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_REJECTEDREQUESTSCOUNT), serverDiagSummary);
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+    UA_CallbackValueSource serverSubDiagSummary = {readSubscriptionDiagnosticsArray, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY), serverSubDiagSummary);
+#endif
+
+    UA_CallbackValueSource sessionDiagSummary = {readSessionDiagnosticsArray, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY_SESSIONDIAGNOSTICSARRAY), sessionDiagSummary);
+
+    UA_CallbackValueSource sessionSecDiagSummary = {readSessionSecurityDiagnostics, NULL};
+    retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY_SESSIONSECURITYDIAGNOSTICSARRAY), sessionSecDiagSummary);
+#endif /* UA_ENABLE_DIAGNOSTICS */
+
+#if defined(UA_ENABLE_SUBSCRIPTIONS)
+    retVal |= setMethodNode_callback(server, UA_NS0ID(SERVER_GETMONITOREDITEMS), readMonitoredItems);
+    retVal |= setMethodNode_callback(server, UA_NS0ID(SERVER_RESENDDATA), resendData);
+#endif
+
+#endif /* UA_GENERATED_NAMESPACE_ZERO */
+
+    return retVal;
+}
+
+/* Public function for external nodestores (e.g., ROM nodestore) that have
+ * NS0 pre-loaded and only need to connect the dynamic data sources and
+ * configure values/deletions. */
+UA_StatusCode
+initNS0_dataSources(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_SERVER,
+                "Configuring pre-loaded NS0 nodes (data sources, values, deletions)");
+
+    /* Connect all data source callbacks (shared with initNS0) */
+    UA_StatusCode retVal = connectNS0_dataSources(server);
+
+    /* Configure NS0: write values, delete unused nodes, add references */
+    retVal |= configureNS0(server);
+
     if(retVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "Initialization of Namespace 0 (after bootstrapping) "
-                     "failed with %s. See previous outputs for any error messages.",
-                     UA_StatusCode_name(retVal));
-        return UA_STATUSCODE_BADINTERNALERROR;
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                       "Some NS0 configuration operations failed: %s "
+                       "(this may be normal if some nodes don't exist in ROM)",
+                       UA_StatusCode_name(retVal));
+        /* Don't fail - some nodes may simply not exist in the ROM */
     }
+
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+writeNs0ApplicationDescription(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+#ifdef UA_NS0_SERVERCONFIGURATION
+    UA_ApplicationDescription *ad = &server->config.applicationDescription;
+
+    /* ServerConfiguration - ApplicationUri [optional] */
+    retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_APPLICATIONURI,
+                               &ad->applicationUri, &UA_TYPES[UA_TYPES_STRING]);
+
+    /* ServerConfiguration - ProductUri [optional] */
+    retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_PRODUCTURI,
+                               &ad->productUri, &UA_TYPES[UA_TYPES_STRING]);
+
+    /* ServerConfiguration - ApplicationType [optional] */
+    retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_APPLICATIONTYPE,
+                               &ad->applicationType, &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+
+    /* ServerConfiguration - ApplicationNames [optional] */
+    retVal |= writeNs0VariableArray(server, UA_NS0ID_SERVERCONFIGURATION_APPLICATIONNAMES,
+                                    &ad->applicationName, 1,
+                                    &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+#endif
+    return retVal;
+}
+
+UA_StatusCode
+writeNs0ServerCapabilities(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+#ifdef UA_NS0_SERVERCONFIGURATION
+    /* ServerConfiguration - ServerCapabilities [mandatory] */
+    UA_String caps[UA_SERVERCAPABILITIES_MAX];
+    size_t capsSize = getServerCapabilityIdentifiers(server->serverCapabilities, caps);
+    retVal |= writeNs0VariableArray(server, UA_NS0ID_SERVERCONFIGURATION_SERVERCAPABILITIES,
+                                    caps, capsSize, &UA_TYPES[UA_TYPES_STRING]);
+#endif
+    return retVal;
+}
+
+UA_StatusCode
+writeNs0MaxTrustListSize(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
+#ifdef UA_NS0_SERVERCONFIGURATION
+    /* ServerConfiguration - MaxTrustListSize [mandatory] */
+    retVal |= writeNs0Variable(server, UA_NS0ID_SERVERCONFIGURATION_MAXTRUSTLISTSIZE,
+                               &server->config.maxTrustListSize,
+                               &UA_TYPES[UA_TYPES_UINT32]);
+#endif
+    return retVal;
 }

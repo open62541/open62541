@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
-  *    Copyright 2019 (c) Fraunhofer IOSB (Author: Klaus Schick)
+ *    Copyright 2019 (c) Fraunhofer IOSB (Author: Klaus Schick)
+ *    Copyright 2025 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  * based on
  *    Copyright 2014-2017 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
  *    Copyright 2014, 2017 (c) Florian Palm
@@ -17,112 +19,163 @@
 #include <open62541/server.h>
 
 #include "open62541_queue.h"
-#include "../util/ua_util_internal.h"
+#include "ziptree.h"
 
 _UA_BEGIN_DECLS
 
-#if UA_MULTITHREADING >= 100
-
-struct UA_AsyncResponse;
+struct UA_Session;
+struct UA_SecureChannel;
 typedef struct UA_AsyncResponse UA_AsyncResponse;
+
+/* Responses own their results arrays. Service and local operations share a
+ * pool of independent allocations, valid until ownership returns. */
+
+/* The low two bits identify Call/Read/Write; bit 2 selects a local C API call. */
+typedef enum {
+    UA_ASYNCOPERATIONTYPE_CALL_REQUEST  = 0,
+    UA_ASYNCOPERATIONTYPE_READ_REQUEST  = 1,
+    UA_ASYNCOPERATIONTYPE_WRITE_REQUEST = 2,
+    UA_ASYNCOPERATIONTYPE_CALL_DIRECT   = (0 + 4),
+    UA_ASYNCOPERATIONTYPE_READ_DIRECT   = (1 + 4),
+    UA_ASYNCOPERATIONTYPE_WRITE_DIRECT  = (2 + 4)
+} UA_AsyncOperationType;
+
+typedef union {
+    UA_CallMethodResult call;
+    UA_StatusCode write;
+    UA_DataValue read;
+} UA_AsyncOperationOutput;
 
 /* A single operation (of a larger request) */
 typedef struct UA_AsyncOperation {
-    TAILQ_ENTRY(UA_AsyncOperation) pointers;
-    UA_CallMethodRequest request;
-    UA_CallMethodResult response;
-    size_t index;             /* Index of the operation in the array of ops in
-                               * request/response */
-    UA_AsyncResponse *parent; /* Always non-NULL. The parent is only removed
-                               * when its operations are removed */
+    /* Indexed by the completion identifier until ownership returns. The left
+     * pointer doubles as the operation free-list link after completion. */
+    ZIP_ENTRY(UA_AsyncOperation) index;
+    uintptr_t id; /* Zero when not indexed */
+    /* Service result index; zero for local operations. SIZE_MAX means canceled,
+     * without changing the application-owned output storage. */
+    size_t resultIndex;
+    UA_AsyncOperationType asyncOperationType;
+    union {
+        /* Linked until completion or the cancellation notification. */
+        struct {
+            LIST_ENTRY(UA_AsyncOperation) pointers;
+            UA_AsyncResponse *response;
+        } service;
+
+        /* The operation was called directly */
+        struct {
+            UA_DelayedCallback dc;
+            UA_StatusCode cancellationStatus; /* Local result while the application owns output */
+            UA_DateTime timeout;
+            void *context;
+            union {
+                UA_ServerAsyncReadResultCallback read;
+                UA_ServerAsyncWriteResultCallback write;
+                UA_ServerAsyncMethodResultCallback call;
+            } method;
+        } callback;
+    } handling;
+
+    /* Stable output storage, shared by service and local operations */
+    UA_AsyncOperationOutput output;
+
+    union {
+        struct {
+            UA_TimestampsToReturn timestamps;
+            UA_Boolean nonNullable; /* Snapshot while the Value's node is held */
+        } read;
+        /* Shallow copy: &writeValue.value is a stable completion identifier.
+         * After the initiating callback, use only its address, not its contents. */
+        UA_WriteValue writeValue;
+    } context;
 } UA_AsyncOperation;
+
+ZIP_HEAD(UA_AsyncOperationTree, UA_AsyncOperation);
 
 struct UA_AsyncResponse {
     TAILQ_ENTRY(UA_AsyncResponse) pointers; /* Insert new at the end */
-    UA_UInt32 requestId;
-    UA_NodeId sessionId;
-    UA_UInt32 requestHandle;
-    UA_DateTime    timeout;
-    UA_AsyncOperationType operationType;
+    LIST_HEAD(, UA_AsyncOperation) operations;
+
+    /* Queued once when ready; delivery recycles the response. Session cleanup
+     * is queued after its responses, keeping their context alive. */
+    UA_DelayedCallback dc;
+    UA_UInt64 responseToken;
+    UA_UInt32 uacpRequestId; /* Zero for transports without a UACP RequestId */
+    UA_DateTime timeout;
+    /* Session removal queues responses before delayed Session cleanup.
+     * NULL for records that only owe cancellation notifications. */
+    struct UA_Session *session;
+    UA_UInt32 pendingResults; /* Results still needed before the response is ready */
+    UA_Boolean abandoned;  /* The transport carrier closed before completion */
+
+    UA_AsyncOperationType kind; /* Call, Read or Write */
+    /* Own the response during dispatch, then return it to the synchronous
+     * caller or retain it for delivery. All three types begin with responseHeader
+     * and resultsSize; zero resultsSize means only notifications remain. */
     union {
         UA_CallResponse callResponse;
         UA_ReadResponse readResponse;
         UA_WriteResponse writeResponse;
     } response;
-    UA_UInt32 opCountdown; /* Counter for outstanding operations. The AR can
-                            * only be deleted when all have returned. */
 };
 
-typedef TAILQ_HEAD(UA_AsyncOperationQueue, UA_AsyncOperation) UA_AsyncOperationQueue;
-
 typedef struct {
-    /* Requests / Responses */
-    TAILQ_HEAD(, UA_AsyncResponse) asyncResponses;
-    size_t asyncResponsesCount;
+    /* STARTED admits async work. STOPPING retains outstanding operation storage
+     * and callbacks; STOPPED means completely drained. */
+    UA_Driver driver;
 
-    /* Operations for the workers. The queues are all FIFO: Put in at the tail,
-     * take out at the head.*/
-    UA_Lock queueLock; /* Either take this lock free-standing (with no other
-                        * locks). Or take server->serviceMutex first and then
-                        * the queueLock. Never take the server->serviceMutex
-                        * when the queueLock is already acquired (deadlock)! */
-    UA_AsyncOperationQueue newQueue;        /* New operations for the workers */
-    UA_AsyncOperationQueue dispatchedQueue; /* Operations taken by a worker. When a result is
-                                             * returned, we search for the op here to see if it
-                                             * is still "alive" (not timed out). */
-    UA_AsyncOperationQueue resultQueue;     /* Results to be integrated */
-    size_t opsCount; /* How many operations are transient (in one of the three queues)? */
+    /* Forward the transport response token here as the "UA_Service" method
+     * signature does not contain it. */
+    UA_UInt64 currentResponseToken;
+    UA_UInt32 currentUacpRequestId;
+
+    /* Responses remain listed through dispatch and delivery. */
+    TAILQ_HEAD(, UA_AsyncResponse) responses;
+
+    /* Index of operations whose ownership has not yet returned. */
+    struct UA_AsyncOperationTree operations;
+    size_t trackedOpsCount; /* Also counts local results awaiting delivery */
+    size_t activeDispatch; /* Stack-owned operations and executing callbacks */
+
+    /* Reusable operation storage shared by services, local APIs and facades.
+     * Only completed operations enter this pool. Push/pop at the head. */
+    UA_AsyncOperation *freeOps;
+    size_t freeOpsSize;
+
+    /* Completed response records, also reused in LIFO order. */
+    UA_AsyncResponse *freeResponses;
+    size_t freeResponsesSize;
 
     UA_UInt64 checkTimeoutCallbackId; /* Registered repeated callbacks */
+
 } UA_AsyncManager;
 
 void UA_AsyncManager_init(UA_AsyncManager *am, UA_Server *server);
-void UA_AsyncManager_start(UA_AsyncManager *am, UA_Server *server);
-void UA_AsyncManager_stop(UA_AsyncManager *am, UA_Server *server);
-void UA_AsyncManager_clear(UA_AsyncManager *am, UA_Server *server);
 
-UA_StatusCode
-UA_AsyncManager_createAsyncResponse(UA_AsyncManager *am, UA_Server *server,
-                                    const UA_NodeId *sessionId,
-                                    const UA_UInt32 requestId,
-                                    const UA_UInt32 requestHandle,
-                                    const UA_AsyncOperationType operationType,
-                                    UA_AsyncResponse **outAr);
-
-/* Only remove the AsyncResponse when the operation count is zero */
+/* Queue canceled service responses before the caller queues Session cleanup. */
 void
-UA_AsyncManager_removeAsyncResponse(UA_AsyncManager *am, UA_AsyncResponse *ar);
+UA_AsyncManager_cancelSession(UA_Server *server, struct UA_Session *session);
 
-UA_StatusCode
-UA_AsyncManager_createAsyncOp(UA_AsyncManager *am, UA_Server *server,
-                              UA_AsyncResponse *ar, size_t opIndex,
-                              const UA_CallMethodRequest *opRequest);
-
-/* Send out the response with status set. Also removes all outstanding
- * operations from the dispatch queue. The queuelock needs to be taken before
- * calling _cancel. */
+/* Cancel all outstanding operations for matching session+requestHandle.
+ * Then sends out the responses with a StatusCode. */
 UA_UInt32
-UA_AsyncManager_cancel(UA_Server *server, UA_Session *session, UA_UInt32 requestHandle);
+UA_AsyncManager_cancel(UA_Server *server, struct UA_Session *session, UA_UInt32 requestHandle);
 
-typedef void (*UA_AsyncServiceOperation)(UA_Server *server, UA_Session *session,
-                                         UA_UInt32 requestId, UA_UInt32 requestHandle,
-                                         size_t opIndex, const void *requestOperation,
-                                         void *responseOperation, UA_AsyncResponse **ar);
+/* Abandon an asynchronous response whose transport carrier has closed. */
+void
+UA_AsyncManager_abandon(UA_Server *server, struct UA_SecureChannel *channel,
+                        UA_UInt64 responseToken);
 
-/* Creates an AsyncResponse in-situ when an async operation is encountered. If
- * that is the case, the sync responses are moved to the AsyncResponse. */
+/* Internal async API */
 UA_StatusCode
-UA_Server_processServiceOperationsAsync(UA_Server *server, UA_Session *session,
-                                        UA_UInt32 requestId, UA_UInt32 requestHandle,
-                                        UA_AsyncServiceOperation operationCallback,
-                                        const size_t *requestOperations,
-                                        const UA_DataType *requestOperationsType,
-                                        size_t *responseOperations,
-                                        const UA_DataType *responseOperationsType,
-                                        UA_AsyncResponse **ar)
-UA_FUNC_ATTR_WARN_UNUSED_RESULT;
+read_async(UA_Server *server, struct UA_Session *session, const UA_ReadValueId *operation,
+           UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
+           void *context, UA_UInt32 timeout);
 
-#endif /* UA_MULTITHREADING >= 100 */
+/* The outputArguments shall be empty if the statusCode Severity is Bad. */
+void
+clearCallOutputIfBad(UA_CallMethodResult *result);
 
 _UA_END_DECLS
 

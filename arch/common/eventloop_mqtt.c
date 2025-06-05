@@ -115,6 +115,9 @@ struct MQTTBrokerConnection {
     /* Store the connection parameters. To reconnect when necessary and to check
      * if a matching connection to the broker already exists. */
     UA_KeyValueMap params;
+
+    /* For delayed removal */
+    UA_DelayedCallback dc;
 };
 
 /* Connections created via the EventLoop interface are bound to an individual
@@ -129,7 +132,7 @@ struct MQTTTopicConnection {
     UA_String topic;      /* Name of the topic */
     UA_Boolean subscribe; /* Subscribe or publish? */
 
-    /* Backpointer to the connection to the broker (is always set) */
+    /* Backpointer to the broker; NULL after topic removal */
     MQTTBrokerConnection *brokerConnection;
 
     /* Callback back into the application */
@@ -179,7 +182,8 @@ mqtt_pal_recvall(MQTTBrokerConnection *bc, void* buf, size_t bufsz, int flags) {
 }
 
 static UA_StatusCode
-MQTT_eventSourceStart(UA_ConnectionManager *cm) {
+MQTT_eventSourceStart(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     MQTTConnectionManager *mcm = (MQTTConnectionManager*)cm;
     UA_EventLoop *el = cm->eventSource.eventLoop;
     if(!el)
@@ -231,15 +235,15 @@ shutdownBrokerConnection(MQTTBrokerConnection *bc) {
         __mqtt_send(&bc->client);
     }
 
-    /* Close the TCP connection -> callback in the next el iteration */
+    /* Closing callbacks may run synchronously. Memory is released later. */
     UA_ConnectionManager *tcpCM = bc->mcm->tcpCM;
-    tcpCM->closeConnection(tcpCM, bc->tcpConnectionId);
-
     bc->tcpConnectionState = UA_CONNECTIONSTATE_CLOSING;
+    tcpCM->closeConnection(tcpCM, bc->tcpConnectionId);
 }
 
 static void
-MQTT_eventSourceStop(UA_ConnectionManager *cm) {
+MQTT_eventSourceStop(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     if(cm->eventSource.state == UA_EVENTSOURCESTATE_STOPPING ||
        cm->eventSource.state == UA_EVENTSOURCESTATE_STOPPED)
         return;
@@ -261,7 +265,8 @@ MQTT_eventSourceStop(UA_ConnectionManager *cm) {
 }
 
 static UA_StatusCode
-MQTT_eventSourceDelete(UA_ConnectionManager *cm) {
+MQTT_eventSourceDelete(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_String_clear(&cm->eventSource.name);
     UA_free(cm);
     return UA_STATUSCODE_GOOD;
@@ -304,7 +309,7 @@ removeTopicConnection(MQTTTopicConnection *tc) {
     kvp[0].key = UA_QUALIFIEDNAME(0, "topic");
     UA_Variant_setScalar(&kvp[0].value, &tc->topic, &UA_TYPES[UA_TYPES_STRING]);
     kvp[1].key = UA_QUALIFIEDNAME(0, "subscribe");
-    UA_Variant_setScalar(&kvp[0].value, &tc->subscribe, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&kvp[1].value, &tc->subscribe, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_KeyValueMap kvm = {2, kvp};
 
     /* Notify the application */
@@ -312,9 +317,12 @@ removeTopicConnection(MQTTTopicConnection *tc) {
         tc->callback(&bc->mcm->cm, tc->topicConnectionId, tc->application, &tc->context,
                      UA_CONNECTIONSTATE_CLOSING, &kvm, UA_BYTESTRING_NULL);
 
-    /* Free the memory */
-    UA_String_clear(&tc->topic);
-    UA_free(tc);
+    /* A detached EventLoop callback batch cannot be cancelled. */
+    tc->brokerConnection = NULL;
+    if(!tc->dc.callback) {
+        UA_String_clear(&tc->topic);
+        UA_free(tc);
+    }
 
     /* The last topic connection was removed. Close the broker connection. */
     if(LIST_EMPTY(&bc->topicConnections))
@@ -323,12 +331,21 @@ removeTopicConnection(MQTTTopicConnection *tc) {
 
 static void
 removeTopicConnectionDelayed(void *application, void *context) {
+    (void)application;
     MQTTTopicConnection *tc = (MQTTTopicConnection*)context;
-    removeTopicConnection(tc);
+    tc->dc.callback = NULL;
+    if(tc->brokerConnection)
+        removeTopicConnection(tc);
+    else {
+        UA_String_clear(&tc->topic);
+        UA_free(tc);
+    }
 }
 
 static void
-removeBrokerConnection(MQTTBrokerConnection *bc) {
+removeBrokerConnectionDelayed(void *application, void *context) {
+    (void)application;
+    MQTTBrokerConnection *bc = (MQTTBrokerConnection*)context;
     MQTTConnectionManager *mcm = bc->mcm;
     UA_EventLoop *el = mcm->cm.eventSource.eventLoop;
 
@@ -359,20 +376,34 @@ removeBrokerConnection(MQTTBrokerConnection *bc) {
         mcm->cm.eventSource.state = UA_EVENTSOURCESTATE_STOPPED;
 }
 
+static void
+removeBrokerConnection(MQTTBrokerConnection *bc) {
+    if(bc->dc.callback)
+        return;
+    bc->tcpConnectionState = UA_CONNECTIONSTATE_CLOSING;
+    bc->dc.callback = removeBrokerConnectionDelayed;
+    bc->dc.application = NULL;
+    bc->dc.context = bc;
+    UA_EventLoop *el = bc->mcm->cm.eventSource.eventLoop;
+    el->addDelayedCallback(el, &bc->dc);
+}
+
 /* Look for BrokerConnections with identical broker connection parameters */
 static MQTTBrokerConnection *
 findIdenticalBrokerConnection(MQTTConnectionManager *mcm, const UA_KeyValueMap *kvm) {
     MQTTBrokerConnection *bc;
     LIST_FOREACH(bc, &mcm->connections, next) {
+        if(bc->tcpConnectionState == UA_CONNECTIONSTATE_CLOSING)
+            continue;
         UA_Boolean found = true;
         for(size_t i = 0; i < MQTT_BROKERPARAMETERSSIZE; i++) {
             const UA_Variant *v1 = UA_KeyValueMap_get(kvm, MQTTConnectionParameters[i].name);
-            const UA_Variant *v2 = UA_KeyValueMap_get(kvm, MQTTConnectionParameters[i].name);
+            /* Broker reuse requires matching stored connection parameters. */
+            const UA_Variant *v2 = UA_KeyValueMap_get(&bc->params, MQTTConnectionParameters[i].name);
             if(v1 == v2)
                 continue;
-            if(!v2)
-                continue; /* Not defined in the "required params" we are searching for */
-            if(!v1 || UA_order(v1, v2, &UA_TYPES[UA_TYPES_VARIANT]) != UA_ORDER_EQ) {
+            if(!v1 || !v2 ||
+               UA_order(v1, v2, &UA_TYPES[UA_TYPES_VARIANT]) != UA_ORDER_EQ) {
                 found = false;
                 break;
             }
@@ -408,8 +439,11 @@ findTopicConnection(MQTTConnectionManager *mcm, uintptr_t id) {
 }
 
 static void
-MQTTKeepAliveCallback(void *app, MQTTBrokerConnection *bc) {
+MQTTKeepAliveCallback(void *app, void *context) {
     (void)app;
+    MQTTBrokerConnection *bc = (MQTTBrokerConnection*)context;
+    if(bc->tcpConnectionState != UA_CONNECTIONSTATE_ESTABLISHED)
+        return;
     mqtt_ping(&bc->client);
     __mqtt_send(&bc->client);
 }
@@ -443,9 +477,9 @@ MQTTPublishResponseCallback(void** state, struct mqtt_response_publish *publish)
                      UA_LOGCATEGORY_NETWORK, "MQTT %u\t| Received a message of "
                      "%u bytes", (unsigned)tc->topicConnectionId, (unsigned)msg.length);
 
-        /* Notify the appliation that the connection is now established. The
+        /* Notify the application that the connection is now established. The
          * only way to know about this is to receive the first message for the
-         * topic (MQTT-C recieves a SUBACK message but does not forward that
+         * topic (MQTT-C receives a SUBACK message but does not forward that
          * information). */
         if(tc->topicConnectionState != UA_CONNECTIONSTATE_ESTABLISHED) {
             tc->topicConnectionState = UA_CONNECTIONSTATE_ESTABLISHED;
@@ -496,16 +530,23 @@ MQTTNetworkCallback(UA_ConnectionManager *tcpCM, uintptr_t connectionId,
     /* The connection has fully opened for the first time. Connect the MQTT client. */
     if(state == UA_CONNECTIONSTATE_ESTABLISHED &&
        oldState != UA_CONNECTIONSTATE_ESTABLISHED) {
-        /* Initialize the MQTT client. We have to call mqtt_connect right afterward.
-         * Otherwise the client lock is not released. */
-        mqtt_init(&bc->client, bc,
-                  (uint8_t*)UA_calloc(1,1024), 1024,
-                  (uint8_t*)UA_calloc(1,1024), 1024,
-                  MQTTPublishResponseCallback);
+        /* Initialize the MQTT client with two fully allocated buffers. */
+        uint8_t *send_buf = (uint8_t*)UA_calloc(1, 1024);
+        uint8_t *recv_buf = (uint8_t*)UA_calloc(1, 1024);
+        if(!send_buf || !recv_buf) {
+            UA_free(send_buf);
+            UA_free(recv_buf);
+            bc->tcpConnectionState = UA_CONNECTIONSTATE_OPENING;
+            shutdownBrokerConnection(bc);
+            return;
+        }
+        mqtt_init(&bc->client, bc, send_buf, 1024,
+                  recv_buf, 1024, MQTTPublishResponseCallback);
 
-        /* Queue the connect message */
+        /* Queue the connect message with the configured keep-alive value. */
         enum MQTTErrors err = mqtt_connect(&bc->client, NULL, NULL, NULL, 0,
-                                           NULL, NULL, MQTT_CONNECT_CLEAN_SESSION, 400);
+                                           NULL, NULL, MQTT_CONNECT_CLEAN_SESSION,
+                                           (uint16_t)bc->keepalive);
         if(err != MQTT_OK) {
             bc->tcpConnectionState = UA_CONNECTIONSTATE_OPENING; /* avoid sending DISCONNECT */
             shutdownBrokerConnection(bc);
@@ -514,8 +555,8 @@ MQTTNetworkCallback(UA_ConnectionManager *tcpCM, uintptr_t connectionId,
 
         /* Handle topic connections already registered on the opening broker
          * connection */
-        MQTTTopicConnection *tc;
-        LIST_FOREACH(tc, &bc->topicConnections, next) {
+        MQTTTopicConnection *tc, *tc_tmp;
+        LIST_FOREACH_SAFE(tc, &bc->topicConnections, next, tc_tmp) {
             if(tc->subscribe) {
                 /* Subscribe-connections call mqtt_subscribe but wait until the
                  * first received message to signal that they successfully
@@ -523,8 +564,14 @@ MQTTNetworkCallback(UA_ConnectionManager *tcpCM, uintptr_t connectionId,
                 err = mqtt_subscribe(&bc->client, (const char*)tc->topic.data, 0);
                 if(err == MQTT_OK)
                     err = (enum MQTTErrors)__mqtt_send(&bc->client);
-                if(err != MQTT_OK)
+                if(err != MQTT_OK) {
+                    UA_Boolean last = (tc == LIST_FIRST(&bc->topicConnections) &&
+                                       LIST_NEXT(tc, next) == NULL);
                     removeTopicConnection(tc);
+                    if(last)
+                        return;
+                    continue;
+                }
                 UA_LOG_INFO(bc->mcm->cm.eventSource.eventLoop->logger,
                             UA_LOGCATEGORY_NETWORK, "MQTT %u\t| Created connection "
                             "subscribed on topic \"%s\"",
@@ -585,6 +632,11 @@ createBrokerConnection(MQTTConnectionManager *mcm, const UA_KeyValueMap *params,
 
     /* Copy the parameters */
     UA_StatusCode res = UA_KeyValueMap_copy(params, &bc->params);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_KeyValueMap_clear(&bc->params);
+        UA_free(bc);
+        return NULL;
+    }
 
     bc->mcm = mcm;
 
@@ -640,8 +692,8 @@ createBrokerConnection(MQTTConnectionManager *mcm, const UA_KeyValueMap *params,
     }
 
     UA_EventLoop *el = mcm->cm.eventSource.eventLoop;
-    res = el->addTimer(el, (UA_Callback)MQTTKeepAliveCallback, NULL, bc,
-                       (UA_Double)(bc->keepalive * 0.75 * UA_DATETIME_MSEC),
+    res = el->addTimer(el, MQTTKeepAliveCallback, NULL, bc,
+                       (UA_Double)bc->keepalive * 750.0,
                        NULL, UA_TIMERPOLICY_CURRENTTIME, &bc->keepAliveCallbackId);
     if(res != UA_STATUSCODE_GOOD) {
         removeBrokerConnection(bc);
@@ -784,13 +836,13 @@ MQTT_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     MQTTConnectionManager *mcm = (MQTTConnectionManager*)cm;
     MQTTTopicConnection *tc = findTopicConnection(mcm, connectionId);
     if(!tc) {
-        UA_ByteString_clear(buf);
+        MQTT_freeNetworkBuffer(cm, connectionId, buf);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
     MQTTBrokerConnection *bc = tc->brokerConnection;
     if(bc->tcpConnectionState != UA_CONNECTIONSTATE_ESTABLISHED) {
-        UA_ByteString_clear(buf);
+        MQTT_freeNetworkBuffer(cm, connectionId, buf);
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
@@ -803,7 +855,7 @@ MQTT_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                                        buf->data, buf->length, 0);
     if(UA_LIKELY(res == MQTT_OK))
         res = (enum MQTTErrors)__mqtt_send(&bc->client);
-    UA_ByteString_clear(buf);
+    MQTT_freeNetworkBuffer(cm, connectionId, buf);
     return (res == MQTT_OK) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
 }
 
@@ -848,9 +900,9 @@ UA_ConnectionManager_new_MQTT(const UA_String eventSourceName) {
 
     cm->cm.eventSource.eventSourceType = UA_EVENTSOURCETYPE_CONNECTIONMANAGER;
     UA_String_copy(&eventSourceName, &cm->cm.eventSource.name);
-    cm->cm.eventSource.start = (UA_StatusCode (*)(UA_EventSource *))MQTT_eventSourceStart;
-    cm->cm.eventSource.stop = (void (*)(UA_EventSource *))MQTT_eventSourceStop;
-    cm->cm.eventSource.free = (UA_StatusCode (*)(UA_EventSource *))MQTT_eventSourceDelete;
+    cm->cm.eventSource.start = MQTT_eventSourceStart;
+    cm->cm.eventSource.stop = MQTT_eventSourceStop;
+    cm->cm.eventSource.free = MQTT_eventSourceDelete;
     cm->cm.protocol = UA_STRING((char*)(uintptr_t)mqttName);
     cm->cm.openConnection = MQTT_openConnection;
     cm->cm.allocNetworkBuffer = MQTT_allocNetworkBuffer;

@@ -8,13 +8,10 @@
 ###    Copyright 2014-2017, 2025 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
 ###    Copyright 2016-2017 (c) Stefan Profanter, fortiss GmbH
 
-import re
 import xml.dom.minidom as dom
 
 import logging
 logger = logging.getLogger(__name__)
-
-namespaceMapping = {}
 
 class LocalizedText():
     def __init__(self, xmlvalue=None):
@@ -28,24 +25,34 @@ class LocalizedText():
         #          <Locale>xx_XX</Locale>
         #          <Text>TextText</Text>
         #        <LocalizedText> or </AliasName>
+        # OR <LocalizedText Locale="en">Text</LocalizedText>
+
         if not isinstance(xmlvalue, dom.Element):
             self.text = xmlvalue
             return
-        self.checkXML(xmlvalue)
-        tmp = xmlvalue.getElementsByTagName("Locale")
-        if len(tmp) > 0 and tmp[0].firstChild != None:
-            self.locale = tmp[0].firstChild.data.strip(' \t\n\r')
+        tmp = xmlvalue.getAttribute("Locale")
+        if tmp != "":
+            self.locale = tmp
+        else:
+            tmp = xmlvalue.getElementsByTagName("Locale")
+            if len(tmp) > 0 and tmp[0].firstChild is not None:
+                self.locale = tmp[0].firstChild.data
+
         tmp = xmlvalue.getElementsByTagName("Text")
-        if len(tmp) > 0 and tmp[0].firstChild != None:
-            self.text = tmp[0].firstChild.data.strip(' \t\n\r')
+        if len(tmp) > 0 and tmp[0].firstChild is not None:
+            self.text = tmp[0].firstChild.data
+        else:
+            tmp = xmlvalue.firstChild
+            if tmp and tmp.nodeType == dom.Element.TEXT_NODE:
+                self.text = tmp.data
+
 
     def __str__(self):
         if self.locale is None and self.text is None:
             return "None"
         if self.locale is not None and len(self.locale) > 0:
             return "(" + self.locale + ":" + self.text + ")"
-        else:
-            return self.text
+        return self.text
 
 class NodeId():
     def __init__(self, idstring=None):
@@ -57,25 +64,22 @@ class NodeId():
         self.setFromIdString(idstring)
 
     def setFromIdString(self, idstring):
-        global namespaceMapping
-
         if not idstring:
             self.i = 0
             return
 
-        # The ID will encoding itself appropriatly as string. If multiple ID's
+        # The ID will encoding itself appropriately as string. If multiple ID's
         # (numeric, string, guid) are defined, the order of preference for the ID
         # string is always numeric, guid, bytestring, string. Binary encoding only
         # applies to numeric values (UInt16).
-        idparts = idstring.strip().split(";")
+        idstring = idstring.strip()
+        idparts = idstring.split(";", 1) if idstring.startswith("ns=") else [idstring]
         for p in idparts:
             if p[:2] == "ns":
                 self.ns = int(p[3:])
-                if len(namespaceMapping.values()) > 0:
-                    self.ns = namespaceMapping[self.ns]
             elif p[:2] == "i=":
                 self.i = int(p[2:])
-            elif p[:2] == "o=":
+            elif p[:2] == "b=":
                 self.b = p[2:]
             elif p[:2] == "g=":
                 tmp = []
@@ -102,7 +106,6 @@ class NodeId():
         if not isinstance(xmlvalue, dom.Element):
             self.text = xmlvalue # Alias
             return
-        self.checkXML(xmlvalue)
 
         # Catch XML <NodeId />
         if xmlvalue.firstChild is None:
@@ -117,19 +120,13 @@ class NodeId():
     def __str__(self):
         s = "ns=" + str(self.ns) + ";"
         # Order of preference is numeric, guid, bytestring, string
-        if self.i != None:
+        if self.i is not None:
             return s + "i=" + str(self.i)
-        elif self.g != None:
-            s = s + "g="
-            tmp = []
-            for i in self.g:
-                tmp.append(hex(i).replace("0x", ""))
-            for i in tmp:
-                s = s + "-" + i
-            return s.replace("g=-", "g=")
-        elif self.b != None:
+        if self.g is not None:
+            return s + "g=" + self.gAsString()
+        if self.b is not None:
             return s + "b=" + str(self.b)
-        elif self.s != None:
+        if self.s is not None:
             return s + "s=" + str(self.s)
 
     def __eq__(self, nodeId2):
@@ -165,7 +162,6 @@ class QualifiedName():
                 self.ns = int(xmlvalue[:colonindex])
             return
 
-        self.checkXML(xmlvalue)
         # Is a namespace index passed?
         if len(xmlvalue.getElementsByTagName("NamespaceIndex")) != 0:
             self.ns = int(xmlvalue.getElementsByTagName("NamespaceIndex")[0].firstChild.data)

@@ -4,46 +4,71 @@
  *
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Jan Hermes)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include "eventloop_posix.h"
 #include "open62541/plugin/eventloop.h"
 
-#if defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 
-#if defined(UA_ARCHITECTURE_POSIX) && !defined(__APPLE__) && !defined(__MACH__)
-#include <time.h>
-#endif
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        UA_getnameinfo(address, (socklen_t)addressLength, host, sizeof(host),
+                       port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        const char *description = strerror(error);
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
 
 /*********/
 /* Timer */
 /*********/
 
-static UA_DateTime
+UA_DateTime
 UA_EventLoopPOSIX_nextTimer(UA_EventLoop *public_el) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
+    if(UA_atomic_load(&el->delayedHead1) > (UA_DelayedCallback *)0x01 ||
+       UA_atomic_load(&el->delayedHead2) > (UA_DelayedCallback *)0x01)
+        return el->eventLoop.dateTime_nowMonotonic(&el->eventLoop);
     return UA_Timer_next(&el->timer);
 }
 
-static UA_StatusCode
-UA_EventLoopPOSIX_addTimer(UA_EventLoop *public_el,
-                                    UA_Callback cb,
-                                    void *application, void *data,
-                                    UA_Double interval_ms,
-                                    UA_DateTime *baseTime,
-                                    UA_TimerPolicy timerPolicy,
-                                    UA_UInt64 *callbackId) {
+UA_StatusCode
+UA_EventLoopPOSIX_addTimer(UA_EventLoop *public_el, UA_Callback cb,
+                           void *application, void *data, UA_Double interval_ms,
+                           const UA_DateTime *baseTime, UA_TimerPolicy timerPolicy,
+                           UA_UInt64 *callbackId) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     return UA_Timer_add(&el->timer, cb, application, data, interval_ms,
                         public_el->dateTime_nowMonotonic(public_el),
                         baseTime, timerPolicy, callbackId);
 }
 
-static UA_StatusCode
+UA_StatusCode
 UA_EventLoopPOSIX_modifyTimer(UA_EventLoop *public_el,
                               UA_UInt64 callbackId,
                               UA_Double interval_ms,
-                              UA_DateTime *baseTime,
+                              const UA_DateTime *baseTime,
                               UA_TimerPolicy timerPolicy) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     return UA_Timer_modify(&el->timer, callbackId, interval_ms,
@@ -51,7 +76,7 @@ UA_EventLoopPOSIX_modifyTimer(UA_EventLoop *public_el,
                            baseTime, timerPolicy);
 }
 
-static void
+void
 UA_EventLoopPOSIX_removeTimer(UA_EventLoop *public_el,
                               UA_UInt64 callbackId) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
@@ -64,64 +89,70 @@ UA_EventLoopPOSIX_addDelayedCallback(UA_EventLoop *public_el,
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     dc->next = NULL;
 
-    /* el->delayedTail points either to prev->next or to the head.
-     * We need to update two locations:
-     * 1: el->delayedTail = &dc->next;
-     * 2: *oldtail = dc; (equal to &dc->next)
+    /* el->delayedTail points either to prev->next or to the head. In an atomic
+     * xchg-operation we make the tail point to dc. This also gives us
+     * prev->next. Then we make prev->next point to dc.
      *
-     * Once we have (1), we "own" the previous-to-last entry. No need to worry
-     * about (2), we can adjust it with a delay. This makes the queue
-     * "eventually consistent". */
-    UA_DelayedCallback **oldtail = (UA_DelayedCallback**)
-        UA_atomic_xchg((void**)&el->delayedTail, &dc->next);
-    UA_atomic_xchg((void**)oldtail, &dc->next);
+     * This is thread-safe. Another thread might retrieve dc from the tail.
+     * Then he can set dc->next while we are still updating prev->next.
+     * It is ensured that only on thread can updated dc->next. */
+    UA_atomic(UA_atomic(UA_DelayedCallback*)*) prev_next;
+    UA_atomic_xchg(&el->delayedTail, &dc->next, &prev_next);
+    UA_atomic_store(prev_next, dc);
 }
 
 /* Resets the delayed queue and returns the previous head and tail */
 static void
-resetDelayedQueue(UA_EventLoopPOSIX *el, UA_DelayedCallback **oldHead,
-                  UA_DelayedCallback **oldTail) {
-    if(el->delayedHead1 <= (UA_DelayedCallback *)0x01 &&
-       el->delayedHead2 <= (UA_DelayedCallback *)0x01)
+resetDelayedQueue(UA_EventLoopPOSIX *el,
+                  UA_atomic(UA_DelayedCallback*)* oldHead,
+                  UA_atomic(UA_atomic(UA_DelayedCallback*)*)* oldTail) {
+    if(UA_atomic_load(&el->delayedHead1) <= (UA_DelayedCallback *)0x01 &&
+       UA_atomic_load(&el->delayedHead2) <= (UA_DelayedCallback *)0x01)
         return; /* The queue is empty */
 
-    UA_Boolean active1 = (el->delayedHead1 != (UA_DelayedCallback*)0x01);
-    UA_DelayedCallback **activeHead = (active1) ? &el->delayedHead1 : &el->delayedHead2;
-    UA_DelayedCallback **inactiveHead = (active1) ? &el->delayedHead2 : &el->delayedHead1;
+    /* Get the location of the active and the inactive head */
+    UA_Boolean active1 = (UA_atomic_load(&el->delayedHead1) != (UA_DelayedCallback*)0x01);
+    UA_atomic(UA_DelayedCallback*)* activeHead = (active1) ? &el->delayedHead1 : &el->delayedHead2;
+    UA_atomic(UA_DelayedCallback*)* inactiveHead = (active1) ? &el->delayedHead2 : &el->delayedHead1;
 
-    /* Switch active/inactive by resetting the sentinel values. The (old) active
-     * head points to an element which we return. Parallel threads continue to
-     * add elements to the queue "below" the first element. */
-    UA_atomic_xchg((void**)inactiveHead, NULL);
-    *oldHead = (UA_DelayedCallback *)
-        UA_atomic_xchg((void**)activeHead, (void*)0x01);
+    /* Set NULL to the inactive head. This indicates it is now active. */
+    UA_atomic_store(inactiveHead, NULL);
 
-    /* Make the tail point to the (new) active head. Return the value of last
-     * tail. When iterating over the queue elements, we need to find this tail
-     * as the last element. If we find a NULL next-pointer before hitting the
-     * tail spinlock until the pointer updates (eventually consistent). */
-    *oldTail = (UA_DelayedCallback*)
-        UA_atomic_xchg((void**)&el->delayedTail, inactiveHead);
+    /* Set a sentinel value to "inactivate" the active head. Return the old
+     * active head. Parallel threads may continue to add elements below the old
+     * "activeHead" if they already have a pointer. */
+    UA_atomic_xchg(activeHead, (UA_DelayedCallback*)0x01, oldHead);
+
+    /* Make the inactiveHead the new "active" by pointing to it from the tail.
+     * Also return the old tail. From the consumer-thread we can then iterate
+     * the linked-list until we find the old tail as the last element. */
+    UA_atomic_xchg(&el->delayedTail, inactiveHead, oldTail);
 }
 
-static void
+void
 UA_EventLoopPOSIX_removeDelayedCallback(UA_EventLoop *public_el,
                                         UA_DelayedCallback *dc) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     /* Reset and get the old head and tail */
-    UA_DelayedCallback *cur = NULL, *tail = NULL;
+    UA_atomic(UA_DelayedCallback *) cur = NULL;
+    UA_atomic(UA_atomic(UA_DelayedCallback*)*) tail = NULL;
     resetDelayedQueue(el, &cur, &tail);
+
+    /* tail points to the location where the next element shall be inserted: The
+     * next-pointer of the last element. Since the next-pointer is the first
+     * struct member, we can directly cast to the last element. */
+    UA_DelayedCallback *last = (UA_DelayedCallback*)(uintptr_t)tail;
 
     /* Loop until we reach the tail (or head and tail are both NULL) */
     UA_DelayedCallback *next;
     for(; cur; cur = next) {
         /* Spin-loop until the next-pointer of cur is updated.
          * The element pointed to by tail must appear eventually. */
-        next = cur->next;
-        while(!next && cur != tail)
-            next = (UA_DelayedCallback *)UA_atomic_load((void**)&cur->next);
+        next = UA_atomic_load(&cur->next);
+        while(!next && cur != last)
+            next = UA_atomic_load(&cur->next);
         if(cur == dc)
             continue;
         UA_EventLoopPOSIX_addDelayedCallback(public_el, cur);
@@ -130,23 +161,29 @@ UA_EventLoopPOSIX_removeDelayedCallback(UA_EventLoop *public_el,
     UA_UNLOCK(&el->elMutex);
 }
 
-static void
-processDelayed(UA_EventLoopPOSIX *el) {
+void
+UA_EventLoopPOSIX_processDelayed(UA_EventLoopPOSIX *el) {
     UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
                  "Process delayed callbacks");
 
     UA_LOCK_ASSERT(&el->elMutex);
 
     /* Reset and get the old head and tail */
-    UA_DelayedCallback *dc = NULL, *tail = NULL;
+    UA_atomic(UA_DelayedCallback *) dc = NULL;
+    UA_atomic(UA_atomic(UA_DelayedCallback*)*) tail = NULL;
     resetDelayedQueue(el, &dc, &tail);
+
+    /* tail points to the location where the next element shall be inserted: The
+     * next-pointer of the last element. Since the next-pointer is the first
+     * struct member, we can directly cast to the last element. */
+    UA_DelayedCallback *last = (UA_DelayedCallback*)(uintptr_t)tail;
 
     /* Loop until we reach the tail (or head and tail are both NULL) */
     UA_DelayedCallback *next;
     for(; dc; dc = next) {
-        next = dc->next;
-        while(!next && dc != tail)
-            next = (UA_DelayedCallback *)UA_atomic_load((void**)&dc->next);
+        next = UA_atomic_load(&dc->next);
+        while(!next && dc != last)
+            next = UA_atomic_load(&dc->next);
         if(!dc->callback)
             continue;
         dc->callback(dc->application, dc->context);
@@ -158,7 +195,8 @@ processDelayed(UA_EventLoopPOSIX *el) {
 /***********************/
 
 static UA_StatusCode
-UA_EventLoopPOSIX_start(UA_EventLoopPOSIX *el) {
+UA_EventLoopPOSIX_start(UA_EventLoop *public_el) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(el->eventLoop.state != UA_EVENTLOOPSTATE_FRESH &&
@@ -170,33 +208,28 @@ UA_EventLoopPOSIX_start(UA_EventLoopPOSIX *el) {
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
                  "Starting the EventLoop");
 
-    /* Setting the clock source */
+    /* Setting custom clock source */
     const UA_Int32 *cs = (const UA_Int32*)
         UA_KeyValueMap_getScalar(&el->eventLoop.params,
                                  UA_QUALIFIEDNAME(0, "clock-source"),
                                  &UA_TYPES[UA_TYPES_INT32]);
+    if(cs)
+        el->clockSource = *cs;
+
     const UA_Int32 *csm = (const UA_Int32*)
         UA_KeyValueMap_getScalar(&el->eventLoop.params,
                                  UA_QUALIFIEDNAME(0, "clock-source-monotonic"),
                                  &UA_TYPES[UA_TYPES_INT32]);
-#if defined(UA_ARCHITECTURE_POSIX) && !defined(__APPLE__) && !defined(__MACH__)
-    el->clockSource = CLOCK_REALTIME;
-    if(cs)
-        el->clockSource = *cs;
-
-# ifdef CLOCK_MONOTONIC_RAW
-    el->clockSourceMonotonic = CLOCK_MONOTONIC_RAW;
-# else
-    el->clockSourceMonotonic = CLOCK_MONOTONIC;
-# endif
-    if(csm)
+    if(csm) {
+        if(el->clockSourceMonotonic != *csm && el->timer.idTree.root) {
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
+                           "Eventloop\t| Setting a different monotonic clock, ",
+                           "but existing timers have been registered with a "
+                           "different clock source");
+        }
         el->clockSourceMonotonic = *csm;
-#else
-    if(cs || csm) {
-        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "Eventloop\t| Cannot set a custom clock source");
     }
-#endif
+
 
     /* Create the self-pipe */
     int err = UA_EventLoopPOSIX_pipe(el->selfpipe);
@@ -270,7 +303,8 @@ checkClosed(UA_EventLoopPOSIX *el) {
     }
 
     /* Not closed until all delayed callbacks are processed */
-    if(el->delayedHead1 != NULL && el->delayedHead2 != NULL)
+    if(UA_atomic_load(&el->delayedHead1) != NULL &&
+       UA_atomic_load(&el->delayedHead2) != NULL)
         return;
 
     /* Close the self-pipe when everything else is done */
@@ -291,7 +325,8 @@ checkClosed(UA_EventLoopPOSIX *el) {
 }
 
 static void
-UA_EventLoopPOSIX_stop(UA_EventLoopPOSIX *el) {
+UA_EventLoopPOSIX_stop(UA_EventLoop *public_el) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(el->eventLoop.state != UA_EVENTLOOPSTATE_STARTED) {
@@ -324,7 +359,8 @@ UA_EventLoopPOSIX_stop(UA_EventLoopPOSIX *el) {
 }
 
 static UA_StatusCode
-UA_EventLoopPOSIX_run(UA_EventLoopPOSIX *el, UA_UInt32 timeout) {
+UA_EventLoopPOSIX_run(UA_EventLoop *public_el, UA_UInt32 timeout) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(el->executing) {
@@ -360,13 +396,14 @@ UA_EventLoopPOSIX_run(UA_EventLoopPOSIX *el, UA_UInt32 timeout) {
      * - The timeout for polling is selected to be ready in time for the next
      *   cyclic callback. So we want to do little work between the timeout
      *   running out and executing the due cyclic callbacks. */
-    processDelayed(el);
+    UA_EventLoopPOSIX_processDelayed(el);
 
     /* A delayed callback could create another delayed callback (or re-add
      * itself). In that case we don't want to wait (indefinitely) for an event
      * to happen. Process queued events but don't sleep. Then process the
      * delayed callbacks in the next iteration. */
-    if(el->delayedHead1 != NULL && el->delayedHead2 != NULL)
+    if(UA_atomic_load(&el->delayedHead1) != NULL &&
+       UA_atomic_load(&el->delayedHead2) != NULL)
         timeout = 0;
 
     /* Compute the remaining time */
@@ -395,9 +432,10 @@ UA_EventLoopPOSIX_run(UA_EventLoopPOSIX *el, UA_UInt32 timeout) {
 /* Registering Event Sources */
 /*****************************/
 
-static UA_StatusCode
-UA_EventLoopPOSIX_registerEventSource(UA_EventLoopPOSIX *el,
+UA_StatusCode
+UA_EventLoopPOSIX_registerEventSource(UA_EventLoop *public_el,
                                       UA_EventSource *es) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     /* Already registered? */
@@ -426,9 +464,10 @@ UA_EventLoopPOSIX_registerEventSource(UA_EventLoopPOSIX *el,
     return res;
 }
 
-static UA_StatusCode
-UA_EventLoopPOSIX_deregisterEventSource(UA_EventLoopPOSIX *el,
+UA_StatusCode
+UA_EventLoopPOSIX_deregisterEventSource(UA_EventLoop *public_el,
                                         UA_EventSource *es) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(es->state != UA_EVENTSOURCESTATE_STOPPED) {
@@ -461,37 +500,29 @@ UA_EventLoopPOSIX_deregisterEventSource(UA_EventLoopPOSIX *el,
 /* Time Domain */
 /***************/
 
-static UA_DateTime
+UA_DateTime
 UA_EventLoopPOSIX_DateTime_now(UA_EventLoop *el) {
-#if defined(UA_ARCHITECTURE_POSIX) && !defined(__APPLE__) && !defined(__MACH__)
     UA_EventLoopPOSIX *pel = (UA_EventLoopPOSIX*)el;
     struct timespec ts;
-    int res = clock_gettime(pel->clockSource, &ts);
+    int res = clock_gettime((clockid_t)pel->clockSource, &ts);
     if(UA_UNLIKELY(res != 0))
         return 0;
     return (ts.tv_sec * UA_DATETIME_SEC) + (ts.tv_nsec / 100) + UA_DATETIME_UNIX_EPOCH;
-#else
-    return UA_DateTime_now();
-#endif
 }
 
-static UA_DateTime
+UA_DateTime
 UA_EventLoopPOSIX_DateTime_nowMonotonic(UA_EventLoop *el) {
-#if defined(UA_ARCHITECTURE_POSIX) && !defined(__APPLE__) && !defined(__MACH__)
     UA_EventLoopPOSIX *pel = (UA_EventLoopPOSIX*)el;
     struct timespec ts;
-    int res = clock_gettime(pel->clockSourceMonotonic, &ts);
+    int res = clock_gettime((clockid_t)pel->clockSourceMonotonic, &ts);
     if(UA_UNLIKELY(res != 0))
         return 0;
     /* Also add the unix epoch for the monotonic clock. So we get a "normal"
      * output when a "normal" source is configured. */
     return (ts.tv_sec * UA_DATETIME_SEC) + (ts.tv_nsec / 100) + UA_DATETIME_UNIX_EPOCH;
-#else
-    return UA_DateTime_nowMonotonic();
-#endif
 }
 
-static UA_Int64
+UA_Int64
 UA_EventLoopPOSIX_DateTime_localTimeUtcOffset(UA_EventLoop *el) {
     /* TODO: Fix for custom clock sources */
     return UA_DateTime_localTimeUtcOffset();
@@ -502,7 +533,8 @@ UA_EventLoopPOSIX_DateTime_localTimeUtcOffset(UA_EventLoop *el) {
 /*************************/
 
 static UA_StatusCode
-UA_EventLoopPOSIX_free(UA_EventLoopPOSIX *el) {
+UA_EventLoopPOSIX_free(UA_EventLoop *public_el) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     UA_LOCK(&el->elMutex);
 
     /* Check if the EventLoop can be deleted */
@@ -517,20 +549,22 @@ UA_EventLoopPOSIX_free(UA_EventLoopPOSIX *el) {
     /* Deregister and delete all the EventSources */
     while(el->eventLoop.eventSources) {
         UA_EventSource *es = el->eventLoop.eventSources;
-        UA_EventLoopPOSIX_deregisterEventSource(el, es);
+        UA_EventLoopPOSIX_deregisterEventSource(public_el, es);
         es->free(es);
     }
 
     /* Remove the repeated timed callbacks */
     UA_Timer_clear(&el->timer);
 
-    /* Process remaining delayed callbacks */
-    processDelayed(el);
-
-#ifdef UA_ARCHITECTURE_WIN32
-    /* Stop the Windows networking subsystem */
-    WSACleanup();
+#ifdef UA_ENABLE_LWS
+    /* The LWS context can only be destroyed synchronously outside an LWS
+     * service callback. All EventSources have released it at this point. */
+    UA_LWS_destroyContext(public_el);
 #endif
+
+    /* Process remaining delayed callbacks */
+    UA_EventLoopPOSIX_processDelayed(el);
+
 
     UA_KeyValueMap_clear(&el->eventLoop.params);
 
@@ -541,17 +575,30 @@ UA_EventLoopPOSIX_free(UA_EventLoopPOSIX *el) {
     return UA_STATUSCODE_GOOD;
 }
 
-static void
+void
 UA_EventLoopPOSIX_lock(UA_EventLoop *public_el) {
     UA_LOCK(&((UA_EventLoopPOSIX*)public_el)->elMutex);
 }
-static void
+void
 UA_EventLoopPOSIX_unlock(UA_EventLoop *public_el) {
     UA_UNLOCK(&((UA_EventLoopPOSIX*)public_el)->elMutex);
 }
 
+/* Forward declarations for the FD-polling backend implementations further
+ * down in this file (select or epoll, chosen at compile time). */
+#if defined(UA_HAVE_EPOLL)
+static UA_StatusCode registerFD_epoll(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd);
+static UA_StatusCode modifyFD_epoll(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd);
+static void deregisterFD_epoll(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd);
+#else
+static UA_StatusCode registerFD_select(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd);
+static UA_StatusCode modifyFD_select(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd);
+static void deregisterFD_select(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd);
+#endif
+
 UA_EventLoop *
 UA_EventLoop_new_POSIX(const UA_Logger *logger) {
+
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)
         UA_calloc(1, sizeof(UA_EventLoopPOSIX));
     if(!el)
@@ -564,20 +611,23 @@ UA_EventLoop_new_POSIX(const UA_Logger *logger) {
     el->delayedTail = &el->delayedHead1;
     el->delayedHead2 = (UA_DelayedCallback*)0x01; /* sentinel value */
 
-#ifdef UA_ARCHITECTURE_WIN32
-    /* Start the WSA networking subsystem on Windows */
-    WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
-#endif
-
     /* Set the public EventLoop content */
     el->eventLoop.logger = logger;
 
-    el->eventLoop.start = (UA_StatusCode (*)(UA_EventLoop*))UA_EventLoopPOSIX_start;
-    el->eventLoop.stop = (void (*)(UA_EventLoop*))UA_EventLoopPOSIX_stop;
-    el->eventLoop.free = (UA_StatusCode (*)(UA_EventLoop*))UA_EventLoopPOSIX_free;
-    el->eventLoop.run = (UA_StatusCode (*)(UA_EventLoop*, UA_UInt32))UA_EventLoopPOSIX_run;
-    el->eventLoop.cancel = (void (*)(UA_EventLoop*))UA_EventLoopPOSIX_cancel;
+    /* Initialize the clock source to the default */
+    el->clockSource = CLOCK_REALTIME;
+# ifdef CLOCK_MONOTONIC_RAW
+    el->clockSourceMonotonic = CLOCK_MONOTONIC_RAW;
+# else
+    el->clockSourceMonotonic = CLOCK_MONOTONIC;
+# endif
+
+    /* Set the method pointers for the interface */
+    el->eventLoop.start = UA_EventLoopPOSIX_start;
+    el->eventLoop.stop = UA_EventLoopPOSIX_stop;
+    el->eventLoop.free = UA_EventLoopPOSIX_free;
+    el->eventLoop.run = UA_EventLoopPOSIX_run;
+    el->eventLoop.cancel = UA_EventLoopPOSIX_cancel;
 
     el->eventLoop.dateTime_now = UA_EventLoopPOSIX_DateTime_now;
     el->eventLoop.dateTime_nowMonotonic =
@@ -592,15 +642,22 @@ UA_EventLoop_new_POSIX(const UA_Logger *logger) {
     el->eventLoop.addDelayedCallback = UA_EventLoopPOSIX_addDelayedCallback;
     el->eventLoop.removeDelayedCallback = UA_EventLoopPOSIX_removeDelayedCallback;
 
-    el->eventLoop.registerEventSource =
-        (UA_StatusCode (*)(UA_EventLoop*, UA_EventSource*))
-        UA_EventLoopPOSIX_registerEventSource;
-    el->eventLoop.deregisterEventSource =
-        (UA_StatusCode (*)(UA_EventLoop*, UA_EventSource*))
-        UA_EventLoopPOSIX_deregisterEventSource;
+    el->eventLoop.registerEventSource = UA_EventLoopPOSIX_registerEventSource;
+    el->eventLoop.deregisterEventSource = UA_EventLoopPOSIX_deregisterEventSource;
 
     el->eventLoop.lock = UA_EventLoopPOSIX_lock;
     el->eventLoop.unlock = UA_EventLoopPOSIX_unlock;
+
+    /* Select the FD polling backend */
+#if defined(UA_HAVE_EPOLL)
+    el->registerFD = registerFD_epoll;
+    el->modifyFD = modifyFD_epoll;
+    el->deregisterFD = deregisterFD_epoll;
+#else
+    el->registerFD = registerFD_select;
+    el->modifyFD = modifyFD_select;
+    el->deregisterFD = deregisterFD_select;
+#endif
 
     return &el->eventLoop;
 }
@@ -615,10 +672,9 @@ UA_EventLoopPOSIX_allocNetworkBuffer(UA_ConnectionManager *cm,
                                      UA_ByteString *buf,
                                      size_t bufSize) {
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
-    if(pcm->txBuffer.length == 0)
-        return UA_ByteString_allocBuffer(buf, bufSize);
+    /* Reuse the static tx buffer; fall back to allocation for larger messages. */
     if(pcm->txBuffer.length < bufSize)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+        return UA_ByteString_allocBuffer(buf, bufSize);
     *buf = pcm->txBuffer;
     buf->length = bufSize;
     return UA_STATUSCODE_GOOD;
@@ -637,27 +693,19 @@ UA_EventLoopPOSIX_freeNetworkBuffer(UA_ConnectionManager *cm,
 
 UA_StatusCode
 UA_EventLoopPOSIX_allocateStaticBuffers(UA_POSIXConnectionManager *pcm) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_UInt32 rxBufSize = 2u << 16; /* The default is 64kb */
-    const UA_UInt32 *configRxBufSize = (const UA_UInt32 *)
-        UA_KeyValueMap_getScalar(&pcm->cm.eventSource.params,
-                                 UA_QUALIFIEDNAME(0, "recv-bufsize"),
-                                 &UA_TYPES[UA_TYPES_UINT32]);
-    if(configRxBufSize)
-        rxBufSize = *configRxBufSize;
-    if(pcm->rxBuffer.length != rxBufSize) {
-        UA_ByteString_clear(&pcm->rxBuffer);
-        res = UA_ByteString_allocBuffer(&pcm->rxBuffer, rxBufSize);
-    }
+    UA_StatusCode res =
+        UA_EventLoopCommon_allocStaticBuffer(&pcm->cm.eventSource.params,
+                                             UA_QUALIFIEDNAME(0, "recv-bufsize"),
+                                             1u << 16, /* The default is 64 kb */
+                                             &pcm->rxBuffer);
 
-    const UA_UInt32 *txBufSize = (const UA_UInt32 *)
-        UA_KeyValueMap_getScalar(&pcm->cm.eventSource.params,
-                                 UA_QUALIFIEDNAME(0, "send-bufsize"),
-                                 &UA_TYPES[UA_TYPES_UINT32]);
-    if(txBufSize && pcm->txBuffer.length != *txBufSize) {
-        UA_ByteString_clear(&pcm->txBuffer);
-        res |= UA_ByteString_allocBuffer(&pcm->txBuffer, *txBufSize);
-    }
+    /* Default the tx buffer to the rx size so a dedicated static send buffer
+     * always exists. This avoids a malloc/free on every send without reusing
+     * the rx buffer (which may still hold unprocessed received data). */
+    res |= UA_EventLoopCommon_allocStaticBuffer(&pcm->cm.eventSource.params,
+                                                UA_QUALIFIEDNAME(0, "send-bufsize"),
+                                                (UA_UInt32)pcm->rxBuffer.length,
+                                                &pcm->txBuffer);
     return res;
 }
 
@@ -666,7 +714,7 @@ UA_EventLoopPOSIX_allocateStaticBuffers(UA_POSIXConnectionManager *pcm) {
 /******************/
 
 enum ZIP_CMP
-cmpFD(const UA_FD *a, const UA_FD *b) {
+cmpConnectionId(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
@@ -674,15 +722,9 @@ cmpFD(const UA_FD *a, const UA_FD *b) {
 
 UA_StatusCode
 UA_EventLoopPOSIX_setNonBlocking(UA_FD sockfd) {
-#ifndef UA_ARCHITECTURE_WIN32
     int opts = fcntl(sockfd, F_GETFL);
     if(opts < 0 || fcntl(sockfd, F_SETFL, opts | O_NONBLOCK) < 0)
         return UA_STATUSCODE_BADINTERNALERROR;
-#else
-    u_long iMode = 1;
-    if(ioctlsocket(sockfd, FIONBIO, &iMode) != NO_ERROR)
-        return UA_STATUSCODE_BADINTERNALERROR;
-#endif
     return UA_STATUSCODE_GOOD;
 }
 
@@ -700,17 +742,11 @@ UA_EventLoopPOSIX_setNoSigPipe(UA_FD sockfd) {
 UA_StatusCode
 UA_EventLoopPOSIX_setReusable(UA_FD sockfd) {
     int enableReuseVal = 1;
-#ifndef UA_ARCHITECTURE_WIN32
     int res = UA_setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR,
                             (const char*)&enableReuseVal, sizeof(enableReuseVal));
     res |= UA_setsockopt(sockfd, SOL_SOCKET, SO_REUSEPORT,
                             (const char*)&enableReuseVal, sizeof(enableReuseVal));
     return (res == 0) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
-#else
-    int res = UA_setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR,
-                            (const char*)&enableReuseVal, sizeof(enableReuseVal));
-    return (res == 0) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
-#endif
 }
 
 /************************/
@@ -721,20 +757,16 @@ UA_EventLoopPOSIX_setReusable(UA_FD sockfd) {
 static void
 flushSelfPipe(UA_SOCKET s) {
     char buf[128];
-#ifdef UA_ARCHITECTURE_WIN32
-    recv(s, buf, 128, 0);
-#else
-    ssize_t i;
+    int i;
     do {
-        i = read(s, buf, 128);
+        i = UA_recv(s, buf, 128, 0);
     } while(i > 0);
-#endif
 }
 
 #if !defined(UA_HAVE_EPOLL)
 
-UA_StatusCode
-UA_EventLoopPOSIX_registerFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+static UA_StatusCode
+registerFD_select(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     UA_LOCK_ASSERT(&el->elMutex);
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
                  "Registering fd: %u", (unsigned)rfd->fd);
@@ -753,15 +785,15 @@ UA_EventLoopPOSIX_registerFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     return UA_STATUSCODE_GOOD;
 }
 
-UA_StatusCode
-UA_EventLoopPOSIX_modifyFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+static UA_StatusCode
+modifyFD_select(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     /* Do nothing, it is enough if the data was changed in the rfd */
     UA_LOCK_ASSERT(&el->elMutex);
     return UA_STATUSCODE_GOOD;
 }
 
-void
-UA_EventLoopPOSIX_deregisterFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+static void
+deregisterFD_select(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     UA_LOCK_ASSERT(&el->elMutex);
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
                  "Unregistering fd: %u", (unsigned)rfd->fd);
@@ -842,13 +874,8 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
     }
 
     struct timeval tmptv = {
-#ifndef UA_ARCHITECTURE_WIN32
         (time_t)(listenTimeout / UA_DATETIME_SEC),
         (suseconds_t)((listenTimeout % UA_DATETIME_SEC) / UA_DATETIME_USEC)
-#else
-        (long)(listenTimeout / UA_DATETIME_SEC),
-        (long)((listenTimeout % UA_DATETIME_SEC) / UA_DATETIME_USEC)
-#endif
     };
 
     UA_UNLOCK(&el->elMutex);
@@ -879,12 +906,15 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
         /* Event signaled for the fd? */
         short event = 0;
         if(FD_ISSET(rfd->fd, &readset)) {
-            event = UA_FDEVENT_IN;
-        } else if(FD_ISSET(rfd->fd, &writeset)) {
-            event = UA_FDEVENT_OUT;
-        } else if(FD_ISSET(rfd->fd, &errset)) {
+            event |= UA_FDEVENT_IN;
+        }
+        if(FD_ISSET(rfd->fd, &writeset)) {
+            event |= UA_FDEVENT_OUT;
+        }
+        if(!event && FD_ISSET(rfd->fd, &errset)) {
             event = UA_FDEVENT_ERR;
-        } else {
+        }
+        if(!event) {
             continue;
         }
 
@@ -896,7 +926,7 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
         rfd->eventSourceCB(rfd->es, rfd, event);
 
         /* The fd has removed itself */
-        if(i == el->fdsSize || rfd != el->fds[i])
+        if(i >= el->fdsSize || rfd != el->fds[i])
             i--;
     }
     return UA_STATUSCODE_GOOD;
@@ -904,8 +934,8 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
 
 #else /* defined(UA_HAVE_EPOLL) */
 
-UA_StatusCode
-UA_EventLoopPOSIX_registerFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+static UA_StatusCode
+registerFD_epoll(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     struct epoll_event event;
     memset(&event, 0, sizeof(struct epoll_event));
     event.data.ptr = rfd;
@@ -926,8 +956,8 @@ UA_EventLoopPOSIX_registerFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     return UA_STATUSCODE_GOOD;
 }
 
-UA_StatusCode
-UA_EventLoopPOSIX_modifyFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+static UA_StatusCode
+modifyFD_epoll(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     struct epoll_event event;
     memset(&event, 0, sizeof(struct epoll_event));
     event.data.ptr = rfd;
@@ -948,8 +978,8 @@ UA_EventLoopPOSIX_modifyFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     return UA_STATUSCODE_GOOD;
 }
 
-void
-UA_EventLoopPOSIX_deregisterFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+static void
+deregisterFD_epoll(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
     int res = epoll_ctl(el->epollfd, EPOLL_CTL_DEL, rfd->fd, NULL);
     if(res != 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
@@ -1017,15 +1047,14 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
         if(rfd->dc.callback)
             continue;
 
-        /* Get the event */
+        /* Forward both directions so pending input cannot starve writes. */
         short revent = 0;
-        if((epoll_events[i].events & EPOLLIN) == EPOLLIN) {
-            revent = UA_FDEVENT_IN;
-        } else if((epoll_events[i].events & EPOLLOUT) == EPOLLOUT) {
-            revent = UA_FDEVENT_OUT;
-        } else {
+        if(epoll_events[i].events & EPOLLIN)
+            revent |= UA_FDEVENT_IN;
+        if(epoll_events[i].events & EPOLLOUT)
+            revent |= UA_FDEVENT_OUT;
+        if(!revent)
             revent = UA_FDEVENT_ERR;
-        }
 
         /* Call the EventSource callback */
         rfd->eventSourceCB(rfd->es, rfd, revent);
@@ -1035,68 +1064,46 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
 
 #endif /* defined(UA_HAVE_EPOLL) */
 
-#if defined(UA_ARCHITECTURE_WIN32) || defined(__APPLE__)
-int UA_EventLoopPOSIX_pipe(SOCKET fds[2]) {
-    struct sockaddr_in inaddr;
-    memset(&inaddr, 0, sizeof(inaddr));
-    inaddr.sin_family = AF_INET;
-    inaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    inaddr.sin_port = 0;
+/* Thin wrappers dispatching through the backend selected in
+ * UA_EventLoop_new_POSIX / UA_EventLoop_new_GLib. This is what
+ * ConnectionManagers (TCP, UDP, Ethernet, ...) actually call -- they do not
+ * need to know which backend is behind a given EventLoop instance. */
 
-    SOCKET lst = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    bind(lst, (struct sockaddr *)&inaddr, sizeof(inaddr));
-    listen(lst, 1);
-
-    struct sockaddr_storage addr;
-    memset(&addr, 0, sizeof(addr));
-    int len = sizeof(addr);
-    getsockname(lst, (struct sockaddr*)&addr, &len);
-
-    fds[0] = socket(AF_INET, SOCK_STREAM, 0);
-    int err = connect(fds[0], (struct sockaddr*)&addr, len);
-    fds[1] = accept(lst, 0, 0);
-#ifdef UA_ARCHITECTURE_WIN32
-    closesocket(lst);
-#endif
-#ifdef __APPLE__
-    close(lst);
-#endif
-
-    UA_EventLoopPOSIX_setNoSigPipe(fds[0]);
-    UA_EventLoopPOSIX_setReusable(fds[0]);
-    UA_EventLoopPOSIX_setNonBlocking(fds[0]);
-    UA_EventLoopPOSIX_setNoSigPipe(fds[1]);
-    UA_EventLoopPOSIX_setReusable(fds[1]);
-    UA_EventLoopPOSIX_setNonBlocking(fds[1]);
-    return err;
+UA_StatusCode
+UA_EventLoopPOSIX_registerFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+    return el->registerFD(el, rfd);
 }
-#elif defined(__QNX__)
-int UA_EventLoopPOSIX_pipe(int fds[2]) {
-    int err = pipe(fds); 
-    if(err == -1) {
-      return err;
-    }
 
-    err = fcntl(fds[0], F_SETFL, O_NONBLOCK);
-    if(err == -1) {
-      return err;
-    }
-    return err;
+UA_StatusCode
+UA_EventLoopPOSIX_modifyFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+    return el->modifyFD(el, rfd);
 }
-#endif
 
 void
-UA_EventLoopPOSIX_cancel(UA_EventLoopPOSIX *el) {
+UA_EventLoopPOSIX_deregisterFD(UA_EventLoopPOSIX *el, UA_RegisteredFD *rfd) {
+    el->deregisterFD(el, rfd);
+}
+
+int UA_EventLoopPOSIX_pipe(UA_FD fds[2]) {
+    int err = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    if(err != 0)
+        return err;
+    UA_EventLoopPOSIX_setNonBlocking(fds[0]);
+    UA_EventLoopPOSIX_setNonBlocking(fds[1]);
+    UA_EventLoopPOSIX_setNoSigPipe(fds[0]);
+    UA_EventLoopPOSIX_setNoSigPipe(fds[1]);
+    return 0;
+}
+
+void
+UA_EventLoopPOSIX_cancel(UA_EventLoop *public_el) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     /* Nothing to do if the EventLoop is not executing */
     if(!el->executing)
         return;
 
     /* Trigger the self-pipe */
-#ifdef UA_ARCHITECTURE_WIN32
-    int err = send(el->selfpipe[1], ".", 1, 0);
-#else
-    ssize_t err = write(el->selfpipe[1], ".", 1);
-#endif
+    int err = (int)UA_send(el->selfpipe[1], ".", 1, 0);
     if(err <= 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
             UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,

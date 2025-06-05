@@ -8,6 +8,7 @@
 #include <open62541/server_config_default.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/plugin/create_certificate.h>
+#include <stdlib.h>
 
 #include "ua_server_internal.h"
 
@@ -21,6 +22,7 @@
 #endif /* defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) */
 
 UA_Server *server;
+size_t initialTrustSize;
 
 static void setup(void) {
     /* Load certificate and private key */
@@ -33,8 +35,11 @@ static void setup(void) {
     privateKey.data = KEY_DER_DATA;
 
     server = UA_Server_newForUnitTestWithSecurityPolicies(4840, &certificate, &privateKey,
-                                                          NULL, 0, NULL, 0, NULL, 0);
+                                                          &certificate, 1,
+                                                          NULL, 0, NULL, 0);
     ck_assert(server != NULL);
+
+    initialTrustSize = 1;
 }
 
 #if defined(__linux__) || defined(UA_ARCHITECTURE_WIN32)
@@ -67,6 +72,8 @@ static void setup2(void) {
     UA_TrustListDataType_clear(&trustList);
 
     ck_assert(server != NULL);
+
+    initialTrustSize = 0;
 }
 #endif /* defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) */
 
@@ -117,7 +124,7 @@ START_TEST(add_ca_certificate_trustlist) {
     trustedCrls[1].data = INTERMEDIATE_EMPTY_CRL_PEM_DATA;
 
 
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId defaultApplicationGroup = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 
     UA_StatusCode retval =
             UA_Server_addCertificates(server, defaultApplicationGroup, trustedCertificates, 2,
@@ -158,7 +165,7 @@ START_TEST(add_ca_certificate_issuerlist) {
     issuerCrls[1].data = INTERMEDIATE_EMPTY_CRL_PEM_DATA;
 
 
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId defaultApplicationGroup = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 
     UA_StatusCode retval =
             UA_Server_addCertificates(server, defaultApplicationGroup, issuerCertificates, 2,
@@ -171,7 +178,7 @@ START_TEST(add_ca_certificate_issuerlist) {
 
     retval = config->secureChannelPKI.getTrustList(&config->secureChannelPKI, &trustList);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(trustList.trustedCertificatesSize, 0);
+    ck_assert_uint_eq(trustList.trustedCertificatesSize, initialTrustSize);
     ck_assert_uint_eq(trustList.issuerCertificatesSize, 2);
     ck_assert_uint_eq(trustList.trustedCrlsSize, 0);
     ck_assert_uint_eq(trustList.issuerCrlsSize, 2);
@@ -199,7 +206,7 @@ START_TEST(remove_certificate_trustlist) {
     trustedCrls[1].data = INTERMEDIATE_EMPTY_CRL_PEM_DATA;
 
 
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId defaultApplicationGroup = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 
     UA_StatusCode retval =
             UA_Server_addCertificates(server, defaultApplicationGroup, trustedCertificates, 2,
@@ -244,10 +251,11 @@ START_TEST(remove_certificate_issuerlist) {
     issuerCrls[1].data = INTERMEDIATE_EMPTY_CRL_PEM_DATA;
 
 
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId defaultApplicationGroup = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 
     UA_StatusCode retval =
-            UA_Server_addCertificates(server, defaultApplicationGroup, issuerCertificates, 2,
+            UA_Server_addCertificates(server, defaultApplicationGroup,
+                                      issuerCertificates, 2,
                                       issuerCrls, 2, false, false);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
@@ -261,11 +269,44 @@ START_TEST(remove_certificate_issuerlist) {
 
     retval = config->secureChannelPKI.getTrustList(&config->secureChannelPKI, &trustList);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(trustList.trustedCertificatesSize, 0);
+    ck_assert_uint_eq(trustList.trustedCertificatesSize, initialTrustSize);
     ck_assert_uint_eq(trustList.issuerCertificatesSize, 0);
     ck_assert_uint_eq(trustList.trustedCrlsSize, 0);
     ck_assert_uint_eq(trustList.issuerCrlsSize, 0);
 
+    UA_TrustListDataType_clear(&trustList);
+}
+END_TEST
+
+/* A CA certificate does not need an associated CRL to be removable. */
+START_TEST(remove_ca_certificate_without_crl) {
+    UA_NodeId defaultApplicationGroup =
+        UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+
+    /* Add a CA certificate with no CRL */
+    UA_ByteString caCert;
+    caCert.length = ROOT_CERT_DER_LENGTH;
+    caCert.data = ROOT_CERT_DER_DATA;
+
+    UA_StatusCode retval =
+        UA_Server_addCertificates(server, defaultApplicationGroup,
+                                  &caCert, 1, NULL, 0, true, true);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Remove it — must succeed even though there is no CRL */
+    retval = UA_Server_removeCertificates(server, defaultApplicationGroup,
+                                          &caCert, 1, true);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Verify the trust list is back to its initial state */
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_TrustListDataType trustList;
+    UA_TrustListDataType_init(&trustList);
+    trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    retval = config->secureChannelPKI.getTrustList(&config->secureChannelPKI, &trustList);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(trustList.trustedCertificatesSize, initialTrustSize);
+    ck_assert_uint_eq(trustList.trustedCrlsSize, 0);
     UA_TrustListDataType_clear(&trustList);
 }
 END_TEST
@@ -278,7 +319,7 @@ START_TEST(add_application_certificate_trustlist) {
     trustedCertificates[0].length = APPLICATION_CERT_DER_LENGTH;
     trustedCertificates[0].data = APPLICATION_CERT_DER_DATA;
 
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId defaultApplicationGroup = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 
     UA_StatusCode retval =
             UA_Server_addCertificates(server, defaultApplicationGroup, trustedCertificates, 1,
@@ -291,7 +332,7 @@ START_TEST(add_application_certificate_trustlist) {
 
     retval = config->secureChannelPKI.getTrustList(&config->secureChannelPKI, &trustList);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(trustList.trustedCertificatesSize, 1);
+    ck_assert_uint_eq(trustList.trustedCertificatesSize, initialTrustSize + 1);
     ck_assert_uint_eq(trustList.issuerCertificatesSize, 0);
     ck_assert_uint_eq(trustList.trustedCrlsSize, 0);
     ck_assert_uint_eq(trustList.issuerCrlsSize, 0);
@@ -309,6 +350,7 @@ static Suite* testSuite_create_certificate(void) {
     tcase_add_test(tc_cert, add_ca_certificate_issuerlist);
     tcase_add_test(tc_cert, remove_certificate_trustlist);
     tcase_add_test(tc_cert, remove_certificate_issuerlist);
+    tcase_add_test(tc_cert, remove_ca_certificate_without_crl);
     tcase_add_test(tc_cert, add_application_certificate_trustlist);
 #endif /* UA_ENABLE_ENCRYPTION */
     suite_add_tcase(s,tc_cert);
@@ -321,6 +363,7 @@ static Suite* testSuite_create_certificate(void) {
     tcase_add_test(tc_cert_filestore, add_ca_certificate_issuerlist);
     tcase_add_test(tc_cert_filestore, remove_certificate_trustlist);
     tcase_add_test(tc_cert_filestore, remove_certificate_issuerlist);
+    tcase_add_test(tc_cert_filestore, remove_ca_certificate_without_crl);
     tcase_add_test(tc_cert_filestore, add_application_certificate_trustlist);
 #endif /* UA_ENABLE_ENCRYPTION */
     suite_add_tcase(s,tc_cert_filestore);

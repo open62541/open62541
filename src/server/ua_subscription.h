@@ -13,6 +13,7 @@
  *    Copyright 2020 (c) Christian von Arnim, ISW University of Stuttgart (for VDW and umati)
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Andreas Ebner)
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Jan Hermes)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #ifndef UA_SUBSCRIPTION_H_
@@ -24,6 +25,7 @@
 
 #include "ua_session.h"
 #include "../util/ua_util_internal.h"
+#include "ziptree.h"
 
 _UA_BEGIN_DECLS
 
@@ -80,7 +82,7 @@ UA_Notification * UA_Notification_new(void);
  *
  * There are two ways Notifications can be put into the global queue of the
  * Subscription: They are added because the MonitoringMode of the MonitoredItem
- * is "reporting". Or the MonitoringMode is "sampling" and a link is trigered
+ * is "reporting". Or the MonitoringMode is "sampling" and a link is triggered
  * that puts the last Notification into the global queue. */
 void UA_Notification_enqueueAndTrigger(UA_Server *server,
                                        UA_Notification *n);
@@ -101,31 +103,29 @@ typedef TAILQ_HEAD(NotificationMessageQueue, UA_NotificationMessageEntry)
 /* MonitoredItem */
 /*****************/
 
-/* The type of sampling for MonitoredItems depends on the sampling interval.
- *
- * >0: Cyclic callback
- * =0: Attached to the node. Sampling is triggered after every "write".
- * <0: Attached to the subscription. Triggered just before every "publish". */
+/* Maximum number of outstanding async reads per MonitoredItem.
+ * This protects against unbounded memory usage. */
+#define UA_MONITOREDITEM_ASYNC_MAX 8
+
+/* Lifecycle state and sampling backend of a MonitoredItem. */
 typedef enum {
-    UA_MONITOREDITEMSAMPLINGTYPE_NONE = 0,
+    UA_MONITOREDITEMSAMPLINGTYPE_DELETED = 0, /* Not registered in the server */
+    UA_MONITOREDITEMSAMPLINGTYPE_NONE,        /* Registered but not sampling */
     UA_MONITOREDITEMSAMPLINGTYPE_CYCLIC, /* Cyclic callback */
-    UA_MONITOREDITEMSAMPLINGTYPE_EVENT,  /* Attached to the node. Can be a "write
-                                          * event" for DataChange MonitoredItems
-                                          * with a zero sampling interval .*/
-    UA_MONITOREDITEMSAMPLINGTYPE_PUBLISH /* Attached to the subscription */
+    UA_MONITOREDITEMSAMPLINGTYPE_EVENT,  /* Triggered by an event or write */
+    UA_MONITOREDITEMSAMPLINGTYPE_PUBLISH /* Sampled before publishing */
 } UA_MonitoredItemSamplingType;
 
 struct UA_MonitoredItem {
     UA_DelayedCallback delayedFreePointers;
-    LIST_ENTRY(UA_MonitoredItem) listEntry; /* Linked list in the Subscription */
-    UA_Subscription *subscription;          /* Always non-NULL */
+    ZIP_ENTRY(UA_MonitoredItem) idTreeEntry; /* Index by Id */
+    UA_Subscription *subscription; /* NULL after logical deletion */
     UA_UInt32 monitoredItemId;
 
     /* Status and Settings */
     UA_ReadValueId itemToMonitor;
     UA_MonitoringMode monitoringMode;
     UA_TimestampsToReturn timestampsToReturn;
-    UA_Boolean registered;       /* Registered in the server / Subscription */
     UA_DateTime triggeredUntil;  /* If the MonitoringMode is SAMPLING,
                                   * triggering the MonitoredItem puts the latest
                                   * Notification into the publishing queue (of
@@ -150,13 +150,20 @@ struct UA_MonitoredItem {
 
     /* Sampling */
     UA_MonitoredItemSamplingType samplingType;
+    UA_MonitoredItem *nodeListNext; /* Attached to the monitored Node. Items
+                                     * with samplingInterval == 0 form the
+                                     * prefix of the list. */
     union {
         UA_UInt64 callbackId;
-        UA_MonitoredItem *nodeListNext; /* Event-Based: Attached to Node */
         LIST_ENTRY(UA_MonitoredItem) subscriptionSampling; /* Linked to publish
                                                             * interval */
     } sampling;
     UA_DataValue lastValue;
+    UA_Boolean semanticsChangedPending; /* Add the SemanticsChanged bit to the
+                                         * next DataChange notification */
+    /* Retains the item through read dispatch and result processing. Creation
+     * and deletion also hold a reference while notifying the application. */
+    UA_UInt32 outstandingAsyncReads;
 
     /* Triggering Links */
     size_t triggeringLinksSize;
@@ -170,11 +177,40 @@ struct UA_MonitoredItem {
                             * the queue size */
 };
 
-void UA_MonitoredItem_init(UA_MonitoredItem *mon);
-void UA_MonitoredItem_delete(UA_Server *server, UA_MonitoredItem *mon);
-void UA_MonitoredItem_removeOverflowInfoBits(UA_MonitoredItem *mon);
-void UA_Server_registerMonitoredItem(UA_Server *server, UA_MonitoredItem *mon);
+static UA_INLINE UA_Boolean
+UA_MonitoredItem_isDeleting(const UA_MonitoredItem *mon) {
+    return mon->delayedFreePointers.callback != NULL;
+}
 
+/* Mark the Value MonitoredItems on the affected node so their next
+ * notification carries the SemanticsChanged StatusCode bit. */
+void
+markSemanticsChanged(UA_Server *server, const UA_NodeId *affected);
+
+void UA_MonitoredItem_init(UA_MonitoredItem *mon);
+void UA_MonitoredItem_delete(UA_Server *server, UA_MonitoredItem *mon, UA_Boolean notify);
+void UA_MonitoredItem_release(UA_Server *server, UA_MonitoredItem *mon);
+void UA_MonitoredItem_removeOverflowInfoBits(UA_MonitoredItem *mon);
+void UA_MonitoredItem_register(UA_Server *server, UA_MonitoredItem *mon);
+
+void
+notifyMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
+                    UA_ApplicationNotificationType type);
+
+typedef ZIP_HEAD(UA_MonitoredItemIdTree, UA_MonitoredItem) UA_MonitoredItemIdTree;
+
+static enum ZIP_CMP
+UA_MonitoredItemIdTree_cmp(const UA_UInt32 *a,
+                           const UA_UInt32 *b) {
+    if(*a < *b)
+        return ZIP_CMP_LESS;
+    if(*a > *b)
+        return ZIP_CMP_MORE;
+    return ZIP_CMP_EQ;
+}
+
+ZIP_FUNCTIONS(UA_MonitoredItemIdTree, UA_MonitoredItem, idTreeEntry,
+              UA_UInt32, monitoredItemId, UA_MonitoredItemIdTree_cmp)
 /* Register sampling. Either by adding a repeated callback or by adding the
  * MonitoredItem to a linked list in the node. */
 UA_StatusCode
@@ -203,6 +239,11 @@ UA_StatusCode
 UA_MonitoredItem_addLink(UA_Subscription *sub, UA_MonitoredItem *mon,
                          UA_UInt32 linkId);
 
+/* Remove the links to MonitoredItems that no longer exist. A link goes away
+ * with the triggered MonitoredItem (Part 4, 5.13.1.6). */
+void
+UA_MonitoredItem_pruneLinks(UA_Subscription *sub, UA_MonitoredItem *mon);
+
 UA_StatusCode
 UA_MonitoredItem_createDataChangeNotification(UA_Server *server, UA_MonitoredItem *mon,
                                               const UA_DataValue *value);
@@ -224,7 +265,7 @@ typedef enum {
 } UA_SubscriptionState;
 
 /* Subscriptions are managed in a server-wide linked list. If they are attached
- * to a Session, then they are additionaly in the per-Session linked-list. A
+ * to a Session, then they are additionally in the per-Session linked-list. A
  * subscription is always generated for a Session. But the CloseSession Service
  * may keep Subscriptions intact beyond the Session lifetime. They can then be
  * re-bound to a new Session with the TransferSubscription Service. */
@@ -237,6 +278,15 @@ struct UA_Subscription {
     UA_Session *session; /* May be NULL if no session is attached. */
     UA_UInt32 subscriptionId;
 
+    /* Identity of the Session the Subscription was detached from (CloseSession
+     * with DeleteSubscriptions=false, Session timeout). A detached Subscription
+     * can only be transferred to a Session with the same identity. */
+    UA_Boolean ownerKnown;
+    UA_Boolean ownerSecure; /* SecureChannel with SecurityMode other than None */
+    UA_UserTokenType ownerTokenType;
+    UA_String ownerUserId;
+    UA_String ownerApplicationUri;
+
     /* Settings */
     UA_UInt32 lifeTimeCount;
     UA_UInt32 maxKeepAliveCount;
@@ -247,6 +297,9 @@ struct UA_Subscription {
     /* Runtime information */
     UA_SubscriptionState state;
     UA_Boolean late;
+    UA_Boolean wasTransferred; /* Set to true when this subscription was
+                                * transferred to another session. Used to
+                                * prevent incorrect diagnostic counter updates. */
     UA_StatusCode statusChange; /* If set, a notification is generated and the
                                  * Subscription is deleted within
                                  * UA_Subscription_publish. */
@@ -263,7 +316,7 @@ struct UA_Subscription {
 
     /* MonitoredItems */
     UA_UInt32 lastMonitoredItemId; /* increase the identifiers */
-    LIST_HEAD(, UA_MonitoredItem) monitoredItems;
+    UA_MonitoredItemIdTree monitoredItemsById;
     UA_UInt32 monitoredItemsSize;
 
     /* MonitoredItems that are sampled in every publish callback (with the
@@ -300,21 +353,29 @@ struct UA_Subscription {
     UA_UInt32 latePublishRequestCount;
     UA_UInt32 discardedMessageCount;
     UA_UInt32 monitoringQueueOverflowCount;
-    UA_UInt32 eventQueueOverFlowCount;
+    UA_UInt32 eventQueueOverflowCount;
 #endif
 };
 
 UA_Subscription * UA_Subscription_new(void);
 
 void
-UA_Subscription_delete(UA_Server *server, UA_Subscription *sub);
+UA_Subscription_delete(UA_Server *server, UA_Subscription *sub, UA_Boolean notify);
 
 UA_StatusCode
 Subscription_setState(UA_Server *server, UA_Subscription *sub,
                       UA_SubscriptionState state);
 
+/* Add the publish timer of the Subscription, or change it to the current
+ * publishing interval. The next publishing cycle ends one interval from now. */
+UA_StatusCode
+Subscription_setPublishTimer(UA_Server *server, UA_Subscription *sub);
+
 void
 Subscription_resetLifetime(UA_Subscription *sub);
+
+UA_Subscription *
+getSubscriptionById(UA_Server *server, UA_UInt32 subscriptionId);
 
 UA_MonitoredItem *
 UA_Subscription_getMonitoredItem(UA_Subscription *sub,
@@ -324,7 +385,8 @@ void
 UA_Subscription_publish(UA_Server *server, UA_Subscription *sub);
 
 void
-UA_Subscription_localPublish(UA_Server *server, UA_Subscription *sub);
+UA_Subscription_localPublish(void *application /* UA_Server */,
+                             void *context /* UA_Subscription */);
 
 void
 UA_Subscription_resendData(UA_Server *server, UA_Subscription *sub);
@@ -335,6 +397,10 @@ UA_Subscription_removeRetransmissionMessage(UA_Subscription *sub,
 
 void
 UA_Session_ensurePublishQueueSpace(UA_Server *server, UA_Session *session);
+
+void
+notifySubscription(UA_Server *server, UA_Subscription *sub,
+                   UA_ApplicationNotificationType type);
 
 /* Forward declaration for A&C used in ua_server_internal.h" */
 struct UA_ConditionSource;
@@ -347,12 +413,10 @@ typedef struct UA_ConditionSource UA_ConditionSource;
 #define UA_EVENTFILTER_MAXOPERANDS 64 /* Max operands per operator */
 #define UA_EVENTFILTER_MAXSELECT   64 /* Max select clauses */
 
+/* Validate a complete event filter. filterResult may be NULL. */
 UA_StatusCode
-UA_MonitoredItem_addEvent(UA_Server *server, UA_MonitoredItem *mon,
-                          const UA_NodeId *event);
-
-UA_StatusCode
-generateEventId(UA_ByteString *generatedId);
+UA_EventFilterValidation(UA_Server *server, const UA_EventFilter *eventFilter,
+                         UA_ExtensionObject *filterResult);
 
 /* Static validation when the filter is registered */
 UA_StatusCode
@@ -365,24 +429,73 @@ UA_ContentFilterElementValidation(UA_Server *server, size_t operatorIndex,
                                   size_t operatorsCount,
                                   const UA_ContentFilterElement *ef);
 
+/* If the sessionId, subscriptionId or monitoredItemId are non-NULL, they are
+ * used to filter the subscriptions and monitoreditems that emit the event. */
+UA_StatusCode
+createEvent(UA_Server *server, const UA_EventDescription *ed,
+            UA_ByteString *outEventId);
+
+typedef struct {
+    UA_Server *server;
+    UA_Session *session; /* may be NULL if no session is attached. */
+    UA_EventDescription ed; /* shallow copy */
+    UA_EventFilter filter;  /* shallow copy */
+
+    /* Don't reread or regenerate values that have already been gotten during
+     * the same filter evaluation */
+    UA_KeyValueMap fieldCache;
+
+    /* Generated / cached EventId */
+    UA_ByteString eventId;
+    UA_Byte eventIdBuf[16];
+
+    /* <-- Variables used only by evaluateWhereClause --> */
+
+    UA_Variant operatorResults[UA_EVENTFILTER_MAXELEMENTS];
+
+    /* The operand stack contains temporary variants. Cleaned up after the
+     * evaluation of each operator. */
+    size_t top;
+    UA_Variant operandStack[UA_EVENTFILTER_MAXOPERANDS];
+} UA_FilterEvalContext;
+
+/* The _reset method resets the filter between evaluations for different
+ * MonitoredItems. The EventId is reset *only* if eventId.data != eventIdBuf.
+ * This does not lead to memleaks and ensures we do not regenerate random
+ * EventIds for the same event on different MonitoredItems. */
+void UA_FilterEvalContext_init(UA_FilterEvalContext *ctx);
+void UA_FilterEvalContext_reset(UA_FilterEvalContext *ctx);
+
+UA_StatusCode
+resolveSAO(UA_FilterEvalContext *ctx, const UA_SimpleAttributeOperand *sao,
+           UA_Variant *out);
+
+/* Retrieve or generate the unique EventId and cache it. Takes the EventId from
+ * the EventDescription if explicitly set by the user. If successful,
+ * ctx->eventId contains the cached EventId */
+UA_StatusCode cacheEventId(UA_FilterEvalContext *ctx);
+
 /* Evaluate content filter, exported only for unit testing */
 UA_StatusCode
-evaluateWhereClause(UA_Server *server, UA_Session *session, const UA_NodeId *eventNode,
-                    const UA_ContentFilter *contentFilter,
-                    UA_ContentFilterResult *contentFilterResult);
+evaluateWhereClause(UA_FilterEvalContext *ctx);
 
-#endif
+/* Applies the select clause and resolves the result fields */
+UA_StatusCode
+evaluateSelectClause(UA_FilterEvalContext *ctx, UA_EventFieldList *efl);
+
+#endif /* UA_ENABLE_SUBSCRIPTIONS_EVENTS */
 
 /***********/
 /* Helpers */
 /***********/
 
 /* Setting an integer value within bounds */
-#define UA_BOUNDEDVALUE_SETWBOUNDS(BOUNDS, SRC, DST) { \
+#define UA_BOUNDEDVALUE_SETWBOUNDS(BOUNDS, SRC, DST)   \
+    do { \
         if(SRC > BOUNDS.max) DST = BOUNDS.max;         \
         else if(SRC < BOUNDS.min) DST = BOUNDS.min;    \
         else DST = SRC;                                \
-    }
+    } while (0)
 
 /* Logging
  * See a description of the tricks used in ua_session.h */

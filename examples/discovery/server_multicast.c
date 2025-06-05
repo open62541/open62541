@@ -2,6 +2,7 @@
  * See http://creativecommons.org/publicdomain/zero/1.0/ for more information.
  *
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright (c) 2025 Construction Future Lab gGmbH (Author: Jianbin Liu)
  */
 
 /*
@@ -13,6 +14,7 @@
 
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
+#include <open62541/driver/mdns.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
@@ -22,45 +24,91 @@
 #include <stdio.h>
 #include <errno.h>
 
-const UA_ByteString UA_SECURITY_POLICY_BASIC128_URI =
+static const UA_ByteString UA_SECURITY_POLICY_BASIC128_URI =
     {56, (UA_Byte *)"http://opcfoundation.org/UA/SecurityPolicy#Basic128Rsa15"};
 
-UA_Boolean running = true;
+static volatile UA_Boolean running = true;
 
 static void stopHandler(int sign) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER, "received ctrl-c");
+    (void)sign;
     running = false;
 }
 
-char *discovery_url = NULL;
+static UA_StatusCode
+addMdnsDiscoveryDriver(UA_Server *server) {
+    UA_Boolean enabled = true;
+    UA_UInt32 queryInterval = 30;
+    UA_KeyValuePair params[5];
+    params[0].key = UA_QUALIFIEDNAME(0, "listen");
+    UA_Variant_setScalar(&params[0].value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    params[1].key = UA_QUALIFIEDNAME(0, "announce");
+    UA_Variant_setScalar(&params[1].value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    params[2].key = UA_QUALIFIEDNAME(0, "query-presence");
+    UA_Variant_setScalar(&params[2].value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    params[3].key = UA_QUALIFIEDNAME(0, "query-details");
+    UA_Variant_setScalar(&params[3].value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    params[4].key = UA_QUALIFIEDNAME(0, "query-interval");
+    UA_Variant_setScalar(&params[4].value, &queryInterval,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_KeyValueMap paramsMap = {5, params};
+
+#ifdef UA_ENABLE_DRIVER_MDNS_AVAHI
+    UA_MdnsDriver *mdns = UA_MdnsDriver_Avahi(paramsMap);
+#else
+    UA_MdnsDriver *mdns = UA_MdnsDriver_Mdnsd(paramsMap);
+#endif
+    if(!mdns)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode res = UA_Server_addDriver(server, &mdns->drv);
+    if(res != UA_STATUSCODE_GOOD)
+        mdns->drv.free(&mdns->drv);
+    return res;
+}
+
+static char *discovery_url = NULL;
 
 static void
-serverOnNetworkCallback(const UA_ServerOnNetwork *serverOnNetwork, UA_Boolean isServerAnnounce,
-                        UA_Boolean isTxtReceived, void *data) {
+findDiscoveryUrlOnNetwork(void) {
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig_setDefault(UA_Client_getConfig(client));
 
-    if(discovery_url != NULL || !isServerAnnounce) {
+    UA_ServerOnNetwork *servers = NULL;
+    size_t serversSize = 0;
+    UA_StatusCode res =
+        UA_Client_findServersOnNetwork(client, "opc.tcp://localhost:4841",
+                                       0, 0, 0, NULL,
+                                       &serversSize, &servers);
+    if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_DEBUG(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
-                     "serverOnNetworkCallback called, but discovery URL "
-                     "already initialized or is not announcing. Ignoring.");
-        return; // we already have everything we need or we only want server announces
+                     "FindServersOnNetwork failed with %s",
+                     UA_StatusCode_name(res));
+        UA_Client_delete(client);
+        return;
     }
 
-    if(!isTxtReceived)
-        return; // we wait until the corresponding TXT record is announced.
-                // Problem: how to handle if a Server does not announce the
-                // optional TXT?
+    for(size_t i = 0; i < serversSize; i++) {
+        UA_ServerOnNetwork *serverOnNetwork = &servers[i];
+        if(serverOnNetwork->discoveryUrl.length == 0)
+            continue;
 
-    // here you can filter for a specific LDS server, e.g. call FindServers on
-    // the serverOnNetwork to make sure you are registering with the correct
-    // LDS. We will ignore this for now
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER, "Another server announced itself on %.*s",
-                (int)serverOnNetwork->discoveryUrl.length, serverOnNetwork->discoveryUrl.data);
+        UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
+                    "Another server announced itself on %.*s",
+                    (int)serverOnNetwork->discoveryUrl.length,
+                    serverOnNetwork->discoveryUrl.data);
 
-    if(discovery_url != NULL)
-        UA_free(discovery_url);
-    discovery_url = (char*)UA_malloc(serverOnNetwork->discoveryUrl.length + 1);
-    memcpy(discovery_url, serverOnNetwork->discoveryUrl.data, serverOnNetwork->discoveryUrl.length);
-    discovery_url[serverOnNetwork->discoveryUrl.length] = 0;
+        discovery_url = (char*)
+            UA_malloc(serverOnNetwork->discoveryUrl.length + 1);
+        if(discovery_url) {
+            memcpy(discovery_url, serverOnNetwork->discoveryUrl.data,
+                   serverOnNetwork->discoveryUrl.length);
+            discovery_url[serverOnNetwork->discoveryUrl.length] = 0;
+        }
+        break;
+    }
+
+    UA_Array_delete(servers, serversSize, &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
+    UA_Client_delete(client);
 }
 
 /*
@@ -180,7 +228,7 @@ getRegisterClient(UA_ClientConfig *cc, UA_EndpointDescription *endpointRegister,
                 "Using LDS endpoint with security SignAndEncrypt");
 
     if(argc < 3) {
-        UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+        UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                      "The Certificate and key is missing."
                          "The required arguments are "
                          "<client-certificate.der> <client-private-key.der> "
@@ -235,34 +283,22 @@ int main(int argc, char **argv) {
     config->applicationDescription.applicationUri =
         UA_String_fromChars("urn:open62541.example.server_multicast");
 
-    // Enable the mDNS announce and response functionality
-    config->mdnsEnabled = true;
+    /* Enable the local ServerOnNetwork table used by FindServersOnNetwork.
+     * The mDNS discovery driver fills this table with announced servers. */
+    config->serversOnNetworkEnabled = true;
 
-    config->mdnsConfig.mdnsServerName = UA_String_fromChars("Sample-Multicast-Server");
-
-#ifdef UA_ENABLE_DISCOVERY_MULTICAST_MDNSD
-    //setting custom outbound interface for libmdnsd
-    config->mdnsInterfaceIP = UA_String_fromChars("0.0.0.0");
-#endif
-
-    // See http://www.opcfoundation.org/UA/schemas/1.03/ServerCapabilities.csv
-    // For a LDS server, you should only indicate the LDS capability.
-    // If this instance is an LDS and at the same time a normal OPC UA server, you also have to indicate
-    // the additional capabilities.
-    // NOTE: UaExpert does not show LDS-only servers in the list.
-    // See also: https://forum.unified-automation.com/topic1987.html
-
-    config->mdnsConfig.serverCapabilitiesSize = 1;
-    UA_String *caps = (UA_String *) UA_Array_new(1, &UA_TYPES[UA_TYPES_STRING]);
-    caps[0] = UA_String_fromChars("LDS");
-    config->mdnsConfig.serverCapabilities = caps;
+    UA_StatusCode retval = addMdnsDiscoveryDriver(server);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
+                     "Could not add the mDNS discovery driver. StatusCode %s",
+                     UA_StatusCode_name(retval));
+        UA_Server_delete(server);
+        UA_free(discovery_url);
+        return EXIT_FAILURE;
+    }
 
     // Start the server and call iterate to wait for the multicast discovery of the LDS
-    UA_StatusCode retval = UA_Server_run_startup(server);
-
-    // callback which is called when a new server is detected through mDNS
-    // needs to be set after UA_Server_run_startup or UA_Server_run
-    UA_Server_setServerOnNetworkCallback(server, serverOnNetworkCallback, NULL);
+    retval = UA_Server_run_startup(server);
 
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
@@ -274,8 +310,10 @@ int main(int argc, char **argv) {
     }
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
                 "Server started. Waiting for announce of LDS Server.");
-    while (running && discovery_url == NULL)
+    while(running && discovery_url == NULL) {
         UA_Server_run_iterate(server, true);
+        findDiscoveryUrlOnNetwork();
+    }
     if(!running) {
         UA_Server_run_shutdown(server);
         UA_Server_delete(server);
@@ -286,7 +324,7 @@ int main(int argc, char **argv) {
 
     /* Check if the server supports sign and encrypt. OPC Foundation LDS
      * requires an encrypted session for RegisterServer call, our server
-     * currently uses encrpytion optionally */
+     * currently uses encryption optionally */
     UA_EndpointDescription *endpointRegister = getRegisterEndpointFromServer(discovery_url);
     UA_free(discovery_url);
     if(endpointRegister == NULL || endpointRegister->securityMode == UA_MESSAGESECURITYMODE_INVALID) {
@@ -301,7 +339,7 @@ int main(int argc, char **argv) {
     memset(&cc, 0, sizeof(UA_ClientConfig));
     retval = getRegisterClient(&cc, endpointRegister, argc, argv);
     if(retval != UA_STATUSCODE_GOOD) {
-        UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+        UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                      "Could not create the client for remote registering");
         UA_ClientConfig_clear(&cc);
         UA_Server_run_shutdown(server);
@@ -325,8 +363,6 @@ int main(int argc, char **argv) {
     while(running)
         UA_Server_run_iterate(server, true);
 
-    UA_Server_run_shutdown(server);
-
     /* Deregister the server from the discovery server */
     memset(&cc, 0, sizeof(UA_ClientConfig));
     retval = getRegisterClient(&cc, endpointRegister, argc, argv);
@@ -335,7 +371,9 @@ int main(int argc, char **argv) {
         UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
                      "Could not unregister server from discovery server. "
                      "StatusCode %s", UA_StatusCode_name(retval));
+    UA_ClientConfig_clear(&cc);
 
+    UA_Server_run_shutdown(server);
     UA_Server_delete(server);
     UA_EndpointDescription_delete(endpointRegister);
     return retval == UA_STATUSCODE_GOOD ? EXIT_SUCCESS : EXIT_FAILURE;

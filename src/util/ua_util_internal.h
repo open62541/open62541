@@ -10,6 +10,8 @@
  *    Copyright 2015-2016 (c) Oleksiy Vasylyev
  *    Copyright 2017 (c) Stefan Profanter, fortiss GmbH
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Jan Hermes)
+ *    Copyright 2025 (c) Siemens AG (Author: Tin Raic)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_UTIL_H_
@@ -20,12 +22,21 @@
 #include <open62541/util.h>
 #include <open62541/statuscodes.h>
 
-#include "../ua_types_encoding_binary.h"
+#include <open62541/plugin/log.h>
+#include <open62541/plugin/securitypolicy.h>
+
+#include "../ua_securechannel.h"
 
 _UA_BEGIN_DECLS
 
 /* Macro-Expand for MSVC workarounds */
 #define UA_MACRO_EXPAND(x) x
+
+/* Often-used macro to get the beginning of the parent data structure */
+#ifndef container_of
+# define container_of(ptr, type, member) \
+    (type *)((uintptr_t)ptr - offsetof(type,member))
+#endif
 
 /* Try if the type of the value can be adjusted "in situ" to the target type.
  * That can be done, for example, to map between int32 and an enum.
@@ -55,7 +66,7 @@ lookupRefType(UA_Server *server, UA_QualifiedName *qn, UA_NodeId *outRefTypeId);
 
 /* Returns the canonical BrowseName of the ReferenceType or the encoded
  * NodeId. The outBN is assumed to be pre-allocated with a buffer. This fails if
- * the NodeId contains an '>' character, which makes the parsing ambigous. */
+ * the NodeId contains an '>' character, which makes the parsing ambiguous. */
 UA_StatusCode
 getRefTypeBrowseName(const UA_NodeId *refTypeId, UA_String *outBN);
 
@@ -74,7 +85,7 @@ isReservedAnd(u8 c) {
 }
 
 static UA_INLINE UA_Boolean
-isReservedExtended(u8 c) {
+isReservedAndExtended(u8 c) {
     return (isReservedAnd(c) || c == ',' || c == '(' || c == ')' ||
             c == '[' || c == ']' || c <= ' ' || c == 127);
 }
@@ -86,10 +97,9 @@ isReservedPercent(u8 c) {
 
 static UA_INLINE UA_Boolean
 isReservedPercentExtended(u8 c) {
-    return (isReservedPercent(c) || c == '#' || c == '[' ||
-            c == ']' || c == '&' || c == '(' || c == ')' ||
-            c == ',' || c == '<' || c == '>' || c == '`' ||
-            c == '/' || c == '\\' || c == '"' || c == '\'' );
+    return (isReservedPercent(c) || c == ':' || c == '#' || c == '[' || c == ']' ||
+            c == '&' || c == '(' || c == ')' || c == ',' || c == '<' || c == '>' ||
+            c == '`' || c == '/' || c == '\\' || c == '"' || c == '\'' );
 }
 
 /* Unescape string. The copyEscape boolean indicates whether a copy of the
@@ -123,11 +133,20 @@ UA_StatusCode
 nodeId_printEscape(const UA_NodeId *id, UA_String *output,
                    const UA_NamespaceMapping *nsMapping, UA_Escaping idEsc);
 
+#ifdef UA_TYPES_SIMPLEATTRIBUTEOPERAND
 UA_StatusCode
-decodeDateTime(const UA_ByteString s, UA_DateTime *dst);
+sao_parseWithDefaultNsIdx(UA_SimpleAttributeOperand *sao,
+                          const UA_String str, UA_UInt16 defaultNsIndex);
+#endif
 
 UA_StatusCode
 encodeDateTime(const UA_DateTime dt, UA_String *output);
+
+/***************/
+/* Log Helpers */
+/***************/
+
+extern char * securityModeNames[4];
 
 /**
  * Error checking macros
@@ -256,7 +275,7 @@ isTrue(uint8_t expr) {
 #endif
 
 void
-UA_cleanupDataTypeWithCustom(const UA_DataTypeArray *customTypes);
+UA_cleanupDataTypeWithCustom(UA_DataTypeArray *customTypes);
 
 /* Get the number of optional fields contained in an structure type */
 size_t UA_EXPORT
@@ -264,8 +283,7 @@ getCountOfOptionalFields(const UA_DataType *type);
 
 /* Dump packet for debugging / fuzzing */
 #ifdef UA_DEBUG_DUMP_PKGS
-void UA_EXPORT
-UA_dump_hex_pkg(UA_Byte* buffer, size_t bufferLen);
+void UA_dump_hex_pkg(UA_Byte* buffer, size_t bufferLen);
 #endif
 
 /* Get pointer to leaf certificate of a specified valid chain of DER encoded
@@ -277,13 +295,9 @@ typedef union {
     UA_RequestHeader requestHeader;
     UA_FindServersRequest findServersRequest;
     UA_GetEndpointsRequest getEndpointsRequest;
-#ifdef UA_ENABLE_DISCOVERY
-# ifdef UA_ENABLE_DISCOVERY_MULTICAST
     UA_FindServersOnNetworkRequest findServersOnNetworkRequest;
-# endif
     UA_RegisterServerRequest registerServerRequest;
     UA_RegisterServer2Request registerServer2Request;
-#endif
     UA_OpenSecureChannelRequest openSecureChannelRequest;
     UA_CreateSessionRequest createSessionRequest;
     UA_ActivateSessionRequest activateSessionRequest;
@@ -303,9 +317,7 @@ typedef union {
     UA_HistoryReadRequest historyReadRequest;
     UA_HistoryUpdateRequest historyUpdateRequest;
 #endif
-#ifdef UA_ENABLE_METHODCALLS
     UA_CallRequest callRequest;
-#endif
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     UA_CreateMonitoredItemsRequest createMonitoredItemsRequest;
     UA_DeleteMonitoredItemsRequest deleteMonitoredItemsRequest;
@@ -324,13 +336,9 @@ typedef union {
     UA_ResponseHeader responseHeader;
     UA_FindServersResponse findServersResponse;
     UA_GetEndpointsResponse getEndpointsResponse;
-#ifdef UA_ENABLE_DISCOVERY
-# ifdef UA_ENABLE_DISCOVERY_MULTICAST
     UA_FindServersOnNetworkResponse findServersOnNetworkResponse;
-# endif
     UA_RegisterServerResponse registerServerResponse;
     UA_RegisterServer2Response registerServer2Response;
-#endif
     UA_OpenSecureChannelResponse openSecureChannelResponse;
     UA_CreateSessionResponse createSessionResponse;
     UA_ActivateSessionResponse activateSessionResponse;
@@ -350,9 +358,7 @@ typedef union {
     UA_HistoryReadResponse historyReadResponse;
     UA_HistoryUpdateResponse historyUpdateResponse;
 #endif
-#ifdef UA_ENABLE_METHODCALLS
     UA_CallResponse callResponse;
-#endif
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     UA_CreateMonitoredItemsResponse createMonitoredItemsResponse;
     UA_DeleteMonitoredItemsResponse deleteMonitoredItemsResponse;
@@ -369,8 +375,13 @@ typedef union {
 
 /* Do not expose UA_String_equal_ignorecase to public API as it currently only handles
  * ASCII strings, and not UTF8! */
-UA_Boolean UA_EXPORT
+UA_Boolean
 UA_String_equal_ignorecase(const UA_String *s1, const UA_String *s2);
+
+/* Make a deep copy of val and clear+replace orig.
+ * orig is not touched when the deep copy fails. */
+UA_StatusCode
+UA_replace(void *orig, const void *val, const UA_DataType *type);
 
 /********************/
 /* Encoding Helpers */
@@ -378,6 +389,12 @@ UA_String_equal_ignorecase(const UA_String *s1, const UA_String *s2);
 
 /* out must be a buffer with at least 36 elements, the length of every guid */
 void UA_Guid_to_hex(const UA_Guid *guid, u8* out, UA_Boolean lower);
+
+/* A Guid drawn from a stronger random source than UA_Guid_random(), for
+ * identifiers that must not repeat across separate server processes (e.g.
+ * the Session authenticationToken). See UA_random_secureBytes() in
+ * ua_util.c for the source used. */
+UA_Guid UA_Guid_secureRandom(void);
 
 #define UA_ENCODING_HELPERS(TYPE, UPCASE_TYPE)                          \
     static UA_INLINE size_t                                             \
@@ -420,6 +437,39 @@ UA_ENCODING_HELPERS(ExtensionObject, EXTENSIONOBJECT)
 UA_ENCODING_HELPERS(DataValue, DATAVALUE)
 UA_ENCODING_HELPERS(Variant, VARIANT)
 UA_ENCODING_HELPERS(DiagnosticInfo, DIAGNOSTICINFO)
+
+/****************************/
+/* Legacy Secret Encryption */
+/****************************/
+
+UA_StatusCode
+encryptSecretLegacy(const UA_SecurityPolicy *sp, void *spContext,
+                    const UA_ByteString serverSessionNonce,
+                    UA_ByteString *tokenData);
+
+UA_StatusCode
+decryptSecretLegacy(const UA_SecurityPolicy *sp, void *spContext,
+                    const UA_ByteString serverSessionNonce,
+                    UA_ByteString *tokenData);
+
+/******************/
+/* ECC Encryption */
+/******************/
+
+UA_StatusCode
+encryptUserIdentityTokenEcc(UA_Logger *logger, UA_SecureChannel *channel,
+                            const UA_SecurityPolicy *sp, void *spContext,
+                            UA_ByteString *tokenData,
+                            const UA_ByteString serverSessionNonce,
+                            const UA_ByteString serverEphemeralPubKey);
+
+/* If the EccEncryptedSecret does not define a certificate, check if the
+ * SecureChannel uses the same SecurityPolicy and reuse its context. */
+UA_StatusCode
+decryptUserTokenEcc(UA_Logger *logger, UA_SecureChannel *channel,
+                    const UA_SecurityPolicy *sp, void *spContext,
+                    UA_ByteString sessionServerNonce,
+                    UA_ByteString *es);
 
 _UA_END_DECLS
 

@@ -8,7 +8,7 @@
 
 #include "eventloop_posix.h"
 
-#if defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 
 #define IPV4_PREFIX_MASK 0xF0
 #define IPV4_MULTICAST_PREFIX 0xE0
@@ -58,11 +58,7 @@ typedef struct {
     void *context;
 
     struct sockaddr_storage sendAddr;
-#ifdef UA_ARCHITECTURE_WIN32
-    size_t sendAddrLength;
-#else
     socklen_t sendAddrLength;
-#endif
 } UDP_FD;
 
 typedef enum {
@@ -72,7 +68,7 @@ typedef enum {
 } MultiCastType;
 
 typedef union {
-#if !defined(ip_mreqn)
+#if !defined(__linux__)
     struct ip_mreq ipv4;
 #else
     struct ip_mreqn ipv4;
@@ -104,74 +100,6 @@ multiCastType(struct addrinfo *info) {
     return MULTICASTTYPE_NONE;
 }
 
-#ifdef UA_ARCHITECTURE_WIN32
-
-#define ADDR_BUFFER_SIZE 15000 /* recommended size in the MSVC docs */
-
-static UA_StatusCode
-setMulticastInterface(const char *netif, struct addrinfo *info,
-                      MulticastRequest *req, const UA_Logger *logger) {
-    ULONG outBufLen = ADDR_BUFFER_SIZE;
-    UA_STACKARRAY(char, addrBuf, ADDR_BUFFER_SIZE);
-
-    /* Get the network interface descriptions */
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-        GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
-    PIP_ADAPTER_ADDRESSES ifaddr = (IP_ADAPTER_ADDRESSES *)addrBuf;
-    DWORD ret = GetAdaptersAddresses(info->ai_family, flags, NULL, ifaddr, &outBufLen);
-    if(ret != NO_ERROR) {
-        UA_LOG_ERROR(logger, UA_LOGCATEGORY_SERVER,
-                     "UDP\t| Interface configuration preparation failed");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* Iterate through linked list of network interfaces */
-    char sourceAddr[64];
-    unsigned int idx = 0;
-    for(PIP_ADAPTER_ADDRESSES ifa = ifaddr; ifa != NULL; ifa = ifa->Next) {
-        idx = (info->ai_family == AF_INET) ? ifa->IfIndex : ifa->Ipv6IfIndex;
-
-        /* Check if network interface name matches */
-        if(strcmp(ifa->AdapterName, netif) == 0)
-            goto done;
-
-        /* Check if ip address matches */
-        for(PIP_ADAPTER_UNICAST_ADDRESS u = ifa->FirstUnicastAddress; u; u = u->Next) {
-            LPSOCKADDR addr = u->Address.lpSockaddr;
-            if(addr->sa_family == AF_INET) {
-                inet_ntop(AF_INET, &((struct sockaddr_in*)addr)->sin_addr,
-                          sourceAddr, sizeof(sourceAddr));
-            } else if(addr->sa_family == AF_INET6) {
-                inet_ntop(AF_INET6, &((struct sockaddr_in6*)addr)->sin6_addr,
-                          sourceAddr, sizeof(sourceAddr));
-            } else {
-                continue;
-            }
-            if(strcmp(sourceAddr, netif) == 0)
-                goto done;
-        }
-    }
-
-    /* Not matching interface found */
-    UA_LOG_ERROR(logger, UA_LOGCATEGORY_SERVER,
-                 "UDP\t| Interface configuration preparation failed "
-                 "(interface %s not found)", netif);
-    return UA_STATUSCODE_BADINTERNALERROR;
-
- done:
-    /* Write the interface index */
-    if(info->ai_family == AF_INET)
-        /* MSVC documentation of struct ip_mreq: To use an interface index of 1
-         * would be the same as an IP address of 0.0.0.1. */
-        req->ipv4.imr_interface.s_addr = htonl(idx);
-#if UA_IPV6
-    else /* if(info->ai_family == AF_INET6) */
-        req->ipv6.ipv6mr_interface = idx;
-#endif
-    return UA_STATUSCODE_GOOD;
-}
-
-#else
 
 static UA_StatusCode
 setMulticastInterface(const char *netif, struct addrinfo *info,
@@ -198,7 +126,7 @@ setMulticastInterface(const char *netif, struct addrinfo *info,
         if(ifa->ifa_addr->sa_family != info->ai_family)
             continue;
 
-#if defined(UA_ARCHITECTURE_WIN32) || defined(ip_mreqn)
+#if defined(__linux__)
         idx = UA_if_nametoindex(ifa->ifa_name);
         if(idx == 0)
             continue;
@@ -227,24 +155,29 @@ setMulticastInterface(const char *netif, struct addrinfo *info,
             break;
     }
 
-    freeifaddrs(ifaddr);
-    if(!ifa)
+    if(!ifa) {
+        freeifaddrs(ifaddr);
         return UA_STATUSCODE_BADINTERNALERROR;
+    }
 
     /* Write the interface index */
     if(info->ai_family == AF_INET) {
-#if defined(ip_mreqn)
+#if defined(__linux__)
         req->ipv4.imr_ifindex = idx;
+#elif defined(__APPLE__)
+        struct sockaddr_in *sin = (struct sockaddr_in*)ifa->ifa_addr;
+        req->ipv4.imr_interface = sin->sin_addr;
 #endif
 #if UA_IPV6
     } else { /* if(info->ai_family == AF_INET6) */
         req->ipv6.ipv6mr_interface = idx;
 #endif
     }
+
+    freeifaddrs(ifaddr);
     return UA_STATUSCODE_GOOD;
 }
 
-#endif /* UA_ARCHITECTURE_WIN32 */
 
 static UA_StatusCode
 setupMulticastRequest(UA_FD socket, MulticastRequest *req, const UA_KeyValueMap *params,
@@ -253,7 +186,7 @@ setupMulticastRequest(UA_FD socket, MulticastRequest *req, const UA_KeyValueMap 
     if(info->ai_family == AF_INET) {
         struct sockaddr_in *sin = (struct sockaddr_in *)info->ai_addr;
         req->ipv4.imr_multiaddr = sin->sin_addr;
-#if !defined(ip_mreqn)
+#if !defined(__linux__)
         req->ipv4.imr_interface.s_addr = htonl(INADDR_ANY); /* default ANY */
 #else
         req->ipv4.imr_address.s_addr = htonl(INADDR_ANY); /* default ANY */
@@ -284,7 +217,13 @@ setupMulticastRequest(UA_FD socket, MulticastRequest *req, const UA_KeyValueMap 
     }
 
     /* Set the interface index */
-    UA_STACKARRAY(char, interfaceAsChar, sizeof(char) * netif->length + 1);
+    if(netif->length >= UA_MAXHOSTNAME_LENGTH) {
+        UA_LOG_ERROR(logger, UA_LOGCATEGORY_NETWORK,
+                     "UDP %u\t| Network interface name too long",
+                     (unsigned)socket);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    char interfaceAsChar[UA_MAXHOSTNAME_LENGTH];
     memcpy(interfaceAsChar, netif->data, netif->length);
     interfaceAsChar[netif->length] = 0;
     return setMulticastInterface(interfaceAsChar, info, req, logger);
@@ -344,16 +283,9 @@ getConnectionInfoFromParams(const UA_KeyValueMap *params,
     hints.ai_socktype = SOCK_DGRAM;
     int error = UA_getaddrinfo(hostname, portStr, &hints, info);
     if(error != 0) {
-#ifdef UA_ARCHITECTURE_WIN32
-        UA_LOG_SOCKET_ERRNO_GAI_WRAP(
-            UA_LOG_WARNING(logger, UA_LOGCATEGORY_NETWORK,
-                           "UDP\t| Lookup of %s failed with error %d - %s",
-                           hostname, error, errno_str));
-#else
         UA_LOG_WARNING(logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Lookup of %s failed with error %s",
                        hostname, gai_strerror(error));
-#endif
         return -1;
     }
     return 1;
@@ -557,10 +489,11 @@ setupSendMultiCast(UA_FD fd, struct addrinfo *info, const UA_KeyValueMap *params
     UA_RESET_ERRNO;
     int result = -1;
     if(info->ai_family == AF_INET && multiCastType == MULTICASTTYPE_IPV4) {
-#ifdef UA_ARCHITECTURE_WIN32
+        /* Linux takes the struct ip_mreqn. Elsewhere the request is a struct
+         * ip_mreq, but IP_MULTICAST_IF takes only the interface address. */
+#if !defined(__linux__)
         result = UA_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF,
-                            (const char *)&req.ipv4.imr_interface,
-                            sizeof(struct in_addr));
+                            &req.ipv4.imr_interface, sizeof(struct in_addr));
 #else
         result = UA_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF,
                             &req.ipv4, sizeof(req.ipv4));
@@ -656,8 +589,12 @@ UDP_delayedClose(void *application, void *context) {
 
 /* Gets called when a socket receives data or closes */
 static void
-UDP_connectionSocketCallback(UA_POSIXConnectionManager *pcm, UDP_FD *conn,
+UDP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
                              short event) {
+    /* The event source is a UA_POSIXConnectionManager and the registered FD a
+     * UDP_FD. */
+    UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)es;
+    UDP_FD *conn = (UDP_FD*)rfd;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
@@ -683,19 +620,13 @@ UDP_connectionSocketCallback(UA_POSIXConnectionManager *pcm, UDP_FD *conn,
     /* Receive */
     UA_RESET_ERRNO;
     struct sockaddr_storage source;
-#ifndef UA_ARCHITECTURE_WIN32
     socklen_t sourceSize = (socklen_t)sizeof(struct sockaddr_storage);
     ssize_t ret = UA_recvfrom(conn->rfd.fd, (char*)response.data, response.length,
                            MSG_DONTWAIT, (struct sockaddr*)&source, &sourceSize);
-#else
-    int sourceSize = (int)sizeof(struct sockaddr_storage);
-    int ret = UA_recvfrom(conn->rfd.fd, (char*)response.data, (int)response.length,
-                       MSG_DONTWAIT, (struct sockaddr*)&source, &sourceSize);
-#endif
 
     /* Receive has failed */
     if(ret <= 0) {
-        if(UA_ERRNO == UA_INTERRUPTED)
+        if(ret < 0 && UA_ERRNO == UA_INTERRUPTED)
             return;
 
         /* Orderly shutdown of the socket. We can immediately close as no method
@@ -798,43 +729,36 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     /* Are we going to prepare a socket for multicast? */
     MultiCastType mc = multiCastType(info);
 
+    /* A validation-only socket must not reserve or compete for the live
+     * destination port (a publisher may target an existing local receiver). */
+    struct sockaddr_storage validationAddress;
+    struct sockaddr *bindAddress = info->ai_addr;
+    if(validate) {
+        memset(&validationAddress, 0, sizeof(validationAddress));
+        memcpy(&validationAddress, info->ai_addr, info->ai_addrlen);
+        bindAddress = (struct sockaddr *)&validationAddress;
+        if(info->ai_family == AF_INET)
+            ((struct sockaddr_in *)bindAddress)->sin_port = 0;
+        else if(info->ai_family == AF_INET6)
+            ((struct sockaddr_in6 *)bindAddress)->sin6_port = 0;
+    }
     /* Bind socket to the address */
     UA_RESET_ERRNO;
-#ifdef UA_ARCHITECTURE_WIN32
-    /* On windows we need to bind the socket to INADDR_ANY before registering
-     * for the multicast group */
-    int ret = -1;
-    if(mc != MULTICASTTYPE_NONE) {
-        if(info->ai_family == AF_INET) {
-            struct sockaddr_in *orig = (struct sockaddr_in *)info->ai_addr;
-            struct sockaddr_in sin;
-            memset(&sin, 0, sizeof(sin));
-            sin.sin_family = AF_INET;
-            sin.sin_addr.s_addr = htonl(INADDR_ANY);
-            sin.sin_port = orig->sin_port;
-            ret = bind(listenSocket, (struct sockaddr*)&sin, sizeof(sin));
-        } else if(info->ai_family == AF_INET6) {
-            struct sockaddr_in6 *orig = (struct sockaddr_in6 *)info->ai_addr;
-            struct sockaddr_in6 sin6;
-            memset(&sin6, 0, sizeof(sin6));
-            sin6.sin6_family = AF_INET6;
-            sin6.sin6_addr = in6addr_any;
-            sin6.sin6_port = orig->sin6_port;
-            ret = bind(listenSocket, (struct sockaddr*)&sin6, sizeof(sin6));
-        }
-    } else {
-        ret = UA_bind(listenSocket, info->ai_addr, (socklen_t)info->ai_addrlen);
-    }
-#else
-    int ret = UA_bind(listenSocket, info->ai_addr, (socklen_t)info->ai_addrlen);
-#endif
+    int ret = UA_bind(listenSocket, bindAddress, (socklen_t)info->ai_addrlen);
 
     /* Get the port being used if dynamic porting was used */
     if(port == 0) {
         struct sockaddr_in sin;
         memset(&sin, 0, sizeof(sin));
         socklen_t len = sizeof(sin);
-        getsockname(listenSocket, (struct sockaddr *)&sin, &len);
+        if(getsockname(listenSocket, (struct sockaddr *)&sin, &len) != 0) {
+            UA_LOG_SOCKET_ERRNO_WRAP(
+                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                            "UDP %u\t| getsockname failed (%s)",
+                            (unsigned)listenSocket, errno_str));
+            UA_close(listenSocket);
+            return UA_STATUSCODE_BADCONNECTIONREJECTED;
+        }
         port = ntohs(sin.sin_port);
     }
 
@@ -895,7 +819,7 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     newudpfd->rfd.fd = listenSocket;
     newudpfd->rfd.es = &pcm->cm.eventSource;
     newudpfd->rfd.listenEvents = UA_FDEVENT_IN;
-    newudpfd->rfd.eventSourceCB = (UA_FDCallback)UDP_connectionSocketCallback;
+    newudpfd->rfd.eventSourceCB = UDP_connectionSocketCallback;
     newudpfd->applicationCB = connectionCallback;
     newudpfd->application = application;
     newudpfd->context = context;
@@ -912,6 +836,7 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     }
 
     /* Register internally in the EventSource */
+    newudpfd->rfd.connectionId = (uintptr_t)newudpfd->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newudpfd->rfd);
     pcm->fdsSize++;
 
@@ -950,17 +875,9 @@ UDP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
     UA_RESET_ERRNO;
     int retcode = UA_getaddrinfo(hostname, portstr, &hints, &res);
     if(retcode != 0) {
-#ifdef UA_ARCHITECTURE_WIN32
-        UA_LOG_SOCKET_ERRNO_GAI_WRAP(
-           UA_LOG_WARNING(pcm->cm.eventSource.eventLoop->logger,
-                          UA_LOGCATEGORY_NETWORK,
-                          "UDP\t| getaddrinfo lookup for \"%s\" on port %u failed (%s)",
-                          hostname, port, errno_str));
-#else
         UA_LOG_WARNING(pcm->cm.eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| getaddrinfo lookup for \"%s\" on port %u failed (%s)",
                        hostname, port, gai_strerror(retcode));
-#endif
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
@@ -1010,10 +927,9 @@ static UA_StatusCode
 UDP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX *)cm->eventSource.eventLoop;
-    UA_FD fd = (UA_FD)connectionId;
 
     UA_LOCK(&el->elMutex);
-    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!rfd) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Cannot close UDP connection %u - not found",
@@ -1036,8 +952,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOCK(&el->elMutex);
 
     /* Look up the registered UDP socket */
-    UA_FD fd = (UA_FD)connectionId;
-    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_UNLOCK(&el->elMutex);
         UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
@@ -1109,7 +1024,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 static UA_StatusCode
 registerSocketAndDestinationForSend(const UA_KeyValueMap *params,
                                     const char *hostname, struct addrinfo *info,
-                                    int error, UDP_FD *ufd, UA_FD *sock,
+                                    UDP_FD *ufd, UA_FD *sock,
                                     const UA_Logger *logger, UA_Boolean validate) {
     UA_RESET_ERRNO;
     UA_FD newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
@@ -1174,16 +1089,23 @@ UDP_openSendConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *par
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Error allocating memory for the socket, closing");
+        UA_freeaddrinfo(info);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
     /* Create a socket and register the destination address from the provided parameters */
     UA_RESET_ERRNO;
     UA_FD newSock = UA_INVALID_FD;
-    UA_StatusCode res =
-        registerSocketAndDestinationForSend(params, hostname, info,
-                                            error, conn, &newSock,
-                                            el->eventLoop.logger, validate);
+    UA_StatusCode res = UA_STATUSCODE_BADCONNECTIONREJECTED;
+    /* Only local setup failures select another destination. Sending a datagram
+     * never retries on another address because delivery cannot be inferred. */
+    for(struct addrinfo *ai = info; ai; ai = ai->ai_next) {
+        res = registerSocketAndDestinationForSend(params, hostname, ai,
+                                                  conn, &newSock,
+                                                  el->eventLoop.logger, validate);
+        if(res == UA_STATUSCODE_GOOD)
+            break;
+    }
     UA_freeaddrinfo(info);
     if(validate && res == UA_STATUSCODE_GOOD) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
@@ -1212,7 +1134,7 @@ UDP_openSendConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *par
     conn->rfd.fd = newSock;
     conn->rfd.listenEvents = 0;
     conn->rfd.es = &pcm->cm.eventSource;
-    conn->rfd.eventSourceCB = (UA_FDCallback)UDP_connectionSocketCallback;
+    conn->rfd.eventSourceCB = UDP_connectionSocketCallback;
     conn->applicationCB = connectionCallback;
     conn->application = application;
     conn->context = context;
@@ -1228,6 +1150,7 @@ UDP_openSendConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *par
     }
 
     /* Register internally in the EventSource */
+    conn->rfd.connectionId = (uintptr_t)conn->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
     pcm->fdsSize++;
 
@@ -1284,8 +1207,8 @@ UDP_openReceiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *
         char hn[UA_MAXHOSTNAME_LENGTH];
         if(hostStrings[i].length >= sizeof(hn))
             continue;
-        memcpy(hn, hostStrings[i].data, hostStrings->length);
-        hn[hostStrings->length] = '\0';
+        memcpy(hn, hostStrings[i].data, hostStrings[i].length);
+        hn[hostStrings[i].length] = '\0';
         UA_StatusCode rv =
             UDP_registerListenSockets(pcm, hn, *port, params, application,
                                       context, connectionCallback, validate);
@@ -1314,9 +1237,8 @@ UDP_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "UDP",
-                                        udpConnectionParams,
-                                        UDP_PARAMETERSSIZE, params);
+        UA_KeyValueMap_validate(params, udpConnectionParams, UDP_PARAMETERSSIZE, false,
+                                el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "UDP");
     if(res != UA_STATUSCODE_GOOD) {
         UA_UNLOCK(&el->elMutex);
         return res;
@@ -1348,7 +1270,9 @@ UDP_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 }
 
 static UA_StatusCode
-UDP_eventSourceStart(UA_ConnectionManager *cm) {
+UDP_eventSourceStart(UA_EventSource *es) {
+    /* The event source is a UA_ConnectionManager. */
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)cm->eventSource.eventLoop;
     if(!el)
@@ -1367,9 +1291,8 @@ UDP_eventSourceStart(UA_ConnectionManager *cm) {
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "UDP",
-                                        udpManagerParams, UDP_MANAGERPARAMS,
-                                        &cm->eventSource.params);
+        UA_KeyValueMap_validate(&cm->eventSource.params, udpManagerParams, UDP_MANAGERPARAMS,
+                                false, el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "UDP");
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
 
@@ -1394,7 +1317,9 @@ UDP_shutdownCB(void *application, UA_RegisteredFD *rfd) {
 }
 
 static void
-UDP_eventSourceStop(UA_ConnectionManager *cm) {
+UDP_eventSourceStop(UA_EventSource *es) {
+    /* The event source is a UA_ConnectionManager. */
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)cm->eventSource.eventLoop;
     (void)el;
@@ -1417,7 +1342,9 @@ UDP_eventSourceStop(UA_ConnectionManager *cm) {
 }
 
 static UA_StatusCode
-UDP_eventSourceDelete(UA_ConnectionManager *cm) {
+UDP_eventSourceDelete(UA_EventSource *es) {
+    /* The event source is a UA_ConnectionManager. */
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     if(cm->eventSource.state >= UA_EVENTSOURCESTATE_STARTING) {
         UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_EVENTLOOP,
@@ -1445,9 +1372,9 @@ UA_ConnectionManager_new_POSIX_UDP(const UA_String eventSourceName) {
 
     cm->cm.eventSource.eventSourceType = UA_EVENTSOURCETYPE_CONNECTIONMANAGER;
     UA_String_copy(&eventSourceName, &cm->cm.eventSource.name);
-    cm->cm.eventSource.start = (UA_StatusCode (*)(UA_EventSource *))UDP_eventSourceStart;
-    cm->cm.eventSource.stop = (void (*)(UA_EventSource *))UDP_eventSourceStop;
-    cm->cm.eventSource.free = (UA_StatusCode (*)(UA_EventSource *))UDP_eventSourceDelete;
+    cm->cm.eventSource.start = UDP_eventSourceStart;
+    cm->cm.eventSource.stop = UDP_eventSourceStop;
+    cm->cm.eventSource.free = UDP_eventSourceDelete;
     cm->cm.protocol = UA_STRING((char*)(uintptr_t)udpName);
     cm->cm.openConnection = UDP_openConnection;
     cm->cm.allocNetworkBuffer = UA_EventLoopPOSIX_allocNetworkBuffer;
