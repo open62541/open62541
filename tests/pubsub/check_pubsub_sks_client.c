@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/client.h>
@@ -14,8 +15,9 @@
 #include <open62541/plugin/certificategroup_default.h>
 
 #include "test_helpers.h"
-#include "ua_pubsub_internal.h"
+#include "pubsub_test_helpers.h"
 #include "ua_pubsub_keystorage.h"
+#include "ua_pubsub_internal.h"
 #include "ua_server_internal.h"
 
 #include <check.h>
@@ -43,8 +45,7 @@ static UA_UsernamePasswordLogin userNamePW[2] = {
     {UA_STRING_STATIC("user2"), UA_STRING_STATIC("password2")}
 };
 
-
-UA_Boolean running;
+UA_atomic(uintptr_t) running;
 UA_UInt32 maxKeyCount;
 UA_String securityGroupId;
 THREAD_HANDLE server_thread;
@@ -53,7 +54,7 @@ UA_NodeId writerGroupId, readerGroupId;
 UA_NodeId publisherConnection, subscriberConnection;
 UA_ByteString allowedUsername;
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(sksServer, true);
     return 0;
 }
@@ -73,7 +74,6 @@ typedef struct {
 const UA_String anonymousPolicy = UA_STRING_STATIC(ANONYMOUS_POLICY);
 const UA_String certificatePolicy = UA_STRING_STATIC(CERTIFICATE_POLICY);
 const UA_String usernamePolicy = UA_STRING_STATIC(USERNAME_POLICY);
-
 
 static void
 disableAnonymous(UA_ServerConfig *config) {
@@ -140,7 +140,7 @@ getUserExecutableOnObject_sks(UA_Server *server, UA_AccessControl *ac,
 
 static void
 skssetup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
 
     UA_ByteString certificate;
     certificate.length = CERT_DER_LENGTH;
@@ -177,7 +177,7 @@ skssetup(void) {
     UA_ServerConfig *config = UA_Server_getConfig(sksServer);
     UA_String_clear(&config->applicationDescription.applicationUri);
     config->applicationDescription.applicationUri =
-        UA_STRING_ALLOC("urn:unconfigured:application");
+        UA_STRING_ALLOC("urn:open62541.unconfigured.application");
 
     UA_String basic256sha256 = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
     UA_AccessControl_default(config, true, &basic256sha256, 2, userNamePW);
@@ -201,7 +201,7 @@ skssetup(void) {
 
 static void
 publishersetup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
     publisherApp = UA_Server_newForUnitTest();
     UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     UA_ServerConfig *config = UA_Server_getConfig(publisherApp);
@@ -216,8 +216,7 @@ publishersetup(void) {
     UA_PubSubConnectionConfig connectionConfig;
     memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
     connectionConfig.name = UA_STRING("UADP Connection");
-    UA_NetworkAddressUrlDataType networkAddressUrl = {
-        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_NetworkAddressUrlDataType networkAddressUrl = UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
     UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                          &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     connectionConfig.transportProfileUri =
@@ -231,7 +230,7 @@ publishersetup(void) {
 
 static void
 subscribersetup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
     subscriberApp = UA_Server_newForUnitTest();
     UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     UA_ServerConfig *config = UA_Server_getConfig(subscriberApp);
@@ -246,8 +245,7 @@ subscribersetup(void) {
     UA_PubSubConnectionConfig connectionConfig;
     memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
     connectionConfig.name = UA_STRING("UADP Connection");
-    UA_NetworkAddressUrlDataType networkAddressUrl = {
-        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_NetworkAddressUrlDataType networkAddressUrl = UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
     UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                          &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     connectionConfig.transportProfileUri =
@@ -260,7 +258,7 @@ subscribersetup(void) {
 
 static void
 sksteardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(sksServer);
     UA_Server_delete(sksServer);
@@ -268,14 +266,14 @@ sksteardown(void) {
 
 static void
 publisherteardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     UA_Server_run_shutdown(publisherApp);
     UA_Server_delete(publisherApp);
 }
 
 static void
 subscriberteardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     UA_Server_run_shutdown(subscriberApp);
     UA_Server_delete(subscriberApp);
 }
@@ -459,6 +457,38 @@ addSubscriber(UA_Server *server) {
     return retval;
 }
 
+/* Fetching keys does not imply that the first DataSetMessage has arrived.
+ * Iterate until the target has Good quality and the expected value. */
+static void
+checkPublishedValueReceived(UA_Server *publisher, UA_Server *subscriber) {
+    UA_Variant published;
+    UA_Variant_init(&published);
+    UA_StatusCode res = UA_Server_readValue(
+        publisher, UA_NODEID_NUMERIC(1, PUBLISHVARIABLE_NODEID), &published);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_Boolean received = false;
+    for(size_t i = 0; i < MAX_RETRIES; i++) {
+        UA_fakeSleep(50);
+        UA_Server_run_iterate(publisher, false);
+        if(subscriber != publisher)
+            UA_Server_run_iterate(subscriber, false);
+
+        UA_Variant subscribed;
+        UA_Variant_init(&subscribed);
+        res = UA_Server_readValue(
+            subscriber, UA_NODEID_NUMERIC(1, SUBSCRIBEVARIABLE_NODEID), &subscribed);
+        received = res == UA_STATUSCODE_GOOD &&
+            UA_Variant_equal(&published, &subscribed);
+        UA_Variant_clear(&subscribed);
+        if(received)
+            break;
+    }
+    UA_Variant_clear(&published);
+    ck_assert_msg(received, "Published value was not received after %u iterations "
+                  "(last read status: %s)", MAX_RETRIES, UA_StatusCode_name(res));
+}
+
 static UA_ClientConfig *
 newEncryptedClientConfig(const char *username, const char *password) {
     UA_ByteString *trustList = NULL;
@@ -488,6 +518,11 @@ newEncryptedClientConfig(const char *username, const char *password) {
 
     UA_CertificateGroup_AcceptAll(&cc->certificateVerification);
 
+    /* Set the ApplicationUri used in the certificate */
+    UA_String_clear(&cc->clientDescription.applicationUri);
+    cc->clientDescription.applicationUri =
+        UA_STRING_ALLOC("urn:unconfigured:application");
+
     UA_UserNameIdentityToken* identityToken = UA_UserNameIdentityToken_new();
     identityToken->userName = UA_STRING_ALLOC(username);
     identityToken->password = UA_STRING_ALLOC(password);
@@ -502,19 +537,22 @@ newEncryptedClientConfig(const char *username, const char *password) {
 UA_StatusCode sksPullStatus = UA_STATUSCODE_BAD;
 
 static void
-sksPullRequestCallback_publisher(UA_Server *server, UA_StatusCode sksPullRequestStatus, void *data) {
+sksPullRequestCallback_publisher(UA_Server *server,
+                                 UA_StatusCode sksPullRequestStatus, void *data) {
     sksPullStatus = sksPullRequestStatus;
     UA_Server_setWriterGroupActivateKey(server, writerGroupId);
 }
 
 static void
-sksPullRequestCallback_subscriber(UA_Server *server, UA_StatusCode sksPullRequestStatus, void *data) {
+sksPullRequestCallback_subscriber(UA_Server *server,
+                                  UA_StatusCode sksPullRequestStatus, void *data) {
     sksPullStatus = sksPullRequestStatus;
     UA_Server_setReaderGroupActivateKey(server, readerGroupId);
 }
 
 static void
-sksPullRequestCallback_pubsub(UA_Server *server, UA_StatusCode sksPullRequestStatus, void *data) {
+sksPullRequestCallback_pubsub(UA_Server *server,
+                              UA_StatusCode sksPullRequestStatus, void *data) {
     sksPullStatus = sksPullRequestStatus;
     UA_Server_setWriterGroupActivateKey(server, writerGroupId);
     UA_Server_setReaderGroupActivateKey(server, readerGroupId);
@@ -524,6 +562,8 @@ START_TEST(AddValidSksClientwithWriterGroup) {
     UA_StatusCode retval = UA_STATUSCODE_BAD;
     int retryCnt = 0;
     UA_ClientConfig *config = newEncryptedClientConfig("user1", "password");
+    UA_ClientConfig_PolicyHistory *policyHistory = config->securityPolicyHistory;
+    ck_assert_ptr_ne(policyHistory, NULL);
 
     retval = addPublisher(publisherApp);
     ck_assert(retval == UA_STATUSCODE_GOOD);
@@ -541,6 +581,7 @@ START_TEST(AddValidSksClientwithWriterGroup) {
 
     retval = UA_Server_setSksClient(publisherApp, securityGroupId, config,
                                     testingSKSEndpointUrl, sksPullRequestCallback_publisher, NULL);
+    ck_assert_ptr_eq(config->securityPolicyHistory, NULL);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD,
                   "Expected Statuscode to be Good, but failed with: %s ",
                   UA_StatusCode_name(retval));
@@ -554,6 +595,8 @@ START_TEST(AddValidSksClientwithWriterGroup) {
     UA_PubSubManager *psm = getPSM(publisherApp);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupId);
     ck_assert(wg != NULL);
+    ck_assert_ptr_eq(wg->keyStorage->sksConfig.clientConfig.securityPolicyHistory,
+                     policyHistory);
     
     ck_assert(wg->keyStorage->keyListSize > 0);
     lockServer(sksServer);
@@ -586,7 +629,8 @@ START_TEST(AddValidSksClientwithReaderGroup) {
     ck_assert_msg(retval == UA_STATUSCODE_GOOD,
                   "Expected Statuscode to be Good but failed with: %s ",
                   UA_StatusCode_name(retval));
-    retval = UA_Server_setSksClient(subscriberApp, securityGroupId, config, testingSKSEndpointUrl, sksPullRequestCallback_subscriber, NULL);
+    retval = UA_Server_setSksClient(subscriberApp, securityGroupId, config,
+                                    testingSKSEndpointUrl, sksPullRequestCallback_subscriber, NULL);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD,
                   "Expected Statuscode to be Good, but failed with: %s ",
                   UA_StatusCode_name(retval));
@@ -630,7 +674,8 @@ START_TEST(SetInvalidSKSClient) {
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
     int retryCnt = 0;
-    UA_Server_setSksClient(publisherApp, securityGroupId, config, testingSKSEndpointUrl, sksPullRequestCallback_pubsub, NULL);
+    UA_Server_setSksClient(publisherApp, securityGroupId, config,
+                           testingSKSEndpointUrl, sksPullRequestCallback_pubsub, NULL);
     sksPullStatus = UA_STATUSCODE_GOOD;
     while(UA_StatusCode_isGood(sksPullStatus) && (retryCnt++ < MAX_RETRIES)) {
         UA_Server_run_iterate(publisherApp, true);
@@ -647,7 +692,9 @@ START_TEST(SetInvalidSKSEndpointUrl) {
     retval = addPublisher(publisherApp);
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
-    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config, "opc.tcp:[invalid:host]:4840", sksPullRequestCallback_publisher, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config,
+                                    "opc.tcp:[invalid:host]:4840",
+                                    sksPullRequestCallback_publisher, NULL);
     ck_assert_msg(retval == UA_STATUSCODE_BADTCPENDPOINTURLINVALID,
                   "Expected Statuscode to be BADTCPENDPOINTURLINVALID, but failed with: %s ",
                   UA_StatusCode_name(retval));
@@ -660,11 +707,128 @@ START_TEST(SetWrongSKSEndpointUrl) {
     retval = addPublisher(publisherApp);
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
-    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config, "opc.tcp://WrongHost:4840", sksPullRequestCallback_publisher, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config,
+                                    "opc.tcp://WrongHost:4840",
+                                    sksPullRequestCallback_publisher, NULL);
     ck_assert_msg(retval == UA_STATUSCODE_BADCONNECTIONCLOSED,
                   "Expected Statuscode to be BADCONNECTIONCLOSED, but failed with: %s ",
                   UA_StatusCode_name(retval));
     UA_Client_delete(client);
+}
+END_TEST
+
+START_TEST(DeleteKeyStorageWhileSksConnectIsPending) {
+    UA_StatusCode retval = addPublisher(publisherApp);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ClientConfig *config = newEncryptedClientConfig("user1", "password");
+    ck_assert_ptr_ne(config, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config,
+                                    testingSKSEndpointUrl,
+                                    sksPullRequestCallback_publisher, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Removing the only group immediately exercises the interval after
+     * connectAsync has accepted the request but before a service request id
+     * necessarily exists. The key storage must stay alive until the client is
+     * fully disconnected and then be removed exactly once. */
+    retval = UA_Server_removeWriterGroup(publisherApp, writerGroupId);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    lockServer(publisherApp);
+    UA_PubSubManager *psm = getPSM(publisherApp);
+    UA_PubSubKeyStorage *pending = UA_PubSubKeyStorage_find(psm, securityGroupId);
+    ck_assert_ptr_ne(pending, NULL);
+    ck_assert(pending->pendingDelete);
+    UA_PubSubKeyStorage *acquired = NULL;
+    retval = UA_PubSubKeyStorage_acquire(psm, &securityGroupId, pending->policy,
+                                         0, 0, &acquired);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADWOULDBLOCK);
+    ck_assert_ptr_eq(acquired, NULL);
+    ck_assert_uint_eq(pending->referenceCount, 0);
+    unlockServer(publisherApp);
+
+    for(size_t i = 0; i < 20; i++)
+        UA_Server_run_iterate(publisherApp, false);
+
+    lockServer(publisherApp);
+    ck_assert_ptr_eq(UA_PubSubKeyStorage_find(psm, securityGroupId), NULL);
+    unlockServer(publisherApp);
+    UA_free(config);
+}
+END_TEST
+
+START_TEST(RejectSecondSksClientWhileRequestIsActive) {
+    UA_StatusCode retval = addPublisher(publisherApp);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ClientConfig *first = newEncryptedClientConfig("user1", "password");
+    UA_ClientConfig *second = newEncryptedClientConfig("user1", "password");
+    ck_assert_ptr_ne(first, NULL);
+    ck_assert_ptr_ne(second, NULL);
+    retval = UA_Server_setSksClient(
+        publisherApp, securityGroupId, first, testingSKSEndpointUrl,
+        sksPullRequestCallback_publisher, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    retval = UA_Server_setSksClient(
+        publisherApp, securityGroupId, second, testingSKSEndpointUrl,
+        sksPullRequestCallback_publisher, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADWOULDBLOCK);
+    /* A rejected replacement retains ownership of its caller config. */
+    UA_ClientConfig_clear(second);
+    UA_free(second);
+    UA_free(first);
+} END_TEST
+
+START_TEST(ClearManagerWhileSksConnectIsPendingIsRetriable) {
+    UA_StatusCode retval = addPublisher(publisherApp);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ClientConfig *config = newEncryptedClientConfig("user1", "password");
+    ck_assert_ptr_ne(config, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config,
+                                    testingSKSEndpointUrl,
+                                    sksPullRequestCallback_publisher, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(publisherApp);
+    lockServer(publisherApp);
+    psm->drv.stop(&psm->drv);
+    retval = UA_PubSubManager_clear(psm);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADWOULDBLOCK);
+    /* A retry before asynchronous cancellation completes is idempotent. */
+    retval = UA_PubSubManager_clear(psm);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADWOULDBLOCK);
+    unlockServer(publisherApp);
+
+    for(size_t i = 0; i < 40; i++)
+        UA_Server_run_iterate(publisherApp, false);
+
+    lockServer(publisherApp);
+    retval = UA_PubSubManager_clear(psm);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(LIST_EMPTY(&psm->pubSubKeyList));
+    unlockServer(publisherApp);
+    UA_free(config);
+}
+END_TEST
+
+START_TEST(ShutdownWhileSksConnectIsPending) {
+    UA_StatusCode retval = addPublisher(publisherApp);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ClientConfig *config = newEncryptedClientConfig("user1", "password");
+    ck_assert_ptr_ne(config, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, config,
+                                    testingSKSEndpointUrl,
+                                    sksPullRequestCallback_publisher, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* The checked fixture now shuts down and deletes the server while the SKS
+     * connection owns callback context. ASan catches any retained manager or
+     * key-storage pointer used during teardown. */
+    UA_free(config);
 }
 END_TEST
 
@@ -697,8 +861,7 @@ START_TEST(CheckPublishedValuesInUserLand) {
 
     UA_ClientConfig *subSksClientConfig = newEncryptedClientConfig("user1", "password");
     retval = UA_Server_setSksClient(subscriberApp, securityGroupId, subSksClientConfig,
-                                    testingSKSEndpointUrl,
-                                    sksPullRequestCallback_subscriber, NULL);
+                                    testingSKSEndpointUrl, sksPullRequestCallback_subscriber, NULL);
     ck_assert(retval == UA_STATUSCODE_GOOD);
     sksPullStatus = UA_STATUSCODE_BAD;
     retryCnt = 0;
@@ -716,36 +879,20 @@ START_TEST(CheckPublishedValuesInUserLand) {
     UA_Server_run_iterate(publisherApp, true);
     UA_Server_run_iterate(subscriberApp, true);
 
-    UA_Variant *publishedNodeData = UA_Variant_new();
-    retval = UA_Server_readValue(publisherApp,
-                                 UA_NODEID_NUMERIC(1, PUBLISHVARIABLE_NODEID),
-                                 publishedNodeData);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-
-    while(true) {
-        UA_Variant *subscribedNodeData = UA_Variant_new();
-        retval = UA_Server_readValue(subscriberApp,
-                                     UA_NODEID_NUMERIC(1, SUBSCRIBEVARIABLE_NODEID),
-                                     subscribedNodeData);
-        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-        UA_Boolean isEqual = (UA_order(publishedNodeData->data, subscribedNodeData->data,
-                                       publishedNodeData->type) == UA_ORDER_EQ);
-        UA_Variant_delete(subscribedNodeData);
-        if(isEqual)
-            break;
-        UA_Server_run_iterate(publisherApp, false);
-        UA_Server_run_iterate(subscriberApp, false);
-        UA_fakeSleep(50);
-    }
-    UA_Variant_delete(publishedNodeData);
+    checkPublishedValueReceived(publisherApp, subscriberApp);
     UA_free(pubSksClientConfig);
     UA_free(subSksClientConfig);
 }
 END_TEST
 
+/* Publisher and subscriber in the same server */
 START_TEST(PublisherSubscriberTogethor) {
     UA_StatusCode retval = UA_STATUSCODE_BAD;
     int retryCnt = 0;
+
+    /* manually override as the publisherApp is used to subscribe */
+    subscriberConnection = publisherConnection;
+
     retval = addSubscriber(publisherApp);
     ck_assert(retval == UA_STATUSCODE_GOOD);
      retval = addPublisher(publisherApp);
@@ -758,8 +905,7 @@ START_TEST(PublisherSubscriberTogethor) {
     
     UA_ClientConfig *pubSksClientConfig = newEncryptedClientConfig("user1", "password");
     retval = UA_Server_setSksClient(publisherApp, securityGroupId, pubSksClientConfig,
-                                    testingSKSEndpointUrl,
-                                    sksPullRequestCallback_pubsub, NULL);
+                                    testingSKSEndpointUrl, sksPullRequestCallback_pubsub, NULL);
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     sksPullStatus = UA_STATUSCODE_BAD;
@@ -770,36 +916,8 @@ START_TEST(PublisherSubscriberTogethor) {
     ck_assert_msg(sksPullStatus == UA_STATUSCODE_GOOD,
                   "Expected Statuscode to be Good, but failed with: %s (%u retries)",
                   UA_StatusCode_name(sksPullStatus), retryCnt);
-
-    /* run server - publisher and subscriber */
-    UA_fakeSleep(100 + 1);
-    UA_Server_run_iterate(publisherApp, true);
-    UA_fakeSleep(100 + 1);
-    UA_Server_run_iterate(publisherApp, true);
     
-    UA_Variant *publishedNodeData = UA_Variant_new();
-    retval = UA_Server_readValue(publisherApp,
-                                 UA_NODEID_NUMERIC(1, PUBLISHVARIABLE_NODEID),
-                                 publishedNodeData);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-
-    while(true) {
-        UA_Variant *subscribedNodeData = UA_Variant_new();
-        retval = UA_Server_readValue(publisherApp,
-                                     UA_NODEID_NUMERIC(1, SUBSCRIBEVARIABLE_NODEID),
-                                     subscribedNodeData);
-        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-        UA_Boolean isEqual = (UA_order(publishedNodeData->data, subscribedNodeData->data,
-                                       publishedNodeData->type) == UA_ORDER_EQ);
-        UA_Variant_delete(subscribedNodeData);
-        if(isEqual)
-            break;
-        UA_Server_run_iterate(publisherApp, false);
-        UA_Server_run_iterate(subscriberApp, false);
-        UA_fakeSleep(50);
-    }
-
-    UA_Variant_delete(publishedNodeData);
+    checkPublishedValueReceived(publisherApp, publisherApp);
     UA_free(pubSksClientConfig);
 }
 END_TEST
@@ -813,14 +931,17 @@ START_TEST(PublisherDelayedSubscriberTogethor) {
 
     UA_ClientConfig *pubSksClientConfig = newEncryptedClientConfig("user1", "password");
 
+    /* Manually override as the connection in the publisherApp should be used to subscribe */
+    subscriberConnection = publisherConnection;
+
     retval = addSubscriber(publisherApp);
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     retval = UA_Server_enableAllPubSubComponents(publisherApp);
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
-    retval =
-        UA_Server_setSksClient(publisherApp, securityGroupId, pubSksClientConfig, testingSKSEndpointUrl, sksPullRequestCallback_pubsub, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, pubSksClientConfig,
+                                    testingSKSEndpointUrl, sksPullRequestCallback_pubsub, NULL);
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     sksPullStatus = UA_STATUSCODE_BAD;
@@ -875,8 +996,8 @@ START_TEST(FetchNextbatchOfKeys) {
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     UA_ClientConfig *pubSksClientConfig = newEncryptedClientConfig("user1", "password");
-    retval =
-        UA_Server_setSksClient(publisherApp, securityGroupId, pubSksClientConfig, testingSKSEndpointUrl, sksPullRequestCallback_publisher, NULL);
+    retval = UA_Server_setSksClient(publisherApp, securityGroupId, pubSksClientConfig,
+                                    testingSKSEndpointUrl, sksPullRequestCallback_publisher, NULL);
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     sksPullStatus = UA_STATUSCODE_BAD;
@@ -897,9 +1018,8 @@ START_TEST(FetchNextbatchOfKeys) {
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     UA_ClientConfig *subSksClientConfig = newEncryptedClientConfig("user1", "password");
-
-    retval =
-        UA_Server_setSksClient(subscriberApp, securityGroupId, subSksClientConfig, testingSKSEndpointUrl, sksPullRequestCallback_subscriber, NULL);
+    retval = UA_Server_setSksClient(subscriberApp, securityGroupId, subSksClientConfig,
+                                    testingSKSEndpointUrl, sksPullRequestCallback_subscriber, NULL);
     ck_assert(retval == UA_STATUSCODE_GOOD);
 
     sksPullStatus = UA_STATUSCODE_BAD;
@@ -967,6 +1087,12 @@ main(void) {
     tcase_add_test(tc_pubsub_sks_client, SetInvalidSKSClient);
     tcase_add_test(tc_pubsub_sks_client, SetInvalidSKSEndpointUrl);
     tcase_add_test(tc_pubsub_sks_client, SetWrongSKSEndpointUrl);
+    tcase_add_test(tc_pubsub_sks_client, DeleteKeyStorageWhileSksConnectIsPending);
+    tcase_add_test(tc_pubsub_sks_client,
+                   RejectSecondSksClientWhileRequestIsActive);
+    tcase_add_test(tc_pubsub_sks_client,
+                   ClearManagerWhileSksConnectIsPendingIsRetriable);
+    tcase_add_test(tc_pubsub_sks_client, ShutdownWhileSksConnectIsPending);
     tcase_add_test(tc_pubsub_sks_client, CheckPublishedValuesInUserLand);
     tcase_add_test(tc_pubsub_sks_client, PublisherSubscriberTogethor);
     tcase_add_test(tc_pubsub_sks_client, PublisherDelayedSubscriberTogethor);

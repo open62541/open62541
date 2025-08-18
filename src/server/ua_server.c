@@ -16,8 +16,10 @@
  *    Copyright 2018 (c) Hilscher Gesellschaft für Systemautomation mbH (Author: Martin Lang)
  *    Copyright 2019 (c) Kalycito Infotech Private Limited
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Jan Hermes)
- *    Copyright 2022 (c) Fraunhofer IOSB (Author: Andreas Ebner)
+ *    Copyright 2022-2025 (c) Fraunhofer IOSB (Author: Andreas Ebner)
  *    Copyright 2024 (c) Fraunhofer IOSB (Author: Noel Graf)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_server_internal.h"
@@ -151,7 +153,8 @@ UA_Server_getNamespaceByIndex(UA_Server *server, const size_t namespaceIndex,
 
 UA_StatusCode
 UA_Server_forEachChildNodeCall(UA_Server *server, UA_NodeId parentNodeId,
-                               UA_NodeIteratorCallback callback, void *handle) {
+                               UA_ServerNodeIteratorCallback callback,
+                               void *handle) {
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = parentNodeId;
@@ -174,247 +177,174 @@ cleanup:
     return res;
 }
 
-/********************/
-/* GDS Transaction  */
-/********************/
+/***********/
+/* Drivers */
+/***********/
 
-UA_StatusCode
-UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server, const UA_NodeId sessionId) {
-    if(!transaction || !server)
+static UA_StatusCode
+addDriver(UA_Server *server, UA_Driver *drv) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    /* Did the allocation of the driver fail? */
+    if(!drv)
         return UA_STATUSCODE_BADINTERNALERROR;
 
-    UA_ByteString csr = UA_BYTESTRING_NULL;
-    if(transaction->localCsrCertificate.length > 0)
-        csr = transaction->localCsrCertificate;
-
-    memset(transaction, 0, sizeof(UA_GDSTransaction));
-
-    transaction->state = UA_GDSTRANSACIONSTATE_PENDING;
-    UA_NodeId_copy(&sessionId, &transaction->sessionId);
-    transaction->server = server;
-    transaction->localCsrCertificate = csr;
-
-    return UA_STATUSCODE_GOOD;
-}
-
-UA_CertificateGroup*
-UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
-                                      const UA_CertificateGroup *certGroup) {
-#ifdef UA_ENABLE_ENCRYPTION
-    if(!transaction || !certGroup)
-        return NULL;
-
-    /* Check if transaction was initialized */
-    if(transaction->state != UA_GDSTRANSACIONSTATE_PENDING)
-        return NULL;
-
-    for(size_t i = 0; i < transaction->certGroupSize; i++) {
-        UA_CertificateGroup *group = &transaction->certGroups[i];
-        if(UA_NodeId_equal(&group->certificateGroupId, &certGroup->certificateGroupId))
-            return group;
-    }
-
-    /* If the certGroup does not exist, create a new one */
-    transaction->certGroups = (UA_CertificateGroup*)UA_realloc(transaction->certGroups, (transaction->certGroupSize + 1) * sizeof(UA_CertificateGroup));
-    if(!transaction->certGroups)
-        return NULL;
-
-    transaction->certGroupSize++;
-
-    memset(&transaction->certGroups[transaction->certGroupSize-1], 0, sizeof(UA_CertificateGroup));
-
-    UA_TrustListDataType trustList;
-    UA_TrustListDataType_init(&trustList);
-    trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
-    certGroup->getTrustList((UA_CertificateGroup*)(uintptr_t)certGroup, &trustList);
-
-    /* Set up the parameters */
-    UA_KeyValuePair params[1];
-    size_t paramsSize = 1;
-
-    UA_ServerConfig *config = UA_Server_getConfig(transaction->server);
-
-    params[0].key = UA_QUALIFIEDNAME(0, "max-trust-listsize");
-    UA_Variant_setScalar(&params[0].value, &config->maxTrustListSize, &UA_TYPES[UA_TYPES_UINT32]);
-
-    UA_KeyValueMap paramsMap;
-    paramsMap.map = params;
-    paramsMap.mapSize = paramsSize;
-
-    UA_CertificateGroup_Memorystore(&transaction->certGroups[transaction->certGroupSize-1],
-        (UA_NodeId*)(uintptr_t)&certGroup->certificateGroupId, &trustList, certGroup->logging, &paramsMap);
-
-    UA_TrustListDataType_clear(&trustList);
-
-    return &transaction->certGroups[transaction->certGroupSize-1];
-#else
-    return NULL;
-#endif
-}
-
-UA_StatusCode
-UA_GDSTransaction_addCertificateInfo(UA_GDSTransaction *transaction,
-                                     const UA_NodeId certificateGroupId,
-                                     const UA_NodeId certificateTypeId,
-                                     const UA_ByteString *certificate,
-                                     const UA_ByteString *privateKey) {
-    if(!transaction || !certificate)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    /* Check if transaction was initialized */
-    if(transaction->state != UA_GDSTRANSACIONSTATE_PENDING)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-
-    /* Check if an entry with certificateGroupId and certificateTypeId already exists */
-    for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
-
-        if(!UA_NodeId_equal(&certInfo->certificateGroup, &certificateGroupId) ||
-           !UA_NodeId_equal(&certInfo->certificateType, &certificateTypeId))
+    /* Generic drivers may have multiple instances; other types are singletons.
+     * Never link an instance twice, which would create a cycle in the list. */
+    for(UA_Driver *registered = server->drivers; registered;
+        registered = registered->next) {
+        if(registered == drv)
+            return UA_STATUSCODE_BADALREADYEXISTS;
+        if(drv->driverType == UA_DRIVERTYPE_GENERIC ||
+           registered->driverType != drv->driverType)
             continue;
-
-        UA_ByteString_clear(&certInfo->certificate);
-        UA_ByteString_clear(&certInfo->privateKey);
-
-        UA_ByteString_copy(certificate, &certInfo->certificate);
-        certInfo->privateKey = UA_BYTESTRING_NULL;
-        if(privateKey)
-            UA_ByteString_copy(privateKey, &certInfo->privateKey);
-
-        return UA_STATUSCODE_GOOD;
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Cannot add the driver \"%S\". A driver of the same "
+                     "type is already configured", drv->name);
+        return UA_STATUSCODE_BADALREADYEXISTS;
     }
 
-    UA_GDSCertificateInfo *newCertInfos = (UA_GDSCertificateInfo *)UA_realloc(transaction->certificateInfos,
-        (transaction->certificateInfosSize + 1) * sizeof(UA_GDSCertificateInfo));
-    if(!newCertInfos)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+    /* If undefined, set the backpointer to the current server */
+    if(!drv->server)
+        drv->server = server;
 
-    transaction->certificateInfos = newCertInfos;
-
-    UA_GDSCertificateInfo *newCertInfo = &transaction->certificateInfos[transaction->certificateInfosSize];
-    UA_ByteString_copy(certificate, &newCertInfo->certificate);
-    UA_NodeId_copy(&certificateGroupId, &newCertInfo->certificateGroup);
-    UA_NodeId_copy(&certificateTypeId, &newCertInfo->certificateType);
-    newCertInfo->privateKey = UA_BYTESTRING_NULL;
-    if(privateKey)
-        UA_ByteString_copy(privateKey, &newCertInfo->privateKey);
-
-    transaction->certificateInfosSize++;
-
-    return UA_STATUSCODE_GOOD;
-}
-
-void UA_GDSTransaction_clear(UA_GDSTransaction *transaction) {
-    if(!transaction)
-        return;
-
-    transaction->state = UA_GDSTRANSACIONSTATE_FRESH;
-    transaction->server = NULL;
-    UA_NodeId_clear(&transaction->sessionId);
-    UA_ByteString_clear(&transaction->localCsrCertificate);
-
-    if(transaction->certGroups) {
-        for(size_t i = 0; i < transaction->certGroupSize; i++) {
-            transaction->certGroups[i].clear(&transaction->certGroups[i]);
-        }
-        UA_free(transaction->certGroups);
-        transaction->certGroupSize = 0;
-        transaction->certGroups = NULL;
+    /* Check that the driver is not configured for a different server */
+    if(drv->server != server) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Cannot add the driver \"%S\". "
+                     "It is configured for a different server",
+                     drv->name);
+        return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    if(transaction->certificateInfos) {
-        for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-            UA_ByteString_clear(&transaction->certificateInfos[i].certificate);
-            UA_ByteString_clear(&transaction->certificateInfos[i].privateKey);
-            UA_NodeId_clear(&transaction->certificateInfos[i].certificateGroup);
-            UA_NodeId_clear(&transaction->certificateInfos[i].certificateType);
-        }
-        UA_free(transaction->certificateInfos);
-        transaction->certificateInfosSize = 0;
-        transaction->certificateInfos = NULL;
-    }
-}
-
-void UA_GDSTransaction_delete(UA_GDSTransaction *transaction) {
-    UA_GDSTransaction_clear(transaction);
-    UA_free(transaction);
-}
-
-/********************/
-/*   GDS Manager    */
-/********************/
-
-void
-UA_GDSManager_clear(UA_GDSManager *gdsManager) {
-    if(!gdsManager)
-        return;
-    gdsManager->checkSessionCallbackId = 0;
-    UA_GDSTransaction_clear(&gdsManager->transaction);
-    void *fileInfoContext = gdsManager->fileInfoContext;
-    while(fileInfoContext) {
-        void *next = *((void **)fileInfoContext);
-        UA_free(fileInfoContext);
-        fileInfoContext = next;
-    }
-}
-
-/*********************/
-/* Server Components */
-/*********************/
-
-enum ZIP_CMP
-cmpServerComponent(const UA_UInt64 *a, const UA_UInt64 *b) {
-    if(*a == *b)
-        return ZIP_CMP_EQ;
-    return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
-}
-
-void
-addServerComponent(UA_Server *server, UA_ServerComponent *sc,
-                   UA_UInt64 *identifier) {
-    if(!sc)
-        return;
-
-    sc->identifier = ++server->serverComponentIds;
-    ZIP_INSERT(UA_ServerComponentTree, &server->serverComponents, sc);
+    /* Add to the linked list */
+    drv->next = server->drivers;
+    server->drivers = drv;
 
     /* Start the component if the server is started */
-    if(server->state == UA_LIFECYCLESTATE_STARTED && sc->start)
-        sc->start(sc, server);
+    if(server->state == UA_LIFECYCLESTATE_STARTED && drv->start) {
+        UA_StatusCode res = drv->start(drv);
+        if(res != UA_STATUSCODE_GOOD) {
+            /* Leave ownership with the caller. The start callback may have
+             * registered other drivers, so find this entry again. Keep the
+             * server backpointer available for cleanup after a partial start. */
+            UA_Driver **prev = &server->drivers;
+            while(*prev && *prev != drv)
+                prev = &(*prev)->next;
+            if(*prev)
+                *prev = drv->next;
+            drv->next = NULL;
+            return res;
+        }
+    }
 
-    if(identifier)
-        *identifier = sc->identifier;
+    return UA_STATUSCODE_GOOD;
 }
 
-static void *
-findServerComponent(void *context, UA_ServerComponent *sc) {
-    UA_String *name = (UA_String*)context;
-    return (UA_String_equal(&sc->name, name)) ? sc : NULL;
+UA_StatusCode
+UA_Server_addDriver(UA_Server *server, UA_Driver *drv) {
+    lockServer(server);
+    UA_StatusCode res = addDriver(server, drv);
+    unlockServer(server);
+    return res;
 }
 
-UA_ServerComponent *
-getServerComponentByName(UA_Server *server, UA_String name) {
-    return (UA_ServerComponent*)
-        ZIP_ITER(UA_ServerComponentTree, &server->serverComponents,
-                 findServerComponent, &name);
+UA_StatusCode
+UA_Server_removeDriver(UA_Server *server, UA_Driver *drv) {
+    lockServer(server);
+
+    if(drv->state != UA_LIFECYCLESTATE_STOPPED) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Cannot remove the driver \"%S\". "
+                     "It is not fully stopped.", drv->name);
+        unlockServer(server);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+
+    UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
+    UA_Driver **prev = &server->drivers;
+    for(UA_Driver *drv2 = server->drivers; drv2;
+        prev = &drv2->next, drv2 = drv2->next) {
+        if(drv2 == drv) {
+            *prev = drv->next;
+            res = UA_STATUSCODE_GOOD;
+            break;
+        }
+    }
+
+    unlockServer(server);
+    return res;
 }
 
-static void *
-startServerComponent(void *server, UA_ServerComponent *sc) {
-    sc->start(sc, (UA_Server*)server);
-    return NULL;
+UA_Driver *
+UA_Server_getDrivers(UA_Server *server) {
+    return server->drivers;
 }
 
-static void *
-stopServerComponent(void *_, UA_ServerComponent *sc) {
-    sc->stop(sc);
-    return NULL;
+static void
+stopDrivers(UA_Server *server) {
+    for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
+        drv->stop(drv);
+    }
 }
 
-/* ZIP_ITER returns NULL only if all components are stopped */
-static void *
-checkServerComponent(void *_, UA_ServerComponent *sc) {
-    return (sc->state == UA_LIFECYCLESTATE_STOPPED) ? NULL : (void*)0x01;
+static UA_Boolean
+testStoppedCondition(UA_Server *server) {
+    /* Session teardown uses delayed EventLoop callbacks. Do not stop the
+     * EventLoop while any Session is still live or awaiting cleanup. */
+    if(server->sessionCount > 0 || server->sessionCleanupPending > 0)
+        return false;
+
+    /* Check if there are remaining drivers that did not fully stop */
+    for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
+        if(drv->state != UA_LIFECYCLESTATE_STOPPED)
+            return false;
+    }
+    return true;
+}
+
+/* Check completion without iterating the EventLoop. The caller holds the
+ * server lock. */
+static void
+finishShutdown(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    if(!testStoppedCondition(server))
+        return;
+
+    /* Only stop the EventLoop if it is coupled to the server lifecycle. */
+    if(!server->config.externalEventLoop) {
+        UA_EventLoop *el = server->config.eventLoop;
+        if(el->state == UA_EVENTLOOPSTATE_STARTED)
+            el->stop(el);
+        if(el->state != UA_EVENTLOOPSTATE_STOPPED &&
+           el->state != UA_EVENTLOOPSTATE_FRESH)
+            return;
+    }
+    setServerLifecycleState(server, UA_LIFECYCLESTATE_STOPPED);
+}
+
+/* Initiate shutdown, including after a failed startup. */
+static void
+stopServer(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    /* Set to stopping and notify the application */
+    setServerLifecycleState(server, UA_LIFECYCLESTATE_STOPPING);
+
+    /* Stop the regular housekeeping tasks */
+    if(server->houseKeepingCallbackId != 0) {
+        removeCallback(server, server->houseKeepingCallbackId);
+        server->houseKeepingCallbackId = 0;
+    }
+
+    stopDrivers(server);
+
+    /* No new Sessions can be created after entering STOPPING. Close the
+     * remaining Sessions now so their delayed cleanup can run before the
+     * EventLoop stops. */
+    session_list_entry *entry;
+    while((entry = LIST_FIRST(&server->sessions)))
+        UA_Session_remove(server, &entry->session, UA_SHUTDOWNREASON_CLOSE);
 }
 
 /********************/
@@ -427,17 +357,27 @@ UA_Server_delete(UA_Server *server) {
     if(!server)
         return UA_STATUSCODE_BADINTERNALERROR;
 
-    if(server->state != UA_LIFECYCLESTATE_STOPPED) {
+    lockServer(server);
+    if(server->state != UA_LIFECYCLESTATE_STOPPED ||
+       !testStoppedCondition(server)) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                      "The server must be fully stopped before it can be deleted");
+        unlockServer(server);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
+    /* Prevent reentrant lifecycle calls and new operation storage during
+     * teardown. The driver list still owns the drained async manager. */
+    server->state = UA_LIFECYCLESTATE_STOPPING;
+    server->asyncManager.driver.server = NULL;
 
-    lockServer(server);
-
-    session_list_entry *current, *temp;
-    LIST_FOREACH_SAFE(current, &server->sessions, pointers, temp) {
-        UA_Server_removeSession(server, current, UA_SHUTDOWNREASON_CLOSE);
+    /* All Session cleanup must complete during shutdown, before the EventLoop
+     * and its delayed callbacks are destroyed. */
+    if(LIST_FIRST(&server->sessions) != NULL ||
+       server->sessionCleanupPending != 0) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Cannot delete the server while Session cleanup is pending");
+        unlockServer(server);
+        return UA_STATUSCODE_BADINTERNALERROR;
     }
     UA_Array_delete(server->namespaces, server->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
 
@@ -445,17 +385,14 @@ UA_Server_delete(UA_Server *server) {
     /* Remove subscriptions without a session */
     UA_Subscription *sub, *sub_tmp;
     LIST_FOREACH_SAFE(sub, &server->subscriptions, serverListEntry, sub_tmp) {
-        UA_Subscription_delete(server, sub);
+        UA_Subscription_delete(server, sub, true);
     }
 
-#ifdef UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS
-    UA_ConditionList_delete(server);
 #endif
 
-#endif
-
-#if UA_MULTITHREADING >= 100
-    UA_AsyncManager_clear(&server->asyncManager, server);
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    UA_assert(server->modelChangeDepth == 0);
+    UA_ModelChangeAccumulator_clear(&server->modelChanges);
 #endif
 
     /* Clean up the Admin Session */
@@ -466,16 +403,39 @@ UA_Server_delete(UA_Server *server) {
     UA_assert(server->subscriptionsSize == 0);
 #endif
 
-    /* Remove all server components (all stopped by now) */
-    UA_ServerComponent *top;
-    while((top = ZIP_ROOT(&server->serverComponents))) {
+    /* Remove all drivers (all stopped by now) */
+    UA_Driver *top;
+    while((top = server->drivers)) {
+        server->drivers = top->next;
         UA_assert(top->state == UA_LIFECYCLESTATE_STOPPED);
-        top->clear(top);
-        ZIP_REMOVE(UA_ServerComponentTree, &server->serverComponents, top);
-        UA_free(top);
+        top->free(top);
     }
+    UA_assert(TAILQ_EMPTY(&server->channels));
 
     unlockServer(server); /* The timer has its own mutex */
+
+    /* Clean up internal RBAC state (before config clear) */
+#ifdef UA_ENABLE_RBAC
+    UA_Server_cleanupRBAC(server);
+#endif
+
+    /* Clean up Discovery entries  */
+    /* Remove registered servers. Don't notify the application here */
+    RegisteredServerRecord *rs, *rs_tmp;
+    LIST_FOREACH_SAFE(rs, &server->registeredServers, pointers, rs_tmp) {
+        LIST_REMOVE(rs, pointers);
+        UA_RegisteredServer_clear(&rs->registeredServer);
+        UA_String_clear(&rs->mdnsServerName);
+        UA_free(rs);
+    }
+    server->registeredServersSize = 0;
+
+    /* Remove ServersOnNetwork */
+    UA_Array_delete(server->serversOnNetwork,
+                    server->serversOnNetworkSize,
+                    &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
+    server->serversOnNetwork = NULL;
+    server->serversOnNetworkSize = 0;
 
     /* Clean up the config */
     UA_ServerConfig_clear(&server->config);
@@ -484,7 +444,16 @@ UA_Server_delete(UA_Server *server) {
     UA_LOCK_DESTROY(&server->serviceMutex);
 #endif
 
-    UA_GDSManager_clear(&server->gdsManager);
+    /* Clean up the custom datatypes */
+    if(server->customTypes_internal != NULL) {
+        for(size_t i = 0; i < server->customTypes_internalSize; i++) {
+            UA_DataTypeArray *curr = &server->customTypes_internal[i];
+            for(size_t j = 0; j < curr->typesSize; j++)
+                UA_DataType_clear((UA_DataType*)(uintptr_t)&curr->types[j]);
+            UA_free((void*)(uintptr_t)curr->types);
+        }
+        UA_free(server->customTypes_internal);
+    }
 
     /* Delete the server itself and return */
     UA_free(server);
@@ -497,7 +466,8 @@ static void
 serverHouseKeeping(UA_Server *server, void *_) {
     lockServer(server);
     UA_EventLoop *el = server->config.eventLoop;
-    UA_Server_cleanupSessions(server, el->dateTime_nowMonotonic(el));
+    cleanupSessions(server, el->dateTime_nowMonotonic(el));
+    cleanupRegisteredServers(server);
     unlockServer(server);
 }
 
@@ -508,7 +478,7 @@ serverHouseKeeping(UA_Server *server, void *_) {
 static
 UA_INLINE
 UA_Boolean UA_Server_NodestoreIsConfigured(UA_Server *server) {
-    return server->config.nodestore.getNode != NULL;
+    return (server->config.nodestore && server->config.nodestore->getNode);
 }
 
 static UA_Server *
@@ -532,10 +502,16 @@ UA_Server_init(UA_Server *server) {
 
     /* Initialize the adminSession */
     UA_Session_init(&server->adminSession);
+    server->adminSession.state = UA_SESSIONSTATE_ACTIVATED;
     server->adminSession.sessionId.identifierType = UA_NODEIDTYPE_GUID;
     server->adminSession.sessionId.identifier.guid.data1 = 1;
     server->adminSession.validTill = UA_INT64_MAX;
     server->adminSession.sessionName = UA_STRING_ALLOC("Administrator");
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    UA_ModelChangeAccumulator_init(&server->modelChanges);
+    server->modelChangeSuppressionDepth = 1;
+#endif
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     /* Initialize the adminSubscription */
@@ -560,39 +536,114 @@ UA_Server_init(UA_Server *server) {
     /* Initialize SecureChannel */
     TAILQ_INIT(&server->channels);
     /* TODO: use an ID that is likely to be unique after a restart */
-    server->lastChannelId = STARTCHANNELID;
+    server->nextChannelId = STARTCHANNELID;
     server->lastTokenId = STARTTOKENID;
 
-#if UA_MULTITHREADING >= 100
     UA_AsyncManager_init(&server->asyncManager, server);
-#endif
+    res = addDriver(server, &server->asyncManager.driver);
+    UA_CHECK_STATUS(res, goto cleanup);
 
-    /* Initialize namespace 0*/
+    /* Initialize namespace 0 */
+#if defined(UA_GENERATED_NAMESPACE_ZERO) || defined(UA_NAMESPACE_ZERO_MINIMAL)
+    /* Generate NS0 nodes at runtime or create the minimal NS0 */
     res = initNS0(server);
-    UA_CHECK_STATUS(res, goto cleanup);
-
-#ifdef UA_ENABLE_GDS_PUSHMANAGEMENT
-    res = initNS0PushManagement(server);
-    UA_CHECK_STATUS(res, goto cleanup);
+#else
+    /* NONE configuration: NS0 pre-loaded by external nodestore (e.g., ROM).
+     * Only connect data sources for dynamic values like ServerTime, ServerStatus, etc. */
+    res = initNS0_dataSources(server);
 #endif
+    UA_CHECK_STATUS(res, goto cleanup);
 
 #ifdef UA_ENABLE_NODESET_INJECTOR
     res = UA_Server_injectNodesets(server);
     UA_CHECK_STATUS(res, goto cleanup);
 #endif
 
-    /* Initialize the binay protocol support */
-    addServerComponent(server, UA_BinaryProtocolManager_new(server), NULL);
+    res = writeNs0ServerProfileArray(server, false);
+    UA_CHECK_STATUS(res, goto cleanup);
+
+#ifdef UA_ENABLE_RBAC
+    res = initNS0RBAC(server);
+    UA_CHECK_STATUS(res, goto cleanup);
+
+    /* Initialize RBAC: copy config presets into internal array */
+    res = UA_Server_initRBAC(server);
+    UA_CHECK_STATUS(res, goto cleanup);
+#endif
+
+    /* Initialize the binary protocol support */
+    server->binaryDriver = UA_BinaryProtocolManager_new();
+    res = addDriver(server, server->binaryDriver);
+    UA_CHECK_STATUS(res, goto cleanup);
+
+    /* Initialize OPC UA Binary over WebSockets */
+    server->webSocketDriver = UA_WebSocketProtocolManager_new();
+    res = addDriver(server, server->webSocketDriver);
+    UA_CHECK_STATUS(res, goto cleanup);
+
+    server->httpDriver = UA_HttpProtocolManager_new();
+    res = addDriver(server, server->httpDriver);
+    UA_CHECK_STATUS(res, goto cleanup);
+
+    /* Initialize the reverse connect binary protocol support */
+    server->reverseBinaryDriver = UA_ReverseBinaryProtocolManager_new();
+    res = addDriver(server, server->reverseBinaryDriver);
+    UA_CHECK_STATUS(res, goto cleanup);
 
     /* Initialized Discovery */
-#ifdef UA_ENABLE_DISCOVERY
-    addServerComponent(server, UA_DiscoveryManager_new(), NULL);
-#endif
+    server->discoveryDriver = UA_DiscoveryManager_new();
+    res = addDriver(server, server->discoveryDriver);
+    UA_CHECK_STATUS(res, goto cleanup);
+
+    UA_EventLoop *el = server->config.eventLoop;
+    server->lastCounterResetTime = el->dateTime_now(el);
+    server->serversOnNetworkRecordCounter = 1;
+    server->serversOnNetworkSize = 0;
+    server->serversOnNetwork = NULL;
 
     /* Initialize PubSub */
 #ifdef UA_ENABLE_PUBSUB
-    if(server->config.pubsubEnabled)
-        addServerComponent(server, UA_PubSubManager_new(server), NULL);
+    if(server->config.pubsubEnabled) {
+        server->pubSubDriver = UA_PubSubManager_new(server);
+        res = addDriver(server, server->pubSubDriver);
+        UA_CHECK_STATUS(res, goto cleanup);
+    }
+#endif
+
+    /* For all custom datatypes, check if they are represented in the
+     * information model. If not, add them. */
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    for(const UA_DataTypeArray *custom = server->config.customDataTypes;
+        custom != NULL; custom = custom->next) {
+        for(size_t i = 0; i < custom->typesSize; i++) {
+            const UA_DataType *type = &custom->types[i];
+            if(type->typeKind != UA_DATATYPEKIND_STRUCTURE &&
+               type->typeKind != UA_DATATYPEKIND_OPTSTRUCT &&
+               type->typeKind != UA_DATATYPEKIND_UNION)
+                continue;
+            const UA_Node *node =
+                UA_NODESTORE_GET_SELECTIVE(server, &type->typeId, 0,
+                                           UA_REFERENCETYPESET_NONE,
+                                           UA_BROWSEDIRECTION_INVALID);
+            if(node) {
+                UA_NODESTORE_RELEASE(server, node);
+                continue;
+            }
+
+            UA_QualifiedName dataTypeBrowseName =
+                {type->typeId.namespaceIndex, UA_STRING((char*)(uintptr_t)type->typeName)};
+            UA_DataTypeAttributes dta = UA_DataTypeAttributes_default;
+            dta.displayName.text = UA_STRING((char*)(uintptr_t)type->typeName);
+            res = UA_Server_addDataTypeNode(server, type->typeId, UA_NS0ID(STRUCTURE),
+                                            UA_NS0ID(HASSUBTYPE), dataTypeBrowseName,
+                                            dta, NULL, NULL);
+            if(res != UA_STATUSCODE_GOOD) {
+                UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                               "Could not add DataTypeNode for %s (%N)",
+                               type->typeName, type->typeId);
+            }
+        }
+    }
 #endif
 
     unlockServer(server);
@@ -615,6 +666,7 @@ UA_Server_newWithConfig(UA_ServerConfig *config) {
     UA_CHECK_MEM(server, UA_ServerConfig_clear(config); return NULL);
 
     server->config = *config;
+    server->maxRegisteredServers = 1000;
 
     /* If not defined, set logging to what the server has */
     if(!server->config.secureChannelPKI.logging)
@@ -643,6 +695,10 @@ setServerShutdown(UA_Server *server) {
     server->endTime = el->dateTime_now(el) +
         (UA_DateTime)(server->config.shutdownDelay * UA_DATETIME_MSEC);
 
+    /* Call the application notification callbacks */
+    UA_ApplicationNotificationType nt = UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_SHUTDOWN;
+    notifyApplication(server, nt, UA_KEYVALUEMAP_NULL);
+
     return false;
 }
 
@@ -654,9 +710,9 @@ UA_StatusCode
 UA_Server_addTimedCallback(UA_Server *server, UA_ServerCallback callback,
                            void *data, UA_DateTime date, UA_UInt64 *callbackId) {
     lockServer(server);
-    UA_StatusCode retval = server->config.eventLoop->
-        addTimer(server->config.eventLoop, (UA_Callback)callback,
-                 server, data, 0.0, &date, UA_TIMERPOLICY_ONCE, callbackId);
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_StatusCode retval = el->addTimer(el, (UA_Callback)callback, server, data,
+                                        0.0, &date, UA_TIMERPOLICY_ONCE, callbackId);
     unlockServer(server);
     return retval;
 }
@@ -665,9 +721,9 @@ UA_StatusCode
 addRepeatedCallback(UA_Server *server, UA_ServerCallback callback,
                     void *data, UA_Double interval_ms, UA_UInt64 *callbackId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    return server->config.eventLoop->addTimer(
-        server->config.eventLoop, (UA_Callback)callback, server, data, interval_ms, NULL,
-        UA_TIMERPOLICY_CURRENTTIME, callbackId);
+    UA_EventLoop *el = server->config.eventLoop;
+    return el->addTimer(el, (UA_Callback)callback, server, data, interval_ms, NULL,
+                        UA_TIMERPOLICY_CURRENTTIME, callbackId);
 }
 
 UA_StatusCode
@@ -684,17 +740,15 @@ UA_StatusCode
 changeRepeatedCallbackInterval(UA_Server *server, UA_UInt64 callbackId,
                                UA_Double interval_ms) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    return server->config.eventLoop->
-        modifyTimer(server->config.eventLoop, callbackId, interval_ms,
-                    NULL, UA_TIMERPOLICY_CURRENTTIME);
+    UA_EventLoop *el = server->config.eventLoop;
+    return el->modifyTimer(el, callbackId, interval_ms, NULL, UA_TIMERPOLICY_CURRENTTIME);
 }
 
 UA_StatusCode
 UA_Server_changeRepeatedCallbackInterval(UA_Server *server, UA_UInt64 callbackId,
                                          UA_Double interval_ms) {
     lockServer(server);
-    UA_StatusCode retval =
-        changeRepeatedCallbackInterval(server, callbackId, interval_ms);
+    UA_StatusCode retval = changeRepeatedCallbackInterval(server, callbackId, interval_ms);
     unlockServer(server);
     return retval;
 }
@@ -703,8 +757,7 @@ void
 removeCallback(UA_Server *server, UA_UInt64 callbackId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_EventLoop *el = server->config.eventLoop;
-    if(el)
-        el->removeTimer(el, callbackId);
+    el->removeTimer(el, callbackId);
 }
 
 void
@@ -714,19 +767,28 @@ UA_Server_removeCallback(UA_Server *server, UA_UInt64 callbackId) {
     unlockServer(server);
 }
 
+/* When the trustlist changes, re-check the certificates of all
+ * SecureChannels */
 static void
 secureChannel_delayedCloseTrustList(void *application, void *context) {
     UA_DelayedCallback *dc = (UA_DelayedCallback*)context;
     UA_Server *server = (UA_Server*)application;
 
-    UA_CertificateGroup certGroup = server->config.secureChannelPKI;
-    UA_SecureChannel *channel;
-    TAILQ_FOREACH(channel, &server->channels, serverEntry) {
-        if(channel->state != UA_SECURECHANNELSTATE_CLOSED && channel->state != UA_SECURECHANNELSTATE_CLOSING)
+    lockServer(server);
+    UA_CertificateGroup *certGroup = &server->config.secureChannelPKI;
+    UA_SecureChannel *channel, *next;
+    TAILQ_FOREACH_SAFE(channel, &server->channels, serverEntry, next) {
+        if(channel->state != UA_SECURECHANNELSTATE_OPEN ||
+           !channel->securityPolicy || channel->remoteCertificate.length == 0)
             continue;
-        if(certGroup.verifyCertificate(&certGroup, &channel->remoteCertificate) != UA_STATUSCODE_GOOD)
-            UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_CLOSE);
+        UA_StatusCode res =
+            validateCertificate(server, certGroup, channel->securityPolicy,
+                                channel, channel->sessions,
+                                "RenewTrustList", NULL, channel->remoteCertificate);
+        if(res != UA_STATUSCODE_GOOD)
+            shutdownSecureChannel(server, channel, UA_SHUTDOWNREASON_CLOSE);
     }
+    unlockServer(server);
     UA_free(dc);
 }
 
@@ -757,6 +819,9 @@ UA_Server_addCertificates(UA_Server *server,
     UA_CertificateGroup *certGroup = getCertificateGroup(server, certificateGroupId);
     if(!certGroup)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    /* E.g. UA_CertificateGroup_AcceptAll has no TrustList */
+    if(appendCertificates ? !certGroup->addToTrustList : !certGroup->setTrustList)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_TrustListDataType trustList;
     UA_TrustListDataType_init(&trustList);
@@ -807,13 +872,18 @@ UA_Server_removeCertificates(UA_Server *server,
     UA_CertificateGroup *certGroup = getCertificateGroup(server, certificateGroupId);
     if(!certGroup)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    /* E.g. UA_CertificateGroup_AcceptAll has no TrustList */
+    if(!certGroup->getCertificateCrls || !certGroup->removeFromTrustList)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_ByteString *crls = NULL;
     size_t crlsSize = 0;
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < certificatesSize; i++) {
         retval = certGroup->getCertificateCrls(certGroup, &certificates[i], isTrusted, &crls, &crlsSize);
-        if(retval != UA_STATUSCODE_GOOD) {
+        /* Tolerate "Bad_NoMatch" to support removing CA certificates that do
+         * not have an associated CRL. */
+        if((retval != UA_STATUSCODE_GOOD) && (retval != UA_STATUSCODE_BADNOMATCH)) {
             UA_Array_delete(crls, crlsSize, &UA_TYPES[UA_TYPES_BYTESTRING]);
             return retval;
         }
@@ -854,182 +924,6 @@ UA_Server_removeCertificates(UA_Server *server,
     return UA_STATUSCODE_GOOD;
 }
 
-typedef struct UpdateCertInfo {
-    UA_Server *server;
-    const UA_NodeId *certificateTypeId;
-} UpdateCertInfo;
-
-static void
-secureChannel_delayedClose(void *application, void *context) {
-    UA_DelayedCallback *dc = (UA_DelayedCallback*)context;
-    UpdateCertInfo *info = (UpdateCertInfo*)application;
-
-    UA_SecureChannel *channel;
-    TAILQ_FOREACH(channel, &info->server->channels, serverEntry) {
-        const UA_SecurityPolicy *policy = channel->securityPolicy;
-        if(UA_NodeId_equal(&policy->certificateTypeId, info->certificateTypeId))
-            UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_CLOSE);
-    }
-    UA_free(info);
-    UA_free(dc);
-}
-
-UA_StatusCode
-UA_Server_updateCertificate(UA_Server *server,
-                            const UA_NodeId certificateGroupId,
-                            const UA_NodeId certificateTypeId,
-                            const UA_ByteString certificate,
-                            const UA_ByteString *privateKey) {
-    if(!server)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    lockServer(server);
-
-    if(server->gdsManager.transaction.state == UA_GDSTRANSACIONSTATE_PENDING) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADTRANSACTIONPENDING;
-    }
-
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    UA_NodeId certGroupId = certificateGroupId;
-    if(UA_NodeId_isNull(&certGroupId)) {
-        /* Use default value if argument is empty */
-        certGroupId = defaultApplicationGroup;
-    }
-    /* The server currently only supports the DefaultApplicationGroup */
-    if(!UA_NodeId_equal(&certGroupId, &defaultApplicationGroup)) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    /* The server currently only supports the following certificate type */
-    /* UA_NodeId certTypRsaMin = UA_NODEID_NUMERIC(0, UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE); */
-    UA_NodeId certTypRsaSha256 = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_equal(&certificateTypeId, &certTypRsaSha256)) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    UA_ByteString newPrivateKey = UA_BYTESTRING_NULL;
-    if(privateKey) {
-        if(UA_CertificateUtils_checkKeyPair(&certificate, privateKey) != UA_STATUSCODE_GOOD) {
-            unlockServer(server);
-            return UA_STATUSCODE_BADNOTSUPPORTED;
-        }
-        newPrivateKey = *privateKey;
-    }
-
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < server->config.endpointsSize; i++) {
-        UA_EndpointDescription *ed = &server->config.endpoints[i];
-        UA_SecurityPolicy *sp = getSecurityPolicyByUri(server,
-                            &server->config.endpoints[i].securityPolicyUri);
-        UA_CHECK_MEM(sp, unlockServer(server); return UA_STATUSCODE_BADINTERNALERROR);
-
-        if(!UA_NodeId_equal(&sp->certificateTypeId, &certificateTypeId))
-            continue;
-
-        retval = sp->updateCertificateAndPrivateKey(sp, certificate, newPrivateKey);
-        if(retval != UA_STATUSCODE_GOOD) {
-            unlockServer(server);
-            return retval;
-        }
-
-        UA_ByteString_clear(&ed->serverCertificate);
-        UA_ByteString_copy(&certificate, &ed->serverCertificate);
-    }
-
-    UA_DelayedCallback *dc = (UA_DelayedCallback*)UA_calloc(1, sizeof(UA_DelayedCallback));
-    if(!dc) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
-    UpdateCertInfo *certInfo = (UpdateCertInfo*)UA_calloc(1, sizeof(UpdateCertInfo));
-    certInfo->server = server;
-    certInfo->certificateTypeId = &certificateTypeId;
-
-    dc->callback = secureChannel_delayedClose;
-    dc->application = certInfo;
-    dc->context = dc;
-
-    UA_EventLoop *el = server->config.eventLoop;
-    el->addDelayedCallback(el, dc);
-
-    unlockServer(server);
-    return UA_STATUSCODE_GOOD;
-}
-
-UA_StatusCode
-UA_Server_createSigningRequest(UA_Server *server,
-                               const UA_NodeId certificateGroupId,
-                               const UA_NodeId certificateTypeId,
-                               const UA_String *subjectName,
-                               const UA_Boolean *regenerateKey,
-                               const UA_ByteString *nonce,
-                               UA_ByteString *csr) {
-    if(!server || !csr)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    UA_NodeId defaultApplicationGroup = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    UA_NodeId certGroupId = certificateGroupId;
-    if(UA_NodeId_isNull(&certGroupId)) {
-        /* Use default value if argument is empty */
-        certGroupId = defaultApplicationGroup;
-    }
-    /* The server currently only supports the DefaultApplicationGroup */
-    if(!UA_NodeId_equal(&certGroupId, &defaultApplicationGroup))
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    /* The server currently only supports RSA CertificateType */
-    UA_NodeId rsaShaCertificateType = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
-    UA_NodeId rsaMinCertificateType = UA_NODEID_NUMERIC(0,UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_equal(&certificateTypeId, &rsaShaCertificateType) &&
-       !UA_NodeId_equal(&certificateTypeId, &rsaMinCertificateType))
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    UA_CertificateGroup certGroup = server->config.secureChannelPKI;
-
-    if(!UA_NodeId_equal(&certGroup.certificateGroupId, &defaultApplicationGroup))
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_ByteString *newPrivateKey = NULL;
-    if(regenerateKey && *regenerateKey == true) {
-        newPrivateKey = UA_ByteString_new();
-    }
-
-    const UA_String securityPolicyNoneUri =
-           UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#None");
-    for(size_t i = 0; i < server->config.endpointsSize; i++) {
-        UA_SecurityPolicy *sp = getSecurityPolicyByUri(server, &server->config.endpoints[i].securityPolicyUri);
-        if(!sp) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
-            goto cleanup;
-        }
-
-        if(UA_String_equal(&sp->policyUri, &securityPolicyNoneUri))
-            continue;
-
-        if(UA_NodeId_equal(&certificateTypeId, &sp->certificateTypeId) &&
-           UA_NodeId_equal(&certGroupId, &sp->certificateGroupId)) {
-            retval = sp->createSigningRequest(sp, subjectName, nonce,
-                                              &UA_KEYVALUEMAP_NULL, csr, newPrivateKey);
-            if(retval != UA_STATUSCODE_GOOD)
-                goto cleanup;
-        }
-    }
-
-    UA_ByteString_clear(&server->gdsManager.transaction.localCsrCertificate);
-    UA_ByteString_copy(csr, &server->gdsManager.transaction.localCsrCertificate);
-
-cleanup:
-    if(newPrivateKey)
-        UA_ByteString_delete(newPrivateKey);
-
-    return retval;
-}
-
 /***************************/
 /* Server lookup functions */
 /***************************/
@@ -1037,38 +931,93 @@ cleanup:
 UA_SecurityPolicy *
 getSecurityPolicyByUri(const UA_Server *server, const UA_String *securityPolicyUri) {
     for(size_t i = 0; i < server->config.securityPoliciesSize; i++) {
-        UA_SecurityPolicy *securityPolicyCandidate = &server->config.securityPolicies[i];
-        if(UA_String_equal(securityPolicyUri, &securityPolicyCandidate->policyUri))
-            return securityPolicyCandidate;
+        UA_SecurityPolicy *sp = &server->config.securityPolicies[i];
+        if(UA_String_equal(securityPolicyUri, &sp->policyUri))
+            return sp;
     }
     return NULL;
 }
 
-/* The local ApplicationURI has to match the certificates of the
- * SecurityPolicies */
-static UA_StatusCode
-verifyServerApplicationURI(const UA_Server *server) {
-    const UA_String securityPolicyNoneUri =
-        UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#None");
+UA_SecurityPolicy *
+getSecurityPolicyByPostfix(const UA_Server *server, const UA_String uriPostfix) {
     for(size_t i = 0; i < server->config.securityPoliciesSize; i++) {
         UA_SecurityPolicy *sp = &server->config.securityPolicies[i];
-        if(UA_String_equal(&sp->policyUri, &securityPolicyNoneUri) &&
+        UA_String spPostfix = securityPolicyUriPostfix(sp->policyUri);
+        if(UA_String_equal(&uriPostfix, &spPostfix))
+            return sp;
+    }
+    return NULL;
+}
+
+/* The local ApplicationUri has to match the certificates of the
+ * SecurityPolicies */
+static void
+verifyServerApplicationUri(const UA_Server *server) {
+#if UA_LOGLEVEL <= 400
+    const UA_ServerConfig *sc = &server->config;
+    for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
+        UA_SecurityPolicy *sp = &sc->securityPolicies[i];
+        if(sp->policyType == UA_SECURITYPOLICYTYPE_NONE &&
            sp->localCertificate.length == 0)
             continue;
         UA_StatusCode retval =
-            UA_CertificateUtils_verifyApplicationURI(server->config.allowAllCertificateUris,
-                                                     &sp->localCertificate,
-                                                     &server->config.applicationDescription.applicationUri,
-                                                     server->config.logging);
-        UA_CHECK_STATUS_ERROR(retval, return retval, server->config.logging,
-                              UA_LOGCATEGORY_SERVER,
-                              "The configured ApplicationURI \"%S\" does not match the "
-                              "ApplicationURI specified in the certificate for the "
-                              "SecurityPolicy %S",
-                              server->config.applicationDescription.applicationUri,
-                              sp->policyUri);
+            UA_CertificateUtils_verifyApplicationUri(&sp->localCertificate,
+                                &sc->applicationDescription.applicationUri);
+        if(retval != UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING(sc->logging, UA_LOGCATEGORY_SERVER,
+                           "The ApplicationUri %S in the server's ApplicationDescription "
+                           "does not match the URI specified in the certificate "
+                           "for the SecurityPolicy %S",
+                           server->config.applicationDescription.applicationUri,
+                           sp->policyUri);
+        }
     }
-    return UA_STATUSCODE_GOOD;
+#endif
+}
+
+#if defined(UA_ENABLE_ENCRYPTION) && UA_LOGLEVEL <= 400
+static UA_Boolean
+offersX509Token(const UA_ServerConfig *sc) {
+    for(size_t i = 0; i < sc->accessControl.userTokenPoliciesSize; i++) {
+        if(sc->accessControl.userTokenPolicies[i].tokenType ==
+           UA_USERTOKENTYPE_CERTIFICATE)
+            return true;
+    }
+    for(size_t i = 0; i < sc->endpointsSize; i++) {
+        const UA_EndpointDescription *ed = &sc->endpoints[i];
+        for(size_t j = 0; j < ed->userIdentityTokensSize; j++) {
+            if(ed->userIdentityTokens[j].tokenType ==
+               UA_USERTOKENTYPE_CERTIFICATE)
+                return true;
+        }
+    }
+    return false;
+}
+#endif
+
+/* A PKI without verifyCertificate accepts all certificates, as in the default
+ * configuration. Warn at startup if it is used with a SecurityPolicy other
+ * than #None. The Session PKI only verifies x509 user tokens. */
+static void
+warnAcceptAllPKI(const UA_Server *server) {
+#if defined(UA_ENABLE_ENCRYPTION) && UA_LOGLEVEL <= 400
+    const UA_ServerConfig *sc = &server->config;
+    size_t i = 0;
+    for(; i < sc->securityPoliciesSize; i++) {
+        if(sc->securityPolicies[i].policyType != UA_SECURITYPOLICYTYPE_NONE)
+            break;
+    }
+    if(i == sc->securityPoliciesSize)
+        return;
+    if(!sc->secureChannelPKI.verifyCertificate)
+        UA_LOG_WARNING(sc->logging, UA_LOGCATEGORY_SERVER,
+                       "The SecureChannel PKI accepts all certificates. "
+                       "Configure a trust list for production use.");
+    if(!sc->sessionPKI.verifyCertificate && offersX509Token(sc))
+        UA_LOG_WARNING(sc->logging, UA_LOGCATEGORY_SERVER,
+                       "The Session PKI accepts all certificates. "
+                       "Configure a trust list for production use.");
+#endif
 }
 
 UA_ServerStatistics
@@ -1097,16 +1046,44 @@ void
 setServerLifecycleState(UA_Server *server, UA_LifecycleState state) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* Not state change, nothing to do */
     if(server->state == state)
         return;
-    server->state = state;
+
+    server->state = state; /* Apply the state change */
+
+    /* Call the application notification callback */
+    UA_ApplicationNotificationType nt = UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STARTED;
+    switch(state) {
+    case UA_LIFECYCLESTATE_STOPPED: nt = UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STOPPED; break;
+    case UA_LIFECYCLESTATE_STOPPING: nt = UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STOPPING; break;
+    default: break;
+    }
+    notifyApplication(server, nt, UA_KEYVALUEMAP_NULL);
+
+    /* Call the (legacy) notification callback */
     if(server->config.notifyLifecycleState)
-        server->config.notifyLifecycleState(server, server->state);
+        server->config.notifyLifecycleState(server, state);
 }
 
 UA_LifecycleState
 UA_Server_getLifecycleState(UA_Server *server) {
     return server->state;
+}
+
+/* The server can be reached if a transport has opened a server socket or if
+ * reverse connects are registered. Disabled transports start without a
+ * server socket. */
+static UA_Boolean
+isReachable(UA_Server *server) {
+    const UA_BinaryProtocolManager *tcp =
+        (const UA_BinaryProtocolManager*)server->binaryDriver;
+    const UA_BinaryProtocolManager *ws =
+        (const UA_BinaryProtocolManager*)server->webSocketDriver;
+    return tcp->serverConnectionsSize > 0 || ws->serverConnectionsSize > 0 ||
+        UA_HttpProtocolManager_isListening(server->httpDriver) ||
+        UA_ReverseBinaryProtocolManager_hasReverseConnects(
+            server->reverseBinaryDriver);
 }
 
 /* Start: Spin up the workers and the network layer and sample the server's
@@ -1121,7 +1098,75 @@ UA_Server_run_startup(UA_Server *server) {
     if(server == NULL) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
+    /* Startup failure can drain drivers; never wait on our own dispatch frame. */
+    if(server->asyncManager.activeDispatch != 0)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     UA_ServerConfig *config = &server->config;
+
+    if(config->webSocketEnabled) {
+        const UA_String wss = UA_STRING_STATIC("opc.wss://");
+        const UA_String ws  = UA_STRING_STATIC("opc.ws://");
+        UA_Boolean haveWebSocketUrl = false;
+        UA_Boolean haveSecureUrl = false;
+        UA_Boolean haveInsecureUrl = false;
+        for(size_t i = 0; i < config->serverUrlsSize; i++) {
+            const UA_String *url = &config->serverUrls[i];
+            if(url->length >= wss.length &&
+               memcmp(url->data, wss.data, wss.length) == 0) {
+                haveWebSocketUrl = true;
+                haveSecureUrl = true;
+            } else if(url->length >= ws.length &&
+                      memcmp(url->data, ws.data, ws.length) == 0) {
+                haveWebSocketUrl = true;
+                haveInsecureUrl = true;
+            }
+        }
+        if(!haveWebSocketUrl) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "WebSocket transport is enabled but no opc.ws:// or "
+                         "opc.wss:// ServerUrl is configured");
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        }
+
+        /* Check that a "websocket" protocol-provider (ConnectionManager) is registered in the EventLoop */
+        const UA_String websocket = UA_STRING_STATIC("websocket");
+        if(!findConnectionManager(config->eventLoop, &websocket)) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "WebSocket transport is enabled (webSocketEnabled=true), "
+                         "but no 'websocket' protocol-provider (ConnectionManager) was found in the EventLoop");
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        }
+
+        /* Encryption mode checks */
+        if(haveInsecureUrl) {
+            if(!config->webSocketAllowUnencrypted) {
+                UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                             "opc.ws:// (unencrypted WebSocket) is configured, but webSocketAllowUnencrypted is false. "
+                             "Unencrypted WebSocket transport is non-standard and must be explicitly allowed.");
+                return UA_STATUSCODE_BADCONFIGURATIONERROR;
+            }
+            UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                           "opc.ws:// (unencrypted WebSocket) is enabled. "
+                           "Unencrypted WebSocket transport is non-standard and should only be used for testing/debugging!");
+        }
+
+        if(config->webSocketEncryptionMode == UA_WEBSOCKET_ENCRYPTION_REQUIRED && haveInsecureUrl) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "opc.ws:// URL configured but webSocketEncryptionMode is set to REQUIRED");
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        }
+        if(config->webSocketEncryptionMode == UA_WEBSOCKET_ENCRYPTION_DISABLED && haveSecureUrl) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "opc.wss:// URL configured but webSocketEncryptionMode is set to DISABLED");
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        }
+
+    }
+
+    UA_StatusCode httpValidation =
+        UA_HttpProtocolManager_validateConfig(server->httpDriver);
+    if(httpValidation != UA_STATUSCODE_GOOD)
+        return httpValidation;
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     /* Prominently warn user that fuzzing build is enabled. This will tamper
@@ -1153,8 +1198,24 @@ UA_Server_run_startup(UA_Server *server) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    /* The services call these AccessControl callbacks without a NULL check */
+    const UA_AccessControl *ac = &config->accessControl;
+    if(!ac->activateSession || !ac->getUserRightsMask ||
+       !ac->getUserAccessLevel || !ac->getUserExecutable ||
+       !ac->getUserExecutableOnObject || !ac->allowBrowseNode) {
+        UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                     "The AccessControl plugin lacks a mandatory callback");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+
+    /* Apply configuration changes made after creation or while stopped.
+     * Fail before starting the EventLoop or any transport. */
+    lockServer(server);
+    UA_StatusCode retVal = writeNs0ServerProfileArray(server, true);
+    unlockServer(server);
+    UA_CHECK_STATUS(retVal, return retVal);
+
     /* Start the EventLoop if not already started */
-    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     UA_EventLoop *el = config->eventLoop;
     UA_CHECK_MEM_ERROR(el, return UA_STATUSCODE_BADINTERNALERROR,
                        config->logging, UA_LOGCATEGORY_SERVER,
@@ -1168,14 +1229,16 @@ UA_Server_run_startup(UA_Server *server) {
     /* Take the server lock */
     lockServer(server);
 
-    /* Does the ApplicationURI match the local certificates? */
-    retVal = verifyServerApplicationURI(server);
-    UA_CHECK_STATUS(retVal, unlockServer(server); return retVal);
-
-#if UA_MULTITHREADING >= 100
-    /* Add regulare callback for async operation processing */
-    UA_AsyncManager_start(&server->asyncManager, server);
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    /* A restarted server also suppresses changes until startup is complete. */
+    if(server->modelChangeSuppressionDepth == 0)
+        server->modelChangeSuppressionDepth++;
 #endif
+
+    /* Does the ApplicationUri match the local certificates? */
+    verifyServerApplicationUri(server);
+
+    warnAcceptAllPKI(server);
 
     /* Are there enough SecureChannels possible for the max number of sessions? */
     if(config->maxSecureChannels != 0 &&
@@ -1188,9 +1251,11 @@ UA_Server_run_startup(UA_Server *server) {
     /* Add a regular callback for housekeeping tasks. With a 1s interval. */
     retVal = addRepeatedCallback(server, serverHouseKeeping,
                                  NULL, 1000.0, &server->houseKeepingCallbackId);
-    UA_CHECK_STATUS_ERROR(retVal, unlockServer(server); return retVal,
-                          config->logging, UA_LOGCATEGORY_SERVER,
-                          "Could not create the server housekeeping task");
+    if(retVal != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                     "Could not create the server housekeeping task");
+        goto undo;
+    }
 
     /* Ensure that the uri for ns1 is set up from the app description */
     UA_String_clear(&server->namespaces[1]);
@@ -1217,6 +1282,30 @@ UA_Server_run_startup(UA_Server *server) {
     UA_NodeId serverArray = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERARRAY);
     writeValueAttribute(server, serverArray, &var);
 
+    /* Right before startup so a changed application description reflects here */
+    UA_StatusCode adRes = writeNs0ApplicationDescription(server);
+    if(adRes != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                       "Could not write the ApplicationDescription to the "
+                       "ServerConfiguration object (%s)",
+                       UA_StatusCode_name(adRes));
+
+    /* Derive the ServerCapabilities from the config */
+    setupServerCapabilities(server);
+    UA_StatusCode capRes = writeNs0ServerCapabilities(server);
+    if(capRes != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                       "Could not write the ServerCapabilities to the "
+                       "ServerConfiguration object (%s)",
+                       UA_StatusCode_name(capRes));
+
+    UA_StatusCode tlRes = writeNs0MaxTrustListSize(server);
+    if(tlRes != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                       "Could not write the MaxTrustListSize to the "
+                       "ServerConfiguration object (%s)",
+                       UA_StatusCode_name(tlRes));
+
     /* Sample the start time and set it to the Server object */
     server->startTime = el->dateTime_now(el);
     UA_Variant_init(&var);
@@ -1225,29 +1314,68 @@ UA_Server_run_startup(UA_Server *server) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STARTTIME);
     writeValueAttribute(server, startTime, &var);
 
-    /* Start all ServerComponents */
-    ZIP_ITER(UA_ServerComponentTree, &server->serverComponents,
-             startServerComponent, server);
-
-    /* Check that the binary protocol support component have been started */
-    UA_ServerComponent *binaryProtocolManager =
-        getServerComponentByName(server, UA_STRING("binary"));
-    if(binaryProtocolManager->state != UA_LIFECYCLESTATE_STARTED) {
-        UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
-                       "The binary protocol support component could not been started.");
-        /* Stop all server components that have already been started */
-        ZIP_ITER(UA_ServerComponentTree, &server->serverComponents,
-                 stopServerComponent, NULL);
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
+    /* Start all drivers. The async manager is required for Read/Write/Call.
+     * A failed transport aborts the startup only if the
+     * server cannot be reached otherwise. Other drivers can fail in normal
+     * setups (e.g. mDNS without multicast) and are only logged. */
+    UA_StatusCode transportRes = UA_STATUSCODE_GOOD;
+    for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
+        UA_StatusCode res = drv->start(drv);
+        if(res == UA_STATUSCODE_GOOD)
+            continue;
+        if(drv == &server->asyncManager.driver) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "Could not start the async driver (%s)",
+                         UA_StatusCode_name(res));
+            retVal = res;
+            goto undo;
+        }
+        if(drv == server->binaryDriver || drv == server->webSocketDriver ||
+           drv == server->httpDriver) {
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                         "Could not start the transport driver \"%S\" (%s)",
+                         drv->name, UA_StatusCode_name(res));
+            if(transportRes == UA_STATUSCODE_GOOD)
+                transportRes = res;
+        } else {
+            UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                           "Could not start the driver \"%S\" (%s)",
+                           drv->name, UA_StatusCode_name(res));
+        }
+    }
+    if(transportRes != UA_STATUSCODE_GOOD && !isReachable(server)) {
+        retVal = transportRes;
+        goto undo;
     }
 
-    /* Set the server to STARTED. From here on, only use
-     * UA_Server_run_shutdown(server) to stop the server. */
+    /* Set the server to STARTED. From here on, use the shutdown APIs to stop
+     * the server. */
     setServerLifecycleState(server, UA_LIFECYCLESTATE_STARTED);
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    /* Suppress ModelChangeEvents for the initial address-space construction
+     * and startup callbacks. Enable them only once startup has completed. */
+    UA_assert(server->modelChangeSuppressionDepth > 0);
+    server->modelChangeSuppressionDepth--;
+#endif
 
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
+
+ undo:
+    stopServer(server);
+    unlockServer(server);
+    UA_StatusCode shutdownRes = UA_Server_run_shutdown(server);
+    lockServer(server);
+    if(shutdownRes != UA_STATUSCODE_GOOD)
+        UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_SERVER,
+                     "Could not stop the server after the failed startup");
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    UA_assert(server->modelChangeSuppressionDepth > 0);
+    server->modelChangeSuppressionDepth--;
+#endif
+    unlockServer(server);
+    return retVal;
 }
 
 UA_UInt16
@@ -1280,85 +1408,57 @@ testShutdownCondition(UA_Server *server) {
     return (el->dateTime_now(el) > server->endTime);
 }
 
-static UA_Boolean
-testStoppedCondition(UA_Server *server) {
-    /* Check if there are remaining server components that did not fully stop */
-    if(ZIP_ITER(UA_ServerComponentTree, &server->serverComponents,
-                checkServerComponent, NULL) != NULL)
-        return false;
-    return true;
+UA_LifecycleState
+UA_Server_run_shutdown_async(UA_Server *server) {
+    if(!server)
+        return UA_LIFECYCLESTATE_STOPPED;
+
+    lockServer(server);
+    /* Synchronous facades can leave worker-owned storage even before startup
+     * or after a completed shutdown. STOPPED alone does not imply drained. */
+    if(server->state == UA_LIFECYCLESTATE_STARTED ||
+       (server->state == UA_LIFECYCLESTATE_STOPPED && !testStoppedCondition(server)))
+        stopServer(server);
+    if(server->state == UA_LIFECYCLESTATE_STOPPING)
+        finishShutdown(server);
+    UA_LifecycleState state = server->state;
+    unlockServer(server);
+    return state;
 }
 
 UA_StatusCode
 UA_Server_run_shutdown(UA_Server *server) {
-    if(server == NULL)
+    if(!server)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
+    /* Never wait for dispatch frames on our own call stack. */
     lockServer(server);
-
-    if(server->state != UA_LIFECYCLESTATE_STARTED) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "The server is not started, cannot be shut down");
+    if(server->asyncManager.activeDispatch != 0) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_BADINVALIDSTATE;
     }
-
-    /* Set to stopping and notify the application */
-    setServerLifecycleState(server, UA_LIFECYCLESTATE_STOPPING);
-
-#if UA_MULTITHREADING >= 100
-    /* Stop regular callback for async operation processing */
-    UA_AsyncManager_stop(&server->asyncManager, server);
-#endif
-
-    /* Stop the regular housekeeping tasks */
-    if(server->houseKeepingCallbackId != 0) {
-        removeCallback(server, server->houseKeepingCallbackId);
-        server->houseKeepingCallbackId = 0;
-    }
-
-    /* Stop all ServerComponents */
-    ZIP_ITER(UA_ServerComponentTree, &server->serverComponents,
-             stopServerComponent, NULL);
-
-    /* Are we already stopped? */
-    if(testStoppedCondition(server)) {
-        setServerLifecycleState(server, UA_LIFECYCLESTATE_STOPPED);
-    }
-
-    /* Only stop the EventLoop if it is coupled to the server lifecycle  */
-    if(server->config.externalEventLoop) {
-        unlockServer(server);
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Unlock and do one "normal" iteration. This allows threads waiting for the
-     * server lock to proceed before the server lock is destroyed. */
     unlockServer(server);
-    UA_Server_run_iterate(server, true);
-    lockServer(server);
 
-    /* Iterate the EventLoop until the server is stopped */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_Server_run_shutdown_async(server);
     UA_EventLoop *el = server->config.eventLoop;
-    while(!testStoppedCondition(server) &&
-          res == UA_STATUSCODE_GOOD) {
-        res = el->run(el, 100);
+    while(UA_Server_getLifecycleState(server) != UA_LIFECYCLESTATE_STOPPED) {
+        /* Pre-start or post-shutdown workers may finish from timed callbacks.
+         * Start their EventLoop without starting the server's drivers. */
+        if(el->state == UA_EVENTLOOPSTATE_FRESH || el->state == UA_EVENTLOOPSTATE_STOPPED) {
+            UA_StatusCode res = el->start(el);
+            if(res != UA_STATUSCODE_GOOD)
+                return res;
+        }
+        UA_StatusCode res = el->run(el, 100);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+
+        lockServer(server);
+        if(server->state == UA_LIFECYCLESTATE_STOPPING)
+            finishShutdown(server);
+        unlockServer(server);
     }
-
-    /* Stop the EventLoop. Iterate until stopped. */
-    el->stop(el);
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED &&
-          el->state != UA_EVENTLOOPSTATE_FRESH &&
-          res == UA_STATUSCODE_GOOD) {
-        res = el->run(el, 100);
-    }
-
-    /* Set server lifecycle state to stopped if not already the case */
-    setServerLifecycleState(server, UA_LIFECYCLESTATE_STOPPED);
-
-    unlockServer(server);
-    return res;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode

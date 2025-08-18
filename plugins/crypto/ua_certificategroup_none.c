@@ -7,14 +7,6 @@
 
 #include <open62541/plugin/certificategroup_default.h>
 
-static UA_StatusCode
-verifyCertificateAllowAll(UA_CertificateGroup *certGroup,
-                          const UA_ByteString *certificate) {
-    UA_LOG_WARNING(certGroup->logging, UA_LOGCATEGORY_USERLAND,
-                   "No certificate store configured. Accepting the certificate.");
-    return UA_STATUSCODE_GOOD;
-}
-
 static void
 clearVerifyAllowAll(UA_CertificateGroup *certGroup) {
 
@@ -26,7 +18,7 @@ void UA_CertificateGroup_AcceptAll(UA_CertificateGroup *certGroup) {
     if(certGroup->clear)
         certGroup->clear(certGroup);
     UA_NodeId_copy(&groupId, &certGroup->certificateGroupId);
-    certGroup->verifyCertificate = verifyCertificateAllowAll;
+    certGroup->verifyCertificate = NULL;
     certGroup->clear = clearVerifyAllowAll;
     certGroup->getTrustList = NULL;
     certGroup->setTrustList = NULL;
@@ -38,10 +30,8 @@ void UA_CertificateGroup_AcceptAll(UA_CertificateGroup *certGroup) {
 
 #ifndef UA_ENABLE_ENCRYPTION
 UA_StatusCode
-UA_CertificateUtils_verifyApplicationURI(UA_RuleHandling ruleHandling,
-                                         const UA_ByteString *certificate,
-                                         const UA_String *applicationURI,
-                                         UA_Logger *logger) {
+UA_CertificateUtils_verifyApplicationUri(const UA_ByteString *certificate,
+                                         const UA_String *applicationURI) {
     return UA_STATUSCODE_GOOD;
 }
 
@@ -64,6 +54,20 @@ UA_CertificateUtils_getThumbprint(UA_ByteString *certificate,
 }
 
 UA_StatusCode
+UA_CertificateUtils_getExtendedKeyUsage(const UA_ByteString *certificate,
+                                        UA_CertificateEku *extendedKeyUsage) {
+    if(extendedKeyUsage)
+        *extendedKeyUsage = UA_CERTIFICATEEKU_NONE;
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
+UA_CertificateUtils_getKeySize(UA_ByteString *certificate,
+                               size_t *keySize) {
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
 UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
                                       const UA_ByteString *certificate2) {
     return UA_STATUSCODE_BADNOTSUPPORTED;
@@ -76,7 +80,24 @@ UA_CertificateUtils_checkKeyPair(const UA_ByteString *certificate,
 }
 
 UA_StatusCode
+UA_CertificateUtils_checkPrivateKey(const UA_ByteString *privateKey) {
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
 UA_CertificateUtils_checkCA(const UA_ByteString *certificate) {
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
+UA_CertificateUtils_checkApplicationKeyUsage(const UA_ByteString *certificate) {
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
+UA_CertificateUtils_verifyTrustListCertificate(const UA_TrustListDataType *trustList,
+                                               const UA_ByteString *certificate,
+                                               const UA_Logger *logger) {
     return UA_STATUSCODE_BADNOTSUPPORTED;
 }
 #endif

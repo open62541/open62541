@@ -14,16 +14,16 @@
 #include "../encryption/certificates.h"
 
 #include <stdlib.h>
-#include <unistd.h>
-#include <limits.h>
 
 /* For replay with encryption the local nonce needs to be generated in a
  * reproducible fashion. This works as the non-cryptographic RNG is statically
  * initialized. This is *not* the RNG that gets used otherwise for
  * encryption. */
 static UA_StatusCode
-reproducibleNonce(void *policyContext, UA_ByteString *out) {
-    (void)policyContext;
+reproducibleNonce(const UA_SecurityPolicy *sp, void *channelContext,
+                  UA_ByteString *out) {
+    (void)sp;
+    (void)channelContext;
     for(size_t i = 0; i < out->length; i += 4) {
         *(UA_UInt32*)(out->data + i) = UA_UInt32_random();
     }
@@ -49,28 +49,18 @@ createReplayClient(const char *pcap) {
         }
     }
 
-    /* Change the path to the location of the current executable (Linux only) */
-    char exe_path[PATH_MAX];
-    ssize_t pathlen = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if(pathlen < PATH_MAX)
-        exe_path[pathlen] = '\0'; /* Null-terminate the string */
-    else
-        exe_path[PATH_MAX-1] = '\0';
-    char *last_slash = strrchr(exe_path, '/'); /* Find the last slash to isolate the directory */
-    if(last_slash != NULL)
-        *last_slash = '\0'; /* Remove the executable name to get the directory */
-    chdir(exe_path); /* Change the current working directory */
-
     /* Add the replay ConnectionManager */
     UA_ConnectionManager *pcap_cm =
         ConnectionManage_replayPCAP(pcap, true);
-    el->registerEventSource(el, &pcap_cm->eventSource);
+    ck_assert_ptr_nonnull(pcap_cm);
+    ck_assert_uint_eq(el->registerEventSource(el, &pcap_cm->eventSource),
+                      UA_STATUSCODE_GOOD);
 
     return client;
 }
 
 START_TEST(unified_cpp_none) {
-    UA_Client *client = createReplayClient("../../../tests/network_replay/unified_cpp_none.pcap");
+    UA_Client *client = createReplayClient(UA_TEST_PCAP_DIR "unified_cpp_none.pcap");
 
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:48010");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -89,7 +79,7 @@ END_TEST
 #ifdef UA_ENABLE_ENCRYPTION
 START_TEST(unified_cpp_basic256sha256) {
     UA_Client *client =
-        createReplayClient("../../../tests/network_replay/unified_cpp_basic256sha256.pcap");
+        createReplayClient(UA_TEST_PCAP_DIR "unified_cpp_basic256sha256.pcap");
 
     UA_ByteString *trustList = NULL;
     size_t trustListSize = 0;
@@ -120,7 +110,13 @@ START_TEST(unified_cpp_basic256sha256) {
     /* Replace the nonce-generating function in the SecurityPolicies */
     for(size_t i = 0; i < cc->securityPoliciesSize; i++) {
         UA_SecurityPolicy *sp = &cc->securityPolicies[i];
-        sp->symmetricModule.generateNonce = reproducibleNonce;
+        sp->generateNonce = reproducibleNonce;
+    }
+
+    /* Also replace the nonce-generating function in authSecurityPolicies */
+    for(size_t i = 0; i < cc->authSecurityPoliciesSize; i++) {
+        UA_SecurityPolicy *sp = &cc->authSecurityPolicies[i];
+        sp->generateNonce = reproducibleNonce;
     }
 
     /* Reset the rng */
@@ -142,7 +138,7 @@ END_TEST
 
 START_TEST(prosys_basic256sha256) {
     UA_Client *client =
-        createReplayClient("../../../tests/network_replay/prosys_basic256sha256.pcap");
+        createReplayClient(UA_TEST_PCAP_DIR "prosys_basic256sha256.pcap");
 
     UA_ByteString *trustList = NULL;
     size_t trustListSize = 0;
@@ -173,7 +169,13 @@ START_TEST(prosys_basic256sha256) {
     /* Replace the nonce-generating function in the SecurityPolicies */
     for(size_t i = 0; i < cc->securityPoliciesSize; i++) {
         UA_SecurityPolicy *sp = &cc->securityPolicies[i];
-        sp->symmetricModule.generateNonce = reproducibleNonce;
+        sp->generateNonce = reproducibleNonce;
+    }
+
+    /* Also replace the nonce-generating function in authSecurityPolicies */
+    for(size_t i = 0; i < cc->authSecurityPoliciesSize; i++) {
+        UA_SecurityPolicy *sp = &cc->authSecurityPolicies[i];
+        sp->generateNonce = reproducibleNonce;
     }
 
     /* Reset the rng */

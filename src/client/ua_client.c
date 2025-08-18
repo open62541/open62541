@@ -18,15 +18,15 @@
  *    Copyright 2020 (c) Christian von Arnim, ISW University of Stuttgart
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Jan Hermes)
  *    Copyright 2022 (c) Linutronix GmbH (Author: Muddasir Shakil)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/transport_generated.h>
 
 #include "ua_client_internal.h"
-#include "../ua_types_encoding_binary.h"
 
 static void
-clientHouseKeeping(UA_Client *client, void *_);
+clientHouseKeeping(void *client, void *_);
 
 /********************/
 /* Client Lifecycle */
@@ -37,6 +37,10 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
 
     retval = UA_ApplicationDescription_copy(&src->clientDescription, &dst->clientDescription);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = UA_String_copy(&src->endpointUrl, &dst->endpointUrl);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -56,21 +60,64 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
+#ifdef UA_ENABLE_LWS
+    dst->webSocketMaxQueueSize = src->webSocketMaxQueueSize;
+#endif
+    dst->httpAllowUnencrypted = src->httpAllowUnencrypted;
+    dst->httpTimeout = src->httpTimeout;
+    dst->httpMaxMsgSize = src->httpMaxMsgSize;
+    dst->httpMaxDecompressedMsgSize = src->httpMaxDecompressedMsgSize;
+    retval = UA_String_copy(&src->applicationUri, &dst->applicationUri);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = UA_String_copy(&src->authSecurityPolicyUri,
+                            &dst->authSecurityPolicyUri);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = UA_String_copy(&src->sessionName, &dst->sessionName);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
     retval = UA_Array_copy(src->sessionLocaleIds, src->sessionLocaleIdsSize,
                            (void **)&dst->sessionLocaleIds, &UA_TYPES[UA_TYPES_LOCALEID]);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
     dst->sessionLocaleIdsSize = src->sessionLocaleIdsSize;
+    retval = UA_Array_copy(src->namespaces, src->namespacesSize,
+                           (void**)&dst->namespaces, &UA_TYPES[UA_TYPES_STRING]);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    dst->namespacesSize = src->namespacesSize;
+    dst->tcpReuseAddr = src->tcpReuseAddr;
+    dst->allowNonePolicyPassword = src->allowNonePolicyPassword;
+    dst->globalNotificationCallback = src->globalNotificationCallback;
+    dst->lifecycleNotificationCallback = src->lifecycleNotificationCallback;
+    dst->serviceNotificationCallback = src->serviceNotificationCallback;
+#ifdef UA_ENABLE_ENCRYPTION
+    dst->maxTrustListSize = src->maxTrustListSize;
+    dst->maxRejectedListSize = src->maxRejectedListSize;
+#endif
     dst->connectivityCheckInterval = src->connectivityCheckInterval;
+    dst->reconnectInterval = src->reconnectInterval;
+    dst->reconnectIntervalMax = src->reconnectIntervalMax;
     dst->certificateVerification = src->certificateVerification;
     dst->clientContext = src->clientContext;
     dst->customDataTypes = src->customDataTypes;
     dst->eventLoop = src->eventLoop;
     dst->externalEventLoop = src->externalEventLoop;
     dst->inactivityCallback = src->inactivityCallback;
+    dst->maxAsyncServiceCalls = src->maxAsyncServiceCalls;
+    dst->asyncServiceCallRule = src->asyncServiceCallRule;
+    dst->certificateEkuRule = src->certificateEkuRule;
+    dst->endpointDescriptionRule = src->endpointDescriptionRule;
     dst->localConnectionConfig = src->localConnectionConfig;
     dst->logging = src->logging;
+    dst->noSession = src->noSession;
+    dst->noReconnect = src->noReconnect;
+    dst->noNewSession = src->noNewSession;
     if(src->certificateVerification.logging == NULL)
         dst->certificateVerification.logging = dst->logging;
 #ifdef UA_ENABLE_SUBSCRIPTIONS
@@ -84,11 +131,14 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     dst->subscriptionInactivityCallback = src->subscriptionInactivityCallback;
 #endif
     dst->timeout = src->timeout;
-    dst->userTokenPolicy = src->userTokenPolicy;
     dst->securityPolicies = src->securityPolicies;
     dst->securityPoliciesSize = src->securityPoliciesSize;
+    dst->securityPolicyHistory = src->securityPolicyHistory;
     dst->authSecurityPolicies = src->authSecurityPolicies;
     dst->authSecurityPoliciesSize = src->authSecurityPoliciesSize;
+#ifdef UA_ENABLE_ENCRYPTION
+    dst->privateKeyPasswordCallback = src->privateKeyPasswordCallback;
+#endif
 
 cleanup:
     if(retval != UA_STATUSCODE_GOOD) {
@@ -98,6 +148,7 @@ cleanup:
         dst->eventLoop = NULL;
         dst->logging = NULL;
         dst->securityPolicies = NULL;
+        dst->securityPolicyHistory = NULL;
         UA_ClientConfig_clear(dst);
     }
     return retval;
@@ -122,16 +173,17 @@ UA_Client_newWithConfig(const UA_ClientConfig *config) {
 #endif
 
     /* Initialize the namespace mapping */
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
     size_t initialNs = 2 + config->namespacesSize;
     client->namespaces = (UA_String*)UA_calloc(initialNs, sizeof(UA_String));
     if(!client->namespaces)
         goto error;
+
     client->namespacesSize = initialNs;
     client->namespaces[0] = UA_STRING_ALLOC("http://opcfoundation.org/UA/");
     client->namespaces[1] = UA_STRING_NULL; /* Gets set when we connect to the server */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < config->namespacesSize; i++) {
-        res |= UA_String_copy(&client->namespaces[i+2], &config->namespaces[i]);
+        res |= UA_String_copy(&config->namespaces[i], &client->namespaces[i+2]);
     }
     if(res != UA_STATUSCODE_GOOD)
         goto error;
@@ -146,6 +198,21 @@ error:
 
 void
 UA_ClientConfig_clear(UA_ClientConfig *config) {
+    /* Stop and delete owned managers before their borrowed verification group
+     * and other configuration resources are cleared. */
+    UA_EventLoop *el = config->eventLoop;
+    if(el && !config->externalEventLoop) {
+        if(el->state != UA_EVENTLOOPSTATE_FRESH &&
+           el->state != UA_EVENTLOOPSTATE_STOPPED) {
+            el->stop(el);
+            while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
+                el->run(el, 100);
+            }
+        }
+        el->free(el);
+        config->eventLoop = NULL;
+    }
+
     UA_ApplicationDescription_clear(&config->clientDescription);
     UA_String_clear(&config->endpointUrl);
     UA_ExtensionObject_clear(&config->userIdentityToken);
@@ -176,18 +243,13 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
         config->securityPolicies = 0;
     }
 
-    /* Stop and delete the EventLoop */
-    UA_EventLoop *el = config->eventLoop;
-    if(el && !config->externalEventLoop) {
-        if(el->state != UA_EVENTLOOPSTATE_FRESH &&
-           el->state != UA_EVENTLOOPSTATE_STOPPED) {
-            el->stop(el);
-            while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
-                el->run(el, 100);
-            }
-        }
-        el->free(el);
-        config->eventLoop = NULL;
+    while(config->securityPolicyHistory) {
+        UA_ClientConfig_PolicyHistory *previous = config->securityPolicyHistory;
+        config->securityPolicyHistory = previous->next;
+        for(size_t i = 0; i < previous->policiesSize; i++)
+            previous->policies[i].clear(&previous->policies[i]);
+        UA_free(previous->policies);
+        UA_free(previous);
     }
 
     /* Logging */
@@ -202,6 +264,12 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
     }
     config->sessionLocaleIds = NULL;
     config->sessionLocaleIdsSize = 0;
+
+    UA_Array_delete(config->namespaces, config->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
+    config->namespaces = NULL;
+    config->namespacesSize = 0;
+    config->securityPoliciesSize = 0;
+    config->authSecurityPoliciesSize = 0;
 
     /* Custom Data Types */
     UA_cleanupDataTypeWithCustom(config->customDataTypes);
@@ -231,12 +299,16 @@ UA_Client_clear(UA_Client *client) {
     client->sessionState = oldState;
 
     UA_Client_disconnect(client);
+
+    /* Prevent reconnection attempts during the EventLoop teardown
+     * in UA_ClientConfig_clear */
+    client->connectStatus = UA_STATUSCODE_BADSHUTDOWN;
+
     UA_String_clear(&client->discoveryUrl);
     UA_EndpointDescription_clear(&client->endpoint);
 
     UA_ByteString_clear(&client->serverSessionNonce);
     UA_ByteString_clear(&client->clientSessionNonce);
-
     /* Delete the subscriptions */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     __Client_Subscriptions_clear(client);
@@ -245,6 +317,7 @@ UA_Client_clear(UA_Client *client) {
     /* Remove the internal regular callback */
     UA_Client_removeCallback(client, client->houseKeepingCallbackId);
     client->houseKeepingCallbackId = 0;
+    resetReconnect(client);
 
     /* Clean up the SecureChannel */
     UA_SecureChannel_clear(&client->channel);
@@ -254,6 +327,15 @@ UA_Client_clear(UA_Client *client) {
                     &UA_TYPES[UA_TYPES_STRING]);
     client->namespaces = NULL;
     client->namespacesSize = 0;
+
+    /* Call the application notification callback */
+    UA_ClientConfig *config = &client->config;
+    if(config->lifecycleNotificationCallback)
+        config->lifecycleNotificationCallback(client, UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STOPPED,
+                                              UA_KEYVALUEMAP_NULL);
+    if(config->globalNotificationCallback)
+        config->globalNotificationCallback(client, UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STOPPED,
+                                           UA_KEYVALUEMAP_NULL);
 
 #if UA_MULTITHREADING >= 100
     UA_LOCK_DESTROY(&client->clientMutex);
@@ -290,16 +372,79 @@ UA_Client_getConfig(UA_Client *client) {
 
 #if UA_LOGLEVEL <= 300
 static const char *channelStateTexts[14] = {
-    "Fresh", "ReverseListening", "Connecting", "Connected", "ReverseConnected", "RHESent", "HELSent", "HELReceived", "ACKSent",
-    "AckReceived", "OPNSent", "Open", "Closing", "Closed"};
+    "Closed", "ReverseListening", "Connecting", "Connected", "ReverseConnected", "RHESent", "HELSent", "HELReceived", "ACKSent",
+    "AckReceived", "OPNSent", "Open", "Closing"};
 static const char *sessionStateTexts[6] =
     {"Closed", "CreateRequested", "Created",
      "ActivateRequested", "Activated", "Closing"};
 #endif
 
 void
+setConnectStatus(UA_Client *client, UA_StatusCode status) {
+    UA_LOCK_ASSERT(&client->clientMutex);
+
+    /* Closing a timed-out channel cancels outstanding handshake requests.
+     * Keep the timeout as the cause until a new connect resets the status. */
+    if(client->connectStatus != UA_STATUSCODE_BADTIMEOUT)
+        client->connectStatus = status;
+    if(client->connectStatus != UA_STATUSCODE_GOOD)
+        closeSecureChannel(client);
+
+    notifyClientState(client);
+}
+
+/* Keep the one-second housekeeping interval. During an async connect, align
+ * its ticks with the deadline so the EventLoop wakes up even on a silent link. */
+static UA_StatusCode
+scheduleHouseKeeping(UA_Client *client) {
+    UA_EventLoop *el = client->config.eventLoop;
+    const UA_DateTime *baseTime = client->connectDeadline ? &client->connectDeadline : NULL;
+    UA_TimerPolicy policy = baseTime ? UA_TIMERPOLICY_BASETIME : UA_TIMERPOLICY_CURRENTTIME;
+    UA_StatusCode res;
+    if(client->houseKeepingCallbackId)
+        res = el->modifyTimer(el, client->houseKeepingCallbackId, 1000.0, baseTime, policy);
+    else
+        res = el->addTimer(el, clientHouseKeeping, client, NULL, 1000.0, baseTime,
+                           policy, &client->houseKeepingCallbackId);
+
+    /* An external loop may already be waiting with the old poll timeout. */
+    if(res == UA_STATUSCODE_GOOD && baseTime && el->state == UA_EVENTLOOPSTATE_STARTED &&
+       el->cancel)
+        el->cancel(el);
+    return res;
+}
+
+UA_StatusCode
+setConnectDeadline(UA_Client *client, UA_DateTime deadline) {
+    if(client->connectDeadline == deadline)
+        return UA_STATUSCODE_GOOD;
+    client->connectDeadline = deadline;
+    /* Startup installs the timer if this is the first connect. */
+    if(!client->houseKeepingCallbackId)
+        return UA_STATUSCODE_GOOD;
+    return scheduleHouseKeeping(client);
+}
+
+void
 notifyClientState(UA_Client *client) {
     UA_LOCK_ASSERT(&client->clientMutex);
+
+    /* Network callbacks can run before the next timer dispatch. Check the
+     * deadline before reporting a successful handshake. */
+    if(client->connectDeadline) {
+        UA_EventLoop *el = client->config.eventLoop;
+        if(client->connectStatus != UA_STATUSCODE_GOOD) {
+            setConnectDeadline(client, 0);
+        } else if(el->dateTime_nowMonotonic(el) >= client->connectDeadline) {
+            setConnectDeadline(client, 0);
+            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "The connection has timed out before it could be fully opened");
+            setConnectStatus(client, UA_STATUSCODE_BADTIMEOUT);
+            return;
+        } else if(isFullyConnected(client)) {
+            setConnectDeadline(client, 0);
+        }
+    }
 
     if(client->connectStatus == client->oldConnectStatus &&
        client->channel.state == client->oldChannelState &&
@@ -343,10 +488,23 @@ notifyClientState(UA_Client *client) {
 /* Raw Services */
 /****************/
 
+static void
+removeAsyncServiceCall(UA_Client *client, AsyncServiceCall *ac);
+
+UA_UInt32
+__Client_nextRequestId(UA_Client *client) {
+    UA_LOCK_ASSERT(&client->clientMutex);
+    do {
+        if(++client->requestId == 0)
+            client->requestId++;
+    } while(__Client_AsyncService_find(client, client->requestId));
+    return client->requestId;
+}
+
 /* For both synchronous and asynchronous service calls */
 static UA_StatusCode
 sendRequest(UA_Client *client, const void *request,
-            const UA_DataType *requestType, UA_UInt32 *requestId) {
+            const UA_DataType *requestType, AsyncServiceCall *ac) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
     /* Renew SecureChannel if necessary */
@@ -382,7 +540,20 @@ sendRequest(UA_Client *client, const void *request,
         rr->timeoutHint = client->config.timeout;
 
     /* Generate the request id */
-    UA_UInt32 rqId = ++client->requestId;
+    UA_UInt32 rqId = __Client_nextRequestId(client);
+
+    /* Register before sending. This makes the service-call record the single
+     * correlation point for TCP and direct HTTP, even if a ConnectionManager
+     * reports a request failure without another EventLoop iteration. */
+    ac->requestId = rqId;
+    ac->requestHandle = rr->requestHandle;
+    ac->start = el->dateTime_nowMonotonic(el);
+    ac->timeout = rr->timeoutHint;
+    if(ac->timeout == 0)
+        ac->timeout = UA_UINT32_MAX; /* 0 -> unlimited */
+    LIST_INSERT_HEAD(&client->asyncServiceCalls, ac, pointers);
+    if(ac->applicationCall)
+        client->outstandingAsyncServiceCalls++;
 
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     UA_LOG_DEBUG_CHANNEL(client->config.logging, &client->channel,
@@ -396,84 +567,74 @@ sendRequest(UA_Client *client, const void *request,
 
     /* Send the message */
     UA_StatusCode retval =
-        UA_SecureChannel_sendSymmetricMessage(&client->channel, rqId,
-                                              UA_MESSAGETYPE_MSG, rr, requestType);
+        UA_SecureChannel_sendMSG(&client->channel, rqId, rr, requestType);
 
     rr->authenticationToken = oldToken; /* Set back to the original token */
 
-    /* Sending failed. The SecureChannel cannot recover from that. Call
-     * closeSecureChannel to a) close from our end and b) set the session to
-     * non-activated. */
-    if(retval != UA_STATUSCODE_GOOD)
+    /* A stream write failure invalidates the transport framing. An HTTP POST
+     * is request-local and does not invalidate sibling requests or the logical
+     * SecureChannel. */
+    if(retval != UA_STATUSCODE_GOOD &&
+       client->channel.transport != UA_SECURECHANNEL_TRANSPORT_HTTP)
         closeSecureChannel(client);
 
-    /* Return the request id */
-    *requestId = rqId;
+    if(retval != UA_STATUSCODE_GOOD)
+        removeAsyncServiceCall(client, ac);
     return retval;
 }
 
 static const UA_NodeId
 serviceFaultId = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_SERVICEFAULT_ENCODING_DEFAULTBINARY}};
 
-/* Look for the async callback in the linked list, execute and delete it */
-static UA_StatusCode
-processMSGResponse(UA_Client *client, UA_UInt32 requestId,
-                   const UA_ByteString *msg) {
-    /* Find the callback */
+static void
+removeAsyncServiceCall(UA_Client *client, AsyncServiceCall *ac) {
+    LIST_REMOVE(ac, pointers);
+    if(ac->applicationCall) {
+        UA_assert(client->outstandingAsyncServiceCalls > 0);
+        client->outstandingAsyncServiceCalls--;
+    }
+}
+
+AsyncServiceCall *
+__Client_AsyncService_find(UA_Client *client, UA_UInt32 requestId) {
     AsyncServiceCall *ac;
     LIST_FOREACH(ac, &client->asyncServiceCalls, pointers) {
         if(ac->requestId == requestId)
-            break;
+            return ac;
     }
+    return NULL;
+}
 
-    /* Part 6, 6.7.6: After the security validation is complete the receiver
-     * shall verify the RequestId and the SequenceNumber. If these checks fail a
-     * Bad_SecurityChecksFailed error is reported. The RequestId only needs to
-     * be verified by the Client since only the Client knows if it is valid or
-     * not. */
-    if(!ac) {
-        UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                       "Request with unknown RequestId %u", requestId);
-        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    }
-
-    UA_Response asyncResponse;
-    UA_Response *response = (ac->syncResponse) ? ac->syncResponse : &asyncResponse;
-    const UA_DataType *responseType = ac->responseType;
-
-    /* Dequeue ac. We might disconnect the client (remove all ac) in the callback. */
-    LIST_REMOVE(ac, pointers);
-
-    /* Decode the response type */
+static UA_StatusCode
+decodeBinaryServiceResponse(UA_Client *client, const UA_ByteString *msg,
+                            const UA_DataType *expectedType,
+                            UA_Response *response,
+                            const UA_DataType **responseType) {
     size_t offset = 0;
     UA_NodeId responseTypeId;
-    UA_StatusCode retval = UA_NodeId_decodeBinary(msg, &offset, &responseTypeId);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto process;
+    UA_NodeId_init(&responseTypeId);
+    UA_StatusCode res = UA_NodeId_decodeBinary(msg, &offset, &responseTypeId);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_NodeId_clear(&responseTypeId);
+        return res;
+    }
 
-    /* Verify the type of the response */
-    if(!UA_NodeId_equal(&responseTypeId, &ac->responseType->binaryEncodingId)) {
-        /* Initialize before switching the responseType to ServiceFault.
-         * Otherwise the decoding will leave fields from the original response
-         * type uninitialized. */
-        UA_init(response, ac->responseType);
+    if(!UA_NodeId_equal(&responseTypeId, &expectedType->binaryEncodingId)) {
         if(UA_NodeId_equal(&responseTypeId, &serviceFaultId)) {
-            /* Decode as a ServiceFault, i.e. only the response header */
-            UA_LOG_INFO(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                        "Received a ServiceFault response");
-            responseType = &UA_TYPES[UA_TYPES_SERVICEFAULT];
+            UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "Received a ServiceFault response");
+            *responseType = &UA_TYPES[UA_TYPES_SERVICEFAULT];
         } else {
             UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                          "Service response type does not match");
-            retval = UA_STATUSCODE_BADCOMMUNICATIONERROR;
-            goto process; /* Do not decode */
+            UA_NodeId_clear(&responseTypeId);
+            return UA_STATUSCODE_BADCOMMUNICATIONERROR;
         }
     }
 
-    /* Decode the response */
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                 "Decode a message of type %s", responseType->typeName);
+                 "Decode a message of type %s", (*responseType)->typeName);
 #else
     UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
                  "Decode a message of type %" PRIu32,
@@ -481,14 +642,123 @@ processMSGResponse(UA_Client *client, UA_UInt32 requestId,
 #endif
 
     UA_DecodeBinaryOptions opt;
-    memset(&opt, 0, sizeof(UA_DecodeBinaryOptions));
+    memset(&opt, 0, sizeof(opt));
     opt.customTypes = client->config.customDataTypes;
-    retval = UA_decodeBinaryInternal(msg, &offset, response, responseType, &opt);
+    opt.namespaceMapping = client->channel.namespaceMapping;
+    res = UA_decodeBinaryInternal(msg, &offset, response, *responseType, &opt);
+    if(res == UA_STATUSCODE_GOOD && offset != msg->length)
+        res = UA_STATUSCODE_BADDECODINGERROR;
+    UA_NodeId_clear(&responseTypeId);
+    return res;
+}
 
- process:
+#ifdef UA_ENABLE_JSON_ENCODING
+static UA_StatusCode
+decodeJsonServiceResponse(UA_Client *client, const UA_ByteString *msg,
+                          const UA_DataType *expectedType,
+                          UA_Response *response,
+                          const UA_DataType **responseType) {
+    UA_ExtensionObject envelope;
+    UA_ExtensionObject_init(&envelope);
+    UA_DecodeJsonOptions opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.customTypes = client->config.customDataTypes;
+    opt.namespaceMapping = client->channel.namespaceMapping;
+    UA_StatusCode res = UA_decodeJson(
+        msg, &envelope, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT], &opt);
+    if(res == UA_STATUSCODE_GOOD &&
+       (envelope.encoding != UA_EXTENSIONOBJECT_DECODED ||
+        !envelope.content.decoded.type || !envelope.content.decoded.data))
+        res = UA_STATUSCODE_BADDECODINGERROR;
+
+    if(res == UA_STATUSCODE_GOOD) {
+        const UA_DataType *actualType = envelope.content.decoded.type;
+        if(actualType == expectedType) {
+            res = UA_copy(envelope.content.decoded.data, response,
+                          expectedType);
+        } else if(actualType == &UA_TYPES[UA_TYPES_SERVICEFAULT]) {
+            UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "Received a ServiceFault response");
+            *responseType = actualType;
+            const UA_ServiceFault *fault =
+                (const UA_ServiceFault *)envelope.content.decoded.data;
+            res = UA_ResponseHeader_copy(&fault->responseHeader,
+                                         &response->responseHeader);
+        } else {
+            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "Service response type does not match");
+            res = UA_STATUSCODE_BADCOMMUNICATIONERROR;
+        }
+    }
+
+    UA_ExtensionObject_clear(&envelope);
+    return res;
+}
+#endif
+
+static UA_StatusCode
+decodeServiceResponse(UA_Client *client, const UA_ByteString *msg,
+                      UA_SecureChannelEncoding encoding,
+                      const UA_DataType *expectedType, UA_Response *response,
+                      const UA_DataType **responseType) {
+    switch(encoding) {
+    case UA_SECURECHANNEL_ENCODING_BINARY:
+        return decodeBinaryServiceResponse(client, msg, expectedType, response,
+                                           responseType);
+#ifdef UA_ENABLE_JSON_ENCODING
+    case UA_SECURECHANNEL_ENCODING_JSON:
+        return decodeJsonServiceResponse(client, msg, expectedType, response,
+                                         responseType);
+#endif
+    default:
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    }
+}
+
+/* Look for the async callback in the linked list, execute and delete it */
+UA_StatusCode
+__Client_processServiceResponsePayload(UA_Client *client, UA_UInt32 requestId,
+                                       const UA_ByteString *msg,
+                                       UA_SecureChannelEncoding encoding) {
+    UA_ClientConfig *config = &client->config;
+
+    /* Find the callback */
+    AsyncServiceCall *ac = __Client_AsyncService_find(client, requestId);
+
+    /* Part 6, 6.7.6: After the security validation is complete the receiver
+     * shall verify the RequestId and the SequenceNumber. If these checks fail a
+     * Bad_SecurityChecksFailed error is reported. The RequestId only needs to
+     * be verified by the Client since only the Client knows if it is valid or
+     * not.
+     *
+     * But! If an async request has timed out, the RequestId is no longer found.
+     * In theory the server should send an error back before the timeout. But
+     * not all do. In these cases we don't want to close the entire
+     * SecureChannel and just log a warning. The service callback has already
+     * been notified about the timeout before. */
+    if(!ac) {
+        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_CLIENT,
+                       "Request with unknown RequestId %u", requestId);
+        return UA_STATUSCODE_GOOD;
+    }
+
+    UA_Response asyncResponse;
+    UA_Response *response = (ac->syncResponse) ? ac->syncResponse : &asyncResponse;
+    const UA_DataType *responseType = ac->responseType;
+    if(!ac->syncResponse)
+        UA_init(response, ac->responseType);
+
+    /* Dequeue ac. We might disconnect the client (remove all ac) in the callback. */
+    removeAsyncServiceCall(client, ac);
+
+    /* Decode the response */
+    UA_StatusCode retval = decodeServiceResponse(
+        client, msg, encoding, ac->responseType, response,
+        &responseType);
+
     /* Process the received MSG response */
     if(retval != UA_STATUSCODE_GOOD) {
-        UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_CLIENT,
                        "Could not decode the response with RequestId %u with status %s",
                        (unsigned)requestId, UA_StatusCode_name(retval));
         response->responseHeader.serviceResult = retval;
@@ -502,35 +772,75 @@ processMSGResponse(UA_Client *client, UA_UInt32 requestId,
         /* Clean up the session information and reset the state */
         cleanupSession(client);
 
-        if(client->config.noNewSession) {
+        if(config->noNewSession) {
             /* Configuration option to not create a new Session. Disconnect the
              * client. */
             client->connectStatus = response->responseHeader.serviceResult;
-            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+            UA_LOG_ERROR(config->logging, UA_LOGCATEGORY_CLIENT,
                          "Session cannot be activated with StatusCode %s. "
                          "The client is configured not to create a new Session.",
                          UA_StatusCode_name(client->connectStatus));
             closeSecureChannel(client);
         } else {
-            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+            UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_CLIENT,
                            "Session no longer valid. A new Session is created for the next "
                            "Service request but we do not re-send the current request.");
         }
     }
 
-    /* Call the async callback. This is the only thread with access to ac. So we
-     * can just unlock for the callback into userland. */
-    if(ac->callback)
+    /* Prepare the notification payload */
+    UA_ApplicationNotificationType nt;
+    UA_STATIC_THREAD_LOCAL UA_KeyValuePair notifyPayload[4] = {
+        {{0, UA_STRING_STATIC("securechannel-id")}, {0}},
+        {{0, UA_STRING_STATIC("session-id")}, {0}},
+        {{0, UA_STRING_STATIC("request-id")}, {0}},
+        {{0, UA_STRING_STATIC("service-type")}, {0}}
+    };
+    UA_KeyValueMap notifyPayloadMap = {4, notifyPayload};
+    if(config->globalNotificationCallback || config->serviceNotificationCallback) {
+        UA_Variant_setScalar(&notifyPayload[0].value,
+                             &client->channel.securityToken.channelId,
+                             &UA_TYPES[UA_TYPES_UINT32]);
+        UA_Variant_setScalar(&notifyPayload[1].value, &client->sessionId,
+                             &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&notifyPayload[2].value, &requestId,
+                             &UA_TYPES[UA_TYPES_UINT32]);
+        UA_Variant_setScalar(&notifyPayload[3].value,
+                             (void *)(uintptr_t)&ac->responseType->typeId,
+                             &UA_TYPES[UA_TYPES_NODEID]);
+    }
+
+    if(ac->callback) {
+        /* Notify with UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN before the
+         * service response is processed asynchronously */
+        nt = UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN;
+        if(config->serviceNotificationCallback)
+            config->serviceNotificationCallback(client, nt, notifyPayloadMap);
+        if(config->globalNotificationCallback)
+            config->globalNotificationCallback(client, nt, notifyPayloadMap);
+
+        /* Call the async callback */
         ac->callback(client, ac->userdata, requestId, response);
+    }
+
+    /* Always notify with UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_END that the
+     * service was processed. For the synchronous case this gets called before
+     * the response is returned together with the main control flow. */
+    nt = UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_END;
+    if(config->serviceNotificationCallback)
+        config->serviceNotificationCallback(client, nt, notifyPayloadMap);
+    if(config->globalNotificationCallback)
+        config->globalNotificationCallback(client, nt, notifyPayloadMap);
 
     /* Clean up */
-    UA_NodeId_clear(&responseTypeId);
+    UA_ByteString_clear(&ac->httpResponseBody);
     if(!ac->syncResponse) {
         UA_clear(response, ac->responseType);
         UA_free(ac);
     } else {
-        /* Return a special status code after processing a synchronous message.
-         * This makes the client return control immediately. */
+        /* Mark every consumed synchronous response as complete, including a
+         * malformed one. Otherwise the caller keeps waiting with an entry that
+         * has already been removed from the request list. */
         ac->syncResponse = NULL; /* Indicate that response was received */
         if(retval == UA_STATUSCODE_GOOD)
             retval = UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
@@ -574,7 +884,8 @@ processServiceResponse(UA_Client *client, UA_SecureChannel *channel,
     case UA_MESSAGETYPE_MSG:
         UA_LOG_DEBUG_CHANNEL(client->config.logging, channel, "Process MSG message "
                              "with RequestId %u", requestId);
-        return processMSGResponse(client, requestId, message);
+        return __Client_processServiceResponsePayload(
+            client, requestId, message, UA_SECURECHANNEL_ENCODING_BINARY);
     default:
         UA_LOG_TRACE_CHANNEL(client->config.logging, channel,
                              "Invalid message type");
@@ -589,7 +900,7 @@ __Client_Service(UA_Client *client, const void *request,
                  const UA_DataType *responseType) {
     UA_ResponseHeader *respHeader = (UA_ResponseHeader*)response;
 
-    /* Initialize. Response is valied in case of aborting. */
+    /* Initialize. Response is valid in case of aborting. */
     UA_init(response, responseType);
 
     /* Verify that the EventLoop is running */
@@ -615,13 +926,18 @@ __Client_Service(UA_Client *client, const void *request,
      * reconnection within the EventLoop run method. */
     UA_UInt32 channelId = client->channel.securityToken.channelId;
 
-    /* Send the request */
-    UA_UInt32 requestId = 0;
-    UA_StatusCode retval = sendRequest(client, request, requestType, &requestId);
+    /* Set up and register the synchronous service call before sending. */
+    AsyncServiceCall ac;
+    memset(&ac, 0, sizeof(ac));
+    ac.responseType = responseType;
+    ac.syncResponse = (UA_Response*)response;
+    ac.applicationCall = false;
+    UA_StatusCode retval = sendRequest(client, request, requestType, &ac);
     if(retval != UA_STATUSCODE_GOOD) {
         /* If sending failed, the status is set to closing. The SecureChannel is
          * the actually closed in the next iteration of the EventLoop. */
-        UA_assert(client->channel.state == UA_SECURECHANNELSTATE_CLOSING ||
+        UA_assert(client->channel.transport == UA_SECURECHANNEL_TRANSPORT_HTTP ||
+                  client->channel.state == UA_SECURECHANNELSTATE_CLOSING ||
                   client->channel.state == UA_SECURECHANNELSTATE_CLOSED);
         UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
                        "Sending the request failed with status %s",
@@ -630,22 +946,6 @@ __Client_Service(UA_Client *client, const void *request,
         respHeader->serviceResult = retval;
         return;
     }
-
-    /* Temporarily insert an AsyncServiceCall */
-    const UA_RequestHeader *rh = (const UA_RequestHeader*)request;
-    AsyncServiceCall ac;
-    ac.callback = NULL;
-    ac.userdata = NULL;
-    ac.responseType = responseType;
-    ac.syncResponse = (UA_Response*)response;
-    ac.requestId = requestId;
-    ac.start = el->dateTime_nowMonotonic(el); /* Start timeout after sending */
-    ac.timeout = rh->timeoutHint;
-    ac.requestHandle = rh->requestHandle;
-    if(ac.timeout == 0)
-        ac.timeout = UA_UINT32_MAX; /* 0 -> unlimited */
-
-    LIST_INSERT_HEAD(&client->asyncServiceCalls, &ac, pointers);
 
     /* Time until which the request has to be answered */
     UA_DateTime maxDate = ac.start + ((UA_DateTime)ac.timeout * UA_DATETIME_MSEC);
@@ -675,8 +975,12 @@ __Client_Service(UA_Client *client, const void *request,
         if(retval != UA_STATUSCODE_GOOD)
             break;
 
-        /* The channel is no longer the same or was closed */
-        if(channelId != client->channel.securityToken.channelId) {
+        /* The channel is no longer the same or was closed. The response can
+         * no longer arrive, also if the client re-dials with the connectStatus
+         * staying Good. */
+        if(channelId != client->channel.securityToken.channelId ||
+           (client->channel.transport != UA_SECURECHANNEL_TRANSPORT_HTTP &&
+            client->channel.state != UA_SECURECHANNELSTATE_OPEN)) {
             retval = UA_STATUSCODE_BADSECURECHANNELCLOSED;
             break;
         }
@@ -692,6 +996,7 @@ __Client_Service(UA_Client *client, const void *request,
 
     /* Detach from the internal async service list */
     LIST_REMOVE(&ac, pointers);
+    UA_ByteString_clear(&ac.httpResponseBody);
 
     /* Return the status code */
     respHeader->serviceResult = retval;
@@ -704,6 +1009,7 @@ __Client_Service(UA_Client *client, const void *request,
 static void
 __Client_AsyncService_cancel(UA_Client *client, AsyncServiceCall *ac,
                              UA_StatusCode statusCode) {
+    UA_ByteString_clear(&ac->httpResponseBody);
     /* Set the status for the synchronous service call. Don't free the ac. */
     if(ac->syncResponse) {
         ac->syncResponse->responseHeader.serviceResult = statusCode;
@@ -727,12 +1033,27 @@ __Client_AsyncService_cancel(UA_Client *client, AsyncServiceCall *ac,
 }
 
 void
+__Client_AsyncService_fail(UA_Client *client, UA_UInt32 requestId,
+                           UA_StatusCode statusCode) {
+    AsyncServiceCall *ac = __Client_AsyncService_find(client, requestId);
+    if(ac) {
+        removeAsyncServiceCall(client, ac);
+        __Client_AsyncService_cancel(client, ac, statusCode);
+        return;
+    }
+    UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                 "Ignoring failure for unknown RequestId %u",
+                 (unsigned)requestId);
+}
+
+void
 __Client_AsyncService_removeAll(UA_Client *client, UA_StatusCode statusCode) {
     /* Make this function reentrant. One of the async callbacks could indirectly
      * operate on the list. Moving all elements to a local list before iterating
      * that. */
     UA_AsyncServiceList asyncServiceCalls = client->asyncServiceCalls;
     LIST_INIT(&client->asyncServiceCalls);
+    client->outstandingAsyncServiceCalls = 0;
     if(asyncServiceCalls.lh_first)
         asyncServiceCalls.lh_first->pointers.le_prev = &asyncServiceCalls.lh_first;
 
@@ -745,11 +1066,73 @@ __Client_AsyncService_removeAll(UA_Client *client, UA_StatusCode statusCode) {
 }
 
 UA_StatusCode
-__Client_AsyncService(UA_Client *client, const void *request,
-                      const UA_DataType *requestType,
-                      UA_ClientAsyncServiceCallback callback,
-                      const UA_DataType *responseType,
-                      void *userdata, UA_UInt32 *requestId) {
+__Client_AsyncServiceAdmission(UA_Client *client) {
+    UA_LOCK_ASSERT(&client->clientMutex);
+    if(client->channel.state != UA_SECURECHANNELSTATE_OPEN)
+        return UA_STATUSCODE_BADSERVERNOTCONNECTED;
+
+    UA_ClientConfig *cc = &client->config;
+    if(cc->maxAsyncServiceCalls == 0 ||
+       client->outstandingAsyncServiceCalls < cc->maxAsyncServiceCalls)
+        return UA_STATUSCODE_GOOD;
+
+    if(cc->asyncServiceCallRule <= UA_RULEHANDLING_ABORT)
+        return UA_STATUSCODE_BADTOOMANYOPERATIONS;
+
+    if(cc->asyncServiceCallRule == UA_RULEHANDLING_WARN) {
+        UA_LOG_WARNING(cc->logging, UA_LOGCATEGORY_CLIENT,
+                       "Maximum number of outstanding asynchronous service calls "
+                       "reached (%u); waiting for capacity",
+                       (unsigned)cc->maxAsyncServiceCalls);
+    }
+
+    UA_EventLoop *el = cc->eventLoop;
+    UA_DateTime now = el->dateTime_nowMonotonic(el);
+    UA_DateTime deadline = now + (UA_DateTime)cc->timeout * UA_DATETIME_MSEC;
+    while(cc->maxAsyncServiceCalls > 0 &&
+          client->outstandingAsyncServiceCalls >= cc->maxAsyncServiceCalls) {
+        UA_UInt32 timeout = cc->timeout;
+        if(cc->timeout > 0) {
+            now = el->dateTime_nowMonotonic(el);
+            if(now >= deadline)
+                return UA_STATUSCODE_BADTIMEOUT;
+            timeout = (UA_UInt32)((deadline - now) / UA_DATETIME_MSEC);
+            if(timeout == 0)
+                timeout = 1;
+        }
+
+        UA_StatusCode res = el->run(el, timeout);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        if(client->connectStatus != UA_STATUSCODE_GOOD)
+            return client->connectStatus;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Services that are not bound to a Session (Part 4, 5.4, 5.6, and the
+ * CloseSession that ends one) */
+static UA_Boolean
+isSessionlessRequest(const UA_DataType *requestType) {
+    return requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_GETENDPOINTSREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_FINDSERVERSREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_FINDSERVERSONNETWORKREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_REGISTERSERVERREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_REGISTERSERVER2REQUEST];
+}
+
+static UA_StatusCode
+asyncServiceWithContext(UA_Client *client, const void *request,
+                        const UA_DataType *requestType,
+                        UA_ClientAsyncServiceCallback callback,
+                        const UA_DataType *responseType,
+                        void *userdata,
+                        const UA_AsyncCallbackContext *context,
+                        UA_UInt32 *requestId, UA_Boolean applicationCall,
+                        UA_Boolean admitted) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
     /* Is the SecureChannel connected? */
@@ -759,37 +1142,48 @@ __Client_AsyncService(UA_Client *client, const void *request,
         return UA_STATUSCODE_BADSERVERNOTCONNECTED;
     }
 
+    /* A request bound to a Session goes out only once the Session is
+     * activated. Sent while it is being (re-)activated, it would carry no
+     * AuthenticationToken. The server answers BadSessionIdInvalid, and
+     * processing that answer discards the Session being activated. */
+    if(!client->config.noSession &&
+       client->sessionState != UA_SESSIONSTATE_ACTIVATED &&
+       !isSessionlessRequest(requestType))
+        return UA_STATUSCODE_BADSESSIONNOTACTIVATED;
+
+    if(applicationCall && !admitted) {
+        UA_StatusCode res = __Client_AsyncServiceAdmission(client);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
     /* Prepare the entry for the linked list */
-    AsyncServiceCall *ac = (AsyncServiceCall*)UA_malloc(sizeof(AsyncServiceCall));
+    AsyncServiceCall *ac = (AsyncServiceCall*)UA_calloc(1, sizeof(AsyncServiceCall));
     if(!ac)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    /* Call the service and set the requestId */
-    UA_StatusCode retval = sendRequest(client, request, requestType, &ac->requestId);
+    /* Set up the canonical service-call record before sending. */
+    ac->callback = callback;
+    ac->responseType = responseType;
+    if(context) {
+        ac->context = *context;
+        ac->userdata = &ac->context;
+    } else {
+        ac->userdata = userdata;
+    }
+    ac->syncResponse = NULL;
+    ac->applicationCall = applicationCall;
+    UA_StatusCode retval = sendRequest(client, request, requestType, ac);
     if(retval != UA_STATUSCODE_GOOD) {
         /* If sending failed, the status is set to closing. The SecureChannel is
-         * the actually closed in the next iteration of the EventLoop. */
-        UA_assert(client->channel.state == UA_SECURECHANNELSTATE_CLOSING ||
+         * actually closed in the next iteration of the EventLoop. */
+        UA_assert(client->channel.transport == UA_SECURECHANNEL_TRANSPORT_HTTP ||
+                  client->channel.state == UA_SECURECHANNELSTATE_CLOSING ||
                   client->channel.state == UA_SECURECHANNELSTATE_CLOSED);
         UA_free(ac);
         notifyClientState(client);
         return retval;
     }
-
-    /* Set up the AsyncServiceCall for processing the response */
-    UA_EventLoop *el = client->config.eventLoop;
-    const UA_RequestHeader *rh = (const UA_RequestHeader*)request;
-    ac->callback = callback;
-    ac->responseType = responseType;
-    ac->userdata = userdata;
-    ac->syncResponse = NULL;
-    ac->start = el->dateTime_nowMonotonic(el);
-    ac->timeout = rh->timeoutHint;
-    ac->requestHandle = rh->requestHandle;
-    if(ac->timeout == 0)
-        ac->timeout = UA_UINT32_MAX; /* 0 -> unlimited */
-
-    LIST_INSERT_HEAD(&client->asyncServiceCalls, ac, pointers);
 
     /* Return the generated request id */
     if(requestId)
@@ -799,6 +1193,63 @@ __Client_AsyncService(UA_Client *client, const void *request,
     notifyClientState(client);
 
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+__Client_AsyncServiceWithContext(UA_Client *client, const void *request,
+                                 const UA_DataType *requestType,
+                                 UA_ClientAsyncServiceCallback callback,
+                                 const UA_DataType *responseType,
+                                 void *userdata,
+                                 const UA_AsyncCallbackContext *context,
+                                 UA_UInt32 *requestId) {
+    return asyncServiceWithContext(client, request, requestType, callback,
+                                   responseType, userdata, context, requestId,
+                                   true, false);
+}
+
+UA_StatusCode
+__Client_AsyncServiceWithContextAdmitted(
+    UA_Client *client, const void *request, const UA_DataType *requestType,
+    UA_ClientAsyncServiceCallback callback, const UA_DataType *responseType,
+    void *userdata, const UA_AsyncCallbackContext *context,
+    UA_UInt32 *requestId) {
+    return asyncServiceWithContext(client, request, requestType, callback,
+                                   responseType, userdata, context, requestId,
+                                   true, true);
+}
+
+UA_StatusCode
+__Client_AsyncServiceAdmitted(UA_Client *client, const void *request,
+                              const UA_DataType *requestType,
+                              UA_ClientAsyncServiceCallback callback,
+                              const UA_DataType *responseType,
+                              void *userdata, UA_UInt32 *requestId) {
+    return __Client_AsyncServiceWithContextAdmitted(
+        client, request, requestType, callback, responseType, userdata, NULL,
+        requestId);
+}
+
+UA_StatusCode
+__Client_AsyncService(UA_Client *client, const void *request,
+                      const UA_DataType *requestType,
+                      UA_ClientAsyncServiceCallback callback,
+                      const UA_DataType *responseType,
+                      void *userdata, UA_UInt32 *requestId) {
+    return __Client_AsyncServiceWithContext(client, request, requestType,
+                                            callback, responseType, userdata, NULL,
+                                            requestId);
+}
+
+UA_StatusCode
+__Client_AsyncServiceInternal(UA_Client *client, const void *request,
+                              const UA_DataType *requestType,
+                              UA_ClientAsyncServiceCallback callback,
+                              const UA_DataType *responseType,
+                              void *userdata, UA_UInt32 *requestId) {
+    return asyncServiceWithContext(client, request, requestType, callback,
+                                   responseType, userdata, NULL, requestId,
+                                   false, true);
 }
 
 static UA_StatusCode
@@ -912,7 +1363,7 @@ asyncServiceTimeoutCheck(UA_Client *client) {
         if(!ac->timeout)
            continue;
         if(ac->start + (UA_DateTime)(ac->timeout * UA_DATETIME_MSEC) <= now) {
-            LIST_REMOVE(ac, pointers);
+            removeAsyncServiceCall(client, ac);
             LIST_INSERT_HEAD(&asyncServiceCalls, ac, pointers);
         }
     }
@@ -920,13 +1371,17 @@ asyncServiceTimeoutCheck(UA_Client *client) {
     /* Cancel and remove the elements from the local list */
     LIST_FOREACH_SAFE(ac, &asyncServiceCalls, pointers, ac_tmp) {
         LIST_REMOVE(ac, pointers);
+        /* Reset the pointers to pacify clang-analyzer */
+        ac->pointers.le_next = NULL;
+        ac->pointers.le_prev = NULL;
         __Client_AsyncService_cancel(client, ac, UA_STATUSCODE_BADTIMEOUT);
     }
 }
 
 static void
 backgroundConnectivityCallback(UA_Client *client, void *userdata,
-                               UA_UInt32 requestId, const UA_ReadResponse *response) {
+                               UA_UInt32 requestId, void *response_) {
+    const UA_ReadResponse *response = (const UA_ReadResponse*)response_;
     lockClient(client);
     if(response->responseHeader.serviceResult == UA_STATUSCODE_BADTIMEOUT) {
         if(client->config.inactivityCallback)
@@ -941,6 +1396,11 @@ backgroundConnectivityCallback(UA_Client *client, void *userdata,
 static void
 __Client_backgroundConnectivity(UA_Client *client) {
     if(!client->config.connectivityCheckInterval)
+        return;
+
+    /* Only probe the server once the Session is activated. A Read during
+     * session activation can be rejected with a ServiceFault. */
+    if(client->sessionState != UA_SESSIONSTATE_ACTIVATED)
         return;
 
     if(client->pendingConnectivityCheck)
@@ -963,21 +1423,27 @@ __Client_backgroundConnectivity(UA_Client *client) {
     request.nodesToRead = &rvid;
     request.nodesToReadSize = 1;
     UA_StatusCode retval =
-        __Client_AsyncService(client, &request, &UA_TYPES[UA_TYPES_READREQUEST],
-                              (UA_ClientAsyncServiceCallback)backgroundConnectivityCallback,
-                              &UA_TYPES[UA_TYPES_READRESPONSE], NULL, NULL);
+        __Client_AsyncServiceInternal(client, &request,
+                                      &UA_TYPES[UA_TYPES_READREQUEST],
+                                      backgroundConnectivityCallback,
+                                      &UA_TYPES[UA_TYPES_READRESPONSE], NULL, NULL);
     if(retval == UA_STATUSCODE_GOOD)
         client->pendingConnectivityCheck = true;
 }
 
 /* Regular housekeeping activities in the client -- called via a cyclic callback */
 static void
-clientHouseKeeping(UA_Client *client, void *_) {
+clientHouseKeeping(void *client_, void *_) {
+    UA_Client *client = (UA_Client*)client_;
     lockClient(client);
 
     UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
                  "Internally check the the client state and "
                  "required activities");
+
+    /* Abort an async connect that takes too long */
+    if(client->connectDeadline)
+        notifyClientState(client);
 
     /* Renew Secure Channel */
     __Client_renewSecureChannel(client);
@@ -1006,10 +1472,11 @@ UA_StatusCode
 __UA_Client_startup(UA_Client *client) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
-    UA_EventLoop *el = client->config.eventLoop;
+    UA_ClientConfig *config = &client->config;
+    UA_EventLoop *el = config->eventLoop;
     UA_CHECK_ERROR(el != NULL,
                    return UA_STATUSCODE_BADINTERNALERROR,
-                   client->config.logging, UA_LOGCATEGORY_CLIENT,
+                   config->logging, UA_LOGCATEGORY_CLIENT,
                    "No EventLoop configured");
 
     /* Set up the repeated timer callback for checking the internal state. Like
@@ -1017,10 +1484,7 @@ __UA_Client_startup(UA_Client *client) {
      * mutex again */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
     if(!client->houseKeepingCallbackId) {
-        rv = el->addTimer(el, (UA_Callback)clientHouseKeeping,
-                          client, NULL, 1000.0, NULL,
-                          UA_TIMERPOLICY_CURRENTTIME,
-                          &client->houseKeepingCallbackId);
+        rv = scheduleHouseKeeping(client);
         UA_CHECK_STATUS(rv, return rv);
     }
 
@@ -1029,6 +1493,14 @@ __UA_Client_startup(UA_Client *client) {
         rv = el->start(el);
         UA_CHECK_STATUS(rv, return rv);
     }
+
+    /* Call the application notification callback */
+    if(config->lifecycleNotificationCallback)
+        config->lifecycleNotificationCallback(client, UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STARTED,
+                                              UA_KEYVALUEMAP_NULL);
+    if(config->globalNotificationCallback)
+        config->globalNotificationCallback(client, UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE_STARTED,
+                                           UA_KEYVALUEMAP_NULL);
 
     return UA_STATUSCODE_GOOD;
 }
@@ -1151,7 +1623,7 @@ UA_Client_getNamespaceUri(UA_Client *client, UA_UInt16 index,
                           UA_String *nsUri) {
     lockClient(client);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(index > client->namespacesSize)
+    if(index < client->namespacesSize)
         res = UA_String_copy(&client->namespaces[index], nsUri);
     else
         res = UA_STATUSCODE_BADNOTFOUND;
@@ -1287,6 +1759,8 @@ UA_Client_Service_write(UA_Client *client, const UA_WriteRequest request) {
     return response;
 }
 
+#ifdef UA_ENABLE_HISTORIZING
+
 UA_HistoryReadResponse
 UA_Client_Service_historyRead(UA_Client *client,
                               const UA_HistoryReadRequest request) {
@@ -1304,6 +1778,8 @@ UA_Client_Service_historyUpdate(UA_Client *client,
                         &response, &UA_TYPES[UA_TYPES_HISTORYUPDATERESPONSE]);
     return response;
 }
+
+#endif
 
 UA_CallResponse
 UA_Client_Service_call(UA_Client *client,
@@ -1409,8 +1885,8 @@ UA_Client_Service_queryFirst(UA_Client *client,
 UA_QueryNextResponse
 UA_Client_Service_queryNext(UA_Client *client, const UA_QueryNextRequest request) {
     UA_QueryNextResponse response;
-    __UA_Client_Service(client, &request, &UA_TYPES[UA_TYPES_QUERYFIRSTREQUEST],
-                        &response, &UA_TYPES[UA_TYPES_QUERYFIRSTRESPONSE]);
+    __UA_Client_Service(client, &request, &UA_TYPES[UA_TYPES_QUERYNEXTREQUEST],
+                        &response, &UA_TYPES[UA_TYPES_QUERYNEXTRESPONSE]);
     return response;
 }
 
@@ -1419,6 +1895,42 @@ UA_Client_Service_queryNext(UA_Client *client, const UA_QueryNextRequest request
 /********************/
 /* Async Shorthands */
 /********************/
+
+static void
+asyncReadCallback(UA_Client *client, void *userdata, UA_UInt32 requestId,
+                  void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.read)
+        ctx->callback.read(client, ctx->userdata, requestId,
+                           (UA_ReadResponse*)response);
+}
+
+static void
+asyncWriteCallback(UA_Client *client, void *userdata, UA_UInt32 requestId,
+                   void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.write)
+        ctx->callback.write(client, ctx->userdata, requestId,
+                            (UA_WriteResponse*)response);
+}
+
+static void
+asyncBrowseCallback(UA_Client *client, void *userdata, UA_UInt32 requestId,
+                    void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.browse)
+        ctx->callback.browse(client, ctx->userdata, requestId,
+                             (UA_BrowseResponse*)response);
+}
+
+static void
+asyncBrowseNextCallback(UA_Client *client, void *userdata, UA_UInt32 requestId,
+                        void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.browseNext)
+        ctx->callback.browseNext(client, ctx->userdata, requestId,
+                                 (UA_BrowseNextResponse*)response);
+}
 
 UA_StatusCode
 __UA_Client_AsyncService(UA_Client *client, const void *request,
@@ -1438,27 +1950,54 @@ UA_StatusCode
 UA_Client_sendAsyncReadRequest(UA_Client *client, UA_ReadRequest *request,
                                UA_ClientAsyncReadCallback readCallback,
                                void *userdata, UA_UInt32 *reqId) {
-    return __UA_Client_AsyncService(client, request, &UA_TYPES[UA_TYPES_READREQUEST],
-                                    (UA_ClientAsyncServiceCallback)readCallback,
-                                    &UA_TYPES[UA_TYPES_READRESPONSE], userdata, reqId);
+    UA_AsyncCallbackContext ctx;
+    UA_StatusCode res;
+    ctx.callback.read = readCallback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    res = __Client_AsyncServiceWithContext(
+        client, request, &UA_TYPES[UA_TYPES_READREQUEST], asyncReadCallback,
+        &UA_TYPES[UA_TYPES_READRESPONSE], NULL, &ctx, reqId);
+    unlockClient(client);
+    return res;
 }
 
 UA_StatusCode
 UA_Client_sendAsyncWriteRequest(UA_Client *client, UA_WriteRequest *request,
                                 UA_ClientAsyncWriteCallback writeCallback,
                                 void *userdata, UA_UInt32 *reqId) {
-    return __UA_Client_AsyncService(client, request, &UA_TYPES[UA_TYPES_WRITEREQUEST],
-                                    (UA_ClientAsyncServiceCallback)writeCallback,
-                                    &UA_TYPES[UA_TYPES_WRITERESPONSE], userdata, reqId);
+    UA_AsyncCallbackContext ctx;
+    UA_StatusCode res;
+    ctx.callback.write = writeCallback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    res = __Client_AsyncServiceWithContext(
+        client, request, &UA_TYPES[UA_TYPES_WRITEREQUEST], asyncWriteCallback,
+        &UA_TYPES[UA_TYPES_WRITERESPONSE], NULL, &ctx, reqId);
+    unlockClient(client);
+    return res;
 }
 
 UA_StatusCode
 UA_Client_sendAsyncBrowseRequest(UA_Client *client, UA_BrowseRequest *request,
                                  UA_ClientAsyncBrowseCallback browseCallback,
                                  void *userdata, UA_UInt32 *reqId) {
-    return __UA_Client_AsyncService(client, request, &UA_TYPES[UA_TYPES_BROWSEREQUEST],
-                                    (UA_ClientAsyncServiceCallback)browseCallback,
-                                    &UA_TYPES[UA_TYPES_BROWSERESPONSE], userdata, reqId);
+    UA_AsyncCallbackContext ctx;
+    UA_StatusCode res;
+    ctx.callback.browse = browseCallback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    res = __Client_AsyncServiceWithContext(
+        client, request, &UA_TYPES[UA_TYPES_BROWSEREQUEST], asyncBrowseCallback,
+        &UA_TYPES[UA_TYPES_BROWSERESPONSE], NULL, &ctx, reqId);
+    unlockClient(client);
+    return res;
 }
 
 UA_StatusCode
@@ -1466,7 +2005,17 @@ UA_Client_sendAsyncBrowseNextRequest(UA_Client *client,
                                      UA_BrowseNextRequest *request,
                                      UA_ClientAsyncBrowseNextCallback browseNextCallback,
                                      void *userdata, UA_UInt32 *reqId) {
-    return __UA_Client_AsyncService(client, request, &UA_TYPES[UA_TYPES_BROWSENEXTREQUEST],
-                                    (UA_ClientAsyncServiceCallback)browseNextCallback,
-                                    &UA_TYPES[UA_TYPES_BROWSENEXTRESPONSE], userdata, reqId);
+    UA_AsyncCallbackContext ctx;
+    UA_StatusCode res;
+    ctx.callback.browseNext = browseNextCallback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    res = __Client_AsyncServiceWithContext(
+        client, request, &UA_TYPES[UA_TYPES_BROWSENEXTREQUEST],
+        asyncBrowseNextCallback, &UA_TYPES[UA_TYPES_BROWSENEXTRESPONSE],
+        NULL, &ctx, reqId);
+    unlockClient(client);
+    return res;
 }

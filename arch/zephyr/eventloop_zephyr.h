@@ -75,23 +75,23 @@
 #define UA_gethostname zsock_gethostname
 
 typedef int UA_socket_fd;
-typedef struct zsock_fd_set UA_fd_set;
+typedef  zsock_fd_set UA_fd_set;
 typedef struct zsock_addrinfo UA_addrinfo;
 typedef struct zsock_pollfd UA_pollfd;
 
 #define UA_clean_errno(STR_FUN) (errno == 0 ? (char *)"None" : (STR_FUN)(errno))
 #define UA_LOG_SOCKET_ERRNO_WRAP(LOG)                                                    \
-    {                                                                                    \
+    do {                                                                                 \
         char *errno_str = UA_clean_errno(strerror);                                      \
         LOG;                                                                             \
         errno = 0;                                                                       \
-    }
+    } while (0)
 #define UA_LOG_SOCKET_ERRNO_GAI_WRAP(LOG)                                                \
-    {                                                                                    \
+    do {                                                                                 \
         const char *errno_str = UA_clean_errno(gai_strerror);                            \
         LOG;                                                                             \
         errno = 0;                                                                       \
-    }
+    } while (0)
 
 /***********************/
 /* General Definitions */
@@ -135,6 +135,7 @@ struct UA_RegisteredFD {
 
     ZIP_ENTRY(UA_RegisteredFD) zipPointers; /* Register FD in the EventSource */
     UA_fd fd;
+    uintptr_t connectionId; /* Stable even when TCP replaces the socket. */
     short listenEvents; /* UA_FDEVENT_IN | UA_FDEVENT_OUT*/
 
     UA_EventSource *es; /* Backpointer to the EventSource */
@@ -142,9 +143,9 @@ struct UA_RegisteredFD {
 };
 
 enum ZIP_CMP
-cmpFD(const UA_fd *a, const UA_fd *b);
+cmpConnectionId(const uintptr_t *a, const uintptr_t *b);
 typedef ZIP_HEAD(UA_FDTree, UA_RegisteredFD) UA_FDTree;
-ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, UA_fd, fd, cmpFD)
+ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, uintptr_t, connectionId, cmpConnectionId)
 
 /* All ConnectionManager in the Zephyr EventLoop can be cast to
  * UA_ConnectionManagerZephyr. They carry a sorted tree of their open
@@ -159,6 +160,7 @@ typedef struct {
     /* Sorted tree of the FDs */
     size_t fdsSize;
     UA_FDTree fds;
+    uintptr_t connectionIdCounter;
 } UA_ZephyrConnectionManager;
 
 typedef struct {
@@ -168,7 +170,7 @@ typedef struct {
     UA_Timer timer;
 
     /* Linked List of Delayed Callbacks */
-    UA_DelayedCallback *delayedCallbacks;
+    UA_atomic(UA_DelayedCallback*) delayedCallbacks;
 
     /* Flag determining whether the eventloop is currently within the
      * "run" method */
@@ -239,6 +241,12 @@ UA_EventLoopZephyr_cancel(UA_EventLoopZephyr *el);
 
 void
 UA_EventLoopZephyr_addDelayedCallback(UA_EventLoop *public_el, UA_DelayedCallback *dc);
+
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error);
 
 #endif /* defined(UA_ARCHITECTURE_Zephyr) */
 #endif

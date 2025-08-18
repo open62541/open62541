@@ -4,6 +4,7 @@
  *
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Jan Hermes)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_EVENTLOOP_H_
@@ -13,6 +14,7 @@
 #include <open62541/types_generated.h>
 #include <open62541/util.h>
 #include <open62541/plugin/log.h>
+#include <open62541/plugin/certificategroup.h>
 
 _UA_BEGIN_DECLS
 
@@ -34,7 +36,12 @@ typedef struct UA_InterruptManager UA_InterruptManager;
  * An OPC UA-enabled application can have several clients and servers. And
  * server can serve different transport-level protocols for OPC UA. The
  * EventLoop is a central module that provides a unified control-flow for all of
- * these. Hence, several applications can share an EventLoop.
+ * these. Hence, several clients and servers can share an EventLoop. When they
+ * do, every client and server using that EventLoop must set
+ * ``externalEventLoop`` in its configuration. Otherwise, one of them may stop
+ * and delete the EventLoop during its own shutdown or configuration cleanup,
+ * while the others still use it. The application must keep the shared
+ * EventLoop alive until all its users have finished, then stop and delete it.
  *
  * The EventLoop and the ConnectionManager implementation is
  * architecture-specific. The goal is to have a single call to "poll" (epoll,
@@ -76,7 +83,7 @@ typedef void (*UA_Callback)(void *application, void *context);
 /* Delayed callbacks are executed not when they are registered, but in the
  * following EventLoop cycle */
 typedef struct UA_DelayedCallback {
-    struct UA_DelayedCallback *next;
+    UA_atomic(struct UA_DelayedCallback *)next;
     UA_Callback callback;
     void *application;
     void *context;
@@ -122,7 +129,7 @@ struct UA_EventLoop {
      * EventLoop is not stopped. */
     UA_StatusCode (*free)(UA_EventLoop *el);
 
-    /* Wait for events and processs them for at most "timeout" ms or until an
+    /* Wait for events and process them for at most "timeout" ms or until an
      * unrecoverable error occurs. If timeout==0, then only already received
      * events are processed. Returns immediately after processing the first
      * (batch of) event(s). */
@@ -151,7 +158,7 @@ struct UA_EventLoop {
      * independently. If the logger uses a different time domain than the
      * EventLoop, discrepancies may appear in the logs.
      *
-     * The EventLoop clocks can be read via the following functons. See
+     * The EventLoop clocks can be read via the following functions. See
      * `open62541/types.h` for the documentation of their equivalent globally
      * defined functions. */
 
@@ -175,13 +182,13 @@ struct UA_EventLoop {
      * time. The timerId is written if the pointer is non-NULL. */
     UA_StatusCode
     (*addTimer)(UA_EventLoop *el, UA_Callback cb, void *application,
-                void *data, UA_Double interval_ms, UA_DateTime *baseTime,
+                void *data, UA_Double interval_ms, const UA_DateTime *baseTime,
                 UA_TimerPolicy timerPolicy, UA_UInt64 *timerId);
 
     /* If baseTime is NULL, use the current time as the base. */
     UA_StatusCode
     (*modifyTimer)(UA_EventLoop *el, UA_UInt64 timerId,
-                   UA_Double interval_ms, UA_DateTime *baseTime,
+                   UA_Double interval_ms, const UA_DateTime *baseTime,
                    UA_TimerPolicy timerPolicy);
 
     void (*removeTimer)(UA_EventLoop *el, UA_UInt64 timerId);
@@ -318,6 +325,66 @@ typedef void
      (UA_ConnectionManager *cm, uintptr_t connectionId,
       void *application, void **connectionContext, UA_ConnectionState state,
       const UA_KeyValueMap *params, UA_ByteString msg);
+
+/**
+ * TLS Configuration
+ * -----------------
+ * Each HTTP or WebSocket ConnectionManager has one TLS configuration shared by all its
+ * connections. Pass it to the constructor. Use separate managers when independent
+ * identities or trust policies are required. Construct and register the managers on the
+ * client/server EventLoop after configuring security and before connecting or starting
+ * the server.
+ *
+ * A NULL configuration or zero initialization selects system trust without a local
+ * identity. A successful constructor moves the configuration and zeros the source. On
+ * failure, it returns NULL and leaves ownership with the caller. The manager clears
+ * owned material when freed. Private keys must be decrypted DER; use
+ * UA_CertificateUtils_decryptPrivateKey to prepare them.
+ *
+ * UA_TLSVERIFY_BORROWED references an existing CertificateGroup. UA_TLSVERIFY_OWNED
+ * embeds a group whose lifecycle is transferred to the manager. A borrowed group must
+ * have a stable address and outlive the manager. Use the final client/server object's
+ * group or application-owned storage. For managers on a shared external EventLoop, the
+ * application must ensure this lifetime and coordinate cleanup.
+ *
+ * The CertificateGroup decides trust, issuer/CRL handling and rejected-certificate
+ * storage. An explicitly selected group with a NULL verifyCertificate accepts any
+ * chain, following the CertificateGroup contract. The transport checks the hostname and
+ * TLS certificate purpose. The application protocol verifies the OPC UA ApplicationUri.
+ *
+ * A borrowed group can be shared with SecureChannel verification or other managers when
+ * the trust policy is identical. A separate group can represent DefaultHttpsGroup. The
+ * application selects the group explicitly.
+ *
+ * The libwebsockets implementation supports TLS configuration with its OpenSSL backend.
+ * Other TLS backends reject non-NULL configurations. TLS session resumption is disabled
+ * so each new connection consults current trust settings, including changes made to a
+ * borrowed group. Mutating that group must be serialized with the EventLoop or
+ * synchronized by the plugin.
+ */
+typedef enum {
+    UA_TLSVERIFY_SYSTEM = 0,
+    UA_TLSVERIFY_BORROWED,
+    UA_TLSVERIFY_OWNED
+} UA_TlsVerificationMode;
+
+typedef struct {
+    UA_TlsVerificationMode mode;
+    union {
+        UA_CertificateGroup *borrowed;
+        UA_CertificateGroup owned;
+    } group;
+} UA_TlsVerification;
+
+typedef struct {
+    UA_ByteString certificateChain; /* Concatenated DER or PEM, leaf first */
+    UA_ByteString privateKey;       /* Decrypted DER */
+    UA_TlsVerification verification;
+} UA_TlsConfig;
+
+/* Clears identity material (including zeroing the private key) and an owned
+ * group. Never clears a borrowed group. No generic deep-copy operation exists. */
+UA_EXPORT void UA_TlsConfig_clear(UA_TlsConfig *config);
 
 struct UA_ConnectionManager {
     /* Every ConnectionManager is treated like an EventSource from the
@@ -456,11 +523,10 @@ struct UA_InterruptManager {
 #if (defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)) || defined(UA_ARCHITECTURE_WIN32)
 
 /**
- * POSIX EventLop Implementation
- * -----------------------------
- * The POSIX compatibility of Win32 is 'close enough'. So a joint implementation
- * is provided. The configuration paramaters must be set before starting the
- * EventLoop.
+ * Native EventLoop Implementations
+ * --------------------------------
+ * POSIX uses readiness polling. Win32 uses I/O completion ports. Configuration
+ * parameters must be set before starting the EventLoop.
  *
  * **Clock configuration (Linux and BSDs only)**
  *
@@ -474,8 +540,45 @@ struct UA_InterruptManager {
  *   a clock source id for a character-device such as /dev/ptp0. (default:
  *   CLOCK_MONOTONIC_RAW) */
 
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 UA_EXPORT UA_EventLoop *
 UA_EventLoop_new_POSIX(const UA_Logger *logger);
+#endif
+
+#ifdef UA_ARCHITECTURE_WIN32
+UA_EXPORT UA_EventLoop *
+UA_EventLoop_new_WIN32(const UA_Logger *logger);
+#endif
+
+#ifdef UA_ENABLE_EVENTLOOP_GLIB
+
+/**
+ * GLib EventLoop Implementation
+ * ------------------------------
+ * A drop-in alternative to ``UA_EventLoop_new_POSIX`` that is driven by a
+ * GLib ``GMainContext`` instead of directly calling select()/epoll_wait().
+ * All ConnectionManagers documented below (TCP, UDP, Ethernet, ...) work
+ * unchanged with this EventLoop.
+ *
+ * Once started, the EventLoop attaches a ``GSource`` to the given
+ * ``GMainContext``. From that point on, sockets and timers are serviced
+ * automatically whenever that context is iterated -- for example by
+ * ``g_main_loop_run()``, ``gtk_main()``, ``g_application_run()``, or any
+ * other GLib-based application main loop. It is therefore not necessary to
+ * call the EventLoop's own ``run`` method at all; the open62541 stack can be
+ * fully driven by GLib. ``run`` is still provided (performing a single
+ * bounded iteration of the ``GMainContext``) for backwards compatibility
+ * with code that pumps the EventLoop itself (e.g. ``UA_Server_run``).
+ *
+ * @param logger The logger for the EventLoop.
+ * @param glibMainContext The ``GMainContext*`` to attach to. If ``NULL``,
+ *        the process-wide default context (``g_main_context_default()``) is
+ *        used -- the same context iterated by a plain
+ *        ``g_main_loop_new(NULL, ...)`` or by GTK/GNOME applications. */
+UA_EXPORT UA_EventLoop *
+UA_EventLoop_new_GLib(const UA_Logger *logger, void *glibMainContext);
+
+#endif /* UA_ENABLE_EVENTLOOP_GLIB */
 
 /**
  * TCP Connection Manager
@@ -496,14 +599,21 @@ UA_EventLoop_new_POSIX(const UA_Logger *logger);
  *
  * **Configuration parameters for the ConnectionManager (set before start)**
  *
+ * 0:max-connections [uint32]
+ *    max connections (default: 0 -> unbounded).
+ *    The server sockets get deactivated if the limit is reached.
+ *
  * 0:recv-bufsize [uint32]
  *    Size of the buffer that is statically allocated for receiving messages
  *    (default 64kB).
  *
  * 0:send-bufsize [uint32]
- *    Size of the statically allocated buffer for sending messages. This then
- *    becomes an upper bound for the message size. If undefined a fresh buffer
- *    is allocated for every `allocNetworkBuffer` (default: no buffer).
+ *    Size of the statically allocated buffer for sending messages. The buffer
+ *    is reused for every `allocNetworkBuffer` to avoid a heap allocation per
+ *    message; a message larger than the buffer falls back to a fresh
+ *    allocation. A dedicated send buffer is used (never the recv buffer), so
+ *    sending while received data is still being processed is safe. If
+ *    undefined, the send buffer defaults to the recv-bufsize.
  *
  * **Open Connection Parameters:**
  *
@@ -529,7 +639,13 @@ UA_EventLoop_new_POSIX(const UA_Logger *logger);
  * 0:remote-address [string]
  *    Address of the remote side (hostname or IP address).
  *
- * **Listen Connection Connection Callback Parameters (first callback only):**
+ * **Listen Connection Connection Callback Parameters (at establishment):**
+ *
+ * Listener setup can be asynchronous: ``openConnection`` may return before
+ * binding and listening have completed. In this case, the initial
+ * ``UA_CONNECTIONSTATE_OPENING`` callback may omit the bound address and port.
+ * These are provided in the ``UA_CONNECTIONSTATE_ESTABLISHED`` callback once
+ * the listener is ready to accept connections.
  *
  * 0:listen-address [string]
  *    Local address (IP or hostname) for the new listen-connection.
@@ -541,8 +657,15 @@ UA_EventLoop_new_POSIX(const UA_Logger *logger);
  *
  * No additional parameters for sending over an established TCP socket
  * defined. */
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 UA_EXPORT UA_ConnectionManager *
 UA_ConnectionManager_new_POSIX_TCP(const UA_String eventSourceName);
+#endif
+
+#ifdef UA_ARCHITECTURE_WIN32
+UA_EXPORT UA_ConnectionManager *
+UA_ConnectionManager_new_WIN32_TCP(const UA_String eventSourceName);
+#endif
 
 /**
  * UDP Connection Manager
@@ -557,9 +680,12 @@ UA_ConnectionManager_new_POSIX_TCP(const UA_String eventSourceName);
  *    (default 64kB).
  *
  * 0:send-bufsize [uint32]
- *    Size of the statically allocated buffer for sending messages. This then
- *    becomes an upper bound for the message size. If undefined a fresh buffer
- *    is allocated for every `allocNetworkBuffer` (default: no buffer).
+ *    Size of the statically allocated buffer for sending messages. The buffer
+ *    is reused for every `allocNetworkBuffer` to avoid a heap allocation per
+ *    message; a message larger than the buffer falls back to a fresh
+ *    allocation. A dedicated send buffer is used (never the recv buffer), so
+ *    sending while received data is still being processed is safe. If
+ *    undefined, the send buffer defaults to the recv-bufsize.
  *
  * **Open Connection Parameters:**
  *
@@ -613,8 +739,15 @@ UA_ConnectionManager_new_POSIX_TCP(const UA_String eventSourceName);
  * **Send Parameters:**
  *
  * No additional parameters for sending over an UDP connection defined. */
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 UA_EXPORT UA_ConnectionManager *
 UA_ConnectionManager_new_POSIX_UDP(const UA_String eventSourceName);
+#endif
+
+#ifdef UA_ARCHITECTURE_WIN32
+UA_EXPORT UA_ConnectionManager *
+UA_ConnectionManager_new_WIN32_UDP(const UA_String eventSourceName);
+#endif
 
 #if defined(__linux__) /* Linux only so far */
 
@@ -632,9 +765,12 @@ UA_ConnectionManager_new_POSIX_UDP(const UA_String eventSourceName);
  *    (default 64kB).
  *
  * 0:send-bufsize [uint32]
- *    Size of the statically allocated buffer for sending messages. This then
- *    becomes an upper bound for the message size. If undefined a fresh buffer
- *    is allocated for every `allocNetworkBuffer` (default: no buffer).
+ *    Size of the statically allocated buffer for sending messages. The buffer
+ *    is reused for every `allocNetworkBuffer` to avoid a heap allocation per
+ *    message; a message larger than the buffer falls back to a fresh
+ *    allocation. A dedicated send buffer is used (never the recv buffer), so
+ *    sending while received data is still being processed is safe. If
+ *    undefined, the send buffer defaults to the recv-bufsize.
  *
  * **Open Connection Parameters:**
  *
@@ -703,6 +839,231 @@ UA_EXPORT UA_ConnectionManager *
 UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName);
 #endif
 
+
+/**
+ * HTTP Connection Manager
+ * ~~~~~~~~~~~~~~~~~~~~~~~
+ *
+ * The HTTP ConnectionManager uses libwebsockets for HTTP client and server
+ * connections. A server listener announces each accepted peer connection
+ * with its own connection id and context. Request bodies are reassembled and
+ * delivered in a callback on that accepted connection. Send the response with
+ * ``sendWithConnection`` and the accepted connection id. Sequential HTTP/1.1
+ * keep-alive requests reuse the same id and context.
+ *
+ * The constructor's ``tlsConfig`` may be NULL. This selects system trust without a
+ * local certificate or private key. With TLS support enabled, the manager can open TLS
+ * client connections but cannot present a client certificate or create TLS listeners.
+ * Plain connections are supported. The ``tls`` connection parameter controls whether a
+ * connection uses TLS; passing NULL does not disable TLS.
+ *
+ * **Open Connection Parameters:**
+ *
+ * 0:address [string]
+ *    Remote hostname or IPv4/IPv6 address for clients (required), or local
+ *    interface for listeners. Listeners default to all interfaces.
+ *
+ * 0:port [uint16]
+ *    Remote or listening port (required; zero selects a dynamic server port).
+ *
+ * 0:content-coding-policy [string]
+ *    Server responses only. ``identity`` forces an uncompressed response;
+ *    ``gzip`` restricts negotiation to gzip or identity. This lets an
+ *    application protocol narrow the generic HTTP coding set.
+ *
+ * 0:timeout [uint16]
+ *    Connection or request timeout in seconds (default: 30). For listeners,
+ *    this is also the absolute deadline for receiving each complete request;
+ *    receiving more bytes does not extend that deadline.
+
+ * 0:max-connections [uint32]
+ *    Maximum accepted connections per HTTP listener (default: 100). A zero
+ *    value selects the default.
+ *
+ * 0:listen [boolean]
+ *    Create a listening connection (default: false).
+ *
+ * 0:tls [boolean]
+ *    Encrypt the connection with TLS (default: false).
+ *
+ * 0:tls-verify-hostname [boolean]
+ *    Clients only. Verify the peer's hostname (default: true). For HTTP this also
+ *    applies after an HTTP-to-HTTPS redirect, even if ``tls`` is initially false.
+ *
+ * 0:tls-client-auth [string]
+ *    TLS listeners only. "none" (default), "optional" (verify a certificate if
+ *    presented), or "required" (require and verify a client certificate).
+ *
+ * These behavior parameters are captured when opening the connection. Listener settings
+ * apply to accepted connections. Wrong types, values and roles are rejected. Identity
+ * and trust come from the constructor configuration.
+ *
+ * TLS uses the manager-wide configuration. A TLS listener requires a local certificate
+ * and key. HTTP clients also use this configuration when a plain HTTP request redirects
+ * to HTTPS.
+ *
+ * 0:recv-max-message-size [uint32]
+ *    Maximum size of a reassembled response body for clients or request body
+ *    on the wire for listeners. Zero or omission means unlimited.
+ *
+ * 0:recv-max-decompressed-message-size [uint32]
+ *    Maximum request body size after HTTP Content-Encoding decompression for
+ *    listeners, or response body size after decompression for clients. It
+ *    defaults to ``recv-max-message-size`` when that limit is set, otherwise
+ *    to 64 MiB for listeners. A client only advertises supported compression
+ *    when this limit is non-zero.
+ *
+ * 0:send-max-message-size [uint32]
+ *    Maximum request body size for clients or response body size for listeners.
+ *    Zero or omission means unlimited.
+ *
+ * 0:validate [boolean]
+ *    Validate parameters without opening a connection.
+ *
+ * **Send Parameters:**
+ *
+ * 0:path [string]
+ *    Request-target path (default: ``/``).
+ *
+ * 0:method [string]
+ *    HTTP request method (default: ``GET``).
+ *
+ * 0:status-code [uint16]
+ *    HTTP response status for server requests (default: 200). Not valid for
+ *    client requests.
+ *
+ * 0:headers [KeyValuePair array]
+ *    Additional request or response headers. Every pair uses the header name as
+ *    its QualifiedName with namespace index zero and a scalar String value.
+ *    Header names are case-insensitive. Content-Length, Transfer-Encoding and
+ *    Connection are managed internally and cannot be supplied.
+ *
+ * 0:request-handle [Variant]
+ *    Opaque caller-defined metadata for an HTTP client request. Scalar, array
+ *    and custom DataTypes are accepted. The value is copied when sending,
+ *    returned unchanged in every response callback and never transmitted as
+ *    an HTTP header. Concurrent client requests require handles; callers are
+ *    responsible for choosing values that distinguish their requests. Without
+ *    a handle only one request may be outstanding.
+ *
+ * 0:timeout [uint16]
+ *    Timeout in seconds for this request. Zero or omission uses the timeout
+ *    configured when opening the client binding.
+ *
+ * The ``buf`` argument passed to ``sendWithConnection`` is used as the request
+ * body. It may be ``NULL`` for an empty body and, like all ConnectionManager
+ * send buffers, is released internally even if sending fails.
+ *
+ * Listener callbacks provide ``listen-address`` and ``listen-port``. An
+ * accepted connection is first announced with ``remote-address`` and an empty
+ * body. Its subsequent request callbacks provide ``method``, ``path``,
+ * ``headers``, ``remote-address`` and ``request-random``. The latter is a
+ * 32-byte ByteString filled by the libwebsockets platform random source. Client
+ * response callbacks provide ``status-code`` and ``headers`` when the response
+ * is established. Identity response-body fragments also provide
+ * ``content-length``. Decompressed fragments omit it because the wire length
+ * no longer describes the delivered body. A final callback contains
+ * ``response-complete`` set to true and an
+ * empty body. It also contains ``request-status`` with the terminal transport
+ * StatusCode. All callbacks contain ``request-handle`` when it was supplied
+ * by the caller. A failed client request does not close sibling requests or
+ * the client binding.
+ *
+ * Every accepted peer connection has an independent connection context and
+ * produces exactly one final ``UA_CONNECTIONSTATE_CLOSING`` callback. Its
+ * connection id remains valid across sequential requests until it is
+ * explicitly closed, the peer disconnects or the configured inactivity
+ * timeout expires. Only one request is active at a time on an HTTP/1.1
+ * connection. Closing a listener also closes all of its accepted connections
+ * before the ConnectionManager reaches the stopped state. Incoming chunked
+ * request bodies are decoded and delivered as one reassembled message. */
+UA_EXPORT UA_ConnectionManager *
+UA_ConnectionManager_new_HTTP(const UA_String eventSourceName,
+                              UA_TlsConfig *tlsConfig);
+
+/**
+ * libwebsockets WebSocket Connection Manager
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * Provides WebSocket client and server connections. Each buffer passed to
+ * ``sendWithConnection`` is sent as one binary WebSocket message. Incoming
+ * fragments belonging to one WebSocket message are reassembled and delivered
+ * together in one connection callback.
+ *
+ * The constructor's ``tlsConfig`` may be NULL. This selects system trust without a
+ * local certificate or private key. With TLS support enabled, the manager can open TLS
+ * client connections but cannot present a client certificate or create TLS listeners.
+ * Plain connections are supported. The ``tls`` connection parameter controls whether a
+ * connection uses TLS; passing NULL does not disable TLS.
+ *
+ * **Open Connection Parameters:**
+ *
+ * 0:address [string]
+ *    Remote hostname for clients or local interface for listeners. Listeners
+ *    default to all interfaces.
+ *
+ * 0:port [uint16]
+ *    Remote or listening port (required; zero selects a dynamic server port).
+ *
+ * 0:listen [boolean]
+ *    Create a listening connection (default: false).
+ *
+ * 0:path [string]
+ *    WebSocket request path (default: ``/``). Clients request this path and
+ *    listeners reject upgrade requests for any other path.
+ *
+ * 0:subprotocol [string]
+ *    WebSocket subprotocol to request or accept. By default no subprotocol is
+ *    negotiated. When configured, listeners reject clients that do not
+ *    offer this exact subprotocol. A client may offer additional protocols.
+ *
+ * 0:binary-only [boolean]
+ *    Reject incoming text messages and accept only binary WebSocket messages
+ *    (default: true).
+ *
+ * 0:tls [boolean]
+ *    Encrypt the connection with TLS (default: false).
+ *
+ * 0:tls-verify-hostname [boolean]
+ *    Clients only. Verify the peer's hostname (default: true).
+ *
+ * 0:tls-client-auth [string]
+ *    TLS listeners only. "none" (default), "optional" (verify a certificate if
+ *    presented), or "required" (require and verify a client certificate).
+ *
+ * These behavior parameters are captured when opening the connection. Listener settings
+ * apply to accepted connections. Wrong types, values and roles are rejected. Identity
+ * and trust come from the constructor configuration.
+ *
+ * TLS uses the manager-wide configuration. A TLS listener requires a local certificate
+ * and key.
+ *
+ * 0:recv-max-message-size [uint32]
+ *    Maximum size of one reconstructed incoming WebSocket message. Zero or
+ *    omission means unlimited. For ``opcua+uacp`` this is the negotiated
+ *    receive buffer size because each WebSocket message carries one UACP
+ *    MessageChunk.
+ *
+ * 0:send-max-message-size [uint32]
+ *    Maximum size of one outgoing WebSocket message. Zero or omission means
+ *    unlimited. For ``opcua+uacp`` this is the negotiated send buffer size.
+ *
+ * 0:send-max-queue-size [uint32]
+ *    Maximum total payload size queued for sending on one connection. Zero or
+ *    omission means unlimited.
+ *
+ * 0:validate [boolean]
+ *    Validate parameters without opening a connection.
+ *
+ * Listener callbacks provide ``listen-address`` and ``listen-port``. Active and
+ * accepted connections provide ``remote-address``. Secure client connections validate
+ * the server certificate and hostname using the selected CertificateGroup or the system
+ * trust store. On a TLS verification failure, closing callbacks include ``status``
+ * [StatusCode] with the group result when available.
+ */
+UA_EXPORT UA_ConnectionManager *
+UA_ConnectionManager_new_LWS_WebSocket(const UA_String eventSourceName,
+                                       UA_TlsConfig *tlsConfig);
+
 /**
  * MQTT Connection Manager
  * ~~~~~~~~~~~~~~~~~~~~~~~
@@ -728,6 +1089,23 @@ UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName);
  *
  * 0:password [string]
  *    Password to use (default: none)
+ *
+ * 0:useSSL [bool]
+ *    Encrypt the broker connection with TLS (default: false).
+ *
+ * 0:certificate [bytestring]
+ *    DER or PEM encoded client certificate for mutual TLS.
+ *
+ * 0:private-key [bytestring]
+ *    DER or PEM encoded private key for ``certificate``.
+ *
+ * 0:private-key-password [string]
+ *    Password for an encrypted private key.
+ *
+ * 0:ca-certificate [bytestring]
+ *    DER or PEM encoded CA certificate used to validate the broker
+ *    certificate. If omitted, the system trust store is used. The broker
+ *    certificate and hostname are always validated for TLS connections.
  *
  * 0:keep-alive [uint16]
  *   Number of seconds for the keep-alive (ping) (default: 400).
@@ -759,13 +1137,69 @@ UA_EXPORT UA_ConnectionManager *
 UA_ConnectionManager_new_MQTT(const UA_String eventSourceName);
 
 /**
+ * Libwebsockets MQTT Connection Manager
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * Implements the same MQTT ConnectionManager contract and parameters as
+ * ``UA_ConnectionManager_new_MQTT``, using the MQTT client role provided by
+ * libwebsockets. Enable this implementation with ``UA_ENABLE_LWS_MQTT``. The
+ * libwebsockets library must be built with
+ * ``LWS_ROLE_MQTT=ON``. */
+UA_EXPORT UA_ConnectionManager *
+UA_ConnectionManager_new_LWS_MQTT(const UA_String eventSourceName);
+
+/**
  * Signal Interrupt Manager
  * ~~~~~~~~~~~~~~~~~~~~~~~~
  * Create an instance of the interrupt manager that handles POSX signals. This
  * interrupt manager takes the numerical interrupt identifiers from <signal.h>
  * for the interruptHandle. */
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 UA_EXPORT UA_InterruptManager *
 UA_InterruptManager_new_POSIX(const UA_String eventSourceName);
+#endif
+
+#ifdef UA_ARCHITECTURE_WIN32
+UA_EXPORT UA_InterruptManager *
+UA_InterruptManager_new_WIN32(const UA_String eventSourceName);
+#endif
+
+#ifdef UA_ENABLE_EVENTLOOP_GLIB
+
+/**
+ * GLib Signal Interrupt Manager
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * Same contract as UA_InterruptManager_new_POSIX (interruptHandle is a
+ * <signal.h> signal number), but each interrupt is registered as a native
+ * GLib GSource (g_unix_signal_source_new) attached to the GMainContext of
+ * the owning EventLoop (see UA_EventLoop_new_GLib), instead of installing a
+ * sigaction handler writing to a self-pipe. GLib handles the OS-level signal
+ * reception itself.
+ *
+ * Two behavioral differences from UA_InterruptManager_new_POSIX, both
+ * inherent to GLib:
+ *
+ * - Delivery is asynchronous: GLib forwards a received signal to the
+ *   EventLoop via an internal worker thread. A signal may therefore not yet
+ *   be visible to a single non-blocking EventLoop iteration performed
+ *   immediately after it was raised; callers polling for a specific
+ *   interrupt should use one or more blocking iterations (a nonzero `run`
+ *   timeout), not assume synchronous delivery.
+ * - If the same signal number is registered on two independent GLib-backed
+ *   InterruptManagers (or GSources) in the same process, GLib delivers each
+ *   occurrence to only one of them, not both -- unlike
+ *   UA_InterruptManager_new_POSIX, which fans a signal out to every one of
+ *   its own registered listeners. Use different signal numbers if multiple
+ *   independent GLib InterruptManagers need to run side by side.
+ *
+ * Do not register the same signal on both a UA_InterruptManager_new_POSIX
+ * and a UA_InterruptManager_new_GLib instance in the same process -- they
+ * install the OS-level handler through different, mutually-unaware
+ * mechanisms and will race over it. Only available on Unix (Linux/Darwin),
+ * not Win32. */
+UA_EXPORT UA_InterruptManager *
+UA_InterruptManager_new_GLib(const UA_String eventSourceName);
+
+#endif /* UA_ENABLE_EVENTLOOP_GLIB */
 
 #elif defined(UA_ARCHITECTURE_ZEPHYR)
 
@@ -786,9 +1220,20 @@ typedef struct UA_EventLoopConfiguration UA_EventLoopConfiguration;
  * Defines the configuration parameters and optional callback functions for managing
  * the network interface within the EventLoop.
  *
- * The functions for initializing, polling, and shutting down the network interface
- * are optional. If they are not provided, the initialization and management of the
- * network interface must be handled externally.
+ * The interface callbacks are optional. On POSIX, omitted callbacks use the
+ * default TAP interface. It and the lwIP stack are shared by all default
+ * EventLoops and remain alive until process exit, independently of EventLoop,
+ * server, and client lifetimes. The first EventLoop start initializes them.
+ * Subsequent loops reuse that configuration; explicitly conflicting IP settings
+ * return BadConfigurationError. Omitted IP settings reuse the existing values.
+ *
+ * On other platforms the application must provide callbacks or manage the
+ * network interface externally. Custom callbacks retain application-defined
+ * ownership: netifInit is called during start and retried until it succeeds.
+ * The interface then remains initialized through loop stop/start. netifShutdown
+ * is called during deletion, after all loop activity has ended, only if
+ * netifInit succeeded. Shared custom interfaces
+ * must outlive every EventLoop using them.
  *
  * ** Configuration Parameters for the EventLoop**
  *
@@ -815,7 +1260,7 @@ struct UA_EventLoopConfiguration {
  * LWIP EventLoop Implementation
  * -----------------------------
  * This EventLoop is built on LWIP's socket-like API.
- * The configuration paramaters must be set before starting the EventLoop.
+ * The configuration parameters must be set before starting the EventLoop.
  *
  * **Clock configuration (Linux and BSDs only)**
  *
@@ -856,9 +1301,12 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
  *    (default 64kB).
  *
  * 0:send-bufsize [uint32]
- *    Size of the statically allocated buffer for sending messages. This then
- *    becomes an upper bound for the message size. If undefined a fresh buffer
- *    is allocated for every `allocNetworkBuffer` (default: no buffer).
+ *    Size of the statically allocated buffer for sending messages. The buffer
+ *    is reused for every `allocNetworkBuffer` to avoid a heap allocation per
+ *    message; a message larger than the buffer falls back to a fresh
+ *    allocation. A dedicated send buffer is used (never the recv buffer), so
+ *    sending while received data is still being processed is safe. If
+ *    undefined, the send buffer defaults to the recv-bufsize.
  *
  * **Open Connection Parameters:**
  *
@@ -884,7 +1332,13 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
  * 0:remote-address [string]
  *    Address of the remote side (hostname or IP address).
  *
- * **Listen Connection Connection Callback Parameters (first callback only):**
+ * **Listen Connection Connection Callback Parameters (at establishment):**
+ *
+ * Listener setup can be asynchronous: ``openConnection`` may return before
+ * binding and listening have completed. In this case, the initial
+ * ``UA_CONNECTIONSTATE_OPENING`` callback may omit the bound address and port.
+ * These are provided in the ``UA_CONNECTIONSTATE_ESTABLISHED`` callback once
+ * the listener is ready to accept connections.
  *
  * 0:listen-address [string]
  *    Local address (IP or hostname) for the new listen-connection.
@@ -912,9 +1366,12 @@ UA_ConnectionManager_new_LWIP_TCP(const UA_String eventSourceName);
  *    (default 64kB).
  *
  * 0:send-bufsize [uint32]
- *    Size of the statically allocated buffer for sending messages. This then
- *    becomes an upper bound for the message size. If undefined a fresh buffer
- *    is allocated for every `allocNetworkBuffer` (default: no buffer).
+ *    Size of the statically allocated buffer for sending messages. The buffer
+ *    is reused for every `allocNetworkBuffer` to avoid a heap allocation per
+ *    message; a message larger than the buffer falls back to a fresh
+ *    allocation. A dedicated send buffer is used (never the recv buffer), so
+ *    sending while received data is still being processed is safe. If
+ *    undefined, the send buffer defaults to the recv-bufsize.
  *
  * **Open Connection Parameters:**
  *

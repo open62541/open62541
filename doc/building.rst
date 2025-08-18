@@ -10,8 +10,8 @@ open62541 uses CMake to build the library and binaries. CMake generates a
 Makefile or a Visual Studio project. This is then used to perform the actual
 build.
 
-Building with CMake on Ubuntu or Debian
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Building with CMake on Debian/Ubuntu
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: bash
 
@@ -22,20 +22,23 @@ Building with CMake on Ubuntu or Debian
    sudo apt-get install libmbedtls-dev       # for encryption support
    sudo apt-get install check libsubunit-dev # for unit tests
    sudo apt-get install libpcap-dev          # for network-replay unit tests
-   sudo apt-get install python3-sphinx graphviz  # for documentation generation
+   sudo apt-get install python3-sphinx  # for documentation generation
    sudo apt-get install python3-sphinx-rtd-theme # documentation style
    sudo apt-get install libavahi-client-dev libavahi-common-dev # for LDS-ME (multicast discovery)
 
    git clone https://github.com/open62541/open62541.git
    cd open62541
-   git submodule update --init --recursive
    mkdir build
    cd build
    cmake ..
    make
 
+   # optional: fetch additional dependencies for advanced features
+   git submodule update --init --recursive
+
    # select additional features
    ccmake ..
+   cmake .. -DUA_ENABLE_DRIVER_MDNS_AVAHI=ON -DUA_ENABLE_DRIVER_MDNS_MDNSD=OFF # use Avahi for multicast discovery
    make
 
    # build documentation
@@ -142,7 +145,6 @@ Building on OS X
    brew install cmake
    pip install sphinx # for documentation generation
    pip install sphinx_rtd_theme # documentation style
-   brew install graphviz # for graphics in the documentation
    brew install check # for unit tests
 
 Follow Ubuntu instructions without the ``apt-get`` commands as these are taken care of by the above packages.
@@ -165,7 +167,7 @@ The procedure below works on OpenBSD 5.8 with gcc version 4.8.4, cmake version
 
    export CC=egcc CXX=eg++
 
-- Now procede as described for Ubuntu/Debian:
+- Now proceed as described for Ubuntu/Debian:
 
 .. code-block:: bash
 
@@ -177,6 +179,10 @@ The procedure below works on OpenBSD 5.8 with gcc version 4.8.4, cmake version
 
 Building Debian Packages inside Docker Container with CMake on Ubuntu or Debian
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The python tool with the debian packaging definitions and the debian build
+files can be found in the external repository:
+https://salsa.debian.org/jpfr/open62541/-/tree/main/tools?ref_type=heads
 
 This is how to build the Debian packages.
 
@@ -242,7 +248,8 @@ Main Build Options
   - 0-99: Multithreading support disabled.
   - >=100: API functions marked with the UA_THREADSAFE-macro are protected internally with mutexes.
     Multiple threads are allowed to call these functions of the SDK at the same time without causing race conditions.
-    Furthermore, this level support the handling of asynchronous method calls from external worker threads.
+    This level is required to complete async Read, Write or Call operations from worker threads.
+    Async work on the server's event loop does not require multithreading support.
 
 Select build artefacts
 ^^^^^^^^^^^^^^^^^^^^^^
@@ -268,15 +275,15 @@ Detailed SDK Features
 **UA_ENABLE_SUBSCRIPTIONS_EVENTS**
     Enable the use of events for subscriptions. This is a new feature and currently marked as EXPERIMENTAL.
 
-**UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS (EXPERIMENTAL)**
-    Enable the use of A&C for subscriptions. This is a new feature build upon events and currently marked as EXPERIMENTAL.
+The Method service set is always compiled.
 
-**UA_ENABLE_METHODCALLS**
-   Enable the Method service set
-
-**UA_ENABLE_PARSING**
-   Enable parsing human readable formats of builtin data types (Guid, NodeId, etc.).
-   Utility functions that are not essential to the SDK.
+**UA_ENABLE_DRIVER_FILE_TRANSFER**
+   Enable the file transfer driver (default ON on all architectures). The local
+   filesystem backend is available on POSIX and Win32; other architectures can
+   supply a custom backend.
+   The reduced Namespace Zero includes file transfer types when this driver is
+   enabled; the full Namespace Zero always includes them. With ``MINIMAL`` or
+   ``NONE``, load the required types before constructing a file transfer driver.
 
 **UA_ENABLE_NODEMANAGEMENT**
    Enable dynamic addition and removal of nodes at runtime
@@ -285,25 +292,13 @@ Detailed SDK Features
    Compile a single-file release into the files :file:`open62541.c` and :file:`open62541.h`.
    Invoke the CMake target to generate the amalgamation as ``make open62541-amalgamation``.
 
-**UA_ENABLE_IMMUTABLE_NODES**
-   Nodes in the information model are not edited but copied and replaced. The
-   replacement is done with atomic operations so that the information model is
-   always consistent and can be accessed from an interrupt or parallel thread
-   (depends on the node storage plugin implementation).
-
 **UA_ENABLE_COVERAGE**
    Measure the coverage of unit tests
 
-**UA_ENABLE_DISCOVERY**
-   Enable Discovery Service (LDS)
-
-**UA_ENABLE_DISCOVERY_MULTICAST**
-   Enable Discovery Service with multicast support (LDS-ME) and specify the
-   multicast backend. The possible options are:
-
-   - ``OFF`` No multicast support. (default)
-   - ``MDNSD`` Multicast support using libmdnsd
-   - ``AVAHI`` Multicast support using Avahi
+Discovery services are always compiled. Enable registration management with
+``UA_ServerConfig.registeredServersEnabled`` and network discovery management
+with ``UA_ServerConfig.serversOnNetworkEnabled``. mDNS announcement and browsing
+require an attached mDNS driver.
 
 **UA_ENABLE_DISCOVERY_SEMAPHORE**
    Enable Discovery Semaphore support
@@ -317,6 +312,10 @@ Detailed SDK Features
    - ``OPENSSL`` Encryption support using OpenSSL
    - ``LIBRESSL`` EXPERIMENTAL: Encryption support using LibreSSL
 
+   ECC security policies (NIST P-256/P-384, Brainpool) are available with OpenSSL
+   or mbedTLS ≥ 3.0.  Curve25519 and Curve448 require OpenSSL.  See
+   :ref:`security-ecc` for details.
+
 **UA_ENABLE_ENCRYPTION_TPM2**
    Enable TPM hardware for encryption. The possible options are:
       - ``OFF`` No TPM encryption support. (default)
@@ -326,23 +325,29 @@ Detailed SDK Features
    Namespace zero contains the standard-defined nodes. The full namespace zero
    may not be required for all applications. The selectable options are as follows:
 
+   - ``NONE``: Do not generate namespace zero from the XML definitions.
    - ``MINIMAL``: A barebones namespace zero that is compatible with most
      clients. But this namespace 0 is so small that it does not pass the CTT
      (Conformance Testing Tools of the OPC Foundation).
    - ``REDUCED``: Small namespace zero that passes the CTT.
    - ``FULL``: Full namespace zero generated from the official XML definitions.
 
-   The advanced build option ``UA_FILE_NS0`` can be used to override the XML
-   file used for namespace zero generation.
+**UA_ENABLE_DATATYPES_ALL**
+   Generate C definitions, handling functions and ``UA_TYPES`` entries for all
+   supported datatypes in the namespace zero schema. Enabled by default.
+   Disabling this option selects the core datatypes and the additional types
+   required by the enabled features, using the ``tools/schema/datatypes_*.txt``
+   lists. This reduces the binary size and the available generated datatype API;
+   it does not disable services or select the namespace zero information model.
+   With ``UA_NAMESPACE_ZERO=FULL``, all datatypes are generated regardless of this
+   option because the full namespace zero does not use the reduced type lists.
 
 **UA_ENABLE_DIAGNOSTICS**
    Enable diagnostics information exposed by the server. Enabled by default.
 
 **UA_ENABLE_JSON_ENCODING**
    Enable JSON encoding. Enabled by default. The JSON encoding changed with the
-   1.05 version of the OPC UA specification. The legacy encoding can be enabled
-   via the ``UA_ENABLE_JSON_ENCODING_LEGACY`` option. Note that this legacy
-   feature wil get removed at some point in the future.
+   1.05 version of the OPC UA specification.
 
 Some options are marked as advanced. The advanced options need to be toggled to
 be visible in the cmake GUIs.
@@ -353,9 +358,40 @@ be visible in the cmake GUIs.
 **UA_ENABLE_STATUSCODE_DESCRIPTIONS**
    Compile the human-readable name of the StatusCodes into the binary. Enabled by default.
 
-**UA_ENABLE_FULL_NS0**
-   Use the full NS0 instead of a minimal Namespace 0 nodeset
-   ``UA_FILE_NS0`` is used to specify the file for NS0 generation from namespace0 folder. Default value is ``Opc.Ua.NodeSet2.xml``
+**UA_ENABLE_LWS**
+   Enable the ``libwebsockets`` transport provider. It supplies the generic
+   HTTP client/server ConnectionManager, OPC UA services over HTTPS
+   (``opc.https://``), and OPC UA Binary over WebSockets (``opc.ws://`` and
+   ``opc.wss://``). Applications construct and register HTTP and WebSocket
+   ConnectionManagers after configuring security and before connecting or
+   starting the server. The server transports also require ``httpEnabled`` or
+   ``webSocketEnabled``. HTTPS and WSS listeners require a TLS certificate and
+   private key in the manager's constructor configuration.
+
+   Binary and, when ``UA_ENABLE_JSON_ENCODING``
+   is enabled, JSON service bodies can coexist on the same endpoint URL and
+   are exposed as separate Binary and ``/json`` endpoint paths. Each logical
+   channel remains pinned to one encoding. Internally, Session routing contexts
+   isolate AuthenticationTokens and nonces between clients without creating a
+   new wire-level SecureChannel for every HTTP request.
+   HTTP content compression is optional in the OPC UA specification.
+
+   Session-less HTTPS ``Authorization`` and ``Accept-Language`` processing are
+   not implemented by this transport. Applications that require those optional
+   profile features must provide them above the generic HTTP ConnectionManager.
+
+**UA_ENABLE_HTTP_COMPRESSION**
+   Enable bounded ``gzip`` and ``deflate`` request/response content coding for
+   HTTP clients and servers. This option requires ``UA_ENABLE_LWS`` and zlib. Compressed
+   input is limited independently on the wire and after decompression. Unknown
+   request codings are rejected with HTTP status 415 and unacceptable response
+   coding negotiation with status 406.
+
+**UA_ENABLE_LWS_MQTT**
+   Enable the MQTT part of the ``libwebsockets`` provider for PubSub MQTT
+   transport protocols (``opc.mqtt://`` and ``opc.mqtts://``). Requires
+   ``UA_ENABLE_LWS`` and libwebsockets compiled with MQTT support
+   (``LWS_ROLE_MQTT=ON``).
 
 PubSub Build Options
 ^^^^^^^^^^^^^^^^^^^^
@@ -423,18 +459,18 @@ The RAM requirements of a server are mostly due to the following settings:
 Prebuilt packages
 -----------------
 
-Debian
-^^^^^^
-Debian packages can be found in our official PPA:
+.. _debian:
 
- * Daily Builds (based on master branch): https://launchpad.net/~open62541-team/+archive/ubuntu/daily
- * Release Builds (starting with Version 0.4): https://launchpad.net/~open62541-team/+archive/ubuntu/ppa
+Debian/Ubuntu
+^^^^^^^^^^^^^
+Official distribution packages are available for
+`Debian <https://packages.debian.org/search?keywords=open62541>`__ and
+`Ubuntu <https://packages.ubuntu.com/search?keywords=open62541>`__.
 
-Install them with:
+Install the development package with:
 
 .. code-block:: bash
 
-    sudo add-apt-repository ppa:open62541-team/ppa
     sudo apt-get update
     sudo apt-get install libopen62541-1-dev
 
@@ -467,4 +503,3 @@ the shared library.
 
    cp /path-to/examples/tutorial_server_firststeps.c . # copy the example server
    gcc -std=c99 -o server tutorial_server_firststeps.c -lopen62541
-

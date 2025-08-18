@@ -9,10 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-UA_NodeId connectionIdentifier;
-UA_NodeId readerGroupIdentifier;
-UA_NodeId readerIdentifier;
-UA_DataSetReaderConfig readerConfig;
+static UA_NodeId connectionIdentifier;
+static UA_NodeId readerGroupIdentifier;
+static UA_NodeId readerIdentifier;
+static UA_DataSetReaderConfig readerConfig;
 
 static void
 addTargetVariable(UA_Server *server) {
@@ -117,6 +117,9 @@ addDataSetReader(UA_Server *server) {
 static void
 run(UA_String *transportProfile, UA_NetworkAddressUrlDataType *networkAddressUrl) {
     UA_Server *server = UA_Server_new();
+
+    /* Use a different TCP port from the publisher running on the same host. */
+    UA_ServerConfig_setMinimal(UA_Server_getConfig(server), 4841, NULL);
 
     addTargetVariable(server);
     addSubscribedDataSet(server);

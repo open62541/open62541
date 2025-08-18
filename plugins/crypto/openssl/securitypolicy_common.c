@@ -7,13 +7,9 @@
  *    Copyright 2022 (c) Wind River Systems, Inc.
  *    Copyright 2022 (c) Fraunhofer IOSB (Author: Noel Graf)
  *    Copyright 2024 (c) Siemens AG (Authors: Tin Raic, Thomas Zeschg)
+ *    Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
-
-/*
-modification history
---------------------
-01feb20,lan  written
-*/
 
 #include <open62541/plugin/securitypolicy_default.h>
 #include <open62541/util.h>
@@ -39,16 +35,25 @@ modification history
 
 #include "securitypolicy_common.h"
 
+#include <limits.h>
+
+UA_StatusCode
+UA_OpenSSL_generateNonce(const UA_SecurityPolicy *policy,
+                         void *channelContext, UA_ByteString *out) {
+    if(!policy || !out || (out->length > 0 && !out->data) ||
+       out->length > INT_MAX)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(out->length == 0)
+        return UA_STATUSCODE_GOOD;
+    return RAND_bytes(out->data, (int)out->length) == 1 ?
+        UA_STATUSCODE_GOOD : UA_STATUSCODE_BADUNEXPECTEDERROR;
+}
+
 #define SHA1_DIGEST_LENGTH 20          /* 160 bits */
 #define RSA_DECRYPT_BUFFER_LENGTH 2048 /* bytes */
 
-/* Strings for ECC policies */
-UA_String serverLabel = UA_STRING_STATIC("opcua-server");
-UA_String clientLabel = UA_STRING_STATIC("opcua-client");
-
 /* Cast to prevent warnings in LibreSSL */
 #define SHA256EVP() ((EVP_MD *)(uintptr_t)EVP_sha256())
-
 
 /** P_SHA256 Context */
 typedef struct UA_Openssl_P_SHA256_Ctx_ {
@@ -77,40 +82,38 @@ typedef struct UA_Openssl_P_SHA1_Ctx_ {
 #define UA_Openssl_P_SHA1_SECRET(ctx) ((ctx)->A + SHA1_DIGEST_LENGTH +(ctx)->seedLen)
 
 void
-UA_Openssl_Init (void) {
+UA_Openssl_Init(void) {
     /* VxWorks7 has initialized the openssl. */
 #ifndef __VXWORKS__
     static UA_Int16 bInit = 0;
-    if (bInit == 1)
+    if(bInit == 1)
         return;
 #if defined(OPENSSL_API_COMPAT) && (OPENSSL_API_COMPAT < 0x10100000L)
     /* only needed, if OpenSSL < V1.1 */
-    OpenSSL_add_all_algorithms ();
-    ERR_load_crypto_strings ();
+    OpenSSL_add_all_algorithms();
+    ERR_load_crypto_strings();
 #endif
     bInit = 1;
 #endif
 }
 
-static int UA_OpenSSL_RSA_Key_Size (EVP_PKEY * key){
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-    return EVP_PKEY_get_size (key);
+static int UA_OpenSSL_RSA_Key_Size(EVP_PKEY * key){
+#if(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    return EVP_PKEY_get_size(key);
 #else
-    return RSA_size (get_pkey_rsa(key));
+    return RSA_size(get_pkey_rsa(key));
 #endif
 }
 
-/* UA_copyCertificate - allocalte the buffer, copy the certificate and
- * add a NULL to the end
- */
+/* UA_copyCertificate - allocate the buffer, copy the certificate and add a NULL
+ * to the end */
 
 UA_StatusCode
-UA_copyCertificate (UA_ByteString * dst,
-                    const UA_ByteString * src) {
-    UA_StatusCode retval = UA_ByteString_allocBuffer (dst, src->length + 1);
-    if (retval != UA_STATUSCODE_GOOD)
+UA_copyCertificate(UA_ByteString * dst, const UA_ByteString * src) {
+    UA_StatusCode retval = UA_ByteString_allocBuffer(dst, src->length + 1);
+    if(retval != UA_STATUSCODE_GOOD)
         return retval;
-    (void) memcpy (dst->data, src->data, src->length);
+    (void) memcpy(dst->data, src->data, src->length);
     dst->data[dst->length - 1] = '\0';
     dst->length--;
 
@@ -159,7 +162,7 @@ UA_OpenSSL_RSA_Public_Verify(const UA_ByteString *message,
         }
     }
 
-    opensslRet = EVP_DigestVerifyUpdate (mdctx, message->data, message->length);
+    opensslRet = EVP_DigestVerifyUpdate(mdctx, message->data, message->length);
     if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
@@ -180,76 +183,104 @@ errout:
 }
 
 UA_StatusCode
-UA_OpenSSL_RSA_PKCS1_V15_SHA256_Verify (const UA_ByteString * msg,
-                                        X509 *                publicKeyX509,
-                                        const UA_ByteString * signature
-                                       ) {
-    return UA_OpenSSL_RSA_Public_Verify (msg, EVP_sha256(), publicKeyX509,
-                                         RSA_PKCS1_PADDING, signature);
+UA_OpenSSL_RSA_PKCS1_V15_SHA256_Verify(const UA_ByteString *msg,
+                                       X509 *publicKeyX509,
+                                       const UA_ByteString *signature) {
+    return UA_OpenSSL_RSA_Public_Verify(msg, EVP_sha256(), publicKeyX509,
+                                        RSA_PKCS1_PADDING, signature);
 }
 
 UA_StatusCode
-UA_OpenSSL_RSA_PSS_SHA256_Verify (const UA_ByteString * msg,
-                                        X509 *                publicKeyX509,
-                                        const UA_ByteString * signature
-) {
-    return UA_OpenSSL_RSA_Public_Verify (msg, EVP_sha256(), publicKeyX509,
-                                         RSA_PKCS1_PSS_PADDING, signature);
+UA_OpenSSL_RSA_PSS_SHA256_Verify(const UA_ByteString *msg,
+                                 X509 *publicKeyX509,
+                                 const UA_ByteString *signature) {
+    return UA_OpenSSL_RSA_Public_Verify(msg, EVP_sha256(), publicKeyX509,
+                                        RSA_PKCS1_PSS_PADDING, signature);
 }
 
 /* Get certificate thumbprint, and allocate the buffer. */
 
 UA_StatusCode
-UA_Openssl_X509_GetCertificateThumbprint (const UA_ByteString * certficate,
-                                          UA_ByteString *       pThumbprint,
-                                          bool                  bThumbPrint) {
-    if (bThumbPrint) {
+UA_Openssl_X509_GetCertificateThumbprint(const UA_ByteString *certficate,
+                                         UA_ByteString *pThumbprint,
+                                         bool bThumbPrint) {
+    if(bThumbPrint) {
         pThumbprint->length = SHA_DIGEST_LENGTH;
-        UA_StatusCode ret = UA_ByteString_allocBuffer (pThumbprint, pThumbprint->length);
-        if (ret != UA_STATUSCODE_GOOD) {
+        UA_StatusCode ret = UA_ByteString_allocBuffer(pThumbprint, pThumbprint->length);
+        if(ret != UA_STATUSCODE_GOOD)
             return ret;
-            }
-    }
-    else {
-        if (pThumbprint->length != SHA_DIGEST_LENGTH) {
+    } else {
+        if(pThumbprint->length != SHA_DIGEST_LENGTH)
             return UA_STATUSCODE_BADINTERNALERROR;
-        }
     }
-    X509 * x509Certificate = UA_OpenSSL_LoadCertificate(certficate);
+    X509 * x509Certificate = UA_OpenSSL_LoadCertificate(certficate, EVP_PKEY_NONE);
 
-    if (x509Certificate == NULL) {
-        if (bThumbPrint) {
-            UA_ByteString_clear (pThumbprint);
-        }
+    if(x509Certificate == NULL) {
+        if(bThumbPrint)
+            UA_ByteString_clear(pThumbprint);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    if (X509_digest (x509Certificate, EVP_sha1(), pThumbprint->data, NULL)
-        != 1) {
-        if (bThumbPrint) {
-            UA_ByteString_clear (pThumbprint);
-        }
-    return UA_STATUSCODE_BADINTERNALERROR;
+    if(X509_digest(x509Certificate, EVP_sha1(), pThumbprint->data, NULL) != 1) {
+        if(bThumbPrint)
+            UA_ByteString_clear(pThumbprint);
+        return UA_STATUSCODE_BADINTERNALERROR;
     }
     X509_free(x509Certificate);
-
     return UA_STATUSCODE_GOOD;
 }
 
+/* Channel-bound certificate hashes are distinct from OPN SHA-1 thumbprints. */
 static UA_StatusCode
-UA_Openssl_RSA_Private_Decrypt (UA_ByteString *      data,
-                               EVP_PKEY *            privateKey,
-                               UA_Int16              padding,
-                               UA_Boolean            withSha256) {
-    if (data == NULL || privateKey == NULL) {
+hashCertificate(const UA_ByteString *certificate, const EVP_MD *md,
+                 UA_ByteString *hash) {
+    if(!certificate || !hash || !md)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    size_t hashLen = (size_t)EVP_MD_size(md);
+    X509 *x509 = UA_OpenSSL_LoadCertificate(certificate, EVP_PKEY_NONE);
+    if(x509 == NULL)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    UA_StatusCode ret = UA_ByteString_allocBuffer(hash, hashLen);
+    if(ret != UA_STATUSCODE_GOOD) {
+        X509_free(x509);
+        return ret;
     }
+    unsigned int len = 0;
+    if(X509_digest(x509, md, hash->data, &len) != 1 || len != hashLen) {
+        UA_ByteString_clear(hash);
+        X509_free(x509);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    X509_free(x509);
+    return UA_STATUSCODE_GOOD;
+}
 
-    if (privateKey == NULL) {
+UA_StatusCode
+UA_OpenSSL_hashCertificateSHA256(const UA_SecurityPolicy *policy,
+                                const UA_ByteString *certificate, UA_ByteString *hash) {
+    return hashCertificate(certificate, EVP_sha256(), hash);
+}
+
+UA_StatusCode
+UA_OpenSSL_hashCertificateSHA384(const UA_SecurityPolicy *policy,
+                                const UA_ByteString *certificate, UA_ByteString *hash) {
+    return hashCertificate(certificate, EVP_sha384(), hash);
+}
+
+static UA_StatusCode
+UA_Openssl_RSA_Private_Decrypt(UA_ByteString *data, EVP_PKEY *privateKey,
+                               UA_Int16 padding, UA_Boolean withSha256) {
+    if(data == NULL || privateKey == NULL)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
 
-    size_t keySize = (size_t) UA_OpenSSL_RSA_Key_Size (privateKey);
+    size_t keySize = (size_t) UA_OpenSSL_RSA_Key_Size(privateKey);
+    /* The buffer must consist of an integral number of RSA blocks. Without
+     * this check, EVP_PKEY_decrypt is called with keySize bytes from an
+     * undersized buffer, which reads past the end of data->data. Also guard
+     * against keySize == 0 (e.g. unexpected key type / error from the helper),
+     * which would otherwise raise a division-by-zero / undefined behaviour. */
+    if(data->length == 0 || keySize == 0 || (data->length % keySize) != 0)
+        return UA_STATUSCODE_BADINTERNALERROR;
     size_t cipherOffset = 0;
     size_t outOffset = 0;
     unsigned char buf[RSA_DECRYPT_BUFFER_LENGTH];
@@ -257,41 +288,34 @@ UA_Openssl_RSA_Private_Decrypt (UA_ByteString *      data,
     EVP_PKEY_CTX * ctx;
     int opensslRet;
 
-    ctx = EVP_PKEY_CTX_new (privateKey, NULL);
-    if (ctx == NULL) {
+    ctx = EVP_PKEY_CTX_new(privateKey, NULL);
+    if(ctx == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-    opensslRet = EVP_PKEY_decrypt_init (ctx);
-    if (opensslRet != 1) {
-        EVP_PKEY_CTX_free (ctx);
+    opensslRet = EVP_PKEY_decrypt_init(ctx);
+    if(opensslRet != 1) {
+        EVP_PKEY_CTX_free(ctx);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    opensslRet = EVP_PKEY_CTX_set_rsa_padding (ctx, padding);
-    if (opensslRet != 1) {
-        EVP_PKEY_CTX_free (ctx);
+    opensslRet = EVP_PKEY_CTX_set_rsa_padding(ctx, padding);
+    if(opensslRet != 1) {
+        EVP_PKEY_CTX_free(ctx);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
     if(withSha256) {
         opensslRet = EVP_PKEY_CTX_set_rsa_oaep_md(ctx, SHA256EVP());
-        if (opensslRet != 1) {
+        if(opensslRet != 1)
             return UA_STATUSCODE_BADINTERNALERROR;
-        }
         opensslRet = EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, SHA256EVP());
-        if (opensslRet != 1) {
+        if(opensslRet != 1)
             return UA_STATUSCODE_BADINTERNALERROR;
-        }
     }
 
-    while (cipherOffset < data->length) {
+    while(cipherOffset < data->length) {
         decryptedBytes = RSA_DECRYPT_BUFFER_LENGTH;
-        opensslRet = EVP_PKEY_decrypt (ctx,
-                           buf,                       /* where to decrypt */
-                           &decryptedBytes,
-                           data->data + cipherOffset, /* what to decrypt  */
-                           keySize
-                           );
-        if (opensslRet != 1) {
-            EVP_PKEY_CTX_free (ctx);
+        opensslRet = EVP_PKEY_decrypt(ctx, buf, &decryptedBytes,
+                                       data->data + cipherOffset, keySize);
+        if(opensslRet != 1) {
+            EVP_PKEY_CTX_free(ctx);
             return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
         }
         (void) memcpy(data->data + outOffset, buf, decryptedBytes);
@@ -299,36 +323,31 @@ UA_Openssl_RSA_Private_Decrypt (UA_ByteString *      data,
         outOffset += decryptedBytes;
     }
     data->length = outOffset;
-    EVP_PKEY_CTX_free (ctx);
-
+    EVP_PKEY_CTX_free(ctx);
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_Openssl_RSA_Oaep_Decrypt (UA_ByteString *       data,
-                             EVP_PKEY * privateKey) {
-    return  UA_Openssl_RSA_Private_Decrypt (data, privateKey,
-                                            RSA_PKCS1_OAEP_PADDING, false);
+UA_Openssl_RSA_Oaep_Decrypt(UA_ByteString *data,
+                            EVP_PKEY *privateKey) {
+    return UA_Openssl_RSA_Private_Decrypt(data, privateKey,
+                                          RSA_PKCS1_OAEP_PADDING, false);
 }
 
 UA_StatusCode
-UA_Openssl_RSA_Oaep_Sha2_Decrypt (UA_ByteString *       data,
-                             EVP_PKEY * privateKey) {
-    return  UA_Openssl_RSA_Private_Decrypt (data, privateKey,
-                                            RSA_PKCS1_OAEP_PADDING, true);
+UA_Openssl_RSA_Oaep_Sha2_Decrypt(UA_ByteString *data,
+                             EVP_PKEY *privateKey) {
+    return UA_Openssl_RSA_Private_Decrypt(data, privateKey,
+                                          RSA_PKCS1_OAEP_PADDING, true);
 }
 
 static UA_StatusCode
-UA_Openssl_RSA_Public_Encrypt  (const UA_ByteString * message,
-                                X509 *                publicX509,
-                                UA_Int16              padding,
-                                size_t                paddingSize,
-                                UA_ByteString *       encrypted,
-                                UA_Boolean withSha256) {
-    EVP_PKEY_CTX *   ctx          = NULL;
-    EVP_PKEY *       evpPublicKey = NULL;
-    int              opensslRet;
-    UA_StatusCode    ret;
+UA_Openssl_RSA_Public_Encrypt(const UA_ByteString *message, X509 *publicX509,
+                              UA_Int16 padding, size_t paddingSize,
+                              UA_ByteString *encrypted, UA_Boolean withSha256) {
+    EVP_PKEY_CTX *ctx = NULL;
+    int opensslRet;
+    UA_StatusCode ret;
     size_t encryptedTextLen = 0;
     size_t dataPos =  0;
     size_t encryptedPos = 0;
@@ -336,34 +355,34 @@ UA_Openssl_RSA_Public_Encrypt  (const UA_ByteString * message,
     size_t encryptedBlockSize = 0;
     size_t keySize = 0;
 
-    evpPublicKey = X509_get_pubkey (publicX509);
-    if (evpPublicKey == NULL) {
+    EVP_PKEY *evpPublicKey = X509_get_pubkey(publicX509);
+    if(evpPublicKey == NULL) {
         ret = UA_STATUSCODE_BADOUTOFMEMORY;
         goto errout;
     }
-    ctx = EVP_PKEY_CTX_new (evpPublicKey, NULL);
-    if (ctx == NULL) {
+    ctx = EVP_PKEY_CTX_new(evpPublicKey, NULL);
+    if(ctx == NULL) {
         ret = UA_STATUSCODE_BADOUTOFMEMORY;
         goto errout;
     }
-    opensslRet = EVP_PKEY_encrypt_init (ctx);
-    if (opensslRet != 1) {
+    opensslRet = EVP_PKEY_encrypt_init(ctx);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    opensslRet = EVP_PKEY_CTX_set_rsa_padding (ctx, padding);
-    if (opensslRet != 1) {
+    opensslRet = EVP_PKEY_CTX_set_rsa_padding(ctx, padding);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
     if(withSha256) {
         opensslRet = EVP_PKEY_CTX_set_rsa_oaep_md(ctx, SHA256EVP());
-        if (opensslRet != 1) {
+        if(opensslRet != 1) {
             ret = UA_STATUSCODE_BADINTERNALERROR;
             goto errout;
         }
         opensslRet = EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, SHA256EVP());
-        if (opensslRet != 1) {
+        if(opensslRet != 1) {
             ret = UA_STATUSCODE_BADINTERNALERROR;
             goto errout;
         }
@@ -371,16 +390,16 @@ UA_Openssl_RSA_Public_Encrypt  (const UA_ByteString * message,
 
     /* get the encrypted block size */
 
-    keySize = (size_t) UA_OpenSSL_RSA_Key_Size (evpPublicKey);
-    if (keySize == 0) {
+    keySize = (size_t) UA_OpenSSL_RSA_Key_Size(evpPublicKey);
+    if(keySize == 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    switch (padding) {
+    switch(padding) {
         case RSA_PKCS1_OAEP_PADDING:
         case RSA_PKCS1_PADDING:
-            if (keySize <= paddingSize) {
+            if(keySize <= paddingSize) {
                 ret = UA_STATUSCODE_BADINTERNALERROR;
                 goto errout;
             }
@@ -399,14 +418,14 @@ UA_Openssl_RSA_Public_Encrypt  (const UA_ByteString * message,
     bytesToEncrypt = (dataPos - 1) % encryptedBlockSize + 1;
     encryptedTextLen = encryptedPos;
 
-    while (dataPos > 0) {
+    while(dataPos > 0) {
         size_t outlen = keySize;
         encryptedPos -= keySize;
         dataPos -= bytesToEncrypt;
-        opensslRet = EVP_PKEY_encrypt (ctx, encrypted->data + encryptedPos, &outlen,
-                                       message->data + dataPos, bytesToEncrypt);
+        opensslRet = EVP_PKEY_encrypt(ctx, encrypted->data + encryptedPos, &outlen,
+                                      message->data + dataPos, bytesToEncrypt);
 
-        if (opensslRet != 1) {
+        if(opensslRet != 1) {
             ret = UA_STATUSCODE_BADINTERNALERROR;
             goto errout;
         }
@@ -416,72 +435,72 @@ UA_Openssl_RSA_Public_Encrypt  (const UA_ByteString * message,
 
     ret = UA_STATUSCODE_GOOD;
 errout:
-    if (evpPublicKey != NULL) {
-        EVP_PKEY_free (evpPublicKey);
-    }
-    if (ctx != NULL) {
+    if(evpPublicKey != NULL)
+        EVP_PKEY_free(evpPublicKey);
+    if(ctx != NULL)
         EVP_PKEY_CTX_free (ctx);
-    }
     return ret;
 }
 
 UA_StatusCode
-UA_Openssl_RSA_OAEP_Encrypt (UA_ByteString * data,
-                             size_t          paddingSize,
-                             X509 *          publicX509) {
+UA_Openssl_RSA_OAEP_Encrypt(UA_ByteString *data,
+                            size_t paddingSize,
+                            X509 *publicX509) {
     UA_ByteString message;
-    UA_StatusCode ret;
-
-    ret = UA_ByteString_copy (data, &message);
-    if (ret != UA_STATUSCODE_GOOD) {
+    UA_StatusCode ret = UA_ByteString_copy(data, &message);
+    if(ret != UA_STATUSCODE_GOOD)
         return ret;
-    }
-    ret = UA_Openssl_RSA_Public_Encrypt (&message, publicX509,
-                                            RSA_PKCS1_OAEP_PADDING,
-                                            paddingSize,
-                                            data, false);
-    UA_ByteString_clear (&message);
+    ret = UA_Openssl_RSA_Public_Encrypt(&message, publicX509,
+                                        RSA_PKCS1_OAEP_PADDING,
+                                        paddingSize, data, false);
+    UA_ByteString_clear(&message);
     return ret;
 }
 
 UA_StatusCode
-UA_Openssl_RSA_OAEP_SHA2_Encrypt (UA_ByteString * data,
-                             size_t          paddingSize,
-                             X509 *          publicX509) {
+UA_Openssl_RSA_OAEP_SHA2_Encrypt(UA_ByteString *data,
+                                 size_t paddingSize,
+                                 X509 *publicX509) {
     UA_ByteString message;
-    UA_StatusCode ret;
-
-    ret = UA_ByteString_copy (data, &message);
-    if (ret != UA_STATUSCODE_GOOD) {
+    UA_StatusCode ret = UA_ByteString_copy (data, &message);
+    if(ret != UA_STATUSCODE_GOOD)
         return ret;
-    }
-    ret = UA_Openssl_RSA_Public_Encrypt (&message, publicX509,
-                                         RSA_PKCS1_OAEP_PADDING,
-                                         paddingSize,
-                                         data, true);
-    UA_ByteString_clear (&message);
+    ret = UA_Openssl_RSA_Public_Encrypt(&message, publicX509,
+                                        RSA_PKCS1_OAEP_PADDING,
+                                        paddingSize, data, true);
+    UA_ByteString_clear(&message);
     return ret;
+}
+
+/* The context holds the secret, the seed and the A(n) chain. Wipe it before
+ * it goes back to the heap. */
+static void
+P_SHA256_Ctx_Free(UA_Openssl_P_SHA256_Ctx *ctx) {
+    if(ctx == NULL)
+        return;
+    OPENSSL_cleanse(ctx, sizeof(UA_Openssl_P_SHA256_Ctx) +
+                    ctx->secretLen + ctx->seedLen);
+    UA_free(ctx);
 }
 
 static UA_Openssl_P_SHA256_Ctx *
-P_SHA256_Ctx_Create (const UA_ByteString *  secret,
-                     const UA_ByteString *  seed) {
-    size_t size = (UA_Int32)sizeof (UA_Openssl_P_SHA256_Ctx) + secret->length +
-                    seed->length;
-    UA_Openssl_P_SHA256_Ctx * ctx = (UA_Openssl_P_SHA256_Ctx *) UA_malloc (size);
-    if (ctx == NULL) {
+P_SHA256_Ctx_Create(const UA_ByteString *secret,
+                    const UA_ByteString *seed) {
+    size_t size = (UA_Int32)sizeof(UA_Openssl_P_SHA256_Ctx) +
+        secret->length + seed->length;
+    UA_Openssl_P_SHA256_Ctx * ctx = (UA_Openssl_P_SHA256_Ctx *)UA_malloc(size);
+    if(ctx == NULL)
         return NULL;
-    }
     ctx->secretLen = secret->length;
     ctx->seedLen = seed->length;
-    (void) memcpy (UA_Openssl_P_SHA256_SEED(ctx), seed->data, seed->length);
-    (void) memcpy (UA_Openssl_P_SHA256_SECRET(ctx), secret->data, secret->length);
+    memcpy(UA_Openssl_P_SHA256_SEED(ctx), seed->data, seed->length);
+    memcpy(UA_Openssl_P_SHA256_SECRET(ctx), secret->data, secret->length);
     /* A(0) = seed
        A(n) = HMAC_HASH(secret, A(n-1)) */
 
-    if (HMAC (EVP_sha256(), secret->data, (int) secret->length, seed->data,
-        seed->length, ctx->A, NULL) == NULL) {
-        UA_free (ctx);
+    if(HMAC(EVP_sha256(), secret->data, (int) secret->length, seed->data,
+            seed->length, ctx->A, NULL) == NULL) {
+        P_SHA256_Ctx_Free(ctx);
         return NULL;
     }
 
@@ -489,404 +508,446 @@ P_SHA256_Ctx_Create (const UA_ByteString *  secret,
 }
 
 static UA_StatusCode
-P_SHA256_Hash_Generate (UA_Openssl_P_SHA256_Ctx * ctx,
-                        UA_Byte *                 pHas
-                        ) {
+P_SHA256_Hash_Generate(UA_Openssl_P_SHA256_Ctx *ctx,
+                       UA_Byte *pHas) {
     /* Calculate P_SHA256(n) = HMAC_SHA256(secret, A(n)+seed) */
-    if (HMAC (EVP_sha256(),UA_Openssl_P_SHA256_SECRET(ctx), (int) ctx->secretLen,
-        ctx->A, sizeof (ctx->A) + ctx->seedLen, pHas, NULL) == NULL) {
-            return UA_STATUSCODE_BADINTERNALERROR;
-        }
+    if(HMAC(EVP_sha256(),UA_Openssl_P_SHA256_SECRET(ctx), (int) ctx->secretLen,
+             ctx->A, sizeof(ctx->A) + ctx->seedLen, pHas, NULL) == NULL) {
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
 
     /* Calculate A(n) = HMAC_SHA256(secret, A(n-1)) */
-   if (HMAC (EVP_sha256(),UA_Openssl_P_SHA256_SECRET(ctx), (int) ctx->secretLen,
-        ctx->A, sizeof (ctx->A), ctx->A, NULL) == NULL) {
-            return UA_STATUSCODE_BADINTERNALERROR;
-        }
+    if(HMAC(EVP_sha256(),UA_Openssl_P_SHA256_SECRET(ctx), (int) ctx->secretLen,
+            ctx->A, sizeof (ctx->A), ctx->A, NULL) == NULL) {
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_Openssl_Random_Key_PSHA256_Derive (const UA_ByteString *     secret,
-                                      const UA_ByteString *     seed,
-                                      UA_ByteString *           out) {
+UA_Openssl_Random_Key_PSHA256_Derive(const UA_ByteString *secret,
+                                     const UA_ByteString *seed,
+                                     UA_ByteString *out) {
     size_t keyLen = out->length;
     size_t iter   = keyLen/32 + ((keyLen%32)?1:0);
     size_t bufferLen = iter * 32;
     size_t i;
     UA_StatusCode st;
 
-    UA_Byte * pBuffer = (UA_Byte *) UA_malloc (bufferLen);
-    if (pBuffer == NULL) {
+    UA_Byte * pBuffer = (UA_Byte *) UA_malloc(bufferLen);
+    if(pBuffer == NULL)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_Openssl_P_SHA256_Ctx *ctx = P_SHA256_Ctx_Create(secret, seed);
+    if(ctx == NULL) {
+        UA_free(pBuffer);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
-    UA_Openssl_P_SHA256_Ctx * ctx = P_SHA256_Ctx_Create (secret, seed);
-    if (ctx == NULL) {
-        UA_free (pBuffer);
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
-    for (i = 0; i < iter; i++) {
-        st = P_SHA256_Hash_Generate (ctx, pBuffer + (i * 32));
-        if (st != UA_STATUSCODE_GOOD) {
-            UA_free (pBuffer);
-            UA_free (ctx);
+    for(i = 0; i < iter; i++) {
+        st = P_SHA256_Hash_Generate(ctx, pBuffer + (i * 32));
+        if(st != UA_STATUSCODE_GOOD) {
+            OPENSSL_cleanse(pBuffer, bufferLen);
+            UA_free(pBuffer);
+            P_SHA256_Ctx_Free(ctx);
             return st;
         }
     }
 
-    (void) memcpy (out->data, pBuffer, keyLen);
-    UA_free (pBuffer);
-    UA_free (ctx);
+    /* The scratch buffer holds derived key material */
+    memcpy(out->data, pBuffer, keyLen);
+    OPENSSL_cleanse(pBuffer, bufferLen);
+    UA_free(pBuffer);
+    P_SHA256_Ctx_Free(ctx);
     return UA_STATUSCODE_GOOD;
 }
 
 /* return the key bytes */
 UA_StatusCode
-UA_Openssl_RSA_Public_GetKeyLength (X509 *     publicKeyX509,
-                                    UA_Int32 * keyLen) {
-    EVP_PKEY * evpKey = X509_get_pubkey (publicKeyX509);
-    if (evpKey == NULL) {
+UA_Openssl_RSA_Public_GetKeyLength(X509 *publicKeyX509,
+                                   UA_Int32 *keyLen) {
+    EVP_PKEY * evpKey = X509_get_pubkey(publicKeyX509);
+    if(evpKey == NULL)
         return  UA_STATUSCODE_BADINTERNALERROR;
-    }
-    *keyLen = UA_OpenSSL_RSA_Key_Size (evpKey);
-    
-    EVP_PKEY_free (evpKey);
-
+    *keyLen = UA_OpenSSL_RSA_Key_Size(evpKey);
+    EVP_PKEY_free(evpKey);
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_Openssl_RSA_Private_GetKeyLength (EVP_PKEY * privateKey,
-                                     UA_Int32 *            keyLen) {
-    if (privateKey == NULL) {
+UA_Openssl_RSA_Private_GetKeyLength(EVP_PKEY *privateKey,
+                                    UA_Int32 *keyLen) {
+    if(privateKey == NULL)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-    *keyLen = UA_OpenSSL_RSA_Key_Size (privateKey);
-
+    *keyLen = UA_OpenSSL_RSA_Key_Size(privateKey);
     return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
-UA_Openssl_RSA_Private_Sign (const UA_ByteString * message,
-                     EVP_PKEY * privateKey,
-                     const EVP_MD *        evpMd,
-                     UA_Int16              padding,
-                     UA_ByteString *       outSignature) {
-    EVP_MD_CTX *     mdctx        = NULL;
-    int              opensslRet;
-    EVP_PKEY_CTX *   evpKeyCtx;
-    UA_StatusCode    ret;
+UA_Openssl_RSA_Private_Sign(const UA_ByteString *message,
+                            EVP_PKEY *privateKey,
+                            const EVP_MD *evpMd,
+                            UA_Int16 padding,
+                            UA_ByteString *outSignature) {
+    if(privateKey == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    mdctx = EVP_MD_CTX_create ();
-    if (mdctx == NULL) {
+    int opensslRet;
+    EVP_PKEY_CTX *evpKeyCtx;
+    UA_StatusCode ret;
+
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_create();
+    if(mdctx == NULL) {
         ret = UA_STATUSCODE_BADOUTOFMEMORY;
         goto errout;
     }
 
-    if (privateKey == NULL) {
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-    opensslRet = EVP_DigestSignInit (mdctx, &evpKeyCtx, evpMd, NULL, privateKey);
-    if (opensslRet != 1) {
+    opensslRet = EVP_DigestSignInit(mdctx, &evpKeyCtx, evpMd, NULL, privateKey);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    EVP_PKEY_CTX_set_rsa_padding (evpKeyCtx, padding);
+    EVP_PKEY_CTX_set_rsa_padding(evpKeyCtx, padding);
     if(padding == RSA_PKCS1_PSS_PADDING) {
-        opensslRet = EVP_PKEY_CTX_set_rsa_pss_saltlen(evpKeyCtx, RSA_PSS_SALTLEN_DIGEST); //RSA_PSS_SALTLEN_DIGEST
-        if (opensslRet != 1) {
+        opensslRet = EVP_PKEY_CTX_set_rsa_pss_saltlen(evpKeyCtx,
+                                                      RSA_PSS_SALTLEN_DIGEST); //RSA_PSS_SALTLEN_DIGEST
+        if(opensslRet != 1) {
             ret = UA_STATUSCODE_BADINTERNALERROR;
             goto errout;
         }
         opensslRet = EVP_PKEY_CTX_set_rsa_mgf1_md(evpKeyCtx, SHA256EVP());
-        if (opensslRet != 1) {
+        if(opensslRet != 1) {
             ret = UA_STATUSCODE_BADINTERNALERROR;
             goto errout;
         }
     }
-    opensslRet = EVP_DigestSignUpdate (mdctx, message->data, message->length);
-    if (opensslRet != 1) {
+
+    opensslRet = EVP_DigestSignUpdate(mdctx, message->data, message->length);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    opensslRet = EVP_DigestSignFinal (mdctx, outSignature->data, &outSignature->length);
-    if (opensslRet != 1) {
+
+    opensslRet = EVP_DigestSignFinal(mdctx, outSignature->data, &outSignature->length);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
     ret = UA_STATUSCODE_GOOD;
+
 errout:
-    if (mdctx != NULL) {
-        EVP_MD_CTX_destroy (mdctx);
-    }
+    if(mdctx != NULL)
+        EVP_MD_CTX_destroy(mdctx);
     return ret;
 }
 
 UA_StatusCode
-UA_Openssl_RSA_PKCS1_V15_SHA256_Sign (const UA_ByteString * message,
-                                      EVP_PKEY * privateKey,
-                                      UA_ByteString *       outSignature) {
-    return UA_Openssl_RSA_Private_Sign (message, privateKey, EVP_sha256(),
-                                        RSA_PKCS1_PADDING , outSignature);
+UA_Openssl_RSA_PKCS1_V15_SHA256_Sign(const UA_ByteString *message,
+                                     EVP_PKEY *privateKey,
+                                     UA_ByteString *outSignature) {
+    return UA_Openssl_RSA_Private_Sign(message, privateKey, EVP_sha256(),
+                                       RSA_PKCS1_PADDING , outSignature);
 }
 
 UA_StatusCode
-UA_Openssl_RSA_PSS_SHA256_Sign (const UA_ByteString * message,
-                                      EVP_PKEY * privateKey,
-                                      UA_ByteString *       outSignature) {
-    return UA_Openssl_RSA_Private_Sign (message, privateKey, EVP_sha256(),
-                                        RSA_PKCS1_PSS_PADDING, outSignature);
+UA_Openssl_RSA_PSS_SHA256_Sign(const UA_ByteString *message,
+                               EVP_PKEY *privateKey,
+                               UA_ByteString *outSignature) {
+    return UA_Openssl_RSA_Private_Sign(message, privateKey, EVP_sha256(),
+                                       RSA_PKCS1_PSS_PADDING, outSignature);
 }
 
 UA_StatusCode
-UA_OpenSSL_HMAC_SHA256_Verify (const UA_ByteString *     message,
-                               const UA_ByteString *     key,
-                               const UA_ByteString *     signature
-                              ) {
+UA_OpenSSL_HMAC_SHA256_Verify(const UA_ByteString *message,
+                              const UA_ByteString *key,
+                              const UA_ByteString *signature) {
     unsigned char buf[SHA256_DIGEST_LENGTH] = {0};
     UA_ByteString mac = {SHA256_DIGEST_LENGTH, buf};
 
-    if (HMAC (EVP_sha256(), key->data, (int) key->length, message->data, message->length,
-              mac.data, (unsigned int *) &mac.length) == NULL) {
+    if(HMAC(EVP_sha256(), key->data, (int) key->length, message->data, message->length,
+            mac.data, (unsigned int *) &mac.length) == NULL) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    if (UA_ByteString_equal (signature, &mac)) {
-        return UA_STATUSCODE_GOOD;
-    }
-    else {
+
+    if(signature->length != mac.length ||
+       !UA_constantTimeEqual(signature->data, mac.data, mac.length))
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_OpenSSL_HMAC_SHA256_Sign (const UA_ByteString *     message,
-                             const UA_ByteString *     key,
-                             UA_ByteString *           signature
-                             ) {
-    if (HMAC (EVP_sha256(), key->data, (int) key->length, message->data,
-              message->length,
-              signature->data, (unsigned int *) &(signature->length)) == NULL) {
+UA_OpenSSL_HMAC_SHA256_Sign(const UA_ByteString *message,
+                            const UA_ByteString *key,
+                            UA_ByteString *signature) {
+    if(HMAC(EVP_sha256(), key->data, (int)key->length, message->data, message->length,
+            signature->data, (unsigned int *) &(signature->length)) == NULL) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
     return UA_STATUSCODE_GOOD;
 }
 
+void
+UA_OpenSSL_SymContexts_init(UA_OpenSSL_SymContexts *sym) {
+    memset(sym, 0, sizeof(*sym));
+}
+
+static void
+freeCipherCtx(EVP_CIPHER_CTX **ctx) {
+    EVP_CIPHER_CTX_free(*ctx);
+    *ctx = NULL;
+}
+
+static void
+clearHmacState(UA_OpenSSL_HmacState *hs) {
+    EVP_MD_CTX_destroy(hs->inner);
+    EVP_MD_CTX_destroy(hs->outer);
+    EVP_MD_CTX_destroy(hs->work);
+    memset(hs, 0, sizeof(*hs));
+}
+
+/* OpenSSL clears the key material of the contexts when freeing them */
+void
+UA_OpenSSL_SymContexts_clear(UA_OpenSSL_SymContexts *sym) {
+    clearHmacState(&sym->localMac);
+    clearHmacState(&sym->remoteMac);
+    freeCipherCtx(&sym->localCipher);
+    freeCipherCtx(&sym->remoteCipher);
+    freeCipherCtx(&sym->localTag);
+    freeCipherCtx(&sym->remoteTag);
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_setSigningKey(UA_OpenSSL_SymContexts *sym, UA_Boolean local,
+                             UA_ByteString *stored, const UA_ByteString *key) {
+    clearHmacState(local ? &sym->localMac : &sym->remoteMac);
+    freeCipherCtx(local ? &sym->localTag : &sym->remoteTag);
+    UA_ByteString_clear(stored);
+    return UA_ByteString_copy(key, stored);
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_setEncryptingKey(UA_OpenSSL_SymContexts *sym, UA_Boolean local,
+                                UA_ByteString *stored, const UA_ByteString *key) {
+    freeCipherCtx(local ? &sym->localCipher : &sym->remoteCipher);
+    /* Some AEAD policies compute the tags with the encrypting key */
+    freeCipherCtx(local ? &sym->localTag : &sym->remoteTag);
+    UA_ByteString_clear(stored);
+    return UA_ByteString_copy(key, stored);
+}
+
+#define UA_OPENSSL_HMAC_MAX_BLOCK 144 /* SHA-3 */
+
+/* RFC 2104: inner absorbs the key block XOR 0x36, outer XOR 0x5c */
 static UA_StatusCode
-UA_OpenSSL_Decrypt (const UA_ByteString * iv,
-                    const UA_ByteString * key,
-                    const EVP_CIPHER *    cipherAlg,
-                    UA_ByteString *       data  /* [in/out]*/) {
-    UA_ByteString    ivCopy    = {0, NULL};
-    UA_ByteString    cipherTxt = {0, NULL};
-    EVP_CIPHER_CTX * ctx       = NULL;
-    UA_StatusCode    ret;
-    int              opensslRet;
-    int              outLen;
-    int              tmpLen;
+setupHmacState(UA_OpenSSL_HmacState *hs, const EVP_MD *md,
+               const UA_ByteString *key) {
+    unsigned char block[UA_OPENSSL_HMAC_MAX_BLOCK] = {0};
+    int blockSize = EVP_MD_block_size(md);
+    if(blockSize <= 0 || (size_t)blockSize > sizeof(block))
+        return UA_STATUSCODE_BADINTERNALERROR;
 
-    /* copy the IV because the AES_cbc_encrypt function overwrites it. */
+    /* A key longer than a block is replaced by its hash */
+    int ok = 1;
+    if(key->length > (size_t)blockSize)
+        ok = EVP_Digest(key->data, key->length, block, NULL, md, NULL) == 1;
+    else if(key->length > 0)
+        memcpy(block, key->data, key->length);
 
-    ret = UA_ByteString_copy (iv, &ivCopy);
-    if (ret != UA_STATUSCODE_GOOD) {
-        goto errout;
-    }
+    hs->inner = EVP_MD_CTX_create();
+    hs->outer = EVP_MD_CTX_create();
+    hs->work = EVP_MD_CTX_create();
+    ok = ok && hs->inner && hs->outer && hs->work;
 
-    ret = UA_ByteString_copy (data, &cipherTxt);
-    if (ret != UA_STATUSCODE_GOOD) {
-        goto errout;
-    }
+    for(int i = 0; i < blockSize; i++)
+        block[i] ^= 0x36;
+    ok = ok && EVP_DigestInit_ex(hs->inner, md, NULL) == 1 &&
+        EVP_MD_CTX_copy_ex(hs->outer, hs->inner) == 1 &&
+        EVP_DigestUpdate(hs->inner, block, (size_t)blockSize) == 1;
+    for(int i = 0; i < blockSize; i++)
+        block[i] ^= 0x36 ^ 0x5c;
+    ok = ok && EVP_DigestUpdate(hs->outer, block, (size_t)blockSize) == 1;
 
-    ctx = EVP_CIPHER_CTX_new ();
-    if (ctx == NULL) {
-        ret = UA_STATUSCODE_BADOUTOFMEMORY;
-        goto errout;
+    OPENSSL_cleanse(block, sizeof(block));
+    if(!ok) {
+        clearHmacState(hs);
+        return UA_STATUSCODE_BADINTERNALERROR;
     }
-
-    /* call EVP_* to decrypt */
-
-    opensslRet = EVP_DecryptInit_ex (ctx, cipherAlg, NULL, key->data, ivCopy.data);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-    /* EVP_DecryptFinal() will return an error code if padding is enabled
-     * and the final block is not correctly formatted.
-     */
-    EVP_CIPHER_CTX_set_padding (ctx, 0);
-    opensslRet = EVP_DecryptUpdate (ctx, data->data, &outLen,
-                                    cipherTxt.data, (int) cipherTxt.length);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-    opensslRet = EVP_DecryptFinal_ex (ctx, data->data + outLen, &tmpLen);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-    outLen += tmpLen;
-    data->length = (size_t) outLen;
-    ret = UA_STATUSCODE_GOOD;
-
-errout:
-    UA_ByteString_clear (&ivCopy);
-    UA_ByteString_clear (&cipherTxt);
-    if (ctx != NULL) {
-        EVP_CIPHER_CTX_free(ctx);
-    }
-    return ret;
+    return UA_STATUSCODE_GOOD;
 }
 
+/* HMAC = H(outer, H(inner, message)). Restarting an EVP_MAC context instead
+ * is broken in OpenSSL 3.0.0 to 3.0.2. */
 static UA_StatusCode
-UA_OpenSSL_Encrypt (const UA_ByteString * iv,
-                    const UA_ByteString * key,
-                    const EVP_CIPHER *    cipherAlg,
-                    UA_ByteString *       data  /* [in/out]*/
-                    ) {
-
-    UA_ByteString    ivCopy   = {0, NULL};
-    UA_ByteString    plainTxt = {0, NULL};
-    EVP_CIPHER_CTX * ctx      = NULL;
-    UA_StatusCode    ret;
-    int              opensslRet;
-    int              outLen;
-    int              tmpLen;
-
-    /* copy the IV because the AES_cbc_encrypt function overwrites it. */
-
-    ret = UA_ByteString_copy (iv, &ivCopy);
-    if (ret != UA_STATUSCODE_GOOD) {
-        goto errout;
+keyedHmac(UA_OpenSSL_HmacState *hs, const EVP_MD *md, const UA_ByteString *key,
+          const UA_ByteString *message, unsigned char *out, size_t outSize,
+          size_t *outLength) {
+    int mdSize = EVP_MD_size(md);
+    if(mdSize <= 0 || outSize < (size_t)mdSize)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!hs->inner) {
+        UA_StatusCode res = setupHmacState(hs, md, key);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
-    ret = UA_ByteString_copy (data, &plainTxt);
-    if (ret != UA_STATUSCODE_GOOD) {
-        goto errout;
+    unsigned char innerHash[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    int ok = EVP_MD_CTX_copy_ex(hs->work, hs->inner) == 1 &&
+        EVP_DigestUpdate(hs->work, message->data, message->length) == 1 &&
+        EVP_DigestFinal_ex(hs->work, innerHash, &length) == 1 &&
+        EVP_MD_CTX_copy_ex(hs->work, hs->outer) == 1 &&
+        EVP_DigestUpdate(hs->work, innerHash, length) == 1 &&
+        EVP_DigestFinal_ex(hs->work, out, &length) == 1;
+    OPENSSL_cleanse(innerHash, sizeof(innerHash));
+    if(!ok) {
+        clearHmacState(hs); /* rebuilt on the next use */
+        return UA_STATUSCODE_BADINTERNALERROR;
     }
-
-    ctx = EVP_CIPHER_CTX_new ();
-    if (ctx == NULL) {
-        ret = UA_STATUSCODE_BADOUTOFMEMORY;
-        goto errout;
-    }
-
-    /* call EVP_* to encrypt */
-
-    opensslRet = EVP_EncryptInit_ex (ctx, cipherAlg, NULL, key->data, ivCopy.data);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-
-    /* Disable padding. Padding is done in the stack before calling encryption.
-     * Ensure that we have a multiple of the block size */
-    if(data->length % (size_t)EVP_CIPHER_CTX_block_size(ctx)) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-    opensslRet = EVP_CIPHER_CTX_set_padding(ctx, 0);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-
-    /* Encrypt the data */
-    opensslRet = EVP_EncryptUpdate (ctx, data->data, &outLen,
-                                    plainTxt.data, (int) plainTxt.length);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-
-    /* Encrypt-final does nothing as padding is disabled */
-    opensslRet = EVP_EncryptFinal_ex(ctx, data->data + outLen, &tmpLen);
-    if (opensslRet != 1) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-    outLen += tmpLen;
-    data->length = (size_t) outLen;
-    ret = UA_STATUSCODE_GOOD;
-
-errout:
-    UA_ByteString_clear (&ivCopy);
-    UA_ByteString_clear (&plainTxt);
-    if (ctx != NULL) {
-        EVP_CIPHER_CTX_free(ctx);
-    }
-    return ret;
+    *outLength = length;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_OpenSSL_AES_256_CBC_Decrypt (const UA_ByteString * iv,
-                                const UA_ByteString * key,
-                                UA_ByteString *       data  /* [in/out]*/
-                                ) {
-    return UA_OpenSSL_Decrypt (iv, key, EVP_aes_256_cbc (), data);
+UA_OpenSSL_Sym_sign(UA_OpenSSL_SymContexts *sym, const EVP_MD *md,
+                    const UA_ByteString *key, const UA_ByteString *message,
+                    UA_ByteString *signature) {
+    size_t outLength = 0;
+    UA_StatusCode res = keyedHmac(&sym->localMac, md, key, message,
+                                  signature->data, signature->length,
+                                  &outLength);
+    if(res == UA_STATUSCODE_GOOD)
+        signature->length = outLength;
+    return res;
 }
 
 UA_StatusCode
-UA_OpenSSL_AES_256_CBC_Encrypt (const UA_ByteString * iv,
-                            const UA_ByteString * key,
-                            UA_ByteString *       data  /* [in/out]*/
-                            ) {
-    return UA_OpenSSL_Encrypt (iv, key, EVP_aes_256_cbc (), data);
+UA_OpenSSL_Sym_verify(UA_OpenSSL_SymContexts *sym, const EVP_MD *md,
+                      const UA_ByteString *key, const UA_ByteString *message,
+                      const UA_ByteString *signature) {
+    unsigned char buf[EVP_MAX_MD_SIZE];
+    size_t macLength = 0;
+    UA_StatusCode res = keyedHmac(&sym->remoteMac, md, key, message,
+                                  buf, sizeof(buf), &macLength);
+    if(res == UA_STATUSCODE_GOOD &&
+       (signature->length != macLength ||
+        !UA_constantTimeEqual(signature->data, buf, macLength)))
+        res = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    OPENSSL_cleanse(buf, sizeof(buf));
+    return res;
+}
+
+/* The context keeps the key schedule, a message only sets the IV. In place:
+ * OpenSSL allows identical input and output buffers. */
+static UA_StatusCode
+symCrypt(EVP_CIPHER_CTX **slot, const EVP_CIPHER *cipher,
+         const UA_ByteString *key, const UA_ByteString *iv,
+         UA_ByteString *data, int encrypt) {
+    /* EVP reads exactly the IV length and key length from the pointers */
+    if(iv->length != (size_t)EVP_CIPHER_iv_length(cipher) ||
+       data->length > INT_MAX)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    if(!*slot) {
+        if(key->length != (size_t)EVP_CIPHER_key_length(cipher))
+            return UA_STATUSCODE_BADINTERNALERROR;
+        *slot = EVP_CIPHER_CTX_new();
+        if(!*slot)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        if(EVP_CipherInit_ex(*slot, cipher, NULL, key->data, NULL, encrypt) != 1 ||
+           EVP_CIPHER_CTX_set_padding(*slot, 0) != 1) {
+            freeCipherCtx(slot);
+            return UA_STATUSCODE_BADINTERNALERROR;
+        }
+    }
+
+    EVP_CIPHER_CTX *ctx = *slot;
+    int outLength = 0;
+    int finalLength = 0;
+    if(EVP_CipherInit_ex(ctx, NULL, NULL, NULL, iv->data, encrypt) != 1 ||
+       EVP_CipherUpdate(ctx, data->data, &outLength,
+                        data->data, (int)data->length) != 1 ||
+       EVP_CipherFinal_ex(ctx, data->data + outLength, &finalLength) != 1 ||
+       (size_t)outLength + (size_t)finalLength != data->length) {
+        freeCipherCtx(slot); /* rebuilt on the next use */
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_OpenSSL_X509_compare (const UA_ByteString * cert,
-                         const X509 *          bcert) {
-    X509 * acert = UA_OpenSSL_LoadCertificate(cert);
-    if (acert == NULL) {
+UA_OpenSSL_Sym_encrypt(UA_OpenSSL_SymContexts *sym, const EVP_CIPHER *cipher,
+                       const UA_ByteString *key, const UA_ByteString *iv,
+                       UA_ByteString *data) {
+    return symCrypt(&sym->localCipher, cipher, key, iv, data, 1);
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_decrypt(UA_OpenSSL_SymContexts *sym, const EVP_CIPHER *cipher,
+                       const UA_ByteString *key, const UA_ByteString *iv,
+                       UA_ByteString *data) {
+    return symCrypt(&sym->remoteCipher, cipher, key, iv, data, 0);
+}
+
+UA_StatusCode
+UA_OpenSSL_X509_compare(const UA_ByteString * cert,
+                        const X509 *          bcert) {
+    X509 * acert = UA_OpenSSL_LoadCertificate(cert, EVP_PKEY_NONE);
+    if(acert == NULL) {
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
     }
-    int opensslRet = X509_cmp (acert, bcert);
-    X509_free (acert);
+    int opensslRet = X509_cmp(acert, bcert);
+    X509_free(acert);
 
-    if (opensslRet == 0)
+    if(opensslRet == 0)
         return UA_STATUSCODE_GOOD;
     return UA_STATUSCODE_UNCERTAINSUBNORMAL;
 }
 
 UA_StatusCode
-UA_OpenSSL_RSA_PKCS1_V15_SHA1_Verify (const UA_ByteString * msg,
-                                      X509 *                publicKeyX509,
-                                      const UA_ByteString * signature) {
+UA_OpenSSL_RSA_PKCS1_V15_SHA1_Verify(const UA_ByteString * msg,
+                                     X509 *                publicKeyX509,
+                                     const UA_ByteString * signature) {
     return UA_OpenSSL_RSA_Public_Verify(msg, EVP_sha1(), publicKeyX509,
                                         RSA_PKCS1_PADDING, signature);
 }
 
 UA_StatusCode
-UA_Openssl_RSA_PKCS1_V15_SHA1_Sign (const UA_ByteString * message,
-                                    EVP_PKEY * privateKey,
-                                    UA_ByteString *       outSignature) {
+UA_Openssl_RSA_PKCS1_V15_SHA1_Sign(const UA_ByteString * message,
+                                   EVP_PKEY * privateKey,
+                                   UA_ByteString *       outSignature) {
     return UA_Openssl_RSA_Private_Sign(message, privateKey, EVP_sha1(),
                                        RSA_PKCS1_PADDING, outSignature);
 }
 
+static void
+P_SHA1_Ctx_Free(UA_Openssl_P_SHA1_Ctx *ctx) {
+    if(ctx == NULL)
+        return;
+    OPENSSL_cleanse(ctx, sizeof(UA_Openssl_P_SHA1_Ctx) +
+                    ctx->secretLen + ctx->seedLen);
+    UA_free(ctx);
+}
+
 static UA_Openssl_P_SHA1_Ctx *
-P_SHA1_Ctx_Create (const UA_ByteString *  secret,
-                   const UA_ByteString *  seed) {
-    size_t size = (UA_Int32)sizeof (UA_Openssl_P_SHA1_Ctx) + secret->length +
+P_SHA1_Ctx_Create(const UA_ByteString *  secret,
+                  const UA_ByteString *  seed) {
+    size_t size = (UA_Int32)sizeof(UA_Openssl_P_SHA1_Ctx) + secret->length +
                     seed->length;
-    UA_Openssl_P_SHA1_Ctx * ctx = (UA_Openssl_P_SHA1_Ctx *) UA_malloc (size);
-    if (ctx == NULL) {
+    UA_Openssl_P_SHA1_Ctx * ctx = (UA_Openssl_P_SHA1_Ctx *) UA_malloc(size);
+    if(ctx == NULL)
         return NULL;
-    }
 
     ctx->secretLen = secret->length;
     ctx->seedLen = seed->length;
-    (void) memcpy (UA_Openssl_P_SHA1_SEED(ctx), seed->data, seed->length);
-    (void) memcpy (UA_Openssl_P_SHA1_SECRET(ctx), secret->data, secret->length);
+    memcpy(UA_Openssl_P_SHA1_SEED(ctx), seed->data, seed->length);
+    memcpy(UA_Openssl_P_SHA1_SECRET(ctx), secret->data, secret->length);
     /* A(0) = seed
        A(n) = HMAC_HASH(secret, A(n-1)) */
 
-    if (HMAC (EVP_sha1(), secret->data, (int) secret->length, seed->data,
-        seed->length, ctx->A, NULL) == NULL) {
-        UA_free (ctx);
+    if(HMAC(EVP_sha1(), secret->data, (int) secret->length, seed->data,
+            seed->length, ctx->A, NULL) == NULL) {
+        P_SHA1_Ctx_Free(ctx);
         return NULL;
     }
 
@@ -894,132 +955,112 @@ P_SHA1_Ctx_Create (const UA_ByteString *  secret,
 }
 
 static UA_StatusCode
-P_SHA1_Hash_Generate (UA_Openssl_P_SHA1_Ctx * ctx,
-                      UA_Byte *               pHas
-                      ) {
+P_SHA1_Hash_Generate(UA_Openssl_P_SHA1_Ctx * ctx,
+                     UA_Byte *               pHas) {
     /* Calculate P_SHA1(n) = HMAC_SHA1(secret, A(n)+seed) */
-    if (HMAC (EVP_sha1 (), UA_Openssl_P_SHA1_SECRET(ctx), (int) ctx->secretLen,
-        ctx->A, sizeof (ctx->A) + ctx->seedLen, pHas, NULL) == NULL) {
-            return UA_STATUSCODE_BADINTERNALERROR;
-        }
+    if(HMAC(EVP_sha1 (), UA_Openssl_P_SHA1_SECRET(ctx), (int) ctx->secretLen,
+            ctx->A, sizeof (ctx->A) + ctx->seedLen, pHas, NULL) == NULL) {
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
 
     /* Calculate A(n) = HMAC_SHA1(secret, A(n-1)) */
-   if (HMAC (EVP_sha1(), UA_Openssl_P_SHA1_SECRET(ctx), (int) ctx->secretLen,
-        ctx->A, sizeof (ctx->A), ctx->A, NULL) == NULL) {
-            return UA_STATUSCODE_BADINTERNALERROR;
-        }
+   if(HMAC(EVP_sha1(), UA_Openssl_P_SHA1_SECRET(ctx), (int) ctx->secretLen,
+           ctx->A, sizeof (ctx->A), ctx->A, NULL) == NULL) {
+       return UA_STATUSCODE_BADINTERNALERROR;
+   }
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_Openssl_Random_Key_PSHA1_Derive (const UA_ByteString *     secret,
+UA_Openssl_Random_Key_PSHA1_Derive(const UA_ByteString *     secret,
                                    const UA_ByteString *     seed,
                                    UA_ByteString *           out) {
     size_t keyLen     = out->length;
     size_t iter       = keyLen / SHA1_DIGEST_LENGTH + ((keyLen % SHA1_DIGEST_LENGTH)?1:0);
     size_t bufferLen  = iter * SHA1_DIGEST_LENGTH;
-    UA_Byte * pBuffer = (UA_Byte *) UA_malloc (bufferLen);
-    if (pBuffer == NULL) {
+    UA_Byte * pBuffer = (UA_Byte *) UA_malloc(bufferLen);
+    if(pBuffer == NULL) {
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
-    UA_Openssl_P_SHA1_Ctx * ctx = P_SHA1_Ctx_Create (secret, seed);
-    if (ctx == NULL) {
-        UA_free (pBuffer);
+    UA_Openssl_P_SHA1_Ctx * ctx = P_SHA1_Ctx_Create(secret, seed);
+    if(ctx == NULL) {
+        UA_free(pBuffer);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
-    size_t i;
-    UA_StatusCode st;
-
-    for (i = 0; i < iter; i++) {
-        st = P_SHA1_Hash_Generate (ctx, pBuffer + (i * SHA1_DIGEST_LENGTH));
-        if (st != UA_STATUSCODE_GOOD) {
-            UA_free (pBuffer);
-            UA_free (ctx);
+    for(size_t i = 0; i < iter; i++) {
+        UA_StatusCode st =
+            P_SHA1_Hash_Generate(ctx, pBuffer + (i * SHA1_DIGEST_LENGTH));
+        if(st != UA_STATUSCODE_GOOD) {
+            OPENSSL_cleanse(pBuffer, bufferLen);
+            UA_free(pBuffer);
+            P_SHA1_Ctx_Free(ctx);
             return st;
         }
     }
 
-    (void) memcpy (out->data, pBuffer, keyLen);
-    UA_free (pBuffer);
-    UA_free (ctx);
-
+    memcpy(out->data, pBuffer, keyLen);
+    OPENSSL_cleanse(pBuffer, bufferLen);
+    UA_free(pBuffer);
+    P_SHA1_Ctx_Free(ctx);
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_OpenSSL_HMAC_SHA1_Verify (const UA_ByteString *     message,
-                             const UA_ByteString *     key,
-                             const UA_ByteString *     signature
-                             ) {
+UA_OpenSSL_HMAC_SHA1_Verify(const UA_ByteString *message,
+                            const UA_ByteString *key,
+                            const UA_ByteString *signature) {
     unsigned char buf[SHA1_DIGEST_LENGTH] = {0};
     UA_ByteString mac = {SHA1_DIGEST_LENGTH, buf};
 
-    if(HMAC (EVP_sha1(), key->data, (int) key->length, message->data, message->length,
-             mac.data, (unsigned int *) &mac.length) == NULL) {
+    if(HMAC(EVP_sha1(), key->data, (int) key->length, message->data, message->length,
+            mac.data, (unsigned int *) &mac.length) == NULL) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    if (UA_ByteString_equal (signature, &mac)) {
-        return UA_STATUSCODE_GOOD;
-    }
-    else {
+
+    if(signature->length != mac.length ||
+       !UA_constantTimeEqual(signature->data, mac.data, mac.length))
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_OpenSSL_HMAC_SHA1_Sign (const UA_ByteString *     message,
-                           const UA_ByteString *     key,
-                           UA_ByteString *           signature
-                           ) {
-    if (HMAC (EVP_sha1(), key->data, (int) key->length, message->data,
-              message->length,
-              signature->data, (unsigned int *) &(signature->length)) == NULL) {
+UA_OpenSSL_HMAC_SHA1_Sign(const UA_ByteString *     message,
+                          const UA_ByteString *     key,
+                          UA_ByteString *           signature) {
+    if(HMAC(EVP_sha1(), key->data, (int)key->length, message->data, message->length,
+            signature->data, (unsigned int *) &(signature->length)) == NULL) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
-UA_Openssl_RSA_PKCS1_V15_Decrypt (UA_ByteString *       data,
-                                  EVP_PKEY * privateKey) {
-    return  UA_Openssl_RSA_Private_Decrypt (data, privateKey,
-                                            RSA_PKCS1_PADDING, false);
+UA_Openssl_RSA_PKCS1_V15_Decrypt(UA_ByteString *       data,
+                                 EVP_PKEY * privateKey) {
+    return  UA_Openssl_RSA_Private_Decrypt(data, privateKey,
+                                           RSA_PKCS1_PADDING, false);
 }
 
 UA_StatusCode
-UA_Openssl_RSA_PKCS1_V15_Encrypt (UA_ByteString * data,
-                                  size_t          paddingSize,
-                                  X509 *          publicX509) {
+UA_Openssl_RSA_PKCS1_V15_Encrypt(UA_ByteString * data,
+                                 size_t          paddingSize,
+                                 X509 *          publicX509) {
     UA_ByteString message;
-    UA_StatusCode ret = UA_ByteString_copy (data, &message);
-    if (ret != UA_STATUSCODE_GOOD) {
+    UA_StatusCode ret = UA_ByteString_copy(data, &message);
+    if(ret != UA_STATUSCODE_GOOD)
         return ret;
-    }
-    ret = UA_Openssl_RSA_Public_Encrypt (&message, publicX509,
-                                         RSA_PKCS1_PADDING,
-                                         paddingSize,
-                                         data, false);
-    UA_ByteString_clear (&message);
+    ret = UA_Openssl_RSA_Public_Encrypt(&message, publicX509,
+                                        RSA_PKCS1_PADDING,
+                                        paddingSize, data, false);
+    UA_ByteString_clear(&message);
     return ret;
 }
 
-UA_StatusCode
-UA_OpenSSL_AES_128_CBC_Decrypt (const UA_ByteString * iv,
-                                const UA_ByteString * key,
-                                UA_ByteString *       data  /* [in/out]*/
-                                ) {
-    return UA_OpenSSL_Decrypt (iv, key, EVP_aes_128_cbc (), data);
-}
-
-UA_StatusCode
-UA_OpenSSL_AES_128_CBC_Encrypt (const UA_ByteString * iv,
-                                const UA_ByteString * key,
-                                UA_ByteString *       data  /* [in/out]*/
-                                ) {
-    return UA_OpenSSL_Encrypt (iv, key, EVP_aes_128_cbc (), data);
-}
+#ifdef _WIN32
+#define strtok_r strtok_s
+#endif
 
 static UA_StatusCode
 UA_OpenSSL_X509_AddSubjectAttributes(const UA_String* subject, X509_NAME* name) {
@@ -1033,7 +1074,8 @@ UA_OpenSSL_X509_AddSubjectAttributes(const UA_String* subject, X509_NAME* name) 
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
 
     /* split string into tokens */
-    char *token = strtok(subj, "/,");
+    char *saveptr;
+    char *token = strtok_r(subj, "/,", &saveptr);
     while(token != NULL) {
         /* find delimiter in attribute */
         size_t delim = 0;
@@ -1044,7 +1086,7 @@ UA_OpenSSL_X509_AddSubjectAttributes(const UA_String* subject, X509_NAME* name) 
             }
         }
         if(delim == 0 || delim == strlen(token)-1) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
+            retval = UA_STATUSCODE_BADINVALIDARGUMENT;
             goto cleanup;
         }
 
@@ -1052,14 +1094,15 @@ UA_OpenSSL_X509_AddSubjectAttributes(const UA_String* subject, X509_NAME* name) 
         const unsigned char *para = (const unsigned char*)&token[delim+1];
 
         /* add attribute to X509_NAME */
+        /* Fails for an unknown attribute name */
         int result = X509_NAME_add_entry_by_txt(name, token, MBSTRING_UTF8, para, -1, -1, 0);
         if(!result) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
+            retval = UA_STATUSCODE_BADINVALIDARGUMENT;
             goto cleanup;
         }
 
         /* get next token */
-        token = strtok(NULL, "/,");
+        token = strtok_r(NULL, "/,", &saveptr);
     }
 
 cleanup:
@@ -1086,6 +1129,18 @@ UA_OpenSSL_writePrivateKeyDer(EVP_PKEY *key, UA_ByteString *outPrivateKey) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* The digest to sign a CSR with. PureEdDSA hashes the message itself and takes
+ * no digest. */
+static const EVP_MD *
+csrDigest(EVP_PKEY *key) {
+#if !defined(LIBRESSL_VERSION_NUMBER)
+    int keyType = EVP_PKEY_base_id(key);
+    if(keyType == EVP_PKEY_ED25519 || keyType == EVP_PKEY_ED448)
+        return NULL;
+#endif
+    return EVP_sha256();
+}
+
 UA_StatusCode
 UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
                                 EVP_PKEY **csrLocalPrivateKey,
@@ -1099,7 +1154,11 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
+    /* A new CSR discards the private key of the previous CSR. The
+     * SecurityPolicy must not keep a pointer to the freed key. */
     EVP_PKEY_free(*csrLocalPrivateKey);
+    *csrLocalPrivateKey = NULL;
+
     /* CSR has already been generated and private key only needs to be set
      * if a new one has been generated. */
     if(newPrivateKey && newPrivateKey->length > 0) {
@@ -1115,9 +1174,13 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
         return UA_STATUSCODE_GOOD;
 
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    /* The new key becomes the CSR key of the SecurityPolicy only if the CSR is
+     * created. It is freed in all error paths. */
+    EVP_PKEY *csrKey = NULL;
 
     /* Get X509 certificate */
-    X509 *x509Certificate = UA_OpenSSL_LoadCertificate(&securityPolicy->localCertificate);
+    X509 *x509Certificate =
+        UA_OpenSSL_LoadCertificate(&securityPolicy->localCertificate, EVP_PKEY_NONE);
     if(!x509Certificate)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
@@ -1161,7 +1224,7 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
     X509_EXTENSION *subject_alt_name_ext = NULL;
     int pos = X509_get_ext_by_NID(x509Certificate, NID_subject_alt_name, -1);
     if(pos >= 0) {
-        subject_alt_name_ext = X509_get_ext(x509Certificate, pos);
+        subject_alt_name_ext = X509_EXTENSION_dup(X509_get_ext(x509Certificate, pos));
         if(subject_alt_name_ext) {
             /* Set subject alternate name in CSR context */
             sk_X509_EXTENSION_push(exts, subject_alt_name_ext);
@@ -1172,6 +1235,7 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
     X509_REQ_add_extensions(request, exts);
     sk_X509_EXTENSION_free(exts);
     X509_EXTENSION_free(key_usage_ext);
+    X509_EXTENSION_free(subject_alt_name_ext);
 
     /* Get subject from argument or read it from certificate */
     X509_NAME *name = NULL;
@@ -1181,20 +1245,20 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
             retval = UA_STATUSCODE_BADOUTOFMEMORY;
             goto cleanup;
         }
-        /* add subject attributes to name */
-        if(UA_OpenSSL_X509_AddSubjectAttributes(subjectName, name) != UA_STATUSCODE_GOOD) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
+        /* add subject attributes to name. An invalid SubjectName returns
+         * Bad_InvalidArgument (Part 12, 7.10.10). */
+        retval = UA_OpenSSL_X509_AddSubjectAttributes(subjectName, name);
+        if(retval != UA_STATUSCODE_GOOD) {
             X509_NAME_free(name);
             goto cleanup;
         }
     } else {
         /* Get subject name from certificate */
-        X509_NAME *tmpName = X509_get_subject_name(x509Certificate);
-        if(!tmpName) {
+        name = X509_NAME_dup(X509_get_subject_name(x509Certificate));
+        if(!name) {
             retval = UA_STATUSCODE_BADOUTOFMEMORY;
             goto cleanup;
         }
-        name = X509_NAME_dup(tmpName);
     }
 
     /* Set the subject in CSR context */
@@ -1206,72 +1270,107 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
     X509_NAME_free(name);
 
     if(newPrivateKey) {
-        size_t keySize = 0;
-        UA_CertificateUtils_getKeySize(&securityPolicy->localCertificate, &keySize);
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-        *csrLocalPrivateKey = EVP_RSA_gen(keySize);
-        if(!*csrLocalPrivateKey) {
-            retval = UA_STATUSCODE_BADOUTOFMEMORY;
-            goto cleanup;
-        }
+        int keyType = EVP_PKEY_base_id(localPrivateKey);
+        if(keyType == EVP_PKEY_EC) {
+            /* Generate a new EC key on the same curve as the local key */
+#if(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+            char curveName[64];
+            size_t curveNameLen = 0;
+            if(!EVP_PKEY_get_utf8_string_param(localPrivateKey, "group",
+                                               curveName, sizeof(curveName),
+                                               &curveNameLen)) {
+                retval = UA_STATUSCODE_BADINTERNALERROR;
+                goto cleanup;
+            }
+            csrKey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", curveName);
 #else
-        BIGNUM *exponent = BN_new();
-        *csrLocalPrivateKey = EVP_PKEY_new();
-        RSA *rsa = RSA_new();
-        if(!*csrLocalPrivateKey || !exponent || !rsa) {
-            if(*csrLocalPrivateKey)
-                EVP_PKEY_free(*csrLocalPrivateKey);
-            if(exponent)
+            int nid = EC_GROUP_get_curve_name(
+                EC_KEY_get0_group(EVP_PKEY_get0_EC_KEY(localPrivateKey)));
+            EC_KEY *ecKey = EC_KEY_new_by_curve_name(nid);
+            if(!ecKey || !EC_KEY_generate_key(ecKey)) {
+                if(ecKey) EC_KEY_free(ecKey);
+                retval = UA_STATUSCODE_BADINTERNALERROR;
+                goto cleanup;
+            }
+            csrKey = EVP_PKEY_new();
+            if(!csrKey || !EVP_PKEY_assign_EC_KEY(csrKey, ecKey)) {
+                EC_KEY_free(ecKey);
+                retval = UA_STATUSCODE_BADINTERNALERROR;
+                goto cleanup;
+            }
+#endif
+#if !defined(LIBRESSL_VERSION_NUMBER)
+        } else if(keyType == EVP_PKEY_ED25519 || keyType == EVP_PKEY_ED448) {
+            /* Generate a new EdDSA key of the same type as the local key */
+            EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(keyType, NULL);
+            if(!kctx || EVP_PKEY_keygen_init(kctx) != 1 ||
+               EVP_PKEY_keygen(kctx, &csrKey) != 1) {
+                EVP_PKEY_CTX_free(kctx);
+                retval = UA_STATUSCODE_BADINTERNALERROR;
+                goto cleanup;
+            }
+            EVP_PKEY_CTX_free(kctx);
+#endif
+        } else {
+            /* Generate a new RSA key */
+            size_t keySize = 0;
+            UA_CertificateUtils_getKeySize(&securityPolicy->localCertificate, &keySize);
+#if(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+            csrKey = EVP_RSA_gen(keySize);
+#else
+            BIGNUM *exponent = BN_new();
+            csrKey = EVP_PKEY_new();
+            RSA *rsa = RSA_new();
+            if(!csrKey || !exponent || !rsa) {
+                if(exponent)
+                    BN_free(exponent);
+                if(rsa)
+                    RSA_free(rsa);
+                retval = UA_STATUSCODE_BADOUTOFMEMORY;
+                goto cleanup;
+            }
+
+            if(BN_set_word(exponent, RSA_F4) != 1) {
+                retval = UA_STATUSCODE_BADINTERNALERROR;
                 BN_free(exponent);
-            if(rsa)
                 RSA_free(rsa);
-            retval = UA_STATUSCODE_BADOUTOFMEMORY;
-            goto cleanup;
-        }
+                goto cleanup;
+            }
 
-        if(BN_set_word(exponent, RSA_F4) != 1) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
-            EVP_PKEY_free(*csrLocalPrivateKey);
+            if(RSA_generate_key_ex(rsa, (int) keySize, exponent, NULL) != 1) {
+                retval = UA_STATUSCODE_BADINTERNALERROR;
+                BN_free(exponent);
+                RSA_free(rsa);
+                goto cleanup;
+            }
+
+            if(EVP_PKEY_assign_RSA(csrKey, rsa) != 1) {
+                retval = UA_STATUSCODE_BADINTERNALERROR;
+                BN_free(exponent);
+                RSA_free(rsa);
+                goto cleanup;
+            }
             BN_free(exponent);
-            RSA_free(rsa);
-            goto cleanup;
-        }
-
-        if(RSA_generate_key_ex(rsa, (int) keySize, exponent, NULL) != 1) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
-            EVP_PKEY_free(*csrLocalPrivateKey);
-            BN_free(exponent);
-            RSA_free(rsa);
-            goto cleanup;
-        }
-
-        if(EVP_PKEY_assign_RSA(*csrLocalPrivateKey, rsa) != 1) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
-            EVP_PKEY_free(*csrLocalPrivateKey);
-            BN_free(exponent);
-            RSA_free(rsa);
-            goto cleanup;
-        }
-        BN_free(exponent);
-        /* rsa will be freed by pkey */
-        rsa = NULL;
-
+            /* rsa will be freed by pkey */
+            rsa = NULL;
 #endif  /* end of OPENSSL_VERSION_NUMBER >= 0x30000000L */
-        if(UA_OpenSSL_writePrivateKeyDer(*csrLocalPrivateKey, newPrivateKey) != UA_STATUSCODE_GOOD) {
+        }
+        if(!csrKey) {
             retval = UA_STATUSCODE_BADINTERNALERROR;
-            EVP_PKEY_free(*csrLocalPrivateKey);
+            goto cleanup;
+        }
+        if(UA_OpenSSL_writePrivateKeyDer(csrKey, newPrivateKey) != UA_STATUSCODE_GOOD) {
+            retval = UA_STATUSCODE_BADINTERNALERROR;
             goto cleanup;
         }
 
-        if(!X509_REQ_set_pubkey(request, *csrLocalPrivateKey)) {
+        if(!X509_REQ_set_pubkey(request, csrKey)) {
             retval = UA_STATUSCODE_BADINTERNALERROR;
-            EVP_PKEY_free(*csrLocalPrivateKey);
             goto cleanup;
         }
 
-        if(!X509_REQ_sign(request, *csrLocalPrivateKey, EVP_sha256())) {
+        if(!X509_REQ_sign(request, csrKey, csrDigest(csrKey))) {
             retval = UA_STATUSCODE_BADINTERNALERROR;
-            EVP_PKEY_free(*csrLocalPrivateKey);
             goto cleanup;
         }
     } else {
@@ -1286,7 +1385,7 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
             EVP_PKEY_free(pubkey);
             goto cleanup;
         }
-        if(!X509_REQ_sign(request, localPrivateKey, EVP_sha256())) {
+        if(!X509_REQ_sign(request, localPrivateKey, csrDigest(localPrivateKey))) {
             retval = UA_STATUSCODE_BADINTERNALERROR;
             EVP_PKEY_free(pubkey);
             goto cleanup;
@@ -1303,17 +1402,35 @@ UA_OpenSSL_CreateSigningRequest(EVP_PKEY *localPrivateKey,
 
     /* create CSR buffer */
     UA_ByteString_init(csr);
-    UA_ByteString_allocBuffer(csr, csrBufferLength);
+    retval = UA_ByteString_allocBuffer(csr, (size_t)csrBufferLength);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     /* Create CSR buffer (DER format) */
     char *ptr = (char*)csr->data;
     i2d_X509_REQ(request, (unsigned char**)&ptr);
 
+    /* The SecurityPolicy keeps the key of the CSR for UpdateCertificate */
+    *csrLocalPrivateKey = csrKey;
+    csrKey = NULL;
+
 cleanup:
+    EVP_PKEY_free(csrKey);
     X509_free(x509Certificate);
     X509_REQ_free(request);
 
     return retval;
+}
+
+/* Without a callback, OpenSSL asking for the password of an encrypted
+ * private key blocks the caller. */
+static int
+noPrivateKeyPassword(char *buf, int size, int rwflag, void *userdata) {
+    (void)buf;
+    (void)size;
+    (void)rwflag;
+    (void)userdata;
+    return -1;
 }
 
 EVP_PKEY *
@@ -1328,10 +1445,10 @@ UA_OpenSSL_LoadPrivateKey(const UA_ByteString *privateKey) {
     /* Try to read DER encoded private key */
     result = d2i_PrivateKey_bio(bio, NULL);
 
-    if (result == NULL) {
-        /* Try to read PEM encoded private key */
-        BIO_reset(bio);
-        result = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    if(result == NULL) {
+        /* Try to read PEM encoded private key, skipping encrypted keys. */
+        (void)BIO_reset(bio);
+        result = PEM_read_bio_PrivateKey(bio, NULL, noPrivateKeyPassword, NULL);
     }
     BIO_free(bio);
 
@@ -1339,15 +1456,36 @@ UA_OpenSSL_LoadPrivateKey(const UA_ByteString *privateKey) {
 }
 
 X509 *
-UA_OpenSSL_LoadCertificate(const UA_ByteString *certificate) {
+UA_OpenSSL_LoadCertificate(const UA_ByteString *certificate,
+                           int keyType) {
     X509 * result = NULL;
 
     /* Try to decode DER encoded certificate */
     result = UA_OpenSSL_LoadDerCertificate(certificate);
 
-    if (result == NULL) {
+    if(result == NULL) {
         /* Try to decode PEM encoded certificate */
         result = UA_OpenSSL_LoadPemCertificate(certificate);
+    }
+
+    if(!result)
+        return NULL;
+
+    /* Don't compare */
+    if(keyType == EVP_PKEY_NONE)
+        return result;
+
+    EVP_PKEY *pkey = X509_get_pubkey(result);
+    if(!pkey) {
+        X509_free(result);
+        return NULL;
+    }
+
+    UA_Boolean good = (EVP_PKEY_base_id(pkey) == keyType);
+    EVP_PKEY_free(pkey);
+    if(!good) {
+        X509_free(result);
+        return NULL;
     }
 
     return result;
@@ -1376,7 +1514,7 @@ UA_OpenSSL_LoadCrl(const UA_ByteString *crl) {
     X509_CRL * result = NULL;
     const unsigned char *pData = crl->data;
 
-    if (crl->length > 1 && pData[0] == 0x30 && pData[1] == 0x82) { // Magic number for DER encoded files
+    if(crl->length > 1 && pData[0] == 0x30 && pData[1] == 0x82) { // Magic number for DER encoded files
         result = UA_OpenSSL_LoadDerCrl(crl);
     } else {
         result = UA_OpenSSL_LoadPemCrl(crl);
@@ -1404,19 +1542,21 @@ UA_OpenSSL_LoadPemCrl(const UA_ByteString *crl) {
 }
 
 UA_StatusCode
-UA_OpenSSL_LoadLocalCertificate(const UA_ByteString *certificate, UA_ByteString *target) {
-    X509 *cert = UA_OpenSSL_LoadCertificate(certificate);
+UA_OpenSSL_LoadLocalCertificate(const UA_ByteString *certificate,
+                                UA_ByteString *target,
+                                int keyType) {
+    X509 *cert = UA_OpenSSL_LoadCertificate(certificate, keyType);
 
-    if (!cert) {
+    if(!cert) {
         UA_ByteString_init(target);
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
     }
 
     unsigned char *derData = NULL;
     int length = i2d_X509(cert, &derData);
     X509_free(cert);
 
-    if (length > 0) {
+    if(length > 0) {
         UA_ByteString temp;
         temp.length = (size_t) length;
         temp.data = derData;
@@ -1430,15 +1570,232 @@ UA_OpenSSL_LoadLocalCertificate(const UA_ByteString *certificate, UA_ByteString 
     return UA_STATUSCODE_BADINVALIDARGUMENT;
 }
 
+UA_StatusCode
+UA_OpenSSL_setLocalSymSigningKey_generic(const UA_SecurityPolicy *policy,
+                                         void *channelContext,
+                                         const UA_ByteString *key) {
+    if(key == NULL || channelContext == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_ChannelContext * cc = (openssl_ChannelContext *) channelContext;
+    return UA_OpenSSL_Sym_setSigningKey(&cc->sym, true,
+                                        &cc->localSymSigningKey, key);
+}
+
+UA_StatusCode
+UA_OpenSSL_setLocalSymEncryptingKey_generic(const UA_SecurityPolicy *policy,
+                                            void *channelContext,
+                                            const UA_ByteString *key) {
+    if(key == NULL || channelContext == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_ChannelContext * cc = (openssl_ChannelContext *) channelContext;
+    return UA_OpenSSL_Sym_setEncryptingKey(&cc->sym, true,
+                                           &cc->localSymEncryptingKey, key);
+}
+
+UA_StatusCode
+UA_OpenSSL_setLocalSymIv_generic(const UA_SecurityPolicy *policy,
+                                 void *channelContext,
+                                 const UA_ByteString *iv) {
+    if(iv == NULL || channelContext == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_ChannelContext * cc = (openssl_ChannelContext *) channelContext;
+    UA_ByteString_clear(&cc->localSymIv);
+    return UA_ByteString_copy(iv, &cc->localSymIv);
+}
+
+UA_StatusCode
+UA_OpenSSL_setRemoteSymSigningKey_generic(const UA_SecurityPolicy *policy,
+                                          void *channelContext,
+                                          const UA_ByteString *key) {
+    if(key == NULL || channelContext == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_ChannelContext * cc = (openssl_ChannelContext *) channelContext;
+    return UA_OpenSSL_Sym_setSigningKey(&cc->sym, false,
+                                        &cc->remoteSymSigningKey, key);
+}
+
+UA_StatusCode
+UA_OpenSSL_setRemoteSymEncryptingKey_generic(const UA_SecurityPolicy *policy,
+                                             void *channelContext,
+                                             const UA_ByteString *key) {
+    if(key == NULL || channelContext == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_ChannelContext * cc = (openssl_ChannelContext *) channelContext;
+    return UA_OpenSSL_Sym_setEncryptingKey(&cc->sym, false,
+                                           &cc->remoteSymEncryptingKey, key);
+}
+
+UA_StatusCode
+UA_OpenSSL_setRemoteSymIv_generic(const UA_SecurityPolicy *policy,
+                                  void *channelContext,
+                                  const UA_ByteString *iv) {
+    if(iv == NULL || channelContext == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_ChannelContext * cc = (openssl_ChannelContext *) channelContext;
+    UA_ByteString_clear(&cc->remoteSymIv);
+    return UA_ByteString_copy(iv, &cc->remoteSymIv);
+}
+
+UA_StatusCode
+UA_OpenSSL_compareCertificate_generic(const UA_SecurityPolicy *policy,
+                                      const void *channelContext,
+                                      const UA_ByteString *certificate) {
+    if(channelContext == NULL || certificate == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    const openssl_ChannelContext *cc =
+        (const openssl_ChannelContext *) channelContext;
+    return UA_OpenSSL_X509_compare(certificate, cc->remoteCertificateX509);
+}
+
+void
+UA_OpenSSL_Policy_clearContext_generic(UA_SecurityPolicy *policy) {
+    if(policy == NULL)
+        return;
+
+    UA_ByteString_clear(&policy->localCertificate);
+    openssl_PolicyContext * ctx = (openssl_PolicyContext *) policy->policyContext;
+    if(ctx == NULL)
+        return;
+
+    EVP_PKEY_free(ctx->localPrivateKey);
+    EVP_PKEY_free(ctx->csrLocalPrivateKey);
+    UA_ByteString_clear(&ctx->localCertThumbprint);
+    UA_free (ctx);
+}
+
+UA_StatusCode
+UA_OpenSSL_Policy_newContext_generic(UA_SecurityPolicy *securityPolicy,
+                                     const UA_ByteString localPrivateKey,
+                                     int keyType,
+                                     const UA_Logger *logger) {
+    openssl_PolicyContext *context = (openssl_PolicyContext *)
+        UA_calloc(1, sizeof(openssl_PolicyContext));
+    if(context == NULL)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    context->keyType = keyType;
+    context->localPrivateKey = UA_OpenSSL_LoadPrivateKey(&localPrivateKey);
+    if(!context->localPrivateKey) {
+        UA_free(context);
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+
+    context->csrLocalPrivateKey = NULL;
+
+    UA_StatusCode retval =
+        UA_Openssl_X509_GetCertificateThumbprint(&securityPolicy->localCertificate,
+                                                 &context->localCertThumbprint, true);
+    if(retval != UA_STATUSCODE_GOOD) {
+        EVP_PKEY_free(context->localPrivateKey);
+        UA_free(context);
+        return retval;
+    }
+
+    securityPolicy->policyContext = context;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_OpenSSL_SecurityPolicy_updateCertificate_generic(UA_SecurityPolicy *securityPolicy,
+                                                    const UA_ByteString newCertificate,
+                                                    const UA_ByteString newPrivateKey) {
+    if(securityPolicy == NULL)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    if(securityPolicy->policyContext == NULL)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    openssl_PolicyContext *pc =
+        (openssl_PolicyContext *)securityPolicy->policyContext;
+
+    UA_Boolean isLocalKey = false;
+    if(newPrivateKey.length <= 0) {
+        if(UA_CertificateUtils_comparePublicKeys(&newCertificate, &securityPolicy->localCertificate) == 0)
+            isLocalKey = true;
+    }
+
+    UA_ByteString certificate = UA_BYTESTRING_NULL;
+    UA_ByteString thumbprint = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        UA_OpenSSL_LoadLocalCertificate(&newCertificate, &certificate,
+                                        pc->keyType);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+
+    EVP_PKEY *privateKey = pc->localPrivateKey;
+    if(newPrivateKey.length > 0)
+        privateKey = UA_OpenSSL_LoadPrivateKey(&newPrivateKey);
+    else if(!isLocalKey)
+        privateKey = pc->csrLocalPrivateKey;
+
+    if(!privateKey) {
+        retval = UA_STATUSCODE_BADNOTSUPPORTED;
+        goto error;
+    }
+
+    /* The certificate must be issued for the private key. Otherwise every
+     * handshake fails after the update. For example, a certificate for the key
+     * of an earlier CSR does not match the key of the last CSR. */
+    const unsigned char *certData = certificate.data;
+    X509 *x509 = d2i_X509(NULL, &certData, (long)certificate.length);
+    int keyMatches = x509 ? X509_check_private_key(x509, privateKey) : 0;
+    X509_free(x509);
+    if(keyMatches != 1) {
+        ERR_clear_error();
+        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        goto error;
+    }
+
+    retval = UA_Openssl_X509_GetCertificateThumbprint(&certificate, &thumbprint, true);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto error;
+
+    UA_ByteString_clear(&securityPolicy->localCertificate);
+    securityPolicy->localCertificate = certificate;
+
+    UA_ByteString_clear(&pc->localCertThumbprint);
+    pc->localCertThumbprint = thumbprint;
+
+    if(newPrivateKey.length > 0) {
+        EVP_PKEY_free(pc->localPrivateKey);
+        pc->localPrivateKey = privateKey;
+    } else if(!isLocalKey) {
+        EVP_PKEY_free(pc->localPrivateKey);
+        pc->localPrivateKey = pc->csrLocalPrivateKey;
+        pc->csrLocalPrivateKey = NULL;
+    }
+
+    return UA_STATUSCODE_GOOD;
+
+error:
+    UA_LOG_ERROR(securityPolicy->logger, UA_LOGCATEGORY_SECURITYPOLICY,
+                 "Could not update certificate and private key");
+    UA_ByteString_clear(&certificate);
+    if(newPrivateKey.length > 0)
+        EVP_PKEY_free(privateKey);
+    return retval;
+}
+
+UA_StatusCode
+UA_OpenSSL_SecurityPolicy_compareCertThumbprint_generic(const UA_SecurityPolicy *securityPolicy,
+                                                const UA_ByteString *certificateThumbprint) {
+    if(securityPolicy == NULL || certificateThumbprint == NULL)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    openssl_PolicyContext *pc = (openssl_PolicyContext *)
+                                       securityPolicy->policyContext;
+    if(!UA_ByteString_equal(certificateThumbprint, &pc->localCertThumbprint)) {
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 #endif
 
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL)
 static UA_StatusCode
-UA_OpenSSL_ECDH (const int nid,
-                 EVP_PKEY * keyPairLocal,
-                 const UA_ByteString * keyPublicRemote,
-                 UA_ByteString * sharedSecretOut) {
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
+UA_OpenSSL_ECDH(const int nid,
+                EVP_PKEY * keyPairLocal,
+                const UA_ByteString * keyPublicRemote,
+                UA_ByteString * sharedSecretOut) {
     EVP_PKEY_CTX * pctx = NULL;
     EVP_PKEY_CTX * kctx = NULL;
     EVP_PKEY * remotePubKey = NULL;
@@ -1446,14 +1803,15 @@ UA_OpenSSL_ECDH (const int nid,
     UA_ByteString keyPublicRemoteEncoded = UA_BYTESTRING_NULL;
 
     /* We need one additional byte of memory for the encoding */
-    if (UA_STATUSCODE_GOOD != UA_ByteString_allocBuffer(&keyPublicRemoteEncoded, keyPublicRemote->length+1)) {
-        ret = UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode ret = UA_ByteString_allocBuffer(&keyPublicRemoteEncoded,
+                                                  keyPublicRemote->length+1);
+    if(ret != UA_STATUSCODE_GOOD)
         goto errout;
-    }
 
     /* Set the encoding to 0x04 (uncompressed) and copy the public key */
     keyPublicRemoteEncoded.data[0] = 0x04;
-    memcpy(&keyPublicRemoteEncoded.data[1], keyPublicRemote->data, keyPublicRemote->length);
+    memcpy(&keyPublicRemoteEncoded.data[1], keyPublicRemote->data,
+           keyPublicRemote->length);
 
     remotePubKey = EVP_PKEY_new();
     if(remotePubKey == NULL) {
@@ -1462,7 +1820,7 @@ UA_OpenSSL_ECDH (const int nid,
     }
 
     pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
-    if (pctx == NULL) {
+    if(pctx == NULL) {
         ret = UA_STATUSCODE_BADOUTOFMEMORY;
         goto errout;
     }
@@ -1487,13 +1845,19 @@ UA_OpenSSL_ECDH (const int nid,
         goto errout;
     }
 
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-    if(EVP_PKEY_set1_encoded_public_key(remotePubKey, keyPublicRemoteEncoded.data, keyPublicRemoteEncoded.length) <= 0) {
+#if defined(LIBRESSL_VERSION_NUMBER)
+    /* LibreSSL does currently not support TLS-encoded point APIs required for ECDH */
+    ret = UA_STATUSCODE_BADNOTSUPPORTED;
+    goto errout;
+#elif(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    if(EVP_PKEY_set1_encoded_public_key(remotePubKey, keyPublicRemoteEncoded.data,
+                                        keyPublicRemoteEncoded.length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 #else
-    if(EVP_PKEY_set1_tls_encodedpoint(remotePubKey, keyPublicRemoteEncoded.data, keyPublicRemoteEncoded.length) <= 0) {
+    if(EVP_PKEY_set1_tls_encodedpoint(remotePubKey, keyPublicRemoteEncoded.data,
+                                      keyPublicRemoteEncoded.length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -1520,10 +1884,9 @@ UA_OpenSSL_ECDH (const int nid,
         goto errout;
     }
 
-    if(UA_STATUSCODE_GOOD != UA_ByteString_allocBuffer(sharedSecretOut, sharedSecretOut->length)) {
-        ret = UA_STATUSCODE_BADOUTOFMEMORY;
+    ret = UA_ByteString_allocBuffer(sharedSecretOut, sharedSecretOut->length);
+    if(ret != UA_STATUSCODE_GOOD)
         goto errout;
-    }
 
     if(EVP_PKEY_derive(kctx, sharedSecretOut->data, &sharedSecretOut->length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
@@ -1541,20 +1904,17 @@ errout:
 }
 
 static UA_StatusCode
-UA_OpenSSL_ECC_GenerateSalt (const size_t L,
-                             const UA_ByteString * label,
-                             const UA_ByteString * key1,
-                             const UA_ByteString * key2,
-                             UA_ByteString * salt) {
-    size_t saltLen = sizeof(uint16_t) + label->length + key1->length + key2->length;
-
-    if (salt == NULL) {
+UA_OpenSSL_ECC_GenerateSalt(const size_t L,
+                            const UA_ByteString * label,
+                            const UA_ByteString * key1,
+                            const UA_ByteString * key2,
+                            UA_ByteString * salt) {
+    if(salt == NULL)
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
 
-    if (UA_STATUSCODE_GOOD != UA_ByteString_allocBuffer(salt, saltLen)) {
+    size_t saltLen = sizeof(uint16_t) + label->length + key1->length + key2->length;
+    if(UA_STATUSCODE_GOOD != UA_ByteString_allocBuffer(salt, saltLen))
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
 
     salt->data[0] = (L) & 0xFF;
     salt->data[1] = (L >> 8) & 0xFF;
@@ -1570,14 +1930,13 @@ UA_OpenSSL_ECC_GenerateSalt (const size_t L,
     return UA_STATUSCODE_GOOD;
 }
 
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+#if(OPENSSL_VERSION_NUMBER >= 0x30000000L)
 static UA_StatusCode
-UA_OpenSSL_HKDF (char * hashAlgorithm,
-                 const UA_ByteString * ikm,
-                 const UA_ByteString * salt,
-                 const UA_ByteString * info,
-                 UA_ByteString * out) {
-
+UA_OpenSSL_HKDF(char * hashAlgorithm,
+                const UA_ByteString * ikm,
+                const UA_ByteString * salt,
+                const UA_ByteString * info,
+                UA_ByteString * out) {
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
     EVP_KDF * kdf = NULL;
     EVP_KDF_CTX * kctx = NULL;
@@ -1614,14 +1973,15 @@ errout:
 
     return ret;
 }
+
 #else
 
 static UA_StatusCode
-UA_OpenSSL_HKDF (char * hashAlgorithm,
-                 const UA_ByteString * ikm,
-                 const UA_ByteString * salt,
-                 const UA_ByteString * info,
-                 UA_ByteString * out) {
+UA_OpenSSL_HKDF(char * hashAlgorithm,
+                const UA_ByteString * ikm,
+                const UA_ByteString * salt,
+                const UA_ByteString * info,
+                UA_ByteString * out) {
 
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
     EVP_PKEY_CTX *pctx = NULL;
@@ -1629,33 +1989,33 @@ UA_OpenSSL_HKDF (char * hashAlgorithm,
 
     /* Retrieve the digest pointer */
     md = EVP_get_digestbyname(hashAlgorithm);
-    if (md == NULL) {
+    if(md == NULL) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
     pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-    if (EVP_PKEY_derive_init(pctx) <= 0) {
+    if(EVP_PKEY_derive_init(pctx) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    if (EVP_PKEY_CTX_set_hkdf_md(pctx, md) <= 0) {
+    if(EVP_PKEY_CTX_set_hkdf_md(pctx, md) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    if (EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt->data, salt->length) <= 0) {
+    if(EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt->data, salt->length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    if (EVP_PKEY_CTX_set1_hkdf_key(pctx, ikm->data, ikm->length) <= 0) {
+    if(EVP_PKEY_CTX_set1_hkdf_key(pctx, ikm->data, ikm->length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    if (EVP_PKEY_CTX_add1_hkdf_info(pctx, info->data, info->length) <= 0) {
+    if(EVP_PKEY_CTX_add1_hkdf_info(pctx, info->data, info->length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
-    if (EVP_PKEY_derive(pctx, out->data, &out->length) <= 0) {
+    if(EVP_PKEY_derive(pctx, out->data, &out->length) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -1666,101 +2026,150 @@ errout:
 }
 #endif
 
-UA_StatusCode
-UA_OpenSSL_ECC_DeriveKeys (const int curveID,
-                           char * hashAlgorithm,
-                           const UA_ApplicationType applicationType,
-                           EVP_PKEY * localEphemeralKeyPair,
-                           const UA_ByteString * key1,
-                           const UA_ByteString * key2,
-                           UA_ByteString * out) {
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
-    UA_Boolean generateLocal = true;
-    const UA_ByteString * remotePublicKey = NULL;
+/* Wipe a secret before releasing it */
+static void
+clearSecret(UA_ByteString *s) {
+    if(s->data)
+        OPENSSL_cleanse(s->data, s->length);
+    UA_ByteString_clear(s);
+}
+
+/* IKM chaining, OPC UA Part 6 v1.05.07 6.8.1 step 2 "Extract":
+ * IKM_n = IKM_n-1 XOR ss_n.
+ *
+ * `ikmInOut` is the caller's accumulator slot: it holds IKM_n-1 on entry and
+ * receives IKM_n, which is what the SecureChannel reads back. NULL or empty
+ * means the policy does not chain (no SecureChannelEnhancements), and the raw
+ * shared secret is the IKM. `*secretOut` points at whichever of the two the
+ * HKDF should consume. */
+static UA_StatusCode
+deriveChainedIkm(UA_ByteString *ikmInOut, const UA_ByteString *sharedSecret,
+                 UA_ByteString *ikm, const UA_ByteString **secretOut) {
+    if(!ikmInOut || ikmInOut->length == 0) {
+        *secretOut = sharedSecret;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    /* The accumulator is the width of the shared secret by construction
+     * (UA_SecurityPolicy.secretLength). A mismatch means the policy and the
+     * SecureChannel disagree - fail rather than derive a key nobody can
+     * reproduce. */
+    if(ikmInOut->length != sharedSecret->length)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    UA_StatusCode res = UA_ByteString_allocBuffer(ikm, sharedSecret->length);
+    if(res != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    for(size_t i = 0; i < sharedSecret->length; i++)
+        ikm->data[i] = (UA_Byte)(ikmInOut->data[i] ^ sharedSecret->data[i]);
+
+    memcpy(ikmInOut->data, ikm->data, ikm->length);
+    *secretOut = ikm;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The label identifies the endpoint sending messages in this direction. */
+static const UA_ByteString *
+keyDerivationLabel(UA_ApplicationType applicationType,
+                   UA_KeyDerivationDirection direction) {
+    static const UA_ByteString serverLabel = UA_STRING_STATIC("opcua-server");
+    static const UA_ByteString clientLabel = UA_STRING_STATIC("opcua-client");
+    UA_Boolean senderIsServer = (applicationType == UA_APPLICATIONTYPE_SERVER) ==
+        (direction == UA_KEYDERIVATION_LOCAL);
+    return senderIsServer ? &serverLabel : &clientLabel;
+}
+
+static UA_StatusCode
+eccDeriveKeys(const int curveID, const char *hashAlgorithm,
+              EVP_PKEY *localEphemeralKeyPair,
+              const UA_ByteString *remoteEphPubKey,
+              const UA_ByteString *firstNonce, const UA_ByteString *secondNonce,
+              const UA_ByteString *label, UA_ByteString *ikmInOut,
+              UA_ByteString *out) {
+#if defined(LIBRESSL_VERSION_NUMBER)
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+#endif
+    if(!localEphemeralKeyPair || !firstNonce || !secondNonce || !out ||
+       !firstNonce->data || !secondNonce->data || (out->length && !out->data))
+        return UA_STATUSCODE_BADINTERNALERROR;
+    size_t nonceLength = 2 * (((size_t)EVP_PKEY_bits(localEphemeralKeyPair) + 7) / 8);
+    if(nonceLength == 0 || firstNonce->length != nonceLength ||
+       secondNonce->length != nonceLength)
+        return UA_STATUSCODE_BADINTERNALERROR;
     UA_ByteString sharedSecret = UA_BYTESTRING_NULL;
     UA_ByteString salt = UA_BYTESTRING_NULL;
-
-    /* The order of ephemeral public keys (key1 and key2) tells us whether we
-     * need to generate the local keys or the remote keys. To figure that out,
-     * we compare the public part of localEphemeralKeyPair with key1 and key2. */
-    UA_Byte * keyPubEnc = NULL;
-    size_t keyPubEncSize = 0;
-
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-    keyPubEncSize = EVP_PKEY_get1_encoded_public_key(localEphemeralKeyPair, &keyPubEnc);
-#else
-    keyPubEncSize = EVP_PKEY_get1_tls_encodedpoint(localEphemeralKeyPair, &keyPubEnc);
-#endif
-    if (keyPubEncSize <= 0) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
-
-    /* Comparing from the second byte since the first byte has 0x04 from the encoding */
-    if (memcmp(&keyPubEnc[1], key1->data, key1->length) == 0) {
-        /* Remote keys */
-        generateLocal = false;
-        remotePublicKey = key2;
-    }
-    else if (memcmp(&keyPubEnc[1], key2->data, key2->length) == 0) {
-        /* Local keys */
-        generateLocal = true;
-        remotePublicKey = key1;
-    }
-    else {
-        /* invalid */
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        goto errout;
-    }
+    UA_ByteString ikm = UA_BYTESTRING_NULL;
+    const UA_ByteString *secret = NULL;
+    UA_StatusCode ret;
 
     /* Use ECDH to calculate shared secret */
-    if (UA_STATUSCODE_GOOD != UA_OpenSSL_ECDH(curveID, localEphemeralKeyPair, remotePublicKey, &sharedSecret)) {
+    ret = UA_OpenSSL_ECDH(curveID, localEphemeralKeyPair, remoteEphPubKey, &sharedSecret);
+    if(ret != UA_STATUSCODE_GOOD) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    /* Select label for salt generation */
-    UA_ByteString *label = NULL;
+    /* IKM chaining (enhanced policies). The new accumulator is written back
+     * to ikmInOut for the SecureChannel to pick up. */
+    ret = deriveChainedIkm(ikmInOut, &sharedSecret, &ikm, &secret);
+    if(ret != UA_STATUSCODE_GOOD)
+        goto errout;
 
-    switch(applicationType) {
-    case UA_APPLICATIONTYPE_SERVER:
-        if (generateLocal)
-            label = &serverLabel;
-        else
-            label = &clientLabel;
-        break;
-    case UA_APPLICATIONTYPE_CLIENT:
-    if (generateLocal)
-            label = &clientLabel;
-        else
-            label = &serverLabel;
-        break;
-    default:
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        break;
-    }
-
-    /* Calculate salt */
-    if (UA_STATUSCODE_GOOD != UA_OpenSSL_ECC_GenerateSalt(out->length, label, key1, key2, &salt)) {
+    /* Salt order is sender nonce, receiver nonce for this direction. */
+    ret = UA_OpenSSL_ECC_GenerateSalt(out->length, label, firstNonce, secondNonce, &salt);
+    if(ret != UA_STATUSCODE_GOOD) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
     /* Call HKDF to derive keys */
-    if (UA_STATUSCODE_GOOD != UA_OpenSSL_HKDF(hashAlgorithm, &sharedSecret, &salt, &salt, out)) {
+    /* Salt is given as the info argument (check 6.8.1., tables 66 and 67) */
+    ret = UA_OpenSSL_HKDF((char *)(uintptr_t)hashAlgorithm, secret, &salt, &salt, out);
+    if(ret != UA_STATUSCODE_GOOD) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
 errout:
-    OPENSSL_free(keyPubEnc);
-    UA_ByteString_clear(&sharedSecret);
+    clearSecret(&sharedSecret);
     UA_ByteString_clear(&salt);
+    clearSecret(&ikm);
 
     return ret;
 }
 
-static UA_StatusCode
+UA_StatusCode
+UA_OpenSSL_ECC_DeriveKeys(const int curveID, const char *hashAlgorithm,
+                            UA_ApplicationType applicationType,
+                            EVP_PKEY *localEphemeralKeyPair,
+                            UA_KeyDerivationDirection direction,
+                            const UA_ByteString *localNonce,
+                            const UA_ByteString *remoteNonce,
+                            UA_ByteString *ikmInOut, UA_ByteString *out) {
+    if(direction != UA_KEYDERIVATION_LOCAL && direction != UA_KEYDERIVATION_REMOTE)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_Boolean local = (direction == UA_KEYDERIVATION_LOCAL);
+    const UA_ByteString *label = keyDerivationLabel(applicationType, direction);
+    return eccDeriveKeys(curveID, hashAlgorithm, localEphemeralKeyPair, remoteNonce,
+                         local ? localNonce : remoteNonce,
+                         local ? remoteNonce : localNonce, label, ikmInOut, out);
+}
+
+UA_StatusCode
+UA_OpenSSL_ECC_DeriveSessionKey(const int curveID, const char *hashAlgorithm,
+                                  UA_ApplicationType applicationType,
+                                  EVP_PKEY *localEphemeralKeyPair,
+                                  const UA_ByteString *receiverPublicKey,
+                                  const UA_ByteString *senderPublicKey,
+                                  UA_ByteString *out) {
+    static const UA_ByteString label = UA_STRING_STATIC("opcua-secret");
+    const UA_ByteString *remote = (applicationType == UA_APPLICATIONTYPE_SERVER) ?
+        senderPublicKey : receiverPublicKey;
+    return eccDeriveKeys(curveID, hashAlgorithm, localEphemeralKeyPair, remote,
+                         senderPublicKey, receiverPublicKey, &label, NULL, out);
+}
+
+UA_StatusCode
 UA_OpenSSL_ECC_GenerateKey(const int curveId,
                            EVP_PKEY ** keyPairOut,
                            UA_ByteString * keyPublicEncOut) {
@@ -1772,7 +2181,7 @@ UA_OpenSSL_ECC_GenerateKey(const int curveId,
     UA_Byte * keyPubEnc = NULL;
 
     pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
-    if (pctx == NULL) {
+    if(pctx == NULL) {
         ret = UA_STATUSCODE_BADOUTOFMEMORY;
         goto errout;
     }
@@ -1782,41 +2191,47 @@ UA_OpenSSL_ECC_GenerateKey(const int curveId,
         goto errout;
     }
 
-    if (EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, curveId) != 1) {
+    if(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, curveId) != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    if (EVP_PKEY_paramgen(pctx, &params) != 1) {
+    if(EVP_PKEY_paramgen(pctx, &params) != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
     kctx = EVP_PKEY_CTX_new(params, NULL);
-    if (kctx == NULL) {
+    if(kctx == NULL) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    if (EVP_PKEY_keygen_init(kctx) != 1) {
+    if(EVP_PKEY_keygen_init(kctx) != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    if (EVP_PKEY_keygen(kctx, keyPairOut) != 1) {
+    if(EVP_PKEY_keygen(kctx, keyPairOut) != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+#if defined(LIBRESSL_VERSION_NUMBER)
+    ret = UA_STATUSCODE_BADNOTSUPPORTED;
+    goto errout; /* LibreSSL does currently not support TLS-encoded point APIs
+                  * required for ECDH */
+#elif(OPENSSL_VERSION_NUMBER >= 0x30000000L)
     keyPubEncSize = EVP_PKEY_get1_encoded_public_key(*keyPairOut, &keyPubEnc);
 #else
     keyPubEncSize = EVP_PKEY_get1_tls_encodedpoint(*keyPairOut, &keyPubEnc);
 #endif
-    if (keyPubEncSize <= 0) {
+    if(keyPubEncSize <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
+
+    UA_assert(keyPubEncSize-1 == keyPublicEncOut->length);
 
     /* Omit the first byte (encoding) */
     memcpy(keyPublicEncOut->data, &keyPubEnc[1], keyPubEncSize-1);
@@ -1845,43 +2260,42 @@ UA_Openssl_ECDSA_Sign(const UA_ByteString * message,
     const BIGNUM * ps = NULL;
     size_t sizeEncCoordinate = 0;
 
-    if (privateKey == NULL) {
+    if(privateKey == NULL) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
     mdctx = EVP_MD_CTX_create();
-    if (mdctx == NULL) {
+    if(mdctx == NULL) {
         ret = UA_STATUSCODE_BADOUTOFMEMORY;
         goto errout;
     }
 
-    opensslRet = EVP_DigestSignInit (mdctx, &evpKeyCtx, evpMd, NULL, privateKey);
-    if (opensslRet != 1) {
+    opensslRet = EVP_DigestSignInit(mdctx, &evpKeyCtx, evpMd, NULL, privateKey);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    opensslRet = EVP_DigestSignUpdate (mdctx, message->data, message->length);
-    if (opensslRet != 1) {
+    opensslRet = EVP_DigestSignUpdate(mdctx, message->data, message->length);
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
     /* Length required for internal computing */
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+#if(OPENSSL_VERSION_NUMBER >= 0x30000000L)
     signatureEnc.length = EVP_PKEY_get_size(privateKey);
 #else
     signatureEnc.length = ECDSA_size(EVP_PKEY_get0_EC_KEY(privateKey));
 #endif
 
     /* Temporary buffer for OpenSSL-internal signature computation */
-    if (UA_STATUSCODE_GOOD != UA_ByteString_allocBuffer(&signatureEnc, signatureEnc.length)) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
+    ret = UA_ByteString_allocBuffer(&signatureEnc, signatureEnc.length);
+    if(ret != UA_STATUSCODE_GOOD)
         goto errout;
-    }
 
     opensslRet = EVP_DigestSignFinal(mdctx, signatureEnc.data, &signatureEnc.length);
-    if (opensslRet != 1) {
+    if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -1890,13 +2304,13 @@ UA_Openssl_ECDSA_Sign(const UA_ByteString * message,
     const UA_Byte * ptmpData = signatureEnc.data;
 
     signatureRaw = d2i_ECDSA_SIG(NULL, &ptmpData, signatureEnc.length);
-    if (signatureRaw == NULL) {
+    if(signatureRaw == NULL) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
     ECDSA_SIG_get0(signatureRaw, &pr, &ps);
-    if (pr == NULL || ps == NULL) {
+    if(pr == NULL || ps == NULL) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -1907,12 +2321,12 @@ UA_Openssl_ECDSA_Sign(const UA_ByteString * message,
         goto errout;
     }
 
-    if (BN_bn2binpad(pr, outSignature->data, sizeEncCoordinate) <= 0) {
+    if(BN_bn2binpad(pr, outSignature->data, sizeEncCoordinate) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    if (BN_bn2binpad(ps, outSignature->data + sizeEncCoordinate, sizeEncCoordinate) <= 0) {
+    if(BN_bn2binpad(ps, outSignature->data + sizeEncCoordinate, sizeEncCoordinate) <= 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -1939,12 +2353,17 @@ UA_Openssl_ECDSA_Verify(const UA_ByteString * message,
     EVP_PKEY *evpPublicKey = NULL;
     size_t sizeEncCoordinate = 0;
 
-    if (evpMd == EVP_sha256()) {
+    if(evpMd == EVP_sha256()) {
         sizeEncCoordinate = 32;
-    } else if (evpMd == EVP_sha384()) {
+    } else if(evpMd == EVP_sha384()) {
         sizeEncCoordinate = 48;
     } else {
         ret = UA_STATUSCODE_BADINVALIDARGUMENT;
+        goto errout;
+    }
+
+    if(!signature->data || signature->length != 2 * sizeEncCoordinate) {
+        ret = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
         goto errout;
     }
 
@@ -1956,7 +2375,7 @@ UA_Openssl_ECDSA_Verify(const UA_ByteString * message,
     }
 
     signatureRaw = ECDSA_SIG_new();
-    if (signatureRaw == NULL) {
+    if(signatureRaw == NULL) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -1968,21 +2387,19 @@ UA_Openssl_ECDSA_Verify(const UA_ByteString * message,
 
     // this call is to find out the length of the encoded signature
     signatureEnc.length = i2d_ECDSA_SIG(signatureRaw, NULL);
-    if (signatureEnc.length == 0) {
+    if(signatureEnc.length == 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
 
-    if (UA_STATUSCODE_GOOD != UA_ByteString_allocBuffer(&signatureEnc, signatureEnc.length)) {
-        ret = UA_STATUSCODE_BADINTERNALERROR;
+    ret = UA_ByteString_allocBuffer(&signatureEnc, signatureEnc.length);
+    if(ret != UA_STATUSCODE_GOOD)
         goto errout;
-    }
 
     // use temp pointer since the function call increments it
     UA_Byte * ptmpData = signatureEnc.data;
-
     signatureEnc.length = i2d_ECDSA_SIG(signatureRaw, &ptmpData);
-    if (signatureEnc.length == 0) {
+    if(signatureEnc.length == 0) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
     }
@@ -2007,7 +2424,7 @@ UA_Openssl_ECDSA_Verify(const UA_ByteString * message,
         goto errout;
     }
 
-    opensslRet = EVP_DigestVerifyUpdate (mdctx, message->data, message->length);
+    opensslRet = EVP_DigestVerifyUpdate(mdctx, message->data, message->length);
     if(opensslRet != 1) {
         ret = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;
@@ -2031,26 +2448,584 @@ errout:
 }
 
 UA_StatusCode
-UA_OpenSSL_ECC_NISTP256_GenerateKey (EVP_PKEY ** keyPairOut,
-                                     UA_ByteString * keyPublicEncOut) {
-    return UA_OpenSSL_ECC_GenerateKey (EC_curve_nist2nid("P-256"), keyPairOut,
-                                       keyPublicEncOut);
+UA_OpenSSL_ECC_NISTP256_GenerateKey(EVP_PKEY ** keyPairOut,
+                                    UA_ByteString * keyPublicEncOut) {
+    return UA_OpenSSL_ECC_GenerateKey(EC_curve_nist2nid("P-256"), keyPairOut,
+                                      keyPublicEncOut);
+}
+
+
+UA_StatusCode
+UA_OpenSSL_ECC_NISTP384_GenerateKey(EVP_PKEY ** keyPairOut,
+                                    UA_ByteString * keyPublicEncOut) {
+    return UA_OpenSSL_ECC_GenerateKey(EC_curve_nist2nid("P-384"), keyPairOut,
+                                      keyPublicEncOut);
 }
 
 UA_StatusCode
-UA_Openssl_ECDSA_SHA256_Sign (const UA_ByteString * message,
-                              EVP_PKEY * privateKey,
-                              UA_ByteString * outSignature) {
-    return UA_Openssl_ECDSA_Sign (message, privateKey, EVP_sha256(),
-                                  outSignature);
+UA_OpenSSL_ECC_BRAINPOOLP256R1_GenerateKey(EVP_PKEY ** keyPairOut,
+                                            UA_ByteString * keyPublicEncOut) {
+    return UA_OpenSSL_ECC_GenerateKey(OBJ_txt2nid("brainpoolP256r1"), keyPairOut,
+                                      keyPublicEncOut);
 }
 
 UA_StatusCode
-UA_Openssl_ECDSA_SHA256_Verify (const UA_ByteString * message,
-                                X509 * publicKeyX509,
-                                const UA_ByteString * signature) {
-    return UA_Openssl_ECDSA_Verify (message, EVP_sha256(), publicKeyX509,
-                                    signature);
+UA_OpenSSL_ECC_BRAINPOOLP384R1_GenerateKey(EVP_PKEY ** keyPairOut,
+                                            UA_ByteString * keyPublicEncOut) {
+    return UA_OpenSSL_ECC_GenerateKey(OBJ_txt2nid("brainpoolP384r1"), keyPairOut,
+                                      keyPublicEncOut);
 }
+UA_StatusCode
+UA_Openssl_ECDSA_SHA256_Sign(const UA_ByteString * message,
+                             EVP_PKEY * privateKey,
+                             UA_ByteString * outSignature) {
+    return UA_Openssl_ECDSA_Sign(message, privateKey, EVP_sha256(), outSignature);
+}
+
+UA_StatusCode
+UA_Openssl_ECDSA_SHA256_Verify(const UA_ByteString * message,
+                               X509 * publicKeyX509,
+                               const UA_ByteString * signature) {
+    return UA_Openssl_ECDSA_Verify(message, EVP_sha256(), publicKeyX509, signature);
+}
+
+
+UA_StatusCode
+UA_Openssl_ECDSA_SHA384_Sign(const UA_ByteString * message,
+                             EVP_PKEY * privateKey,
+                             UA_ByteString * outSignature) {
+    return UA_Openssl_ECDSA_Sign(message, privateKey, EVP_sha384(), outSignature);
+}
+
+UA_StatusCode
+UA_Openssl_ECDSA_SHA384_Verify(const UA_ByteString * message,
+                               X509 * publicKeyX509,
+                               const UA_ByteString * signature) {
+    return UA_Openssl_ECDSA_Verify(message, EVP_sha384(), publicKeyX509, signature);
+}
+
+UA_StatusCode
+UA_OpenSSL_HMAC_SHA384_Verify(const UA_ByteString *message,
+                              const UA_ByteString *key,
+                              const UA_ByteString *signature) {
+    unsigned char buf[SHA384_DIGEST_LENGTH] = {0};
+    UA_ByteString mac = {SHA384_DIGEST_LENGTH, buf};
+
+    if(HMAC(EVP_sha384(), key->data, (int) key->length, message->data, message->length,
+            mac.data, (unsigned int *) &mac.length) == NULL) {
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+
+    if(signature->length != mac.length ||
+       !UA_constantTimeEqual(signature->data, mac.data, mac.length))
+        return UA_STATUSCODE_BADINTERNALERROR;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_OpenSSL_HMAC_SHA384_Sign(const UA_ByteString *message,
+                            const UA_ByteString *key,
+                            UA_ByteString *signature) {
+    if(HMAC(EVP_sha384(), key->data, (int)key->length, message->data, message->length,
+            signature->data, (unsigned int *) &(signature->length)) == NULL) {
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* EdDSA Ed25519 Sign/Verify */
+
+UA_StatusCode
+UA_OpenSSL_EdDSA_Ed25519_Sign(const UA_ByteString *message,
+                              EVP_PKEY *privateKey,
+                              UA_ByteString *outSignature) {
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if(!mdctx)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_DigestSignInit(mdctx, NULL, NULL, NULL, privateKey) != 1)
+        goto errout;
+
+    size_t sigLen = outSignature->length;
+    if(EVP_DigestSign(mdctx, outSignature->data, &sigLen,
+                      message->data, message->length) != 1)
+        goto errout;
+
+    outSignature->length = sigLen;
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+UA_StatusCode
+UA_OpenSSL_EdDSA_Ed25519_Verify(const UA_ByteString *message,
+                                X509 *publicKeyX509,
+                                const UA_ByteString *signature) {
+    EVP_PKEY *pubKey = X509_get0_pubkey(publicKeyX509);
+    if(!pubKey)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if(!mdctx)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_DigestVerifyInit(mdctx, NULL, NULL, NULL, pubKey) != 1)
+        goto errout;
+
+    if(EVP_DigestVerify(mdctx, signature->data, signature->length,
+                        message->data, message->length) != 1) {
+        ret = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        goto errout;
+    }
+
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+/* EdDSA Ed448 Sign/Verify */
+
+UA_StatusCode
+UA_OpenSSL_EdDSA_Ed448_Sign(const UA_ByteString *message,
+                            EVP_PKEY *privateKey,
+                            UA_ByteString *outSignature) {
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if(!mdctx)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_DigestSignInit(mdctx, NULL, NULL, NULL, privateKey) != 1)
+        goto errout;
+
+    size_t sigLen = outSignature->length;
+    if(EVP_DigestSign(mdctx, outSignature->data, &sigLen,
+                      message->data, message->length) != 1)
+        goto errout;
+
+    outSignature->length = sigLen;
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+UA_StatusCode
+UA_OpenSSL_EdDSA_Ed448_Verify(const UA_ByteString *message,
+                              X509 *publicKeyX509,
+                              const UA_ByteString *signature) {
+    EVP_PKEY *pubKey = X509_get0_pubkey(publicKeyX509);
+    if(!pubKey)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if(!mdctx)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_DigestVerifyInit(mdctx, NULL, NULL, NULL, pubKey) != 1)
+        goto errout;
+
+    if(EVP_DigestVerify(mdctx, signature->data, signature->length,
+                        message->data, message->length) != 1) {
+        ret = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        goto errout;
+    }
+
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+/* X25519 / X448 Key Generation */
+
+UA_StatusCode
+UA_OpenSSL_X25519_GenerateKey(EVP_PKEY **keyPairOut,
+                              UA_ByteString *keyPublicEncOut) {
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
+    if(!pctx)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_PKEY_keygen_init(pctx) != 1)
+        goto errout;
+
+    if(EVP_PKEY_keygen(pctx, keyPairOut) != 1)
+        goto errout;
+
+    /* Get the raw public key (32 bytes for X25519) */
+    size_t pubKeyLen = keyPublicEncOut->length;
+    if(EVP_PKEY_get_raw_public_key(*keyPairOut, keyPublicEncOut->data, &pubKeyLen) != 1)
+        goto errout;
+
+    keyPublicEncOut->length = pubKeyLen;
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_PKEY_CTX_free(pctx);
+    return ret;
+}
+
+UA_StatusCode
+UA_OpenSSL_X448_GenerateKey(EVP_PKEY **keyPairOut,
+                            UA_ByteString *keyPublicEncOut) {
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X448, NULL);
+    if(!pctx)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_PKEY_keygen_init(pctx) != 1)
+        goto errout;
+
+    if(EVP_PKEY_keygen(pctx, keyPairOut) != 1)
+        goto errout;
+
+    /* Get the raw public key (56 bytes for X448) */
+    size_t pubKeyLen = keyPublicEncOut->length;
+    if(EVP_PKEY_get_raw_public_key(*keyPairOut, keyPublicEncOut->data, &pubKeyLen) != 1)
+        goto errout;
+
+    keyPublicEncOut->length = pubKeyLen;
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_PKEY_CTX_free(pctx);
+    return ret;
+}
+
+/* X25519/X448 ECDH Key Agreement (XDHE) + HKDF Key Derivation */
+
+static UA_StatusCode
+UA_OpenSSL_XDHE(int keyType,
+                EVP_PKEY *localEphemeralKeyPair,
+                const UA_ByteString *remoteEphPubKey,
+                UA_ByteString *sharedSecretOut) {
+    /* Create remote public key from raw bytes */
+    EVP_PKEY *remotePubKey = EVP_PKEY_new_raw_public_key(
+        keyType, NULL, remoteEphPubKey->data, remoteEphPubKey->length);
+    if(!remotePubKey)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new(localEphemeralKeyPair, NULL);
+    if(!kctx) {
+        EVP_PKEY_free(remotePubKey);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+
+    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_PKEY_derive_init(kctx) <= 0)
+        goto errout;
+
+    if(EVP_PKEY_derive_set_peer(kctx, remotePubKey) <= 0)
+        goto errout;
+
+    /* Get shared secret size */
+    size_t secretLen = 0;
+    if(EVP_PKEY_derive(kctx, NULL, &secretLen) <= 0)
+        goto errout;
+
+    ret = UA_ByteString_allocBuffer(sharedSecretOut, secretLen);
+    if(ret != UA_STATUSCODE_GOOD)
+        goto errout;
+
+    if(EVP_PKEY_derive(kctx, sharedSecretOut->data, &sharedSecretOut->length) <= 0) {
+        UA_ByteString_clear(sharedSecretOut);
+        ret = UA_STATUSCODE_BADINTERNALERROR;
+        goto errout;
+    }
+
+    ret = UA_STATUSCODE_GOOD;
+errout:
+    EVP_PKEY_CTX_free(kctx);
+    EVP_PKEY_free(remotePubKey);
+    return ret;
+}
+
+/* Raw X25519/X448 counterpart of eccDeriveKeys. */
+static UA_StatusCode
+xdheDeriveKeys(int keyType, const char *hashAlgorithm,
+              EVP_PKEY *localEphemeralKeyPair,
+              const UA_ByteString *remoteEphPubKey,
+              const UA_ByteString *firstNonce, const UA_ByteString *secondNonce,
+              const UA_ByteString *label, UA_ByteString *ikmInOut,
+              UA_ByteString *out) {
+    if(!localEphemeralKeyPair || !firstNonce || !secondNonce || !out ||
+       !firstNonce->data || !secondNonce->data || (out->length && !out->data))
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_PKEY_base_id(localEphemeralKeyPair) != keyType)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    size_t nonceLength = (keyType == EVP_PKEY_X448) ? 56 : 32;
+    if(nonceLength == 0 || firstNonce->length != nonceLength ||
+       secondNonce->length != nonceLength)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_ByteString sharedSecret = UA_BYTESTRING_NULL;
+    UA_ByteString salt = UA_BYTESTRING_NULL;
+    UA_ByteString ikm = UA_BYTESTRING_NULL;
+    const UA_ByteString *secret = NULL;
+    UA_StatusCode ret;
+
+    /* XDHE key agreement */
+    ret = UA_OpenSSL_XDHE(keyType, localEphemeralKeyPair, remoteEphPubKey, &sharedSecret);
+    if(ret != UA_STATUSCODE_GOOD)
+        goto errout;
+
+    /* IKM chaining (enhanced policies) */
+    ret = deriveChainedIkm(ikmInOut, &sharedSecret, &ikm, &secret);
+    if(ret != UA_STATUSCODE_GOOD)
+        goto errout;
+
+    /* Generate salt */
+    ret = UA_OpenSSL_ECC_GenerateSalt(out->length, label, firstNonce, secondNonce, &salt);
+    if(ret != UA_STATUSCODE_GOOD)
+        goto errout;
+
+    /* HKDF to derive keys */
+    ret = UA_OpenSSL_HKDF((char*)(uintptr_t)hashAlgorithm, secret, &salt, &salt, out);
+
+errout:
+    clearSecret(&sharedSecret);
+    UA_ByteString_clear(&salt);
+    clearSecret(&ikm);
+    return ret;
+}
+
+UA_StatusCode
+UA_OpenSSL_XDHE_DeriveKeys(int keyType, const char *hashAlgorithm,
+                            UA_ApplicationType applicationType,
+                            EVP_PKEY *localEphemeralKeyPair,
+                            UA_KeyDerivationDirection direction,
+                            const UA_ByteString *localNonce,
+                            const UA_ByteString *remoteNonce,
+                            UA_ByteString *ikmInOut, UA_ByteString *out) {
+    if(direction != UA_KEYDERIVATION_LOCAL && direction != UA_KEYDERIVATION_REMOTE)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_Boolean local = (direction == UA_KEYDERIVATION_LOCAL);
+    const UA_ByteString *label = keyDerivationLabel(applicationType, direction);
+    return xdheDeriveKeys(keyType, hashAlgorithm, localEphemeralKeyPair, remoteNonce,
+                         local ? localNonce : remoteNonce,
+                         local ? remoteNonce : localNonce, label, ikmInOut, out);
+}
+
+UA_StatusCode
+UA_OpenSSL_XDHE_DeriveSessionKey(int keyType, const char *hashAlgorithm,
+                                  UA_ApplicationType applicationType,
+                                  EVP_PKEY *localEphemeralKeyPair,
+                                  const UA_ByteString *receiverPublicKey,
+                                  const UA_ByteString *senderPublicKey,
+                                  UA_ByteString *out) {
+    static const UA_ByteString label = UA_STRING_STATIC("opcua-secret");
+    const UA_ByteString *remote = (applicationType == UA_APPLICATIONTYPE_SERVER) ?
+        senderPublicKey : receiverPublicKey;
+    return xdheDeriveKeys(keyType, hashAlgorithm, localEphemeralKeyPair, remote,
+                         senderPublicKey, receiverPublicKey, &label, NULL, out);
+}
+
+/* A context with the key set up. A message only sets the IV. */
+static EVP_CIPHER_CTX *
+newAeadCtx(const EVP_CIPHER *cipher, const UA_ByteString *key, int seal) {
+    if(key->length != (size_t)EVP_CIPHER_key_length(cipher))
+        return NULL;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if(!ctx)
+        return NULL;
+    if(EVP_CipherInit_ex(ctx, cipher, NULL, NULL, NULL, seal) != 1 ||
+       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
+                           UA_OPENSSL_AEAD_IV_LENGTH, NULL) != 1 ||
+       EVP_CipherInit_ex(ctx, NULL, NULL, key->data, NULL, seal) != 1) {
+        EVP_CIPHER_CTX_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+/* The tag covers aad and data. data is encrypted or decrypted in place only
+ * with crypt; otherwise it is authenticated like aad. */
+static UA_StatusCode
+aeadRun(EVP_CIPHER_CTX *ctx, int seal, const UA_Byte *iv,
+        const UA_ByteString *aad, UA_Byte *data, size_t length,
+        UA_Boolean crypt, UA_Byte *tag) {
+    if((aad && aad->length > INT_MAX) || length > INT_MAX)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    int outLength = 0;
+    UA_Byte finalOut[EVP_MAX_BLOCK_LENGTH];
+    if(EVP_CipherInit_ex(ctx, NULL, NULL, NULL, iv, seal) != 1 ||
+       (!seal && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG,
+                                     UA_OPENSSL_AEAD_TAG_LENGTH, tag) != 1) ||
+       (aad && aad->length > 0 &&
+        EVP_CipherUpdate(ctx, NULL, &outLength,
+                         aad->data, (int)aad->length) != 1) ||
+       (length > 0 &&
+        EVP_CipherUpdate(ctx, crypt ? data : NULL, &outLength,
+                         data, (int)length) != 1))
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(EVP_CipherFinal_ex(ctx, finalOut, &outLength) != 1)
+        return seal ? UA_STATUSCODE_BADINTERNALERROR
+                    : UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    if(seal && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG,
+                                   UA_OPENSSL_AEAD_TAG_LENGTH, tag) != 1)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Runs in the context of the slot, built on the first use */
+static UA_StatusCode
+aeadPrepared(EVP_CIPHER_CTX **slot, const EVP_CIPHER *cipher,
+             const UA_ByteString *key, int seal,
+             const UA_ByteString *iv, const UA_ByteString *aad,
+             UA_Byte *data, size_t length, UA_Boolean crypt, UA_Byte *tag) {
+    if(iv->length != UA_OPENSSL_AEAD_IV_LENGTH)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!*slot)
+        *slot = newAeadCtx(cipher, key, seal);
+    UA_StatusCode res = UA_STATUSCODE_BADINTERNALERROR;
+    if(*slot)
+        res = aeadRun(*slot, seal, iv->data, aad, data, length, crypt, tag);
+    if(res == UA_STATUSCODE_BADINTERNALERROR)
+        freeCipherCtx(slot); /* rebuilt on the next use */
+    return res;
+}
+
+/* data ends with the tag */
+static UA_StatusCode
+aeadOneShot(const EVP_CIPHER *cipher, int seal, const UA_ByteString *iv,
+            const UA_ByteString *key, const UA_ByteString *aad,
+            UA_ByteString *data, UA_Boolean crypt) {
+    if(data->length < UA_OPENSSL_AEAD_TAG_LENGTH)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    size_t length = data->length - UA_OPENSSL_AEAD_TAG_LENGTH;
+    EVP_CIPHER_CTX *ctx = NULL;
+    UA_StatusCode res = aeadPrepared(&ctx, cipher, key, seal, iv, aad, data->data,
+                                     length, crypt, data->data + length);
+    EVP_CIPHER_CTX_free(ctx);
+    if(res == UA_STATUSCODE_GOOD && !seal)
+        data->length = length;
+    return res;
+}
+
+/* Generic entry points share the prepared-context implementation. */
+UA_StatusCode
+UA_OpenSSL_AEAD_Encrypt(const EVP_CIPHER *cipher,
+                        const UA_ByteString *iv, const UA_ByteString *key,
+                        const UA_ByteString *aad, UA_ByteString *data,
+                        UA_Boolean encryptData) {
+    if(!cipher)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    return aeadOneShot(cipher, 1, iv, key, aad, data, encryptData);
+}
+
+UA_StatusCode
+UA_OpenSSL_AEAD_Decrypt(const EVP_CIPHER *cipher,
+                        const UA_ByteString *iv, const UA_ByteString *key,
+                        const UA_ByteString *aad, UA_ByteString *data,
+                        UA_Boolean decryptData) {
+    if(!cipher)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    return aeadOneShot(cipher, 0, iv, key, aad, data, decryptData);
+}
+
+UA_StatusCode
+UA_OpenSSL_ChaCha20Poly1305_Encrypt(const UA_ByteString *iv,
+                                    const UA_ByteString *key,
+                                    const UA_ByteString *aad,
+                                    UA_ByteString *data,
+                                    UA_Boolean encryptData) {
+    return aeadOneShot(EVP_chacha20_poly1305(), 1, iv, key, aad, data,
+                       encryptData);
+}
+
+UA_StatusCode
+UA_OpenSSL_ChaCha20Poly1305_Decrypt(const UA_ByteString *iv,
+                                    const UA_ByteString *key,
+                                    const UA_ByteString *aad,
+                                    UA_ByteString *data,
+                                    UA_Boolean decryptData) {
+    return aeadOneShot(EVP_chacha20_poly1305(), 0, iv, key, aad, data,
+                       decryptData);
+}
+
+UA_StatusCode
+UA_OpenSSL_AES_128_GCM_Encrypt(const UA_ByteString *iv,
+                               const UA_ByteString *key,
+                               const UA_ByteString *aad,
+                               UA_ByteString *data,
+                               UA_Boolean encryptData) {
+    return aeadOneShot(EVP_aes_128_gcm(), 1, iv, key, aad, data, encryptData);
+}
+
+UA_StatusCode
+UA_OpenSSL_AES_128_GCM_Decrypt(const UA_ByteString *iv,
+                               const UA_ByteString *key,
+                               const UA_ByteString *aad,
+                               UA_ByteString *data,
+                               UA_Boolean decryptData) {
+    return aeadOneShot(EVP_aes_128_gcm(), 0, iv, key, aad, data, decryptData);
+}
+
+UA_StatusCode
+UA_OpenSSL_aeadMessageIv(const UA_ByteString *baseIv, UA_UInt32 tokenId,
+                         UA_UInt32 previousSequenceNumber, UA_Byte iv[12]) {
+    if(baseIv->length < UA_OPENSSL_AEAD_IV_LENGTH)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    memcpy(iv, baseIv->data, UA_OPENSSL_AEAD_IV_LENGTH);
+    for(size_t i = 0; i < 4; i++) {
+        iv[i] ^= (UA_Byte)(tokenId >> (8 * i));
+        iv[4 + i] ^= (UA_Byte)(previousSequenceNumber >> (8 * i));
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_aeadEncrypt(UA_OpenSSL_SymContexts *sym, const EVP_CIPHER *cipher,
+                           const UA_ByteString *key, const UA_ByteString *iv,
+                           const UA_ByteString *aad, UA_ByteString *data) {
+    if(data->length < UA_OPENSSL_AEAD_TAG_LENGTH)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    size_t length = data->length - UA_OPENSSL_AEAD_TAG_LENGTH;
+    return aeadPrepared(&sym->localCipher, cipher, key, 1, iv, aad,
+                        data->data, length, true, data->data + length);
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_aeadDecrypt(UA_OpenSSL_SymContexts *sym, const EVP_CIPHER *cipher,
+                           const UA_ByteString *key, const UA_ByteString *iv,
+                           const UA_ByteString *aad, UA_ByteString *data) {
+    if(data->length < UA_OPENSSL_AEAD_TAG_LENGTH)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    size_t length = data->length - UA_OPENSSL_AEAD_TAG_LENGTH;
+    UA_StatusCode res =
+        aeadPrepared(&sym->remoteCipher, cipher, key, 0, iv, aad,
+                     data->data, length, true, data->data + length);
+    if(res == UA_STATUSCODE_GOOD)
+        data->length = length;
+    return res;
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_aeadSign(UA_OpenSSL_SymContexts *sym, const EVP_CIPHER *cipher,
+                        const UA_ByteString *key, const UA_ByteString *iv,
+                        const UA_ByteString *message, UA_ByteString *signature) {
+    if(signature->length < UA_OPENSSL_AEAD_TAG_LENGTH)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode res =
+        aeadPrepared(&sym->localTag, cipher, key, 1, iv, message, NULL, 0,
+                     false, signature->data);
+    if(res == UA_STATUSCODE_GOOD)
+        signature->length = UA_OPENSSL_AEAD_TAG_LENGTH;
+    return res;
+}
+
+UA_StatusCode
+UA_OpenSSL_Sym_aeadVerify(UA_OpenSSL_SymContexts *sym, const EVP_CIPHER *cipher,
+                          const UA_ByteString *key, const UA_ByteString *iv,
+                          const UA_ByteString *message,
+                          const UA_ByteString *signature) {
+    if(signature->length != UA_OPENSSL_AEAD_TAG_LENGTH)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    return aeadPrepared(&sym->remoteTag, cipher, key, 0, iv, message, NULL, 0,
+                        false, signature->data);
+}
+
 
 #endif

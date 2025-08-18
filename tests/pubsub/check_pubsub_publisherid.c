@@ -6,6 +6,7 @@
 #include "test_helpers.h"
 #include "testing_clock.h"
 #include "ua_server_internal.h"
+#include "pubsub_test_helpers.h"
 #include "ua_pubsub_internal.h"
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
@@ -22,7 +23,7 @@ UA_Logger logger;
 static UA_Boolean UseRawEncoding = UA_FALSE;
 
 static void setup(void) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "setup");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "setup");
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
 
@@ -33,7 +34,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "teardown");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "teardown");
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_run_shutdown(server));
     UA_Server_delete(server);
 }
@@ -43,10 +44,9 @@ AddConnection(char *pName, UA_PublisherId publisherId, UA_NodeId *opConnectionId
     UA_PubSubConnectionConfig connectionConfig;
     memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
     connectionConfig.name = UA_STRING(pName);
-    connectionConfig.transportProfileUri =
-        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
-    UA_NetworkAddressUrlDataType networkAddressUrl =
-        {UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    connectionConfig.enabled = UA_TRUE;
+    connectionConfig.transportProfileUri = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_NetworkAddressUrlDataType networkAddressUrl = UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
     UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                          &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
 
@@ -225,7 +225,7 @@ ValidatePublishSubscribe(
     UA_DataValue **fastPathSubscriberValues, /* fast-path subscriber DataValue */
     const UA_Int32 TestValue,
     const UA_UInt32 Sleep_ms /* use at least publishing interval */) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "ValidatePublishSubscribe(): set variable to publish");
 
     /* set variable value to publish */
@@ -239,27 +239,34 @@ ValidatePublishSubscribe(
         UA_Variant_clear(&writeValue);
     }
 
-    UA_Boolean done = false;
-    while(!done) {
-        UA_fakeSleep(Sleep_ms);
-        UA_Server_run_iterate(server, true);
-        done = true;
-        UA_UInt32 i = 0;
-        for(i = 0; i < NoOfTestVars; i++) {
+    /* Advance once for the expected publication. */
+    UA_fakeSleep(Sleep_ms);
+    for(size_t attempt = 0; attempt < 1000; attempt++) {
+        UA_Server_run_iterate(server, false);
+        UA_Boolean done = true;
+        for(UA_UInt32 i = 0; i < NoOfTestVars; i++) {
             tmpValue = TestValue + (UA_Int32)i;
             UA_Variant SubscribedNodeData;
             UA_Variant_init(&SubscribedNodeData);
-            UA_Server_readValue(server, subscriberVarIds[i], &SubscribedNodeData);
-            if(tmpValue != *(UA_Int32 *)SubscribedNodeData.data)
+            UA_StatusCode res = UA_Server_readValue(server, subscriberVarIds[i],
+                                                    &SubscribedNodeData);
+            if(res != UA_STATUSCODE_GOOD ||
+               !UA_Variant_hasScalarType(&SubscribedNodeData,
+                                         &UA_TYPES[UA_TYPES_INT32]) ||
+               tmpValue != *(UA_Int32 *)SubscribedNodeData.data)
                 done = false;
             UA_Variant_clear(&SubscribedNodeData);
         }
+        if(done)
+            return;
     }
+
+    ck_abort_msg("The subscriber values did not converge after 1000 iterations");
 }
 
 static void DoTest_1_Connection(UA_PublisherId publisherId) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_1_Connection() begin");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_1_Connection() begin");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
 
 #define DOTEST_1_CONNECTION_MAX_VARS 1
     UA_NodeId publisherVarIds[DOTEST_1_CONNECTION_MAX_VARS];
@@ -314,29 +321,29 @@ static void DoTest_1_Connection(UA_PublisherId publisherId) {
         fastPathPublisherDataValues, fastPathSubscriberDataValues, 44, 100);
 
     /* set groups to disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
 
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1));
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, RGId_Conn1_RG1));
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove Connection");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connection");
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePubSubConnection(server, ConnId_1));
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove PDS");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove PDS");
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePublishedDataSet(server, PDSId_Conn1_WG1_PDS1));
 
     /* Iterate so the connections are actually deleted */
     UA_Server_run_iterate(server, false);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_1_Connection() end");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_1_Connection() end");
 }
 
 /***************************************************************************************************/
 /* simple test with 1 connection */
 START_TEST(Test_1_connection) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "START: Test_1_connection");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "START: Test_1_connection");
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Test PublisherId BYTE with all combinations");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "Test PublisherId BYTE with all combinations");
 
     UA_PublisherId publisherId;
     publisherId.idType = UA_PUBLISHERIDTYPE_BYTE;
@@ -348,7 +355,7 @@ START_TEST(Test_1_connection) {
     UseRawEncoding = UA_TRUE;
     DoTest_1_Connection(publisherId);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Test PublisherId UINT16 with all combinations");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "Test PublisherId UINT16 with all combinations");
 
     publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
     publisherId.id.uint16 = 3;
@@ -359,7 +366,7 @@ START_TEST(Test_1_connection) {
     UseRawEncoding = UA_TRUE;
     DoTest_1_Connection(publisherId);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Test PublisherId UINT32 with all combinations");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "Test PublisherId UINT32 with all combinations");
 
     publisherId.idType = UA_PUBLISHERIDTYPE_UINT32;
     publisherId.id.uint32 = 5;
@@ -370,7 +377,7 @@ START_TEST(Test_1_connection) {
     UseRawEncoding = UA_TRUE;
     DoTest_1_Connection(publisherId);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Test PublisherId UINT64 with all combinations");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "Test PublisherId UINT64 with all combinations");
 
     publisherId.idType = UA_PUBLISHERIDTYPE_UINT64;
     publisherId.id.uint64 = 6;
@@ -381,7 +388,7 @@ START_TEST(Test_1_connection) {
     UseRawEncoding = UA_TRUE;
     DoTest_1_Connection(publisherId);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Test PublisherId STRING with all combinations");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "Test PublisherId STRING with all combinations");
 
     publisherId.idType = UA_PUBLISHERIDTYPE_STRING;
     publisherId.id.string = UA_STRING("My PublisherId");
@@ -392,15 +399,15 @@ START_TEST(Test_1_connection) {
     UseRawEncoding = UA_TRUE;
     DoTest_1_Connection(publisherId);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_1_connection");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_1_connection");
 } END_TEST
 
 
 /***************************************************************************************************/
 static void DoTest_multiple_Connections(void) {
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_multiple_Connections() begin");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_multiple_Connections() begin");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
 
     /*  Writers                             -> Readers
         ----------------------------------------------------------------------------------
@@ -663,7 +670,7 @@ static void DoTest_multiple_Connections(void) {
                              fastPathSubscriberDataValues, 100, 100);
 
     /* set groups to disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_CONNECTIONS_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD,
                          UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
@@ -673,13 +680,13 @@ static void DoTest_multiple_Connections(void) {
                          UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove Connection");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connection");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_CONNECTIONS_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD,
                          UA_Server_removePubSubConnection(server, ConnectionIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove PublishedDataSets");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove PublishedDataSets");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_CONNECTIONS_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD,
                          UA_Server_removePublishedDataSet(server,
@@ -689,13 +696,13 @@ static void DoTest_multiple_Connections(void) {
     /* Iterate so the connections are actually deleted */
     UA_Server_run_iterate(server, false);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_multiple_Connections() end");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_multiple_Connections() end");
 }
 
 /***************************************************************************************************/
 /* test with multiple connections */
 START_TEST(Test_multiple_connections) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "START: Test_multiple_connections");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "START: Test_multiple_connections");
 
     /* note: fast-path does not support
         - multiple groups and/or DataSets yet, therefore we only test multiple connections
@@ -707,7 +714,7 @@ START_TEST(Test_multiple_connections) {
     UseRawEncoding = UA_TRUE;
     DoTest_multiple_Connections();
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_multiple_connections");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_multiple_connections");
 } END_TEST
 
 /***************************************************************************************************/
@@ -721,7 +728,7 @@ Test_string_PublisherId_InformationModel(const UA_NodeId connectionId,
     /* Get PublisherId node */
     UA_RelativePathElement rpe;
     UA_RelativePathElement_init(&rpe);
-    rpe.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);;
+    rpe.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
     rpe.isInverse = false;
     rpe.includeSubtypes = true;
     rpe.targetName = UA_QUALIFIEDNAME(0, "PublisherId");
@@ -755,8 +762,8 @@ Test_string_PublisherId_InformationModel(const UA_NodeId connectionId,
 /***************************************************************************************************/
 static void DoTest_string_PublisherId(void) {
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_string_PublisherId() begin");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_string_PublisherId() begin");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
 
     /*  Writers                                     -> Readers
         ----------------------------------------------------------------------------------
@@ -996,7 +1003,7 @@ static void DoTest_string_PublisherId(void) {
 #endif
 
     /* set groups to disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_STRING_PUBLISHERID_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
     }
@@ -1004,12 +1011,12 @@ static void DoTest_string_PublisherId(void) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove Connection");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connection");
     for (UA_UInt32 i = 0; i < DOTEST_STRING_PUBLISHERID_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePubSubConnection(server, ConnectionIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove PublishedDataSets");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove PublishedDataSets");
     for (UA_UInt32 i = 0; i < DOTEST_STRING_PUBLISHERID_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePublishedDataSet(server, PublishedDataSetIds[i]));
     }
@@ -1017,14 +1024,14 @@ static void DoTest_string_PublisherId(void) {
     /* Iterate so the connections are actually deleted */
     UA_Server_run_iterate(server, false);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_string_PublisherId() end");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_string_PublisherId() end");
 }
 
 
 /***************************************************************************************************/
 /* test string PublisherId */
 START_TEST(Test_string_publisherId) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "START: Test_string_publisherId");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "START: Test_string_publisherId");
 
     UseRawEncoding = UA_FALSE;
     DoTest_string_PublisherId();
@@ -1032,7 +1039,7 @@ START_TEST(Test_string_publisherId) {
     UseRawEncoding = UA_TRUE;
     DoTest_string_PublisherId();
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_string_publisherId");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_string_publisherId");
 } END_TEST
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
@@ -1040,7 +1047,7 @@ START_TEST(Test_string_publisherId) {
 /***************************************************************************************************/
 START_TEST(Test_string_publisherId_file_config) {
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "START: Test_string_publisherId_file_config");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "START: Test_string_publisherId_file_config");
 
     UseRawEncoding = UA_FALSE;
 
@@ -1133,8 +1140,9 @@ START_TEST(Test_string_publisherId_file_config) {
     connection->transportProfileUri = UA_STRING_ALLOC("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
     UA_NetworkAddressUrlDataType *addr = UA_NetworkAddressUrlDataType_new();
     ck_assert(addr != 0);
-    UA_NetworkAddressUrlDataType_init(addr);
-    addr->url = UA_STRING_ALLOC("opc.udp://224.0.0.22:4840/");
+    ck_assert_int_eq(UA_STATUSCODE_GOOD,
+                     UA_PubSubTest_initNetworkAddressUrlAlloc(
+                         addr, UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840));
     connection->address.encoding = UA_EXTENSIONOBJECT_DECODED;
     connection->address.content.decoded.type = &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];
     connection->address.content.decoded.data = addr;
@@ -1262,7 +1270,8 @@ START_TEST(Test_string_publisherId_file_config) {
     UA_PubSubConfigurationDataType_clear(&config);
 }
     /* load and apply config from ByteString buffer */
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_loadPubSubConfigFromByteString(server, encodedConfigDataBuffer));
+   UA_Server_disableAllPubSubComponents(server);
+   ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_loadPubSubConfigFromByteString(server, encodedConfigDataBuffer));
 
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
@@ -1281,7 +1290,7 @@ START_TEST(Test_string_publisherId_file_config) {
 
     UA_ByteString_clear(&encodedConfigDataBuffer);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_string_publisherId_file_config");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_string_publisherId_file_config");
 } END_TEST
 
 #endif /* UA_ENABLE_PUBSUB_FILE_CONFIG */
@@ -1289,8 +1298,8 @@ START_TEST(Test_string_publisherId_file_config) {
 /***************************************************************************************************/
 static void DoTest_multiple_Groups(void) {
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_multiple_Groups() begin");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_multiple_Groups() begin");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
 
     /*  Writers                             -> Readers              -> Var Index
         ----------------------------------------------------------------------------------
@@ -1602,7 +1611,7 @@ static void DoTest_multiple_Groups(void) {
                              fastPathSubscriberDataValues, 100, 100);
 
     /* set groups to disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_GROUPS_MAX_WRITERGROUPS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
     }
@@ -1610,12 +1619,12 @@ static void DoTest_multiple_Groups(void) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove Connections");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connections");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_GROUPS_MAX_CONNECTIONS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePubSubConnection(server, ConnectionIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove PublishedDataSets");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove PublishedDataSets");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_GROUPS_MAX_PDS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePublishedDataSet(server, PublishedDataSetIds[i]));
     }
@@ -1623,12 +1632,12 @@ static void DoTest_multiple_Groups(void) {
     /* Iterate so the connections are actually deleted */
     UA_Server_run_iterate(server, false);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_multiple_Groups() end");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_multiple_Groups() end");
 }
 
 /***************************************************************************************************/
 START_TEST(Test_multiple_groups) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "START: Test_multiple_groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "START: Test_multiple_groups");
 
     UseRawEncoding = UA_FALSE;
     DoTest_multiple_Groups();
@@ -1636,15 +1645,15 @@ START_TEST(Test_multiple_groups) {
     UseRawEncoding = UA_TRUE;
     DoTest_multiple_Groups();
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_multiple_groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_multiple_groups");
 } END_TEST
 
 
 /***************************************************************************************************/
 static void DoTest_multiple_DataSets(void) {
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_multiple_DataSets() begin");
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_multiple_DataSets() begin");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "raw encoding  = %s", (UseRawEncoding) ? "enabled" : "disabled");
 
     /*  Writers                             -> Readers              -> Var Index
         ----------------------------------------------------------------------------------
@@ -1852,7 +1861,7 @@ static void DoTest_multiple_DataSets(void) {
                              fastPathSubscriberDataValues, 100, 100);
 
     /* set groups to disabled */
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "disable groups");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_DATASETS_MAX_WRITERGROUPS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
     }
@@ -1860,12 +1869,12 @@ static void DoTest_multiple_DataSets(void) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove Connections");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connections");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_DATASETS_MAX_CONNECTIONS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePubSubConnection(server, ConnectionIds[i]));
     }
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "remove PublishedDataSets");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove PublishedDataSets");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_DATASETS_MAX_PDS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePublishedDataSet(server, PublishedDataSetIds[i]));
     }
@@ -1873,12 +1882,12 @@ static void DoTest_multiple_DataSets(void) {
     /* Iterate so the connections are actually deleted */
     UA_Server_run_iterate(server, false);
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "DoTest_multiple_DataSets() end");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "DoTest_multiple_DataSets() end");
 }
 
 /***************************************************************************************************/
 START_TEST(Test_multiple_datasets) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "START: Test_multiple_datasets");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "START: Test_multiple_datasets");
 
     UseRawEncoding = UA_FALSE;
     DoTest_multiple_DataSets();
@@ -1886,22 +1895,23 @@ START_TEST(Test_multiple_datasets) {
     UseRawEncoding = UA_TRUE;
     DoTest_multiple_DataSets();
 
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "END: Test_multiple_datasets");
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_multiple_datasets");
 } END_TEST
 
 
 /***************************************************************************************************/
 int main(void) {
 
-    TCase *tc_basic = tcase_create("PublisherId");
-    tcase_add_checked_fixture(tc_basic, setup, teardown);
+    /* Split the PublisherId matrix into independently selectable cases. */
+    TCase *tc_one_connection = tcase_create("PublisherId one connection");
+    tcase_add_checked_fixture(tc_one_connection, setup, teardown);
 
     /* test case description:
         - test 1 connection with 1 WriterGroup, 1 DatasetWriter, 1 ReaderGroup and 1 DataSetReader
         - test all possible publisherId types
         - test with all combinations of fast-path and raw-encoding
     */
-    tcase_add_test(tc_basic, Test_1_connection);
+    tcase_add_test(tc_one_connection, Test_1_connection);
 
     /* test case description:
         - setup a PubSub configuration with multiple Connections
@@ -1913,7 +1923,10 @@ int main(void) {
         - TODO: fast-path does not support multiple groups and datasets, therefore we only test multiple connections with fast-path here
         - TODO: fast-path does not support STRING publisherIds
     */
-    tcase_add_test(tc_basic, Test_multiple_connections);
+    TCase *tc_multiple_connections =
+        tcase_create("PublisherId multiple connections");
+    tcase_add_checked_fixture(tc_multiple_connections, setup, teardown);
+    tcase_add_test(tc_multiple_connections, Test_multiple_connections);
 
     /* test case description:
         - setup a PubSub configuration with multiple Connections
@@ -1924,13 +1937,17 @@ int main(void) {
         - test with and without raw-encoding
         - TODO: fast-path does not support string PublisherIds at the moment
     */
-    tcase_add_test(tc_basic, Test_string_publisherId);
+    TCase *tc_string = tcase_create("PublisherId string");
+    tcase_add_checked_fixture(tc_string, setup, teardown);
+    tcase_add_test(tc_string, Test_string_publisherId);
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
     /* test case description:
         - test pubsub file config with string PublisherId
     */
-    tcase_add_test(tc_basic, Test_string_publisherId_file_config);
+    TCase *tc_string_file = tcase_create("PublisherId string file config");
+    tcase_add_checked_fixture(tc_string_file, setup, teardown);
+    tcase_add_test(tc_string_file, Test_string_publisherId_file_config);
 #endif /* UA_ENABLE_PUBSUB_FILE_CONFIG */
 
     /* test case description:
@@ -1939,7 +1956,9 @@ int main(void) {
         - set different publishing values to ensure that PublisherId check works and every DataSetReader receives the correct message
         - test with with and without raw-encoding
     */
-    tcase_add_test(tc_basic, Test_multiple_groups);
+    TCase *tc_multiple_groups = tcase_create("PublisherId multiple groups");
+    tcase_add_checked_fixture(tc_multiple_groups, setup, teardown);
+    tcase_add_test(tc_multiple_groups, Test_multiple_groups);
 
     /* test case description:
         - setup a PubSub configuration with multiple DataSets
@@ -1947,10 +1966,19 @@ int main(void) {
         - set different publishing values to ensure that PublisherId check works and every DataSetReader receives the correct message
         - test with with and without raw-encoding
     */
-    tcase_add_test(tc_basic, Test_multiple_datasets);
+    TCase *tc_multiple_datasets = tcase_create("PublisherId multiple datasets");
+    tcase_add_checked_fixture(tc_multiple_datasets, setup, teardown);
+    tcase_add_test(tc_multiple_datasets, Test_multiple_datasets);
 
     Suite *s = suite_create("PubSub publisherId tests");
-    suite_add_tcase(s, tc_basic);
+    suite_add_tcase(s, tc_one_connection);
+    suite_add_tcase(s, tc_multiple_connections);
+    suite_add_tcase(s, tc_string);
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+    suite_add_tcase(s, tc_string_file);
+#endif
+    suite_add_tcase(s, tc_multiple_groups);
+    suite_add_tcase(s, tc_multiple_datasets);
 
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);

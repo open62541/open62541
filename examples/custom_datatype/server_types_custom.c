@@ -10,18 +10,18 @@
 
 #include "custom_datatype.h"
 
-UA_Boolean running = true;
-const UA_NodeId pointVariableTypeId = {
+static volatile UA_Boolean running = true;
+static const UA_NodeId pointVariableTypeId = {
     1, UA_NODEIDTYPE_NUMERIC, {4243}};
-const UA_NodeId measurementVariableTypeId = {
+static const UA_NodeId measurementVariableTypeId = {
     1, UA_NODEIDTYPE_NUMERIC, {4444}};
-const UA_NodeId optstructVariableTypeId = {
+static const UA_NodeId optstructVariableTypeId = {
     1, UA_NODEIDTYPE_NUMERIC, {4645}};
-const UA_NodeId unionVariableTypeId = {
+static const UA_NodeId unionVariableTypeId = {
     1, UA_NODEIDTYPE_NUMERIC, {4846}};
 
 static void stopHandler(int sig) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "received ctrl-c");
+    (void)sig;
     running = false;
 }
 
@@ -283,7 +283,7 @@ int main(void) {
 
     /* Attention! Here the custom datatypes are allocated on the stack. So they
      * cannot be accessed from parallel (worker) threads. */
-    UA_DataTypeArray customDataTypes = {config->customDataTypes, 4, types, UA_FALSE};
+    UA_DataTypeArray customDataTypes = {config->customDataTypes, 4, types, UA_FALSE, false};
     config->customDataTypes = &customDataTypes;
 
     add3DPointDataType(server);

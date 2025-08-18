@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
  *    Copyright 2022 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_server_internal.h"
@@ -20,9 +21,22 @@ equalBrowseName(UA_String *bn, char *n) {
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS
 
+static const UA_NodeId subDiagArray = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY}};
+
 /****************************/
 /* Subscription Diagnostics */
 /****************************/
+
+static void *
+countDisabledMonitoredItemsVisitor(void *context, UA_MonitoredItem *mon) {
+    UA_SubscriptionDiagnosticsDataType *diag =
+        (UA_SubscriptionDiagnosticsDataType*)context;
+
+    if(mon->monitoringMode == UA_MONITORINGMODE_DISABLED)
+        diag->disabledMonitoredItemCount++;
+
+    return NULL;
+}
 
 static void
 fillSubscriptionDiagnostics(UA_Subscription *sub,
@@ -57,14 +71,11 @@ fillSubscriptionDiagnostics(UA_Subscription *sub,
     diag->monitoredItemCount = sub->monitoredItemsSize;
     diag->monitoringQueueOverflowCount = sub->monitoringQueueOverflowCount;
     diag->nextSequenceNumber = sub->nextSequenceNumber;
-    diag->eventQueueOverFlowCount = sub->eventQueueOverFlowCount;
+    diag->eventQueueOverflowCount = sub->eventQueueOverflowCount;
 
     /* Count the disabled MonitoredItems */
-    UA_MonitoredItem *mon;
-    LIST_FOREACH(mon, &sub->monitoredItems, listEntry) {
-        if(mon->monitoringMode == UA_MONITORINGMODE_DISABLED)
-            diag->disabledMonitoredItemCount++;
-    }
+    ZIP_ITER(UA_MonitoredItemIdTree, &sub->monitoredItemsById,
+             countDisabledMonitoredItemsVisitor, diag);
 }
 
 /* The node context points to the subscription */
@@ -91,6 +102,11 @@ readSubscriptionDiagnostics(UA_Server *server,
     fillSubscriptionDiagnostics(sub, &sddt);
 
     char memberName[128];
+    if(bn.name.length >= sizeof(memberName)) {
+        UA_SubscriptionDiagnosticsDataType_clear(&sddt);
+        UA_QualifiedName_clear(&bn);
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    }
     memcpy(memberName, bn.name.data, bn.name.length);
     memberName[bn.name.length] = 0;
 
@@ -186,11 +202,14 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
     /* Create an object for the subscription. Instantiates all the mandatory
      * children. */
     UA_VariableAttributes var_attr = UA_VariableAttributes_default;
+    var_attr.valueRank = -1;
     var_attr.displayName.text = UA_STRING(subIdStr);
     var_attr.dataType = UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE].typeId;
     UA_NodeId refId = UA_NS0ID(HASCOMPONENT);
-    UA_QualifiedName browseName = UA_QUALIFIEDNAME(0, subIdStr);
+    UA_QualifiedName browseName = UA_QUALIFIEDNAME(1, subIdStr);
     UA_NodeId typeId = UA_NS0ID(SUBSCRIPTIONDIAGNOSTICSTYPE);
+    UA_CallbackValueSource subDiagSource = {readSubscriptionDiagnostics, NULL};
+
     /* Assign a random free NodeId */
     UA_StatusCode res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NUMERIC(1, 0),
                                 bpr.targets[0].targetId.nodeId,
@@ -200,7 +219,6 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Add a second reference from the overall SubscriptionDiagnosticsArray variable */
-    const UA_NodeId subDiagArray = UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY);
     res = addRefWithSession(server, session,  &subDiagArray, &refId, &sub->ns0Id, true);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
@@ -216,7 +234,6 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
         goto cleanup;
 
     /* Add the callback to all variables  */
-    UA_CallbackValueSource subDiagSource = {readSubscriptionDiagnostics, NULL};
     for(size_t i = 0; i < childrenSize; i++) {
         setVariableNode_callbackValueSource(server, children[i].nodeId, subDiagSource);
         setNodeContext(server, children[i].nodeId, sub);
@@ -227,6 +244,17 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
  cleanup:
     UA_BrowsePathResult_clear(&bpr);
     if(res != UA_STATUSCODE_GOOD) {
+        if(!UA_NodeId_isNull(&sub->ns0Id)) {
+            deleteNode(server, sub->ns0Id, true);
+            /* Keep the id for subscription teardown if removal failed. */
+            const UA_Node *node =
+                UA_NODESTORE_GET_SELECTIVE(server, &sub->ns0Id, 0, UA_REFERENCETYPESET_NONE,
+                                           UA_BROWSEDIRECTION_INVALID);
+            if(node)
+                UA_NODESTORE_RELEASE(server, node);
+            else
+                UA_NodeId_clear(&sub->ns0Id);
+        }
         UA_LOG_WARNING_SESSION(server->config.logging, session,
                                "Creating the subscription diagnostics object failed "
                                "with StatusCode %s", UA_StatusCode_name(res));
@@ -402,6 +430,10 @@ readSessionDiagnostics(UA_Server *server,
     } else {
         /* Try to find the member in SessionDiagnosticsDataType and
          * SessionSecurityDiagnosticsDataType */
+        if(bn.name.length >= sizeof(memberName)) {
+            res = UA_STATUSCODE_BADNOTIMPLEMENTED;
+            goto cleanup;
+        }
         memcpy(memberName, bn.name.data, bn.name.length);
         memberName[bn.name.length] = 0;
         found = UA_DataType_getStructMember(&UA_TYPES[UA_TYPES_SESSIONDIAGNOSTICSDATATYPE],
@@ -482,13 +514,14 @@ createSessionObject(UA_Server *server, UA_Session *session) {
     size_t childrenSize = 0;
     UA_ReferenceTypeSet refTypes;
     UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
+    UA_CallbackValueSource sessionDiagSource = {readSessionDiagnostics, NULL};
 
     /* Create an object for the session. Instantiates all the mandatory children. */
     UA_ObjectAttributes object_attr = UA_ObjectAttributes_default;
     object_attr.displayName.text = session->sessionName;
     UA_NodeId parentId = UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY);
     UA_NodeId refId = UA_NS0ID(HASCOMPONENT);
-    UA_QualifiedName browseName = UA_QUALIFIEDNAME(0, "");
+    UA_QualifiedName browseName = UA_QUALIFIEDNAME(1, "");
     browseName.name = session->sessionName; /* shallow copy */
     UA_NodeId typeId = UA_NS0ID(SESSIONDIAGNOSTICSOBJECTTYPE);
     UA_StatusCode res = addNode(server, UA_NODECLASS_OBJECT, session->sessionId,
@@ -501,6 +534,7 @@ createSessionObject(UA_Server *server, UA_Session *session) {
     res = referenceTypeIndices(server, &hasComponent, &refTypes, false);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
+
     res = browseRecursive(server, 1, &session->sessionId,
                           UA_BROWSEDIRECTION_FORWARD, &refTypes,
                           UA_NODECLASS_VARIABLE, false, &childrenSize, &children);
@@ -508,7 +542,6 @@ createSessionObject(UA_Server *server, UA_Session *session) {
         goto cleanup;
 
     /* Add the callback to all variables  */
-    UA_CallbackValueSource sessionDiagSource = {readSessionDiagnostics, NULL};
     for(size_t i = 0; i < childrenSize; i++) {
         setVariableNode_callbackValueSource(server, children[i].nodeId, sessionDiagSource);
     }

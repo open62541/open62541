@@ -4,6 +4,8 @@
  *
  * Copyright (c) 2019 ifak e.V. Magdeburg (Holger Zipper)
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Andreas Ebner)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include "ua_pubsub_keystorage.h"
@@ -14,6 +16,42 @@
 
 #include "../server/ua_server_internal.h"
 #include "../client/ua_client_internal.h"
+
+/* State retained by the asynchronous SKS client from connect until the
+ * client has been shut down and deleted. */
+typedef struct {
+    UA_PubSubManager *psm;
+    UA_PubSubKeyStorage *ks;
+    UA_UInt32 startingTokenId;
+    UA_UInt32 requestedKeyCount;
+    UA_DelayedCallback dc;
+    UA_Boolean deletingSynchronously;
+} sksClientContext;
+
+static void sksClientCleanupCb(void *client, void *context);
+static void addDelayedSksClientCleanupCb(UA_Client *client,
+                                         sksClientContext *context);
+
+static void
+detachSksClientConfigPlugins(UA_ClientConfig *config) {
+    /* These plugins are shallow-copied and owned by the key storage. Keep the
+     * external event loop available until the temporary client is deleted. */
+    config->securityPolicies = NULL;
+    config->securityPoliciesSize = 0;
+    config->authSecurityPolicies = NULL;
+    config->authSecurityPoliciesSize = 0;
+    config->securityPolicyHistory = NULL;
+    config->certificateVerification.context = NULL;
+    config->logging = NULL;
+    config->customDataTypes = NULL;
+}
+
+static void
+prepareSksClientForDelete(UA_Client *client) {
+    client->config.stateCallback = NULL;
+    detachSksClientConfigPlugins(&client->config);
+    client->config.clientContext = NULL;
+}
 
 UA_PubSubKeyStorage *
 UA_PubSubKeyStorage_find(UA_PubSubManager *psm, UA_String securityGroupId) {
@@ -32,9 +70,9 @@ findPubSubSecurityPolicy(UA_PubSubManager *psm, const UA_String *securityPolicyU
     if(!psm || !securityPolicyUri)
         return NULL;
 
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    UA_ServerConfig *config = &psm->sc.server->config;
+    UA_ServerConfig *config = &psm->drv.server->config;
     for(size_t i = 0; i < config->pubSubConfig.securityPoliciesSize; i++) {
         if(UA_String_equal(securityPolicyUri,
                            &config->pubSubConfig.securityPolicies[i].policyUri))
@@ -45,9 +83,6 @@ findPubSubSecurityPolicy(UA_PubSubManager *psm, const UA_String *securityPolicyU
 
 void
 UA_PubSubKeyStorage_clearKeyList(UA_PubSubKeyStorage *ks) {
-    if(TAILQ_EMPTY(&ks->keyList))
-        return;
-
     UA_PubSubKeyListItem *item, *item_tmp;
     TAILQ_FOREACH_SAFE(item, &ks->keyList, keyListEntry, item_tmp) {
         TAILQ_REMOVE(&ks->keyList, item, keyListEntry);
@@ -55,20 +90,88 @@ UA_PubSubKeyStorage_clearKeyList(UA_PubSubKeyStorage *ks) {
         UA_free(item);
     }
     ks->keyListSize = 0;
+    /* Clear currentItem so the next rollover callback or
+     * splitCurrentKeyMaterial does not dereference freed memory. */
+    ks->currentItem = NULL;
 }
 
 void
 UA_PubSubKeyStorage_delete(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    /* Remove callback */
-    if(!ks->callBackId) {
-        removeCallback(psm->sc.server, ks->callBackId);
+    /* Cancellation was already requested. Repeated manager-clear attempts
+     * must not enqueue another disconnect/cleanup callback for the same
+     * client. The existing callback retains ownership until final deletion. */
+    if(ks->pendingDelete)
+        return;
+
+    /* requestActive covers connection setup, the method call and asynchronous
+     * client shutdown. reqId alone misses the connection phase. */
+    if(ks->sksConfig.requestActive) {
+        ks->pendingDelete = true;
+
+        UA_Client *client = ks->sksConfig.client;
+        sksClientContext *ctx =
+            (sksClientContext*)ks->sksConfig.clientContext;
+        UA_EventLoop *el = psm->drv.server->config.eventLoop;
+
+        /* Server shutdown stops the EventLoop before freeing drivers. At that
+         * point no delayed callback will run, so finalize the client
+         * synchronously and do not leave callback state pointing at psm. */
+        if(client && ctx &&
+           (el->state == UA_EVENTLOOPSTATE_STOPPED ||
+            el->state == UA_EVENTLOOPSTATE_FRESH)) {
+            /* UA_Client_delete cancels outstanding async service calls and
+             * invokes their callbacks. Mark this path so storeFetchedKeys does
+             * not recursively take the already-held server lock. */
+            ctx->deletingSynchronously = true;
+            prepareSksClientForDelete(client);
+            UA_Client_delete(client);
+            UA_free(ctx);
+            ks->sksConfig.client = NULL;
+            ks->sksConfig.clientContext = NULL;
+            ks->sksConfig.reqId = 0;
+            ks->sksConfig.requestActive = false;
+            ks->pendingDelete = false;
+            UA_PubSubKeyStorage_deleteNow(psm, ks);
+            return;
+        }
+
+        /* During normal operation, actively cancel connection/request work.
+         * The delayed cleanup is idempotent and owns final deletion. */
+        if(client && ctx) {
+            UA_Client_disconnectAsync(client);
+            addDelayedSksClientCleanupCb(client, ctx);
+        }
+        return;
+    }
+
+    UA_PubSubKeyStorage_deleteNow(psm, ks);
+}
+
+void
+UA_PubSubKeyStorage_deleteNow(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+
+    if(ks->listed) {
+        LIST_REMOVE(ks, keyStorageList);
+        ks->listed = false;
+    }
+
+    /* Cancel the armed rollover timer before releasing storage that its
+     * callback would otherwise access. */
+    if(ks->callBackId != 0) {
+        removeCallback(psm->drv.server, ks->callBackId);
         ks->callBackId = 0;
+    }
+    if(ks->refetchCallbackId != 0) {
+        removeCallback(psm->drv.server, ks->refetchCallbackId);
+        ks->refetchCallbackId = 0;
     }
 
     UA_PubSubKeyStorage_clearKeyList(ks);
     UA_String_clear(&ks->securityGroupID);
+    UA_String_clear(&ks->sksConfig.endpointUrl);
     UA_ClientConfig_clear(&ks->sksConfig.clientConfig);
     UA_free(ks);
 }
@@ -82,23 +185,204 @@ UA_PubSubKeyStorage_init(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_UInt32 currentkeyCount = 1;
     ks->maxPastKeyCount = maxPastKeyCount;
     ks->maxFutureKeyCount = maxFutureKeyCount;
-    ks->maxKeyListSize = maxPastKeyCount + currentkeyCount + maxFutureKeyCount;
+    ks->maxKeyListSize = (size_t)maxPastKeyCount + 1u +
+                         (size_t)maxFutureKeyCount;
     ks->policy = policy;
 
     TAILQ_INIT(&ks->keyList);
 
     /* Add this keystorage to the keystoragelist */
     LIST_INSERT_HEAD(&psm->pubSubKeyList, ks, keyStorageList);
+    ks->listed = true;
 
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
+UA_PubSubKeyStorage_acquire(UA_PubSubManager *psm,
+                            const UA_String *securityGroupId,
+                            UA_PubSubSecurityPolicy *policy,
+                            UA_UInt32 maxPastKeyCount,
+                            UA_UInt32 maxFutureKeyCount,
+                            UA_PubSubKeyStorage **keyStorage) {
+    if(!psm || !securityGroupId || !policy || !keyStorage)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+    *keyStorage = NULL;
+
+    UA_PubSubKeyStorage *ks =
+        UA_PubSubKeyStorage_find(psm, *securityGroupId);
+    if(ks) {
+        /* The disconnect callback owns this storage until final deletion.
+         * A new group must retry after cleanup has completed. */
+        if(ks->pendingDelete)
+            return UA_STATUSCODE_BADWOULDBLOCK;
+        if(ks->policy != policy)
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+        ks->referenceCount++;
+        *keyStorage = ks;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    ks = (UA_PubSubKeyStorage*)UA_calloc(1, sizeof(UA_PubSubKeyStorage));
+    if(!ks)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode res =
+        UA_PubSubKeyStorage_init(psm, ks, securityGroupId, policy,
+                                 maxPastKeyCount, maxFutureKeyCount);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_free(ks);
+        return res;
+    }
+    ks->referenceCount = 1;
+    *keyStorage = ks;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubKeyStorage_acquireForGroup(UA_PubSubManager *psm,
+                                    const UA_String *securityGroupId,
+                                    UA_PubSubSecurityPolicy *policy,
+                                    UA_MessageSecurityMode securityMode,
+                                    UA_PubSubKeyStorage **keyStorage) {
+    if(!keyStorage)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    *keyStorage = NULL;
+    if(securityMode != UA_MESSAGESECURITYMODE_SIGN &&
+       securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return UA_STATUSCODE_GOOD;
+    /* A secured group can also be configured with keys supplied directly via
+     * UA_Server_set{Reader,Writer}GroupEncryptionKeys. Such a group has no SKS
+     * SecurityGroupId and therefore needs no shared key storage. */
+    if(!securityGroupId || UA_String_isEmpty(securityGroupId) || !policy)
+        return UA_STATUSCODE_GOOD;
+    return UA_PubSubKeyStorage_acquire(psm, securityGroupId, policy, 0, 0,
+                                       keyStorage);
+}
+
+static void
+clearTemporaryKeyList(keyListItems *list) {
+    UA_PubSubKeyListItem *item, *tmp;
+    TAILQ_FOREACH_SAFE(item, list, keyListEntry, tmp) {
+        TAILQ_REMOVE(list, item, keyListEntry);
+        UA_ByteString_clear(&item->key);
+        UA_free(item);
+    }
+}
+
+static UA_PubSubKeyListItem *
+pushTemporaryKey(keyListItems *list, const UA_ByteString *key,
+                 UA_UInt32 keyId) {
+    UA_PubSubKeyListItem *item =
+        (UA_PubSubKeyListItem*)UA_malloc(sizeof(UA_PubSubKeyListItem));
+    if(!item)
+        return NULL;
+    memset(item, 0, sizeof(*item));
+    item->keyID = keyId;
+    if(UA_ByteString_copy(key, &item->key) != UA_STATUSCODE_GOOD) {
+        UA_free(item);
+        return NULL;
+    }
+    TAILQ_INSERT_TAIL(list, item, keyListEntry);
+    return item;
+}
+
+static UA_PubSubKeyListItem *
+findTemporaryKey(keyListItems *list, UA_UInt32 keyId) {
+    UA_PubSubKeyListItem *item;
+    TAILQ_FOREACH(item, list, keyListEntry) {
+        if(item->keyID == keyId)
+            return item;
+    }
+    return NULL;
+}
+
+UA_StatusCode
+UA_PubSubKeyStorage_installKeyBatch(UA_PubSubKeyStorage *ks,
+                                    UA_UInt32 currentKeyId,
+                                    const UA_ByteString *currentKey,
+                                    size_t futureKeysSize,
+                                    const UA_ByteString *futureKeys) {
+    if(!ks || !currentKey || (futureKeysSize > 0 && !futureKeys))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(!ks->policy || ks->policy->keyMaterialLength == 0)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+
+    /* Validate the complete batch against the policy's key length before
+     * allocating or changing stored keys. */
+    const size_t expectedLen = ks->policy->keyMaterialLength;
+    if(currentKey->length != expectedLen || !currentKey->data)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    for(size_t i = 0; i < futureKeysSize; i++) {
+        if(futureKeys[i].length != expectedLen || !futureKeys[i].data)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    }
+
+    /* Build an owned replacement list so allocation failures leave the live
+     * key storage unchanged. */
+    keyListItems replacement;
+    TAILQ_INIT(&replacement);
+    UA_PubSubKeyListItem *item;
+    TAILQ_FOREACH(item, &ks->keyList, keyListEntry) {
+        if(!pushTemporaryKey(&replacement, &item->key, item->keyID))
+            goto oom;
+    }
+
+    /* Retain existing history when the current token is already known.
+     * Otherwise start a new history from the supplied current key. */
+    UA_PubSubKeyListItem *newCurrent =
+        findTemporaryKey(&replacement, currentKeyId);
+    if(!newCurrent) {
+        clearTemporaryKeyList(&replacement);
+        newCurrent = pushTemporaryKey(&replacement, currentKey, currentKeyId);
+        if(!newCurrent)
+            goto oom;
+    }
+
+    /* Append missing future keys with consecutive token ids, skipping zero
+     * when the id wraps. */
+    UA_UInt32 keyId = currentKeyId;
+    for(size_t i = 0; i < futureKeysSize; i++) {
+        if(++keyId == 0)
+            keyId = 1;
+        if(!findTemporaryKey(&replacement, keyId) &&
+           !pushTemporaryKey(&replacement, &futureKeys[i], keyId))
+            goto oom;
+    }
+
+    /* Replace the live list only after every key has been copied, and select
+     * the requested current token. */
+    UA_PubSubKeyStorage_clearKeyList(ks);
+    while((item = TAILQ_FIRST(&replacement))) {
+        TAILQ_REMOVE(&replacement, item, keyListEntry);
+        TAILQ_INSERT_TAIL(&ks->keyList, item, keyListEntry);
+        ks->keyListSize++;
+        if(item->keyID == currentKeyId)
+            ks->currentItem = item;
+    }
+    return UA_STATUSCODE_GOOD;
+
+oom:
+    clearTemporaryKeyList(&replacement);
+    return UA_STATUSCODE_BADOUTOFMEMORY;
+}
+
+UA_StatusCode
 UA_PubSubKeyStorage_addSecurityKeys(UA_PubSubKeyStorage *ks, size_t keysSize,
-                                    UA_ByteString *keys, UA_UInt32 currentKeyId) {
+                                     UA_ByteString *keys, UA_UInt32 currentKeyId) {
+    if(!ks || (keysSize > 0 && !keys))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    if(!ks->policy || ks->policy->keyMaterialLength == 0)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    size_t expectedLen = ks->policy->keyMaterialLength;
+    for(size_t i = 0; i < keysSize; ++i) {
+        if(keys[i].length != expectedLen || !keys[i].data)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    }
+
     for(size_t i = 0; i < keysSize; ++i) {
         currentKeyId++; /* Increase the keyId */
         if(currentKeyId == 0)
@@ -165,14 +449,14 @@ UA_PubSubKeyStorage_addKeyRolloverCallback(UA_PubSubManager *psm,
     if(!psm || !ks || !callback || timeToNextMs <= 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    UA_EventLoop *el = psm->sc.server->config.eventLoop;
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
 
     if(*callbackID != 0)
         el->removeTimer(el, *callbackID);
 
-    return el->addTimer(el, (UA_Callback)callback, psm, ks,
+    return el->addTimer(el, callback, psm, ks,
                         timeToNextMs, NULL, UA_TIMERPOLICY_ONCE, callbackID);
 
 }
@@ -182,36 +466,37 @@ splitCurrentKeyMaterial(UA_PubSubKeyStorage *ks, UA_ByteString *signingKey,
                         UA_ByteString *encryptingKey, UA_ByteString *keyNonce) {
     if(!ks)
         return UA_STATUSCODE_BADNOTFOUND;
-
     if(!ks->policy)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    /* Guard against a NULL currentItem (can happen after clearKeyList). */
+    if(!ks->currentItem)
         return UA_STATUSCODE_BADINTERNALERROR;
 
     UA_PubSubSecurityPolicy *policy = ks->policy;
-
     UA_ByteString key = ks->currentItem->key;
 
-    /*Check the main key length is the same according to policy*/
-    if(key.length != policy->symmetricModule.secureChannelNonceLength)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    /* Get key length according to policy */
+    size_t signingkeyLength = policy->getSignatureKeyLength(policy, NULL);
+    size_t encryptkeyLength = policy->getEncryptionKeyLength(policy, NULL);
 
-    /*Get Key Length according to policy*/
-    size_t signingkeyLength =
-        policy->symmetricModule.cryptoModule.signatureAlgorithm.getLocalKeyLength(NULL);
-    size_t encryptkeyLength =
-        policy->symmetricModule.cryptoModule.encryptionAlgorithm.getLocalKeyLength(NULL);
-    /*Rest of the part is the keyNonce*/
+    /* The full key material must be large enough to hold signing + encrypting
+     * + nonce parts. Without this check, keyNonceLength below underflows
+     * (size_t) when key.length is smaller than signingkeyLength + encryptkeyLength,
+     * and keyNonce->data points past the buffer -> OOB read. */
+    if(key.length != policy->keyMaterialLength ||
+       key.length < signingkeyLength + encryptkeyLength)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+
+    /* Rest of the part is the keyNonce */
     size_t keyNonceLength = key.length - signingkeyLength - encryptkeyLength;
 
-    /*DivideKeys in origin ByteString*/
+    /* DivideKeys in origin ByteString */
     signingKey->data = key.data;
     signingKey->length = signingkeyLength;
-
     encryptingKey->data = key.data + signingkeyLength;
     encryptingKey->length = encryptkeyLength;
-
     keyNonce->data = key.data + signingkeyLength + encryptkeyLength;
     keyNonce->length = keyNonceLength;
-
     return UA_STATUSCODE_GOOD;
 }
 
@@ -219,7 +504,7 @@ static UA_StatusCode
 setPubSubGroupEncryptingKey(UA_PubSubManager *psm, UA_NodeId PubSubGroupId,
                             UA_UInt32 securityTokenId, UA_ByteString signingKey,
                             UA_ByteString encryptingKey, UA_ByteString keyNonce) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, PubSubGroupId);
     if(wg)
         return UA_WriterGroup_setEncryptionKeys(psm, wg, securityTokenId, signingKey,
@@ -240,12 +525,12 @@ setPubSubGroupEncryptingKeyForMatchingSecurityGroupId(UA_PubSubManager *psm,
                                                       UA_ByteString signingKey,
                                                       UA_ByteString encryptingKey,
                                                       UA_ByteString keyNonce) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
     /* Key storage is the same for all reader / writer groups, channel context isn't
      * => Update channelcontext in all Writergroups / ReaderGroups which have the same
      * securityGroupId*/
-    UA_StatusCode retval = UA_STATUSCODE_BAD;
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
         /* For each writerGroup in server with matching SecurityGroupId */
@@ -277,7 +562,7 @@ UA_StatusCode
 UA_PubSubKeyStorage_activateKeyToChannelContext(UA_PubSubManager *psm,
                                                 UA_NodeId pubSubGroupId,
                                                 UA_String securityGroupId) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     if(securityGroupId.data == NULL)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
@@ -286,7 +571,7 @@ UA_PubSubKeyStorage_activateKeyToChannelContext(UA_PubSubManager *psm,
     if(!ks)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    if(!ks->policy && !(ks->keyListSize > 0))
+    if(!ks->policy || !ks->currentItem || ks->keyListSize == 0)
         return UA_STATUSCODE_BADINTERNALERROR;
 
     UA_UInt32 securityTokenId = ks->currentItem->keyID;
@@ -316,29 +601,38 @@ UA_PubSubKeyStorage_activateKeyToChannelContext(UA_PubSubManager *psm,
 }
 
 static void
-nextGetSecuritykeysCallback(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks) {
-    UA_StatusCode retval = UA_STATUSCODE_BAD;
+nextGetSecuritykeysCallback(void *application /* UA_PubSubManager */,
+                            void *context /* UA_PubSubKeyStorage */) {
+    UA_PubSubManager *psm = (UA_PubSubManager*)application;
+    UA_PubSubKeyStorage *ks = (UA_PubSubKeyStorage*)context;
+    lockServer(psm->drv.server);
     if(!ks) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_SERVER,
                      "GetSecurityKeysCall Failed with error: KeyStorage does not exist "
                      "in the server");
+        unlockServer(psm->drv.server);
         return;
     }
-    retval = getSecurityKeysAndStoreFetchedKeys(psm, ks);
+    ks->refetchCallbackId = 0;
+    UA_StatusCode retval = getSecurityKeysAndStoreFetchedKeys(psm, ks);
     if(retval != UA_STATUSCODE_GOOD)
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_SERVER,
                      "GetSecurityKeysCall Failed with error: %s ",
                      UA_StatusCode_name(retval));
+    unlockServer(psm->drv.server);
 }
 
 void
-UA_PubSubKeyStorage_keyRolloverCallback(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks) {
+UA_PubSubKeyStorage_keyRolloverCallback(void *application /* UA_PubSubManager */,
+                                        void *context /* UA_PubSubKeyStorage */) {
+    UA_PubSubManager *psm = (UA_PubSubManager*)application;
+    UA_PubSubKeyStorage *ks = (UA_PubSubKeyStorage*)context;
     /* Callbacks from the EventLoop are initially unlocked */
-    lockServer(psm->sc.server);
+    lockServer(psm->drv.server);
 
     UA_StatusCode retval =
         UA_PubSubKeyStorage_addKeyRolloverCallback(psm, ks,
-                                                   (UA_Callback)UA_PubSubKeyStorage_keyRolloverCallback,
+                                                   UA_PubSubKeyStorage_keyRolloverCallback,
                                                    ks->keyLifeTime, &ks->callBackId);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_SERVER,
@@ -346,9 +640,9 @@ UA_PubSubKeyStorage_keyRolloverCallback(UA_PubSubManager *psm, UA_PubSubKeyStora
                      ks->securityGroupID, UA_StatusCode_name(retval));
     }
 
-    if(ks->currentItem != TAILQ_LAST(&ks->keyList, keyListItems)) {
+    if(ks->currentItem &&
+       ks->currentItem != TAILQ_LAST(&ks->keyList, keyListItems)) {
         ks->currentItem = TAILQ_NEXT(ks->currentItem, keyListEntry);
-        ks->currentTokenId = ks->currentItem->keyID;
         retval = UA_PubSubKeyStorage_activateKeyToChannelContext(psm, UA_NODEID_NULL,
                                                                  ks->securityGroupID);
         if(retval != UA_STATUSCODE_GOOD) {
@@ -356,42 +650,29 @@ UA_PubSubKeyStorage_keyRolloverCallback(UA_PubSubManager *psm, UA_PubSubKeyStora
                          "Failed to update keys for security group id '%S'. Reason: '%s'.",
                          ks->securityGroupID, UA_StatusCode_name(retval));
         }
-    } else if(ks->sksConfig.endpointUrl && ks->sksConfig.reqId == 0) {
+    } else if(!UA_String_isEmpty(&ks->sksConfig.endpointUrl) &&
+              !ks->sksConfig.requestActive && ks->refetchCallbackId == 0) {
         /* Publishers using a central SKS shall call GetSecurityKeys at a period
          * of half the KeyLifetime */
         UA_Duration msTimeToNextGetSecurityKeys = ks->keyLifeTime / 2;
-        UA_EventLoop *el = psm->sc.server->config.eventLoop;
-        retval = el->addTimer(el, (UA_Callback)nextGetSecuritykeysCallback, psm,
+        UA_EventLoop *el = psm->drv.server->config.eventLoop;
+        retval = el->addTimer(el, nextGetSecuritykeysCallback, psm,
                               ks, msTimeToNextGetSecurityKeys, NULL,
-                              UA_TIMERPOLICY_ONCE, NULL);
+                              UA_TIMERPOLICY_ONCE, &ks->refetchCallbackId);
     }
 
-    unlockServer(psm->sc.server);
+    unlockServer(psm->drv.server);
 }
 
 void
 UA_PubSubKeyStorage_detachKeyStorage(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+    if(ks->referenceCount == 0)
+        return;
     ks->referenceCount--;
-    if(ks->referenceCount == 0) {
-        LIST_REMOVE(ks, keyStorageList);
+    if(ks->referenceCount == 0)
         UA_PubSubKeyStorage_delete(psm, ks);
-    }
 }
-
-/**
- * @brief It holds the information required in the async callback to
- * GetSecurityKeys method Call.
- */
-typedef struct {
-    UA_PubSubManager *psm;
-    UA_PubSubKeyStorage *ks;
-    UA_UInt32 startingTokenId;
-    UA_UInt32 requestedKeyCount;
-    UA_DelayedCallback dc;
-} sksClientContext;
-
-static void sksClientCleanupCb(void *client, void *context);
 
 static void
 addDelayedSksClientCleanupCb(UA_Client *client, sksClientContext *context) {
@@ -421,17 +702,22 @@ sksClientCleanupCb(void *client, void *context) {
     }
 
     if(sksClient->channel.state == UA_SECURECHANNELSTATE_CLOSED) {
-        /* We cannot make deep copy of the following pointers because these have
-         * internal structures, therefore we do not free them here. These will
-         * be freed in UA_PubSubKeyStorage_delete. */
-        sksClient->config.securityPolicies = NULL;
-        sksClient->config.securityPoliciesSize = 0;
-        sksClient->config.authSecurityPolicies = NULL;
-        sksClient->config.authSecurityPoliciesSize = 0;
-        sksClient->config.certificateVerification.context = NULL;
-        sksClient->config.logging = NULL;
-        sksClient->config.clientContext = NULL;
+        prepareSksClientForDelete(sksClient);
         UA_Client_delete(sksClient);
+
+        /* No client callback can access the key storage after the client has
+         * been deleted. Release the asynchronous ownership and honor a
+         * deletion that was requested during connect or the service call. */
+        UA_PubSubManager *psm = ctx->psm;
+        UA_PubSubKeyStorage *ks = ctx->ks;
+        lockServer(psm->drv.server);
+        ks->sksConfig.client = NULL;
+        ks->sksConfig.clientContext = NULL;
+        ks->sksConfig.reqId = 0;
+        ks->sksConfig.requestActive = false;
+        if(ks->pendingDelete)
+            UA_PubSubKeyStorage_deleteNow(psm, ks);
+        unlockServer(psm->drv.server);
         UA_free(context);
     } else {
         sksClient->config.eventLoop->
@@ -441,16 +727,61 @@ sksClientCleanupCb(void *client, void *context) {
 
 static void
 storeFetchedKeys(UA_Client *client, void *userdata, UA_UInt32 requestId,
+                 UA_CallResponse *response);
+
+UA_StatusCode
+UA_PubSubKeyStorage_validateGetSecurityKeysResponse(
+    const UA_CallResponse *response) {
+    if(!response || response->resultsSize == 0 || !response->results)
+        return UA_STATUSCODE_BADDECODINGERROR;
+
+    const UA_CallMethodResult *result = &response->results[0];
+    if(result->statusCode != UA_STATUSCODE_GOOD)
+        return result->statusCode;
+    if(result->outputArgumentsSize < 5 || !result->outputArguments)
+        return UA_STATUSCODE_BADDECODINGERROR;
+
+    /* Require a policy URI, token id, nonempty key array and two durations
+     * before the response values are consumed. */
+    const UA_Variant *args = result->outputArguments;
+    if(!UA_Variant_hasScalarType(&args[0], &UA_TYPES[UA_TYPES_STRING]) ||
+       (!UA_Variant_hasScalarType(&args[1], &UA_TYPES[UA_TYPES_UINT32]) &&
+        !UA_Variant_hasScalarType(&args[1], &UA_TYPES[UA_TYPES_INTEGERID])) ||
+       !UA_Variant_hasArrayType(&args[2], &UA_TYPES[UA_TYPES_BYTESTRING]) ||
+       args[2].arrayLength < 1 ||
+       (!UA_Variant_hasScalarType(&args[3], &UA_TYPES[UA_TYPES_DURATION]) &&
+        !UA_Variant_hasScalarType(&args[3], &UA_TYPES[UA_TYPES_DOUBLE])) ||
+       (!UA_Variant_hasScalarType(&args[4], &UA_TYPES[UA_TYPES_DURATION]) &&
+        !UA_Variant_hasScalarType(&args[4], &UA_TYPES[UA_TYPES_DOUBLE])))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+storeFetchedKeys(UA_Client *client, void *userdata, UA_UInt32 requestId,
                  UA_CallResponse *response) {
     sksClientContext *ctx = (sksClientContext *)userdata;
+    if(ctx->deletingSynchronously)
+        return;
     UA_PubSubKeyStorage *ks = ctx->ks;
     UA_PubSubManager *psm = ctx->psm;
-    UA_StatusCode retval = response->responseHeader.serviceResult;
+    UA_StatusCode retval = response ? response->responseHeader.serviceResult :
+                                      UA_STATUSCODE_BADDECODINGERROR;
 
-    lockServer(psm->sc.server);
-    /* check if the call to getSecurityKeys was a success */
-    if(response->resultsSize != 0)
-        retval = response->results->statusCode;
+    lockServer(psm->drv.server);
+
+    /* A deletion request cancels result processing. Final key-storage cleanup
+     * happens only after the client is closed, in sksClientCleanupCb. */
+    if(ks->pendingDelete) {
+        ks->sksConfig.reqId = 0;
+        UA_Client_disconnectAsync(client);
+        addDelayedSksClientCleanupCb(client, ctx);
+        unlockServer(psm->drv.server);
+        return;
+    }
+
+    /* Check the service result before inspecting method output. */
     if(retval != UA_STATUSCODE_GOOD) {
          UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_SERVER,
                      "SKS Client: Failed to call GetSecurityKeys on SKS server with error: %s ",
@@ -458,11 +789,18 @@ storeFetchedKeys(UA_Client *client, void *userdata, UA_UInt32 requestId,
         goto cleanup;
     }
 
+    retval = UA_PubSubKeyStorage_validateGetSecurityKeysResponse(response);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_SERVER,
+                     "SKS Client: GetSecurityKeys returned malformed output arguments");
+        goto cleanup;
+    }
+
     UA_String *securityPolicyUri = (UA_String *)response->results->outputArguments[0].data;
     UA_UInt32 firstTokenId = *(UA_UInt32 *)response->results->outputArguments[1].data;
     UA_ByteString *keys = (UA_ByteString *)response->results->outputArguments[2].data;
-    UA_ByteString *currentKey = &keys[0];
     UA_UInt32 currentKeyCount = 1;
+    UA_ByteString *currentKey = &keys[0];
     UA_ByteString *futureKeys = &keys[currentKeyCount];
     size_t futureKeySize = response->results->outputArguments[2].arrayLength - currentKeyCount;
     UA_Duration msKeyLifeTime = *(UA_Duration *)response->results->outputArguments[4].data;
@@ -472,26 +810,17 @@ storeFetchedKeys(UA_Client *client, void *userdata, UA_UInt32 requestId,
         goto cleanup;
     }
 
-    UA_PubSubKeyListItem *current = UA_PubSubKeyStorage_getKeyByKeyId(ks, firstTokenId);
-    if(!current) {
-        UA_PubSubKeyStorage_clearKeyList(ks);
-        retval |= (UA_PubSubKeyStorage_push(ks, currentKey, firstTokenId)) ?
-            UA_STATUSCODE_GOOD : UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-    UA_PubSubKeyStorage_setCurrentKey(ks, firstTokenId);
-    retval |= UA_PubSubKeyStorage_addSecurityKeys(ks, futureKeySize, futureKeys, firstTokenId);
-    ks->keyLifeTime = msKeyLifeTime;
+    retval = UA_PubSubKeyStorage_installKeyBatch(
+        ks, firstTokenId, currentKey, futureKeySize, futureKeys);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
+    ks->keyLifeTime = msKeyLifeTime;
 
-    /* After a new batch of keys is fetched from SKS server, the key storage is
-     * updated with new keys and new keylifetime. Also the remaining time for
-     * current keyRollover is also returned. When setting a new keyRollover
-     * callback, the previous callback must be removed so that the keyRollover
-     * does not happen twice */
+    /* Replace the rollover timer with the remaining lifetime reported by SKS,
+     * so only one callback advances the current key. */
     if(ks->callBackId != 0) {
-        psm->sc.server->config.eventLoop->removeTimer(psm->sc.server->config.eventLoop,
-                                                      ks->callBackId);
+        psm->drv.server->config.eventLoop->removeTimer(psm->drv.server->config.eventLoop,
+                                                       ks->callBackId);
         ks->callBackId = 0;
     }
 
@@ -500,7 +829,7 @@ storeFetchedKeys(UA_Client *client, void *userdata, UA_UInt32 requestId,
     if(!(msTimeToNextKey > 0))
         msTimeToNextKey = ks->keyLifeTime;
     retval = UA_PubSubKeyStorage_addKeyRolloverCallback(
-        psm, ks, (UA_Callback)UA_PubSubKeyStorage_keyRolloverCallback,
+        psm, ks, UA_PubSubKeyStorage_keyRolloverCallback,
         msTimeToNextKey, &ks->callBackId);
 
 cleanup:
@@ -512,12 +841,12 @@ cleanup:
 
     /* Call user callback to notify about the status */
     if(ks->sksConfig.userNotifyCallback)
-        ks->sksConfig.userNotifyCallback(psm->sc.server, retval, ks->sksConfig.context);
+        ks->sksConfig.userNotifyCallback(psm->drv.server, retval, ks->sksConfig.context);
     ks->sksConfig.reqId = 0;
     UA_Client_disconnectAsync(client);
     addDelayedSksClientCleanupCb(client, ctx);
 
-    unlockServer(psm->sc.server);
+    unlockServer(psm->drv.server);
 }
 
 static UA_StatusCode
@@ -525,6 +854,8 @@ callGetSecurityKeysMethod(UA_Client *client) {
 
     sksClientContext *ctx = (sksClientContext *)client->config.clientContext;
 
+    /* Request keys for this security group, starting at the selected token.
+     * The response callback installs the batch and schedules its rollover. */
     UA_Variant inputArguments[3];
     UA_Variant_setScalar(&inputArguments[0], &ctx->ks->securityGroupID,
                          &UA_TYPES[UA_TYPES_STRING]);
@@ -546,6 +877,16 @@ callGetSecurityKeysMethod(UA_Client *client) {
 static void
 onConnect(UA_Client *client, UA_SecureChannelState channelState,
           UA_SessionState sessionState, UA_StatusCode connectStatus) {
+    sksClientContext *ctx = (sksClientContext *)client->config.clientContext;
+    UA_PubSubKeyStorage *ks = ctx->ks;
+    if(ks->pendingDelete) {
+        UA_Client_disconnectAsync(client);
+        addDelayedSksClientCleanupCb(client, ctx);
+        return;
+    }
+
+    /* Send the key request once the session is activated. Connection or
+     * request failures notify the application and schedule client cleanup. */
     UA_Boolean triggerSKSCleanup = false;
     if(connectStatus != UA_STATUSCODE_GOOD &&
        connectStatus != UA_STATUSCODE_BADNOTCONNECTED &&
@@ -567,10 +908,8 @@ onConnect(UA_Client *client, UA_SecureChannelState channelState,
     }
     if(triggerSKSCleanup) {
         /* call user callback to notify about the status */
-        sksClientContext *ctx = (sksClientContext *)client->config.clientContext;
-        UA_PubSubKeyStorage *ks = ctx->ks;
         if(ks->sksConfig.userNotifyCallback)
-            ks->sksConfig.userNotifyCallback(ctx->psm->sc.server, connectStatus,
+            ks->sksConfig.userNotifyCallback(ctx->psm->drv.server, connectStatus,
                                              ks->sksConfig.context);
         UA_Client_disconnectAsync(client);
         addDelayedSksClientCleanupCb(client, ctx);
@@ -586,11 +925,12 @@ setServerEventloopOnSksClient(UA_ClientConfig *cc, UA_EventLoop *externalEventlo
 
 UA_StatusCode
 getSecurityKeysAndStoreFetchedKeys(UA_PubSubManager *psm, UA_PubSubKeyStorage *ks) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     UA_StatusCode retval = UA_STATUSCODE_BAD;
     UA_UInt32 startingTokenId = UA_REQ_CURRENT_TOKEN;
     UA_UInt32 requestKeyCount = UA_UINT32_MAX;
 
-    if(ks->sksConfig.reqId != 0) {
+    if(ks->sksConfig.requestActive) {
         UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB,
                     "SKS Client: SKS Pull request in process ");
         return UA_STATUSCODE_GOOD;
@@ -604,23 +944,50 @@ getSecurityKeysAndStoreFetchedKeys(UA_PubSubManager *psm, UA_PubSubKeyStorage *k
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    setServerEventloopOnSksClient(&cc, psm->sc.server->config.eventLoop);
+    setServerEventloopOnSksClient(&cc, psm->drv.server->config.eventLoop);
 
     /* this is cleanedup in sksClientCleanupCb */
     sksClientContext *ctx   = (sksClientContext *)UA_calloc(1, sizeof(sksClientContext));
-    if(!ctx)
-         return UA_STATUSCODE_BADOUTOFMEMORY;
+    if(!ctx) {
+        detachSksClientConfigPlugins(&cc);
+        UA_ClientConfig_clear(&cc);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     ctx->ks = ks;
     ctx->psm = psm;
     ctx->startingTokenId = startingTokenId;
     ctx->requestedKeyCount = requestKeyCount;
     cc.clientContext = ctx;
+    /* Install the callback before creating/connecting the client. A fast
+     * asynchronous connection must never complete while the callback is still
+     * unset, otherwise the request remains permanently active. */
+    cc.stateCallback = onConnect;
 
     UA_Client *client = UA_Client_newWithConfig(&cc);
-    if(!client)
-        return retval;
+    if(!client) {
+        UA_free(ctx);
+        detachSksClientConfigPlugins(&cc);
+        UA_ClientConfig_clear(&cc);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+
+    /* Set before connectAsync: the connect callback already owns ks even
+     * though no service request id has been assigned yet. */
+    ks->sksConfig.client = client;
+    ks->sksConfig.clientContext = ctx;
+    ks->sksConfig.requestActive = true;
     /* connect to sks server */
-    retval = UA_Client_connectAsync(client, ks->sksConfig.endpointUrl);
+    char *endpointUrl = (char*)UA_malloc(ks->sksConfig.endpointUrl.length + 1u);
+    if(!endpointUrl) {
+        client->channel.state = UA_SECURECHANNELSTATE_CLOSED;
+        addDelayedSksClientCleanupCb(client, ctx);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    memcpy(endpointUrl, ks->sksConfig.endpointUrl.data,
+           ks->sksConfig.endpointUrl.length);
+    endpointUrl[ks->sksConfig.endpointUrl.length] = 0;
+    retval = UA_Client_connectAsync(client, endpointUrl);
+    UA_free(endpointUrl);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                      "Failed to connect SKS server with error: %s ",
@@ -634,9 +1001,6 @@ getSecurityKeysAndStoreFetchedKeys(UA_PubSubManager *psm, UA_PubSubKeyStorage *k
         addDelayedSksClientCleanupCb(client, ctx);
         return retval;
     }
-
-    /* add user specified callback, if the client is properly configured. */
-    client->config.stateCallback = onConnect;
 
     return retval;
 }
@@ -656,23 +1020,44 @@ UA_Server_setSksClient(UA_Server *server, UA_String securityGroupId,
         unlockServer(server);
         return retval;
     }
+    if(ks->sksConfig.requestActive) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADWOULDBLOCK;
+    }
 
-    UA_ClientConfig_copy(clientConfig, &ks->sksConfig.clientConfig);
-    /*Clear the content of original config, so that no body can access the original config */
-    clientConfig->authSecurityPolicies = NULL;
-    clientConfig->certificateVerification.context = NULL;
+    UA_ClientConfig newConfig;
+    memset(&newConfig, 0, sizeof(newConfig));
+    retval = UA_ClientConfig_copy(clientConfig, &newConfig);
+    if(retval != UA_STATUSCODE_GOOD) {
+        unlockServer(server);
+        return retval;
+    }
+    UA_String newEndpointUrl = UA_STRING_ALLOC(endpointUrl);
+    if(strlen(endpointUrl) > 0 && !newEndpointUrl.data) {
+        detachSksClientConfigPlugins(&newConfig);
+        newConfig.eventLoop = NULL;
+        UA_ClientConfig_clear(&newConfig);
+        unlockServer(server);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+
+    UA_ClientConfig_clear(&ks->sksConfig.clientConfig);
+    UA_String_clear(&ks->sksConfig.endpointUrl);
+    ks->sksConfig.clientConfig = newConfig;
+    ks->sksConfig.endpointUrl = newEndpointUrl;
+    /* Transfer the borrowed plugins to the key storage. */
+    detachSksClientConfigPlugins(clientConfig);
     clientConfig->eventLoop = NULL;
-    clientConfig->logging = NULL;
-    clientConfig->securityPolicies = NULL;
     UA_ClientConfig_clear(clientConfig);
 
-    ks->sksConfig.endpointUrl = endpointUrl;
     ks->sksConfig.userNotifyCallback = callback;
     ks->sksConfig.context = context;
-    /* if keys are not previously fetched, then first call GetSecurityKeys*/
+
+    /* Fetch the initial key batch when storage has no keys. */
     if(ks->keyListSize == 0) {
         retval = getSecurityKeysAndStoreFetchedKeys(psm, ks);
-    }
+    } else
+        retval = UA_STATUSCODE_GOOD;
     unlockServer(server);
     return retval;
 }

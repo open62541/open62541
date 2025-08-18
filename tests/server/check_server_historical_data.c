@@ -30,7 +30,7 @@
 
 static UA_Server *server;
 static UA_HistoryDataGathering *gathering;
-static UA_Boolean running;
+static UA_atomic(uintptr_t) running;
 static THREAD_HANDLE server_thread;
 
 static UA_Client *client;
@@ -40,15 +40,50 @@ static UA_NodeId outNodeId;
 
 static UA_DateTime *testDataSorted;
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static UA_Boolean failHistoryDataAllocation;
+static UA_Boolean failHistoryUpdateResultsAllocation;
+static UA_Boolean historyReadBackendCalled;
+
+static void *
+historyDataTestCalloc(size_t nelem, size_t elsize) {
+    if(failHistoryDataAllocation && nelem == 1 &&
+       elsize == UA_TYPES[UA_TYPES_HISTORYDATA].memSize) {
+        failHistoryDataAllocation = false;
+        return NULL;
+    }
+    if(failHistoryUpdateResultsAllocation && nelem == 1 &&
+       elsize == UA_TYPES[UA_TYPES_STATUSCODE].memSize) {
+        failHistoryUpdateResultsAllocation = false;
+        return NULL;
+    }
+    return calloc(nelem, elsize);
+}
+
+static void
+historyReadTestBackend(UA_Server *server, void *hdbContext,
+                       const UA_NodeId *sessionId, void *sessionContext,
+                       const UA_RequestHeader *requestHeader,
+                       const UA_ReadRawModifiedDetails *historyReadDetails,
+                       UA_TimestampsToReturn timestampsToReturn,
+                       UA_Boolean releaseContinuationPoints,
+                       size_t nodesToReadSize,
+                       const UA_HistoryReadValueId *nodesToRead,
+                       UA_HistoryReadResponse *response,
+                       UA_HistoryData * const * const historyData) {
+    historyReadBackendCalled = true;
+}
+#endif
+
 THREAD_CALLBACK(serverloop) {
-    while(running) {
+    while(UA_atomic_load(&running)) {
         UA_Server_run_iterate(server, false);
     }
     return 0;
 }
 
 static void setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
 
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
@@ -74,7 +109,9 @@ static void setup(void) {
     attr.description = UA_LOCALIZEDTEXT("en-US","the answer");
     attr.displayName = UA_LOCALIZEDTEXT("en-US","the answer");
     attr.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
-    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_HISTORYREAD | UA_ACCESSLEVELMASK_HISTORYWRITE;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
+        UA_ACCESSLEVELMASK_HISTORYREAD | UA_ACCESSLEVELMASK_HISTORYWRITE |
+        UA_ACCESSLEVELMASK_STATUSWRITE | UA_ACCESSLEVELMASK_TIMESTAMPWRITE;
     attr.historizing = true;
 
     /* Add the variable node to the information model */
@@ -109,7 +146,7 @@ teardown(void) {
     /* cleanup */
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_NodeId_clear(&parentNodeId);
     UA_NodeId_clear(&parentReferenceNodeId);
@@ -232,9 +269,10 @@ fillHistoricalDataBackend(UA_HistoryDataBackend backend) {
 }
 
 static void
-requestHistory(UA_DateTime start, UA_DateTime end, UA_HistoryReadResponse * response,
-               UA_UInt32 numValuesPerNode, UA_Boolean returnBounds,
-               UA_ByteString *continuationPoint) {
+requestHistoryRange(UA_DateTime start, UA_DateTime end,
+                    UA_HistoryReadResponse * response,
+                    UA_UInt32 numValuesPerNode, UA_Boolean returnBounds,
+                    UA_ByteString *continuationPoint, const char *indexRange) {
     UA_ReadRawModifiedDetails *details = UA_ReadRawModifiedDetails_new();
     details->startTime = start;
     details->endTime = end;
@@ -246,6 +284,8 @@ requestHistory(UA_DateTime start, UA_DateTime end, UA_HistoryReadResponse * resp
     UA_NodeId_copy(&outNodeId, &valueId->nodeId);
     if (continuationPoint)
         UA_ByteString_copy(continuationPoint, &valueId->continuationPoint);
+    if (indexRange)
+        valueId->indexRange = UA_STRING_ALLOC(indexRange);
 
     UA_HistoryReadRequest request;
     UA_HistoryReadRequest_init(&request);
@@ -262,6 +302,14 @@ requestHistory(UA_DateTime start, UA_DateTime end, UA_HistoryReadResponse * resp
     Service_HistoryRead(server, &server->adminSession, &request, response);
     unlockServer(server);
     UA_HistoryReadRequest_clear(&request);
+}
+
+static void
+requestHistory(UA_DateTime start, UA_DateTime end, UA_HistoryReadResponse * response,
+               UA_UInt32 numValuesPerNode, UA_Boolean returnBounds,
+               UA_ByteString *continuationPoint) {
+    requestHistoryRange(start, end, response, numValuesPerNode, returnBounds,
+                        continuationPoint, NULL);
 }
 
 static UA_UInt32
@@ -377,13 +425,13 @@ testHistoricalDataBackend(size_t maxResponseSize) {
                 for (size_t l = 0; l < resultSize; ++l) {
                     /* See OPC UA Part 11, Version 1.03, Page 5-6, Table 1, Mark a for details.*/
                     if (current->result[l + reseivedValues] == TIMESTAMP_LAST && current->end == TIMESTAMP_UNSPECIFIED) {
-                        // This test will work on not continous read, only
+                        // This test will work on not continuous read, only
                         if (reseivedValues == 0 && !(l > 0 && result[l].sourceTimestamp == result[l-1].sourceTimestamp + UA_DATETIME_SEC))
                             readOk = false;
                     }
                     /* See OPC UA Part 11, Version 1.03, Page 5-6, Table 1, Mark b for details.*/
                     if (current->result[l + reseivedValues] == TIMESTAMP_FIRST && current->start == TIMESTAMP_UNSPECIFIED) {
-                        // This test will work on not continous read, only
+                        // This test will work on not continuous read, only
                         if (reseivedValues == 0 && !(l > 0 && result[l].sourceTimestamp == result[l-1].sourceTimestamp - UA_DATETIME_SEC))
                             readOk = false;
                     }
@@ -560,6 +608,31 @@ testResult(UA_DateTime *resultData, UA_HistoryData * historyData) {
     UA_HistoryReadResponse_clear(&localResponse);
 }
 
+START_TEST(Server_HistorizingUpdateEmptyRequest)
+{
+    /* Part 4: a HistoryUpdate with no details yields Bad_NothingToDo.
+     * UA_Array_new(0) returns the non-NULL empty-array sentinel, so the
+     * missing guard used to answer Good with an empty result list. */
+    UA_HistoryUpdateRequest request;
+    UA_HistoryUpdateRequest_init(&request);
+    request.historyUpdateDetailsSize = 0;
+    request.historyUpdateDetails = NULL;
+
+    UA_HistoryUpdateResponse response;
+    UA_HistoryUpdateResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_HistoryUpdate(server, &server->adminSession,
+                                          &request, &response);
+    unlockServer(server);
+
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    ck_assert_uint_eq(response.resultsSize, 0);
+    UA_HistoryUpdateResponse_clear(&response);
+}
+END_TEST
+
 START_TEST(Server_HistorizingUpdateDelete)
 {
     UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 1);
@@ -582,6 +655,113 @@ START_TEST(Server_HistorizingUpdateDelete)
     UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
 }
 END_TEST
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+START_TEST(Server_HistorizingReadHistoryDataOutOfMemory) {
+    UA_ReadRawModifiedDetails details;
+    UA_ReadRawModifiedDetails_init(&details);
+
+    UA_HistoryReadValueId valueId;
+    UA_HistoryReadValueId_init(&valueId);
+    valueId.nodeId = outNodeId;
+
+    UA_HistoryReadRequest request;
+    UA_HistoryReadRequest_init(&request);
+    request.historyReadDetails.encoding = UA_EXTENSIONOBJECT_DECODED;
+    request.historyReadDetails.content.decoded.type =
+        &UA_TYPES[UA_TYPES_READRAWMODIFIEDDETAILS];
+    request.historyReadDetails.content.decoded.data = &details;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.nodesToReadSize = 1;
+    request.nodesToRead = &valueId;
+
+    UA_HistoryReadResponse response;
+    UA_HistoryReadResponse_init(&response);
+
+    lockServer(server);
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    void (*readRaw)(UA_Server*, void*, const UA_NodeId*, void*,
+                    const UA_RequestHeader*, const UA_ReadRawModifiedDetails*,
+                    UA_TimestampsToReturn, UA_Boolean, size_t,
+                    const UA_HistoryReadValueId*, UA_HistoryReadResponse*,
+                    UA_HistoryData * const * const) =
+        config->historyDatabase.readRaw;
+    void *(*callocFunc)(size_t, size_t) = UA_callocSingleton;
+    config->historyDatabase.readRaw = historyReadTestBackend;
+    UA_callocSingleton = historyDataTestCalloc;
+    failHistoryDataAllocation = true;
+    historyReadBackendCalled = false;
+    Service_HistoryRead(server, &server->adminSession, &request, &response);
+    UA_callocSingleton = callocFunc;
+    config->historyDatabase.readRaw = readRaw;
+    unlockServer(server);
+
+    ck_assert(!failHistoryDataAllocation);
+    ck_assert(!historyReadBackendCalled);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADOUTOFMEMORY);
+    UA_HistoryReadResponse_clear(&response);
+}
+END_TEST
+
+START_TEST(Server_HistorizingUpdateResultsOutOfMemory) {
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 1);
+    UA_HistorizingNodeIdSettings setting;
+    setting.historizingBackend = backend;
+    setting.maxHistoryDataResponseSize = 1000;
+    setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_USER;
+    UA_StatusCode ret = gathering->registerNodeId(server, gathering->context,
+                                                  &outNodeId, setting);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
+
+    UA_Int64 scalar = 1;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    UA_Variant_setScalar(&value.value, &scalar, &UA_TYPES[UA_TYPES_INT64]);
+    value.hasValue = true;
+    value.hasSourceTimestamp = true;
+    value.sourceTimestamp = 1;
+
+    UA_UpdateDataDetails details;
+    UA_UpdateDataDetails_init(&details);
+    details.nodeId = outNodeId;
+    details.performInsertReplace = UA_PERFORMUPDATETYPE_INSERT;
+    details.updateValuesSize = 1;
+    details.updateValues = &value;
+
+    UA_ExtensionObject updateDetails;
+    UA_ExtensionObject_init(&updateDetails);
+    updateDetails.encoding = UA_EXTENSIONOBJECT_DECODED;
+    updateDetails.content.decoded.type = &UA_TYPES[UA_TYPES_UPDATEDATADETAILS];
+    updateDetails.content.decoded.data = &details;
+    UA_HistoryUpdateRequest request;
+    UA_HistoryUpdateRequest_init(&request);
+    request.historyUpdateDetailsSize = 1;
+    request.historyUpdateDetails = &updateDetails;
+    UA_HistoryUpdateResponse response;
+    UA_HistoryUpdateResponse_init(&response);
+
+    lockServer(server);
+    void *(*callocFunc)(size_t, size_t) = UA_callocSingleton;
+    UA_callocSingleton = historyDataTestCalloc;
+    failHistoryUpdateResultsAllocation = true;
+    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    UA_callocSingleton = callocFunc;
+    unlockServer(server);
+
+    ck_assert(!failHistoryUpdateResultsAllocation);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode,
+                      UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(response.results[0].operationResultsSize, 0);
+    ck_assert(response.results[0].operationResults == NULL);
+
+    UA_HistoryUpdateResponse_clear(&response);
+    UA_HistoryDataBackend_Memory_clear(&backend);
+}
+END_TEST
+#endif
 
 START_TEST(Server_HistorizingUpdateInsert)
 {
@@ -762,6 +942,59 @@ START_TEST(Server_HistorizingStrategyUser) {
 }
 END_TEST
 
+/* A raw read with an IndexRange returns that range of each value. The parsed
+ * range must be freed afterwards (LeakSanitizer reports it otherwise). */
+START_TEST(Server_HistorizingReadIndexRange) {
+    UA_HistorizingNodeIdSettings setting;
+    setting.historizingBackend = UA_HistoryDataBackend_Memory(3, 100);
+    setting.maxHistoryDataResponseSize = 100;
+    setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_USER;
+    UA_StatusCode retval =
+        gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_EventLoop *el = UA_Client_getConfig(client)->eventLoop;
+    UA_DateTime start = el->dateTime_now(el);
+    UA_DateTime end = start + (3 * UA_DATETIME_SEC);
+    for(UA_UInt32 i = 0; i < 3; ++i) {
+        UA_UInt32 elements[2] = {i, 100 + i};
+        UA_DataValue value;
+        UA_DataValue_init(&value);
+        value.hasValue = true;
+        UA_Variant_setArrayCopy(&value.value, elements, 2,
+                                &UA_TYPES[UA_TYPES_UINT32]);
+        value.hasSourceTimestamp = true;
+        value.sourceTimestamp = start + (i * UA_DATETIME_SEC);
+        value.hasServerTimestamp = true;
+        value.serverTimestamp = value.sourceTimestamp;
+        retval = setting.historizingBackend.
+            serverSetHistoryData(server, setting.historizingBackend.context,
+                                 NULL, NULL, &outNodeId, UA_FALSE, &value);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+        UA_DataValue_clear(&value);
+    }
+
+    UA_HistoryReadResponse response;
+    UA_HistoryReadResponse_init(&response);
+    requestHistoryRange(start, end, &response, 0, false, NULL, "1");
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_HistoryData *data = (UA_HistoryData *)
+        response.results[0].historyData.content.decoded.data;
+    ck_assert_ptr_ne(data, NULL);
+    ck_assert_uint_eq(data->dataValuesSize, 3);
+    for(size_t j = 0; j < data->dataValuesSize; ++j) {
+        const UA_Variant *v = &data->dataValues[j].value;
+        ck_assert(v->type == &UA_TYPES[UA_TYPES_UINT32]);
+        ck_assert_uint_eq(v->arrayLength, 1);
+        ck_assert_uint_eq(*(UA_UInt32 *)v->data, 100 + j);
+    }
+    UA_HistoryReadResponse_clear(&response);
+    UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+}
+END_TEST
+
 START_TEST(Server_HistorizingStrategyPoll) {
     UA_EventLoop *el = UA_Client_getConfig(client)->eventLoop;
     UA_DateTime start = el->dateTime_now(el);
@@ -784,11 +1017,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     for(size_t k = 0; k < 10; ++k) {
-        running = false;
+        UA_atomic_store(&running, false);
         THREAD_JOIN(server_thread);
         UA_fakeSleep(setting.pollingInterval);
         UA_Server_run_iterate(server, false);
-        running = true;
+        UA_atomic_store(&running, true);
         THREAD_CREATE(server_thread, serverloop);
         if(k == 5) {
             gathering->stopPoll(server, gathering->context, &outNodeId);
@@ -925,6 +1158,49 @@ START_TEST(Server_HistorizingBackendMemory)
 }
 END_TEST
 
+/* The source timestamp of the only value a read of one value returns */
+static UA_DateTime
+readOneValue(UA_DateTime start, UA_DateTime end) {
+    UA_HistoryReadResponse response;
+    UA_HistoryReadResponse_init(&response);
+    requestHistory(start, end, &response, 1, false, NULL);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_HistoryData *data = (UA_HistoryData*)
+        response.results[0].historyData.content.decoded.data;
+    ck_assert_uint_eq(data->dataValuesSize, 1);
+    UA_DateTime ts = data->dataValues[0].sourceTimestamp;
+    UA_HistoryReadResponse_clear(&response);
+    return ts;
+}
+
+/* Part 11, 6.5.3.1: an unspecified start or end time is DateTime.MinValue,
+ * 0 on the wire. With a start time and a count alone, the values after the
+ * start are read forwards; with an end time and a count alone, the values
+ * before the end are read backwards (6.5.3.2). */
+START_TEST(Server_HistorizingUnspecifiedTimeIsZero)
+{
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 100);
+    UA_HistorizingNodeIdSettings setting;
+    setting.historizingBackend = backend;
+    setting.maxHistoryDataResponseSize = 100;
+    setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_USER;
+    UA_StatusCode ret = gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(fillHistoricalDataBackend(backend), true);
+
+    /* Data: 5:00, 5:02, 5:03, 5:05, 5:06 */
+    ck_assert_int_eq(readOneValue(TIMESTAMP_5_01, 0), TIMESTAMP_5_02);
+    ck_assert_int_eq(readOneValue(0, TIMESTAMP_5_04), TIMESTAMP_5_03);
+
+    /* LLONG_MIN, which the backends use internally, means the same */
+    ck_assert_int_eq(readOneValue(TIMESTAMP_5_01, LLONG_MIN), TIMESTAMP_5_02);
+    ck_assert_int_eq(readOneValue(LLONG_MIN, TIMESTAMP_5_04), TIMESTAMP_5_03);
+
+    UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+}
+END_TEST
+
 START_TEST(Server_HistorizingRandomIndexBackend)
 {
     UA_HistoryDataBackend backend = UA_HistoryDataBackend_randomindextest(testData);
@@ -953,6 +1229,316 @@ START_TEST(Server_HistorizingRandomIndexBackend)
 }
 END_TEST
 
+static void
+setupMemoryBackend(void) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+}
+
+static void
+teardownMemoryBackend(void) {
+    UA_Server_delete(server);
+}
+
+START_TEST(MemoryBackendGrowsNodeStorage) {
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(0, 0);
+    ck_assert_ptr_nonnull(backend.context);
+    char names[3][2] = {"A", "B", "C"};
+    for(UA_UInt32 i = 0; i < 3; i++) {
+        UA_NodeId id = UA_NODEID_STRING(1, names[i]);
+        UA_DataValue value;
+        UA_DataValue_init(&value);
+        value.hasValue = true;
+        UA_Variant_setScalar(&value.value, &i, &UA_TYPES[UA_TYPES_UINT32]);
+        value.hasServerTimestamp = true;
+        value.serverTimestamp = 100 + i;
+        ck_assert_uint_eq(backend.serverSetHistoryData(server, backend.context,
+            NULL, NULL, &id, false, &value), UA_STATUSCODE_GOOD);
+    }
+    for(UA_UInt32 i = 0; i < 3; i++) {
+        UA_NodeId id = UA_NODEID_STRING(1, names[i]);
+        ck_assert_uint_eq(backend.getEnd(server, backend.context, NULL, NULL, &id), 1);
+        const UA_DataValue *stored = backend.getDataValue(server, backend.context,
+                                                         NULL, NULL, &id, 0);
+        ck_assert(UA_Variant_hasScalarType(&stored->value, &UA_TYPES[UA_TYPES_UINT32]));
+        ck_assert_uint_eq(*(UA_UInt32*)stored->value.data, i);
+        ck_assert(!stored->hasSourceTimestamp);
+        ck_assert(stored->hasServerTimestamp);
+        ck_assert_int_eq(stored->serverTimestamp, 100 + i);
+        ck_assert(backend.timestampsToReturnSupported(server, backend.context,
+            NULL, NULL, &id, UA_TIMESTAMPSTORETURN_SERVER));
+        ck_assert(!backend.timestampsToReturnSupported(server, backend.context,
+            NULL, NULL, &id, UA_TIMESTAMPSTORETURN_SOURCE));
+        ck_assert(!backend.timestampsToReturnSupported(server, backend.context,
+            NULL, NULL, &id, UA_TIMESTAMPSTORETURN_BOTH));
+    }
+    /* The backend owns its NodeIds independently of the caller's storage. */
+    memset(names, 0, sizeof(names));
+    UA_NodeId first = UA_NODEID_STRING(1, "A");
+    ck_assert_uint_eq(backend.getEnd(server, backend.context, NULL, NULL, &first), 1);
+    backend.deleteMembers(&backend);
+} END_TEST
+
+START_TEST(MemoryBackendRejectsMissingUpdateTimestamp) {
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 1);
+    ck_assert_ptr_nonnull(backend.context);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 100);
+    UA_UInt32 number = 7;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    value.hasValue = true;
+    UA_Variant_setScalar(&value.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    value.hasSourceTimestamp = true;
+    value.sourceTimestamp = 100;
+    ck_assert_uint_eq(backend.insertDataValue(server, backend.context,
+        NULL, NULL, &id, &value), UA_STATUSCODE_GOOD);
+    value.hasSourceTimestamp = false;
+    number = 99;
+    UA_StatusCode res;
+    if(_i == 0)
+        res = backend.insertDataValue(server, backend.context, NULL, NULL, &id, &value);
+    else if(_i == 1)
+        res = backend.replaceDataValue(server, backend.context, NULL, NULL, &id, &value);
+    else
+        res = backend.updateDataValue(server, backend.context, NULL, NULL, &id, &value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDTIMESTAMP);
+    ck_assert_uint_eq(backend.getEnd(server, backend.context, NULL, NULL, &id), 1);
+    const UA_DataValue *stored = backend.getDataValue(server, backend.context,
+                                                     NULL, NULL, &id, 0);
+    ck_assert_uint_eq(*(UA_UInt32*)stored->value.data, 7);
+    ck_assert(stored->hasSourceTimestamp && stored->hasServerTimestamp);
+    ck_assert_int_eq(stored->sourceTimestamp, 100);
+    ck_assert_int_eq(stored->serverTimestamp, 100);
+    backend.deleteMembers(&backend);
+} END_TEST
+
+START_TEST(MemoryBackendCompletesReplacementTimestamp) {
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 1);
+    ck_assert_ptr_nonnull(backend.context);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 100);
+    UA_UInt32 number = 7;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    value.hasValue = true;
+    UA_Variant_setScalar(&value.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    value.hasServerTimestamp = true;
+    value.serverTimestamp = 100;
+    ck_assert_uint_eq(backend.insertDataValue(server, backend.context,
+        NULL, NULL, &id, &value), UA_STATUSCODE_GOOD);
+    value.hasServerTimestamp = false;
+    value.hasSourceTimestamp = true;
+    value.sourceTimestamp = 100;
+    number = 99;
+    ck_assert_uint_eq(backend.replaceDataValue(server, backend.context,
+        NULL, NULL, &id, &value), UA_STATUSCODE_GOOD);
+    const UA_DataValue *stored = backend.getDataValue(server, backend.context,
+                                                     NULL, NULL, &id, 0);
+    ck_assert_uint_eq(*(UA_UInt32*)stored->value.data, 99);
+    ck_assert(stored->hasSourceTimestamp && stored->hasServerTimestamp);
+    ck_assert_int_eq(stored->sourceTimestamp, 100);
+    ck_assert_int_eq(stored->serverTimestamp, 100);
+    backend.deleteMembers(&backend);
+} END_TEST
+
+START_TEST(MemoryBackendRangeFailurePreservesCompletedValues) {
+    const UA_Boolean reverse = (_i & 1) != 0;
+    const UA_Boolean missingValue = (_i & 2) != 0;
+    const UA_Boolean omitCount = (_i & 4) != 0;
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 2);
+    ck_assert_ptr_nonnull(backend.context);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 100);
+    UA_UInt32 numbers[2] = {10, 20};
+    for(size_t i = 0; i < 2; i++) {
+        UA_Boolean valid = (i == (reverse ? 1u : 0u));
+        UA_DataValue value;
+        UA_DataValue_init(&value);
+        value.hasSourceTimestamp = true;
+        value.sourceTimestamp = (UA_DateTime)(100 + i);
+        if(valid || !missingValue) {
+            value.hasValue = true;
+            UA_Variant_setArray(&value.value, numbers, valid ? 2 : 1,
+                                &UA_TYPES[UA_TYPES_UINT32]);
+        } else {
+            value.hasStatus = true;
+            value.status = UA_STATUSCODE_BADWAITINGFORINITIALDATA;
+        }
+        ck_assert_uint_eq(backend.serverSetHistoryData(server, backend.context,
+            NULL, NULL, &id, false, &value), UA_STATUSCODE_GOOD);
+    }
+    UA_NumericRangeDimension dimension = {1, 1};
+    UA_NumericRange range = {1, &dimension};
+    UA_ByteString continuation = UA_BYTESTRING_NULL;
+    UA_ByteString next = UA_BYTESTRING_NULL;
+    UA_DataValue results[2];
+    UA_DataValue_init(&results[0]);
+    UA_DataValue_init(&results[1]);
+    size_t provided = SIZE_MAX;
+    UA_StatusCode res = backend.copyDataValues(server, backend.context, NULL, NULL,
+        &id, reverse ? 1 : 0, reverse ? 0 : 1, reverse, 2, range, false,
+        &continuation, &next, omitCount ? NULL : &provided, results);
+    ck_assert_uint_eq(res, missingValue ? UA_STATUSCODE_BADDATAUNAVAILABLE
+                                       : UA_STATUSCODE_BADINDEXRANGENODATA);
+    if(!omitCount)
+        ck_assert_uint_eq(provided, 1);
+    ck_assert(results[0].hasValue);
+    ck_assert(UA_Variant_hasArrayType(&results[0].value, &UA_TYPES[UA_TYPES_UINT32]));
+    ck_assert_uint_eq(results[0].value.arrayLength, 1);
+    ck_assert_uint_eq(*(UA_UInt32*)results[0].value.data, 20);
+    ck_assert(UA_Variant_isEmpty(&results[1].value));
+    ck_assert_uint_eq(next.length, 0);
+    UA_DataValue_clear(&results[0]);
+    UA_DataValue_clear(&results[1]);
+    UA_ByteString_clear(&next);
+    backend.deleteMembers(&backend);
+} END_TEST
+
+START_TEST(MemoryBackendRejectsMalformedContinuationPoint) {
+    UA_HistoryDataBackend backend;
+    if(_i)
+        backend = UA_HistoryDataBackend_Memory_Circular(1, 1);
+    else
+        backend = UA_HistoryDataBackend_Memory(1, 1);
+    ck_assert_ptr_nonnull(backend.context);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 100);
+    UA_Byte byte = 0;
+    UA_ByteString continuation = {1, &byte};
+    UA_ByteString next = UA_BYTESTRING_NULL;
+    UA_NumericRange range = {0, NULL};
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    size_t provided = SIZE_MAX;
+    UA_StatusCode res;
+    if(_i) {
+        UA_HistoryData history;
+        UA_HistoryData_init(&history);
+        res = backend.getHistoryData(server, NULL, NULL, &backend, 0, 0, &id,
+            1, 1, false, UA_TIMESTAMPSTORETURN_BOTH, range, false,
+            &continuation, &next, &history);
+        ck_assert_uint_eq(history.dataValuesSize, 0);
+        ck_assert_ptr_null(history.dataValues);
+        UA_HistoryData_clear(&history);
+    } else {
+        res = backend.copyDataValues(server, backend.context, NULL, NULL, &id,
+            0, 0, false, 1, range, false, &continuation, &next, &provided, &value);
+    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+    ck_assert_uint_eq(provided, SIZE_MAX);
+    ck_assert(UA_Variant_isEmpty(&value.value));
+    ck_assert_uint_eq(next.length, 0);
+    backend.deleteMembers(&backend);
+} END_TEST
+
+START_TEST(MemoryBackendCompletesMissingTimestamps) {
+    UA_HistoryDataBackend backend;
+    if(_i)
+        backend = UA_HistoryDataBackend_Memory_Circular(1, 1);
+    else
+        backend = UA_HistoryDataBackend_Memory(1, 1);
+    ck_assert_ptr_nonnull(backend.context);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 100);
+    UA_UInt32 number = 7;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    value.hasValue = true;
+    UA_Variant_setScalar(&value.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(backend.serverSetHistoryData(server, backend.context,
+        NULL, NULL, &id, false, &value), UA_STATUSCODE_GOOD);
+    const UA_DataValue *stored = backend.getDataValue(server, backend.context,
+                                                     NULL, NULL, &id, 0);
+    ck_assert(stored->hasServerTimestamp);
+    ck_assert_int_gt(stored->serverTimestamp, 0);
+    ck_assert(!stored->hasSourceTimestamp);
+    ck_assert_uint_eq(*(UA_UInt32*)stored->value.data, 7);
+    backend.deleteMembers(&backend);
+} END_TEST
+
+START_TEST(CircularBackendRejectsExcessNodes) {
+    UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory_Circular(1, 1);
+    ck_assert_ptr_nonnull(backend.context);
+    UA_NodeId first = UA_NODEID_NUMERIC(1, 100);
+    UA_NodeId second = UA_NODEID_NUMERIC(1, 101);
+    UA_UInt32 number = 7;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    value.hasValue = true;
+    UA_Variant_setScalar(&value.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    value.hasServerTimestamp = true;
+    value.serverTimestamp = 100;
+    ck_assert_uint_eq(backend.serverSetHistoryData(server, backend.context,
+        NULL, NULL, &first, false, &value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(backend.serverSetHistoryData(server, backend.context,
+        NULL, NULL, &second, false, &value), UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(backend.getEnd(server, backend.context, NULL, NULL, &first), 1);
+    const UA_DataValue *stored = backend.getDataValue(server, backend.context,
+                                                     NULL, NULL, &first, 0);
+    ck_assert_uint_eq(*(UA_UInt32*)stored->value.data, 7);
+    ck_assert_int_eq(stored->serverTimestamp, 100);
+    backend.deleteMembers(&backend);
+} END_TEST
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static size_t constructorAllocation;
+static void *(*constructorCalloc)(size_t, size_t);
+
+static void *
+failConstructorCalloc(size_t count, size_t size) {
+    if(--constructorAllocation == 0)
+        return NULL;
+    return constructorCalloc(count, size);
+}
+
+START_TEST(History_constructors_allocationFailure) {
+    constructorCalloc = UA_callocSingleton;
+    constructorAllocation = (_i == 1 || _i == 3) ? 2 : 1;
+    UA_callocSingleton = failConstructorCalloc;
+    void *context;
+    if(_i < 2) {
+        UA_HistoryDataGathering result = UA_HistoryDataGathering_Default(1);
+        context = result.context;
+    } else if(_i < 4) {
+        UA_HistoryDataBackend result = UA_HistoryDataBackend_Memory(1, 1);
+        context = result.context;
+    } else {
+        UA_HistoryDataGathering gatheringConfig;
+        memset(&gatheringConfig, 0, sizeof(gatheringConfig));
+        UA_HistoryDatabase result = UA_HistoryDatabase_default(gatheringConfig);
+        context = result.context;
+    }
+    UA_callocSingleton = constructorCalloc;
+    ck_assert_uint_eq(constructorAllocation, 0);
+    ck_assert_ptr_eq(context, NULL);
+} END_TEST
+
+START_TEST(History_store_allocationFailure) {
+    UA_Server *historyServer = UA_Server_newForUnitTest();
+    UA_HistoryDataBackend backend = (_i == 1) ?
+        UA_HistoryDataBackend_Memory_Circular(1, 4) : UA_HistoryDataBackend_Memory(1, 4);
+    ck_assert_ptr_ne(backend.context, NULL);
+    UA_NodeId node = UA_NODEID_NUMERIC(1, 42);
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    value.hasSourceTimestamp = true;
+    value.sourceTimestamp = 1;
+    ck_assert_uint_eq(backend.serverSetHistoryData(historyServer, backend.context,
+        NULL, NULL, &node, true, &value), UA_STATUSCODE_GOOD);
+
+    constructorCalloc = UA_callocSingleton;
+    constructorAllocation = 1;
+    UA_callocSingleton = failConstructorCalloc;
+    value.sourceTimestamp = 2;
+    UA_StatusCode res = (_i == 2) ?
+        backend.insertDataValue(historyServer, backend.context, NULL, NULL, &node, &value) :
+        backend.serverSetHistoryData(historyServer, backend.context, NULL, NULL,
+                                     &node, true, &value);
+    UA_callocSingleton = constructorCalloc;
+    size_t end = backend.getEnd(historyServer, backend.context, NULL, NULL, &node);
+    backend.deleteMembers(&backend);
+    UA_Server_delete(historyServer);
+    ck_assert_uint_eq(constructorAllocation, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(end, 1);
+} END_TEST
+#endif
+
 static Suite *
 testSuite_Client(void) {
     Suite *s = suite_create("Server Historical Data");
@@ -960,14 +1546,41 @@ testSuite_Client(void) {
     tcase_add_checked_fixture(tc_server, setup, teardown);
     tcase_add_test(tc_server, Server_HistorizingStrategyPoll);
     tcase_add_test(tc_server, Server_HistorizingStrategyUser);
+    tcase_add_test(tc_server, Server_HistorizingReadIndexRange);
     tcase_add_test(tc_server, Server_HistorizingStrategyValueSet);
     tcase_add_test(tc_server, Server_HistorizingBackendMemory);
+    tcase_add_test(tc_server, Server_HistorizingUnspecifiedTimeIsZero);
     tcase_add_test(tc_server, Server_HistorizingRandomIndexBackend);
     tcase_add_test(tc_server, Server_HistorizingUpdateDelete);
+    tcase_add_test(tc_server, Server_HistorizingUpdateEmptyRequest);
     tcase_add_test(tc_server, Server_HistorizingUpdateInsert);
     tcase_add_test(tc_server, Server_HistorizingUpdateReplace);
     tcase_add_test(tc_server, Server_HistorizingUpdateUpdate);
     suite_add_tcase(s, tc_server);
+
+    TCase *tc_memory = tcase_create("Memory backend boundaries");
+    tcase_add_checked_fixture(tc_memory, setupMemoryBackend, teardownMemoryBackend);
+    tcase_add_test(tc_memory, MemoryBackendGrowsNodeStorage);
+    tcase_add_loop_test(tc_memory, MemoryBackendRejectsMissingUpdateTimestamp, 0, 3);
+    tcase_add_test(tc_memory, MemoryBackendCompletesReplacementTimestamp);
+    tcase_add_loop_test(tc_memory, MemoryBackendRangeFailurePreservesCompletedValues, 0, 8);
+    tcase_add_loop_test(tc_memory, MemoryBackendRejectsMalformedContinuationPoint, 0, 2);
+    tcase_add_loop_test(tc_memory, MemoryBackendCompletesMissingTimestamps, 0, 2);
+    tcase_add_test(tc_memory, CircularBackendRejectsExcessNodes);
+    suite_add_tcase(s, tc_memory);
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    TCase *tc_constructors = tcase_create("History constructor allocation failures");
+    tcase_add_loop_test(tc_constructors, History_constructors_allocationFailure, 0, 5);
+    tcase_add_loop_test(tc_constructors, History_store_allocationFailure, 0, 3);
+    suite_add_tcase(s, tc_constructors);
+
+    TCase *tc_oom = tcase_create("Server Historical Data Out Of Memory");
+    tcase_add_checked_fixture(tc_oom, setup, teardown);
+    tcase_add_test(tc_oom, Server_HistorizingReadHistoryDataOutOfMemory);
+    tcase_add_test(tc_oom, Server_HistorizingUpdateResultsOutOfMemory);
+    suite_add_tcase(s, tc_oom);
+#endif
 
     return s;
 }

@@ -21,7 +21,7 @@
 
 UA_Server *server;
 UA_Boolean connected = false;
-UA_Boolean running;
+UA_atomic(uintptr_t) running;
 #define VARLENGTH 16366
 
 THREAD_HANDLE server_thread;
@@ -34,6 +34,10 @@ addVariable(size_t size) {
     for(size_t i = 0; i < size; i++)
         array[i] = (UA_Int32)i;
     UA_Variant_setArray(&attr.value, array, size, &UA_TYPES[UA_TYPES_INT32]);
+    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    UA_UInt32 arrayDimension = (UA_UInt32)size;
+    attr.arrayDimensions = &arrayDimension;
+    attr.arrayDimensionsSize = 1;
 
     char name[] = "my.variable";
     attr.description = UA_LOCALIZEDTEXT("en-US", name);
@@ -57,13 +61,13 @@ addVariable(size_t size) {
 }
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
 
 static void setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     UA_Server_run_startup(server);
@@ -72,7 +76,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -109,7 +113,7 @@ START_TEST(Client_activateSession_async) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     // now join server thread to take control
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
 
     /* try to change locale */
@@ -118,7 +122,8 @@ START_TEST(Client_activateSession_async) {
     cc->sessionLocaleIds = (UA_LocaleId*)UA_Array_new(2, &UA_TYPES[UA_TYPES_LOCALEID]);
     cc->sessionLocaleIds[0] = UA_STRING_ALLOC("de");
     cc->sessionLocaleIds[1] = UA_STRING_ALLOC("en-US");
-    UA_Client_activateCurrentSessionAsync(client);
+    retval = UA_Client_activateCurrentSessionAsync(client);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(server->sessionCount, 1);
 
     // read locale,it must not be changed
@@ -131,8 +136,15 @@ START_TEST(Client_activateSession_async) {
 
     ck_assert_uint_eq(server->sessionCount, 1);
 
-    /* Manual clock for unit tests */
-    UA_Server_run_iterate(server, false);
+    /* Drive both EventLoops until the asynchronous activation completes. The
+     * client iteration waits briefly so the lwIP timers can make progress. */
+    UA_SessionState sessionState = UA_SESSIONSTATE_CLOSED;
+    do {
+        retval = UA_Client_run_iterate(client, 1);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+        UA_Server_run_iterate(server, false);
+        UA_Client_getState(client, NULL, &sessionState, NULL);
+    } while(sessionState != UA_SESSIONSTATE_ACTIVATED);
 
     loc = LIST_FIRST(&server->sessions)->session.localeIds[0];
     convert = (char *)UA_malloc(sizeof(char) * loc.length + 1);
@@ -142,7 +154,7 @@ START_TEST(Client_activateSession_async) {
     UA_free(convert);
     ck_assert_uint_eq(server->sessionCount, 1);
 
-    running = true;
+    UA_atomic_store(&running, true);
     // start serverthread again
     THREAD_CREATE(server_thread, serverloop);
     // read displayname with changed locale

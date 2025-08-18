@@ -3,15 +3,21 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
  *    Copyright 2018 (c) Stefan Profanter, fortiss GmbH
+ *    Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_HELPER_H_
 #define UA_HELPER_H_
 
 #include <open62541/types.h>
+#include <open62541/types_generated.h>
 #include <open62541/plugin/log.h>
 
 _UA_BEGIN_DECLS
+
+/* Forward Declarations */
+struct UA_Server;
+typedef struct UA_Server UA_Server;
 
 /**
  * .. _utility:
@@ -20,7 +26,7 @@ _UA_BEGIN_DECLS
  * ===================
  *
  * Utility functions are used by both client and server. Different from the
- * :ref:`common`, the utlity functions can use the :ref:`types`. */
+ * :ref:`common`, the utility functions can use the :ref:`types`. */
 
 /**
  * Range Definition
@@ -42,7 +48,6 @@ typedef struct {
  * Event-Filter Parsing
  * --------------------
  */
-#ifdef UA_ENABLE_PARSING
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 #ifdef UA_ENABLE_JSON_ENCODING
 
@@ -54,7 +59,6 @@ UA_EXPORT UA_StatusCode
 UA_EventFilter_parse(UA_EventFilter *filter, UA_ByteString content,
                      UA_EventFilterParserOptions *options);
 
-#endif
 #endif
 #endif
 
@@ -80,6 +84,37 @@ UA_Guid UA_EXPORT
 UA_Guid_random(void);   /* no cryptographic entropy */
 
 /**
+ * Translate between DataTypeDescription and UA_DataType
+ * ------------------------------------------------------
+ *
+ * The ExtensionObject for the description is either of
+ *
+ * - SimpleTypeDescription
+ * - EnumDescription
+ * - StructureDescription
+ *
+ * The generated UA_DataType faithfully generates the padding of the
+ * corresponding C-structures. StructureDescription fields must include the
+ * inherited fields, in order, followed by the locally declared fields. The
+ * builder does not prepend members from baseDataType. */
+
+#ifdef UA_TYPES_STRUCTUREDESCRIPTION
+UA_EXPORT UA_StatusCode
+UA_DataType_fromDescription(UA_DataType *type, const UA_ExtensionObject *descr,
+                            const UA_DataTypeArray *customTypes);
+
+UA_EXPORT UA_StatusCode
+UA_DataType_toDescription(const UA_DataType *type, UA_ExtensionObject *descr);
+#endif
+
+/**
+ * Memory Handling
+ * --------------- */
+
+/* Force casting a pointer. Attention, unsafe! */
+#define UA_FORCE_CAST_PTR(t, p) ((t)(uintptr_t)p)
+
+/**
  * Key Value Map
  * -------------
  * Helper functions to work with configuration parameters in an array of
@@ -87,6 +122,7 @@ UA_Guid_random(void);   /* no cryptographic entropy */
  * methods below that accept a `const UA_KeyValueMap` as an argument also accept
  * NULL for that argument and treat it as an empty map. */
 
+/* The layout is identical to UA_AdditionalParametersType (casting possible) */
 typedef struct {
     size_t mapSize;
     UA_KeyValuePair *map;
@@ -119,13 +155,27 @@ UA_KeyValueMap_set(UA_KeyValueMap *map,
                    const UA_QualifiedName key,
                    const UA_Variant *value);
 
+/* The same as _set, but inserts a shallow copy of the value. Set
+ * UA_VARIANT_DATA_NODELETE if the value should not be _cleared together with
+ * the map. */
+UA_EXPORT UA_StatusCode
+UA_KeyValueMap_setShallow(UA_KeyValueMap *map,
+                          const UA_QualifiedName key,
+                          UA_Variant *value);
+
 /* Helper function for scalar insertion that internally calls
  * `UA_KeyValueMap_set` */
 UA_EXPORT UA_StatusCode
 UA_KeyValueMap_setScalar(UA_KeyValueMap *map,
                          const UA_QualifiedName key,
-                         void * UA_RESTRICT p,
+                         const void * UA_RESTRICT p,
                          const UA_DataType *type);
+
+UA_EXPORT UA_StatusCode
+UA_KeyValueMap_setScalarShallow(UA_KeyValueMap *map,
+                                const UA_QualifiedName key,
+                                void * UA_RESTRICT p,
+                                const UA_DataType *type);
 
 /* Returns a pointer to the value or NULL if the key is not found */
 UA_EXPORT const UA_Variant *
@@ -153,6 +203,34 @@ UA_KeyValueMap_copy(const UA_KeyValueMap *src, UA_KeyValueMap *dst);
  * left untouched. */
 UA_EXPORT UA_StatusCode
 UA_KeyValueMap_merge(UA_KeyValueMap *lhs, const UA_KeyValueMap *rhs);
+
+/* Typing restriction for a key-value parameter. Plugins and EventLoop
+ * implementations list the parameters they understand in an array of
+ * restrictions and check a user-supplied map against it. */
+typedef struct {
+    UA_QualifiedName name;
+    const UA_DataType *type; /* NULL accepts a Variant of any type */
+    UA_Boolean required;
+    UA_Boolean scalar;       /* A scalar value is allowed */
+    UA_Boolean array;        /* An array value is allowed */
+} UA_KeyValueRestriction;
+
+/* Validate the map against the restrictions. Fails if a required key is
+ * missing or if a value does not have the type and shape (scalar or array) that
+ * the restriction allows. The reason is logged with the given category and a
+ * prefix identifying the component (can be NULL).
+ *
+ * The namespace zero is reserved for the keys defined by open62541. If
+ * rejectUnknown is set, a key of namespace zero without a restriction fails
+ * with BadInvalidArgument. Keys of other namespaces belong to the application
+ * and are never rejected. Without rejectUnknown, keys without a restriction
+ * are ignored. */
+UA_EXPORT UA_StatusCode
+UA_KeyValueMap_validate(const UA_KeyValueMap *map,
+                        const UA_KeyValueRestriction *restrictions,
+                        size_t restrictionsSize, UA_Boolean rejectUnknown,
+                        const UA_Logger *logger, UA_LogCategory category,
+                        const char *logprefix);
 
 /**
  * Binary Connection Config Parameters
@@ -236,7 +314,7 @@ UA_parseEndpointUrlEthernet(const UA_String *endpointUrl, UA_String *target,
 
 /* Convert given byte string to a positive number. Returns the number of valid
  * digits. Stops if a non-digit char is found and returns the number of digits
- * up to that point. */
+ * up to that point. Returns zero if the number does not fit into 32 bits. */
 size_t UA_EXPORT
 UA_readNumber(const UA_Byte *buf, size_t buflen, UA_UInt32 *number);
 
@@ -265,7 +343,7 @@ UA_readNumberWithBase(const UA_Byte *buf, size_t buflen,
  * ``My.String`` becomes ``My&.String``.
  *
  * In addition to the standard we define "extended-and-escaping" where
- * additionaly commas, semicolons, brackets and whitespace characters are
+ * additionally commas, semicolons, brackets and whitespace characters are
  * escaped. This improves the parsing in a larger context, as a lexer can find
  * the end of the escaped string. The additionally reserved characters for the
  * extended escaping are ``,()[] \t\n\v\f\r``.
@@ -299,12 +377,12 @@ UA_readNumberWithBase(const UA_Byte *buf, size_t buflen,
  * the following (in addition to whitespaces and unprintable ASCII control
  * codes).::
  *
- *    ' ' - %20     '(' - %28     '>' - %3E
- *    '"' - %22     ')' - %29     '[' - %5B
- *    '#' - %23     ',' - %2C     '\' - %5C
- *    '%' - %25     '/' - %2F     ']' - %5D
- *    '&' - %26     ';' - %3B     '`' - %60
- *    ''' - %27     '<' - %3C
+ *    ' ' - %20     '(' - %28     '<' - %3C
+ *    '"' - %22     ')' - %29     '>' - %3E
+ *    '#' - %23     ',' - %2C     '[' - %5B
+ *    '%' - %25     '/' - %2F     '\' - %5C
+ *    '&' - %26     ':' - %3A     ']' - %5D
+ *    ''' - %27     ';' - %3B     '`' - %60
  *
  * .. _relativepath:
  *
@@ -349,7 +427,6 @@ UA_readNumberWithBase(const UA_Byte *buf, size_t buflen,
  * - ``<HasChild>``
  */
 
-#ifdef UA_ENABLE_PARSING
 UA_EXPORT UA_StatusCode
 UA_RelativePath_parse(UA_RelativePath *rp, const UA_String str);
 
@@ -364,7 +441,6 @@ UA_RelativePath_parseWithServer(UA_Server *server, UA_RelativePath *rp,
  * returned. If the out-string is NULL, then memory is allocated for it. */
 UA_EXPORT UA_StatusCode
 UA_RelativePath_print(const UA_RelativePath *rp, UA_String *out);
-#endif
 
 /**
  * .. _parse-sao:
@@ -418,18 +494,23 @@ UA_RelativePath_print(const UA_RelativePath *rp, UA_String *out);
  * - ``/3:Truck/5:Wheel``
  * - ``#BrowseName`` */
 
-#ifdef UA_ENABLE_PARSING
+#ifdef UA_TYPES_ATTRIBUTEOPERAND
 UA_EXPORT UA_StatusCode
 UA_ReadValueId_parse(UA_ReadValueId *rvi,
                      const UA_String str);
+#endif
 
+#ifdef UA_TYPES_ATTRIBUTEOPERAND
 UA_EXPORT UA_StatusCode
 UA_AttributeOperand_parse(UA_AttributeOperand *ao,
                           const UA_String str);
+#endif
 
+#ifdef UA_TYPES_SIMPLEATTRIBUTEOPERAND
 UA_EXPORT UA_StatusCode
 UA_SimpleAttributeOperand_parse(UA_SimpleAttributeOperand *sao,
                                 const UA_String str);
+#endif
 
 /* The out-string can be pre-allocated. Then the size is adjusted or an error
  * returned. If the out-string is NULL, then memory is allocated for it. */
@@ -437,10 +518,13 @@ UA_EXPORT UA_StatusCode
 UA_ReadValueId_print(const UA_ReadValueId *rvi,
                      UA_String *out);
 
+#ifdef UA_TYPES_ATTRIBUTEOPERAND
 UA_EXPORT UA_StatusCode
 UA_AttributeOperand_print(const UA_AttributeOperand *ao,
                           UA_String *out);
+#endif
 
+#ifdef UA_TYPES_SIMPLEATTRIBUTEOPERAND
 UA_EXPORT UA_StatusCode
 UA_SimpleAttributeOperand_print(const UA_SimpleAttributeOperand *sao,
                                 UA_String *out);

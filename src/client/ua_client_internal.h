@@ -8,6 +8,7 @@
  *    Copyright 2016-2017 (c) Florian Palm
  *    Copyright 2017 (c) Stefan Profanter, fortiss GmbH
  *    Copyright 2017 (c) Mark Giraud, Fraunhofer IOSB
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_CLIENT_INTERNAL_H_
@@ -37,7 +38,8 @@ typedef struct UA_Client_NotificationsAckNumber {
 typedef struct UA_Client_MonitoredItem {
     ZIP_ENTRY(UA_Client_MonitoredItem) zipfields;
     UA_UInt32 monitoredItemId;
-    UA_UInt32 clientHandle;
+    UA_MonitoringParameters parameters;
+    UA_MonitoringParameters pendingParameters;
     void *context;
     UA_Client_DeleteMonitoredItemCallback deleteCallback;
     union {
@@ -45,6 +47,7 @@ typedef struct UA_Client_MonitoredItem {
         UA_Client_EventNotificationCallback eventCallback;
     } handler;
     UA_Boolean isEventMonitoredItem; /* Otherwise a DataChange MoniitoredItem */
+    UA_KeyValueMap eventFields; /* Lazily cached names for the active filter */
 } UA_Client_MonitoredItem;
 
 ZIP_HEAD(MonitorItemsTree, UA_Client_MonitoredItem);
@@ -61,6 +64,10 @@ typedef struct UA_Client_Subscription {
     UA_UInt32 sequenceNumber;
     UA_DateTime lastActivity;
     MonitorItemsTree monitoredItems;
+    size_t pendingRekeys; /* MonitoredItems with a pending clientHandle
+                           * re-key (pendingParameters.clientHandle != 0).
+                           * Gates the O(n) fallback scan in the
+                           * notification dispatch. */
 } UA_Client_Subscription;
 
 void
@@ -76,9 +83,45 @@ __Client_Subscriptions_backgroundPublish(UA_Client *client);
 void
 __Client_Subscriptions_backgroundPublishInactivityCheck(UA_Client *client);
 
+/* Exposed for unit tests and fuzzing of notification ordering */
+void
+__Client_Subscriptions_processPublishResponse(UA_Client *client,
+                                              UA_PublishRequest *request,
+                                              UA_PublishResponse *response);
+
 /**********/
 /* Client */
 /**********/
+
+typedef union {
+    UA_ClientAsyncCallCallback call;
+    UA_ClientAsyncAddNodesCallback addNodes;
+    UA_ClientAsyncReadCallback read;
+    UA_ClientAsyncWriteCallback write;
+    UA_ClientAsyncBrowseCallback browse;
+    UA_ClientAsyncBrowseNextCallback browseNext;
+    UA_ClientAsyncSetMonitoringModeCallback setMonitoringMode;
+    UA_ClientAsyncSetTriggeringCallback setTriggering;
+    UA_ClientAsyncReadAttributeCallback dataValue;
+    UA_ClientAsyncReadDataTypeAttributeCallback nodeId;
+    UA_ClientReadArrayDimensionsAttributeCallback variant;
+    UA_ClientAsyncReadNodeClassAttributeCallback nodeClass;
+    UA_ClientAsyncReadBrowseNameAttributeCallback qualifiedName;
+    UA_ClientAsyncReadDisplayNameAttributeCallback localizedText;
+    UA_ClientAsyncReadWriteMaskAttributeCallback uint32;
+    UA_ClientAsyncReadAccessRestrictionsAttributeCallback uint16;
+    UA_ClientAsyncReadIsAbstractAttributeCallback boolean;
+    UA_ClientAsyncReadEventNotifierAttributeCallback byte;
+    UA_ClientAsyncReadValueRankAttributeCallback int32;
+    UA_ClientAsyncReadMinimumSamplingIntervalAttributeCallback doubleValue;
+} UA_AsyncCallback;
+
+typedef struct {
+    UA_AsyncCallback callback;
+    void *userdata;
+    const UA_DataType *resultType;
+    UA_UInt32 attributeId;
+} UA_AsyncCallbackContext;
 
 typedef struct AsyncServiceCall {
     LIST_ENTRY(AsyncServiceCall) pointers;
@@ -90,9 +133,16 @@ typedef struct AsyncServiceCall {
     void *userdata;
     UA_DateTime start;
     UA_UInt32 timeout;
+    UA_Boolean applicationCall; /* Counts towards maxAsyncServiceCalls */
     UA_Response *syncResponse; /* If non-null, then this is the synchronous
                                 * response to be filled. Set back to null to
                                 * indicate that the response was filled. */
+    UA_AsyncCallbackContext context;
+
+    /* Direct HTTP responses arrive as carrier metadata and body fragments.
+     * Keep their assembly state on the canonical service-call record. */
+    UA_UInt16 httpStatusCode;
+    UA_ByteString httpResponseBody;
 } AsyncServiceCall;
 
 typedef LIST_HEAD(UA_AsyncServiceList, AsyncServiceCall) UA_AsyncServiceList;
@@ -100,10 +150,33 @@ typedef LIST_HEAD(UA_AsyncServiceList, AsyncServiceCall) UA_AsyncServiceList;
 void
 __Client_AsyncService_removeAll(UA_Client *client, UA_StatusCode statusCode);
 
+void
+__Client_AsyncService_fail(UA_Client *client, UA_UInt32 requestId,
+                           UA_StatusCode statusCode);
+
+AsyncServiceCall *
+__Client_AsyncService_find(UA_Client *client, UA_UInt32 requestId);
+
+UA_UInt32
+__Client_nextRequestId(UA_Client *client);
+
+/* A known RequestId is consumed exactly once, including when decoding fails.
+ * An unknown or already completed RequestId is ignored. */
+UA_StatusCode
+__Client_processServiceResponsePayload(UA_Client *client, UA_UInt32 requestId,
+                                       const UA_ByteString *message,
+                                       UA_SecureChannelEncoding encoding);
+
 typedef struct CustomCallback {
     UA_UInt32 callbackId;
 
-    UA_ClientAsyncServiceCallback userCallback;
+    union {
+        UA_ClientAsyncCreateSubscriptionCallback createSubscription;
+        UA_ClientAsyncModifySubscriptionCallback modifySubscription;
+        UA_ClientAsyncCreateMonitoredItemsCallback createMonitoredItems;
+        UA_ClientAsyncModifyMonitoredItemsCallback modifyMonitoredItems;
+        UA_ClientAsyncDeleteMonitoredItemsCallback deleteMonitoredItems;
+    } callback;
     void *userData;
 
     void *clientData;
@@ -115,8 +188,25 @@ struct UA_Client {
     /* Callback ID to remove it from the EventLoop */
     UA_UInt64 houseKeepingCallbackId;
 
+    /* Reconnect backoff: re-dials since the client was last connected, and the
+     * timer of a delayed re-dial (0 if none). reconnectAtMax is set when the
+     * pending or running re-dial waited the maximum interval.
+     * reconnectWasConnected is set when the client was fully connected since
+     * the last connect or disconnect. Then a lost connection is re-dialed also
+     * if the transport connection is refused. reconnectStatus is the reason the
+     * last connection attempt closed. */
+    UA_UInt32 reconnectAttempts;
+    UA_UInt64 reconnectCallbackId;
+    UA_Boolean reconnectAtMax;
+    UA_Boolean reconnectWasConnected;
+    UA_StatusCode reconnectStatus;
+
     /* Overall connection status */
     UA_StatusCode connectStatus;
+
+    /* An async connect is aborted with BadTimeout if the client is not fully
+     * connected at this (monotonic) time. Zero if not set. */
+    UA_DateTime connectDeadline;
 
     /* Old status to notify only changes */
     UA_SecureChannelState oldChannelState;
@@ -143,12 +233,14 @@ struct UA_Client {
     UA_SecureChannel channel;
     UA_UInt32 requestId; /* Unique, internally defined for each request */
     UA_DateTime nextChannelRenewal;
+    UA_UInt32 httpChannelGeneration;
 
     /* Reverse connect (listen) connections */
     UA_ConnectionManager *reverseConnectionCM;
     uintptr_t reverseConnectionIds[16];
 
     /* Session */
+    UA_NodeId sessionId;
     UA_SessionState sessionState;
     UA_NodeId authenticationToken;
     UA_UInt32 requestHandle; /* Unique handles >100,000 are generated if the
@@ -156,12 +248,24 @@ struct UA_Client {
     UA_ByteString serverSessionNonce;
     UA_ByteString clientSessionNonce;
 
+    /* The SecurityPolicy corresponding to the UserTokenPolicy. Either for
+     * encrypting the password (secret) or for signing with the private key of
+     * the certificate in the UserIdentityToken. */
+    UA_SecurityPolicy *utpSp;
+    void *utpSpContext;
+
+    /* For authentication with an ECC SecurityPolicy. This is needed to save the
+     * server's ephemeral public key between the session creation (when the key
+     * is received) and session activation, when the key is used. */
+    UA_ByteString serverEphemeralPubKey;
+
     /* Connectivity check */
     UA_DateTime lastConnectivityCheck;
     UA_Boolean pendingConnectivityCheck;
 
     /* Async Service */
     UA_AsyncServiceList asyncServiceCalls;
+    size_t outstandingAsyncServiceCalls;
 
     /* Subscriptions */
     LIST_HEAD(, UA_Client_NotificationsAckNumber) pendingNotificationsAcks;
@@ -184,6 +288,11 @@ struct UA_Client {
 #endif
 };
 
+UA_StatusCode
+verifyServerCertificateEku(const UA_ClientConfig *config,
+                           const UA_SecurityPolicy *securityPolicy,
+                           const UA_ByteString *certificate);
+
 /* In order to prevent deadlocks between the EventLoop mutex and the
  * client-mutex, we always take the EventLoop mutex first. */
 
@@ -196,6 +305,43 @@ __Client_AsyncService(UA_Client *client, const void *request,
                       UA_ClientAsyncServiceCallback callback,
                       const UA_DataType *responseType,
                       void *userdata, UA_UInt32 *requestId);
+
+/* Wait for application-level async service capacity before preparing local
+ * client state. The client lock must be held until the admitted call is sent. */
+UA_StatusCode
+__Client_AsyncServiceAdmission(UA_Client *client);
+
+UA_StatusCode
+__Client_AsyncServiceAdmitted(UA_Client *client, const void *request,
+                              const UA_DataType *requestType,
+                              UA_ClientAsyncServiceCallback callback,
+                              const UA_DataType *responseType,
+                              void *userdata, UA_UInt32 *requestId);
+
+/* Async service calls required for client-internal progress. These bypass the
+ * application-level maxAsyncServiceCalls limit. */
+UA_StatusCode
+__Client_AsyncServiceInternal(UA_Client *client, const void *request,
+                              const UA_DataType *requestType,
+                              UA_ClientAsyncServiceCallback callback,
+                              const UA_DataType *responseType,
+                              void *userdata, UA_UInt32 *requestId);
+
+UA_StatusCode
+__Client_AsyncServiceWithContext(UA_Client *client, const void *request,
+                                 const UA_DataType *requestType,
+                                 UA_ClientAsyncServiceCallback callback,
+                                 const UA_DataType *responseType,
+                                 void *userdata,
+                                 const UA_AsyncCallbackContext *context,
+                                 UA_UInt32 *requestId);
+
+UA_StatusCode
+__Client_AsyncServiceWithContextAdmitted(
+    UA_Client *client, const void *request, const UA_DataType *requestType,
+    UA_ClientAsyncServiceCallback callback, const UA_DataType *responseType,
+    void *userdata, const UA_AsyncCallbackContext *context,
+    UA_UInt32 *requestId);
 
 void
 __Client_Service(UA_Client *client, const void *request,
@@ -228,13 +374,29 @@ UA_StatusCode connectInternal(UA_Client *client, UA_Boolean async);
 UA_StatusCode connectSecureChannel(UA_Client *client, const char *endpointUrl);
 UA_Boolean isFullyConnected(UA_Client *client);
 void connectSync(UA_Client *client);
+void connectActivity(UA_Client *client);
+void setConnectStatus(UA_Client *client, UA_StatusCode status);
+UA_StatusCode setConnectDeadline(UA_Client *client, UA_DateTime deadline);
 void notifyClientState(UA_Client *client);
 void processRHEMessage(UA_Client *client, const UA_ByteString *chunk);
 void processERRResponse(UA_Client *client, const UA_ByteString *chunk);
 void processACKResponse(UA_Client *client, const UA_ByteString *chunk);
 void processOPNResponse(UA_Client *client, const UA_ByteString *message);
 void closeSecureChannel(UA_Client *client);
+
+/* Cancel a pending delayed re-dial and start the backoff over */
+void resetReconnect(UA_Client *client);
 void cleanupSession(UA_Client *client);
+UA_StatusCode __Client_validateHttpConnection(UA_Client *client,
+                                              UA_Boolean useTls);
+UA_StatusCode __Client_openHttpConnection(
+    UA_Client *client, UA_ConnectionManager *cm, const UA_String *hostname,
+    UA_UInt16 port, const UA_String *requestPath, UA_Boolean useTls,
+    UA_SecureChannelEncoding encoding);
+void __Client_httpConnectionCallback(
+    UA_ConnectionManager *cm, uintptr_t connectionId, void *application,
+    void **connectionContext, UA_ConnectionState state,
+    const UA_KeyValueMap *params, UA_ByteString msg);
 
 void
 Client_warnEndpointsResult(UA_Client *client,
