@@ -40,7 +40,7 @@ START_TEST(Server_pinnedNamespaceMatches) {
     UA_StatusCode retval = namespace_tests_di_generated(server, false);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     retval = UA_Server_getNamespaceByName(server, UA_STRING(DI_NAMESPACE_URI), &nsIndex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(nsIndex, DI_PINNED_NS_INDEX);
@@ -61,14 +61,14 @@ START_TEST(Server_copyPinnedNamespaceRemapped) {
     ck_assert_uint_eq(UA_Server_addNamespace(server, "urn:open62541.tests:not-di"),
                       DI_PINNED_NS_INDEX);
     ck_assert_uint_eq(namespace_tests_di_generated(server, true), UA_STATUSCODE_GOOD);
-    size_t nsIndex;
+    UA_UInt16 nsIndex;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(server, UA_STRING(DI_NAMESPACE_URI),
                                                    &nsIndex), UA_STATUSCODE_GOOD);
     ck_assert_uint_ne(nsIndex, DI_PINNED_NS_INDEX);
     for(size_t i = 0; i < UA_TYPES_TESTS_DI_COUNT; i++) {
         const UA_DataType *original = &UA_TYPES_TESTS_DI[i];
         UA_NodeId id = original->typeId;
-        id.namespaceIndex = (UA_UInt16)nsIndex;
+        id.namespaceIndex = nsIndex;
         const UA_DataType *loaded = UA_Server_findDataType(server, &id);
         ck_assert_ptr_ne(loaded, NULL);
         ck_assert_ptr_ne(loaded, original);
