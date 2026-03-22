@@ -3824,7 +3824,7 @@ START_TEST(multipleDriversHaveIndependentLifecycle) {
 /* A namespaceIndex that does not resolve in the server's namespace array is
  * rejected instead of producing Objects in a namespace no client can read. */
 START_TEST(mountRejectsUnknownNamespace) {
-    size_t nsSize = 0;
+    UA_UInt16 nsSize = 0;
     UA_String uri = UA_STRING_NULL;
     while(UA_Server_getNamespaceByIndex(server_ft, nsSize, &uri) ==
           UA_STATUSCODE_GOOD) {
@@ -3835,7 +3835,7 @@ START_TEST(mountRejectsUnknownNamespace) {
 
     FTConfig options;
     memset(&options, 0, sizeof(options));
-    options.namespaceIndex = (UA_UInt16)nsSize; /* one past the last index */
+    options.namespaceIndex = nsSize; /* one past the last index */
 
     UA_NodeId fsId = UA_NODEID_NULL;
     ck_assert_uint_eq(testAddDirectory(UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
