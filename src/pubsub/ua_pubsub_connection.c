@@ -8,6 +8,7 @@
  * Copyright (c) 2021 Fraunhofer IOSB (Author: Jan Hermes)
  * Copyright (c) 2022 Siemens AG (Author: Thomas Fischer)
  * Copyright (c) 2022 Fraunhofer IOSB (Author: Noel Graf)
+ * Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_pubsub_internal.h"
@@ -22,17 +23,19 @@ UA_PubSubConnection_connect(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_Boolean validate);
 
 static void
-UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
-                            const UA_ByteString msg);
-
-static void
 UA_PubSubConnection_disconnect(UA_PubSubConnection *c);
 
 UA_StatusCode
 UA_PubSubConnectionConfig_copy(const UA_PubSubConnectionConfig *src,
                                UA_PubSubConnectionConfig *dst) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     memcpy(dst, src, sizeof(UA_PubSubConnectionConfig));
+    memset(&dst->publisherId, 0, sizeof(dst->publisherId));
+    dst->name = UA_STRING_NULL;
+    UA_Variant_init(&dst->address);
+    dst->transportProfileUri = UA_STRING_NULL;
+    UA_Variant_init(&dst->connectionTransportSettings);
+    dst->connectionProperties = UA_KEYVALUEMAP_NULL;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_PublisherId_copy(&src->publisherId, &dst->publisherId);
     res |= UA_String_copy(&src->name, &dst->name);
     res |= UA_Variant_copy(&src->address, &dst->address);
@@ -66,11 +69,18 @@ UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *connectionConfig) {
     UA_Variant_clear(&connectionConfig->connectionTransportSettings);
     UA_Variant_clear(&connectionConfig->address);
     UA_KeyValueMap_clear(&connectionConfig->connectionProperties);
+    memset(connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
 }
 
 UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfig *cc,
                            UA_NodeId *cId) {
+    if(!cc)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(!UA_Variant_hasScalarType(&cc->address,
+                                 &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
     /* Allocate */
     UA_PubSubConnection *c = (UA_PubSubConnection*)
         UA_calloc(1, sizeof(UA_PubSubConnection));
@@ -86,7 +96,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     /* Assign the connection identifier */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     /* Internally create a unique id */
-    addPubSubConnectionRepresentation(psm->sc.server, c);
+    addPubSubConnectionRepresentation(psm->drv.server, c);
 #else
     /* Create a unique NodeId that does not correspond to a Node */
     UA_PubSubManager_generateUniqueNodeId(psm, &c->head.identifier);
@@ -102,7 +112,9 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
                      "Could not create the PubSubConnection. "
                      "The connection parameters did not validate.");
-        UA_PubSubConnection_delete(psm, c);
+        /* The lifecycle callback has not run yet; free without invoking it. */
+        UA_PubSubComponent_freeWithoutLifecycleCallback(
+            psm, c, UA_PUBSUBCOMPONENT_CONNECTION);
         return ret;
     }
 
@@ -113,13 +125,16 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
 
     /* Notify the application that a new Connection was created.
      * This may internally adjust the config */
-    UA_Server *server = psm->sc.server;
+    UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
         UA_StatusCode res = server->config.pubSubConfig.
             componentLifecycleCallback(server, c->head.identifier,
                                        UA_PUBSUBCOMPONENT_CONNECTION, false);
         if(res != UA_STATUSCODE_GOOD) {
-            UA_PubSubConnection_delete(psm, c);
+            /* The app refused the component; free without re-asking the
+             * lifecycle callback (it would re-reject and leak the node). */
+            UA_PubSubComponent_freeWithoutLifecycleCallback(
+                psm, c, UA_PUBSUBCOMPONENT_CONNECTION);
             return res;
         }
     }
@@ -142,7 +157,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
 static void
 delayedPubSubConnection_delete(void *application, void *context) {
     UA_PubSubManager *psm = (UA_PubSubManager*)application;
-    UA_Server *server = psm->sc.server;
+    UA_Server *server = psm->drv.server;
     UA_PubSubConnection *c = (UA_PubSubConnection*)context;
     lockServer(server);
     UA_PubSubConnection_delete(psm, c);
@@ -154,11 +169,12 @@ delayedPubSubConnection_delete(void *application, void *context) {
  * the connection callback. */
 UA_StatusCode
 UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    /* Check with the application if we can remove */
-    UA_Server *server = psm->sc.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
+    /* Check with the application if we can remove. A deferred deletion calls
+     * this again when the channels are closed. Ask only on the first pass. */
+    UA_Server *server = psm->drv.server;
+    if(!c->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
         UA_StatusCode res = server->config.pubSubConfig.
             componentLifecycleCallback(server, c->head.identifier,
                                        UA_PUBSUBCOMPONENT_CONNECTION, true);
@@ -200,7 +216,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     /* The WriterGroups / ReaderGroups are not deleted. Try again in the next
      * iteration of the event loop.*/
     if(!LIST_EMPTY(&c->writerGroups) || !LIST_EMPTY(&c->readerGroups)) {
-        UA_EventLoop *el = psm->sc.server->config.eventLoop;
+        UA_EventLoop *el = psm->drv.server->config.eventLoop;
         c->dc.callback = delayedPubSubConnection_delete;
         c->dc.application = psm;
         c->dc.context = c;
@@ -210,7 +226,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
 
     /* Remove from the information model */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    deleteNode(psm->sc.server, c->head.identifier, true);
+    deleteNode(psm->drv.server, c->head.identifier, true);
 #endif
 
     /* Unlink from the server */
@@ -226,7 +242,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     return UA_STATUSCODE_GOOD;
 }
 
-static void
+void
 UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             const UA_ByteString msg) {
     UA_LOG_TRACE_PUBSUB(psm->logging, c, "Processing a received buffer");
@@ -236,43 +252,38 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
 #endif
 
     UA_Boolean processed = false;
-    UA_NetworkMessage nm;
-    memset(&nm, 0, sizeof(UA_NetworkMessage));
-
-    /* Decode the NetworkMessage with the first matching ReaderGroup */
-    UA_ReaderGroup *rg;
     UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
+    /* Each ReaderGroup must authenticate and decode with its own settings.
+     * Decryption is in-place, so retain the received ciphertext for the others. */
+    UA_ReaderGroup *rg;
     LIST_FOREACH(rg, &c->readerGroups, listEntry) {
         if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
            rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
             continue;
+        UA_ByteString copy = UA_BYTESTRING_NULL;
+        UA_ByteString buffer = msg;
+        if(rg->config.securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
+            if(UA_ByteString_copy(&msg, &copy) != UA_STATUSCODE_GOOD)
+                continue;
+            buffer = copy;
+        }
+        UA_NetworkMessage nm;
+        memset(&nm, 0, sizeof(nm));
         if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
-            res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, msg, &nm);
+            res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, buffer, &nm);
         } else {
 #ifdef UA_ENABLE_JSON_ENCODING
-            res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, msg, &nm);
+            res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, buffer, &nm);
 #else
             res = UA_STATUSCODE_BADNOTSUPPORTED;
-            UA_LOG_WARNING_PUBSUB(psm->logging, c, "JSON support is not activated");
 #endif
         }
         if(res == UA_STATUSCODE_GOOD)
-            break;
+            processed |= UA_ReaderGroup_process(psm, rg, &nm);
+        UA_NetworkMessage_clear(&nm);
+        UA_ByteString_clear(&copy);
     }
 
-    if(res != UA_STATUSCODE_GOOD)
-        goto finish;
-
-    /* Process the received message for all ReaderGroups */
-    LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-        if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-           rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
-            continue;
-        processed |= UA_ReaderGroup_process(psm, rg, &nm);
-    }
-    UA_NetworkMessage_clear(&nm);
-
- finish:
     if(!processed) {
         UA_DateTime nowM = UA_DateTime_nowMonotonic();
         if(c->silenceErrorUntil < nowM) {
@@ -297,7 +308,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
 
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
-    UA_Server *server = psm->sc.server;
+    UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.beforeStateChangeCallback) {
         server->config.pubSubConfig.
             beforeStateChangeCallback(server, c->head.identifier, &targetState);
@@ -329,7 +340,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
         case UA_PUBSUBSTATE_PREOPERATIONAL:
         case UA_PUBSUBSTATE_OPERATIONAL:
             /* Cannot go operational if the PubSubManager is not started */
-            if(psm->sc.state != UA_LIFECYCLESTATE_STARTED) {
+            if(psm->drv.state != UA_LIFECYCLESTATE_STARTED) {
                 /* Avoid repeat warnings */
                 if(oldState != UA_PUBSUBSTATE_PAUSED) {
                     UA_LOG_WARNING_PUBSUB(psm->logging, c,
@@ -388,16 +399,24 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
      * Keep the current child state as the target state for the child. */
     UA_ReaderGroup *rg;
     LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-        UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+        if(psm->pubSubInitialSetupMode && rg->config.enabled) {
+            UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL);
+        } else {
+            UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+        }
     }
     UA_WriterGroup *wg;
     LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-        UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
+        if(psm->pubSubInitialSetupMode && wg->config.enabled) {
+            UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL);
+        } else {
+            UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
+        }
     }
 
     /* Update the PubSubManager state. It will go from STOPPING to STOPPED when
      * the last socket has closed. */
-    UA_PubSubManager_setState(psm, psm->sc.state);
+    UA_PubSubManager_setState(psm, psm->drv.state);
 
     return ret;
 }
@@ -436,6 +455,8 @@ typedef struct  {
                              UA_Boolean validate);
 } ConnectionProfileMapping;
 
+/* Map each transport profile to its protocol and message encoding. A null
+ * connection callback leaves channel setup to the reader or writer groups. */
 static ConnectionProfileMapping connectionProfiles[UA_PUBSUB_PROFILES_SIZE] = {
     {UA_STRING_STATIC("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp"),
      UA_STRING_STATIC("udp"), false, UA_PubSubConnection_connectUDP},
@@ -487,6 +508,8 @@ UA_PubSubConnection_attachRecvConnection(UA_PubSubManager *psm,
                                          UA_ConnectionManager *cm,
                                          UA_PubSubConnection *c,
                                          uintptr_t connectionId) {
+    /* Reuse an already attached receive channel; otherwise reserve a free
+     * slot without exceeding the connection's channel limit. */
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
         if(c->recvChannels[i] == connectionId)
             return UA_STATUSCODE_GOOD;
@@ -506,9 +529,12 @@ UA_PubSubConnection_attachRecvConnection(UA_PubSubManager *psm,
 }
 
 static void
-UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {   
+UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {
     if(!c->cm)
         return;
+
+    /* Request closure of every channel. Closing callbacks detach the channels
+     * and complete any pending connection deletion. */
     if(c->sendChannel != 0)
         c->cm->closeConnection(c->cm, c->sendChannel);
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
@@ -528,7 +554,7 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     /* Get the context pointers */
     UA_PubSubConnection *psc = (UA_PubSubConnection*)*connectionContext;
     UA_PubSubManager *psm = (UA_PubSubManager*)application;
-    UA_Server *server = psm->sc.server;
+    UA_Server *server = psm->drv.server;
 
     UA_LOG_TRACE_PUBSUB(psm->logging, psc,
                         "Connection Callback with state %i", state);
@@ -544,6 +570,8 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         /* PSC marked for deletion and the last EventLoop connection has closed */
         if(psc->deleteFlag && psc->recvChannelsSize == 0 && psc->sendChannel == 0) {
             UA_PubSubConnection_delete(psm, psc);
+            /* The last channel may have closed while deletion was pending. */
+            UA_PubSubManager_setState(psm, psm->drv.state);
             unlockServer(server);
             return;
         }
@@ -557,7 +585,7 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
         /* Switch the psm state from stopping to stopped once the last
          * connection has closed */
-        UA_PubSubManager_setState(psm, psm->sc.state);
+        UA_PubSubManager_setState(psm, psm->drv.state);
 
         unlockServer(server);
         return;
@@ -607,19 +635,32 @@ PubSubSendChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 static UA_StatusCode
 UA_PubSubConnection_connectUDP(UA_PubSubManager *psm, UA_PubSubConnection *c,
                                UA_Boolean validate) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
     UA_NetworkAddressUrlDataType *addressUrl = (UA_NetworkAddressUrlDataType*)
         c->config.address.data;
 
-    /* Extract hostname and port */
+    /* UDP endpoints require an explicit non-zero port. */
     UA_String address;
-    UA_UInt16 port;
+    UA_UInt16 port = 0;
     UA_StatusCode res = UA_parseEndpointUrl(&addressUrl->url, &address, &port, NULL);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not parse the UDP network URL");
         return res;
     }
+    if(port == 0) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, c,
+                            "UDP network URL requires a non-zero port");
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+
+    /* Validation via a ConnectionManager is an EventLoop operation. Before
+     * server startup the ConnectionManager is intentionally still fresh and
+     * cannot open even a validation-only connection. The static parts of the
+     * configuration have been checked above; defer transport validation and
+     * socket creation until the PubSubManager becomes operational. */
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
 
     /* Detect a wildcard address for unicast receiving. The individual
      * DataSetWriters then contain additional target hostnames for sending.
@@ -698,25 +739,32 @@ UA_PubSubConnection_connectUDP(UA_PubSubManager *psm, UA_PubSubConnection *c,
 static UA_StatusCode
 UA_PubSubConnection_connectETH(UA_PubSubManager *psm, UA_PubSubConnection *c,
                                UA_Boolean validate) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
     UA_NetworkAddressUrlDataType *addressUrl = (UA_NetworkAddressUrlDataType*)
         c->config.address.data;
 
     /* Extract hostname and port */
     UA_String address;
-    UA_String vidPCP = UA_STRING_NULL;
-    UA_StatusCode res = UA_parseEndpointUrl(&addressUrl->url, &address, NULL, &vidPCP);
+
+    UA_UInt16 vid = 0;
+    UA_Byte pcp = 0;
+
+    UA_StatusCode res = UA_parseEndpointUrlEthernet(&addressUrl->url, &address, &vid, &pcp);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not parse the ETH network URL");
         return res;
     }
 
-    /* Set up the connection parameters.
-     * TDOD: Complete the considered parameters. VID, PCP, etc. */
+    /* See the UDP path above. A fresh ConnectionManager cannot perform the
+     * validation open, so defer it until server startup. */
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
+
     UA_Boolean listen = true;
-    UA_KeyValuePair kvp[4];
-    UA_KeyValueMap kvm = {4, kvp};
+    UA_KeyValuePair kvp[7];
+    UA_KeyValueMap kvm = {7, kvp};
+    
     kvp[0].key = UA_QUALIFIEDNAME(0, "address");
     UA_Variant_setScalar(&kvp[0].value, &address, &UA_TYPES[UA_TYPES_STRING]);
     kvp[1].key = UA_QUALIFIEDNAME(0, "listen");
@@ -726,6 +774,15 @@ UA_PubSubConnection_connectETH(UA_PubSubManager *psm, UA_PubSubConnection *c,
                          &UA_TYPES[UA_TYPES_STRING]);
     kvp[3].key = UA_QUALIFIEDNAME(0, "validate");
     UA_Variant_setScalar(&kvp[3].value, &validate, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_UInt16 ether_type = 0xB62C;
+    kvp[4].key = UA_QUALIFIEDNAME(0, "ethertype");
+    UA_Variant_setScalar(&kvp[4].value, &ether_type, &UA_TYPES[UA_TYPES_UINT16]);
+    
+    kvp[5].key = UA_QUALIFIEDNAME(0,"vid");
+    UA_Variant_setScalar(&kvp[5].value, &vid, &UA_TYPES[UA_TYPES_UINT16]);
+
+    kvp[6].key = UA_QUALIFIEDNAME(0,"pcp");
+    UA_Variant_setScalar(&kvp[6].value, &pcp, &UA_TYPES[UA_TYPES_BYTE]);
 
     /* Open recv channels */
     if(validate || (c->recvChannelsSize == 0 && c->readerGroupsSize > 0)) {
@@ -761,12 +818,12 @@ UA_PubSubConnection_canConnect(UA_PubSubConnection *c) {
 static UA_StatusCode
 UA_PubSubConnection_connect(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_Boolean validate) {
-    UA_LOCK_ASSERT(&psm->sc.server->serviceMutex);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    UA_EventLoop *el = psm->sc.server->config.eventLoop;
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
     if(!el) {
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "No EventLoop configured");
-        return UA_STATUSCODE_BADINTERNALERROR;;
+        return UA_STATUSCODE_BADINTERNALERROR;
     }
 
     /* Look up the connection manager for the connection */
@@ -938,10 +995,6 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "The connection parameters did not validate");
         goto errout;
     }
-
-    /* Call the state-machine. This can move the connection state from _ERROR to
-     * _DISABLED. */
-    UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED);
 
     UA_PubSubConnectionConfig_clear(&oldConfig);
     unlockServer(server);

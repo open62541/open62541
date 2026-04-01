@@ -12,8 +12,9 @@
  *    Copyright 2017 (c) Julian Grothoff
  *    Copyright 2019 (c) Kalycito Infotech Private Limited
  *    Copyright 2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
- *    Copyright 2021 (c) Fraunhofer IOSB (Author: Andreas Ebner)
+ *    Copyright 2021-2025 (c) Fraunhofer IOSB (Author: Andreas Ebner)
  *    Copyright 2022 (c) Christian von Arnim, ISW University of Stuttgart (for VDW and umati)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_SERVER_INTERNAL_H_
@@ -53,142 +54,80 @@ typedef struct {
 #endif /* !UA_ENABLE_SUBSCRIPTIONS */
 
 /********************/
-/* GDS Transaction  */
-/********************/
-
-typedef enum {
-    UA_GDSTRANSACIONSTATE_FRESH,
-    UA_GDSTRANSACIONSTATE_PENDING,
-} UA_GDSTransactionState;
-
-typedef struct {
-    UA_ByteString certificate;
-    UA_ByteString privateKey;
-    UA_NodeId certificateGroup;
-    UA_NodeId certificateType;
-} UA_GDSCertificateInfo;
-
-typedef struct {
-    UA_Server *server;
-    UA_NodeId sessionId;
-    UA_GDSTransactionState state;
-
-    UA_ByteString localCsrCertificate;
-
-    size_t certGroupSize;
-    UA_CertificateGroup *certGroups;
-
-    size_t certificateInfosSize;
-    UA_GDSCertificateInfo *certificateInfos;
-
-    /* Callback to close all SecureChannels after calling applyChanges
-     * and freeing the transaction. */
-    UA_DelayedCallback dc;
-} UA_GDSTransaction;
-
-UA_StatusCode
-UA_GDSTransaction_init(UA_GDSTransaction *transaction,
-                       UA_Server *server,
-                       const UA_NodeId sessionId);
-
-/* Returns the appropriate CertificateGroup from the transaction.
- * If the CertificateGroup does not exist in the transaction, it will be created. */
-UA_CertificateGroup*
-UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
-                                      const UA_CertificateGroup *certGroup);
-
-UA_StatusCode
-UA_GDSTransaction_addCertificateInfo(UA_GDSTransaction *transaction,
-                                     const UA_NodeId certificateGroupId,
-                                     const UA_NodeId certificateTypeId,
-                                     const UA_ByteString *certificate,
-                                     const UA_ByteString *privateKey);
-
-void
-UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
-
-void
-UA_GDSTransaction_delete(UA_GDSTransaction *transaction);
-
-/********************/
-/*   GDS Manager    */
-/********************/
-
-typedef struct {
-    /* Transaction for certificate management */
-    UA_GDSTransaction transaction;
-    /* Contains context information necessary for reading and writing the TrustList as a file type */
-    void *fileInfoContext;
-    /* Holds the ID for the repeated callback that verifies the presence of sessions
-     * with an active transaction or an open trust list */
-    UA_UInt64 checkSessionCallbackId;
-} UA_GDSManager;
-
-void
-UA_GDSManager_clear(UA_GDSManager *gdsManager);
-
-/********************/
-/* Server Component */
-/********************/
-
-/* ServerComponents have an explicit lifecycle. But they can only be started
- * when the underlying server is started. The starting/stopping of
- * ServerComponents is asynchronous. That is, they might require several
- * iterations of the EventLoop to finish starting/stopping.
- *
- * ServerComponents can only be deleted when they are STOPPED. The server will
- * not fully shut down as long as there is a component remaining. */
-
-typedef struct UA_ServerComponent {
-    UA_UInt64 identifier;
-    UA_String name;
-    ZIP_ENTRY(UA_ServerComponent) treeEntry;
-    UA_LifecycleState state;
-    UA_Server *server; /* Every ServerComponent has a backpointer to the server */
-
-    /* Starting fails if the server is not also already started */
-    UA_StatusCode (*start)(struct UA_ServerComponent *sc, UA_Server *server);
-
-    /* Stopping is asynchronous and might need a few iterations of the main-loop
-     * to succeed. */
-    void (*stop)(struct UA_ServerComponent *sc);
-
-    /* Clean up the ServerComponent. Can fail if it is not stopped. This does
-     * not free the memory and does not remove from the ziptree. */
-    UA_StatusCode (*clear)(struct UA_ServerComponent *sc);
-
-    /* To be set by the server. So the component can notify the server about
-     * asynchronous state changes. */
-    void (*notifyState)(struct UA_ServerComponent *sc,
-                        UA_LifecycleState state);
-} UA_ServerComponent;
-
-enum ZIP_CMP
-cmpServerComponent(const UA_UInt64 *a, const UA_UInt64 *b);
-
-typedef ZIP_HEAD(UA_ServerComponentTree, UA_ServerComponent) UA_ServerComponentTree;
-
-ZIP_FUNCTIONS(UA_ServerComponentTree, UA_ServerComponent, treeEntry,
-              UA_UInt64, identifier, cmpServerComponent)
-
-/* Assigns the identifier if the pointer is non-NULL.
- * Starts the component if the server is started. */
-void
-addServerComponent(UA_Server *server, UA_ServerComponent *sc,
-                   UA_UInt64 *identifier);
-
-UA_ServerComponent *
-getServerComponentByName(UA_Server *server, UA_String name);
-
-/********************/
 /* Server Structure */
 /********************/
+
+#ifdef UA_ENABLE_RBAC
+
+/* Internal role-permission entry with reference counting.
+ * Multiple nodes can share the same entry via the permissionIndex stored
+ * in the node head. Entries originating from the server configuration
+ * presets have refCount set to UA_ROLEPERMISSIONS_REFCOUNT_PROTECTED to
+ * prevent deletion during server runtime. */
+typedef struct {
+    size_t rolePermissionsSize;
+    UA_RolePermission *rolePermissions;
+    size_t refCount;
+} UA_RolePermissionEntry;
+
+/* Namespace metadata for default role permissions.
+ * Per OPC UA Part 5: If a node has no explicit RolePermissions,
+ * the DefaultRolePermissions from the namespace's NamespaceMetadata apply. */
+typedef struct {
+    size_t entriesSize;
+    UA_RolePermission *entries;
+} UA_NamespaceMetadata;
+
+/* Internal RBAC lifecycle */
+UA_StatusCode UA_Server_initRBAC(UA_Server *server);
+void UA_Server_cleanupRBAC(UA_Server *server);
+
+/* Initialize RBAC information model (NS0 role representations and methods) */
+UA_StatusCode initNS0RBAC(UA_Server *server);
+
+#endif /* UA_ENABLE_RBAC */
+
+
+typedef struct RegisteredServerRecord {
+    LIST_ENTRY(RegisteredServerRecord) pointers;
+    UA_RegisteredServer registeredServer;
+    /* Name of the ServerOnNetwork entry of the registration. That is the
+     * mdnsServerName from RegisterServer2 or else the first ServerName. Stored
+     * to remove the entry without the original request. */
+    UA_String mdnsServerName;
+    /* The announce flag of the ServerOnNetwork entry when it was last added
+     * or updated */
+    UA_Boolean announce;
+    UA_DateTime lastSeen;
+} RegisteredServerRecord;
+
 
 typedef struct session_list_entry {
     UA_DelayedCallback cleanupCallback;
     LIST_ENTRY(session_list_entry) pointers;
     UA_Session session;
 } session_list_entry;
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+
+/* Internal accumulator marker. Reserved ModelChange verb bits must never be
+ * serialized; finalization demultiplexes and removes this bit first. */
+#define UA_CHANGESTRUCTUREVERBMASK_SEMANTIC_INTERNAL ((UA_Byte)0x80u)
+
+/* Changes accumulated for one logical operation or service request. */
+typedef struct {
+    UA_ModelChangeStructureDataType change;
+    UA_NodeId nodeVersionId;
+    UA_Int64 nodeVersion;
+} UA_ChangeEntry;
+
+typedef struct {
+    size_t changesSize;
+    size_t changesCapacity;
+    UA_ChangeEntry *changes;
+} UA_ModelChangeAccumulator;
+
+#endif
 
 struct UA_Server {
     /* Config */
@@ -202,23 +141,44 @@ struct UA_Server {
     UA_LifecycleState state;
     UA_UInt64 houseKeepingCallbackId;
 
-    UA_UInt64 serverComponentIds; /* Counter to assign ids from */
-    UA_ServerComponentTree serverComponents;
+    /* ServerCapabilities derived from the config during startup */
+    UA_UInt64 serverCapabilities;
+
+    /* List of registered drivers. The internally created drivers furthermore
+     * have direct pointers for fast access below. */
+    UA_Driver *drivers; /* linked-list of all SC */
+    UA_Driver *binaryDriver;
+    UA_Driver *webSocketDriver;
+    UA_Driver *httpDriver;
+    UA_Driver *reverseBinaryDriver;
+    UA_Driver *discoveryDriver;
+    UA_Driver *pubSubDriver;
 
     UA_AsyncManager asyncManager;
+
+    /* Custom datatypes that are internally created and cleaned up at the end of
+     * the server lifecycle. The next->pointer points to the server config. So
+     * we can use customTypes_internal as the universal entry. */
+    UA_DataTypeArray *customTypes_internal;
+    size_t customTypes_internalSize;
 
     /* Session Management */
     LIST_HEAD(session_list, session_list_entry) sessions;
     UA_UInt32 sessionCount;
     UA_UInt32 activeSessionCount;
+    UA_UInt32 sessionCleanupPending;
 
     /* Session for local access to the services for upkeep and the C API. Comes
      * equipped with all possible access rights (Session Id: 1). */
     UA_Session adminSession;
 
-    /* SecureChannels */
+    /* Non-NULL during the processing of a request */
+    const UA_RequestHeader *currentRequest;
+
+    /* All server-side SecureChannels. Direct transports remain outside the
+     * hard UASC token lifecycle and statistics. */
     TAILQ_HEAD(, UA_SecureChannel) channels;
-    UA_UInt32 lastChannelId;
+    UA_UInt32 nextChannelId;
     UA_UInt32 lastTokenId;
 
     /* Namespaces */
@@ -228,6 +188,12 @@ struct UA_Server {
     /* For bootstrapping, omit some consistency checks, creating a reference to
      * the parent and member instantiation */
     UA_Boolean bootstrapNS0;
+
+    /* The ServerProfileArray node holds a declaration from the config */
+    UA_Boolean serverProfileArrayDeclared;
+
+    /* Current depth while recursively instantiating node children */
+    size_t nodeInstantiationDepth;
 
     /* Subscriptions */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
@@ -243,30 +209,106 @@ struct UA_Server {
                                                  * from a session. */
     UA_UInt32 lastSubscriptionId; /* To generate unique SubscriptionIds */
 
-# ifdef UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS
-    LIST_HEAD(, UA_ConditionSource) conditionSources;
-    UA_NodeId refreshEvents[2];
-# endif
+#endif
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    /* Generates server-wide NodeVersion values. The representation in the
+     * AddressSpace is the decimal String form of this counter. */
+    UA_Int64 nodeVersionCounter;
+
+    /* Model changes are accumulated across reentrant calls and finalized when
+     * the outermost operation returns. */
+    size_t modelChangeSuppressionDepth;
+    size_t modelChangeDepth;
+    UA_ModelChangeAccumulator modelChanges;
 #endif
 
 #if UA_MULTITHREADING >= 100
     UA_Lock serviceMutex;
 #endif
 
-    /* This gets transmitted as part of the ReadRequest and was part of
-     * Operation_Read. Use the following variable to pass the argument to
-     * Operation_Read in order to have the same internal API for all async
-     * operations. This is save as the Read-Request is always behind the server
-     * mutex. */
-    UA_TimestampsToReturn ttr;
+    /* If we emit audit events for every write, we need to prevent recursions.
+     * For the write-audit-event we first need to read the old value. This in
+     * turn might trigger another write if a beforeRead-callback is attached to
+     * the variable. */
+    UA_Boolean preventAuditEventRecursion;
 
     /* Statistics */
     UA_SecureChannelStatistics secureChannelStatistics;
     UA_ServerDiagnosticsSummaryDataType serverDiagnosticsSummary;
 
-    /* GDS Manager for certificate management */
-    UA_GDSManager gdsManager;
+#ifdef UA_ENABLE_RBAC
+    /* Internal role-permission configurations. Nodes reference entries
+     * in this array via their permissionIndex field. Entries from the
+     * initial config presets have refCount set to
+     * UA_ROLEPERMISSIONS_REFCOUNT_PROTECTED and are never deleted. */
+    size_t rolePermissionsSize;
+    UA_RolePermissionEntry *rolePermissions;
+
+    /* Internal role registry. Roles from the config are marked as
+     * protected and cannot be removed at runtime. */
+    size_t rolesSize;
+    UA_Role *roles;
+    UA_Boolean *rolesProtected; /* Parallel array: true for config roles */
+
+    /* Namespace metadata: default role permissions per namespace */
+    size_t namespaceMetadataSize;
+    UA_NamespaceMetadata *namespaceMetadata;
+#endif
+
+    /* Registered Servers */
+    LIST_HEAD(, RegisteredServerRecord) registeredServers;
+    size_t registeredServersSize;
+    size_t maxRegisteredServers;
+
+    /* Servers On Network
+     * TODO: Use a TAILQ for easier updates */
+    UA_UInt32 serversOnNetworkRecordCounter;
+    UA_DateTime lastCounterResetTime;
+    size_t serversOnNetworkSize;
+    UA_ServerOnNetwork *serversOnNetwork;
 };
+
+/* In case the configuration was updated. Make the ->next pointer in the
+ * internal customTypes point into the configuration. */
+const UA_DataTypeArray *
+serverCustomTypes(UA_Server *server);
+
+/* Exact lookup followed by simple-alias resolution. Takes the service lock
+ * internally. Unregistered structured types and cyclic hierarchies fail. */
+const UA_DataType *
+resolveDataTypeRepresentation(UA_Server *server, const UA_NodeId *typeId);
+
+/* Add a DiscoveryUrl if it is not already configured. Returns true only if
+ * this call added the URL, so temporary transports can remove what they own. */
+UA_Boolean
+addServerDiscoveryUrl(UA_Server *server, const UA_String *url);
+
+void
+removeServerDiscoveryUrl(UA_Server *server, const UA_String *url);
+
+/* Re-derive server->serverCapabilities from the configured bitmask and the
+ * ApplicationType. This validates and normalizes the configuration. */
+void
+setupServerCapabilities(UA_Server *server);
+
+/* Returns the bit of the capability identifier. Zero if it is unknown. */
+UA_UInt64
+getServerCapability(const UA_String *identifier);
+
+/* Writes the identifiers of the capabilities in the bitmask to out and returns
+ * their number. The strings point to static memory. */
+#define UA_SERVERCAPABILITIES_MAX 64
+size_t
+getServerCapabilityIdentifiers(UA_UInt64 capabilities,
+                               UA_String out[UA_SERVERCAPABILITIES_MAX]);
+
+/* Whether the URL uses opc.http or opc.https. */
+UA_Boolean
+getHttpUrlSecurity(const UA_String *url, UA_Boolean *secure);
+
+UA_ConnectionManager *
+findConnectionManager(UA_EventLoop *eventLoop, const UA_String *protocol);
 
 /***********************/
 /* References Handling */
@@ -291,6 +333,18 @@ ZIP_FUNCTIONS(UA_ReferenceNameTree, UA_ReferenceTargetTreeElem, nameTreeEntry,
 /* SecureChannel Handling */
 /**************************/
 
+/* Validate the certificate using the CertificateGroup and generate the
+ * appropriate audit events if the validation fails. If the session is non-NULL,
+ * then it gets used for logging. The ApplicationDescription can also be NULL.
+ * Then the ApplicationUri doesn't get checked against the certificate. */
+UA_StatusCode
+validateCertificate(UA_Server *server, UA_CertificateGroup *cg,
+                    const UA_SecurityPolicy *securityPolicy,
+                    UA_SecureChannel *channel, UA_Session *session,
+                    const char *logPrefix,
+                    const UA_ApplicationDescription *ad,
+                    const UA_ByteString certificate);
+
 void
 serverNetworkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                       void *application, void **connectionContext,
@@ -299,14 +353,54 @@ serverNetworkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                       UA_ByteString msg);
 
 UA_StatusCode
-sendServiceFault(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 requestId,
-                 UA_UInt32 requestHandle, UA_StatusCode statusCode);
+sendServiceFault(UA_Server *server, UA_SecureChannel *channel,
+                 UA_UInt64 responseToken, UA_UInt32 requestHandle,
+                 UA_StatusCode statusCode);
+
+/* Validate the remote certificate received in the OPN message and create the
+ * SecureChannel context. This is needed before OPN is decrypted. */
+UA_StatusCode
+processOPN_AsymHeader(void *application, UA_SecureChannel *channel,
+                      const UA_AsymmetricAlgorithmSecurityHeader *asymHeader);
 
 /* Gets the a pointer to the context of a security policy supported by the
  * server matched by the security policy uri. */
 UA_SecurityPolicy *
 getSecurityPolicyByUri(const UA_Server *server,
                        const UA_String *securityPolicyUri);
+
+/* Get only the #None or #Basic256Sha256 postfix of a SecurityPolicyUri */
+UA_String
+securityPolicyUriPostfix(const UA_String uri);
+
+UA_SecurityPolicy *
+getSecurityPolicyByPostfix(const UA_Server *server,
+                           const UA_String uriPostfix);
+
+void
+notifySecureChannel(UA_Server *server, UA_SecureChannel *channel,
+                    UA_ApplicationNotificationType type);
+
+/* The built-in, read-only ns0 SecureChannel attribute keys -- the same
+ * background information sent with the notifySecureChannel payload. Used to
+ * restrict ns0 attribute keys to this predefined set (plus the one writable
+ * "maxMessageSize") in UA_Server_{get,set,delete}SecureChannelAttribute. */
+#define UA_SECURECHANNEL_BUILTIN_ATTRIBUTES_SIZE 16
+extern const UA_QualifiedName
+    UA_SecureChannel_builtinAttributeKeys[UA_SECURECHANNEL_BUILTIN_ATTRIBUTES_SIZE];
+
+/* Computes the current value of one built-in attribute directly from the
+ * live channel state -- nothing is cached in channel->attributes. Returns
+ * false if key does not match one of UA_SecureChannel_builtinAttributeKeys.
+ * *out may shallow-reference a stable channel member, or (for values that
+ * need a conversion or a default, e.g. connection-id) channel-owned scratch
+ * storage in channel->builtinAttributeScratch -- valid for as long as the
+ * channel is, but overwritten by the next call for that same key on this
+ * channel. */
+UA_Boolean
+UA_SecureChannel_getBuiltinAttribute(UA_SecureChannel *channel,
+                                     const UA_QualifiedName *key,
+                                     UA_Variant *out);
 
 /********************/
 /* Session Handling */
@@ -325,22 +419,23 @@ getBoundSession(UA_Server *server, const UA_SecureChannel *channel,
                 const UA_NodeId *token, UA_Session **session);
 
 UA_StatusCode
-UA_Server_createSession(UA_Server *server, UA_SecureChannel *channel,
-                        const UA_CreateSessionRequest *request, UA_Session **session);
+UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
+                  const UA_CreateSessionRequest *request,
+                  UA_Session **session);
 
 void
-UA_Server_removeSession(UA_Server *server, session_list_entry *sentry,
-                        UA_ShutdownReason shutdownReason);
-
-UA_StatusCode
-UA_Server_removeSessionByToken(UA_Server *server, const UA_NodeId *token,
-                               UA_ShutdownReason shutdownReason);
+UA_Session_remove(UA_Server *server, UA_Session *session,
+                  UA_ShutdownReason shutdownReason);
 
 void
-UA_Server_cleanupSessions(UA_Server *server, UA_DateTime nowMonotonic);
+cleanupSessions(UA_Server *server, UA_DateTime nowMonotonic);
 
 UA_Session *
 getSessionByToken(UA_Server *server, const UA_NodeId *token);
+
+/* Lookup without applying lifetime or channel-binding checks. */
+UA_Session *
+findSessionByToken(UA_Server *server, const UA_NodeId *token);
 
 UA_Session *
 getSessionById(UA_Server *server, const UA_NodeId *sessionId);
@@ -355,22 +450,156 @@ getSessionById(UA_Server *server, const UA_NodeId *sessionId);
 typedef UA_StatusCode (*UA_EditNodeCallback)(UA_Server*, UA_Session*,
                                              UA_Node *node, void*);
 UA_StatusCode
-UA_Server_editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
-                   UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
-                   UA_BrowseDirection referenceDirections,
-                   UA_EditNodeCallback callback, void *data);
+editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+         UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
+         UA_BrowseDirection referenceDirections,
+         UA_EditNodeCallback callback, void *data);
+
+/* Search for a child with a given browseNamee. Returns the first match. Does
+ * not touch outChildNodeId if no child is found. */
+UA_StatusCode
+findChildByBrowsename(UA_Server *server, UA_Session *session,
+                      const UA_NodeId parentId, UA_NodeClass nodeClassMask,
+                      const UA_Byte refType, const UA_NodeId refTypeId,
+                      const UA_QualifiedName *browseName,
+                      UA_NodeId *outChildNodeId);
 
 /*********************/
 /* Utility Functions */
 /*********************/
 
+#ifdef UA_ENABLE_AUDITING
+void
+auditOpenSecureChannelEvent(UA_Server *server, UA_SecureChannel *channel,
+                            const UA_OpenSecureChannelRequest *req,
+                            const UA_OpenSecureChannelResponse *resp);
+
+void
+auditCloseSecureChannelEvent(UA_Server *server, UA_SecureChannel *channel);
+
+void
+auditCreateSessionEvent(UA_Server *server, UA_SecureChannel *channel,
+                        UA_Session *session, const UA_CreateSessionRequest *req,
+                        const UA_CreateSessionResponse *resp);
+
+void
+auditActivateSessionEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                          const UA_ActivateSessionRequest *req,
+                          const UA_ActivateSessionResponse *resp);
+
+void
+auditCloseSessionEvent(UA_Server *server, UA_Session *session);
+
+void
+auditCancelEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                 UA_Boolean status, UA_StatusCode statusCodeId, UA_UInt32 requestHandle);
+
+void
+auditCertificateEvent(UA_Server *server, UA_ApplicationNotificationType type,
+                      UA_SecureChannel *channel, UA_Session *session,
+                      const char *serviceName, UA_StatusCode statusCodeId,
+                      UA_ByteString certificate, UA_String message);
+
+void
+auditCertificateDataMismatchEvent(UA_Server *server,
+                                  UA_SecureChannel *channel, UA_Session *session,
+                                  const char *serviceName, UA_StatusCode statusCodeId,
+                                  UA_ByteString certificate, UA_String invalidUri);
+
+void
+auditAddNodesEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                   UA_Boolean status, size_t itemsSize, UA_AddNodesItem *items);
+
+void
+auditDeleteNodesEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                      UA_Boolean status, size_t itemsSize, UA_DeleteNodesItem *items);
+
+void
+auditAddReferencesEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                        UA_Boolean status, size_t itemsSize, UA_AddReferencesItem *items);
+
+void
+auditDeleteReferencesEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                           UA_Boolean status, size_t itemsSize, UA_DeleteReferencesItem *items);
+
+void
+auditWriteUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                      UA_Boolean status, const UA_NodeId *sourceNode,
+                      UA_UInt32 attributeId, const UA_String indexRange,
+                      const UA_Variant *newValue, const UA_Variant *oldValue);
+
+void
+auditMethodUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
+                       UA_Boolean status, const UA_NodeId *sourceNode,
+                       const UA_NodeId *methodNode, UA_StatusCode statusCodeId,
+                       size_t inputsSize, UA_Variant *inputs,
+                       size_t outputsSize, UA_Variant *outputs);
+#endif
+
 void setServerLifecycleState(UA_Server *server, UA_LifecycleState state);
+
+void
+notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
+                  const UA_KeyValueMap payload);
 
 void setupNs1Uri(UA_Server *server);
 UA_UInt16 addNamespace(UA_Server *server, const UA_String name);
 
 UA_Boolean
 UA_Node_hasSubTypeOrInstances(const UA_NodeHead *head);
+
+/* Return the NodeVersion Property of the node. HasProperty subtypes are
+ * included. The returned NodeId is a deep copy and has to be cleared by the
+ * caller. */
+UA_StatusCode
+getNodeVersionProperty(UA_Server *server, const UA_NodeHead *head,
+                       const UA_ReferenceTypeSet *propertyRefs, UA_NodeId *outPropertyId);
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+
+void
+UA_ModelChangeAccumulator_init(UA_ModelChangeAccumulator *acc);
+
+void
+UA_ModelChangeAccumulator_clear(UA_ModelChangeAccumulator *acc);
+
+UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
+UA_ModelChangeAccumulator_record(UA_Server *server,
+                                 UA_ModelChangeAccumulator *acc,
+                                 const UA_NodeId *affected,
+                                 UA_Byte verb);
+
+/* Emit one GeneralModelChangeEvent for the accumulated changes and clear the
+ * accumulator. Requires the service mutex. An empty accumulator is simply
+ * cleared and does not emit an Event. */
+void
+UA_ModelChangeAccumulator_finalize(UA_Server *server,
+                                   UA_ModelChangeAccumulator *acc);
+
+void beginModelChange(UA_Server *server);
+void endModelChange(UA_Server *server);
+void recordModelChangeEvent(UA_Server *server, const UA_NodeId *affected,
+                            UA_Byte verb);
+void recordSemanticPropertyChange(UA_Server *server,
+                                  const UA_NodeHead *property);
+
+#endif /* UA_ENABLE_SUBSCRIPTIONS_EVENTS */
+
+#ifndef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+static UA_INLINE void beginModelChange(UA_Server *server) { (void)server; }
+static UA_INLINE void endModelChange(UA_Server *server) { (void)server; }
+static UA_INLINE void
+recordModelChangeEvent(UA_Server *server, const UA_NodeId *affected, UA_Byte verb) {
+    (void)server;
+    (void)affected;
+    (void)verb;
+}
+static UA_INLINE void
+recordSemanticPropertyChange(UA_Server *server, const UA_NodeHead *property) {
+    (void)server;
+    (void)property;
+}
+#endif
 
 /* Recursively searches "upwards" in the tree following specific reference types */
 UA_Boolean
@@ -397,47 +626,52 @@ UA_StatusCode
 referenceTypeIndices(UA_Server *server, const UA_NodeId *refType,
                      UA_ReferenceTypeSet *indices, UA_Boolean includeSubtypes);
 
-/* Returns the recursive type and interface hierarchy of the node */
+/* Returns the recursive type hierarchy for an Object/ObjectType or
+ * Variable/VariableType. Does not return interfaces. */
 UA_StatusCode
-getParentTypeAndInterfaceHierarchy(UA_Server *server, const UA_NodeId *typeNode,
-                                   UA_NodeId **typeHierarchy, size_t *typeHierarchySize);
+getTypeAndInterfaceHierarchy(UA_Server *server, const UA_NodeId *leafNode,
+                             UA_Boolean includeLeaf, UA_NodeId **typeHierarchy,
+                             size_t *typeHierarchySize);
 
 /* Returns the recursive interface hierarchy of the node */
 UA_StatusCode
-getAllInterfaceChildNodeIds(UA_Server *server, const UA_NodeId *objectNode, const UA_NodeId *objectTypeNode,
-                                   UA_NodeId **interfaceChildNodes, size_t *interfaceChildNodesSize);
+getAllInterfaces(UA_Server *server, const UA_NodeId *objectNode,
+                 UA_NodeId **interfaceNodes, size_t *interfaceNodesSize);
 
-#ifdef UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS
-
-UA_StatusCode
-UA_getConditionId(UA_Server *server, const UA_NodeId *conditionNodeId,
-                  UA_NodeId *outConditionId);
-
-void
-UA_ConditionList_delete(UA_Server *server);
-
-UA_Boolean
-isConditionOrBranch(UA_Server *server,
-                    const UA_NodeId *condition,
-                    const UA_NodeId *conditionSource,
-                    UA_Boolean *isCallerAC);
-
-#endif /* UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS */
-
-/* Returns the type node from the node on the stack top. The type node is pushed
- * on the stack and returned. */
+/* Returns the first "HasTypeDefinition" or "HasSubtype" reference to the
+ * (parent) type. Some types have very many instances. If the type is created
+ * ad-hoc by the Nodestore, the attributeMask and reference characterization can
+ * be used to return only relevant attributes/references. */
 const UA_Node *
-getNodeType(UA_Server *server, const UA_NodeHead *nodeHead);
+getNodeType(UA_Server *server, const UA_NodeHead *nodeHead,
+            UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
+            UA_BrowseDirection referenceDirections);
 
 /* Returns whether the response is done (async call or not) */
 UA_Boolean
 processRequest(UA_Server *server, UA_SecureChannel *channel,
-               UA_UInt32 requestId, UA_ServiceDescription *sd,
+               UA_UInt64 responseToken, UA_ServiceDescription *sd,
                const UA_Request *request, UA_Response *response);
 
+/* Initialize and process an already decoded service request. The caller owns
+ * the response storage, may amend a synchronous response, and is responsible
+ * for sending and clearing it. The server must be locked. */
+UA_Boolean
+processDecodedServiceRequest(UA_Server *server, UA_SecureChannel *channel,
+                             UA_UInt64 responseToken,
+                             UA_ServiceDescription *sd,
+                             const UA_Request *request, UA_Response *response);
+
+/* Abandon service state after its transport can no longer deliver a response.
+ * The server must be locked. */
+void
+abandonServiceRequest(UA_Server *server, UA_SecureChannel *channel,
+                      UA_UInt64 responseToken);
+
 UA_StatusCode
-sendResponse(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 requestId,
-             UA_Response *response, const UA_DataType *responseType);
+sendResponse(UA_Server *server, UA_SecureChannel *channel,
+             UA_UInt64 responseToken, UA_Response *response,
+             const UA_DataType *responseType);
 
 typedef void (*UA_ServiceOperation)(UA_Server *server, UA_Session *session,
                                     const void *context,
@@ -454,7 +688,7 @@ allocProcessServiceOperations(UA_Server *server, UA_Session *session,
                               const UA_DataType *requestOperationsType,
                               size_t *responseOperations,
                               const UA_DataType *responseOperationsType)
-    UA_FUNC_ATTR_WARN_UNUSED_RESULT;
+    UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT;
 
 /*********************/
 /* Locking/Unlocking */
@@ -502,13 +736,19 @@ UA_StatusCode
 setMethodNode_callback(UA_Server *server, const UA_NodeId methodNodeId,
                        UA_MethodCallback methodCallback);
 
+/* OutputArguments metadata is resolved dynamically and may have changed. */
+static UA_INLINE UA_StatusCode
+checkMethodOutputArguments(size_t outputSize, size_t expectedOutputSize) {
+    if(outputSize < expectedOutputSize)
+        return UA_STATUSCODE_BADARGUMENTSMISSING;
+    if(outputSize > expectedOutputSize)
+        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle);
-
-void
-Operation_Write(UA_Server *server, UA_Session *session,
-                const UA_WriteValue *wv, UA_StatusCode *result);
 
 UA_StatusCode
 writeAttribute(UA_Server *server, UA_Session *session,
@@ -547,6 +787,44 @@ readWithSession(UA_Server *server, UA_Session *session,
                 const UA_ReadValueId *item,
                 UA_TimestampsToReturn timestampsToReturn);
 
+/* Execute attribute operations for a node that is already borrowed from the
+ * nodestore. These are the pointer-based cores of Operation_Read and
+ * Operation_Write. The caller must hold the service mutex and keep the node
+ * alive for the duration of the call. */
+UA_Boolean
+Operation_ReadWithNode(UA_Server *server, UA_Session *session,
+                       const UA_Node *node, UA_TimestampsToReturn ttr,
+                       const UA_ReadValueId *rvi, UA_DataValue *dv,
+                       UA_Boolean *nonNullable);
+
+UA_Boolean
+Operation_WriteWithNode(UA_Server *server, UA_Session *session,
+                        UA_Node *node, const UA_WriteValue *wv,
+                        UA_StatusCode *result);
+
+/* Synchronous facades. Results must be initialized. The optional node is
+ * borrowed for the duration of the read. All require the service mutex. */
+void
+readNoAsync(UA_Server *server, UA_Session *session, const UA_Node *node,
+            UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
+            UA_DataValue *result);
+
+UA_StatusCode
+writeNoAsync(UA_Server *server, UA_Session *session, const UA_WriteValue *value);
+
+void
+callNoAsync(UA_Server *server, UA_Session *session,
+            const UA_CallMethodRequest *request, UA_CallMethodResult *result);
+
+UA_StatusCode
+readValueAttributeRaw(UA_Server *server, UA_Session *session,
+                      const UA_VariableNode *node, UA_DataValue *result);
+
+void
+Operation_Read_complete(UA_Server *server, UA_DataValue *value,
+                        UA_TimestampsToReturn ttr, UA_UInt32 attributeId,
+                        UA_Boolean nonNullable);
+
 UA_StatusCode
 readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
                   const UA_AttributeId attributeId, void *v);
@@ -559,40 +837,30 @@ readObjectProperty(UA_Server *server, const UA_NodeId objectId,
 UA_BrowsePathResult
 translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath);
 
-#ifdef UA_ENABLE_SUBSCRIPTIONS
+/* Translate from a node that is already borrowed from the nodestore. The
+ * caller must hold the service mutex and keep the node alive for the duration
+ * of the operation. */
+UA_BrowsePathResult
+translateBrowsePathToNodeIdsWithNode(UA_Server *server,
+                                     const UA_Node *startingNode,
+                                     const UA_BrowsePath *browsePath);
 
-UA_Subscription *
-getSubscriptionById(UA_Server *server, UA_UInt32 subscriptionId);
-
-#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-
-UA_StatusCode
-createEvent(UA_Server *server, const UA_NodeId eventType,
-            UA_NodeId *outNodeId);
-
-UA_StatusCode
-triggerEvent(UA_Server *server, const UA_NodeId eventNodeId,
-             const UA_NodeId origin, UA_ByteString *outEventId,
-             const UA_Boolean deleteEventNode);
-
-/* Filters the given event with the given filter and writes the results into a
- * notification */
-UA_StatusCode
-filterEvent(UA_Server *server, UA_Session *session,
-            const UA_NodeId *eventNode, UA_EventFilter *filter,
-            UA_EventFieldList *efl, UA_EventFilterResult *result);
-
-#endif /* UA_ENABLE_SUBSCRIPTIONS_EVENTS */
-
-#endif /* UA_ENABLE_SUBSCRIPTIONS */
-
-/* Returns a configured SecurityPolicy with encryption. Use Basic256Sha256 if
- * available. Otherwise use any encrypted SecurityPolicy. */
+/* Returns the "best" configured SecurityPolicy with encryption. The _NONE type
+ * is the wildcard for any SecurityPolicy. */
 UA_SecurityPolicy *
-getDefaultEncryptedSecurityPolicy(UA_Server *server);
+getDefaultEncryptedSecurityPolicy(UA_Server *server,
+                                  UA_SecurityPolicyType type);
 
+/* Returns the Server certificate a Client needs to encrypt a UserIdentityToken
+ * for the endpoint. */
+const UA_ByteString *
+getUserTokenEncryptionCertificate(UA_Server *server,
+                                  const UA_EndpointDescription *ed);
+
+/* If the channel is non-NULL, then only compatible endpoints are returned.
+ * Depending on ECC/RSA for the SecurityPolicy of the existing channel. */
 UA_StatusCode
-setCurrentEndPointsArray(UA_Server *server, const UA_String endpointURL,
+setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
                          UA_String *profileUris, size_t profileUrisSize,
                          UA_EndpointDescription **arr, size_t *arrSize);
 
@@ -626,19 +894,110 @@ UA_StatusCode
 addRepeatedCallback(UA_Server *server, UA_ServerCallback callback,
                     void *data, UA_Double interval_ms, UA_UInt64 *callbackId);
 
-#ifdef UA_ENABLE_DISCOVERY
-UA_ServerComponent * UA_DiscoveryManager_new(void);
-#endif
+UA_Driver * UA_DiscoveryManager_new(void);
 
-UA_ServerComponent * UA_BinaryProtocolManager_new(UA_Server *server);
+/* Narrow registration-state access for white-box tests. */
+UA_Client *
+UA_DiscoveryManager_getPendingRegistration(UA_Server *server,
+                                           UA_Boolean *register2);
+UA_StatusCode
+UA_DiscoveryManager_cancelPendingRegistration(UA_Server *server);
+void cleanupRegisteredServers(UA_Server *server);
 
+/* Binary protocol handling shared by stream-based server transports */
+#define UA_MAXSERVERCONNECTIONS 16
+
+typedef struct {
+    UA_ConnectionState state;
+    uintptr_t connectionId;
+    UA_ConnectionManager *connectionManager;
+} UA_ServerConnection;
+
+typedef struct UA_BinaryProtocolManager UA_BinaryProtocolManager;
+
+typedef UA_StatusCode
+(*UA_BinaryProtocolManagerStartTransport)(UA_BinaryProtocolManager *bpm);
+
+typedef void
+(*UA_BinaryProtocolManagerAddDiscoveryUrl)(UA_BinaryProtocolManager *bpm,
+                                           const UA_KeyValueMap *params);
+
+struct UA_BinaryProtocolManager {
+    UA_Driver drv;
+    const UA_Logger *logging; /* shortcut */
+    UA_String protocolName;   /* Transport name used for logging */
+    UA_UInt64 houseKeepingCallbackId;
+    UA_ConnectionConfig connectionConfig;
+
+    UA_ServerConnection serverConnections[UA_MAXSERVERCONNECTIONS];
+    size_t serverConnectionsSize;
+
+    /* SecureChannels */
+    TAILQ_HEAD(, UA_SecureChannel) channels;
+
+    /* Transport-specific setup and discovery handling */
+    UA_BinaryProtocolManagerStartTransport startTransport;
+    UA_BinaryProtocolManagerAddDiscoveryUrl addDiscoveryUrl;
+};
+
+void
+UA_BinaryProtocolManager_init(UA_BinaryProtocolManager *bpm,
+                              const UA_String name,
+                              const UA_String protocolName,
+                              UA_BinaryProtocolManagerStartTransport startTransport,
+                              UA_BinaryProtocolManagerAddDiscoveryUrl addDiscoveryUrl);
+
+void
+UA_BinaryConnectionConfig_set(UA_ConnectionConfig *connectionConfig,
+                              UA_UInt32 bufSize, UA_UInt32 maxMsgSize,
+                              UA_UInt32 maxChunks);
+
+UA_Driver * UA_BinaryProtocolManager_new(void);
+
+UA_Driver * UA_WebSocketProtocolManager_new(void);
+UA_Driver * UA_HttpProtocolManager_new(void);
+UA_StatusCode UA_HttpProtocolManager_validateConfig(UA_Driver *drv);
+UA_Boolean UA_HttpProtocolManager_isListening(const UA_Driver *drv);
+
+UA_StatusCode registerSecureChannel(UA_Server *server,
+                                    UA_SecureChannel *channel);
+void unregisterSecureChannel(UA_Server *server, UA_SecureChannel *channel);
+void shutdownSecureChannel(UA_Server *server, UA_SecureChannel *channel,
+                           UA_ShutdownReason reason);
+
+void shutdownHttpSecureChannel(UA_Server *server, UA_SecureChannel *channel,
+                               UA_ShutdownReason reason);
+UA_StatusCode sendHttpServiceResponse(UA_Server *server,
+                                      UA_SecureChannel *channel,
+                                      UA_UInt64 responseToken, void *payload,
+                                      const UA_DataType *payloadType);
+
+UA_Driver * UA_ReverseBinaryProtocolManager_new(void);
+UA_Boolean UA_ReverseBinaryProtocolManager_hasReverseConnects(const UA_Driver *drv);
+
+UA_StatusCode
+processSecureChannelMessage(UA_Server *server, UA_SecureChannel *channel,
+                            UA_MessageType messagetype, UA_UInt32 requestId,
+                            UA_ByteString *message);
+
+UA_StatusCode
+createServerSecureChannel(UA_Server *server,
+                          const UA_ConnectionConfig *connectionConfig,
+                          UA_ConnectionManager *cm,
+                          uintptr_t connectionId, const UA_KeyValueMap *params,
+                          UA_SecureChannel **outChannel);
+
+void
+deleteServerSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 #ifdef UA_ENABLE_PUBSUB
-UA_ServerComponent * UA_PubSubManager_new(UA_Server *server);
+UA_Driver * UA_PubSubManager_new(UA_Server *server);
 #endif
 
-UA_String
-securityPolicyUriPostfix(const UA_String uri);
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+/* AuthenticationToken of the session prepared by the message fuzzer. */
+extern UA_NodeId unsafe_fuzz_authenticationToken;
+#endif
 
 /***********/
 /* RefTree */
@@ -674,12 +1033,12 @@ typedef struct {
     size_t size;     /* used space */
 } RefTree;
 
-UA_StatusCode UA_FUNC_ATTR_WARN_UNUSED_RESULT
+UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
 RefTree_init(RefTree *rt);
 
 void RefTree_clear(RefTree *rt);
 
-UA_StatusCode UA_FUNC_ATTR_WARN_UNUSED_RESULT
+UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
 RefTree_addNodeId(RefTree *rt, const UA_NodeId *target, UA_Boolean *duplicate);
 
 UA_Boolean
@@ -687,6 +1046,15 @@ RefTree_contains(RefTree *rt, const UA_ExpandedNodeId *target);
 
 UA_Boolean
 RefTree_containsNodeId(RefTree *rt, const UA_NodeId *target);
+
+/* Browse recursive starting from all nodes already in the rt. Add matching
+ * targets to the rt and continue. Does not clean up the rt in case of an
+ * error. */
+UA_StatusCode
+browseRecursiveRefTree(UA_Server *server, RefTree *rt,
+                       UA_BrowseDirection browseDirection,
+                       const UA_ReferenceTypeSet *refTypes,
+                       UA_UInt32 nodeClassMask);
 
 /***************************************/
 /* Check Information Model Consistency */
@@ -750,9 +1118,25 @@ struct BrowseOpts {
     UA_Boolean recursive;
 };
 
+/* Return all matching references without creating a continuation point. */
+UA_BrowseResult
+browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd);
+
+/* Browse a node already borrowed from the nodestore. The caller must hold the
+ * service mutex and keep the node alive for the duration of the operation. */
 void
-Operation_Browse(UA_Server *server, UA_Session *session, const UA_UInt32 *maxrefs,
-                 const UA_BrowseDescription *descr, UA_BrowseResult *result);
+Operation_BrowseWithNode(UA_Server *server, UA_Session *session,
+                         const UA_Node *node,
+                         const void *context /* UA_UInt32 */,
+                         const void *request /* UA_BrowseDescription */,
+                         void *response /* UA_BrowseResult */);
+
+/* External data either from a datasource callback or with a _beforeRead
+ * callback where fresh values get switched in on demand. Variables with an
+ * external data source require monitoring with a sampling interval. As we
+ * cannot just hook into the write service to get all changes. */
+UA_Boolean
+VariableNode_externalDataSource(const UA_VariableNode *vn);
 
 /************/
 /* AddNodes */
@@ -798,9 +1182,23 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId);
 
+/* Complete the begin phase for a node already inserted by addNode_raw. Adds
+ * defining references and runs the early constructors. Deletes the raw node
+ * on failure. */
+UA_StatusCode
+addNode_prepare(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+                const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
+                const UA_NodeId *typeDefinitionId);
+
 /* Type-check type-definition; Run the constructors */
 UA_StatusCode
 addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId);
+
+/* Call the global early constructor after the defining references have been
+ * added and before automatic child instantiation. */
+UA_StatusCode
+callEarlyConstructors(UA_Server *server, UA_Session *session,
+                      const UA_NodeId *nodeId);
 
 /**********************/
 /* Create Namespace 0 */
@@ -808,11 +1206,22 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId);
 
 UA_StatusCode initNS0(UA_Server *server);
 
-#ifdef UA_ENABLE_GDS_PUSHMANAGEMENT
-UA_StatusCode
-initNS0PushManagement(UA_Server *server);
-#endif
+/* Connect data sources to existing NS0 nodes */
+UA_StatusCode initNS0_dataSources(UA_Server *server);
 
+/* Write the ServerConfiguration variables that mirror the
+ * ApplicationDescription of the server config */
+UA_StatusCode writeNs0ApplicationDescription(UA_Server *server);
+
+/* Copy the configured profile declarations into the AddressSpace. During
+ * startup, an empty declaration is reported. */
+UA_StatusCode writeNs0ServerProfileArray(UA_Server *server, UA_Boolean startup);
+
+/* Write the ServerCapabilities derived during startup */
+UA_StatusCode writeNs0ServerCapabilities(UA_Server *server);
+
+/* Write the MaxTrustListSize of the server config */
+UA_StatusCode writeNs0MaxTrustListSize(UA_Server *server);
 
 #ifdef UA_ENABLE_DIAGNOSTICS
 void createSessionObject(UA_Server *server, UA_Session *session);
@@ -923,14 +1332,6 @@ UA_Session_getNodeDisplayName(const UA_Session *session,
 UA_LocalizedText
 UA_Session_getNodeDescription(const UA_Session *session,
                               const UA_NodeHead *head);
-
-UA_StatusCode
-UA_Node_insertOrUpdateDisplayName(UA_NodeHead *head,
-                                  const UA_LocalizedText *value);
-
-UA_StatusCode
-UA_Node_insertOrUpdateDescription(UA_NodeHead *head,
-                                  const UA_LocalizedText *value);
 
 _UA_END_DECLS
 

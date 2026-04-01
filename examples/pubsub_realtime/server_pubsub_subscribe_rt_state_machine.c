@@ -15,10 +15,13 @@
 
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #define PUBSUB_CONFIG_FIELD_COUNT 10
 
@@ -104,7 +107,7 @@ listenUDP(void *_) {
     }
 
     /* Bind the socket */
-    result = bind(listenSocket, info->ai_addr, (socklen_t)info->ai_addrlen);
+    result = bind(listenSocket, info->ai_addr, info->ai_addrlen);
     if(result < 0) {
         printf("XXX Cannot bind the socket\n");
         return NULL;
@@ -336,7 +339,7 @@ addDataSetReader(UA_Server *server) {
         UA_NodeId_copy(&UA_TYPES[UA_TYPES_UINT32].typeId,
                        &pMetaData->fields[i].dataType);
         pMetaData->fields[i].builtInType = UA_NS0ID_UINT32;
-        pMetaData->fields[i].name =  UA_STRING_ALLOC("UInt32 varibale");
+        pMetaData->fields[i].name =  UA_STRING_ALLOC("UInt32 variable");
         pMetaData->fields[i].valueRank = -1; /* scalar */
     }
 
@@ -372,6 +375,9 @@ int main(int argc, char **argv) {
     /* Return value initialized to Status Good */
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     server = UA_Server_new();
+
+    /* Use a different TCP port from the publisher running on the same host. */
+    UA_ServerConfig_setMinimal(UA_Server_getConfig(server), 4841, NULL);
 
     addPubSubConnection(server);
     addReaderGroup(server);

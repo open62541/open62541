@@ -14,6 +14,8 @@
  *    Copyright 2017-2018 (c) Thomas Stalder, Blue Time Concept SA
  *    Copyright 2018 (c) Fabian Arndt, Root-Core
  *    Copyright 2017-2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
+  *   Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include "ua_server_internal.h"
@@ -51,11 +53,60 @@ setSubscriptionSettings(UA_Server *server, UA_Subscription *subscription,
     subscription->priority = priority;
 }
 
+void
+notifySubscription(UA_Server *server, UA_Subscription *sub,
+                   UA_ApplicationNotificationType type) {
+    UA_STATIC_THREAD_LOCAL UA_KeyValuePair createSubData[8] = {
+        {{0, UA_STRING_STATIC("session-id")}, {0}},
+        {{0, UA_STRING_STATIC("subscription-id")}, {0}},
+        {{0, UA_STRING_STATIC("publishing-interval")}, {0}},
+        {{0, UA_STRING_STATIC("lifetime-count")}, {0}},
+        {{0, UA_STRING_STATIC("max-keepalive-count")}, {0}},
+        {{0, UA_STRING_STATIC("max-notifications-per-publish")}, {0}},
+        {{0, UA_STRING_STATIC("priority")}, {0}},
+        {{0, UA_STRING_STATIC("publishing-enabled")}, {0}}
+    };
+    UA_KeyValueMap createSubMap = {8, createSubData};
+
+    UA_NodeId sessionId = (sub->session) ? sub->session->sessionId : UA_NODEID_NULL;
+    UA_Boolean enabled = (sub->state == UA_SUBSCRIPTIONSTATE_ENABLED);
+
+    UA_Variant_setScalar(&createSubData[0].value, &sessionId,
+                         &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&createSubData[1].value, &sub->subscriptionId,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&createSubData[2].value, &sub->publishingInterval,
+                         &UA_TYPES[UA_TYPES_DOUBLE]);
+    UA_Variant_setScalar(&createSubData[3].value, &sub->lifeTimeCount,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&createSubData[4].value, &sub->maxKeepAliveCount,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&createSubData[5].value, &sub->notificationsPerPublish,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&createSubData[6].value, &sub->priority,
+                         &UA_TYPES[UA_TYPES_BYTE]);
+    UA_Variant_setScalar(&createSubData[7].value, &enabled,
+                         &UA_TYPES[UA_TYPES_BOOLEAN]);
+
+    /* Notify the application */
+    notifyApplication(server, type, createSubMap);
+}
+
 UA_Boolean
 Service_CreateSubscription(UA_Server *server, UA_Session *session,
-                           const UA_CreateSubscriptionRequest *request,
-                           UA_CreateSubscriptionResponse *response) {
+                           const void *request_, void *response_) {
+    const UA_CreateSubscriptionRequest *request = (const UA_CreateSubscriptionRequest*)request_;
+    UA_CreateSubscriptionResponse *response = (UA_CreateSubscriptionResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
+
+    /* Check with AccessControl if the creation is allowed */
+    if(server->config.accessControl.allowCreateSubscription &&
+       !server->config.accessControl.
+           allowCreateSubscription(server, &server->config.accessControl,
+                                   &session->sessionId, session->context)) {
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return true;
+    }
 
     /* Check limits for the number of subscriptions */
     if(((server->config.maxSubscriptions != 0) &&
@@ -109,9 +160,13 @@ Service_CreateSubscription(UA_Server *server, UA_Session *session,
                              "publish callback with error code %s",
                              sub->subscriptionId, UA_StatusCode_name(res));
         response->responseHeader.serviceResult = res;
-        UA_Subscription_delete(server, sub);
+        UA_Subscription_delete(server, sub, false);
         return true;
     }
+
+    /* Notify the application */
+    notifySubscription(server, sub,
+                       UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_CREATED);
 
     UA_LOG_INFO_SUBSCRIPTION(server->config.logging, sub,
                              "Subscription created (Publishing interval %.2fms, "
@@ -128,10 +183,30 @@ Service_CreateSubscription(UA_Server *server, UA_Session *session,
     return true;
 }
 
+struct UpdateSamplingContext {
+    UA_Server *server;
+    UA_Double oldPublishingInterval;
+};
+
+static void *
+updateSamplingIntervalVisitor(void *context, UA_MonitoredItem *mon) {
+    struct UpdateSamplingContext *ctx =
+        (struct UpdateSamplingContext*)context;
+
+    if(mon->parameters.samplingInterval == mon->subscription->publishingInterval ||
+       mon->parameters.samplingInterval == ctx->oldPublishingInterval) {
+        UA_MonitoredItem_unregisterSampling(ctx->server, mon);
+        UA_MonitoredItem_registerSampling(ctx->server, mon);
+    }
+
+    return NULL;
+}
+
 UA_Boolean
 Service_ModifySubscription(UA_Server *server, UA_Session *session,
-                           const UA_ModifySubscriptionRequest *request,
-                           UA_ModifySubscriptionResponse *response) {
+                           const void *request_, void *response_) {
+    const UA_ModifySubscriptionRequest *request = (const UA_ModifySubscriptionRequest*)request_;
+    UA_ModifySubscriptionResponse *response = (UA_ModifySubscriptionResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing ModifySubscriptionRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -160,20 +235,17 @@ Service_ModifySubscription(UA_Server *server, UA_Session *session,
         /* Change the repeated callback to the new interval. This cannot fail as
          * memory is reused. */
         if(sub->publishCallbackId > 0)
-            changeRepeatedCallbackInterval(server, sub->publishCallbackId,
-                                           sub->publishingInterval);
+            Subscription_setPublishTimer(server, sub);
 
         /* For each MonitoredItem check if it was/shall be attached to the
          * publish interval. This ensures that we have less cyclic callbacks
          * registered and that the notifications are fresh. */
-        UA_MonitoredItem *mon;
-        LIST_FOREACH(mon, &sub->monitoredItems, listEntry) {
-            if(mon->parameters.samplingInterval == sub->publishingInterval ||
-               mon->parameters.samplingInterval == oldPublishingInterval) {
-                UA_MonitoredItem_unregisterSampling(server, mon);
-                UA_MonitoredItem_registerSampling(server, mon);
-            }
-        }
+        struct UpdateSamplingContext ctx;
+        ctx.server = server;
+        ctx.oldPublishingInterval = oldPublishingInterval;
+
+        ZIP_ITER(UA_MonitoredItemIdTree, &sub->monitoredItemsById,
+                 updateSamplingIntervalVisitor, &ctx);
     }
 
     /* If the priority has changed, re-enter the subscription to the
@@ -182,6 +254,10 @@ Service_ModifySubscription(UA_Server *server, UA_Session *session,
         UA_Session_detachSubscription(server, session, sub, false);
         UA_Session_attachSubscription(session, sub);
     }
+
+    /* Notify the application */
+    notifySubscription(server, sub,
+                       UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_MODIFIED);
 
     /* Set the response */
     response->revisedPublishingInterval = sub->publishingInterval;
@@ -198,9 +274,12 @@ Service_ModifySubscription(UA_Server *server, UA_Session *session,
 
 static void
 Operation_SetPublishingMode(UA_Server *server, UA_Session *session,
-                            const UA_Boolean *publishingEnabled,
-                            const UA_UInt32 *subscriptionId,
-                            UA_StatusCode *result) {
+                            const void *context /* UA_Boolean */,
+                            const void *request /* UA_UInt32 */,
+                            void *response /* UA_StatusCode */) {
+    const UA_Boolean *publishingEnabled = (const UA_Boolean*)context;
+    const UA_UInt32 *subscriptionId = (const UA_UInt32*)request;
+    UA_StatusCode *result = (UA_StatusCode*)response;
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, *subscriptionId);
     if(!sub) {
@@ -215,12 +294,17 @@ Operation_SetPublishingMode(UA_Server *server, UA_Session *session,
 
     /* Reset the lifetime counter */
     Subscription_resetLifetime(sub);
+
+    /* Notify the application */
+    notifySubscription(server, sub,
+                       UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_PUBLISHINGMODE);
 }
 
 UA_Boolean
 Service_SetPublishingMode(UA_Server *server, UA_Session *session,
-                          const UA_SetPublishingModeRequest *request,
-                          UA_SetPublishingModeResponse *response) {
+                          const void *request_, void *response_) {
+    const UA_SetPublishingModeRequest *request = (const UA_SetPublishingModeRequest*)request_;
+    UA_SetPublishingModeResponse *response = (UA_SetPublishingModeResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing SetPublishingModeRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -228,7 +312,7 @@ Service_SetPublishingMode(UA_Server *server, UA_Session *session,
     UA_Boolean publishingEnabled = request->publishingEnabled; /* request is const */
     response->responseHeader.serviceResult =
         allocProcessServiceOperations(server, session,
-                                      (UA_ServiceOperation)Operation_SetPublishingMode,
+                                      Operation_SetPublishingMode,
                                       &publishingEnabled, &request->subscriptionIdsSize,
                                       &UA_TYPES[UA_TYPES_UINT32], &response->resultsSize,
                                       &UA_TYPES[UA_TYPES_STATUSCODE]);
@@ -238,11 +322,13 @@ Service_SetPublishingMode(UA_Server *server, UA_Session *session,
 
 UA_Boolean
 Service_Publish(UA_Server *server, UA_Session *session,
-                const UA_PublishRequest *request,
-                UA_PublishResponse *response) {
+                const void *request_, void *response_) {
+    const UA_PublishRequest *request = (const UA_PublishRequest*)request_;
+    UA_PublishResponse *response = (UA_PublishResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
-                         "Processing PublishRequest with RequestId %u",
-                         server->asyncManager.currentRequestId);
+                         "Processing PublishRequest with response token %"
+                         PRIu64,
+                         server->asyncManager.currentResponseToken);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Return an error if the session has no subscription */
@@ -283,7 +369,7 @@ Service_Publish(UA_Server *server, UA_Session *session,
 
     /* <--- Async response from here on ---> */
 
-    entry->requestId = server->asyncManager.currentRequestId;
+    entry->responseToken = server->asyncManager.currentResponseToken;
     entry_response->responseHeader.requestHandle = request->requestHeader.requestHandle;
 
     /* Delete Acknowledged Subscription Messages */
@@ -356,8 +442,14 @@ Service_Publish(UA_Server *server, UA_Session *session,
 }
 
 static void
-Operation_DeleteSubscription(UA_Server *server, UA_Session *session, void *_,
-                             const UA_UInt32 *subscriptionId, UA_StatusCode *result) {
+Operation_DeleteSubscription(UA_Server *server, UA_Session *session,
+                             const void *context /* unused */,
+                             const void *request /* UA_UInt32 */,
+                             void *response /* UA_StatusCode */) {
+    const UA_UInt32 *subscriptionId = (const UA_UInt32*)request;
+    UA_StatusCode *result = (UA_StatusCode*)response;
+    (void)context;
+    /* Find the Subscription */
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, *subscriptionId);
     if(!sub) {
         *result = UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
@@ -368,24 +460,23 @@ Operation_DeleteSubscription(UA_Server *server, UA_Session *session, void *_,
         return;
     }
 
-    UA_Subscription_delete(server, sub);
+    /* Delete the Subscription */
+    UA_Subscription_delete(server, sub, true);
     *result = UA_STATUSCODE_GOOD;
-    UA_LOG_DEBUG_SESSION(server->config.logging, session,
-                         "Subscription %" PRIu32 " | Subscription deleted",
-                         *subscriptionId);
 }
 
 UA_Boolean
 Service_DeleteSubscriptions(UA_Server *server, UA_Session *session,
-                            const UA_DeleteSubscriptionsRequest *request,
-                            UA_DeleteSubscriptionsResponse *response) {
+                            const void *request_, void *response_) {
+    const UA_DeleteSubscriptionsRequest *request = (const UA_DeleteSubscriptionsRequest*)request_;
+    UA_DeleteSubscriptionsResponse *response = (UA_DeleteSubscriptionsResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing DeleteSubscriptionsRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     response->responseHeader.serviceResult =
         allocProcessServiceOperations(server, session,
-                                      (UA_ServiceOperation)Operation_DeleteSubscription,
+                                      Operation_DeleteSubscription,
                                       NULL, &request->subscriptionIdsSize,
                                       &UA_TYPES[UA_TYPES_UINT32], &response->resultsSize,
                                       &UA_TYPES[UA_TYPES_STATUSCODE]);
@@ -394,8 +485,9 @@ Service_DeleteSubscriptions(UA_Server *server, UA_Session *session,
 
 UA_Boolean
 Service_Republish(UA_Server *server, UA_Session *session,
-                  const UA_RepublishRequest *request,
-                  UA_RepublishResponse *response) {
+                  const void *request_, void *response_) {
+    const UA_RepublishRequest *request = (const UA_RepublishRequest*)request_;
+    UA_RepublishResponse *response = (UA_RepublishResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing RepublishRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -459,11 +551,40 @@ setTransferredSequenceNumbers(const UA_Subscription *sub, UA_TransferResult *res
     return UA_STATUSCODE_GOOD;
 }
 
+static void *
+setMonitoredItemSubscriptionVisitor(void *context, UA_MonitoredItem *mon) {
+    mon->subscription = (UA_Subscription*)context;
+    return NULL;
+}
+
+/* The Session has the identity of the Session the Subscription was detached
+ * from. Same rules as the default AccessControl for attached Subscriptions: The
+ * same user. For anonymous users the same client application, which is only
+ * verified (against the client certificate) on secure SecureChannels. */
+static UA_Boolean
+isDetachedSubscriptionOwner(const UA_Subscription *sub, const UA_Session *session) {
+    if(!sub->ownerKnown || sub->ownerTokenType != session->userTokenType ||
+       !UA_String_equal(&sub->ownerUserId, &session->clientUserIdOfSession))
+        return false;
+    if(sub->ownerUserId.length > 0)
+        return true;
+    UA_Boolean secure = session->channel &&
+        session->channel->securityMode != UA_MESSAGESECURITYMODE_NONE;
+    return sub->ownerSecure && secure && sub->ownerApplicationUri.length > 0 &&
+        UA_String_equal(&sub->ownerApplicationUri,
+                        &session->clientDescription.applicationUri);
+}
+
 static void
 Operation_TransferSubscription(UA_Server *server, UA_Session *session,
-                               const UA_Boolean *sendInitialValues,
-                               const UA_UInt32 *subscriptionId,
-                               UA_TransferResult *result) {
+                               const void *context /* UA_Boolean */,
+                               const void *request /* UA_UInt32 */,
+                               void *response /* UA_TransferResult */) {
+    const UA_Boolean *sendInitialValues = (const UA_Boolean*)context;
+    const UA_UInt32 *subscriptionId = (const UA_UInt32*)request;
+    UA_TransferResult *result = (UA_TransferResult*)response;
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
     /* Get the subscription. This requires a server-wide lookup instead of the
      * usual session-wide lookup. */
     UA_Subscription *sub = getSubscriptionById(server, *subscriptionId);
@@ -487,9 +608,15 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
         return;
     }
 
+    /* A detached Subscription has no Session to compare against. Check the
+     * identity of the Session it was detached from. */
+    if(!oldSession && !isDetachedSubscriptionOwner(sub, session)) {
+        result->statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
+    }
+
     /* Check with AccessControl if the transfer is allowed */
     if(server->config.accessControl.allowTransferSubscription) {
-        UA_LOCK_ASSERT(&server->serviceMutex);
         if(!server->config.accessControl.
            allowTransferSubscription(server, &server->config.accessControl,
                                      oldSession ? &oldSession->sessionId : NULL,
@@ -530,6 +657,11 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
      * that all backpointers are set correctly. */
     memcpy(newSub, sub, sizeof(UA_Subscription));
 
+    /* The owner identity remains with (and is freed by) the original */
+    newSub->ownerKnown = false;
+    UA_String_init(&newSub->ownerUserId);
+    UA_String_init(&newSub->ownerApplicationUri);
+
     /* Set to the same state as the original subscription */
     newSub->publishCallbackId = 0;
     result->statusCode = Subscription_setState(server, newSub, sub->state);
@@ -544,15 +676,25 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 
     /* <-- The point of no return --> */
 
+    /* Mark the old subscription as transferred to prevent incorrect
+     * diagnostic counter updates when it is deleted */
+    sub->wasTransferred = true;
+
     /* Move over the MonitoredItems and adjust the backpointers */
-    LIST_INIT(&newSub->monitoredItems);
-    UA_MonitoredItem *mon, *mon_tmp;
-    LIST_FOREACH_SAFE(mon, &sub->monitoredItems, listEntry, mon_tmp) {
-        LIST_REMOVE(mon, listEntry);
-        mon->subscription = newSub;
-        LIST_INSERT_HEAD(&newSub->monitoredItems, mon, listEntry);
-    }
+    newSub->monitoredItemsById = sub->monitoredItemsById;
+    ZIP_INIT(&sub->monitoredItemsById);
     sub->monitoredItemsSize = 0;
+    ZIP_ITER(UA_MonitoredItemIdTree, &newSub->monitoredItemsById,
+             setMonitoredItemSubscriptionVisitor, newSub);
+
+    /* Move over the samplingMonitoredItems and adjust the backpointers */
+    LIST_INIT(&newSub->samplingMonitoredItems);
+    UA_MonitoredItem *smon, *smon_tmp;
+    LIST_FOREACH_SAFE(smon, &sub->samplingMonitoredItems, sampling.subscriptionSampling, smon_tmp) {
+        LIST_REMOVE(smon, sampling.subscriptionSampling);
+        LIST_INSERT_HEAD(&newSub->samplingMonitoredItems, smon,
+                         sampling.subscriptionSampling);
+    }
 
     /* Move over the notification queue */
     TAILQ_INIT(&newSub->notificationQueue);
@@ -585,13 +727,31 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
     /* Attach to the session */
     UA_Session_attachSubscription(session, newSub);
 
-    UA_LOG_INFO_SUBSCRIPTION(server->config.logging, newSub, "Transferred to this Session");
+    /* Notify the application */
+    notifySubscription(server, newSub,
+                       UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_TRANSFERRED);
+
+    UA_LOG_INFO_SUBSCRIPTION(server->config.logging, newSub,
+                             "Transferred to this Session");
 
     /* Set StatusChange in the original subscription and force publish. This
      * also removes the Subscription, even if there was no PublishResponse
      * queued to send a StatusChangeNotification. */
+    UA_Boolean publishReqQueued = oldSession && oldSession->responseQueueSize > 0;
     sub->statusChange = UA_STATUSCODE_GOODSUBSCRIPTIONTRANSFERRED;
     UA_Subscription_publish(server, sub);
+
+    /* No PublishRequest was queued on the old Session, so the original
+     * subscription remains until it can send the StatusChangeNotification.
+     * Mark it late and move it to the front of the Session's queue. Then the
+     * next PublishRequest of the old Session is answered with the
+     * StatusChangeNotification and not with the notifications (or keep-alive)
+     * of another late Subscription. */
+    if(oldSession && !publishReqQueued && sub->session == oldSession) {
+        sub->late = true;
+        TAILQ_REMOVE(&oldSession->subscriptions, sub, sessionListEntry);
+        TAILQ_INSERT_HEAD(&oldSession->subscriptions, sub, sessionListEntry);
+    }
 
     /* Re-create notifications with the current values for the new subscription */
     if(*sendInitialValues)
@@ -616,15 +776,17 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 
 UA_Boolean
 Service_TransferSubscriptions(UA_Server *server, UA_Session *session,
-                              const UA_TransferSubscriptionsRequest *request,
-                              UA_TransferSubscriptionsResponse *response) {
+                              const void *request_, void *response_) {
+    const UA_TransferSubscriptionsRequest *request =
+        (const UA_TransferSubscriptionsRequest*)request_;
+    UA_TransferSubscriptionsResponse *response = (UA_TransferSubscriptionsResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing TransferSubscriptionsRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     response->responseHeader.serviceResult =
         allocProcessServiceOperations(server, session,
-                                      (UA_ServiceOperation)Operation_TransferSubscription,
+                                      Operation_TransferSubscription,
                                       &request->sendInitialValues,
                                       &request->subscriptionIdsSize,
                                       &UA_TYPES[UA_TYPES_UINT32],

@@ -15,19 +15,11 @@
 #include <mbedtls/x509.h>
 #include <mbedtls/oid.h>
 #include <mbedtls/x509_crt.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/version.h>
-#include <mbedtls/sha256.h>
-#if defined(MBEDTLS_USE_PSA_CRYPTO)
 #include <mbedtls/psa_util.h>
-#endif
+#include <mbedtls/platform_util.h>
 
 #include "securitypolicy_common.h"
-
-#define REMOTECERTIFICATETRUSTED 1
-#define ISSUERKNOWN              2
-#define DUALPARENT               3
-#define PARENTFOUND              4
+#include "securitypolicy_mbedtls_compat.h"
 
 /* Configuration parameters */
 
@@ -35,13 +27,10 @@
 #define MEMORYCERTSTORE_PARAMINDEX_MAXTRUSTLISTSIZE 0
 #define MEMORYCERTSTORE_PARAMINDEX_MAXREJECTEDLISTSIZE 1
 
-static const struct {
-    UA_QualifiedName name;
-    const UA_DataType *type;
-    UA_Boolean required;
-} MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMETERSSIZE] = {
-    {{0, UA_STRING_STATIC("max-trust-listsize")}, &UA_TYPES[UA_TYPES_UINT16], false},
-    {{0, UA_STRING_STATIC("max-rejected-listsize")}, &UA_TYPES[UA_TYPES_STRING], false}
+static const UA_KeyValueRestriction
+MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMETERSSIZE] = {
+    {{0, UA_STRING_STATIC("max-trust-listsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
+    {{0, UA_STRING_STATIC("max-rejected-listsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
 };
 
 typedef struct {
@@ -52,8 +41,6 @@ typedef struct {
     UA_UInt32 maxTrustListSize;
     UA_UInt32 maxRejectedListSize;
 
-    UA_Boolean reloadRequired;
-
     mbedtls_x509_crt trustedCertificates;
     mbedtls_x509_crt issuerCertificates;
     mbedtls_x509_crl trustedCrls;
@@ -62,73 +49,94 @@ typedef struct {
 
 static UA_Boolean mbedtlsCheckCA(mbedtls_x509_crt *cert);
 
+static UA_Boolean
+certificateGroupValidByteString(const UA_ByteString *value) {
+    return value && (value->length == 0 || value->data);
+}
+
+typedef UA_StatusCode
+(*TrustListMutation)(const UA_TrustListDataType *src,
+                     UA_TrustListDataType *dst);
+
+static UA_StatusCode
+MemoryCertStore_updateTrustList(UA_CertificateGroup *certGroup,
+                                const UA_TrustListDataType *trustList,
+                                TrustListMutation mutation);
+
 static UA_StatusCode
 MemoryCertStore_removeFromTrustList(UA_CertificateGroup *certGroup, const UA_TrustListDataType *trustList) {
     /* Check parameter */
-    if(certGroup == NULL || trustList == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !trustList)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
-    context->reloadRequired = true;
-    return UA_TrustListDataType_remove(trustList, &context->trustList);
+    return MemoryCertStore_updateTrustList(
+        certGroup, trustList, UA_TrustListDataType_remove);
 }
 
 static UA_StatusCode
 MemoryCertStore_getTrustList(UA_CertificateGroup *certGroup, UA_TrustListDataType *trustList) {
     /* Check parameter */
-    if(certGroup == NULL || trustList == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !trustList)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
-    return UA_TrustListDataType_copy(&context->trustList, trustList);
+    UA_TrustListDataType masked = context->trustList;
+    masked.specifiedLists = trustList->specifiedLists & UA_TRUSTLISTMASKS_ALL;
+    if(!(masked.specifiedLists & UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES)) {
+        masked.trustedCertificatesSize = 0;
+        masked.trustedCertificates = NULL;
+    }
+    if(!(masked.specifiedLists & UA_TRUSTLISTMASKS_TRUSTEDCRLS)) {
+        masked.trustedCrlsSize = 0;
+        masked.trustedCrls = NULL;
+    }
+    if(!(masked.specifiedLists & UA_TRUSTLISTMASKS_ISSUERCERTIFICATES)) {
+        masked.issuerCertificatesSize = 0;
+        masked.issuerCertificates = NULL;
+    }
+    if(!(masked.specifiedLists & UA_TRUSTLISTMASKS_ISSUERCRLS)) {
+        masked.issuerCrlsSize = 0;
+        masked.issuerCrls = NULL;
+    }
+    return UA_TrustListDataType_copy(&masked, trustList);
 }
 
 static UA_StatusCode
 MemoryCertStore_setTrustList(UA_CertificateGroup *certGroup, const UA_TrustListDataType *trustList) {
     /* Check parameter */
-    if(certGroup == NULL || trustList == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !trustList)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
-    if(context->maxTrustListSize != 0 && UA_TrustListDataType_getSize(trustList) > context->maxTrustListSize) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-    context->reloadRequired = true;
-    /* Remove the section of the trust list that needs to be reset, while keeping the remaining parts intact */
-    return UA_TrustListDataType_set(trustList, &context->trustList);
+    return MemoryCertStore_updateTrustList(
+        certGroup, trustList, UA_TrustListDataType_set);
 }
 
 static UA_StatusCode
 MemoryCertStore_addToTrustList(UA_CertificateGroup *certGroup, const UA_TrustListDataType *trustList) {
     /* Check parameter */
-    if(certGroup == NULL || trustList == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !trustList)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
-    if(context->maxTrustListSize != 0 && UA_TrustListDataType_getSize(&context->trustList) + UA_TrustListDataType_getSize(trustList) > context->maxTrustListSize) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-    context->reloadRequired = true;
-    return UA_TrustListDataType_add(trustList, &context->trustList);
+    return MemoryCertStore_updateTrustList(
+        certGroup, trustList, UA_TrustListDataType_add);
 }
 
 static UA_StatusCode
 MemoryCertStore_getRejectedList(UA_CertificateGroup *certGroup, UA_ByteString **rejectedList, size_t *rejectedListSize) {
     /* Check parameter */
-    if(certGroup == NULL || rejectedList == NULL || rejectedListSize == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !rejectedList || !rejectedListSize)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
     UA_StatusCode retval = UA_Array_copy(context->rejectedCertificates, context->rejectedCertificatesSize,
                                          (void**)rejectedList, &UA_TYPES[UA_TYPES_BYTESTRING]);
 
-    if(retval == UA_STATUSCODE_GOOD)
+    if(retval == UA_STATUSCODE_GOOD) {
         *rejectedListSize = context->rejectedCertificatesSize;
+    } else {
+        *rejectedList = NULL;
+        *rejectedListSize = 0;
+    }
 
     return retval;
 }
@@ -157,6 +165,7 @@ mbedtlsFindCrls(UA_CertificateGroup *certGroup, const UA_ByteString *certificate
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(certGroup->logging, UA_LOGCATEGORY_SECURITYPOLICY,
             "An error occurred while parsing the certificate.");
+        mbedtls_x509_crt_free(&cert);
         return retval;
     }
 
@@ -177,6 +186,7 @@ mbedtlsFindCrls(UA_CertificateGroup *certGroup, const UA_ByteString *certificate
         if(retval != UA_STATUSCODE_GOOD) {
             UA_LOG_WARNING(certGroup->logging, UA_LOGCATEGORY_SECURITYPOLICY,
                 "An error occurred while parsing the crl.");
+            mbedtls_x509_crl_free(&crl);
             mbedtls_x509_crt_free(&cert);
             return retval;
         }
@@ -209,9 +219,8 @@ MemoryCertStore_getCertificateCrls(UA_CertificateGroup *certGroup, const UA_Byte
                                    const UA_Boolean isTrusted, UA_ByteString **crls,
                                    size_t *crlsSize) {
     /* Check parameter */
-    if(certGroup == NULL || certificate == NULL || crls == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !certificate || !crls || !crlsSize)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
 
@@ -230,9 +239,8 @@ MemoryCertStore_getCertificateCrls(UA_CertificateGroup *certGroup, const UA_Byte
 static UA_StatusCode
 MemoryCertStore_addToRejectedList(UA_CertificateGroup *certGroup, const UA_ByteString *certificate) {
     /* Check parameter */
-    if(certGroup == NULL || certificate == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !certificate)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
 
@@ -247,9 +255,14 @@ MemoryCertStore_addToRejectedList(UA_CertificateGroup *certGroup, const UA_ByteS
         return UA_Array_appendCopy((void**)&context->rejectedCertificates, &context->rejectedCertificatesSize,
                                    certificate, &UA_TYPES[UA_TYPES_BYTESTRING]);
     }
-    UA_Array_delete(context->rejectedCertificates, context->rejectedCertificatesSize, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    context->rejectedCertificates = NULL;
-    context->rejectedCertificatesSize = 0;
+    /* Evict only the oldest entry instead of dropping the entire history. */
+    UA_ByteString_clear(&context->rejectedCertificates[0]);
+    if(context->rejectedCertificatesSize > 1) {
+        memmove(&context->rejectedCertificates[0],
+                &context->rejectedCertificates[1],
+                (context->rejectedCertificatesSize - 1) * sizeof(UA_ByteString));
+    }
+    context->rejectedCertificatesSize--;
     return UA_Array_appendCopy((void**)&context->rejectedCertificates, &context->rejectedCertificatesSize,
                                certificate, &UA_TYPES[UA_TYPES_BYTESTRING]);
 }
@@ -282,78 +295,153 @@ MemoryCertStore_clear(UA_CertificateGroup *certGroup) {
 }
 
 static UA_StatusCode
-reloadCertificates(UA_CertificateGroup *certGroup) {
-    /* Check parameter */
-    if(certGroup == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
-    UA_ByteString data;
-    UA_ByteString_init(&data);
-    int err = 0;
-
-    mbedtls_x509_crt_free(&context->trustedCertificates);
-    mbedtls_x509_crt_init(&context->trustedCertificates);
-    for(size_t i = 0; i < context->trustList.trustedCertificatesSize; ++i) {
-        data = UA_mbedTLS_CopyDataFormatAware(&context->trustList.trustedCertificates[i]);
-        err = mbedtls_x509_crt_parse(&context->trustedCertificates, data.data, data.length);
+parseCertificates(const UA_ByteString *certificates, size_t certificatesSize,
+                  mbedtls_x509_crt *target) {
+    if(certificatesSize > 0 && !certificates)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    for(size_t i = 0; i < certificatesSize; i++) {
+        UA_ByteString data = UA_BYTESTRING_NULL;
+        UA_StatusCode retval =
+            UA_mbedTLS_CopyDataFormatAware(&certificates[i], &data);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+        int err = mbedtls_x509_crt_parse(target, data.data, data.length);
         UA_ByteString_clear(&data);
         if(err)
-            return UA_STATUSCODE_BADINTERNALERROR;
+            return UA_STATUSCODE_BADCERTIFICATEINVALID;
     }
-
-    mbedtls_x509_crt_free(&context->issuerCertificates);
-    mbedtls_x509_crt_init(&context->issuerCertificates);
-    for(size_t i = 0; i < context->trustList.issuerCertificatesSize; ++i) {
-        data = UA_mbedTLS_CopyDataFormatAware(&context->trustList.issuerCertificates[i]);
-        err = mbedtls_x509_crt_parse(&context->issuerCertificates, data.data, data.length);
-        UA_ByteString_clear(&data);
-        if(err)
-            return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    mbedtls_x509_crl_free(&context->trustedCrls);
-    mbedtls_x509_crl_init(&context->trustedCrls);
-    for(size_t i = 0; i < context->trustList.trustedCrlsSize; i++) {
-        data = UA_mbedTLS_CopyDataFormatAware(&context->trustList.trustedCrls[i]);
-        err = mbedtls_x509_crl_parse(&context->trustedCrls, data.data, data.length);
-        UA_ByteString_clear(&data);
-        if(err)
-            return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    mbedtls_x509_crl_free(&context->issuerCrls);
-    mbedtls_x509_crl_init(&context->issuerCrls);
-    for(size_t i = 0; i < context->trustList.issuerCrlsSize; i++) {
-        data = UA_mbedTLS_CopyDataFormatAware(&context->trustList.issuerCrls[i]);
-        err = mbedtls_x509_crl_parse(&context->issuerCrls, data.data, data.length);
-        UA_ByteString_clear(&data);
-        if(err)
-            return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
     return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+parseCrls(const UA_ByteString *crls, size_t crlsSize,
+          mbedtls_x509_crl *target) {
+    if(crlsSize > 0 && !crls)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    for(size_t i = 0; i < crlsSize; i++) {
+        UA_ByteString data = UA_BYTESTRING_NULL;
+        UA_StatusCode retval = UA_mbedTLS_CopyDataFormatAware(&crls[i], &data);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+        int err = mbedtls_x509_crl_parse(target, data.data, data.length);
+        UA_ByteString_clear(&data);
+        if(err)
+            return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+typedef struct {
+    mbedtls_x509_crt trustedCertificates;
+    mbedtls_x509_crt issuerCertificates;
+    mbedtls_x509_crl trustedCrls;
+    mbedtls_x509_crl issuerCrls;
+} ParsedCertStore;
+
+static void
+ParsedCertStore_init(ParsedCertStore *store) {
+    mbedtls_x509_crt_init(&store->trustedCertificates);
+    mbedtls_x509_crt_init(&store->issuerCertificates);
+    mbedtls_x509_crl_init(&store->trustedCrls);
+    mbedtls_x509_crl_init(&store->issuerCrls);
+}
+
+static void
+ParsedCertStore_clear(ParsedCertStore *store) {
+    mbedtls_x509_crt_free(&store->trustedCertificates);
+    mbedtls_x509_crt_free(&store->issuerCertificates);
+    mbedtls_x509_crl_free(&store->trustedCrls);
+    mbedtls_x509_crl_free(&store->issuerCrls);
+}
+
+static UA_StatusCode
+ParsedCertStore_load(const UA_TrustListDataType *trustList,
+                     ParsedCertStore *store) {
+    if(!trustList || !store)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    UA_StatusCode retval =
+        parseCertificates(trustList->trustedCertificates,
+                          trustList->trustedCertificatesSize,
+                          &store->trustedCertificates);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = parseCertificates(trustList->issuerCertificates,
+                                   trustList->issuerCertificatesSize,
+                                   &store->issuerCertificates);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = parseCrls(trustList->trustedCrls,
+                           trustList->trustedCrlsSize, &store->trustedCrls);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = parseCrls(trustList->issuerCrls,
+                           trustList->issuerCrlsSize, &store->issuerCrls);
+    return retval;
+}
+
+static void
+ParsedCertStore_commit(MemoryCertStore *context, ParsedCertStore *store) {
+    mbedtls_x509_crt_free(&context->trustedCertificates);
+    mbedtls_x509_crt_free(&context->issuerCertificates);
+    mbedtls_x509_crl_free(&context->trustedCrls);
+    mbedtls_x509_crl_free(&context->issuerCrls);
+    context->trustedCertificates = store->trustedCertificates;
+    context->issuerCertificates = store->issuerCertificates;
+    context->trustedCrls = store->trustedCrls;
+    context->issuerCrls = store->issuerCrls;
+    ParsedCertStore_init(store);
+}
+
+static UA_StatusCode
+MemoryCertStore_updateTrustList(UA_CertificateGroup *certGroup,
+                                const UA_TrustListDataType *trustList,
+                                TrustListMutation mutation) {
+    MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
+    UA_TrustListDataType candidate;
+    UA_TrustListDataType_init(&candidate);
+    UA_StatusCode retval =
+        UA_TrustListDataType_copy(&context->trustList, &candidate);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+
+    retval = mutation(trustList, &candidate);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanupCandidate;
+    if(context->maxTrustListSize != 0 &&
+       UA_TrustListDataType_getSize(&candidate) > context->maxTrustListSize) {
+        retval = UA_STATUSCODE_BADOUTOFRANGE;
+        goto cleanupCandidate;
+    }
+
+    ParsedCertStore parsed;
+    ParsedCertStore_init(&parsed);
+    retval = ParsedCertStore_load(&candidate, &parsed);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanupParsed;
+
+    UA_TrustListDataType_clear(&context->trustList);
+    context->trustList = candidate;
+    UA_TrustListDataType_init(&candidate);
+    ParsedCertStore_commit(context, &parsed);
+
+cleanupParsed:
+    ParsedCertStore_clear(&parsed);
+cleanupCandidate:
+    UA_TrustListDataType_clear(&candidate);
+    return retval;
 }
 
 #define UA_MBEDTLS_MAX_CHAIN_LENGTH 10
 #define UA_MBEDTLS_MAX_DN_LENGTH 256
 
-/* We need to access some private fields below */
-#ifndef MBEDTLS_PRIVATE
-#define MBEDTLS_PRIVATE(x) x
-#endif
-
 /* Is the certificate a CA? */
 static UA_Boolean
 mbedtlsCheckCA(mbedtls_x509_crt *cert) {
     /* The Basic Constraints extension must be set and the cert acts as CA */
-    if(!(cert->MBEDTLS_PRIVATE(ext_types) & MBEDTLS_X509_EXT_BASIC_CONSTRAINTS) ||
-       !cert->MBEDTLS_PRIVATE(ca_istrue))
+    if(!mbedtls_x509_crt_has_ext_type(cert, MBEDTLS_X509_EXT_BASIC_CONSTRAINTS) ||
+       !mbedtls_x509_crt_get_ca_istrue(cert))
         return false;
 
     /* The Key Usage extension must be set to cert signing and CRL issuing */
-    if(!(cert->MBEDTLS_PRIVATE(ext_types) & MBEDTLS_X509_EXT_KEY_USAGE) ||
+    if(!mbedtls_x509_crt_has_ext_type(cert, MBEDTLS_X509_EXT_KEY_USAGE) ||
        mbedtls_x509_crt_check_key_usage(cert, MBEDTLS_X509_KU_KEY_CERT_SIGN) != 0 ||
        mbedtls_x509_crt_check_key_usage(cert, MBEDTLS_X509_KU_CRL_SIGN) != 0)
         return false;
@@ -395,10 +483,9 @@ mbedtlsFindNextIssuer(MemoryCertStore *ctx, mbedtls_x509_crt *stack,
                     prev = NULL; /* This was the last issuer we tried to verify */
                 continue;
             }
-            /* Compare issuer name and subject name.
-             * Skip when the key does not match the signature. */
-            if(mbedtlsSameName(issuerName, &i->subject) &&
-               mbedtls_pk_can_do(&i->pk, cert->MBEDTLS_PRIVATE(sig_pk)))
+            /* Compare issuer name and subject name. Signature verification
+             * below rejects candidates with an incompatible key. */
+            if(mbedtlsSameName(issuerName, &i->subject))
                 return i;
         }
 
@@ -414,8 +501,21 @@ mbedtlsFindNextIssuer(MemoryCertStore *ctx, mbedtls_x509_crt *stack,
     return NULL;
 }
 
+/* A revocation list is only used if it is signed by the issuer (RFC 5280,
+ * 6.3.3). Otherwise it counts as not available. */
+static UA_Boolean
+mbedtlsCrlUsable(UA_CertificateGroup *cg, mbedtls_x509_crl *crl,
+                 mbedtls_x509_crt *issuer) {
+    if(UA_mbedTLS_compat_verifyCrlSignature(crl, issuer))
+        return true;
+    UA_LOG_WARNING(cg->logging, UA_LOGCATEGORY_SECURITYPOLICY,
+                   "Ignoring a revocation list that is not signed by the issuer");
+    return false;
+}
+
 static UA_StatusCode
-mbedtlsCheckRevoked(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_crt *cert) {
+mbedtlsCheckRevoked(UA_CertificateGroup *cg, MemoryCertStore *ctx,
+                    mbedtls_x509_crt *cert, mbedtls_x509_crt *issuer) {
     /* Parse the Issuer Name */
     char inbuf[UA_MBEDTLS_MAX_DN_LENGTH];
     int nameLen = mbedtls_x509_dn_gets(inbuf, UA_MBEDTLS_MAX_DN_LENGTH, &cert->issuer);
@@ -435,7 +535,8 @@ mbedtlsCheckRevoked(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_
     for(mbedtls_x509_crl *crl = &ctx->trustedCrls; crl; crl = crl->next) {
         /* Is the CRL for certificates from the cert issuer?
          * Is the serial number of the certificate contained in the CRL? */
-        if(mbedtlsSameName(issuerName, &crl->issuer)) {
+        if(mbedtlsSameName(issuerName, &crl->issuer) &&
+           mbedtlsCrlUsable(cg, crl, issuer)) {
             if(mbedtls_x509_crt_is_revoked(cert, crl) != 0)
                 return UA_STATUSCODE_BADCERTIFICATEREVOKED;
             res = UA_STATUSCODE_GOOD; /* There was at least one crl that did not revoke (so far) */
@@ -444,7 +545,8 @@ mbedtlsCheckRevoked(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_
 
     /* Loop over the issuer crls separately */
     for(mbedtls_x509_crl *crl = &ctx->issuerCrls; crl; crl = crl->next) {
-        if(mbedtlsSameName(issuerName, &crl->issuer)) {
+        if(mbedtlsSameName(issuerName, &crl->issuer) &&
+           mbedtlsCrlUsable(cg, crl, issuer)) {
             if(mbedtls_x509_crt_is_revoked(cert, crl) != 0)
                 return UA_STATUSCODE_BADCERTIFICATEREVOKED;
             res = UA_STATUSCODE_GOOD;
@@ -455,40 +557,13 @@ mbedtlsCheckRevoked(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_
 }
 
 /* Verify that the public key of the issuer was used to sign the certificate */
-static UA_Boolean
-mbedtlsCheckSignature(const mbedtls_x509_crt *cert, mbedtls_x509_crt *issuer) {
-    size_t hash_len;
-    unsigned char hash[MBEDTLS_MD_MAX_SIZE];
-    mbedtls_md_type_t md = cert->MBEDTLS_PRIVATE(sig_md);
-#if !defined(MBEDTLS_USE_PSA_CRYPTO)
-    const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(md);
-    hash_len = mbedtls_md_get_size(md_info);
-    if(mbedtls_md(md_info, cert->tbs.p, cert->tbs.len, hash) != 0)
-        return false;
-#else
-    if(psa_hash_compute(mbedtls_md_psa_alg_from_type(md), cert->tbs.p,
-                        cert->tbs.len, hash, sizeof(hash), &hash_len) != PSA_SUCCESS)
-        return false;
-#endif
-    const mbedtls_x509_buf *sig = &cert->MBEDTLS_PRIVATE(sig);
-    void *sig_opts = cert->MBEDTLS_PRIVATE(sig_opts);
-    mbedtls_pk_type_t pktype = cert->MBEDTLS_PRIVATE(sig_pk);
-    return (mbedtls_pk_verify_ext(pktype, sig_opts, &issuer->pk, md,
-                                  hash, hash_len, sig->p, sig->len) == 0);
-}
-
 static UA_StatusCode
 mbedtlsVerifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_crt *stack,
                    mbedtls_x509_crt **old_issuers, mbedtls_x509_crt *cert, int depth) {
-    /* Maxiumum chain length */
+    /* Maximum chain length */
     if(depth == UA_MBEDTLS_MAX_CHAIN_LENGTH)
         return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
 
-    /* Verification Step: Validity Period */
-    if(mbedtls_x509_time_is_future(&cert->valid_from) ||
-       mbedtls_x509_time_is_past(&cert->valid_to))
-        return (depth == 0) ? UA_STATUSCODE_BADCERTIFICATETIMEINVALID :
-            UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID;
 
     /* Return the most specific error code. BADCERTIFICATECHAININCOMPLETE is
      * returned only if all possible chains are incomplete. */
@@ -510,7 +585,7 @@ mbedtlsVerifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_c
         }
 
         /* Verification Step: Signature */
-        if(!mbedtlsCheckSignature(cert, issuer)) {
+        if(!UA_mbedTLS_compat_verifyCertificateSignature(cert, issuer)) {
             ret = UA_STATUSCODE_BADCERTIFICATEINVALID;  /* Wrong issuer, try again */
             continue;
         }
@@ -529,7 +604,7 @@ mbedtlsVerifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_c
         }
 
         /* Verification Step: Revocation Check */
-        ret = mbedtlsCheckRevoked(cg, ctx, cert);
+        ret = mbedtlsCheckRevoked(cg, ctx, cert, issuer);
         if(depth > 0) {
             if(ret == UA_STATUSCODE_BADCERTIFICATEREVOKED)
                 ret = UA_STATUSCODE_BADCERTIFICATEISSUERREVOKED;
@@ -555,9 +630,19 @@ mbedtlsVerifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_c
      * certificate "on the way down". Can we trust this certificate? */
     if(ret == UA_STATUSCODE_BADCERTIFICATEUNTRUSTED) {
         for(mbedtls_x509_crt *t = &ctx->trustedCertificates; t; t = t->next) {
-            if(mbedtlsSameBuf(&cert->tbs, &t->tbs))
-                return UA_STATUSCODE_GOOD;
+            if(mbedtlsSameBuf(&cert->tbs, &t->tbs)) {
+                ret = UA_STATUSCODE_GOOD;
+                break;
+            }
         }
+    }
+
+    if(ret == UA_STATUSCODE_GOOD) {
+        /* Verification Step: Validity Period */
+        if(mbedtls_x509_time_is_future(&cert->valid_from) ||
+        mbedtls_x509_time_is_past(&cert->valid_to))
+            return (depth == 0) ? UA_STATUSCODE_BADCERTIFICATETIMEINVALID :
+                UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID;
     }
 
     return ret;
@@ -566,35 +651,36 @@ mbedtlsVerifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, mbedtls_x509_c
 /* This follows Part 6, 6.1.3 Determining if a Certificate is trusted.
  * It defines a sequence of steps for certificate verification. */
 static UA_StatusCode
-verifyCertificate(UA_CertificateGroup *certGroup, const UA_ByteString *certificate) {
+verifyCertificate(UA_CertificateGroup *certGroup, const UA_ByteString *certificate,
+                  UA_Boolean allowCa) {
     /* Check parameter */
-    if (certGroup == NULL || certGroup->context == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certGroup->context || !certificate ||
+       (certificate->length > 0 && !certificate->data))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     MemoryCertStore *context = (MemoryCertStore *)certGroup->context;
-    if(context->reloadRequired) {
-        UA_StatusCode retval = reloadCertificates(certGroup);
-        if(retval != UA_STATUSCODE_GOOD) {
-            return retval;
-        }
-        context->reloadRequired = false;
-    }
 
     /* Verification Step: Certificate Structure
      * This parses the entire certificate chain contained in the bytestring. */
+    UA_ByteString data = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_mbedTLS_CopyDataFormatAware(certificate, &data);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     mbedtls_x509_crt cert;
     mbedtls_x509_crt_init(&cert);
-    int mbedErr = mbedtls_x509_crt_parse(&cert, certificate->data,
-                                         certificate->length);
-    if(mbedErr)
+    int mbedErr = mbedtls_x509_crt_parse(&cert, data.data, data.length);
+    UA_ByteString_clear(&data);
+    if(mbedErr) {
+        mbedtls_x509_crt_free(&cert);
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    }
 
     /* Verification Step: Certificate Usage
      * Check whether the certificate is a User certificate or a CA certificate.
      * Refer the test case CTT/Security/Security Certificate Validation/029.js
-     * for more details. */
-    if(mbedtlsCheckCA(&cert)) {
+     * for more details. Only the certificates of a TrustList can be CA
+     * certificates. */
+    if(!allowCa && mbedtlsCheckCA(&cert)) {
         mbedtls_x509_crt_free(&cert);
         return UA_STATUSCODE_BADCERTIFICATEUSENOTALLOWED;
     }
@@ -617,11 +703,11 @@ static UA_StatusCode
 MemoryCertStore_verifyCertificate(UA_CertificateGroup *certGroup,
                                   const UA_ByteString *certificate) {
     /* Check parameter */
-    if(certGroup == NULL || certificate == NULL) {
+    if(!certGroup || !certGroup->context || !certificate) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
-    UA_StatusCode retval = verifyCertificate(certGroup, certificate);
+    UA_StatusCode retval = verifyCertificate(certGroup, certificate, false);
     if(retval != UA_STATUSCODE_GOOD) {
         if(MemoryCertStore_addToRejectedList(certGroup, certificate) != UA_STATUSCODE_GOOD) {
             UA_LOG_WARNING(certGroup->logging, UA_LOGCATEGORY_SECURITYPOLICY,
@@ -631,6 +717,34 @@ MemoryCertStore_verifyCertificate(UA_CertificateGroup *certGroup,
     return retval;
 }
 
+/* Keys in namespace zero are reserved for the plugin. An unknown key or a value
+ * of the wrong type is an error instead of being silently ignored. */
+static UA_StatusCode
+MemoryCertStore_setParameters(MemoryCertStore *context, const UA_Logger *logger,
+                              const UA_KeyValueMap *params) {
+    UA_StatusCode res =
+        UA_KeyValueMap_validate(params, MemoryCertStoreParameters,
+                                MEMORYCERTSTORE_PARAMETERSSIZE, true, logger,
+                                UA_LOGCATEGORY_SECURITYPOLICY, "CertificateGroup");
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    const UA_UInt32 *maxTrustListSize = (const UA_UInt32*)
+        UA_KeyValueMap_getScalar(
+            params, MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMINDEX_MAXTRUSTLISTSIZE].name,
+            &UA_TYPES[UA_TYPES_UINT32]);
+    if(maxTrustListSize)
+        context->maxTrustListSize = *maxTrustListSize;
+
+    const UA_UInt32 *maxRejectedListSize = (const UA_UInt32*)
+        UA_KeyValueMap_getScalar(
+            params, MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMINDEX_MAXREJECTEDLISTSIZE].name,
+            &UA_TYPES[UA_TYPES_UINT32]);
+    if(maxRejectedListSize)
+        context->maxRejectedListSize = *maxRejectedListSize;
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_StatusCode
 UA_CertificateGroup_Memorystore(UA_CertificateGroup *certGroup,
                                 UA_NodeId *certificateGroupId,
@@ -638,17 +752,17 @@ UA_CertificateGroup_Memorystore(UA_CertificateGroup *certGroup,
                                 const UA_Logger *logger,
                                 const UA_KeyValueMap *params) {
 
-    if(certGroup == NULL || certificateGroupId == NULL) {
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    if(!certGroup || !certificateGroupId)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    UA_StatusCode retval = UA_mbedTLS_PSA_Init();
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* Clear if the plugin is already initialized */
     if(certGroup->clear)
         certGroup->clear(certGroup);
 
-    UA_NodeId_copy(certificateGroupId, &certGroup->certificateGroupId);
     certGroup->logging = logger;
 
     certGroup->getTrustList = MemoryCertStore_getTrustList;
@@ -660,6 +774,10 @@ UA_CertificateGroup_Memorystore(UA_CertificateGroup *certGroup,
     certGroup->verifyCertificate = MemoryCertStore_verifyCertificate;
     certGroup->clear = MemoryCertStore_clear;
 
+    retval = UA_NodeId_copy(certificateGroupId, &certGroup->certificateGroupId);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
     /* Set PKI Store context data */
     MemoryCertStore *context = (MemoryCertStore *)UA_calloc(1, sizeof(MemoryCertStore));
     if(!context) {
@@ -667,30 +785,26 @@ UA_CertificateGroup_Memorystore(UA_CertificateGroup *certGroup,
         goto cleanup;
     }
     certGroup->context = context;
+    mbedtls_x509_crt_init(&context->trustedCertificates);
+    mbedtls_x509_crt_init(&context->issuerCertificates);
+    mbedtls_x509_crl_init(&context->trustedCrls);
+    mbedtls_x509_crl_init(&context->issuerCrls);
     /* Default values */
     context->maxTrustListSize = 65535;
     context->maxRejectedListSize = 100;
 
     if(params) {
-        const UA_UInt32 *maxTrustListSize = (const UA_UInt32*)
-        UA_KeyValueMap_getScalar(params, MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMINDEX_MAXTRUSTLISTSIZE].name,
-                                 &UA_TYPES[UA_TYPES_UINT32]);
-
-        const UA_UInt32 *maxRejectedListSize = (const UA_UInt32*)
-        UA_KeyValueMap_getScalar(params, MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMINDEX_MAXREJECTEDLISTSIZE].name,
-                                 &UA_TYPES[UA_TYPES_UINT32]);
-
-        if(maxTrustListSize) {
-            context->maxTrustListSize = *maxTrustListSize;
-        }
-
-        if(maxRejectedListSize) {
-            context->maxRejectedListSize = *maxRejectedListSize;
-        }
+        retval = MemoryCertStore_setParameters(context, logger, params);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
     }
 
-    UA_TrustListDataType_add(trustList, &context->trustList);
-    reloadCertificates(certGroup);
+    if(trustList) {
+        retval = MemoryCertStore_updateTrustList(
+            certGroup, trustList, UA_TrustListDataType_add);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
 
     return UA_STATUSCODE_GOOD;
 
@@ -699,64 +813,102 @@ cleanup:
     return retval;
 }
 
-#if !defined(mbedtls_x509_subject_alternative_name)
+#if MBEDTLS_VERSION_NUMBER < 0x03040000
 
-/* Find binary substring. Taken and adjusted from
- * http://tungchingkai.blogspot.com/2011/07/binary-strstr.html */
+/* Walks the raw v3_ext DER blob and performs an exact match of each URI entry
+ * in the Subject Alternative Name extension against applicationURI.
+ * Used only for mbedTLS < 3.4.0, which does not expose a parsed SAN URI. */
+static UA_StatusCode
+verifySanUri(const mbedtls_x509_buf *v3_ext, const UA_String *applicationURI) {
+    unsigned char *p = v3_ext->p;
+    const unsigned char *end = p + v3_ext->len;
+    size_t len;
 
-static const unsigned char *
-bstrchr(const unsigned char *s, const unsigned char ch, size_t l) {
-    /* find first occurrence of c in char s[] for length l*/
-    for(; l > 0; ++s, --l) {
-        if(*s == ch)
-            return s;
-    }
-    return NULL;
-}
+    /* Extensions ::= SEQUENCE OF Extension */
+    if(mbedtls_asn1_get_tag(&p, end, &len,
+                             MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+        return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    const unsigned char *ext_end = p + len;
 
-static const unsigned char *
-UA_Bstrstr(const unsigned char *s1, size_t l1, const unsigned char *s2, size_t l2) {
-    /* find first occurrence of s2[] in s1[] for length l1*/
-    const unsigned char *ss1 = s1;
-    const unsigned char *ss2 = s2;
-    /* handle special case */
-    if(l1 == 0)
-        return (NULL);
-    if(l2 == 0)
-        return s1;
+    while(p < ext_end) {
+        /* Extension ::= SEQUENCE { extnID OID, critical BOOLEAN OPTIONAL,
+         *                          extnValue OCTET STRING } */
+        if(mbedtls_asn1_get_tag(&p, ext_end, &len,
+                                 MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+            break;
+        unsigned char *entry_end = p + len;
 
-    /* match prefix */
-    for (; (s1 = bstrchr(s1, *s2, (uintptr_t)ss1-(uintptr_t)s1+(uintptr_t)l1)) != NULL &&
-           (uintptr_t)ss1-(uintptr_t)s1+(uintptr_t)l1 != 0; ++s1) {
+        /* Read OID */
+        if(mbedtls_asn1_get_tag(&p, entry_end, &len, MBEDTLS_ASN1_OID) != 0)
+            break;
+        const unsigned char *oid_p = p;
+        p += len;
 
-        /* match rest of prefix */
-        const unsigned char *sc1, *sc2;
-        for (sc1 = s1, sc2 = s2; ;)
-            if (++sc2 >= ss2+l2)
-                return s1;
-            else if (*++sc1 != *sc2)
+        /* Skip anything that is not the SAN extension OID (2.5.29.17) */
+        if(len != MBEDTLS_OID_SIZE(MBEDTLS_OID_SUBJECT_ALT_NAME) ||
+           memcmp(oid_p, MBEDTLS_OID_SUBJECT_ALT_NAME, len) != 0) {
+            p = entry_end;
+            continue;
+        }
+
+        /* Skip optional critical BOOLEAN */
+        if(p < entry_end && *p == MBEDTLS_ASN1_BOOLEAN) {
+            if(mbedtls_asn1_get_tag(&p, entry_end, &len, MBEDTLS_ASN1_BOOLEAN) != 0)
                 break;
-           }
-    return NULL;
+            p += len;
+        }
+
+        /* extnValue ::= OCTET STRING containing the encoded GeneralNames */
+        if(mbedtls_asn1_get_tag(&p, entry_end, &len, MBEDTLS_ASN1_OCTET_STRING) != 0)
+            break;
+        const unsigned char *val_end = p + len;
+
+        /* GeneralNames ::= SEQUENCE OF GeneralName */
+        if(mbedtls_asn1_get_tag(&p, val_end, &len,
+                                 MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+            break;
+        const unsigned char *san_end = p + len;
+
+        /* GeneralName ::= CHOICE { ..., uniformResourceIdentifier [6] IA5String, ... } */
+        const unsigned char uriTag =
+            MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_X509_SAN_UNIFORM_RESOURCE_IDENTIFIER;
+        while(p < san_end) {
+            unsigned char tag = *p;
+            if(mbedtls_asn1_get_tag(&p, san_end, &len, tag) != 0)
+                break;
+            if(tag == uriTag &&
+               len == applicationURI->length &&
+               memcmp(p, applicationURI->data, len) == 0)
+                return UA_STATUSCODE_GOOD;
+            p += len;
+        }
+
+        /* SAN extension found but no URI matched — do not fall through to other extensions */
+        return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    }
+
+    return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
 }
 
 #endif
 
 UA_StatusCode
-UA_CertificateUtils_verifyApplicationURI(UA_RuleHandling ruleHandling,
-                                         const UA_ByteString *certificate,
-                                         const UA_String *applicationURI,
-                                         UA_Logger *logger) {
+UA_CertificateUtils_verifyApplicationUri(const UA_ByteString *certificate,
+                                         const UA_String *applicationURI) {
+    if(!certificateGroupValidByteString(certificate) || !certificateGroupValidByteString(applicationURI))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     /* Parse the certificate */
     mbedtls_x509_crt remoteCertificate;
     mbedtls_x509_crt_init(&remoteCertificate);
 
     UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &remoteCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
+    if(retval != UA_STATUSCODE_GOOD) {
+        mbedtls_x509_crt_free(&remoteCertificate);
         return retval;
+    }
 
-#if defined(mbedtls_x509_subject_alternative_name)
-    /* Get the Subject Alternative Name and compate */
+#if MBEDTLS_VERSION_NUMBER >= 0x03040000
+    /* Get the Subject Alternative Name and compare */
     mbedtls_x509_subject_alternative_name san;
     mbedtls_x509_sequence *cur = &remoteCertificate.subject_alt_names;
     retval = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
@@ -771,39 +923,15 @@ UA_CertificateUtils_verifyApplicationURI(UA_RuleHandling ruleHandling,
 
         UA_String uri = {san.san.unstructured_name.len, san.san.unstructured_name.p};
         UA_Boolean found = UA_String_equal(&uri, applicationURI);
+        mbedtls_x509_free_subject_alt_name(&san);
         if(found) {
             retval = UA_STATUSCODE_GOOD;
-        } else if(ruleHandling != UA_RULEHANDLING_ACCEPT) {
-            UA_LOG_WARNING(logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                           "The certificate's Subject Alternative Name URI (%S) "
-                           "does not match the ApplicationURI (%S)",
-                           uri, *applicationURI);
+            break;
         }
-        mbedtls_x509_free_subject_alt_name(&san);
-        break;
-    }
-
-    if(!cur && ruleHandling != UA_RULEHANDLING_ACCEPT) {
-        UA_LOG_WARNING(logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                       "The certificate has no Subject Alternative Name URI defined");
     }
 #else
-    /* Poor man's ApplicationUri verification. mbedTLS does not parse all fields
-     * of the Alternative Subject Name. Instead test whether the URI-string is
-     * present in the v3_ext field in general. */
-    if(UA_Bstrstr(remoteCertificate.v3_ext.p, remoteCertificate.v3_ext.len,
-                  applicationURI->data, applicationURI->length) == NULL)
-        retval = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
-
-    if(retval != UA_STATUSCODE_GOOD && ruleHandling != UA_RULEHANDLING_ACCEPT) {
-        UA_LOG_WARNING(logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                       "The certificate's application URI could not be verified. StatusCode %s",
-                       UA_StatusCode_name(retval));
-    }
+    retval = verifySanUri(&remoteCertificate.v3_ext, applicationURI);
 #endif
-
-    if(ruleHandling != UA_RULEHANDLING_ABORT)
-        retval = UA_STATUSCODE_GOOD;
 
     mbedtls_x509_crt_free(&remoteCertificate);
     return retval;
@@ -812,12 +940,16 @@ UA_CertificateUtils_verifyApplicationURI(UA_RuleHandling ruleHandling,
 UA_StatusCode
 UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
                                       UA_DateTime *expiryDateTime) {
+    if(!certificateGroupValidByteString(certificate) || !expiryDateTime)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     mbedtls_x509_crt publicKey;
     mbedtls_x509_crt_init(&publicKey);
 
     UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &publicKey);
-    if(retval != UA_STATUSCODE_GOOD)
+    if(retval != UA_STATUSCODE_GOOD) {
+        mbedtls_x509_crt_free(&publicKey);
         return retval;
+    }
 
     UA_DateTimeStruct ts;
     ts.year = (UA_Int16)publicKey.valid_to.year;
@@ -837,6 +969,8 @@ UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
 UA_StatusCode
 UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
                                    UA_String *subjectName) {
+    if(!certificateGroupValidByteString(certificate) || !subjectName)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     mbedtls_x509_crt publicKey;
     mbedtls_x509_crt_init(&publicKey);
 
@@ -850,9 +984,12 @@ UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
         res = mbedtls_x509_dn_gets(buf, 1024, &publicKey.subject);
         mbedtls_x509_crt_free(&publicKey);
     } else {
+        mbedtls_x509_crt_free(&publicKey);
         retval = UA_mbedTLS_LoadCrl(certificate, &crl);
-        if(retval != UA_STATUSCODE_GOOD)
+        if(retval != UA_STATUSCODE_GOOD) {
+            mbedtls_x509_crl_free(&crl);
             return retval;
+        }
         res = mbedtls_x509_dn_gets(buf, 1024, &crl.issuer);
         mbedtls_x509_crl_free(&crl);
     }
@@ -860,15 +997,19 @@ UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
     if(res < 0)
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_String tmp = {(size_t)res, (UA_Byte*)buf};
-    return UA_String_copy(&tmp, subjectName);
+    UA_String result = UA_STRING_NULL;
+    retval = UA_String_copy(&tmp, &result);
+    if(retval == UA_STATUSCODE_GOOD)
+        *subjectName = result;
+    return retval;
 }
 
 UA_StatusCode
 UA_CertificateUtils_getThumbprint(UA_ByteString *certificate,
                                   UA_String *thumbprint){
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    if(certificate == NULL || thumbprint->length != (UA_SHA1_LENGTH * 2))
-        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!certificateGroupValidByteString(certificate) || !thumbprint || !thumbprint->data ||
+       thumbprint->length != (UA_SHA1_LENGTH * 2))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     // prepare temporary to hold the binary thumbprint
     UA_Byte buf[UA_SHA1_LENGTH];
@@ -877,7 +1018,9 @@ UA_CertificateUtils_getThumbprint(UA_ByteString *certificate,
         /*.data =*/ buf
     };
 
-    retval = mbedtls_thumbprint_sha1(certificate, &thumbpr);
+    UA_StatusCode retval = UA_mbedTLS_thumbprintSha1(certificate, &thumbpr);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     // convert to hexadecimal string representation
     size_t t = 0u;
@@ -902,112 +1045,119 @@ UA_CertificateUtils_getThumbprint(UA_ByteString *certificate,
 UA_StatusCode
 UA_CertificateUtils_getKeySize(UA_ByteString *certificate,
                                size_t *keySize){
+    if(!certificateGroupValidByteString(certificate) || !keySize)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    *keySize = 0;
     mbedtls_x509_crt publicKey;
     mbedtls_x509_crt_init(&publicKey);
 
     UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &publicKey);
+    if(retval != UA_STATUSCODE_GOOD) {
+        mbedtls_x509_crt_free(&publicKey);
+        return retval;
+    }
+
+    *keySize = mbedtls_pk_get_bitlen(&publicKey.pk);
+    mbedtls_x509_crt_free(&publicKey);
+    return (*keySize > 0) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
+UA_CertificateUtils_getExtendedKeyUsage(const UA_ByteString *certificate,
+                                        UA_CertificateEku *extendedKeyUsage) {
+    if(!certificate || !extendedKeyUsage)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    *extendedKeyUsage = UA_CERTIFICATEEKU_NONE;
+    mbedtls_x509_crt cert;
+    mbedtls_x509_crt_init(&cert);
+    UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &cert);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    mbedtls_rsa_context *rsa = mbedtls_pk_rsa(publicKey.pk);
+    for(mbedtls_x509_sequence *eku = &cert.ext_key_usage;
+        eku && eku->buf.p; eku = eku->next) {
+        UA_CertificateEku purpose = UA_CERTIFICATEEKU_OTHER;
+        if(MBEDTLS_OID_CMP(MBEDTLS_OID_SERVER_AUTH, &eku->buf) == 0)
+            purpose = UA_CERTIFICATEEKU_SERVERAUTH;
+        else if(MBEDTLS_OID_CMP(MBEDTLS_OID_CLIENT_AUTH, &eku->buf) == 0)
+            purpose = UA_CERTIFICATEEKU_CLIENTAUTH;
+        else if(MBEDTLS_OID_CMP(MBEDTLS_OID_ANY_EXTENDED_KEY_USAGE,
+                                &eku->buf) == 0)
+            purpose = UA_CERTIFICATEEKU_ANY;
+        *extendedKeyUsage = (UA_CertificateEku)(*extendedKeyUsage | purpose);
+    }
 
-#if MBEDTLS_VERSION_NUMBER >= 0x02060000 && MBEDTLS_VERSION_NUMBER < 0x03000000
-    *keySize = rsa->len * 8;
-#else
-    *keySize = mbedtls_rsa_get_len(rsa) * 8;
-#endif
-    mbedtls_x509_crt_free(&publicKey);
-
+    mbedtls_x509_crt_free(&cert);
     return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
 UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
                                       const UA_ByteString *certificate2) {
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    if(!certificateGroupValidByteString(certificate1) || !certificateGroupValidByteString(certificate2))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    UA_StatusCode retval;
 
     mbedtls_x509_crt cert1;
     mbedtls_x509_crt cert2;
     mbedtls_x509_csr csr1;
     mbedtls_x509_csr csr2;
-    mbedtls_mpi N1, E1;
-    mbedtls_mpi N2, E2;
 
-    UA_ByteString data1 = UA_mbedTLS_CopyDataFormatAware(certificate1);
-    UA_ByteString data2 = UA_mbedTLS_CopyDataFormatAware(certificate2);
+    UA_ByteString data1 = UA_BYTESTRING_NULL;
+    UA_ByteString data2 = UA_BYTESTRING_NULL;
 
     mbedtls_x509_crt_init(&cert1);
     mbedtls_x509_crt_init(&cert2);
     mbedtls_x509_csr_init(&csr1);
     mbedtls_x509_csr_init(&csr2);
-    mbedtls_mpi_init(&N1);
-    mbedtls_mpi_init(&E1);
-    mbedtls_mpi_init(&N2);
-    mbedtls_mpi_init(&E2);
+
+    retval = UA_mbedTLS_CopyDataFormatAware(certificate1, &data1);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    retval = UA_mbedTLS_CopyDataFormatAware(certificate2, &data2);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     int mbedErr = mbedtls_x509_crt_parse(&cert1, data1.data, data1.length);
     if(mbedErr) {
         /* Try to load as a csr */
         mbedErr = mbedtls_x509_csr_parse(&csr1, data1.data, data1.length);
         if(mbedErr) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
+            retval = UA_STATUSCODE_BADCERTIFICATEINVALID;
             goto cleanup;
         }
     }
+
+    retval = UA_STATUSCODE_GOOD;
 
     mbedErr = mbedtls_x509_crt_parse(&cert2, data2.data, data2.length);
     if(mbedErr) {
         /* Try to load as a csr */
         mbedErr = mbedtls_x509_csr_parse(&csr2, data2.data, data2.length);
         if(mbedErr) {
-            retval = UA_STATUSCODE_BADINTERNALERROR;
+            retval = UA_STATUSCODE_BADCERTIFICATEINVALID;
             goto cleanup;
         }
     }
 
-#if MBEDTLS_VERSION_NUMBER < 0x03000000
-    mbedtls_pk_context pk1 = cert1.pk.pk_info ? cert1.pk : csr1.pk;
-    mbedtls_pk_context pk2 = cert2.pk.pk_info ? cert2.pk : csr2.pk;
-#else
-    mbedtls_pk_context pk1 = cert1.pk_raw.p ? cert1.pk : csr1.pk;
-    mbedtls_pk_context pk2 = cert2.pk_raw.p ? cert2.pk : csr2.pk;
-#endif
-
-    if(!mbedtls_pk_rsa(pk1) || !mbedtls_pk_rsa(pk2)) {
+    mbedtls_pk_context *pk1 = cert1.pk_raw.p ? &cert1.pk : &csr1.pk;
+    mbedtls_pk_context *pk2 = cert2.pk_raw.p ? &cert2.pk : &csr2.pk;
+    unsigned char pub1[4096];
+    unsigned char pub2[4096];
+    int len1 = mbedtls_pk_write_pubkey_der(pk1, pub1, sizeof(pub1));
+    int len2 = mbedtls_pk_write_pubkey_der(pk2, pub2, sizeof(pub2));
+    if(len1 <= 0 || len2 <= 0) {
         retval = UA_STATUSCODE_BADINTERNALERROR;
         goto cleanup;
     }
-
-    if(!mbedtls_pk_can_do(&pk1, MBEDTLS_PK_RSA) &&
-       !mbedtls_pk_can_do(&pk2, MBEDTLS_PK_RSA)) {
-        retval = UA_STATUSCODE_BADINTERNALERROR;
-        goto cleanup;
-    }
-
-#if MBEDTLS_VERSION_NUMBER < 0x02070000
-    N1 = mbedtls_pk_rsa(pk1)->N;
-    E1 = mbedtls_pk_rsa(pk1)->E;
-    N2 = mbedtls_pk_rsa(pk2)->N;
-    E2 = mbedtls_pk_rsa(pk2)->E;
-#else
-    if(mbedtls_rsa_export(mbedtls_pk_rsa(pk1), &N1, NULL, NULL, NULL, &E1) != 0) {
-        retval = UA_STATUSCODE_BADINTERNALERROR;
-        goto cleanup;
-    }
-    if(mbedtls_rsa_export(mbedtls_pk_rsa(pk2), &N2, NULL, NULL, NULL, &E2) != 0) {
-        retval = UA_STATUSCODE_BADINTERNALERROR;
-        goto cleanup;
-    }
-#endif
-
-    if(mbedtls_mpi_cmp_mpi(&N1, &N2) || mbedtls_mpi_cmp_mpi(&E1, &E2))
+    if(len1 != len2 ||
+       memcmp(pub1 + sizeof(pub1) - (size_t)len1,
+              pub2 + sizeof(pub2) - (size_t)len2, (size_t)len1) != 0)
         retval = UA_STATUSCODE_BADNOMATCH;
 
 cleanup:
-    mbedtls_mpi_free(&N1);
-    mbedtls_mpi_free(&E1);
-    mbedtls_mpi_free(&N2);
-    mbedtls_mpi_free(&E2);
     mbedtls_x509_crt_free(&cert1);
     mbedtls_x509_crt_free(&cert2);
     mbedtls_x509_csr_free(&csr1);
@@ -1021,6 +1171,8 @@ cleanup:
 UA_StatusCode
 UA_CertificateUtils_checkKeyPair(const UA_ByteString *certificate,
                                  const UA_ByteString *privateKey) {
+    if(!certificateGroupValidByteString(certificate) || !certificateGroupValidByteString(privateKey))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     mbedtls_x509_crt cert;
     mbedtls_pk_context pk;
 
@@ -1031,26 +1183,24 @@ UA_CertificateUtils_checkKeyPair(const UA_ByteString *certificate,
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    retval = UA_mbedTLS_LoadPrivateKey(privateKey, &pk, NULL);
+    retval = UA_mbedTLS_LoadPrivateKey(privateKey, &pk);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    /* Verify the private key matches the public key in the certificate */
-    if(!mbedtls_pk_can_do(&pk, mbedtls_pk_get_type(&cert.pk))) {
+    /* Compare the encoded public keys. This avoids the version-specific
+     * mbedtls_pk_check_pair API and works for both RSA and ECC keys. */
+    unsigned char certPublicKey[4096];
+    unsigned char privatePublicKey[4096];
+    int certPublicKeySize = mbedtls_pk_write_pubkey_der(&cert.pk, certPublicKey,
+                                                        sizeof(certPublicKey));
+    int privatePublicKeySize = mbedtls_pk_write_pubkey_der(&pk, privatePublicKey,
+                                                           sizeof(privatePublicKey));
+    if(certPublicKeySize <= 0 || privatePublicKeySize <= 0 ||
+       certPublicKeySize != privatePublicKeySize ||
+       memcmp(certPublicKey + sizeof(certPublicKey) - (size_t)certPublicKeySize,
+              privatePublicKey + sizeof(privatePublicKey) - (size_t)privatePublicKeySize,
+              (size_t)certPublicKeySize) != 0)
         retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-        goto cleanup;
-    }
-
-    /* Check if the public key from the certificate matches the private key */
-#if MBEDTLS_VERSION_NUMBER >= 0x02060000 && MBEDTLS_VERSION_NUMBER < 0x03000000
-    if(mbedtls_pk_check_pair(&cert.pk, &pk) != 0) {
-        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    }
-#else
-    if(mbedtls_pk_check_pair(&cert.pk, &pk, mbedtls_entropy_func, NULL) != 0) {
-        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    }
-#endif
 
 cleanup:
     mbedtls_pk_free(&pk);
@@ -1060,7 +1210,22 @@ cleanup:
 }
 
 UA_StatusCode
+UA_CertificateUtils_checkPrivateKey(const UA_ByteString *privateKey) {
+    if(!certificateGroupValidByteString(privateKey))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    mbedtls_pk_context pk;
+    mbedtls_pk_init(&pk);
+    UA_StatusCode retval = UA_mbedTLS_LoadPrivateKey(privateKey, &pk);
+    if(retval == UA_STATUSCODE_GOOD && UA_mbedTLS_compat_checkPrivateKey(&pk) != 0)
+        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    mbedtls_pk_free(&pk);
+    return retval;
+}
+
+UA_StatusCode
 UA_CertificateUtils_checkCA(const UA_ByteString *certificate) {
+    if(!certificateGroupValidByteString(certificate))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     mbedtls_x509_crt cert;
     mbedtls_x509_crt_init(&cert);
 
@@ -1076,64 +1241,204 @@ cleanup:
     return retval;
 }
 
+/* Return `true` if the certificate is self-signed and valid. */
+static UA_Boolean
+mbedtlsIsSelfSigned(mbedtls_x509_crt *cert) {
+    char buf[UA_MBEDTLS_MAX_DN_LENGTH];
+    int len = mbedtls_x509_dn_gets(buf, UA_MBEDTLS_MAX_DN_LENGTH, &cert->issuer);
+    if(len < 0)
+        return false;
+    UA_String issuerName = {(size_t)len, (UA_Byte*)buf};
+    return mbedtlsSameName(issuerName, &cert->subject) &&
+        UA_mbedTLS_compat_verifyCertificateSignature(cert, cert);
+}
+
+UA_StatusCode
+UA_CertificateUtils_checkApplicationKeyUsage(const UA_ByteString *certificate) {
+    if(!certificateGroupValidByteString(certificate))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(certificate->length == 0)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+
+    mbedtls_x509_crt cert;
+    mbedtls_x509_crt_init(&cert);
+    UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &cert);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    /* The extension is required. Its critical flag is not evaluated. Without
+     * the extension, mbedtls_x509_crt_check_key_usage allows every usage. */
+    retval = UA_STATUSCODE_BADCERTIFICATEUSENOTALLOWED;
+    if(!mbedtls_x509_crt_has_ext_type(&cert, MBEDTLS_X509_EXT_KEY_USAGE))
+        goto cleanup;
+
+    /* RSA keys also encrypt. Self-signed certificates sign themselves. */
+    unsigned int required = MBEDTLS_X509_KU_DIGITAL_SIGNATURE;
+    if(UA_mbedTLS_compat_isRsaKey(&cert.pk))
+        required |= MBEDTLS_X509_KU_NON_REPUDIATION |
+            MBEDTLS_X509_KU_KEY_ENCIPHERMENT | MBEDTLS_X509_KU_DATA_ENCIPHERMENT;
+    if(mbedtlsIsSelfSigned(&cert))
+        required |= MBEDTLS_X509_KU_KEY_CERT_SIGN;
+
+    /* Other bits are allowed. mbedtls_x509_crt_check_key_usage rejects
+     * encipherOnly and decipherOnly unless they are passed. For these two
+     * bits, passing them means that they may be set. */
+    required |= MBEDTLS_X509_KU_ENCIPHER_ONLY | MBEDTLS_X509_KU_DECIPHER_ONLY;
+    if(mbedtls_x509_crt_check_key_usage(&cert, required) == 0)
+        retval = UA_STATUSCODE_GOOD;
+
+cleanup:
+    mbedtls_x509_crt_free(&cert);
+    return retval;
+}
+
+/* Checks for a certificate of a TrustList that are not part of the validation
+ * of a SecureChannel. Application and CA certificates are X.509 v3 (Part 6,
+ * 6.2.2). The KeyUsage is checked with
+ * UA_CertificateUtils_checkApplicationKeyUsage. */
+static UA_StatusCode
+mbedtlsCheckTrustListCertificate(const UA_ByteString *certificate) {
+    mbedtls_x509_crt cert;
+    mbedtls_x509_crt_init(&cert);
+    UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &cert);
+    if(retval == UA_STATUSCODE_GOOD && cert.version != 3)
+        retval = UA_STATUSCODE_BADCERTIFICATEINVALID;
+    mbedtls_x509_crt_free(&cert);
+    return retval;
+}
+
+UA_StatusCode
+UA_CertificateUtils_verifyTrustListCertificate(const UA_TrustListDataType *trustList,
+                                               const UA_ByteString *certificate,
+                                               const UA_Logger *logger) {
+    if(!trustList || !certificateGroupValidByteString(certificate))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    UA_StatusCode retval = mbedtlsCheckTrustListCertificate(certificate);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+
+    /* Load the TrustList into a temporary Memorystore without a size limit */
+    UA_UInt32 maxTrustListSize = 0;
+    UA_KeyValuePair param;
+    param.key = MemoryCertStoreParameters[MEMORYCERTSTORE_PARAMINDEX_MAXTRUSTLISTSIZE].name;
+    UA_Variant_setScalar(&param.value, &maxTrustListSize, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_KeyValueMap params = {1, &param};
+    UA_NodeId certificateGroupId = UA_NODEID_NULL;
+    UA_CertificateGroup certGroup;
+    memset(&certGroup, 0, sizeof(UA_CertificateGroup));
+    retval = UA_CertificateGroup_Memorystore(&certGroup, &certificateGroupId,
+                                             trustList, logger, &params);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+
+    retval = verifyCertificate(&certGroup, certificate, true);
+    certGroup.clear(&certGroup);
+    return retval;
+}
+
 UA_StatusCode
 UA_CertificateUtils_decryptPrivateKey(const UA_ByteString privateKey,
                                       const UA_ByteString password,
                                       UA_ByteString *outDerKey) {
     if(!outDerKey)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    if (privateKey.length == 0) {
-        *outDerKey = UA_BYTESTRING_NULL;
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
+    UA_ByteString_init(outDerKey);
+    UA_StatusCode retval = UA_mbedTLS_PSA_Init();
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
-    /* Already in DER format -> return verbatim */
-    if(privateKey.length > 1 && privateKey.data[0] == 0x30 && privateKey.data[1] == 0x82)
+    if(privateKey.length == 0 || !privateKey.data ||
+       (password.length > 0 && !password.data))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    /* Already in DER format -> return verbatim.
+     * DER-encoded keys start with ASN.1 SEQUENCE tag (0x30). PEM-encoded keys
+     * start with "-----BEGIN" (0x2D). Check only the tag byte to handle both
+     * short-form (< 128 bytes) and long-form length encodings. */
+    if(privateKey.length > 1 && privateKey.data[0] == 0x30)
         return UA_ByteString_copy(&privateKey, outDerKey);
 
     /* Create a null-terminated string */
-    UA_ByteString nullTerminatedKey = UA_mbedTLS_CopyDataFormatAware(&privateKey);
-    if(nullTerminatedKey.length != privateKey.length + 1)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_ByteString nullTerminatedKey = UA_BYTESTRING_NULL;
+    retval = UA_mbedTLS_CopyDataFormatAware(&privateKey, &nullTerminatedKey);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* Create the private-key context */
     mbedtls_pk_context ctx;
     mbedtls_pk_init(&ctx);
-#if MBEDTLS_VERSION_NUMBER >= 0x02060000 && MBEDTLS_VERSION_NUMBER < 0x03000000
-    int err = mbedtls_pk_parse_key(&ctx, nullTerminatedKey.data,
-                                   nullTerminatedKey.length,
-                                   password.data, password.length);
-#else
-    mbedtls_entropy_context entropy;
-    mbedtls_entropy_init(&entropy);
-    int err = mbedtls_pk_parse_key(&ctx, nullTerminatedKey.data,
-                                   nullTerminatedKey.length,
-                                   password.data, password.length,
-                                   mbedtls_entropy_func, &entropy);
-    mbedtls_entropy_free(&entropy);
-#endif
-    UA_ByteString_clear(&nullTerminatedKey);
+    unsigned char buf[1 << 14] = {0};
+    int err = UA_mbedTLS_compat_parsePrivateKey(
+        &ctx, nullTerminatedKey.data, nullTerminatedKey.length,
+        password.data, password.length);
+    UA_mbedTLS_clearSensitiveByteString(&nullTerminatedKey);
     if(err != 0) {
-        mbedtls_pk_free(&ctx);
-        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        goto cleanup;
     }
 
     /* Write the DER-encoded key into a local buffer */
-    unsigned char buf[1 << 14];
-    size_t pos = (size_t)mbedtls_pk_write_key_der(&ctx, buf, sizeof(buf));
+    int written = mbedtls_pk_write_key_der(&ctx, buf, sizeof(buf));
+    if(written <= 0) {
+        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        goto cleanup;
+    }
+    size_t pos = (size_t)written;
 
     /* Allocate memory */
-    UA_StatusCode res = UA_ByteString_allocBuffer(outDerKey, pos);
-    if(res != UA_STATUSCODE_GOOD) {
-        mbedtls_pk_free(&ctx);
-        return res;
-    }
+    retval = UA_ByteString_allocBuffer(outDerKey, pos);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     /* Copy to the output */
     memcpy(outDerKey->data, &buf[sizeof(buf) - pos], pos);
+    retval = UA_STATUSCODE_GOOD;
+
+cleanup:
+    mbedtls_platform_zeroize(buf, sizeof(buf));
+    UA_mbedTLS_clearSensitiveByteString(&nullTerminatedKey);
     mbedtls_pk_free(&ctx);
-    return UA_STATUSCODE_GOOD;
+    if(retval != UA_STATUSCODE_GOOD)
+        UA_mbedTLS_clearSensitiveByteString(outDerKey);
+    return retval;
 }
 
+UA_StatusCode
+UA_CertificateUtils_getCertCommonName(const UA_ByteString *certificate, UA_String *commonName) {
+    if(!certificateGroupValidByteString(certificate) || certificate->length == 0 || !commonName)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    mbedtls_x509_crt publicKey;
+    mbedtls_x509_crt_init(&publicKey);
+
+    UA_StatusCode retval =
+        UA_mbedTLS_LoadCertificate((UA_ByteString*)(uintptr_t)certificate,
+                                   &publicKey);
+    if(retval != UA_STATUSCODE_GOOD) {
+        mbedtls_x509_crt_free(&publicKey);
+        return retval;
+    }
+
+    retval = UA_STATUSCODE_BADNOTFOUND;
+    UA_String result = UA_STRING_NULL;
+    for(mbedtls_x509_name *name = &publicKey.subject;
+        name != NULL;
+        name = name->next) {
+        if(MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &name->oid) == 0) {
+            UA_String tmp = {
+                (size_t)name->val.len,
+                (UA_Byte*)name->val.p
+            };
+            retval = UA_String_copy(&tmp, &result);
+
+            break;
+        }
+    }
+
+    mbedtls_x509_crt_free(&publicKey);
+    if(retval == UA_STATUSCODE_GOOD)
+        *commonName = result;
+    return retval;
+}
 #endif

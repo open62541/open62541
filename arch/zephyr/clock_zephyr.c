@@ -30,7 +30,8 @@ UA_DateTime_now(void) {
 UA_Int64
 UA_DateTime_localTimeUtcOffset(void) {
     time_t rawtime = time(NULL);
-    struct tm *ptm = gmtime(&rawtime);
+    struct tm gbuf;
+    struct tm *ptm = gmtime_r(&rawtime, &gbuf);
     /* Request mktime() to look up dst in timezone database */
     ptm->tm_isdst = -1;
     time_t gmt = mktime(ptm);
@@ -39,7 +40,7 @@ UA_DateTime_localTimeUtcOffset(void) {
 
 UA_DateTime
 UA_DateTime_nowMonotonic(void) {
-    return k_uptime_get();
+    return (UA_DateTime)(k_ticks_to_ns_floor64(k_uptime_ticks()) / 100);
 }
 
 #endif

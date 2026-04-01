@@ -42,19 +42,14 @@ const char *logLevelNames[6] = {"trace", "debug",
 static const char *
 logCategoryNames[UA_LOGCATEGORIES] =
     {"network", "channel", "session", "server", "client",
-     "userland", "security", "eventloop", "pubsub", "discovery"};
+     "application", "security", "eventloop", "pubsub", "discovery"};
 
-/* Protect crosstalk during logging via global lock. Use a spinlock as we cannot
- * statically initialize a global lock across all platforms. */
-#if UA_MULTITHREADING >= 100
-static void *logSpinLock = NULL;
-static UA_INLINE void spinLock(void) {
-    while(UA_atomic_cmpxchg(&logSpinLock, NULL, (void*)0x1) != NULL) {}
+static const char *
+logCategoryName(UA_LogCategory category) {
+    if((UA_UInt32)category >= UA_LOGCATEGORIES)
+        return "unknown";
+    return logCategoryNames[category];
 }
-static UA_INLINE void spinUnLock(void) {
-    UA_atomic_xchg(&logSpinLock, NULL);
-}
-#endif
 
 #ifdef __clang__
 __attribute__((__format__(__printf__, 4 , 0)))
@@ -74,27 +69,16 @@ UA_Log_Stdout_log(void *context, UA_LogLevel level, UA_LogCategory category,
     if(logLevelSlot < 0 || logLevelSlot > 5)
         logLevelSlot = 5; /* Set to fatal if the level is outside the range */
 
-    /* Lock */
-#if UA_MULTITHREADING >= 100
-    spinLock();
-#endif
-
 #define STDOUT_LOGBUFSIZE 512
     char logbuf[STDOUT_LOGBUFSIZE];
+    mp_vsnprintf(logbuf, STDOUT_LOGBUFSIZE, msg, args);
 
-    /* Log */
-    printf("[%04u-%02u-%02u %02u:%02u:%02u.%03u (UTC%+05d)] %s/%s" ANSI_COLOR_RESET "\t",
+    /* A single stdio call keeps the prefix and message together. */
+    printf("[%04u-%02u-%02u %02u:%02u:%02u.%03u (UTC%+05d)] %s/%s" ANSI_COLOR_RESET "\t%s\n",
            dts.year, dts.month, dts.day, dts.hour, dts.min, dts.sec, dts.milliSec,
            (int)(tOffset / UA_DATETIME_SEC / 36), logLevelNames[logLevelSlot],
-           logCategoryNames[category]);
-    mp_vsnprintf(logbuf, STDOUT_LOGBUFSIZE, msg, args);
-    printf("%s\n", logbuf);
-    fflush(stdout);
-
-    /* Unlock */
-#if UA_MULTITHREADING >= 100
-    spinUnLock();
-#endif
+           logCategoryName(category), logbuf);
+    (void)fflush(stdout); /* Logging is best-effort and cannot report failure. */
 }
 
 static void

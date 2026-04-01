@@ -56,7 +56,7 @@ UA_Client_NamespaceGetIndex(UA_Client *client, UA_String *namespaceUri,
 
 UA_StatusCode
 UA_Client_forEachChildNodeCall(UA_Client *client, UA_NodeId parentNodeId,
-                               UA_NodeIteratorCallback callback, void *handle) {
+                               UA_ClientNodeIteratorCallback callback, void *handle) {
     UA_BrowseRequest bReq;
     UA_BrowseRequest_init(&bReq);
     bReq.requestedMaxReferencesPerNode = 0;
@@ -356,12 +356,15 @@ UA_Client_call(UA_Client *client, const UA_NodeId objectId,
     /* Call the service */
     UA_CallResponse response = UA_Client_Service_call(client, request);
     UA_StatusCode retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD) {
-        if(response.resultsSize == 1)
-            retval = response.results[0].statusCode;
-        else
-            retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_CallResponse_clear(&response);
+        return retval;
     }
+    if(response.resultsSize != 1) {
+        UA_CallResponse_clear(&response);
+        return UA_STATUSCODE_BADUNEXPECTEDERROR;
+    }
+    retval = response.results[0].statusCode;
     if(UA_StatusCode_isBad(retval)) {
         UA_CallResponse_clear(&response);
         return retval;
@@ -389,6 +392,7 @@ UA_Client_browse(UA_Client *client, const UA_ViewDescription *view,
     UA_BrowseResult res;
     UA_BrowseRequest request;
     UA_BrowseResponse response;
+    UA_BrowseResponse_init(&response);
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     if(!nodesToBrowse) {
         retval = UA_STATUSCODE_BADINTERNALERROR;
@@ -406,10 +410,12 @@ UA_Client_browse(UA_Client *client, const UA_ViewDescription *view,
     /* Call the service */
     response = UA_Client_Service_browse(client, request);
     retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD && response.resultsSize != 1)
-        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(UA_StatusCode_isBad(retval))
+    if(retval != UA_STATUSCODE_GOOD)
         goto error;
+    if(response.resultsSize != 1) {
+        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+        goto error;
+    }
 
     /* Return the result */
     res = response.results[0];
@@ -438,9 +444,9 @@ UA_Client_browseNext(UA_Client *client, UA_Boolean releaseContinuationPoint,
     UA_BrowseResult res;
     UA_BrowseNextResponse response = UA_Client_Service_browseNext(client, request);
     UA_StatusCode retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD && response.resultsSize != 1)
-        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(UA_StatusCode_isBad(retval)) {
+    if(retval != UA_STATUSCODE_GOOD || response.resultsSize != 1) {
+        if(retval == UA_STATUSCODE_GOOD)
+            retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
         UA_BrowseNextResponse_clear(&response);
         UA_BrowseResult_init(&res);
         res.statusCode = retval;
@@ -460,6 +466,7 @@ UA_Client_translateBrowsePathToNodeIds(UA_Client *client,
     UA_BrowsePathResult res;
     UA_TranslateBrowsePathsToNodeIdsRequest request;
     UA_TranslateBrowsePathsToNodeIdsResponse response;
+    UA_TranslateBrowsePathsToNodeIdsResponse_init(&response);
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     if(!browsePath) {
         retval = UA_STATUSCODE_BADINTERNALERROR;
@@ -474,10 +481,12 @@ UA_Client_translateBrowsePathToNodeIds(UA_Client *client,
     /* Call the service */
     response = UA_Client_Service_translateBrowsePathsToNodeIds(client, request);
     retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD && response.resultsSize != 1)
-        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(UA_StatusCode_isBad(retval))
+    if(retval != UA_STATUSCODE_GOOD)
         goto error;
+    if(response.resultsSize != 1) {
+        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+        goto error;
+    }
 
     /* Return the result */
     res = response.results[0];
@@ -511,11 +520,13 @@ UA_Client_write(UA_Client *client, const UA_WriteValue *wv) {
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     UA_WriteResponse response = UA_Client_Service_write(client, request);
     retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD && response.resultsSize != 1)
-        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(UA_StatusCode_isBad(retval)) {
+    if(retval != UA_STATUSCODE_GOOD) {
         UA_WriteResponse_clear(&response);
         return retval;
+    }
+    if(response.resultsSize != 1) {
+        UA_WriteResponse_clear(&response);
+        return UA_STATUSCODE_BADUNEXPECTEDERROR;
     }
 
     /* Return the result */
@@ -709,6 +720,22 @@ UA_Client_writeUserAccessLevelAttribute(UA_Client *client, const UA_NodeId nodeI
 }
 
 UA_StatusCode
+UA_Client_writeRolePermissionsAttribute(UA_Client *client, const UA_NodeId nodeId,
+                                        const UA_Variant *newRolePermissions) {
+    return __Client_writeAttribute(client, &nodeId, UA_ATTRIBUTEID_ROLEPERMISSIONS,
+                                   newRolePermissions, &UA_TYPES[UA_TYPES_VARIANT]);
+}
+
+UA_StatusCode
+UA_Client_writeAccessRestrictionsAttribute(
+    UA_Client *client, const UA_NodeId nodeId,
+    const UA_AccessRestrictionType *newAccessRestrictions) {
+    return __Client_writeAttribute(client, &nodeId, UA_ATTRIBUTEID_ACCESSRESTRICTIONS,
+                                   newAccessRestrictions,
+                                   &UA_TYPES[UA_TYPES_ACCESSRESTRICTIONTYPE]);
+}
+
+UA_StatusCode
 UA_Client_writeMinimumSamplingIntervalAttribute(UA_Client *client,
                                                 const UA_NodeId nodeId,
                                                 const UA_Double *newMinInterval) {
@@ -786,9 +813,9 @@ UA_Client_read(UA_Client *client, const UA_ReadValueId *rvi) {
     UA_DataValue res;
     UA_ReadResponse response = UA_Client_Service_read(client, request);
     UA_StatusCode retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD && response.resultsSize != 1)
-        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(UA_StatusCode_isBad(retval)) {
+    if(retval != UA_STATUSCODE_GOOD || response.resultsSize != 1) {
+        if(retval == UA_STATUSCODE_GOOD)
+            retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
         UA_ReadResponse_clear(&response);
         UA_DataValue_init(&res);
         res.status = retval;
@@ -817,12 +844,15 @@ __Client_readAttribute(UA_Client *client, const UA_NodeId *nodeId,
     request.nodesToReadSize = 1;
     UA_ReadResponse response = UA_Client_Service_read(client, request);
     UA_StatusCode retval = response.responseHeader.serviceResult;
-    if(retval == UA_STATUSCODE_GOOD) {
-        if(response.resultsSize == 1)
-            retval = response.results[0].status;
-        else
-            retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_ReadResponse_clear(&response);
+        return retval;
     }
+    if(response.resultsSize != 1) {
+        UA_ReadResponse_clear(&response);
+        return UA_STATUSCODE_BADUNEXPECTEDERROR;
+    }
+    retval = response.results[0].status;
     if(!UA_StatusCode_isEqualTop(retval,UA_STATUSCODE_GOOD)) {
         UA_ReadResponse_clear(&response);
         return retval;
@@ -841,18 +871,29 @@ __Client_readAttribute(UA_Client *client, const UA_NodeId *nodeId,
     }
 
     /* Copy value into out */
-    if(attributeId == UA_ATTRIBUTEID_VALUE) {
+    if(attributeId == UA_ATTRIBUTEID_VALUE ||
+       attributeId == UA_ATTRIBUTEID_ROLEPERMISSIONS ||
+       attributeId == UA_ATTRIBUTEID_USERROLEPERMISSIONS) {
         memcpy(out, &res->value, sizeof(UA_Variant));
         UA_Variant_init(&res->value);
     } else if(attributeId == UA_ATTRIBUTEID_NODECLASS) {
-        memcpy(out, (UA_NodeClass*)res->value.data, sizeof(UA_NodeClass));
+        /* NodeClass is an enum and is encoded as Int32 on the wire, so the
+         * generic branch below does not match it. */
+        if(!UA_Variant_isScalar(&res->value) || !res->value.data ||
+           !res->value.type ||
+           res->value.type->memSize != sizeof(UA_NodeClass)) {
+            retval = UA_STATUSCODE_BADTYPEMISMATCH;
+        } else {
+            memcpy(out, res->value.data, sizeof(UA_NodeClass));
+        }
     } else if(UA_Variant_isScalar(&res->value) &&
-              res->value.type == outDataType) {
+              res->value.type == outDataType &&
+              res->value.data) {
         memcpy(out, res->value.data, res->value.type->memSize);
         UA_free(res->value.data);
         res->value.data = NULL;
     } else {
-        retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+        retval = UA_STATUSCODE_BADTYPEMISMATCH;
     }
 
     UA_ReadResponse_clear(&response);
@@ -986,6 +1027,27 @@ UA_Client_readUserAccessLevelAttribute(UA_Client *client, const UA_NodeId nodeId
 }
 
 UA_StatusCode
+UA_Client_readRolePermissionsAttribute(UA_Client *client, const UA_NodeId nodeId,
+                                       UA_Variant *out) {
+    return __Client_readAttribute(client, &nodeId, UA_ATTRIBUTEID_ROLEPERMISSIONS,
+                                  out, &UA_TYPES[UA_TYPES_VARIANT]);
+}
+
+UA_StatusCode
+UA_Client_readUserRolePermissionsAttribute(UA_Client *client, const UA_NodeId nodeId,
+                                           UA_Variant *out) {
+    return __Client_readAttribute(client, &nodeId, UA_ATTRIBUTEID_USERROLEPERMISSIONS,
+                                  out, &UA_TYPES[UA_TYPES_VARIANT]);
+}
+
+UA_StatusCode
+UA_Client_readAccessRestrictionsAttribute(UA_Client *client, const UA_NodeId nodeId,
+                                          UA_AccessRestrictionType *out) {
+    return __Client_readAttribute(client, &nodeId, UA_ATTRIBUTEID_ACCESSRESTRICTIONS,
+                                  out, &UA_TYPES[UA_TYPES_ACCESSRESTRICTIONTYPE]);
+}
+
+UA_StatusCode
 UA_Client_readMinimumSamplingIntervalAttribute(UA_Client *client, const UA_NodeId nodeId,
                                                UA_Double *out) {
     return __Client_readAttribute(client, &nodeId, UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
@@ -1011,6 +1073,13 @@ UA_Client_readUserExecutableAttribute(UA_Client *client, const UA_NodeId nodeId,
                                       UA_Boolean *out) {
     return __Client_readAttribute(client, &nodeId, UA_ATTRIBUTEID_USEREXECUTABLE,
                                   out, &UA_TYPES[UA_TYPES_BOOLEAN]);
+}
+
+UA_StatusCode
+UA_Client_readDatatypeDefinitionAttribute(UA_Client* client, const UA_NodeId nodeId,
+                                          UA_StructureDefinition *out) {
+    return __Client_readAttribute(client, &nodeId, UA_ATTRIBUTEID_DATATYPEDEFINITION,
+                                  out, &UA_TYPES[UA_TYPES_STRUCTUREDEFINITION]);
 }
 
 static UA_StatusCode
@@ -1065,6 +1134,7 @@ UA_Client_readArrayDimensionsAttribute(UA_Client *client, const UA_NodeId nodeId
 /*********************/
 /* Historical Access */
 /*********************/
+#ifdef UA_ENABLE_HISTORIZING
 
 static UA_HistoryReadResponse
 __UA_Client_HistoryRead(UA_Client *client, const UA_NodeId *nodeId,
@@ -1120,12 +1190,13 @@ cleanup:    UA_HistoryReadResponse_clear(&response);
         }
 
         retval = response.responseHeader.serviceResult;
-        if(retval == UA_STATUSCODE_GOOD) {
-            if(response.resultsSize == 1)
-                retval = response.results[0].statusCode;
-            else
-                retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        if(response.resultsSize != 1) {
+            retval = UA_STATUSCODE_BADUNEXPECTEDERROR;
+            goto cleanup;
         }
+        retval = response.results[0].statusCode;
         if(!UA_StatusCode_isEqualTop(retval,UA_STATUSCODE_GOOD))
             goto cleanup;
 
@@ -1329,15 +1400,65 @@ cleanup:
     return ret;
 }
 
+#endif
+
 /*******************/
 /* Async Functions */
 /*******************/
+
+static void
+callAsyncCallback(UA_Client *client, void *userdata,
+                  UA_UInt32 requestId, void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.call)
+        ctx->callback.call(client, ctx->userdata, requestId,
+                           (UA_CallResponse*)response);
+}
+
+static void
+addNodesAsyncCallback(UA_Client *client, void *userdata,
+                      UA_UInt32 requestId, void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.addNodes)
+        ctx->callback.addNodes(client, ctx->userdata, requestId,
+                               (UA_AddNodesResponse*)response);
+}
+
+static void
+writeAsyncCallback(UA_Client *client, void *userdata,
+                   UA_UInt32 requestId, void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.write)
+        ctx->callback.write(client, ctx->userdata, requestId,
+                            (UA_WriteResponse*)response);
+}
+
+static UA_StatusCode
+highlevelAsyncService(UA_Client *client, const void *request,
+                      const UA_DataType *requestType,
+                      UA_ClientAsyncServiceCallback adapter,
+                      UA_AsyncCallback callback,
+                      const UA_DataType *responseType, void *userdata,
+                      UA_UInt32 *requestId) {
+    UA_AsyncCallbackContext ctx;
+    ctx.callback = callback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    UA_StatusCode res =
+        __Client_AsyncServiceWithContext(client, request, requestType,
+                                         adapter, responseType,
+                                         NULL, &ctx, requestId);
+    unlockClient(client);
+    return res;
+}
 
 static UA_StatusCode
 __UA_Client_writeAttribute_async(UA_Client *client, const UA_NodeId *nodeId,
                                  UA_AttributeId attributeId, const void *in,
                                  const UA_DataType *inDataType,
-                                 UA_ClientAsyncServiceCallback callback,
+                                 UA_ClientAsyncWriteCallback callback,
                                  void *userdata, UA_UInt32 *reqId) {
     if(!in)
         return UA_STATUSCODE_BADTYPEMISMATCH;
@@ -1358,9 +1479,11 @@ __UA_Client_writeAttribute_async(UA_Client *client, const UA_NodeId *nodeId,
     wReq.nodesToWrite = &wValue;
     wReq.nodesToWriteSize = 1;
 
-    return __UA_Client_AsyncService(client, &wReq,
-                                    &UA_TYPES[UA_TYPES_WRITEREQUEST], callback,
-                                    &UA_TYPES[UA_TYPES_WRITERESPONSE], userdata, reqId);
+    UA_AsyncCallback cb;
+    cb.write = callback;
+    return highlevelAsyncService(client, &wReq, &UA_TYPES[UA_TYPES_WRITEREQUEST],
+                                 writeAsyncCallback, cb,
+                                 &UA_TYPES[UA_TYPES_WRITERESPONSE], userdata, reqId);
 }
 
 UA_StatusCode
@@ -1379,26 +1502,92 @@ UA_Client_call_async(UA_Client *client, const UA_NodeId objectId,
     item.inputArgumentsSize = inputSize;
     request.methodsToCall = &item;
     request.methodsToCallSize = 1;
-    return __UA_Client_AsyncService(client, &request,
-            &UA_TYPES[UA_TYPES_CALLREQUEST], (UA_ClientAsyncServiceCallback)callback,
-            &UA_TYPES[UA_TYPES_CALLRESPONSE], userdata, reqId);
+    UA_AsyncCallback cb;
+    cb.call = callback;
+    return highlevelAsyncService(client, &request, &UA_TYPES[UA_TYPES_CALLREQUEST],
+                                 callAsyncCallback, cb,
+                                 &UA_TYPES[UA_TYPES_CALLRESPONSE], userdata, reqId);
 }
 
 /*************************/
 /* Read Single Attribute */
 /*************************/
 
-typedef struct {
-    UA_ClientAsyncOperationCallback userCallback;
-    void *userContext;
-    const UA_DataType *resultType; /* DataValue -> Value attribute,
-                                    * Variant -> ArrayDimensions attribute */
-} UA_AttributeReadContext;
+static void
+invokeAttributeReadCallback(UA_Client *client, UA_AsyncCallbackContext *ctx,
+                            UA_UInt32 requestId, UA_StatusCode status,
+                            void *result) {
+    switch(ctx->resultType->typeKind) {
+    case UA_DATATYPEKIND_DATAVALUE:
+        if(ctx->callback.dataValue)
+            ctx->callback.dataValue(client, ctx->userdata, requestId, status,
+                                    (UA_DataValue*)result);
+        break;
+    case UA_DATATYPEKIND_NODEID:
+        if(ctx->callback.nodeId)
+            ctx->callback.nodeId(client, ctx->userdata, requestId, status,
+                                 (UA_NodeId*)result);
+        break;
+    case UA_DATATYPEKIND_VARIANT:
+        if(ctx->callback.variant)
+            ctx->callback.variant(client, ctx->userdata, requestId, status,
+                                  (UA_Variant*)result);
+        break;
+    case UA_DATATYPEKIND_ENUM:
+        if(ctx->callback.nodeClass)
+            ctx->callback.nodeClass(client, ctx->userdata, requestId, status,
+                                    (UA_NodeClass*)result);
+        break;
+    case UA_DATATYPEKIND_QUALIFIEDNAME:
+        if(ctx->callback.qualifiedName)
+            ctx->callback.qualifiedName(client, ctx->userdata, requestId, status,
+                                        (UA_QualifiedName*)result);
+        break;
+    case UA_DATATYPEKIND_LOCALIZEDTEXT:
+        if(ctx->callback.localizedText)
+            ctx->callback.localizedText(client, ctx->userdata, requestId, status,
+                                        (UA_LocalizedText*)result);
+        break;
+    case UA_DATATYPEKIND_UINT32:
+        if(ctx->callback.uint32)
+            ctx->callback.uint32(client, ctx->userdata, requestId, status,
+                                 (UA_UInt32*)result);
+        break;
+    case UA_DATATYPEKIND_UINT16:
+        if(ctx->callback.uint16)
+            ctx->callback.uint16(client, ctx->userdata, requestId, status,
+                                 (UA_UInt16*)result);
+        break;
+    case UA_DATATYPEKIND_BOOLEAN:
+        if(ctx->callback.boolean)
+            ctx->callback.boolean(client, ctx->userdata, requestId, status,
+                                  (UA_Boolean*)result);
+        break;
+    case UA_DATATYPEKIND_BYTE:
+        if(ctx->callback.byte)
+            ctx->callback.byte(client, ctx->userdata, requestId, status,
+                               (UA_Byte*)result);
+        break;
+    case UA_DATATYPEKIND_INT32:
+        if(ctx->callback.int32)
+            ctx->callback.int32(client, ctx->userdata, requestId, status,
+                                (UA_Int32*)result);
+        break;
+    case UA_DATATYPEKIND_DOUBLE:
+        if(ctx->callback.doubleValue)
+            ctx->callback.doubleValue(client, ctx->userdata, requestId, status,
+                                      (UA_Double*)result);
+        break;
+    default:
+        UA_assert(false);
+    }
+}
 
 static void
 AttributeReadCallback(UA_Client *client, void *userdata,
-                      UA_UInt32 requestId, UA_ReadResponse *rr) {
-    UA_AttributeReadContext *ctx = (UA_AttributeReadContext*)userdata;
+                      UA_UInt32 requestId, void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    UA_ReadResponse *rr = (UA_ReadResponse*)response;
     UA_LOG_DEBUG(UA_Client_getConfig(client)->logging, UA_LOGCATEGORY_CLIENT,
                 "Async read response for request %" PRIu32, requestId);
 
@@ -1418,17 +1607,25 @@ AttributeReadCallback(UA_Client *client, void *userdata,
     /* A Value attribute */
     dv = &rr->results[0];
     if(ctx->resultType == &UA_TYPES[UA_TYPES_DATAVALUE]) {
-        ctx->userCallback(client, ctx->userContext, requestId,
-                          UA_STATUSCODE_GOOD, dv);
+        invokeAttributeReadCallback(client, ctx, requestId,
+                                    UA_STATUSCODE_GOOD, dv);
         goto finish;
     }
 
-    /* An ArrayDimensions attribute. Has to be an array of UInt32. */
+    if(dv->hasStatus && UA_StatusCode_isBad(dv->status)) {
+        res = dv->status;
+        goto finish;
+    }
+
+    /* An array attribute returned as a variant. */
     if(ctx->resultType == &UA_TYPES[UA_TYPES_VARIANT]) {
-        if(dv->hasValue &&
-           UA_Variant_hasArrayType(&dv->value, &UA_TYPES[UA_TYPES_UINT32])) {
-            ctx->userCallback(client, ctx->userContext, requestId,
-                              UA_STATUSCODE_GOOD, &dv->value);
+        UA_Boolean valid = dv->hasValue;
+        if(ctx->attributeId == UA_ATTRIBUTEID_ARRAYDIMENSIONS)
+            valid = valid && UA_Variant_hasArrayType(&dv->value,
+                                                      &UA_TYPES[UA_TYPES_UINT32]);
+        if(valid) {
+            invokeAttributeReadCallback(client, ctx, requestId,
+                                        UA_STATUSCODE_GOOD, &dv->value);
         } else {
             res = UA_STATUSCODE_BADINTERNALERROR;
         }
@@ -1456,29 +1653,25 @@ AttributeReadCallback(UA_Client *client, void *userdata,
     }
 
     /* Callback into userland */
-    ctx->userCallback(client, ctx->userContext, requestId,
-                      UA_STATUSCODE_GOOD, dv->value.data);
+    invokeAttributeReadCallback(client, ctx, requestId,
+                                UA_STATUSCODE_GOOD, dv->value.data);
 
  finish:
     if(res != UA_STATUSCODE_GOOD)
-        ctx->userCallback(client, ctx->userContext, requestId, res, NULL);
-    UA_free(ctx);
+        invokeAttributeReadCallback(client, ctx, requestId, res, NULL);
 }
 
 static UA_StatusCode
 readAttribute_async(UA_Client *client, const UA_ReadValueId *rvi,
                     UA_TimestampsToReturn timestampsToReturn,
                     const UA_DataType *resultType, /* For the specialized reads */
-                    UA_ClientAsyncOperationCallback callback,
+                    UA_AsyncCallback callback,
                     void *userdata, UA_UInt32 *requestId) {
-    UA_AttributeReadContext *ctx = (UA_AttributeReadContext*)
-        UA_malloc(sizeof(UA_AttributeReadContext));
-    if(!ctx)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-
-    ctx->userCallback = callback;
-    ctx->userContext = userdata;
-    ctx->resultType = resultType;
+    UA_AsyncCallbackContext ctx;
+    ctx.callback = callback;
+    ctx.userdata = userdata;
+    ctx.resultType = resultType;
+    ctx.attributeId = rvi->attributeId;
 
     UA_ReadRequest request;
     UA_ReadRequest_init(&request);
@@ -1486,12 +1679,14 @@ readAttribute_async(UA_Client *client, const UA_ReadValueId *rvi,
     request.nodesToReadSize = 1;
     request.timestampsToReturn = timestampsToReturn;
 
+    lockClient(client);
     UA_StatusCode res =
-        __UA_Client_AsyncService(client, &request, &UA_TYPES[UA_TYPES_READREQUEST],
-                                 (UA_ClientAsyncServiceCallback)AttributeReadCallback,
-                                 &UA_TYPES[UA_TYPES_READRESPONSE], ctx, requestId);
-    if(res != UA_STATUSCODE_GOOD)
-        UA_free(ctx);
+        __Client_AsyncServiceWithContext(client, &request,
+                                         &UA_TYPES[UA_TYPES_READREQUEST],
+                                         AttributeReadCallback,
+                                         &UA_TYPES[UA_TYPES_READRESPONSE],
+                                         NULL, &ctx, requestId);
+    unlockClient(client);
     return res;
 }
 
@@ -1500,9 +1695,11 @@ UA_Client_readAttribute_async(UA_Client *client, const UA_ReadValueId *rvi,
                               UA_TimestampsToReturn timestampsToReturn,
                               UA_ClientAsyncReadAttributeCallback callback,
                               void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.dataValue = callback;
     return readAttribute_async(client, rvi, timestampsToReturn,
                                &UA_TYPES[UA_TYPES_DATAVALUE], /* special handling */
-                               (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                userdata, requestId);
 }
 
@@ -1510,7 +1707,7 @@ UA_Client_readAttribute_async(UA_Client *client, const UA_ReadValueId *rvi,
 static UA_StatusCode
 readAttribute_simpleAsync(UA_Client *client, const UA_NodeId *nodeId,
                           UA_AttributeId attributeId, const UA_DataType *resultType,
-                          UA_ClientAsyncOperationCallback callback,
+                          UA_AsyncCallback callback,
                           void *userdata, UA_UInt32 *requestId) {
     UA_ReadValueId rvi;
     UA_ReadValueId_init(&rvi);
@@ -1524,9 +1721,11 @@ UA_StatusCode
 UA_Client_readValueAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                    UA_ClientAsyncReadValueAttributeCallback callback,
                                    void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.dataValue = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_VALUE,
                                      &UA_TYPES[UA_TYPES_DATAVALUE], /* special hndling */
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1534,9 +1733,11 @@ UA_StatusCode
 UA_Client_readDataTypeAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                       UA_ClientAsyncReadDataTypeAttributeCallback callback,
                                       void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.nodeId = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_DATATYPE,
                                      &UA_TYPES[UA_TYPES_NODEID],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1544,9 +1745,11 @@ UA_StatusCode
 UA_Client_readArrayDimensionsAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                              UA_ClientReadArrayDimensionsAttributeCallback callback,
                                              void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.variant = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_ARRAYDIMENSIONS,
                                      &UA_TYPES[UA_TYPES_VARIANT], /* special handling */
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1554,9 +1757,11 @@ UA_StatusCode
 UA_Client_readNodeClassAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                        UA_ClientAsyncReadNodeClassAttributeCallback callback,
                                        void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.nodeClass = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_NODECLASS,
                                      &UA_TYPES[UA_TYPES_NODECLASS],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1564,9 +1769,11 @@ UA_StatusCode
 UA_Client_readBrowseNameAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                         UA_ClientAsyncReadBrowseNameAttributeCallback callback,
                                         void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.qualifiedName = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_BROWSENAME,
                                      &UA_TYPES[UA_TYPES_QUALIFIEDNAME],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1574,9 +1781,11 @@ UA_StatusCode
 UA_Client_readDisplayNameAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                          UA_ClientAsyncReadDisplayNameAttributeCallback callback,
                                          void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.localizedText = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_DISPLAYNAME,
                                      &UA_TYPES[UA_TYPES_LOCALIZEDTEXT],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1584,9 +1793,11 @@ UA_StatusCode
 UA_Client_readDescriptionAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                          UA_ClientAsyncReadDescriptionAttributeCallback callback,
                                          void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.localizedText = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_DESCRIPTION,
                                      &UA_TYPES[UA_TYPES_LOCALIZEDTEXT],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1594,9 +1805,11 @@ UA_StatusCode
 UA_Client_readWriteMaskAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                        UA_ClientAsyncReadWriteMaskAttributeCallback callback,
                                        void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.uint32 = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_WRITEMASK,
                                      &UA_TYPES[UA_TYPES_UINT32],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1604,9 +1817,11 @@ UA_StatusCode UA_EXPORT
 UA_Client_readUserWriteMaskAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                            UA_ClientAsyncReadUserWriteMaskAttributeCallback callback,
                                            void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.uint32 = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_USERWRITEMASK,
                                      &UA_TYPES[UA_TYPES_UINT32],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1614,9 +1829,11 @@ UA_StatusCode
 UA_Client_readIsAbstractAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                         UA_ClientAsyncReadIsAbstractAttributeCallback callback,
                                         void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.boolean = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_ISABSTRACT,
                                      &UA_TYPES[UA_TYPES_BOOLEAN],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1624,9 +1841,11 @@ UA_StatusCode
 UA_Client_readSymmetricAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                        UA_ClientAsyncReadSymmetricAttributeCallback callback,
                                        void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.boolean = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_SYMMETRIC,
                                      &UA_TYPES[UA_TYPES_BOOLEAN],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1634,9 +1853,11 @@ UA_StatusCode
 UA_Client_readInverseNameAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                          UA_ClientAsyncReadInverseNameAttributeCallback callback,
                                          void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.localizedText = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_INVERSENAME,
                                      &UA_TYPES[UA_TYPES_LOCALIZEDTEXT],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1644,9 +1865,11 @@ UA_StatusCode
 UA_Client_readContainsNoLoopsAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                              UA_ClientAsyncReadContainsNoLoopsAttributeCallback callback,
                                              void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.boolean = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_CONTAINSNOLOOPS,
                                      &UA_TYPES[UA_TYPES_BOOLEAN],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1654,9 +1877,11 @@ UA_StatusCode
 UA_Client_readEventNotifierAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                            UA_ClientAsyncReadEventNotifierAttributeCallback callback,
                                            void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.byte = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_EVENTNOTIFIER,
                                      &UA_TYPES[UA_TYPES_BYTE],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1664,9 +1889,11 @@ UA_StatusCode
 UA_Client_readValueRankAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                        UA_ClientAsyncReadValueRankAttributeCallback callback,
                                        void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.int32 = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_VALUERANK,
                                      &UA_TYPES[UA_TYPES_INT32],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1674,9 +1901,11 @@ UA_StatusCode
 UA_Client_readAccessLevelAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                          UA_ClientAsyncReadAccessLevelAttributeCallback callback,
                                          void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.byte = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_ACCESSLEVEL,
                                      &UA_TYPES[UA_TYPES_BYTE],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1684,9 +1913,11 @@ UA_StatusCode
 UA_Client_readAccessLevelExAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                            UA_ClientAsyncReadAccessLevelExAttributeCallback callback,
                                            void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.uint32 = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_ACCESSLEVELEX,
                                      &UA_TYPES[UA_TYPES_UINT32],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1694,9 +1925,47 @@ UA_StatusCode
 UA_Client_readUserAccessLevelAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                              UA_ClientAsyncReadUserAccessLevelAttributeCallback callback,
                                              void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.byte = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_USERACCESSLEVEL,
                                      &UA_TYPES[UA_TYPES_BYTE],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
+                                     userdata, requestId);
+}
+
+UA_StatusCode
+UA_Client_readRolePermissionsAttribute_async(
+    UA_Client *client, const UA_NodeId nodeId,
+    UA_ClientAsyncReadRolePermissionsAttributeCallback callback,
+    void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.variant = callback;
+    return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_ROLEPERMISSIONS,
+                                     &UA_TYPES[UA_TYPES_VARIANT], cb,
+                                     userdata, requestId);
+}
+
+UA_StatusCode
+UA_Client_readUserRolePermissionsAttribute_async(
+    UA_Client *client, const UA_NodeId nodeId,
+    UA_ClientAsyncReadUserRolePermissionsAttributeCallback callback,
+    void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.variant = callback;
+    return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_USERROLEPERMISSIONS,
+                                     &UA_TYPES[UA_TYPES_VARIANT], cb,
+                                     userdata, requestId);
+}
+
+UA_StatusCode
+UA_Client_readAccessRestrictionsAttribute_async(
+    UA_Client *client, const UA_NodeId nodeId,
+    UA_ClientAsyncReadAccessRestrictionsAttributeCallback callback,
+    void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.uint16 = callback;
+    return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_ACCESSRESTRICTIONS,
+                                     &UA_TYPES[UA_TYPES_ACCESSRESTRICTIONTYPE], cb,
                                      userdata, requestId);
 }
 
@@ -1704,9 +1973,11 @@ UA_StatusCode
 UA_Client_readMinimumSamplingIntervalAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                                      UA_ClientAsyncReadMinimumSamplingIntervalAttributeCallback callback,
                                                      void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.doubleValue = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
                                      &UA_TYPES[UA_TYPES_DOUBLE],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1714,9 +1985,11 @@ UA_StatusCode
 UA_Client_readHistorizingAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                          UA_ClientAsyncReadHistorizingAttributeCallback callback,
                                          void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.boolean = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_HISTORIZING,
                                      &UA_TYPES[UA_TYPES_BOOLEAN],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1724,9 +1997,11 @@ UA_StatusCode
 UA_Client_readExecutableAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                         UA_ClientAsyncReadExecutableAttributeCallback callback,
                                         void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.boolean = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_EXECUTABLE,
                                      &UA_TYPES[UA_TYPES_BOOLEAN],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1734,9 +2009,11 @@ UA_StatusCode
 UA_Client_readUserExecutableAttribute_async(UA_Client *client, const UA_NodeId nodeId,
                                             UA_ClientAsyncReadUserExecutableAttributeCallback callback,
                                             void *userdata, UA_UInt32 *requestId) {
+    UA_AsyncCallback cb;
+    cb.boolean = callback;
     return readAttribute_simpleAsync(client, &nodeId, UA_ATTRIBUTEID_USEREXECUTABLE,
                                      &UA_TYPES[UA_TYPES_BOOLEAN],
-                                     (UA_ClientAsyncOperationCallback)callback,
+                                     cb,
                                      userdata, requestId);
 }
 
@@ -1746,7 +2023,7 @@ __UA_Client_addNode_async(UA_Client *client, const UA_NodeClass nodeClass,
                           const UA_NodeId referenceTypeId, const UA_QualifiedName browseName,
                           const UA_NodeId typeDefinition, const UA_NodeAttributes *attr,
                           const UA_DataType *attributeType, UA_NodeId *outNewNodeId,
-                          UA_ClientAsyncServiceCallback callback, void *userdata,
+                          UA_ClientAsyncAddNodesCallback callback, void *userdata,
                           UA_UInt32 *reqId) {
     UA_AddNodesRequest request;
     UA_AddNodesRequest_init(&request);
@@ -1764,9 +2041,12 @@ __UA_Client_addNode_async(UA_Client *client, const UA_NodeClass nodeClass,
     request.nodesToAdd = &item;
     request.nodesToAddSize = 1;
 
-    return __UA_Client_AsyncService(client, &request,
-            &UA_TYPES[UA_TYPES_ADDNODESREQUEST], callback,
-            &UA_TYPES[UA_TYPES_ADDNODESRESPONSE], userdata, reqId);
+    UA_AsyncCallback cb;
+    cb.addNodes = callback;
+    return highlevelAsyncService(client, &request,
+                                 &UA_TYPES[UA_TYPES_ADDNODESREQUEST],
+                                 addNodesAsyncCallback, cb,
+                                 &UA_TYPES[UA_TYPES_ADDNODESRESPONSE], userdata, reqId);
 
 }
 
@@ -1780,7 +2060,7 @@ UA_Client_addVariableNode_async(UA_Client *client, const UA_NodeId requestedNewN
     return __UA_Client_addNode_async(client, UA_NODECLASS_VARIABLE, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, typeDefinition, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1792,7 +2072,7 @@ UA_Client_addVariableTypeNode_async(UA_Client *client, const UA_NodeId requested
     return __UA_Client_addNode_async(client, UA_NODECLASS_VARIABLETYPE, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, UA_NODEID_NULL, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_VARIABLETYPEATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1805,7 +2085,7 @@ UA_Client_addObjectNode_async(UA_Client *client, const UA_NodeId requestedNewNod
     return __UA_Client_addNode_async(client, UA_NODECLASS_OBJECT, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, typeDefinition, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1817,7 +2097,7 @@ UA_Client_addObjectTypeNode_async(UA_Client *client, const UA_NodeId requestedNe
     return __UA_Client_addNode_async(client, UA_NODECLASS_OBJECTTYPE, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, UA_NODEID_NULL, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_OBJECTTYPEATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1829,7 +2109,7 @@ UA_Client_addViewNode_async(UA_Client *client, const UA_NodeId requestedNewNodeI
     return __UA_Client_addNode_async(client, UA_NODECLASS_VIEW, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, UA_NODEID_NULL, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_VIEWATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1842,7 +2122,7 @@ UA_Client_addReferenceTypeNode_async(UA_Client *client, const UA_NodeId requeste
                                      referenceTypeId, browseName, UA_NODEID_NULL,
                                      (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_REFERENCETYPEATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1854,7 +2134,7 @@ UA_Client_addDataTypeNode_async(UA_Client *client, const UA_NodeId requestedNewN
     return __UA_Client_addNode_async(client, UA_NODECLASS_DATATYPE, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, UA_NODEID_NULL, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_DATATYPEATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 UA_StatusCode
@@ -1866,7 +2146,7 @@ UA_Client_addMethodNode_async(UA_Client *client, const UA_NodeId requestedNewNod
     return __UA_Client_addNode_async(client, UA_NODECLASS_METHOD, requestedNewNodeId, parentNodeId,
                                      referenceTypeId, browseName, UA_NODEID_NULL, (const UA_NodeAttributes *)&attr,
                                      &UA_TYPES[UA_TYPES_METHODATTRIBUTES], outNewNodeId,
-                                     (UA_ClientAsyncServiceCallback)callback, userdata, reqId);
+                                     callback, userdata, reqId);
 }
 
 #define UA_CLIENT_ASYNCWRITE_IMPL(NAME, ATTR_ID, ATTR_TYPE, ATTR_TYPEDESC)                               \
@@ -1875,7 +2155,7 @@ UA_Client_addMethodNode_async(UA_Client *client, const UA_NodeId requestedNewNod
                        void *userdata, UA_UInt32 *reqId) {                                               \
         return __UA_Client_writeAttribute_async(client, &nodeId, UA_ATTRIBUTEID_##ATTR_ID, attr,           \
                                                 &UA_TYPES[UA_TYPES_##ATTR_TYPEDESC], \
-                                                (UA_ClientAsyncServiceCallback)callback, userdata, reqId); \
+                                                callback, userdata, reqId);                              \
 }
 
 UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeNodeIdAttribute_async, NODEID, UA_NodeId, NODEID)
@@ -1897,3 +2177,6 @@ UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeMinimumSamplingIntervalAttribute_async,
 UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeHistorizingAttribute_async, HISTORIZING, UA_Boolean, BOOLEAN)
 UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeExecutableAttribute_async, EXECUTABLE, UA_Boolean, BOOLEAN)
 UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeAccessLevelExAttribute_async, ACCESSLEVELEX, UA_UInt32, UINT32)
+UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeRolePermissionsAttribute_async, ROLEPERMISSIONS, UA_Variant, VARIANT)
+UA_CLIENT_ASYNCWRITE_IMPL(UA_Client_writeAccessRestrictionsAttribute_async, ACCESSRESTRICTIONS,
+                          UA_AccessRestrictionType, ACCESSRESTRICTIONTYPE)

@@ -5,6 +5,7 @@
  * Copyright (c) 2017-2018 Fraunhofer IOSB (Author: Tino Bischoff)
  * Copyright (c) 2017-2019 Fraunhofer IOSB (Author: Andreas Ebner)
  * Copyright (c) 2025 Fraunhofer IOSB (Author: Julius Pfrommer)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_PUBSUB_NETWORKMESSAGE_H_
@@ -15,8 +16,7 @@
 #include <open62541/plugin/securitypolicy.h>
 #include <open62541/pubsub.h>
 
-#include "../ua_types_encoding_binary.h"
-#include "../ua_types_encoding_json.h"
+#include "../ua_types_encoding.h"
 
 #ifdef UA_ENABLE_PUBSUB
 
@@ -33,6 +33,7 @@ typedef struct {
     UA_NetworkMessage_EncodingOptions eo;
 } PubSubDecodeCtx;
 
+#ifdef UA_ENABLE_JSON_ENCODING
 typedef struct {
     CtxJson ctx;
     UA_NetworkMessage_EncodingOptions eo;
@@ -42,6 +43,29 @@ typedef struct {
     ParseCtx ctx;
     UA_NetworkMessage_EncodingOptions eo;
 } PubSubDecodeJsonCtx;
+#endif
+
+/* Keep component-count-dependent encoding metadata off the stack for large
+ * groups. Metadata borrows its field arrays, so only this array is freed. */
+#define UA_PUBSUB_METADATA_STACK_CAPACITY 16
+
+static UA_INLINE UA_DataSetMessage_EncodingMetaData *
+allocEncodingMetaData(size_t count, UA_DataSetMessage_EncodingMetaData *stack) {
+    if(count <= UA_PUBSUB_METADATA_STACK_CAPACITY) {
+        memset(stack, 0, count * sizeof(*stack));
+        return stack;
+    }
+    if(count > SIZE_MAX / sizeof(*stack))
+        return NULL;
+    return (UA_DataSetMessage_EncodingMetaData*)UA_calloc(count, sizeof(*stack));
+}
+
+static UA_INLINE void
+freeEncodingMetaData(UA_DataSetMessage_EncodingMetaData *metadata,
+                     UA_DataSetMessage_EncodingMetaData *stack) {
+    if(metadata != stack)
+        UA_free(metadata);
+}
 
 const UA_FieldMetaData *
 getFieldMetaData(const UA_DataSetMessage_EncodingMetaData *emd,
@@ -77,7 +101,7 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
 size_t
 UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
                                  const UA_DataSetMessage_EncodingMetaData *em,
-                                 UA_DataSetMessage *src,
+                                 const UA_DataSetMessage *src,
                                  size_t currentOffset);
 
 /******************/
@@ -113,6 +137,10 @@ UA_NetworkMessage_decodeFooters(PubSubDecodeCtx *ctx,
                                 UA_NetworkMessage *dst);
 
 UA_StatusCode
+UA_NetworkMessage_makeSyntheticPayloadHeader(const UA_NetworkMessage_EncodingOptions *eo,
+                                             UA_NetworkMessage *dst);
+
+UA_StatusCode
 UA_NetworkMessage_encodeBinaryWithEncryptStart(PubSubEncodeCtx *ctx,
                                                const UA_NetworkMessage *src,
                                                UA_Byte **dataToEncryptStart);
@@ -126,9 +154,11 @@ UA_NetworkMessage_signEncrypt(UA_NetworkMessage *nm,
                               UA_Byte *encryptStart,
                               UA_Byte *sigStart);
 
+#ifdef UA_ENABLE_JSON_ENCODING
 UA_StatusCode
 UA_NetworkMessage_encodeJsonInternal(PubSubEncodeJsonCtx *ctx,
                                      const UA_NetworkMessage *src);
+#endif
 
 _UA_END_DECLS
 

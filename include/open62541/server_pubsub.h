@@ -7,6 +7,8 @@
  * Copyright (c) 2021 Fraunhofer IOSB (Author: Jan Hermes)
  * Copyright (c) 2022 Siemens AG (Author: Thomas Fischer)
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ * Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #ifndef UA_SERVER_PUBSUB_H
@@ -57,49 +59,49 @@ _UA_BEGIN_DECLS
  * The figure below shows how the PubSub components are related.
  * The PubSub Tutorials have more examples about the API usage::
  *
- *  +--------+
- *  | Server |
- *  +--------+
- *    |  |
- *    |  |  +------------------------+
- *    |  +--> PubSubPublishedDataSet <----------+
- *    |     +------------------------+          |
- *    |       |                                 |
- *    |       |    +--------------+             |
- *    |       +----> DataSetField |             |
- *    |            +--------------+             |
- *    |                                         |
- *    |     +------------------+                |
- *    +-----> PubSubConnection |                |
- *          +------------------+                |
- *            |  |                              |
- *            |  |    +-------------+           |
- *            |  +----> WriterGroup |           |
- *            |       +-------------+           |
- *            |         |                       |
- *            |         |    +---------------+  |
- *            |         +----> DataSetWriter <--+
- *            |              +---------------+
- *            |
- *            |       +-------------+
- *            +-------> ReaderGroup |
- *                    +-------------+
- *                      |
- *                      |    +---------------+
- *                      +----> DataSetReader |
- *                           +---------------+
- *                             |
- *                             |    +-------------------+
- *                             +----> SubscribedDataSet |
- *                                  +-------------------+
- *                                    |
- *                                    |    +-------------------------+
- *                                    +----> TargetVariablesDataType |
- *                                    |    +-------------------------+
- *                                    |
- *                                    |    +---------------------------------+
- *                                    +----> SubscribedDataSetMirrorDataType |
- *                                         +---------------------------------+
+ *  ┌────────┐
+ *  │ Server │
+ *  └────────┘
+ *    │  │
+ *    │  │  ┌────────────────────────┐
+ *    │  └─>│ PubSubPublishedDataSet │<─────────┐
+ *    │     └────────────────────────┘          │
+ *    │       │                                 │
+ *    │       │    ┌──────────────┐             │
+ *    │       └───>│ DataSetField │             │
+ *    │            └──────────────┘             │
+ *    │                                         │
+ *    │     ┌──────────────────┐                │
+ *    └────>│ PubSubConnection │                │
+ *          └──────────────────┘                │
+ *            │  │                              │
+ *            │  │    ┌─────────────┐           │
+ *            │  └───>│ WriterGroup │           │
+ *            │       └─────────────┘           │
+ *            │         │                       │
+ *            │         │    ┌───────────────┐  │
+ *            │         └───>│ DataSetWriter │<─┘
+ *            │              └───────────────┘
+ *            │
+ *            │    ┌─────────────┐
+ *            └───>│ ReaderGroup │
+ *                 └─────────────┘
+ *                   │
+ *                   │    ┌───────────────┐
+ *                   └───>│ DataSetReader │
+ *                        └───────────────┘
+ *                          │
+ *                          │    ┌───────────────────┐
+ *                          └───>│ SubscribedDataSet │
+ *                               └───────────────────┘
+ *                                 │
+ *                                 │    ┌─────────────────────────┐
+ *                                 ├───>│ TargetVariablesDataType │
+ *                                 │    └─────────────────────────┘
+ *                                 │
+ *                                 │    ┌─────────────────────────────────┐
+ *                                 └───>│ SubscribedDataSetMirrorDataType │
+ *                                      └─────────────────────────────────┘
  *
  * PubSub Information Model Representation
  * ---------------------------------------
@@ -170,7 +172,7 @@ typedef enum  {
     UA_PUBSUBCOMPONENT_READERGROUP  = 3,
     UA_PUBSUBCOMPONENT_DATASETREADER  = 4,
     UA_PUBSUBCOMPONENT_PUBLISHEDDATASET  = 5,
-    UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET = 6,
+    UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET = 6
 } UA_PubSubComponentType;
 
 /**
@@ -210,7 +212,14 @@ typedef enum  {
 UA_EXPORT UA_StatusCode
 UA_Server_enableAllPubSubComponents(UA_Server *server);
 
-/* Disable all PubSubComponents (same order as for _enableAll) */
+/* Disable all PubSubComponents.
+ * They are triggered in the following order:
+ * DataSetReader, ReaderGroups, DataSetWriter, WriterGroups, PubSubConnections.
+ *
+ * A timeout might occur if the writers are disabled before the readers
+ * in case of a loopback configuration on the same server.
+ * So disable the reader side before the writer side.
+ */
 UA_EXPORT void
 UA_Server_disableAllPubSubComponents(UA_Server *server);
 
@@ -287,6 +296,54 @@ typedef struct {
     size_t securityPoliciesSize;
     UA_PubSubSecurityPolicy *securityPolicies;
 } UA_PubSubConfiguration;
+
+/**
+ * PubSub Custom State Machine
+ * ---------------------------
+ * All PubSubComponents (Connection, Reader, ReaderGroup, ...) have a two
+ * configuration items in common: A void context-pointer and a callback to
+ * override the default state machine with a custom implementation.
+ *
+ * When a custom state machine is set, then internally no sockets are opened and
+ * no periodic callbacks are registered. All "active behavior" has to be
+ * managed/configured entirely in the custom state machine. */
+
+/* The custom state machine callback is optional (can be NULL). It gets called
+ * with a request to change the state targetState. The state pointer contains
+ * the old (and afterwards the new) state. The notification stateChangeCallback
+ * is called afterwards. When a bad statuscode is returned, the component must
+ * be set to an ERROR state. */
+#define UA_PUBSUB_COMPONENT_CONTEXT                                   \
+    void *context;                                                    \
+    UA_StatusCode (*customStateMachine)(UA_Server *server,            \
+                                        const UA_NodeId componentId,  \
+                                        void *componentContext,       \
+                                        UA_PubSubState *state,        \
+                                        UA_PubSubState targetState);  \
+
+/**
+ * The following methods are used to retrieve the metadata of PubSubComponents.
+ * So gar they are implemented to operate only on the components with a state
+ * machine (connection, ReaderGroup, Reder, WriterGroup, Writer). */
+
+/* Get the component-type enum from the identifier */
+UA_EXPORT UA_StatusCode
+UA_Server_getPubSubComponentType(UA_Server *server, UA_NodeId componentId,
+                                 UA_PubSubComponentType *outType);
+
+/* Get the parent of a PubSubComponent (PubSubConnections have no parent).
+ * Returns a deep copy of the parent's NodeId. */
+UA_EXPORT UA_StatusCode
+UA_Server_getPubSubComponentParent(UA_Server *server, UA_NodeId componentId,
+                                   UA_NodeId *outParent);
+
+/* Get the list of child-components. Allocates the output array. For
+ * PubSubConnections, both the ReaderGroups and WriterGroups attached to it are
+ * returned. */
+UA_EXPORT UA_StatusCode
+UA_Server_getPubSubComponentChildren(UA_Server *server, UA_NodeId componentId,
+                                     size_t *outChildrenSize,
+                                     UA_NodeId **outChildren);
 
 /**
  * PubSubConnection
@@ -421,7 +478,7 @@ UA_Server_addPublishedDataSet(UA_Server *server,
                               const UA_PublishedDataSetConfig *pdsConfig,
                               UA_NodeId *pdsId);
 
-/* Returns a deep copy of the config */
+/* Return an owned copy; release it with UA_PublishedDataSetConfig_clear. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
                                     UA_PublishedDataSetConfig *config);
@@ -432,8 +489,10 @@ UA_Server_getPublishedDataSetMetaData(UA_Server *server, const UA_NodeId pdsId,
                                       UA_DataSetMetaDataType *metaData);
 
 /* Remove PublishedDataSet, identified by the NodeId. Deletion of PDS removes
- * all contained and linked PDS Fields. Connected WriterGroups will be also
- * removed. */
+ * all contained and linked PDS Fields and the connected DataSetWriters. Returns
+ * Bad_ConfigurationError while a connected DataSetWriter is enabled and
+ * Bad_InvalidState (without changes) while the WriterGroup of a connected
+ * DataSetWriter is enabled. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
 
@@ -516,7 +575,18 @@ typedef struct {
     UA_Byte priority;
     UA_ExtensionObject transportSettings;
     UA_ExtensionObject messageSettings;
+
+    /* The group properties are a key-value map whose members are defined in
+     * future versions of the OPC UA standard. We prefix the non-standard fields
+     * defined for open62541 with __.
+     *
+     * 0:__publish-basetime [datetime]: Defines the basetime for the cyclic
+     *     publishing interval. This also sets the timer policy
+     *     UA_TIMERPOLICY_BASETIME for the publishing interval. The basetime uses
+     *     the EventLoop's monotonic clock, in the same units as dateTime_nowMonotonic.
+     */
     UA_KeyValueMap groupProperties;
+
     UA_PubSubEncodingType encodingMimeType;
 
     /* non std. config parameter. maximum count of embedded DataSetMessage in
@@ -530,6 +600,15 @@ typedef struct {
     UA_MessageSecurityMode securityMode; /* via the UA_WriterGroupDataType */
     UA_PubSubSecurityPolicy *securityPolicy;
     UA_String securityGroupId;
+
+    /* Fields defined by PubSubGroupDataType and preserved by file-config
+     * save/load. securityPolicy remains the runtime policy implementation. */
+    size_t securityKeyServicesSize;
+    UA_EndpointDescription *securityKeyServices;
+    UA_UInt32 maxNetworkMessageSize;
+    size_t localeIdsSize;
+    UA_String *localeIds;
+    UA_String headerLayoutUri;
 } UA_WriterGroupConfig;
 
 void UA_EXPORT
@@ -563,6 +642,9 @@ UA_Server_getWriterGroupLastPublishTimestamp(UA_Server *server,
                                              const UA_NodeId wgId,
                                              UA_DateTime *timestamp);
 
+/* Remove the group and its DataSetWriters. A failed child removal is returned
+ * and leaves the group pending deletion; retry after resolving the failure.
+ * New writers cannot be added once group deletion has started. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId wgId);
 
@@ -717,6 +799,9 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
     UA_PublisherId publisherId;
+    /* A zero-initialized config keeps the legacy wildcard behavior. Set this
+     * to true to filter explicitly for the legitimate Byte PublisherId 0. */
+    UA_Boolean publisherIdFilterEnabled;
     UA_UInt16 writerGroupId;
     UA_UInt16 dataSetWriterId;
     UA_DataSetMetaDataType dataSetMetaData;
@@ -726,6 +811,10 @@ typedef struct {
                                       * message. Gets reset after every received
                                       * message. If <= 0.0, then no timeout is
                                       * configured. */
+    UA_UInt32 keyFrameCount; /* Maximum key-frame period. A value <= 1
+                              * accepts key frames only. */
+    UA_String headerLayoutUri;
+    UA_KeyValueMap dataSetReaderProperties;
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
     UA_SubscribedDataSetType subscribedDataSetType;
@@ -806,6 +895,7 @@ typedef struct {
     UA_KeyValueMap groupProperties;
     UA_PubSubEncodingType encodingMimeType;
     UA_ExtensionObject transportSettings;
+    UA_ExtensionObject messageSettings;
 
     /* Messages are decrypted if a SecurityPolicy is configured and the
      * securityMode set accordingly. The symmetric key is a runtime information
@@ -813,6 +903,9 @@ typedef struct {
     UA_MessageSecurityMode securityMode;
     UA_PubSubSecurityPolicy *securityPolicy;
     UA_String securityGroupId;
+    size_t securityKeyServicesSize;
+    UA_EndpointDescription *securityKeyServices;
+    UA_UInt32 maxNetworkMessageSize;
 } UA_ReaderGroupConfig;
 
 void UA_EXPORT
@@ -855,6 +948,21 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
                                        const UA_ByteString signingKey,
                                        const UA_ByteString encryptingKey,
                                        const UA_ByteString keyNonce);
+
+/* Return an owned copy; release it with UA_SubscribedDataSetConfig_clear. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
+                                    UA_SubscribedDataSetConfig *config);
+
+/* Update the settings of a disabled dataset in place. Name and NodeId are
+ * immutable. Disable attached writers/readers before updating and restore
+ * their states afterwards. Plain PublishedItems fields are retained. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
+                                      const UA_PublishedDataSetConfig *config);
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
+                                       const UA_SubscribedDataSetConfig *config);
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
 
@@ -976,13 +1084,14 @@ typedef void
  *        the securityGroupId is deleted. The input config is copied to an
  *        internal config object and the content of input config object will be
  *        reset to zero.
- * @param endpointUrl holds the endpointUrl of the SKS server
+ * @param endpointUrl holds the endpointUrl of the SKS server. It is copied and
+ *        does not need to outlive this call.
  * @param securityGroupId the SecurityGroupId of the securityGroup on SKS and
  *        reader/writergroups
  * @param callback the user defined callback to notify the user about the status
  *        of SKS Pull request.
  * @param context passed to the callback function
- * @return UA_StatusCode the retuned status */
+ * @return UA_StatusCode the returned status */
 UA_StatusCode UA_EXPORT
 UA_Server_setSksClient(UA_Server *server, UA_String securityGroupId,
                        UA_ClientConfig *clientConfig, const char *endpointUrl,
@@ -1004,7 +1113,12 @@ UA_Server_setWriterGroupActivateKey(UA_Server *server,
  * When the content of a PubSub Networkmessage has a fixed length, then only a
  * few "content bytes" at known locations within the NetworkMessage change
  * between publish cycles. The so-called offset table exposes this to enable
- * fast-path implementations for realtime applications. */
+ * fast-path implementations for realtime applications.
+ *
+ * String and ByteString fields with RawData encoding have a fixed length when
+ * MaxStringLength is configured in the FieldMetaData. This is supported for
+ * direct fields, but not for String and ByteString members nested inside
+ * structures. */
 
 typedef enum {
     UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_GROUPVERSION,   /* UInt32 */

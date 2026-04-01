@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
  *    Copyright 2025 (c) Fraunhofer IOSB (Author: Noel Graf)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include "eventloop_lwip.h"
@@ -11,11 +12,40 @@
 
 #include "open62541/plugin/eventloop.h"
 
-#if defined(UA_ARCHITECTURE_POSIX)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_LWIP_MANAGED_EXTERNALLY)
 #include <netif/tapif.h>
+#include <pthread.h>
 #endif
 
-/* These are just default values and not unchangeable IP assignments. They can be overridden at runtime */
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        UA_getnameinfo(address, (socklen_t)addressLength, host, sizeof(host),
+                       port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        const char *description = strerror(error);
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
+
+/* Defaults for the first initialization of the POSIX TAP interface. */
 #define LWIP_PORT_INIT_IPADDR(addr)   IP4_ADDR(&addr, 192, 168, 0, 200);
 #define LWIP_PORT_INIT_GW(addr)       IP4_ADDR(&addr, 192, 168, 0, 1);
 #define LWIP_PORT_INIT_NETMASK(addr)  IP4_ADDR(&addr, 255, 255, 255, 0);
@@ -43,8 +73,8 @@ static UA_KeyValueRestriction LWIPEventLoopConfigParameters[LWIPEVENTLOOP_PARAME
 static UA_DateTime
 UA_EventLoopLWIP_nextTimer(UA_EventLoop *public_el) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
-    if(el->delayedHead1 > (UA_DelayedCallback *)0x01 ||
-       el->delayedHead2 > (UA_DelayedCallback *)0x01)
+    if(UA_atomic_load(&el->delayedHead1) > (UA_DelayedCallback *)0x01 ||
+       UA_atomic_load(&el->delayedHead2) > (UA_DelayedCallback *)0x01)
         return el->eventLoop.dateTime_nowMonotonic(&el->eventLoop);
     return UA_Timer_next(&el->timer);
 }
@@ -54,7 +84,7 @@ UA_EventLoopLWIP_addTimer(UA_EventLoop *public_el,
                                     UA_Callback cb,
                                     void *application, void *data,
                                     UA_Double interval_ms,
-                                    UA_DateTime *baseTime,
+                                    const UA_DateTime *baseTime,
                                     UA_TimerPolicy timerPolicy,
                                     UA_UInt64 *callbackId) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
@@ -67,7 +97,7 @@ static UA_StatusCode
 UA_EventLoopLWIP_modifyTimer(UA_EventLoop *public_el,
                               UA_UInt64 callbackId,
                               UA_Double interval_ms,
-                              UA_DateTime *baseTime,
+                              const UA_DateTime *baseTime,
                               UA_TimerPolicy timerPolicy) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     return UA_Timer_modify(&el->timer, callbackId, interval_ms,
@@ -88,44 +118,43 @@ UA_EventLoopLWIP_addDelayedCallback(UA_EventLoop *public_el,
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     dc->next = NULL;
 
-    /* el->delayedTail points either to prev->next or to the head.
-     * We need to update two locations:
-     * 1: el->delayedTail = &dc->next;
-     * 2: *oldtail = dc; (equal to &dc->next)
+    /* el->delayedTail points either to prev->next or to the head. In an atomic
+     * xchg-operation we make the tail point to dc. This also gives us
+     * prev->next. Then we make prev->next point to dc.
      *
-     * Once we have (1), we "own" the previous-to-last entry. No need to worry
-     * about (2), we can adjust it with a delay. This makes the queue
-     * "eventually consistent". */
-    UA_DelayedCallback **oldtail = (UA_DelayedCallback**)
-        UA_atomic_xchg((void**)&el->delayedTail, &dc->next);
-    UA_atomic_xchg((void**)oldtail, &dc->next);
+     * This is thread-safe. Another thread might retrieve dc from the tail.
+     * Then he can set dc->next while we are still updating prev->next.
+     * It is ensured that only on thread can updated dc->next. */
+    UA_atomic(UA_atomic(UA_DelayedCallback*)*) prev_next;
+    UA_atomic_xchg(&el->delayedTail, &dc->next, &prev_next);
+    UA_atomic_store(prev_next, dc);
 }
 
 /* Resets the delayed queue and returns the previous head and tail */
 static void
-resetDelayedQueue(UA_EventLoopLWIP *el, UA_DelayedCallback **oldHead,
-                  UA_DelayedCallback **oldTail) {
-    if(el->delayedHead1 <= (UA_DelayedCallback *)0x01 &&
-       el->delayedHead2 <= (UA_DelayedCallback *)0x01)
+resetDelayedQueue(UA_EventLoopLWIP *el,
+                  UA_atomic(UA_DelayedCallback*)* oldHead,
+                  UA_atomic(UA_atomic(UA_DelayedCallback*)*)* oldTail) {
+    if(UA_atomic_load(&el->delayedHead1) <= (UA_DelayedCallback *)0x01 &&
+       UA_atomic_load(&el->delayedHead2) <= (UA_DelayedCallback *)0x01)
         return; /* The queue is empty */
 
-    UA_Boolean active1 = (el->delayedHead1 != (UA_DelayedCallback*)0x01);
-    UA_DelayedCallback **activeHead = (active1) ? &el->delayedHead1 : &el->delayedHead2;
-    UA_DelayedCallback **inactiveHead = (active1) ? &el->delayedHead2 : &el->delayedHead1;
+    UA_Boolean active1 = (UA_atomic_load(&el->delayedHead1) != (UA_DelayedCallback*)0x01);
+    UA_atomic(UA_DelayedCallback*)* activeHead = (active1) ? &el->delayedHead1 : &el->delayedHead2;
+    UA_atomic(UA_DelayedCallback*)* inactiveHead = (active1) ? &el->delayedHead2 : &el->delayedHead1;
 
-    /* Switch active/inactive by resetting the sentinel values. The (old) active
-     * head points to an element which we return. Parallel threads continue to
-     * add elements to the queue "below" the first element. */
-    UA_atomic_xchg((void**)inactiveHead, NULL);
-    *oldHead = (UA_DelayedCallback *)
-        UA_atomic_xchg((void**)activeHead, (void*)0x01);
+    /* Set NULL to the inactive head. This indicates it is now active. */
+    UA_atomic_store(inactiveHead, NULL);
 
-    /* Make the tail point to the (new) active head. Return the value of last
-     * tail. When iterating over the queue elements, we need to find this tail
-     * as the last element. If we find a NULL next-pointer before hitting the
-     * tail spinlock until the pointer updates (eventually consistent). */
-    *oldTail = (UA_DelayedCallback*)
-        UA_atomic_xchg((void**)&el->delayedTail, inactiveHead);
+    /* Set a sentinel value to "inactivate" the active head. Return the old
+     * active head. Parallel threads may continue to add elements below the old
+     * "activeHead" if they already have a pointer. */
+    UA_atomic_xchg(activeHead, (UA_DelayedCallback*)0x01, oldHead);
+
+    /* Make the inactiveHead the new "active" by pointing to it from the tail.
+     * Also return the old tail. From the consumer-thread we can then iterate
+     * the linked-list until we find the old tail as the last element. */
+    UA_atomic_xchg(&el->delayedTail, inactiveHead, oldTail);
 }
 
 static void
@@ -135,17 +164,23 @@ UA_EventLoopLWIP_removeDelayedCallback(UA_EventLoop *public_el,
     UA_LOCK(&el->elMutex);
 
     /* Reset and get the old head and tail */
-    UA_DelayedCallback *cur = NULL, *tail = NULL;
+    UA_atomic(UA_DelayedCallback *) cur = NULL;
+    UA_atomic(UA_atomic(UA_DelayedCallback*)*) tail = NULL;
     resetDelayedQueue(el, &cur, &tail);
+
+    /* tail points to the location where the next element shall be inserted: The
+     * next-pointer of the last element. Since the next-pointer is the first
+     * struct member, we can directly cast to the last element. */
+    UA_DelayedCallback *last = (UA_DelayedCallback*)(uintptr_t)tail;
 
     /* Loop until we reach the tail (or head and tail are both NULL) */
     UA_DelayedCallback *next;
     for(; cur; cur = next) {
         /* Spin-loop until the next-pointer of cur is updated.
          * The element pointed to by tail must appear eventually. */
-        next = cur->next;
-        while(!next && cur != tail)
-            next = (UA_DelayedCallback *)UA_atomic_load((void**)&cur->next);
+        next = UA_atomic_load(&cur->next);
+        while(!next && cur != last)
+            next = UA_atomic_load(&cur->next);
         if(cur == dc)
             continue;
         UA_EventLoopLWIP_addDelayedCallback(public_el, cur);
@@ -162,20 +197,24 @@ processDelayed(UA_EventLoopLWIP *el) {
     UA_LOCK_ASSERT(&el->elMutex);
 
     /* Reset and get the old head and tail */
-    UA_DelayedCallback *dc = NULL, *tail = NULL;
+    UA_atomic(UA_DelayedCallback *) dc = NULL;
+    UA_atomic(UA_atomic(UA_DelayedCallback*)*) tail = NULL;
     resetDelayedQueue(el, &dc, &tail);
+
+    /* tail points to the location where the next element shall be inserted: The
+     * next-pointer of the last element. Since the next-pointer is the first
+     * struct member, we can directly cast to the last element. */
+    UA_DelayedCallback *last = (UA_DelayedCallback*)(uintptr_t)tail;
 
     /* Loop until we reach the tail (or head and tail are both NULL) */
     UA_DelayedCallback *next;
     for(; dc; dc = next) {
-        next = dc->next;
-        while(!next && dc != tail)
-            next = (UA_DelayedCallback *)UA_atomic_load((void**)&dc->next);
+        next = UA_atomic_load(&dc->next);
+        while(!next && dc != last)
+            next = UA_atomic_load(&dc->next);
         if(!dc->callback)
             continue;
-        UA_UNLOCK(&el->elMutex);
         dc->callback(dc->application, dc->context);
-        UA_LOCK(&el->elMutex);
     }
 }
 
@@ -184,7 +223,8 @@ processDelayed(UA_EventLoopLWIP *el) {
 /***********************/
 
 static UA_StatusCode
-UA_EventLoopLWIP_start(UA_EventLoopLWIP *el) {
+UA_EventLoopLWIP_start(UA_EventLoop *public_el) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(el->eventLoop.state != UA_EVENTLOOPSTATE_FRESH &&
@@ -197,7 +237,7 @@ UA_EventLoopLWIP_start(UA_EventLoopLWIP *el) {
                  "Starting the EventLoop");
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(el->netifInit) {
+    if(el->netifInit && !el->netifInitialized) {
         const UA_String *ipaddr = (const UA_String*)
             UA_KeyValueMap_getScalar(&el->config.params, LWIPEventLoopConfigParameters[LWIPEVENTLOOP_PARAMINDEX_IPADDR].name,
                              &UA_TYPES[UA_TYPES_STRING]);
@@ -212,9 +252,11 @@ UA_EventLoopLWIP_start(UA_EventLoopLWIP *el) {
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
                          "Error during the initialisation of the network interface");
+            UA_UNLOCK(&el->elMutex);
             return res;
         }
-    } else {
+        el->netifInitialized = true;
+    } else if(!el->netifInit) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
                       "No function defined to initialize the network interface."
                       "Initialization must be performed externally");
@@ -262,9 +304,7 @@ UA_EventLoopLWIP_start(UA_EventLoopLWIP *el) {
     /* Start the EventSources */
     UA_EventSource *es = el->eventLoop.eventSources;
     while(es) {
-        UA_UNLOCK(&el->elMutex);
         res |= es->start(es);
-        UA_LOCK(&el->elMutex);
         es = es->next;
     }
 
@@ -288,7 +328,8 @@ checkClosed(UA_EventLoopLWIP *el) {
     }
 
     /* Not closed until all delayed callbacks are processed */
-    if(el->delayedHead1 != NULL && el->delayedHead2 != NULL)
+    if(UA_atomic_load(&el->delayedHead1) != NULL &&
+       UA_atomic_load(&el->delayedHead2) != NULL)
         return;
 
     /* Close the self-pipe when everything else is done */
@@ -304,7 +345,8 @@ checkClosed(UA_EventLoopLWIP *el) {
 }
 
 static void
-UA_EventLoopLWIP_stop(UA_EventLoopLWIP *el) {
+UA_EventLoopLWIP_stop(UA_EventLoop *public_el) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(el->eventLoop.state != UA_EVENTLOOPSTATE_STARTED) {
@@ -326,9 +368,7 @@ UA_EventLoopLWIP_stop(UA_EventLoopLWIP *el) {
     for(; es; es = es->next) {
         if(es->state == UA_EVENTSOURCESTATE_STARTING ||
            es->state == UA_EVENTSOURCESTATE_STARTED) {
-            UA_UNLOCK(&el->elMutex);
             es->stop(es);
-            UA_LOCK(&el->elMutex);
         }
     }
 
@@ -339,7 +379,8 @@ UA_EventLoopLWIP_stop(UA_EventLoopLWIP *el) {
 }
 
 static UA_StatusCode
-UA_EventLoopLWIP_run(UA_EventLoopLWIP *el, UA_UInt32 timeout) {
+UA_EventLoopLWIP_run(UA_EventLoop *public_el, UA_UInt32 timeout) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(el->executing) {
@@ -368,9 +409,7 @@ UA_EventLoopLWIP_run(UA_EventLoopLWIP *el, UA_UInt32 timeout) {
     UA_DateTime dateBefore =
         el->eventLoop.dateTime_nowMonotonic(&el->eventLoop);
 
-    UA_UNLOCK(&el->elMutex);
     UA_DateTime dateNext = UA_Timer_process(&el->timer, dateBefore);
-    UA_LOCK(&el->elMutex);
 
     /* Process delayed callbacks here:
      * - Removes closed sockets already here instead of polling them again.
@@ -383,7 +422,8 @@ UA_EventLoopLWIP_run(UA_EventLoopLWIP *el, UA_UInt32 timeout) {
      * itself). In that case we don't want to wait (indefinitely) for an event
      * to happen. Process queued events but don't sleep. Then process the
      * delayed callbacks in the next iteration. */
-    if(el->delayedHead1 != NULL && el->delayedHead2 != NULL)
+    if(UA_atomic_load(&el->delayedHead1) != NULL &&
+       UA_atomic_load(&el->delayedHead2) != NULL)
         timeout = 0;
 
     /* Compute the remaining time */
@@ -413,8 +453,9 @@ UA_EventLoopLWIP_run(UA_EventLoopLWIP *el, UA_UInt32 timeout) {
 /*****************************/
 
 static UA_StatusCode
-UA_EventLoopLWIP_registerEventSource(UA_EventLoopLWIP *el,
-                                      UA_EventSource *es) {
+UA_EventLoopLWIP_registerEventSource(UA_EventLoop *public_el,
+                                   UA_EventSource *es) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     UA_LOCK(&el->elMutex);
 
     /* Already registered? */
@@ -444,8 +485,9 @@ UA_EventLoopLWIP_registerEventSource(UA_EventLoopLWIP *el,
 }
 
 static UA_StatusCode
-UA_EventLoopLWIP_deregisterEventSource(UA_EventLoopLWIP *el,
-                                        UA_EventSource *es) {
+UA_EventLoopLWIP_deregisterEventSource(UA_EventLoop *public_el,
+                                     UA_EventSource *es) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     UA_LOCK(&el->elMutex);
 
     if(es->state != UA_EVENTSOURCESTATE_STOPPED) {
@@ -519,7 +561,8 @@ UA_EventLoopLWIP_DateTime_localTimeUtcOffset(UA_EventLoop *el) {
 /*************************/
 
 static UA_StatusCode
-UA_EventLoopLWIP_free(UA_EventLoopLWIP *el) {
+UA_EventLoopLWIP_free(UA_EventLoop *public_el) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     UA_LOCK(&el->elMutex);
 
     /* Check if the EventLoop can be deleted */
@@ -531,18 +574,10 @@ UA_EventLoopLWIP_free(UA_EventLoopLWIP *el) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Call netif shutdown*/
-    if(el->netifShutdown)
-        el->netifShutdown((UA_EventLoop*)el);
-
-    UA_KeyValueMap_clear(&el->config.params);
-
     /* Deregister and delete all the EventSources */
     while(el->eventLoop.eventSources) {
         UA_EventSource *es = el->eventLoop.eventSources;
-        UA_UNLOCK(&el->elMutex);
-        UA_EventLoopLWIP_deregisterEventSource(el, es);
-        UA_LOCK(&el->elMutex);
+        UA_EventLoopLWIP_deregisterEventSource(public_el, es);
         es->free(es);
     }
 
@@ -552,6 +587,11 @@ UA_EventLoopLWIP_free(UA_EventLoopLWIP *el) {
     /* Process remaining delayed callbacks */
     processDelayed(el);
 
+    /* Release custom interface resources after all loop activity has ended. */
+    if(el->netifInitialized && el->netifShutdown)
+        el->netifShutdown((UA_EventLoop*)el);
+
+    UA_KeyValueMap_clear(&el->config.params);
     UA_KeyValueMap_clear(&el->eventLoop.params);
 
     /* Clean up */
@@ -561,57 +601,127 @@ UA_EventLoopLWIP_free(UA_EventLoopLWIP *el) {
     return UA_STATUSCODE_GOOD;
 }
 
-#if defined(UA_ARCHITECTURE_POSIX)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_LWIP_MANAGED_EXTERNALLY)
 
-static bool initAlready = false;
-static UA_StatusCode defaultNetifInit(UA_EventLoopLWIP *el, const UA_String *ipaddr,
-                                      const UA_String *netmask, const UA_String *gw) {
+/* The Unix TAP worker and lwIP stack run for the lifetime of the process.
+ * They retain the interface pointer, so its storage must outlive every loop. */
+static struct {
+    struct netif netif;
+    ip4_addr_t ipaddr;
+    ip4_addr_t netmask;
+    ip4_addr_t gateway;
+    UA_Boolean initialized;
+} defaultNetwork;
+static pthread_mutex_t defaultNetworkMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_once_t tcpipInitOnce = PTHREAD_ONCE_INIT;
+static pthread_mutex_t tcpipInitMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tcpipInitCondition = PTHREAD_COND_INITIALIZER;
+static UA_Boolean tcpipInitComplete;
+
+static void
+defaultTcpipInitDone(void *context) {
+    pthread_mutex_lock(&tcpipInitMutex);
+    tcpipInitComplete = true;
+    pthread_cond_signal(&tcpipInitCondition);
+    pthread_mutex_unlock(&tcpipInitMutex);
+}
+
+static void
+defaultTcpipInit(void) {
+    /* tcpip_init starts a worker asynchronously. Wait until that worker has
+     * initialized the stack before adding an interface or opening sockets. */
+    tcpip_init(defaultTcpipInitDone, NULL);
+    pthread_mutex_lock(&tcpipInitMutex);
+    while(!tcpipInitComplete)
+        pthread_cond_wait(&tcpipInitCondition, &tcpipInitMutex);
+    pthread_mutex_unlock(&tcpipInitMutex);
+}
+
+static UA_StatusCode
+parseNetifAddress(const UA_String *value, ip4_addr_t *address) {
+    if(!value)
+        return UA_STATUSCODE_GOOD;
+    char buffer[IPV4_ADDRESS_STRING_LENGTH];
+    if(value->length == 0 || value->length >= sizeof(buffer) ||
+       memchr(value->data, '\0', value->length))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    memcpy(buffer, value->data, value->length);
+    buffer[value->length] = '\0';
+    return ip4addr_aton(buffer, address) ?
+        UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINVALIDARGUMENT;
+}
+
+static UA_StatusCode
+defaultNetifInit(UA_EventLoop *el, const UA_String *ipaddr,
+                 const UA_String *netmask, const UA_String *gw) {
     ip4_addr_t local_ipaddr, local_netmask, local_gw;
     LWIP_PORT_INIT_IPADDR(local_ipaddr);
     LWIP_PORT_INIT_NETMASK(local_netmask);
     LWIP_PORT_INIT_GW(local_gw);
 
-    /* Override with provided parameters */
-    if(ipaddr && netmask && gw) {
-        char ipaddr_s[IPV4_ADDRESS_STRING_LENGTH];
-        mp_snprintf(ipaddr_s, IPV4_ADDRESS_STRING_LENGTH, "%.*s",
-                    (int)ipaddr->length, (char*)ipaddr->data);
-        char netmask_s[IPV4_ADDRESS_STRING_LENGTH];
-        mp_snprintf(netmask_s, IPV4_ADDRESS_STRING_LENGTH, "%.*s",
-                    (int)netmask->length, (char*)netmask->data);
-        char gw_s[IPV4_ADDRESS_STRING_LENGTH];
-        mp_snprintf(gw_s, IPV4_ADDRESS_STRING_LENGTH, "%.*s",
-                    (int)gw->length, (char*)gw->data);
+    UA_StatusCode res = parseNetifAddress(ipaddr, &local_ipaddr);
+    if(res == UA_STATUSCODE_GOOD)
+        res = parseNetifAddress(netmask, &local_netmask);
+    if(res == UA_STATUSCODE_GOOD)
+        res = parseNetifAddress(gw, &local_gw);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-        if(!ip4addr_aton(ipaddr_s, &local_ipaddr) || !ip4addr_aton(netmask_s, &local_netmask) ||
-           !ip4addr_aton(gw_s, &local_gw))
-            return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* The initialization can only be done once for the runtime of the process */
-    if(!initAlready) {
-        tcpip_init(NULL, NULL);
-        LOCK_TCPIP_CORE();
-        if(!netif_add(&el->netif, &local_ipaddr, &local_netmask, &local_gw, NULL, tapif_init, tcpip_input)) {
-            UNLOCK_TCPIP_CORE();
-            return UA_STATUSCODE_BADINTERNALERROR;
+    /* This lock is independent of UA_MULTITHREADING: different EventLoops may
+     * start concurrently even when each loop is used by just one thread. */
+    pthread_mutex_lock(&defaultNetworkMutex);
+    if(defaultNetwork.initialized) {
+        /* Omitted parameters reuse the existing configuration. */
+        if((ipaddr && !ip4_addr_cmp(&local_ipaddr, &defaultNetwork.ipaddr)) ||
+           (netmask && !ip4_addr_cmp(&local_netmask, &defaultNetwork.netmask)) ||
+           (gw && !ip4_addr_cmp(&local_gw, &defaultNetwork.gateway)))
+            res = UA_STATUSCODE_BADCONFIGURATIONERROR;
+        pthread_mutex_unlock(&defaultNetworkMutex);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR(el->logger, UA_LOGCATEGORY_EVENTLOOP,
+                         "The default lwIP interface already has a different IP configuration");
         }
-        netif_set_default(&el->netif);
-        netif_set_up(&el->netif);
-        UNLOCK_TCPIP_CORE();
+        return res;
     }
-    initAlready = true;
+
+    pthread_once(&tcpipInitOnce, defaultTcpipInit);
+    LOCK_TCPIP_CORE();
+    if(netif_add(&defaultNetwork.netif, &local_ipaddr, &local_netmask,
+                 &local_gw, NULL, tapif_init, tcpip_input)) {
+        netif_set_default(&defaultNetwork.netif);
+        netif_set_up(&defaultNetwork.netif);
+        defaultNetwork.ipaddr = local_ipaddr;
+        defaultNetwork.netmask = local_netmask;
+        defaultNetwork.gateway = local_gw;
+        defaultNetwork.initialized = true;
+    } else {
+        res = UA_STATUSCODE_BADINTERNALERROR;
+    }
+    UNLOCK_TCPIP_CORE();
+    pthread_mutex_unlock(&defaultNetworkMutex);
+    return res;
+}
+
+static UA_StatusCode defaultNetifPoll(UA_EventLoop *el) {
     return UA_STATUSCODE_GOOD;
 }
 
-static UA_StatusCode defaultNetifPoll(UA_EventLoopLWIP *el) {
-    return UA_STATUSCODE_GOOD;
-}
-
-static void defaultNetifShutdown(UA_EventLoopLWIP *el) {
+static void defaultNetifShutdown(UA_EventLoop *el) {
+    /* The process owns the default interface and its TAP worker. */
 }
 
 #endif
+
+static void
+UA_EventLoopLWIP_lock(UA_EventLoop *public_el) {
+    UA_LOCK(&((UA_EventLoopLWIP*)public_el)->elMutex);
+}
+
+static void
+UA_EventLoopLWIP_unlock(UA_EventLoop *public_el) {
+    UA_UNLOCK(&((UA_EventLoopLWIP*)public_el)->elMutex);
+}
 
 UA_EventLoop *
 UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config) {
@@ -623,10 +733,10 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
     UA_LOCK_INIT(&el->elMutex);
     UA_Timer_init(&el->timer);
 
-#if defined(UA_ARCHITECTURE_POSIX)
-    el->netifInit = (UA_StatusCode (*)(UA_EventLoop*, const UA_String*, const UA_String*, const UA_String*))defaultNetifInit;
-    el->netifPoll = (UA_StatusCode (*)(UA_EventLoop*))defaultNetifPoll;
-    el->netifShutdown = (void (*)(UA_EventLoop*))defaultNetifShutdown;
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_LWIP_MANAGED_EXTERNALLY)
+    el->netifInit = defaultNetifInit;
+    el->netifPoll = defaultNetifPoll;
+    el->netifShutdown = defaultNetifShutdown;
 #endif
 
     if(config) {
@@ -648,11 +758,11 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
     /* Set the public EventLoop content */
     el->eventLoop.logger = logger;
 
-    el->eventLoop.start = (UA_StatusCode (*)(UA_EventLoop*))UA_EventLoopLWIP_start;
-    el->eventLoop.stop = (void (*)(UA_EventLoop*))UA_EventLoopLWIP_stop;
-    el->eventLoop.free = (UA_StatusCode (*)(UA_EventLoop*))UA_EventLoopLWIP_free;
-    el->eventLoop.run = (UA_StatusCode (*)(UA_EventLoop*, UA_UInt32))UA_EventLoopLWIP_run;
-    el->eventLoop.cancel = (void (*)(UA_EventLoop*))UA_EventLoopLWIP_cancel;
+    el->eventLoop.start = UA_EventLoopLWIP_start;
+    el->eventLoop.stop = UA_EventLoopLWIP_stop;
+    el->eventLoop.free = UA_EventLoopLWIP_free;
+    el->eventLoop.run = UA_EventLoopLWIP_run;
+    el->eventLoop.cancel = UA_EventLoopLWIP_cancel;
 
     el->eventLoop.dateTime_now = UA_EventLoopLWIP_DateTime_now;
     el->eventLoop.dateTime_nowMonotonic =
@@ -667,12 +777,11 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
     el->eventLoop.addDelayedCallback = UA_EventLoopLWIP_addDelayedCallback;
     el->eventLoop.removeDelayedCallback = UA_EventLoopLWIP_removeDelayedCallback;
 
-    el->eventLoop.registerEventSource =
-        (UA_StatusCode (*)(UA_EventLoop*, UA_EventSource*))
-        UA_EventLoopLWIP_registerEventSource;
-    el->eventLoop.deregisterEventSource =
-        (UA_StatusCode (*)(UA_EventLoop*, UA_EventSource*))
-        UA_EventLoopLWIP_deregisterEventSource;
+    el->eventLoop.registerEventSource = UA_EventLoopLWIP_registerEventSource;
+    el->eventLoop.deregisterEventSource = UA_EventLoopLWIP_deregisterEventSource;
+
+    el->eventLoop.lock = UA_EventLoopLWIP_lock;
+    el->eventLoop.unlock = UA_EventLoopLWIP_unlock;
 
     return &el->eventLoop;
 }
@@ -687,10 +796,9 @@ UA_EventLoopLWIP_allocNetworkBuffer(UA_ConnectionManager *cm,
                                      UA_ByteString *buf,
                                      size_t bufSize) {
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
-    if(pcm->txBuffer.length == 0)
-        return UA_ByteString_allocBuffer(buf, bufSize);
+    /* Reuse the static tx buffer; fall back to allocation for larger messages. */
     if(pcm->txBuffer.length < bufSize)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+        return UA_ByteString_allocBuffer(buf, bufSize);
     *buf = pcm->txBuffer;
     buf->length = bufSize;
     return UA_STATUSCODE_GOOD;
@@ -709,27 +817,19 @@ UA_EventLoopLWIP_freeNetworkBuffer(UA_ConnectionManager *cm,
 
 UA_StatusCode
 UA_EventLoopLWIP_allocateStaticBuffers(UA_LWIPConnectionManager *pcm) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_UInt32 rxBufSize = 1u << 10; /* The default is 64kb */
-    const UA_UInt32 *configRxBufSize = (const UA_UInt32 *)
-        UA_KeyValueMap_getScalar(&pcm->cm.eventSource.params,
-                                 UA_QUALIFIEDNAME(0, "recv-bufsize"),
-                                 &UA_TYPES[UA_TYPES_UINT32]);
-    if(configRxBufSize)
-        rxBufSize = *configRxBufSize;
-    if(pcm->rxBuffer.length != rxBufSize) {
-        UA_ByteString_clear(&pcm->rxBuffer);
-        res = UA_ByteString_allocBuffer(&pcm->rxBuffer, rxBufSize);
-    }
+    UA_StatusCode res =
+        UA_EventLoopCommon_allocStaticBuffer(&pcm->cm.eventSource.params,
+                                             UA_QUALIFIEDNAME(0, "recv-bufsize"),
+                                             1u << 13, /* The default is 8 kb */
+                                             &pcm->rxBuffer);
 
-    const UA_UInt32 *txBufSize = (const UA_UInt32 *)
-        UA_KeyValueMap_getScalar(&pcm->cm.eventSource.params,
-                                 UA_QUALIFIEDNAME(0, "send-bufsize"),
-                                 &UA_TYPES[UA_TYPES_UINT32]);
-    if(txBufSize && pcm->txBuffer.length != *txBufSize) {
-        UA_ByteString_clear(&pcm->txBuffer);
-        res |= UA_ByteString_allocBuffer(&pcm->txBuffer, *txBufSize);
-    }
+    /* Default the tx buffer to the rx size so a dedicated static send buffer
+     * always exists. This avoids a malloc/free on every send without reusing
+     * the rx buffer (which may still hold unprocessed received data). */
+    res |= UA_EventLoopCommon_allocStaticBuffer(&pcm->cm.eventSource.params,
+                                                UA_QUALIFIEDNAME(0, "send-bufsize"),
+                                                (UA_UInt32)pcm->rxBuffer.length,
+                                                &pcm->txBuffer);
     return res;
 }
 
@@ -738,7 +838,7 @@ UA_EventLoopLWIP_allocateStaticBuffers(UA_LWIPConnectionManager *pcm) {
 /******************/
 
 enum ZIP_CMP
-cmpFD(const UA_FD *a, const UA_FD *b) {
+cmpConnectionId(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
@@ -982,7 +1082,8 @@ int UA_EventLoopLWIP_pipe(UA_FD fds[2]) {
 }
 
 void
-UA_EventLoopLWIP_cancel(UA_EventLoopLWIP *el) {
+UA_EventLoopLWIP_cancel(UA_EventLoop *public_el) {
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     /* Nothing to do if the EventLoop is not executing */
     if(!el->executing)
         return;

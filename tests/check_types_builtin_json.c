@@ -1,13 +1,16 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ */
 
 #include <open62541/types.h>
 #include <open62541/types_generated.h>
 #include <open62541/util.h>
 
-#include "ua_types_encoding_binary.h"
-#include "ua_types_encoding_json.h"
+#include "ua_types_encoding.h"
+#include "util/ua_util_internal.h"
 
 #include <check.h>
 #include <float.h>
@@ -846,22 +849,27 @@ START_TEST(UA_Double_pluszero_json_encode) {
 }
 END_TEST
 
+static void
+checkMinusZeroJson(const void *src, void *decoded, const UA_DataType *type) {
+    UA_ByteString expected = UA_BYTESTRING("-0.0");
+    UA_ByteString json = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_calcSizeJson(src, type, NULL), expected.length);
+    ck_assert_uint_eq(UA_encodeJson(src, type, &json, NULL), UA_STATUSCODE_GOOD);
+    ck_assert(UA_ByteString_equal(&json, &expected));
+    ck_assert_uint_eq(UA_decodeJson(&json, decoded, type, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(memcmp(src, decoded, type->memSize), 0);
+    UA_ByteString_clear(&json);
+}
+
 START_TEST(UA_Double_minuszero_json_encode) {
-    UA_Double src = -0;
-    const UA_DataType *type = &UA_TYPES[UA_TYPES_DOUBLE];
-    size_t size = UA_calcSizeJson((void *) &src, type, NULL);
+    UA_Double src = -0.0, decoded = 0.0;
+    checkMinusZeroJson(&src, &decoded, &UA_TYPES[UA_TYPES_DOUBLE]);
+}
+END_TEST
 
-    UA_ByteString buf;
-    UA_ByteString_allocBuffer(&buf, size+1);
-
-    status s = UA_encodeJson(&src, type, &buf, NULL);
-    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
-
-    // then
-    char* result = "0.0";
-    buf.data[size] = 0; /* zero terminate */
-    ck_assert_str_eq(result, (char*)buf.data);
-    UA_ByteString_clear(&buf);
+START_TEST(UA_Float_minuszero_json_encode) {
+    UA_Float src = -0.0f, decoded = 0.0f;
+    checkMinusZeroJson(&src, &decoded, &UA_TYPES[UA_TYPES_FLOAT]);
 }
 END_TEST
 
@@ -957,6 +965,34 @@ START_TEST(UA_Float_json_encode) {
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
+}
+END_TEST
+
+START_TEST(UA_Float_short_json_encode) {
+    const UA_Float values[] = {0.1f, -0.1f, 1.2f, -1.2f};
+    const char *expectedText[] = {"0.1", "-0.1", "1.2", "-1.2"};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_FLOAT];
+    for(size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        UA_String expected = UA_STRING((char*)(uintptr_t)expectedText[i]);
+        size_t size = UA_calcSizeJson(&values[i], type, NULL);
+        ck_assert_uint_eq(size, expected.length);
+
+        /* An exactly-sized caller buffer must suffice. */
+        UA_ByteString json = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(UA_ByteString_allocBuffer(&json, size), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL), UA_STATUSCODE_GOOD);
+        ck_assert(UA_ByteString_equal(&json, &expected));
+        UA_Float decoded = 0.0f;
+        ck_assert_uint_eq(UA_decodeJson(&json, &decoded, type, NULL), UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(memcmp(&values[i], &decoded, sizeof(decoded)), 0);
+        UA_ByteString_clear(&json);
+
+        UA_Byte tooSmall[2];
+        json.length = sizeof(tooSmall);
+        json.data = tooSmall;
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL),
+                          UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    }
 }
 END_TEST
 
@@ -1100,7 +1136,7 @@ START_TEST(UA_DateTime_json_encode_null) {
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
     // then
-    char* result = "\"1601-01-01T00:00:00Z\"";
+    char* result = "\"0001-01-01T00:00:00Z\"";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
@@ -1840,7 +1876,7 @@ START_TEST(UA_Variant_Number_json_encode) {
 END_TEST
 
 START_TEST(UA_Variant_Double_json_encode) {
-    /* Encode decode cyle of 100 Doubles */
+    /* Encode decode cycle of 100 Doubles */
     UA_Double d = 0.0;
     for(size_t i = 0; i < 100; i++){
         d = nextafter(d,1);
@@ -2519,7 +2555,8 @@ START_TEST(UA_ExtensionObject_xml_json_encode) {
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
     // then
-    char* result = "{\"UaTypeId\":\"ns=2;i=1234\",\"UaEncoding\":2,\"UaBody\":\"<Elemement></Element>\"}";
+    char* result = "{\"UaTypeId\":\"ns=2;i=1234\",\"UaEncoding\":2,"
+                   "\"UaBody\":\"PEVsZW1lbWVudD48L0VsZW1lbnQ+\"}";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
@@ -2547,7 +2584,8 @@ START_TEST(UA_ExtensionObject_byteString_json_encode) {
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
     // then
-    char* result = "{\"UaTypeId\":\"ns=2;i=1234\",\"UaEncoding\":1,\"UaBody\":\"123456789012345678901234567890\"}";
+    char* result = "{\"UaTypeId\":\"ns=2;i=1234\",\"UaEncoding\":1,"
+                   "\"UaBody\":\"MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkw\"}";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
@@ -2895,7 +2933,7 @@ START_TEST(UA_MessageReadResponse_json_encode) {
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
     // then
-    char* result = "{\"ResponseHeader\":{\"Timestamp\":\"1970-01-15T06:56:07Z\",\"RequestHandle\":123123,\"ServiceResult\":{},\"ServiceDiagnostics\":{\"AdditionalInfo\":\"serverDiag\"},\"StringTable\":[],\"AdditionalHeader\":{\"UaTypeId\":\"i=1\",\"UaBody\":false}},\"Results\":[{\"UaType\":1,\"Value\":true,\"Status\":{\"Code\":2153250816,\"Symbol\":\"BadApplicationSignatureInvalid\"},\"SourceTimestamp\":\"1970-01-15T06:56:07Z\",\"ServerTimestamp\":\"1970-01-15T06:56:07Z\"}],\"DiagnosticInfos\":[{\"AdditionalInfo\":\"INNER ADDITION INFO\"}]}";
+    char* result = "{\"ResponseHeader\":{\"Timestamp\":\"1970-01-15T06:56:07Z\",\"RequestHandle\":123123,\"ServiceResult\":{},\"ServiceDiagnostics\":{\"AdditionalInfo\":\"serverDiag\"},\"StringTable\":null,\"AdditionalHeader\":{\"UaTypeId\":\"i=1\",\"UaBody\":false}},\"Results\":[{\"UaType\":1,\"Value\":true,\"Status\":{\"Code\":2153250816,\"Symbol\":\"BadApplicationSignatureInvalid\"},\"SourceTimestamp\":\"1970-01-15T06:56:07Z\",\"ServerTimestamp\":\"1970-01-15T06:56:07Z\"}],\"DiagnosticInfos\":[{\"AdditionalInfo\":\"INNER ADDITION INFO\"}]}";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
@@ -3075,7 +3113,7 @@ START_TEST(UA_VariableAttributes_json_encode) {
                    "\"WriteMask\":0,\"UserWriteMask\":0,"
                    "\"Value\":{\"UaType\":6,\"Value\":42},"
                    "\"DataType\":\"i=6\",\"ValueRank\":-2,"
-                   "\"ArrayDimensions\":[],"
+                   "\"ArrayDimensions\":null,"
                    "\"IsAbstract\":true}";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
@@ -3269,6 +3307,21 @@ START_TEST(UA_UInt64_Overflow_json_decode) {
 }
 END_TEST
 
+START_TEST(UA_UInt64_OverflowWrapped_json_decode) {
+    UA_Variant out;
+    UA_Variant_init(&out);
+    /* 2^61 * 10, which wraps around to 2^62 in 64 bits */
+    UA_ByteString buf = UA_STRING("{\"UaType\":9,\"Value\":\"23058430092136939520\"}");
+    // when
+
+    UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    // then
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+
+    UA_Variant_clear(&out);
+}
+END_TEST
+
 START_TEST(UA_SByte_Min_json_decode) {
     UA_Variant out;
     UA_Variant_init(&out);
@@ -3434,6 +3487,21 @@ START_TEST(UA_Int64_TooBig_json_decode) {
     UA_Variant out;
     UA_Variant_init(&out);
     UA_ByteString buf = UA_STRING("{\"UaType\":8,\"Value\":\"111111111111111111111111111111\"}");
+    // when
+
+    UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    // then
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+
+    UA_Variant_clear(&out);
+}
+END_TEST
+
+START_TEST(UA_Int64_OverflowWrapped_json_decode) {
+    UA_Variant out;
+    UA_Variant_init(&out);
+    /* -(2^61 * 10), whose absolute value wraps around to 2^62 in 64 bits */
+    UA_ByteString buf = UA_STRING("{\"UaType\":8,\"Value\":\"-23058430092136939520\"}");
     // when
 
     UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
@@ -4144,17 +4212,7 @@ START_TEST(UA_DateTime_json_decode_large) {
     // when
     UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     // then
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-    UA_DateTimeStruct dts = UA_DateTime_toStruct(out);
-    ck_assert_int_eq(dts.year, 10970);
-    ck_assert_int_eq(dts.month, 1);
-    ck_assert_int_eq(dts.day, 2);
-    ck_assert_int_eq(dts.hour, 1);
-    ck_assert_int_eq(dts.min, 2);
-    ck_assert_int_eq(dts.sec, 3);
-    ck_assert_int_eq(dts.milliSec, 5);
-    ck_assert_int_eq(dts.microSec, 0);
-    ck_assert_int_eq(dts.nanoSec, 0);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
     UA_DateTime_clear(&out);
 }
 END_TEST
@@ -4168,17 +4226,7 @@ START_TEST(UA_DateTime_json_decode_negative) {
 
     UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     // then
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-    UA_DateTimeStruct dts = UA_DateTime_toStruct(out);
-    ck_assert_int_eq(dts.year, -50);
-    ck_assert_int_eq(dts.month, 1);
-    ck_assert_int_eq(dts.day, 2);
-    ck_assert_int_eq(dts.hour, 1);
-    ck_assert_int_eq(dts.min, 2);
-    ck_assert_int_eq(dts.sec, 3);
-    ck_assert_int_eq(dts.milliSec, 5);
-    ck_assert_int_eq(dts.microSec, 0);
-    ck_assert_int_eq(dts.nanoSec, 0);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
 
     UA_DateTime_clear(&out);
 }
@@ -4200,19 +4248,7 @@ START_TEST(UA_DateTime_json_decode_min) {
     s = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
-    ck_assert_int_eq(dt_min, out);
-
-    // then
-    UA_DateTimeStruct dts = UA_DateTime_toStruct(out);
-    ck_assert_int_eq(dts.year, -27627);
-    ck_assert_int_eq(dts.month, 4);
-    ck_assert_int_eq(dts.day, 19);
-    ck_assert_int_eq(dts.hour, 21);
-    ck_assert_int_eq(dts.min, 11);
-    ck_assert_int_eq(dts.sec, 54);
-    ck_assert_int_eq(dts.milliSec, 522);
-    ck_assert_int_eq(dts.microSec, 419);
-    ck_assert_int_eq(dts.nanoSec, 200);
+    ck_assert_int_eq(out, 0);
 }
 END_TEST
 
@@ -4231,19 +4267,17 @@ START_TEST(UA_DateTime_json_decode_max) {
     UA_DateTime out;
     s = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(dt_max, out);
-
-    // then
+    // Values beyond the JSON range are clamped to the maximum value.
     UA_DateTimeStruct dts = UA_DateTime_toStruct(out);
-    ck_assert_int_eq(dts.year, 30828);
-    ck_assert_int_eq(dts.month, 9);
-    ck_assert_int_eq(dts.day, 14);
-    ck_assert_int_eq(dts.hour, 2);
-    ck_assert_int_eq(dts.min, 48);
-    ck_assert_int_eq(dts.sec, 5);
-    ck_assert_int_eq(dts.milliSec, 477);
-    ck_assert_int_eq(dts.microSec, 580);
-    ck_assert_int_eq(dts.nanoSec, 700);
+    ck_assert_int_eq(dts.year, 9999);
+    ck_assert_int_eq(dts.month, 12);
+    ck_assert_int_eq(dts.day, 31);
+    ck_assert_int_eq(dts.hour, 23);
+    ck_assert_int_eq(dts.min, 59);
+    ck_assert_int_eq(dts.sec, 59);
+    ck_assert_int_eq(dts.milliSec, 999);
+    ck_assert_int_eq(dts.microSec, 999);
+    ck_assert_int_eq(dts.nanoSec, 900);
 }
 END_TEST
 
@@ -4576,6 +4610,45 @@ START_TEST(UA_ExpandedNodeId_String_Namespace_json_decode) {
 }
 END_TEST
 
+START_TEST(UA_ExpandedNodeId_EscapedUris_json_roundtrip) {
+    UA_String serverUris[2] = {UA_STRING("urn:s0"), UA_STRING("urn:s v")};
+
+    UA_ExpandedNodeId src;
+    UA_ExpandedNodeId_init(&src);
+    src.nodeId = UA_NODEID_NUMERIC(0, 1);
+    src.namespaceUri = UA_STRING_ALLOC("urn:a b\n");
+    src.serverIndex = 1;
+
+    UA_EncodeJsonOptions encOptions;
+    memset(&encOptions, 0, sizeof(UA_EncodeJsonOptions));
+    encOptions.serverUris = serverUris;
+    encOptions.serverUrisSize = 2;
+
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        UA_encodeJson(&src, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &buf, &encOptions);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_DecodeJsonOptions decOptions;
+    memset(&decOptions, 0, sizeof(UA_DecodeJsonOptions));
+    decOptions.serverUris = serverUris;
+    decOptions.serverUrisSize = 2;
+
+    UA_ExpandedNodeId out;
+    UA_ExpandedNodeId_init(&out);
+    retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &decOptions);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&out.namespaceUri, &src.namespaceUri));
+    ck_assert_uint_eq(out.serverIndex, 1);
+    ck_assert_int_eq(out.nodeId.identifierType, UA_NODEIDTYPE_NUMERIC);
+    ck_assert_uint_eq(out.nodeId.identifier.numeric, 1);
+
+    UA_ExpandedNodeId_clear(&out);
+    UA_ByteString_clear(&buf);
+    UA_ExpandedNodeId_clear(&src);
+}
+END_TEST
+
 START_TEST(UA_ExpandedNodeId_String_NamespaceAsIndex_json_decode) {
     // given
     UA_ExpandedNodeId out;
@@ -4689,8 +4762,7 @@ START_TEST(UA_DiagnosticInfo_null_json_decode) {
     UA_Variant_init(&out);
     UA_ByteString buf = UA_STRING("{\"UaType\":25,\"Value\":null}");
     UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(out.type->typeKind, UA_DATATYPEKIND_DIAGNOSTICINFO);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
     UA_Variant_clear(&out);
 }
 END_TEST
@@ -4834,19 +4906,11 @@ START_TEST(UA_ExtensionObject_Unkown_json_decode) {
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     // then
-    ck_assert_int_eq(out.encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert_int_eq(out.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
     ck_assert_int_eq(out.content.encoded.typeId.identifier.numeric, 4711);
 
-    //{"unknown":"body","saveas":"Bytestring"}Q
-    ck_assert_uint_eq(out.content.encoded.body.length, 40);
-    ck_assert_int_eq(out.content.encoded.body.data[0], '{');
-    ck_assert_int_eq(out.content.encoded.body.data[1], '\"');
-    ck_assert_int_eq(out.content.encoded.body.data[2], 'u');
-    ck_assert_int_eq(out.content.encoded.body.data[3], 'n');
-    ck_assert_int_eq(out.content.encoded.body.data[4], 'k');
-    ck_assert_int_eq(out.content.encoded.body.data[5], 'n');
-    ck_assert_int_eq(out.content.encoded.body.data[6], 'o');
-    ck_assert_int_eq(out.content.encoded.body.data[7], 'w');
+    ck_assert_uint_eq(out.content.encoded.body.length, buf.length);
+    ck_assert(memcmp(out.content.encoded.body.data, buf.data, buf.length) == 0);
     UA_ExtensionObject_clear(&out);
 }
 END_TEST
@@ -4864,19 +4928,11 @@ START_TEST(UA_ExtensionObject_Unkown_Nobody_json_decode) {
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     // then
-    ck_assert_int_eq(out.encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert_int_eq(out.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
     ck_assert_int_eq(out.content.encoded.typeId.identifier.numeric, 4711);
 
-    //{"unknown":"body","saveas":"Bytestring"}Q
-    ck_assert_uint_eq(out.content.encoded.body.length, 40);
-    ck_assert_int_eq(out.content.encoded.body.data[0], '{');
-    ck_assert_int_eq(out.content.encoded.body.data[1], '\"');
-    ck_assert_int_eq(out.content.encoded.body.data[2], 'u');
-    ck_assert_int_eq(out.content.encoded.body.data[3], 'n');
-    ck_assert_int_eq(out.content.encoded.body.data[4], 'k');
-    ck_assert_int_eq(out.content.encoded.body.data[5], 'n');
-    ck_assert_int_eq(out.content.encoded.body.data[6], 'o');
-    ck_assert_int_eq(out.content.encoded.body.data[7], 'w');
+    ck_assert_uint_eq(out.content.encoded.body.length, buf.length);
+    ck_assert(memcmp(out.content.encoded.body.data, buf.data, buf.length) == 0);
     UA_ExtensionObject_clear(&out);
 }
 END_TEST
@@ -4907,7 +4963,7 @@ START_TEST(UA_VariantBoolNull_json_decode) {
 
     // when
     UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
 
     // then
     UA_Variant_clear(&out);
@@ -4919,7 +4975,7 @@ START_TEST(UA_VariantNull_json_decode) {
     UA_Variant_init(&out);
     UA_ByteString buf = UA_STRING("{\"UaType\":1}");
     UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
     UA_Variant_clear(&out);
 }
 END_TEST
@@ -5136,6 +5192,45 @@ START_TEST(UA_Variant_ExtensionObjectArray_json_decode) {
     ck_assert_int_eq(out.type->typeKind, UA_DATATYPEKIND_BOOLEAN);
     ck_assert_uint_eq(out.arrayDimensionsSize, 0);
     ck_assert_uint_eq(out.arrayLength, 2);
+    UA_Variant_clear(&out);
+}
+END_TEST
+
+/* The UaTypeId token of the ExtensionObject array is at a token index above
+ * UINT16_MAX. The truncated index would point into the filler strings. */
+START_TEST(UA_Variant_ExtensionObjectArray_largeTokenIndex_json_decode) {
+    const char *head = "{\"UaType\":24,\"Value\":["
+        "{\"UaType\":12,\"Value\":[";
+    const char *filler = "\"i=1\",";
+    const char *tail = "\"i=1\"]},"
+        "{\"UaType\":22,\"Value\":[{\"UaTypeId\":\"i=511\","
+        "\"ViewId\":\"i=99999\",\"ViewVersion\":1236}]}]}";
+    size_t fillerCount = 65535;
+    size_t len = strlen(head) + fillerCount * strlen(filler) + strlen(tail);
+    UA_ByteString buf;
+    ck_assert_uint_eq(UA_ByteString_allocBuffer(&buf, len), UA_STATUSCODE_GOOD);
+    char *pos = (char*)buf.data;
+    memcpy(pos, head, strlen(head));
+    pos += strlen(head);
+    for(size_t i = 0; i < fillerCount; i++) {
+        memcpy(pos, filler, strlen(filler));
+        pos += strlen(filler);
+    }
+    memcpy(pos, tail, strlen(tail));
+
+    UA_Variant out;
+    UA_Variant_init(&out);
+    UA_StatusCode retval =
+        UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    UA_ByteString_clear(&buf);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(out.arrayLength, 2);
+    UA_Variant *members = (UA_Variant*)out.data;
+    ck_assert(members[1].type == &UA_TYPES[UA_TYPES_VIEWDESCRIPTION]);
+    ck_assert_uint_eq(members[1].arrayLength, 1);
+    UA_ViewDescription *view = (UA_ViewDescription*)members[1].data;
+    ck_assert_uint_eq(view->viewId.identifier.numeric, 99999);
+    ck_assert_uint_eq(view->viewVersion, 1236);
     UA_Variant_clear(&out);
 }
 END_TEST
@@ -5467,10 +5562,12 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_encode, UA_Double_onesmallest_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_pluszero_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_minuszero_json_encode);
+    tcase_add_test(tc_json_encode, UA_Float_minuszero_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_plusInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_minusInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_nan_json_encode);
     tcase_add_test(tc_json_encode, UA_Float_json_encode);
+    tcase_add_test(tc_json_encode, UA_Float_short_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_Float_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleNan_json_encode);
@@ -5621,6 +5718,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_Int64_Max_json_decode);
     tcase_add_test(tc_json_decode, UA_Int64_Overflow_json_decode);
     tcase_add_test(tc_json_decode, UA_Int64_TooBig_json_decode);
+    tcase_add_test(tc_json_decode, UA_Int64_OverflowWrapped_json_decode);
     tcase_add_test(tc_json_decode, UA_Int64_NoDigit_json_decode);
 
     tcase_add_test(tc_json_decode, UA_UInt64_json_decode_wrapped);
@@ -5628,6 +5726,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_UInt64_Min_json_decode);
     tcase_add_test(tc_json_decode, UA_UInt64_Max_json_decode);
     tcase_add_test(tc_json_decode, UA_UInt64_Overflow_json_decode);
+    tcase_add_test(tc_json_decode, UA_UInt64_OverflowWrapped_json_decode);
 
     tcase_add_test(tc_json_decode, UA_Float_json_decode);
     tcase_add_test(tc_json_decode, UA_Float_json_one_decode);
@@ -5702,6 +5801,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_Nummeric_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_Namespace_json_decode);
+    tcase_add_test(tc_json_decode, UA_ExpandedNodeId_EscapedUris_json_roundtrip);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_NamespaceAsIndex_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_Namespace_ServerUri_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_ByteString_json_decode);
@@ -5722,6 +5822,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_VariantStringArray_WithoutDimension_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_BooleanArray_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_ExtensionObjectArray_json_decode);
+    tcase_add_test(tc_json_decode, UA_Variant_ExtensionObjectArray_largeTokenIndex_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_MixedExtensionObjectArray_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_bad1_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_ExtensionObjectWrap_json_decode);
@@ -5774,4 +5875,3 @@ int main(void) {
     srunner_free(sr);
     return (number_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
-

@@ -31,15 +31,22 @@ UA_DateTime UA_DateTime_now(void) {
         UA_DATETIME_UNIX_EPOCH;
 }
 
-/* Credit to https://stackoverflow.com/questions/13804095/get-the-time-zone-gmt-offset-in-c */
+/* Compare broken-down representations of the same instant. Avoid mktime(),
+ * which interprets UTC fields as local time and refreshes global timezone state. */
 UA_Int64 UA_DateTime_localTimeUtcOffset(void) {
+#ifdef UA_ARCH_LOCAL_TIME_IS_UTC
+    return 0;
+#else
     time_t rawtime = time(NULL);
-    struct tm gbuf;
-    struct tm *ptm = gmtime_r(&rawtime, &gbuf);
-    /* Request mktime() to look up dst in timezone database */
-    ptm->tm_isdst = -1;
-    time_t gmt = mktime(ptm);
-    return (UA_Int64) (difftime(rawtime, gmt) * UA_DATETIME_SEC);
+    struct tm local, utc;
+    if(!localtime_r(&rawtime, &local) || !gmtime_r(&rawtime, &utc))
+        return 0;
+    int days = local.tm_yday - utc.tm_yday;
+    if(local.tm_year != utc.tm_year)
+        days = (local.tm_year > utc.tm_year) ? 1 : -1;
+    return ((UA_Int64)days * 86400 + (local.tm_hour - utc.tm_hour) * 3600 +
+            (local.tm_min - utc.tm_min) * 60 + local.tm_sec - utc.tm_sec) * UA_DATETIME_SEC;
+#endif
 }
 
 UA_DateTime UA_DateTime_nowMonotonic(void) {
@@ -62,61 +69,4 @@ UA_DateTime UA_DateTime_nowMonotonic(void) {
 #endif
 }
 
-#elif defined(UA_ARCHITECTURE_WIN32)
-
-#include <time.h>
-/* Backup definition of SLIST_ENTRY on mingw winnt.h */
-# ifdef SLIST_ENTRY
-#  pragma push_macro("SLIST_ENTRY")
-#  undef SLIST_ENTRY
-#  define POP_SLIST_ENTRY
-# endif
-# include <windows.h>
-/* restore definition */
-# ifdef POP_SLIST_ENTRY
-#  undef SLIST_ENTRY
-#  undef POP_SLIST_ENTRY
-#  pragma pop_macro("SLIST_ENTRY")
-# endif
-
-/* Windows filetime has the same definition as UA_DateTime */
-UA_DateTime
-UA_DateTime_now(void) {
-    FILETIME ft;
-    SYSTEMTIME st;
-    GetSystemTime(&st);
-    SystemTimeToFileTime(&st, &ft);
-    ULARGE_INTEGER ul;
-    ul.LowPart = ft.dwLowDateTime;
-    ul.HighPart = ft.dwHighDateTime;
-    return (UA_DateTime)ul.QuadPart;
-}
-
-/* Credit to https://stackoverflow.com/questions/13804095/get-the-time-zone-gmt-offset-in-c */
-UA_Int64
-UA_DateTime_localTimeUtcOffset(void) {
-    time_t rawtime = time(NULL);
-    struct tm ptm;
-#ifdef __CODEGEARC__
-    gmtime_s(&rawtime, &ptm);
-#else
-    gmtime_s(&ptm, &rawtime);
-#endif
-
-    /* Request mktime() to look up dst in timezone database */
-    ptm.tm_isdst = -1;
-    time_t gmt = mktime(&ptm);
-
-    return (UA_Int64) (difftime(rawtime, gmt) * UA_DATETIME_SEC);
-}
-
-UA_DateTime
-UA_DateTime_nowMonotonic(void) {
-    LARGE_INTEGER freq, ticks;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&ticks);
-    UA_Double ticks2dt = UA_DATETIME_SEC / (UA_Double)freq.QuadPart;
-    return (UA_DateTime)(ticks.QuadPart * ticks2dt);
-}
-
-#endif /* UA_ARCHITECTURE_WIN32 */
+#endif /* UA_ARCHITECTURE_POSIX */

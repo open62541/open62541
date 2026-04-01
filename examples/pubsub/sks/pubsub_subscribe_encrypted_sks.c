@@ -225,7 +225,7 @@ fillTestDataSetMetaData(UA_DataSetMetaDataType *pMetaData) {
 }
 
 /*
- * TODO: add something similary as addDataSetMetadata for security configuration
+ * TODO: add something similar to addDataSetMetadata for security configuration
  */
 
 static void
@@ -234,6 +234,8 @@ run(UA_UInt16 port, UA_String *transportProfile,
     /* Return value initialized to Status Good */
     UA_Server *server = UA_Server_new();
     UA_ServerConfig *config = UA_Server_getConfig(server);
+    /* The SKS uses port 4840; honor this participant's configured port. */
+    UA_ServerConfig_setMinimal(config, port, NULL);
 
     /* Instantiate the PubSub SecurityPolicy */
     config->pubSubConfig.securityPolicies =
@@ -299,7 +301,7 @@ main(int argc, char **argv) {
     if((size_t)argc >= pos + 1) {
         certificate = loadFile(argv[1]);
         if(certificate.length == 0) {
-            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                          "Unable to load file %s.", argv[pos]);
             return EXIT_FAILURE;
         }
@@ -311,7 +313,7 @@ main(int argc, char **argv) {
     if((size_t)argc >= pos + 1) {
         privateKey = loadFile(argv[2]);
         if(privateKey.length == 0) {
-            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+            UA_LOG_FATAL(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                          "Unable to load file %s.", argv[pos]);
             return EXIT_FAILURE;
         }

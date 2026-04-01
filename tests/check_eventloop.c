@@ -3,12 +3,23 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include <open62541/plugin/eventloop.h>
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+#include "../arch/posix/eventloop_posix.h"
+#endif
+#ifdef UA_ARCHITECTURE_POSIX
+#endif
 #include "testing_clock.h"
 #include <time.h>
 #include <stdio.h>
 
 #include <stdlib.h>
 #include <check.h>
+
+#ifdef UA_ARCHITECTURE_WIN32
+# define UA_TEST_EVENTLOOP_NEW UA_EventLoop_new_WIN32
+#else
+# define UA_TEST_EVENTLOOP_NEW UA_EventLoop_new_POSIX
+#endif
 
 #define N_EVENTS 10000
 
@@ -36,7 +47,7 @@ START_TEST(benchmarkTimer) {
 #if defined(UA_ARCHITECTURE_LWIP)
     el = UA_EventLoop_new_LWIP(NULL, NULL);
 #elif defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32)
-    el = UA_EventLoop_new_POSIX(NULL);
+    el = UA_TEST_EVENTLOOP_NEW(NULL);
 #else
 #error Add other EventLoop implementations here
 #endif
@@ -59,10 +70,94 @@ START_TEST(benchmarkTimer) {
     el = NULL;
 } END_TEST
 
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+static short readyEvents;
+
+static void
+recordReadyEvents(UA_EventSource *es, UA_RegisteredFD *rfd, short event) {
+    (void)es;
+    (void)rfd;
+    readyEvents |= event;
+}
+
+/* Pending input must not starve writable callbacks on the same socket. */
+START_TEST(simultaneousReadWrite) {
+    int sockets[2];
+    ck_assert_int_eq(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    UA_EventLoop *loop =
+#ifdef UA_ENABLE_EVENTLOOP_GLIB
+        _i ? UA_EventLoop_new_GLib(NULL, NULL) :
+#endif
+        UA_EventLoop_new_POSIX(NULL);
+    ck_assert_ptr_nonnull(loop);
+    ck_assert_uint_eq(loop->start(loop), UA_STATUSCODE_GOOD);
+
+    UA_RegisteredFD rfd = {0};
+    rfd.fd = sockets[0];
+    rfd.listenEvents = UA_FDEVENT_IN | UA_FDEVENT_OUT;
+    rfd.eventSourceCB = recordReadyEvents;
+    UA_EventLoopPOSIX *posixLoop = (UA_EventLoopPOSIX*)loop;
+    UA_LOCK(&posixLoop->elMutex);
+    ck_assert_uint_eq(UA_EventLoopPOSIX_registerFD(posixLoop, &rfd),
+                      UA_STATUSCODE_GOOD);
+    UA_UNLOCK(&posixLoop->elMutex);
+    ck_assert_int_eq(write(sockets[1], "x", 1), 1);
+    readyEvents = 0;
+    ck_assert_uint_eq(loop->run(loop, 0), UA_STATUSCODE_GOOD);
+
+    UA_LOCK(&posixLoop->elMutex);
+    UA_EventLoopPOSIX_deregisterFD(posixLoop, &rfd);
+    UA_UNLOCK(&posixLoop->elMutex);
+    close(sockets[0]);
+    close(sockets[1]);
+    loop->stop(loop);
+    loop->run(loop, 0);
+    loop->free(loop);
+    ck_assert_int_eq(readyEvents, UA_FDEVENT_IN | UA_FDEVENT_OUT);
+} END_TEST
+#endif
+
+#ifdef UA_ARCHITECTURE_POSIX
+START_TEST(localTimeOffset) {
+    const char *old = getenv("TZ");
+    UA_Boolean hadTimezone = (old != NULL);
+    char *saved = old ? strdup(old) : NULL;
+    ck_assert(!hadTimezone || saved);
+    const char *zones[] = {"UTC0", "EST5", "IST-5:30", "NPT-5:45", "PLUS-14", "MINUS12"};
+    const UA_Int64 offsets[] = {0, -18000, 19800, 20700, 50400, -43200};
+    for(size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        ck_assert_int_eq(setenv("TZ", zones[i], 1), 0);
+        tzset();
+#ifdef UA_ARCH_LOCAL_TIME_IS_UTC
+        ck_assert(UA_DateTime_localTimeUtcOffset() == 0);
+#else
+        ck_assert(UA_DateTime_localTimeUtcOffset() == offsets[i] * UA_DATETIME_SEC);
+#endif
+    }
+    if(hadTimezone) {
+        ck_assert_int_eq(setenv("TZ", saved, 1), 0);
+    } else {
+        ck_assert_int_eq(unsetenv("TZ"), 0);
+    }
+    free(saved);
+    tzset();
+} END_TEST
+#endif
+
 int main(void) {
     Suite *s  = suite_create("Test EventLoop");
     TCase *tc = tcase_create("test cases");
     tcase_add_test(tc, benchmarkTimer);
+#ifdef UA_ARCHITECTURE_POSIX
+#ifndef UA_ARCHITECTURE_LWIP
+#ifdef UA_ENABLE_EVENTLOOP_GLIB
+    tcase_add_loop_test(tc, simultaneousReadWrite, 0, 2);
+#else
+    tcase_add_test(tc, simultaneousReadWrite);
+#endif
+#endif
+    tcase_add_test(tc, localTimeOffset);
+#endif
     suite_add_tcase(s, tc);
 
     SRunner *sr = srunner_create(s);

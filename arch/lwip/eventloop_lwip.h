@@ -15,6 +15,8 @@
 
 #if defined(UA_ARCHITECTURE_LWIP)
 
+_UA_BEGIN_DECLS
+
 #include <lwip/tcpip.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
@@ -24,6 +26,10 @@
 #include <lwip/ip_addr.h>
 #include <lwip/opt.h>
 #include <lwip/netif.h>
+#include <lwip/init.h>
+#if LWIP_VERSION >= 0x02010000U
+# include <lwip/if_api.h>
+#endif
 
 #include "../../deps/mp_printf.h"
 #include "../common/timer.h"
@@ -44,7 +50,14 @@
 #define NI_MAXHOST 1025
 #define NI_MAXSERV 32
 
-#if !LWIP_DNS && !defined(UA_ARCHITECTURE_POSIX)
+/* Address resolution can come from lwIP or the POSIX host. */
+#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#define UA_HAS_GETADDRINFO 1
+#else
+#define UA_HAS_GETADDRINFO 0
+#endif
+
+#if !UA_HAS_GETADDRINFO
 #define AI_PASSIVE      0x01
 #define AI_CANONNAME    0x02
 #define AI_NUMERICHOST  0x04
@@ -81,10 +94,10 @@ lwip_getnameinfo(const struct sockaddr *sa, socklen_t salen,
         if(host) {
             if(flags & NI_NUMERICHOST) {
                 /* Return numeric IP address */
-                strncpy(host, inet_ntoa(addr_in->sin_addr), hostlen);
+                ip4addr_ntoa_r((const ip4_addr_t *)&addr_in->sin_addr, host, (int)hostlen);
             } else {
                 /* Perform reverse DNS lookup (not provided by lwIP, can use lwIP's DNS if desired) */
-                strncpy(host, inet_ntoa(addr_in->sin_addr), hostlen); // Fallback to numeric IP
+                ip4addr_ntoa_r((const ip4_addr_t *)&addr_in->sin_addr, host, (int)hostlen); // Fallback to numeric IP
             }
         }
     } else {
@@ -155,11 +168,26 @@ lwip_gethostname(char *name, size_t len) {
 #define UA_inet_ntop lwip_inet_ntop
 
 #if LWIP_DNS
-#define UA_getaddrinfo lwip_getaddrinfo
-#define UA_freeaddrinfo lwip_freeaddrinfo
+/* lwIP returns sizeof(sockaddr_storage), while its bind/connect/sendto
+ * require the exact family size (notably with external POSIX headers). */
+static UA_INLINE int
+UA_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
+               struct addrinfo **result) {
+    int ret = lwip_getaddrinfo(node, service, hints, result);
+    if(ret != 0)
+        return ret;
+    for(struct addrinfo *ai = *result; ai; ai = ai->ai_next) {
+        if(ai->ai_family == AF_INET)
+            ai->ai_addrlen = sizeof(struct sockaddr_in);
+#if LWIP_IPV6
+        else if(ai->ai_family == AF_INET6)
+            ai->ai_addrlen = sizeof(struct sockaddr_in6);
 #endif
-
-#if !LWIP_DNS && defined(UA_ARCHITECTURE_POSIX)
+    }
+    return 0;
+}
+#define UA_freeaddrinfo lwip_freeaddrinfo
+#elif defined(UA_ARCHITECTURE_POSIX)
 #include <netdb.h>
 #define UA_getaddrinfo getaddrinfo
 #define UA_freeaddrinfo freeaddrinfo
@@ -219,15 +247,16 @@ struct UA_RegisteredFD {
 
     ZIP_ENTRY(UA_RegisteredFD) zipPointers; /* Register FD in the EventSource */
     UA_FD fd;
+    uintptr_t connectionId; /* Stable even when TCP replaces the socket. */
     short listenEvents; /* UA_FDEVENT_IN | UA_FDEVENT_OUT*/
 
     UA_EventSource *es; /* Backpointer to the EventSource */
     UA_FDCallback eventSourceCB;
 };
 
-enum ZIP_CMP cmpFD(const UA_FD *a, const UA_FD *b);
+enum ZIP_CMP cmpConnectionId(const uintptr_t *a, const uintptr_t *b);
 typedef ZIP_HEAD(UA_FDTree, UA_RegisteredFD) UA_FDTree;
-ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, UA_FD, fd, cmpFD)
+ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, uintptr_t, connectionId, cmpConnectionId)
 
 /* All ConnectionManager in the LWIP EventLoop can be cast to
  * UA_ConnectionManagerLWIP. They carry a sorted tree of their open
@@ -242,6 +271,7 @@ typedef struct {
     /* Sorted tree of the FDs */
     size_t fdsSize;
     UA_FDTree fds;
+    uintptr_t connectionIdCounter;
 } UA_LWIPConnectionManager;
 
 typedef struct {
@@ -260,16 +290,16 @@ typedef struct {
      * finished before.
      *
      * The currently unused head gets marked with the 0x01 sentinel. */
-    UA_DelayedCallback *delayedHead1;
-    UA_DelayedCallback *delayedHead2;
-    UA_DelayedCallback **delayedTail;
+    UA_atomic(UA_DelayedCallback *) delayedHead1;
+    UA_atomic(UA_DelayedCallback *) delayedHead2;
+    UA_atomic(UA_atomic(UA_DelayedCallback *)*) delayedTail;
 
     /* Flag determining whether the eventloop is currently within the
      * "run" method */
     volatile UA_Boolean executing;
 
     /* Network Interface functions. */
-    struct netif netif;
+    UA_Boolean netifInitialized;
     UA_EventLoopConfiguration config;
     UA_StatusCode (*netifInit)(UA_EventLoop *el, const UA_String *ipaddr,
                                const UA_String *netmask, const UA_String *gw);
@@ -344,11 +374,17 @@ UA_EventLoopLWIP_pipe(UA_FD fds[2]);
 
 /* Cancel the current _run by sending to the self-pipe */
 void
-UA_EventLoopLWIP_cancel(UA_EventLoopLWIP *el);
+UA_EventLoopLWIP_cancel(UA_EventLoop *el);
 
 void
 UA_EventLoopLWIP_addDelayedCallback(UA_EventLoop *public_el,
                                      UA_DelayedCallback *dc);
+
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error);
 
 _UA_END_DECLS
 

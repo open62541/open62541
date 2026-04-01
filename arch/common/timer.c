@@ -49,27 +49,30 @@ UA_Timer_init(UA_Timer *t) {
     UA_LOCK_INIT(&t->timerMutex);
 }
 
-/* Global variables, only used behind the mutex */
-static UA_DateTime earliest, latest, adjustedNextTime;
+/* Search the batching window in order. Each timer instance has its own mutex,
+ * so all search state stays on the stack. The entry is not in the tree yet. */
+static UA_Boolean
+findTimer2Batch(UA_TimerEntry *compare, UA_TimerEntry *te,
+               UA_DateTime earliest, UA_DateTime latest) {
+    if(!compare)
+        return false;
+    if(compare->nextTime < earliest)
+        return findTimer2Batch(ZIP_RIGHT(compare, treeEntry), te, earliest, latest);
+    if(compare->nextTime > latest)
+        return findTimer2Batch(ZIP_LEFT(compare, treeEntry), te, earliest, latest);
 
-static void *
-findTimer2Batch(void *context, UA_TimerEntry *compare) {
-    UA_TimerEntry *te = (UA_TimerEntry*)context;
+    if(findTimer2Batch(ZIP_LEFT(compare, treeEntry), te, earliest, latest))
+        return true;
 
-    /* NextTime deviation within interval? */
-    if(compare->nextTime < earliest || compare->nextTime > latest)
-        return NULL;
-
-    /* Check if one interval is a multiple of the other */
-    if(te->interval < compare->interval && compare->interval % te->interval != 0)
-        return NULL;
-    if(te->interval > compare->interval && te->interval % compare->interval != 0)
-        return NULL;
-
-    adjustedNextTime = compare->nextTime; /* Candidate found */
-
-    /* Abort when a perfect match is found */
-    return (te->interval == compare->interval) ? te : NULL;
+    /* Ignore one-shot timers and require one interval to divide the other. */
+    if(compare->interval > 0 &&
+       (te->interval % compare->interval == 0 ||
+        compare->interval % te->interval == 0)) {
+        te->nextTime = compare->nextTime;
+        if(te->interval == compare->interval)
+            return true;
+    }
+    return findTimer2Batch(ZIP_RIGHT(compare, treeEntry), te, earliest, latest);
 }
 
 /* Adjust the nextTime to batch cyclic callbacks. Look in an interval around the
@@ -77,25 +80,22 @@ findTimer2Batch(void *context, UA_TimerEntry *compare) {
  * interval and at most by 1s. */
 static void
 batchTimerEntry(UA_Timer *t, UA_TimerEntry *te) {
-    if(te->timerPolicy != UA_TIMERPOLICY_CURRENTTIME)
+    if(te->timerPolicy != UA_TIMERPOLICY_CURRENTTIME || te->interval == 0)
         return;
-    UA_UInt64 deviate = te->interval / 4;
+    UA_DateTime deviate = te->interval / 4;
     if(deviate > UA_DATETIME_SEC)
         deviate = UA_DATETIME_SEC;
-    earliest = te->nextTime - deviate;
-    latest = te->nextTime + deviate;
-    adjustedNextTime = te->nextTime;
-    ZIP_ITER(UA_TimerIdTree, &t->idTree, findTimer2Batch, te);
-    te->nextTime = adjustedNextTime;
+    findTimer2Batch(ZIP_ROOT(&t->tree), te,
+                   te->nextTime - deviate, te->nextTime + deviate);
 }
 
 /* Adding repeated callbacks: Add an entry with the "nextTime" timestamp in the
  * future. This will be picked up in the next iteration and inserted at the
  * correct place. So that the next execution takes place ät "nextTime". */
 UA_StatusCode
-UA_Timer_add(UA_Timer *t, UA_ApplicationCallback callback,
+UA_Timer_add(UA_Timer *t, UA_Callback callback,
              void *application, void *data, UA_Double interval_ms,
-             UA_DateTime now, UA_DateTime *baseTime,
+             UA_DateTime now, const UA_DateTime *baseTime,
              UA_TimerPolicy timerPolicy, UA_UInt64 *callbackId) {
     /* A callback method needs to be present */
     if(!callback)
@@ -126,17 +126,18 @@ UA_Timer_add(UA_Timer *t, UA_ApplicationCallback callback,
 
     /* Set the repeated callback */
     te->interval = interval;
-    te->callback = callback;
+    te->cb = callback;
     te->application = application;
     te->data = data;
     te->nextTime = nextTime;
     te->timerPolicy = timerPolicy;
 
+    /* Insert into the timer */
+    UA_LOCK(&t->timerMutex);
+
     /* Adjust the nextTime to batch cyclic callbacks */
     batchTimerEntry(t, te);
 
-    /* Insert into the timer */
-    UA_LOCK(&t->timerMutex);
     te->id = ++t->idCounter;
     if(callbackId)
         *callbackId = te->id;
@@ -150,7 +151,7 @@ UA_Timer_add(UA_Timer *t, UA_ApplicationCallback callback,
 UA_StatusCode
 UA_Timer_modify(UA_Timer *t, UA_UInt64 callbackId,
                 UA_Double interval_ms, UA_DateTime now,
-                UA_DateTime *baseTime, UA_TimerPolicy timerPolicy) {
+                const UA_DateTime *baseTime, UA_TimerPolicy timerPolicy) {
     /* The interval needs to be positive. The exception is for the "once" policy
      * where we allow baseTime + interval < now. Then the timer executes once in
      * the next processing iteration. */
@@ -172,6 +173,14 @@ UA_Timer_modify(UA_Timer *t, UA_UInt64 callbackId,
     if(!te) {
         UA_UNLOCK(&t->timerMutex);
         return UA_STATUSCODE_BADNOTFOUND;
+    }
+
+    /* A one-shot timer stays one-shot. Its owner may free the callback
+     * context once it has run, so it must not start to repeat. */
+    if(te->timerPolicy == UA_TIMERPOLICY_ONCE &&
+       timerPolicy != UA_TIMERPOLICY_ONCE) {
+        UA_UNLOCK(&t->timerMutex);
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
     /* The entry is either in the timer tree or current processed. If
@@ -214,7 +223,7 @@ UA_Timer_remove(UA_Timer *t, UA_UInt64 callbackId) {
         ZIP_REMOVE(UA_TimerIdTree, &t->idTree, te);
         UA_free(te);
     } else {
-        te->callback = NULL;
+        te->cb = NULL;
     }
 
     UA_UNLOCK(&t->timerMutex);
@@ -230,13 +239,20 @@ processEntryCallback(void *context, UA_TimerEntry *te) {
     struct TimerProcessContext *tpc = (struct TimerProcessContext*)context;
     UA_Timer *t = tpc->t;
 
-    /* Execute the callback */
-    if(te->callback) {
-        te->callback(te->application, te->data);
+    /* A callback may take an application lock while another thread holds
+     * that lock and waits for the timer lock. Keep the entry in the process tree
+     * while unlocked: concurrent removal marks it instead of freeing it. */
+    if(te->cb) {
+        UA_Callback callback = te->cb;
+        void *application = te->application;
+        void *data = te->data;
+        UA_UNLOCK(&t->timerMutex);
+        callback(application, data);
+        UA_LOCK(&t->timerMutex);
     }
 
     /* Remove the entry if marked for deletion or a "once" policy */
-    if(!te->callback || te->timerPolicy == UA_TIMERPOLICY_ONCE) {
+    if(!te->cb || te->timerPolicy == UA_TIMERPOLICY_ONCE) {
         ZIP_REMOVE(UA_TimerIdTree, &t->idTree, te);
         UA_free(te);
         return NULL;

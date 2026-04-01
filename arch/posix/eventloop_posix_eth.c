@@ -6,6 +6,7 @@
  *   Copyright 2019-2020 (c) Kalycito Infotech Private Limited
  *   Copyright 2019-2020 (c) Wind River Systems, Inc.
  *   Copyright 2022 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
+ *   Copyright 2025 (c) SICK AG (Author: Joerg Fischer)
  */
 
 #include "eventloop_posix.h"
@@ -159,10 +160,10 @@ parseETHHeader(const UA_ByteString *buf,
         if(buf->length < (2 * ETHER_ADDR_LEN)+2+4)
             return 0;
         pos += 2;
-        UA_UInt16 vlan = ntohs(*(UA_UInt16*)&buf->data[pos]);
-        *pcp = 0x07 & vlan;
-        *dei = 0x01 & (vlan >> 3);
-        *vid = vlan >> 4;
+        UA_UInt16 tci = ntohs(*(UA_UInt16*)&buf->data[pos]);
+        *pcp = (tci >> 13) & 0x07;
+        *dei = (tci >> 12) & 0x01;
+        *vid = tci & 0x0FFF;
         pos += 2;
         length = ntohs(*(UA_UInt16*)&buf->data[pos]);
     }
@@ -187,12 +188,12 @@ setETHHeader(unsigned char *buf,
     memcpy(&buf[pos], sourceAddr, ETHER_ADDR_LEN);
     pos += ETHER_ADDR_LEN;
 
-    /* Set the 802.1Q VLAN header */
-    if(vid > 0 && vid != ETH_P_ALL) {
+    /* Set the 802.1Q VLAN header for VIDs in the valid range 1-4094. */
+    if(vid > 0 && vid <= 4094) {
         *(UA_UInt16*)&buf[pos] = htons(0x8100);
         pos += 2;
-        UA_UInt16 vlan = (UA_UInt16)((UA_UInt16)pcp + (((UA_UInt16)dei) << 3) + (vid << 4));
-        *(UA_UInt16*)&buf[pos] = htons(vlan);
+        UA_UInt16 tci = (UA_UInt16)(((UA_UInt16)pcp  << 13) | ((UA_UInt16)dei  << 12) | ((UA_UInt16)vid));
+        *(UA_UInt16*)&buf[pos] = htons(tci);
         pos += 2;
     }
 
@@ -211,18 +212,24 @@ ETH_allocNetworkBuffer(UA_ConnectionManager *cm, uintptr_t connectionId,
                        UA_ByteString *buf, size_t bufSize) {
     /* Get the ETH_FD */
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
-    UA_FD fd = (UA_FD)connectionId;
-    ETH_FD *erfd = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    ETH_FD *erfd = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!erfd)
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
 
-    /* Allocate the buffer with the hidden Ethernet header in front */
+    /* Allocate the buffer with the hidden Ethernet header in front.
+     * Spec 7.3.3: "MaxNetworkMessageSize shall be limited to an Ethernet
+     * frame size of 1522 Byte." Reject oversized frames. */
+    if(bufSize > (size_t)1522 - erfd->headerSize) {
+        return UA_STATUSCODE_BADENCODINGERROR;
+    }
+    /* Reserve a fixed prefix. This lets the buffer be recovered even if the
+     * connection disappears between allocation and send. */
     UA_StatusCode res =
         UA_EventLoopPOSIX_allocNetworkBuffer(cm, connectionId, buf,
-                                             bufSize + erfd->headerSize);
+                                             bufSize + UA_ETH_MAXHEADERLENGTH);
     if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
-        buf->data   += erfd->headerSize;
-        buf->length -= erfd->headerSize;
+        buf->data   += UA_ETH_MAXHEADERLENGTH;
+        buf->length -= UA_ETH_MAXHEADERLENGTH;
     }
     return res;
 }
@@ -230,17 +237,21 @@ ETH_allocNetworkBuffer(UA_ConnectionManager *cm, uintptr_t connectionId,
 static void
 ETH_freeNetworkBuffer(UA_ConnectionManager *cm, uintptr_t connectionId,
                       UA_ByteString *buf) {
-    /* Get the ETH_FD */
-    UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
-    UA_FD fd = (UA_FD)connectionId;
-    ETH_FD *erfd = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
-    if(!erfd)
-        return;
-
-    /* Unhide the Ethernet header and free */
-    buf->data   -= erfd->headerSize;
-    buf->length += erfd->headerSize;
+    /* Allocation uses a fixed prefix, so freeing does not depend on the
+     * connection still being registered. */
+    buf->data   -= UA_ETH_MAXHEADERLENGTH;
+    buf->length += UA_ETH_MAXHEADERLENGTH;
     UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
+}
+
+static void
+ETH_freeSendBuffer(UA_ConnectionManager *cm, uintptr_t connectionId,
+                   UA_ByteString *buf, size_t headerSize) {
+    /* Restore the application payload view expected by
+     * ETH_freeNetworkBuffer after sendWithConnection exposed the header. */
+    buf->data += headerSize;
+    buf->length -= headerSize;
+    ETH_freeNetworkBuffer(cm, connectionId, buf);
 }
 
 /* Test if the ConnectionManager can be stopped */
@@ -319,8 +330,9 @@ ETH_delayedClose(void *application, void *context) {
 
 /* Gets called when a socket receives data or closes */
 static void
-ETH_connectionSocketCallback(UA_ConnectionManager *cm, UA_RegisteredFD *rfd,
+ETH_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
                              short event) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)cm->eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
@@ -341,17 +353,12 @@ ETH_connectionSocketCallback(UA_ConnectionManager *cm, UA_RegisteredFD *rfd,
 
     /* Receive */
     UA_RESET_ERRNO;
-#ifndef UA_ARCHITECTURE_WIN32
     ssize_t ret = UA_recv(rfd->fd, (char*)response.data,
                           response.length, MSG_DONTWAIT);
-#else
-    int ret = UA_recv(rfd->fd, (char*)response.data,
-                      response.length, MSG_DONTWAIT);
-#endif
 
     /* Receive has failed */
     if(ret <= 0) {
-        if(UA_ERRNO == UA_INTERRUPTED)
+        if(ret < 0 && UA_ERRNO == UA_INTERRUPTED)
             return;
 
         /* Orderly shutdown of the socket. We can immediately close as no method
@@ -401,7 +408,7 @@ ETH_connectionSocketCallback(UA_ConnectionManager *cm, UA_RegisteredFD *rfd,
 
     if(etherType > 0) {
         params[2].key = UA_QUALIFIEDNAME(0, "ethertype");
-        UA_Variant_setScalar(&params[1].value, &etherType, &UA_TYPES[UA_TYPES_UINT16]);
+        UA_Variant_setScalar(&params[2].value, &etherType, &UA_TYPES[UA_TYPES_UINT16]);
         paramsSize++;
     }
 
@@ -584,16 +591,17 @@ ETH_openSendConnection(UA_EventLoopPOSIX *el, ETH_FD *conn, const UA_KeyValueMap
         UA_KeyValueMap_getScalar(params,
                                  ethConnectionParams[ETH_PARAMINDEX_TXTIME_ENABLE].name,
                                  &UA_TYPES[UA_TYPES_BOOLEAN]);
-    const UA_UInt32 *txtime_flags = (const UA_UInt32*)
-        UA_KeyValueMap_getScalar(params,
-                                 ethConnectionParams[ETH_PARAMINDEX_TXTIME_FLAGS].name,
-                                 &UA_TYPES[UA_TYPES_UINT32]);
+
     if(txtime_enable && *txtime_enable) {
 #ifndef SO_TXTIME
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "ETH %u\t| txtime feature not supported",
                        (unsigned)conn->rfd.fd);
 #else
+        const UA_UInt32 *txtime_flags = (const UA_UInt32*)
+        UA_KeyValueMap_getScalar(params,
+                                 ethConnectionParams[ETH_PARAMINDEX_TXTIME_FLAGS].name,
+                                 &UA_TYPES[UA_TYPES_UINT32]);
         UA_RESET_ERRNO;
         struct sock_txtime so_txtime_val;
         memset(&so_txtime_val, 0, sizeof(struct sock_txtime));
@@ -641,8 +649,8 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 
     /* Validate the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "ETH", ethConnectionParams,
-                                        ethParamRestrictions, params);
+        UA_KeyValueMap_validate(params, ethConnectionParams, ethParamRestrictions, false,
+                                el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "ETH");
     if(res != UA_STATUSCODE_GOOD) {
         UA_UNLOCK(&el->elMutex);
         return res;
@@ -671,12 +679,18 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
         UA_KeyValueMap_getScalar(params,
                                  ethConnectionParams[ETH_PARAMINDEX_IFACE].name,
                                  &UA_TYPES[UA_TYPES_STRING]);
-    if(interface->length >= 128) {
+    if (interface == NULL) {
         UA_UNLOCK(&el->elMutex);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    char ifname[128];
-    memcpy(ifname, interface->data, interface->length);
+    if(interface->length >= IFNAMSIZ ||
+       (interface->length > 0 && memchr(interface->data, 0, interface->length))) {
+        UA_UNLOCK(&el->elMutex);
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+    char ifname[IFNAMSIZ];
+    if(interface->length)
+        memcpy(ifname, interface->data, interface->length);
     ifname[interface->length] = 0;
     int ifindex = (int)if_nametoindex(ifname);
     if(ifindex == 0) {
@@ -716,7 +730,7 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 
     conn->rfd.fd = sockfd;
     conn->rfd.es = &pcm->cm.eventSource;
-    conn->rfd.eventSourceCB = (UA_FDCallback)ETH_connectionSocketCallback;
+    conn->rfd.eventSourceCB = ETH_connectionSocketCallback;
     conn->context = context;
     conn->application = application;
     conn->applicationCB = connectionCallback;
@@ -726,8 +740,8 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
         /* Get the source address for the interface */
         UA_RESET_ERRNO;
         struct ifreq ifr;
-        memcpy(ifr.ifr_name, ifname, interface->length);
-        ifr.ifr_name[interface->length] = 0;
+        memset(&ifr, 0, sizeof(ifr));
+        memcpy(ifr.ifr_name, ifname, interface->length + 1);
         int result = ioctl(conn->rfd.fd, SIOCGIFHWADDR, &ifr);
         if(result == -1) {
             UA_LOG_SOCKET_ERRNO_WRAP(
@@ -754,6 +768,7 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
         goto cleanup;
 
     /* Register locally */
+    conn->rfd.connectionId = (uintptr_t)conn->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
     pcm->fdsSize++;
 
@@ -805,8 +820,7 @@ ETH_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_LOCK(&el->elMutex);
 
     /* Get the ETH_FD */
-    UA_FD fd = (UA_FD)connectionId;
-    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!rfd) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "ETH\t| Cannot close Ethernet connection %u - not found",
@@ -824,7 +838,7 @@ ETH_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
 static ssize_t
 send_txtime(UA_EventLoopPOSIX *el, ETH_FD *conn, const UA_KeyValueMap *params,
             UA_DateTime txtime, const char *bytes, size_t bytesSize) {
-    /* Get additiona parameters */
+    /* Get additional parameters */
     const UA_UInt16 *txtime_pico = (const UA_UInt16*)
         UA_KeyValueMap_getScalar(params,
                                  ethConnectionParams[ETH_PARAMINDEX_TXTIME_PICO].name,
@@ -897,21 +911,25 @@ ETH_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOCK(&el->elMutex);
 
     /* Get the ETH_FD */
-    UA_FD fd = (UA_FD)connectionId;
-    ETH_FD *conn = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    ETH_FD *conn = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_UNLOCK(&el->elMutex);
-        UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
+        /* The fixed allocation prefix can be recovered without the vanished
+         * connection. */
+        ETH_freeNetworkBuffer(cm, connectionId, buf);
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
+    /* The connection may be finalized after the EventLoop lock is released.
+     * Retain the only connection-specific value needed to restore the buffer. */
+    const size_t headerSize = conn->headerSize;
 
     /* Uncover and set the Ethernet header */
-    buf->data -= conn->headerSize;
-    buf->length += conn->headerSize;
-    memcpy(buf->data, conn->header, conn->headerSize);
+    buf->data -= headerSize;
+    buf->length += headerSize;
+    memcpy(buf->data, conn->header, headerSize);
     if(conn->lengthOffset) {
         UA_UInt16 *ethLength =  (UA_UInt16*)&buf->data[conn->lengthOffset];
-        *ethLength = htons((UA_UInt16)(buf->length - conn->headerSize));
+        *ethLength = htons((UA_UInt16)(buf->length - headerSize));
     }
 
     /* Was a txtime configured? */
@@ -923,7 +941,7 @@ ETH_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                      "ETH %u\t| txtime was not configured for the connection",
                      (unsigned)connectionId);
         UA_UNLOCK(&el->elMutex);
-        UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
+        ETH_freeSendBuffer(cm, connectionId, buf, headerSize);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -965,7 +983,7 @@ ETH_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                                     (unsigned)connectionId, errno_str));
                     ETH_shutdown(pcm, conn);
                     UA_UNLOCK(&el->elMutex);
-                    UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
+                    ETH_freeSendBuffer(cm, connectionId, buf, headerSize);
                     return UA_STATUSCODE_BADCONNECTIONCLOSED;
                 }
 
@@ -982,7 +1000,7 @@ ETH_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                                         (unsigned)connectionId, errno_str));
                         ETH_shutdown(pcm, conn);
                         UA_UNLOCK(&el->elMutex);
-                        UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
+                        ETH_freeSendBuffer(cm, connectionId, buf, headerSize);
                         return UA_STATUSCODE_BADCONNECTIONCLOSED;
                     }
                 } while(poll_ret <= 0);
@@ -993,12 +1011,13 @@ ETH_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     /* Free the buffer */
     UA_UNLOCK(&el->elMutex);
-    UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
+    ETH_freeSendBuffer(cm, connectionId, buf, headerSize);
     return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
-ETH_eventSourceStart(UA_ConnectionManager *cm) {
+ETH_eventSourceStart(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)cm->eventSource.eventLoop;
     UA_LOCK(&el->elMutex);
@@ -1014,9 +1033,8 @@ ETH_eventSourceStart(UA_ConnectionManager *cm) {
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "ETH",
-                                        ethManagerParams, ETH_MANAGERPARAMS,
-                                        &cm->eventSource.params);
+        UA_KeyValueMap_validate(&cm->eventSource.params, ethManagerParams, ETH_MANAGERPARAMS,
+                                false, el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "ETH");
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
 
@@ -1041,7 +1059,8 @@ ETH_shutdownCB(void *application, UA_RegisteredFD *rfd) {
 }
 
 static void
-ETH_eventSourceStop(UA_ConnectionManager *cm) {
+ETH_eventSourceStop(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
     UA_LOCK(&el->elMutex);
@@ -1063,7 +1082,8 @@ ETH_eventSourceStop(UA_ConnectionManager *cm) {
 }
 
 static UA_StatusCode
-ETH_eventSourceDelete(UA_ConnectionManager *cm) {
+ETH_eventSourceDelete(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     if(cm->eventSource.state >= UA_EVENTSOURCESTATE_STARTING) {
         UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_EVENTLOOP,
@@ -1090,9 +1110,9 @@ UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName) {
 
     cm->cm.eventSource.eventSourceType = UA_EVENTSOURCETYPE_CONNECTIONMANAGER;
     UA_String_copy(&eventSourceName, &cm->cm.eventSource.name);
-    cm->cm.eventSource.start = (UA_StatusCode (*)(UA_EventSource *))ETH_eventSourceStart;
-    cm->cm.eventSource.stop = (void (*)(UA_EventSource *))ETH_eventSourceStop;
-    cm->cm.eventSource.free = (UA_StatusCode (*)(UA_EventSource *))ETH_eventSourceDelete;
+    cm->cm.eventSource.start = ETH_eventSourceStart;
+    cm->cm.eventSource.stop = ETH_eventSourceStop;
+    cm->cm.eventSource.free = ETH_eventSourceDelete;
     cm->cm.protocol = UA_STRING((char*)(uintptr_t)ethName);
     cm->cm.openConnection = ETH_openConnection;
     cm->cm.allocNetworkBuffer = ETH_allocNetworkBuffer;
@@ -1103,4 +1123,3 @@ UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName) {
 }
 
 #endif /* defined(UA_ARCHITECTURE_POSIX) && defined(__linux__) */
-

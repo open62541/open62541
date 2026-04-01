@@ -7,6 +7,7 @@
  */
 
 #include <open62541/server.h>
+#include <open62541/plugin/nodestore.h>
 #include <open62541/plugin/nodestore_default.h>
 #include "ziptree.h"
 #include "pcg_basic.h"
@@ -57,7 +58,7 @@ typedef struct {
 
     /* Maps ReferenceTypeIndex to the NodeId of the ReferenceType */
     UA_NodeId referenceTypeIds[UA_REFERENCETYPESET_MAX];
-    UA_Byte referenceTypeCounter;
+    UA_UInt16 referenceTypeCounter;
 } ZipNodestore;
 
 ZIP_FUNCTIONS(NodeTree, NodeEntry, zipfields, NodeEntry, zipfields, cmpNodeId)
@@ -98,6 +99,9 @@ newEntry(UA_NodeClass nodeClass) {
         return NULL;
     UA_Node *node = (UA_Node*)&entry->nodeId;
     node->head.nodeClass = nodeClass;
+#ifdef UA_ENABLE_RBAC
+    node->head.permissionIndex = UA_PERMISSION_INDEX_INVALID;
+#endif
     return entry;
 }
 
@@ -142,20 +146,41 @@ zipNsDeleteNode(UA_Nodestore *_, UA_Node *node) {
     deleteEntry(container_of(node, NodeEntry, nodeId));
 }
 
+static NodeEntry *
+getNodeEntry(UA_Nodestore *ns, const UA_NodeId *nodeId) {
+    NodeEntry dummy;
+    ZipNodestore *zns;
+    NodeEntry *entry;
+    dummy.nodeIdHash = UA_NodeId_hash(nodeId);
+    dummy.nodeId = *nodeId;
+    zns = (ZipNodestore*)ns;
+    entry = ZIP_FIND(NodeTree, &zns->root, &dummy);
+    if(!entry)
+        return NULL;
+    ++entry->refCount;
+    return entry;
+}
+
 static const UA_Node *
 zipNsGetNode(UA_Nodestore *ns, const UA_NodeId *nodeId,
              UA_UInt32 attributeMask,
              UA_ReferenceTypeSet references,
              UA_BrowseDirection referenceDirections) {
-    NodeEntry dummy;
-    dummy.nodeIdHash = UA_NodeId_hash(nodeId);
-    dummy.nodeId = *nodeId;
-    ZipNodestore *zns = (ZipNodestore*)ns;
-    NodeEntry *entry = ZIP_FIND(NodeTree, &zns->root, &dummy);
+    NodeEntry *entry = getNodeEntry(ns, nodeId);
     if(!entry)
         return NULL;
-    ++entry->refCount;
     return (const UA_Node*)&entry->nodeId;
+}
+
+static UA_Node *
+zipNsGetEditNode(UA_Nodestore *ns, const UA_NodeId *nodeId,
+                 UA_UInt32 attributeMask,
+                 UA_ReferenceTypeSet references,
+                 UA_BrowseDirection referenceDirections) {
+    NodeEntry *entry = getNodeEntry(ns, nodeId);
+    if(!entry)
+        return NULL;
+    return (UA_Node*)&entry->nodeId;
 }
 
 static const UA_Node *
@@ -163,11 +188,25 @@ zipNsGetNodeFromPtr(UA_Nodestore *ns, UA_NodePointer ptr,
                     UA_UInt32 attributeMask,
                     UA_ReferenceTypeSet references,
                     UA_BrowseDirection referenceDirections) {
+    UA_NodeId id;
     if(!UA_NodePointer_isLocal(ptr))
         return NULL;
-    UA_NodeId id = UA_NodePointer_toNodeId(ptr);
+    id = UA_NodePointer_toNodeId(ptr);
     return zipNsGetNode(ns, &id, attributeMask,
                         references, referenceDirections);
+}
+
+static UA_Node *
+zipNsGetEditNodeFromPtr(UA_Nodestore *ns, UA_NodePointer ptr,
+                        UA_UInt32 attributeMask,
+                        UA_ReferenceTypeSet references,
+                        UA_BrowseDirection referenceDirections) {
+    UA_NodeId id;
+    if(!UA_NodePointer_isLocal(ptr))
+        return NULL;
+    id = UA_NodePointer_toNodeId(ptr);
+    return zipNsGetEditNode(ns, &id, attributeMask,
+                            references, referenceDirections);
 }
 
 static void
@@ -296,8 +335,9 @@ zipNsInsertNode(UA_Nodestore *ns, UA_Node *node, UA_NodeId *addedNodeId) {
         }
 
         /* Assign the ReferenceTypeIndex to the new ReferenceTypeNode */
-        refNode->referenceTypeIndex = zns->referenceTypeCounter;
-        refNode->subTypes = UA_REFTYPESET(zns->referenceTypeCounter);
+        UA_Byte refTypeIndex = (UA_Byte)zns->referenceTypeCounter;
+        refNode->referenceTypeIndex = refTypeIndex;
+        refNode->subTypes = UA_REFTYPESET(refTypeIndex);
         zns->referenceTypeCounter++;
     }
 
@@ -328,6 +368,15 @@ zipNsReplaceNode(UA_Nodestore *ns, UA_Node *node) {
         zipNsReleaseNode(NULL, oldNode);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
+
+    /* All failure checks have passed. Move the runtime associations only at
+     * the commit point so a failed replacement leaves the old node intact. */
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+    UA_Node *oldMutableNode = (UA_Node*)&oldEntry->nodeId;
+    UA_assert(node->head.monitoredItems == NULL);
+    node->head.monitoredItems = oldMutableNode->head.monitoredItems;
+    oldMutableNode->head.monitoredItems = NULL;
+#endif
 
     /* Replace */
     ZipNodestore *zns = (ZipNodestore*)ns;
@@ -432,18 +481,8 @@ UA_Nodestore_ZipTree(void) {
     zns->ns.getReferenceTypeId = zipNsGetReferenceTypeId;
     zns->ns.iterate = zipNsIterate;
 
-    /* All nodes are stored in RAM. Changes are made in-situ. GetEditNode is
-     * identical to GetNode -- but the Node pointer is non-const. */
-    zns->ns.getEditNode =
-        (UA_Node * (*)(UA_Nodestore *ns, const UA_NodeId *nodeId,
-                       UA_UInt32 attributeMask,
-                       UA_ReferenceTypeSet references,
-                       UA_BrowseDirection referenceDirections))zipNsGetNode;
-    zns->ns.getEditNodeFromPtr =
-        (UA_Node * (*)(UA_Nodestore *ns, UA_NodePointer ptr,
-                       UA_UInt32 attributeMask,
-                       UA_ReferenceTypeSet references,
-                       UA_BrowseDirection referenceDirections))zipNsGetNodeFromPtr;
+    zns->ns.getEditNode = zipNsGetEditNode;
+    zns->ns.getEditNodeFromPtr = zipNsGetEditNodeFromPtr;
 
     return &zns->ns;
 }

@@ -3,43 +3,41 @@
 
 /**
  * Adding Async Methods to Objects
- * -------------------------
+ * -------------------------------
  *
- * An object in an OPC UA information model may contain methods similar to
- * objects in a programming language. Methods are represented by a MethodNode.
- * Note that several objects may reference the same MethodNode. When an object
- * type is instantiated, a reference to the method is added instead of copying
- * the MethodNode. Therefore, the identifier of the context object is always
- * explicitly stated when a method is called.
+ * This Hello World method returns immediately with
+ * ``UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY``. A timed callback submits the
+ * output two seconds later with ``UA_Server_setAsyncCallMethodResult``. It runs
+ * on the server's event loop, so no worker thread or external mutex is needed.
  *
- * The method callback takes as input a custom data pointer attached to the
- * method node, the identifier of the object from which the method is called,
- * and two arrays for the input and output arguments. The input and output
- * arguments are all of type :ref:`variant`. Each variant may in turn contain a
- * (multi-dimensional) array or scalar of any data type.
+ * Cancellation ends the requester's wait but leaves the timed callback's output
+ * valid. This example lets the callback finish normally, including during
+ * shutdown. Its single result-setter call returns ownership to the server; a
+ * result submitted after cancellation is discarded.
  *
- * Constraints for the method arguments are defined in terms of data type, value
- * rank and array dimension (similar to variable definitions). The argument
- * definitions are stored in child VariableNodes of the MethodNode with the
- * respective BrowseNames ``(0, "InputArguments")`` and ``(0,
- * "OutputArguments")``.
- *
- * Example: Hello World Method
- * ^^^^^^^^^^^^^^^^^^^^^^^^^^^
- * The method takes a string scalar and returns a string scalar with "Hello "
- * prepended. The type and length of the input arguments is checked internally
- * by the SDK, so that we don't have to verify the arguments in the callback. */
+ * A worker thread can use the same ownership pattern with
+ * ``UA_MULTITHREADING >= 100``. Shared queues and cancellation flags still need
+ * their own synchronization. See :ref:`async-operations` for the API contract. */
 
 #include <open62541/client_config_default.h>
 #include <open62541/server.h>
 #include <open62541/plugin/log.h>
+#include <stdlib.h>
+
+static void
+asyncOperationCancelCallback(UA_Server *server, const void *out) {
+    /* Do not touch the worker's output or acknowledge on its behalf. The timed
+     * callback will finish normally and acknowledge, even during shutdown. */
+    UA_LOG_INFO(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_APPLICATION,
+                "Async operation %p canceled; waiting for the worker", out);
+}
 
 static void
 asyncCall(UA_Server *server, void *data) {
-    UA_LOG_INFO(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_USERLAND, "call");
+    UA_LOG_INFO(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_APPLICATION, "call");
 
-    UA_Variant *out = (UA_Variant*)data;
-    UA_Server_setAsyncCallMethodResult(server, out, UA_STATUSCODE_GOOD);
+    /* Return ownership exactly once. Do not access output after this call. */
+    UA_Server_setAsyncCallMethodResult(server, (UA_Variant*)data, UA_STATUSCODE_GOOD);
 }
 
 static UA_StatusCode
@@ -49,23 +47,34 @@ helloWorldMethodCallback1(UA_Server *server,
                          const UA_NodeId *objectId, void *objectContext,
                          size_t inputSize, const UA_Variant *input,
                          size_t outputSize, UA_Variant *output) {
-    UA_LOG_INFO(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_USERLAND, "async");
+    UA_LOG_INFO(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_APPLICATION, "async");
 
     /* Prepare the output */
     UA_String *inputStr = (UA_String*)input->data;
     UA_String out = UA_STRING_NULL;
-    UA_String_format(&out, "Hello %S", *inputStr);
-    UA_Variant_setScalarCopy(output, &out, &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode res = UA_String_format(&out, "Hello %S", *inputStr);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Variant_setScalarCopy(output, &out, &UA_TYPES[UA_TYPES_STRING]);
     UA_String_clear(&out);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    /* Return the output with a five second delay */
-    UA_DateTime callTime = UA_DateTime_nowMonotonic() + (2 * UA_DATETIME_SEC);
-    UA_Server_addTimedCallback(server, asyncCall, output, callTime, NULL);
+    /* Return the output with a two second delay */
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
+    UA_DateTime callTime = el->dateTime_nowMonotonic(el) + (2 * UA_DATETIME_SEC);
+    res = UA_Server_addTimedCallback(server, asyncCall, output, callTime, NULL);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    /* Signal async processing to the server. Will be completed later. */
     return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
 }
 
-int main(void) {
-    UA_Server *server = UA_Server_new();
+static UA_StatusCode
+addHelloWorldMethod(UA_Server *server) {
+    /* Set the cancel callback */
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    sc->asyncOperationCancelCallback = asyncOperationCancelCallback;
 
     /* Add method */
     UA_Argument inputArgument;
@@ -87,13 +96,29 @@ int main(void) {
     helloAttr.displayName = UA_LOCALIZEDTEXT("en-US","Hello World async");
     helloAttr.executable = true;
     helloAttr.userExecutable = true;
-    UA_Server_addMethodNode(server, UA_NODEID_NUMERIC(1,62541),
+    return UA_Server_addMethodNode(server, UA_NODEID_NUMERIC(1,62541),
                             UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
                             UA_QUALIFIEDNAME(1, "hello world"),
                             helloAttr, &helloWorldMethodCallback1,
                             1, &inputArgument, 1, &outputArgument, NULL, NULL);
+}
 
+int main(void) {
+    UA_Server *server = UA_Server_new();
+    if(!server)
+        return EXIT_FAILURE;
+
+    UA_StatusCode res = addHelloWorldMethod(server);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_Server_delete(server);
+        return EXIT_FAILURE;
+    }
+
+    /* Run the server */
     UA_Server_runUntilInterrupt(server);
+
+    /* Clean up */
     UA_Server_delete(server);
+
     return 0;
 }
