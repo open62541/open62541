@@ -13,17 +13,18 @@
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
 #include <open62541/types.h>
+#include <stdlib.h>
 #include <check.h>
 #include "testing_clock.h"
 #include "thread_wrapper.h"
 #include "test_helpers.h"
 
 static UA_Server *server;
-static UA_Boolean running;
+static UA_atomic(uintptr_t) running;
 static THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
@@ -31,13 +32,13 @@ THREAD_CALLBACK(serverloop) {
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
-    running = true;
+    UA_atomic_store(&running, true);
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -169,6 +170,31 @@ START_TEST(hl_readAccessLevel) {
     UA_StatusCode res = UA_Client_readAccessLevelAttribute(client,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME), &val);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    disconnectClient(client);
+} END_TEST
+
+START_TEST(hl_readRbacAttributes) {
+    UA_Client *client = connectClient();
+    UA_Variant permissions;
+    UA_Variant_init(&permissions);
+    UA_StatusCode res = UA_Client_readUserRolePermissionsAttribute(client,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &permissions);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&permissions);
+
+    res = UA_Client_readRolePermissionsAttribute(client,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &permissions);
+#ifdef UA_ENABLE_RBAC
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&permissions);
+#else
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADATTRIBUTEIDINVALID);
+#endif
+
+    UA_AccessRestrictionType restrictions;
+    res = UA_Client_readAccessRestrictionsAttribute(client,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &restrictions);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADATTRIBUTEIDINVALID);
     disconnectClient(client);
 } END_TEST
 
@@ -440,6 +466,7 @@ static Suite *testSuite_clientHighLevel(void) {
     tcase_add_test(tc_read, hl_readValueRank);
     tcase_add_test(tc_read, hl_readIsAbstract);
     tcase_add_test(tc_read, hl_readAccessLevel);
+    tcase_add_test(tc_read, hl_readRbacAttributes);
     tcase_add_test(tc_read, hl_readMinimumSamplingInterval);
     tcase_add_test(tc_read, hl_readHistorizing);
     tcase_add_test(tc_read, hl_readEventNotifier);

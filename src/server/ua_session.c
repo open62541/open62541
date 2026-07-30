@@ -5,6 +5,7 @@
  *    Copyright 2018 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
  *    Copyright 2018 (c) Thomas Stalder, Blue Time Concept SA
  *    Copyright 2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include "ua_session.h"
@@ -19,6 +20,7 @@
 
 void UA_Session_init(UA_Session *session) {
     memset(session, 0, sizeof(UA_Session));
+    session->state = UA_SESSIONSTATE_CREATED;
     TAILQ_INIT(&session->continuationPoints);
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     SIMPLEQ_INIT(&session->responseQueue);
@@ -47,6 +49,7 @@ void UA_Session_clear(UA_Session *session, UA_Server* server) {
     UA_ByteString_clear(&session->clientCertificate);
     UA_NodeId_clear(&session->authenticationToken);
     UA_String_clear(&session->clientUserIdOfSession);
+    UA_ByteString_clear(&session->userCertificate);
     UA_NodeId_clear(&session->sessionId);
     UA_String_clear(&session->sessionName);
     UA_ByteString_clear(&session->serverNonce);
@@ -97,18 +100,27 @@ UA_Session_attachToSecureChannel(UA_Server *server, UA_Session *session,
 
 void
 UA_Session_detachFromSecureChannel(UA_Server *server, UA_Session *session) {
+    UA_SecureChannel *channel = session->channel;
+
     /* Clean up the response queue. Their RequestId is bound to the
-     * SecureChannel so they cannot be reused. */
+     * SecureChannel so they cannot be reused. Complete the request when the
+     * old channel can still carry a response. */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     UA_PublishResponseEntry *pre;
     while((pre = UA_Session_dequeuePublishReq(session))) {
+        if(channel) {
+            pre->response.responseHeader.serviceResult =
+                UA_STATUSCODE_BADSECURECHANNELCLOSED;
+            (void)sendResponse(server, channel, pre->responseToken,
+                               (UA_Response *)&pre->response,
+                               &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]);
+        }
         UA_PublishResponse_clear(&pre->response);
         UA_free(pre);
     }
 #endif
 
     /* Remove from singly-linked list */
-    UA_SecureChannel *channel = session->channel;
     if(!channel)
         return;
 
@@ -127,6 +139,11 @@ UA_Session_detachFromSecureChannel(UA_Server *server, UA_Session *session) {
     /* Notify the application */
     notifySession(server, session,
                   UA_APPLICATIONNOTIFICATIONTYPE_SESSION_DEACTIVATED);
+
+    /* A direct HTTP channel belongs to its logical client. */
+    if(channel->transport == UA_SECURECHANNEL_TRANSPORT_HTTP &&
+       !channel->sessions && UA_SecureChannel_isConnected(channel))
+        shutdownSecureChannel(server, channel, UA_SHUTDOWNREASON_CLOSE);
 }
 
 UA_StatusCode
@@ -159,9 +176,7 @@ UA_Session_generateNonce(UA_Session *session) {
             return res;
     }
 
-    /* Generate plain random data. Ensure data[0] is not the 'e' of the "eph"
-     * trigger that some ECC policies use to produce an ephemeral key. */
-    session->serverNonce.data[0] = 0;
+    /* Generate plain random data. */
     return sp->generateNonce(sp, spC, &session->serverNonce);
 }
 
@@ -203,6 +218,19 @@ UA_Session_attachSubscription(UA_Session *session, UA_Subscription *sub) {
 void
 UA_Session_detachSubscription(UA_Server *server, UA_Session *session,
                               UA_Subscription *sub, UA_Boolean releasePublishResponses) {
+    /* Remember the identity of the Session. TransferSubscriptions of the
+     * detached Subscription is only allowed for the same identity. */
+    UA_String_clear(&sub->ownerUserId);
+    UA_String_clear(&sub->ownerApplicationUri);
+    sub->ownerTokenType = session->userTokenType;
+    sub->ownerSecure = session->channel &&
+        session->channel->securityMode != UA_MESSAGESECURITYMODE_NONE;
+    sub->ownerKnown =
+        UA_String_copy(&session->clientUserIdOfSession,
+                       &sub->ownerUserId) == UA_STATUSCODE_GOOD &&
+        UA_String_copy(&session->clientDescription.applicationUri,
+                       &sub->ownerApplicationUri) == UA_STATUSCODE_GOOD;
+
     /* Detach from the session */
     sub->session = NULL;
     TAILQ_REMOVE(&session->subscriptions, sub, sessionListEntry);
@@ -214,14 +242,15 @@ UA_Session_detachSubscription(UA_Server *server, UA_Session *session,
     /* Reduce the number of outstanding retransmissions */
     session->totalRetransmissionQueueSize -= sub->retransmissionQueueSize;
 
-    /* Send remaining publish responses if the last subscription was removed */
-    if(!releasePublishResponses || !TAILQ_EMPTY(&session->subscriptions))
+    /* Session cleanup drains its Publish queue when detaching the channel. */
+    if(!releasePublishResponses || session->state == UA_SESSIONSTATE_CLOSED ||
+       !TAILQ_EMPTY(&session->subscriptions))
         return;
     UA_PublishResponseEntry *pre;
     while((pre = UA_Session_dequeuePublishReq(session))) {
         UA_PublishResponse *response = &pre->response;
         response->responseHeader.serviceResult = UA_STATUSCODE_BADNOSUBSCRIPTION;
-        sendResponse(server, session->channel, pre->requestId,
+        sendResponse(server, session->channel, pre->responseToken,
                      (UA_Response*)response, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]);
         UA_PublishResponse_clear(response);
         UA_free(pre);
@@ -233,7 +262,8 @@ UA_Session_getSubscriptionById(UA_Session *session, UA_UInt32 subscriptionId) {
     UA_Subscription *sub;
     TAILQ_FOREACH(sub, &session->subscriptions, sessionListEntry) {
         /* Prevent lookup of subscriptions that are to be deleted with a statuschange */
-        if(sub->statusChange != UA_STATUSCODE_GOOD)
+        if(sub->statusChange != UA_STATUSCODE_GOOD ||
+           sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
             continue;
         if(sub->subscriptionId == subscriptionId)
             break;
@@ -246,7 +276,8 @@ getSubscriptionById(UA_Server *server, UA_UInt32 subscriptionId) {
     UA_Subscription *sub;
     LIST_FOREACH(sub, &server->subscriptions, serverListEntry) {
         /* Prevent lookup of subscriptions that are to be deleted with a statuschange */
-        if(sub->statusChange != UA_STATUSCODE_GOOD)
+        if(sub->statusChange != UA_STATUSCODE_GOOD ||
+           sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
             continue;
         if(sub->subscriptionId == subscriptionId)
             break;

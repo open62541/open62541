@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
- *    Copyright 2026 (c) open62541 contributors */
+ *    Copyright 2026 (c) open62541 contributors
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ */
 
 #include <open62541/transport_generated.h>
 #include <open62541/types.h>
@@ -127,6 +129,105 @@ START_TEST(setSecurityPolicy_alreadyConfigured_rejected) {
     /* The channel's policy must remain the original (untouched) */
     ck_assert_ptr_nonnull((void*)ch.securityPolicy);
 } END_TEST
+
+/* An explicit property must work independently of a custom policy URI. */
+START_TEST(setSecurityPolicy_explicitSequenceNumbers) {
+    UA_SecurityPolicy policy = *getNonePolicy();
+    ck_assert(policy.legacySequenceNumbers);
+    policy.legacySequenceNumbers = (_i % 2 == 0);
+    if(_i >= 2)
+        policy.policyUri = UA_STRING("urn:custom:ECC_policy");
+    UA_SecureChannel direct;
+    UA_SecureChannel_init(&direct);
+    ck_assert_uint_eq(UA_SecureChannel_setSecurityPolicy(&direct, &policy, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(direct.legacySequenceNumbers, policy.legacySequenceNumbers);
+    UA_SecureChannel_clear(&direct);
+} END_TEST
+
+static unsigned hashCalls;
+static int hashMode;
+
+static UA_StatusCode
+customCertificateHash(const UA_SecurityPolicy *policy,
+                       const UA_ByteString *certificate, UA_ByteString *hash) {
+    hashCalls++;
+    /* The core must strip the chain before calling the custom policy. */
+    ck_assert_uint_eq(certificate->length, 5);
+    ck_assert_uint_eq(certificate->data[4], 0xa1);
+    ck_assert_uint_eq(hash->length, 0);
+    if(hashMode == 1)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode res = UA_ByteString_allocBuffer(hash, hashMode == 3 ? 2 : 1);
+    if(res == UA_STATUSCODE_GOOD)
+        memset(hash->data, 'H', hash->length);
+    return res;
+}
+
+START_TEST(channelBoundSignature_usesPolicyHash) {
+    UA_SecurityPolicy policy = *getNonePolicy();
+    policy.secureChannelEnhancements = true;
+    policy.certThumbprintLength = 1; /* A custom digest, no SHA-size inference */
+    policy.hashCertificateForSignature = (_i == 2) ? NULL : customCertificateHash;
+    UA_SecureChannel direct;
+    UA_SecureChannel_init(&direct);
+    direct.securityPolicy = &policy;
+    direct.enhancedSecurity = true;
+    direct.channelThumbprint = UA_BYTESTRING_ALLOC("TP");
+    UA_Byte chainBytes[] = {0x30, 0x82, 0, 1, 0xa1, 0x30, 0x82, 0, 1, 0xb2};
+    UA_ByteString chain = {sizeof(chainBytes), chainBytes};
+    UA_ByteString clientNonce = UA_BYTESTRING("C"), serverNonce = UA_BYTESTRING("S");
+    UA_ByteString out = UA_BYTESTRING_NULL;
+    hashCalls = 0;
+    hashMode = _i;
+    UA_StatusCode res = UA_SecureChannel_buildCreateSessionSignatureData(
+        &direct, &clientNonce, &serverNonce, &chain, &chain, &out);
+    const UA_StatusCode expected[] = {UA_STATUSCODE_GOOD, UA_STATUSCODE_BADOUTOFMEMORY,
+        UA_STATUSCODE_BADSECURITYPOLICYREJECTED, UA_STATUSCODE_BADINTERNALERROR};
+    ck_assert_uint_eq(res, expected[_i]);
+    ck_assert_uint_eq(hashCalls, _i == 0 ? 2 : (_i == 2 ? 0 : 1));
+    if(_i == 0) {
+        UA_ByteString expectedData = UA_BYTESTRING("TPCHHS");
+        ck_assert(UA_ByteString_equal(&out, &expectedData));
+    } else {
+        ck_assert_uint_eq(out.length, 0);
+    }
+    UA_ByteString_clear(&out);
+    UA_SecureChannel_clear(&direct);
+} END_TEST
+
+START_TEST(setSecurityPolicyWithoutOPN_withoutCertificate_hasNoContext) {
+    UA_SecureChannel direct;
+    UA_SecureChannel_init(&direct);
+    UA_SecurityPolicy *policy = getNonePolicy();
+    ck_assert_uint_eq(
+        UA_SecureChannel_setSecurityPolicyWithoutOPN(
+            &direct, policy, NULL, UA_MESSAGESECURITYMODE_NONE),
+        UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(direct.securityPolicy, policy);
+    ck_assert_ptr_null(direct.channelContext);
+    ck_assert_uint_eq(direct.remoteCertificate.length, 0);
+    ck_assert_uint_eq(direct.enhancedSecurity,
+                      policy->secureChannelEnhancements);
+    ck_assert_uint_eq(direct.legacySequenceNumbers,
+                      policy->legacySequenceNumbers);
+    UA_SecureChannel_clear(&direct);
+} END_TEST
+
+#ifdef UA_ENABLE_ENCRYPTION
+START_TEST(setSecurityPolicyWithoutOPN_enhancedPolicy_rejected) {
+    UA_SecureChannel direct;
+    UA_SecureChannel_init(&direct);
+    UA_SecurityPolicy policy = *getNonePolicy();
+    policy.secureChannelEnhancements = true;
+    ck_assert_uint_eq(
+        UA_SecureChannel_setSecurityPolicyWithoutOPN(
+            &direct, &policy, NULL, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT),
+        UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    ck_assert_ptr_null(direct.securityPolicy);
+    UA_SecureChannel_clear(&direct);
+} END_TEST
+#endif
 
 /* ==== UA_SecureChannel_processHELACK ==== */
 
@@ -369,6 +470,21 @@ START_TEST(shutdown_notConnected_isNoop) {
     ck_assert_uint_eq(ch.state, UA_SECURECHANNELSTATE_CLOSED);
 } END_TEST
 
+START_TEST(shutdown_withoutOwnedConnection_setsStateAndReason) {
+    ch.state = UA_SECURECHANNELSTATE_OPEN;
+    UA_SecureChannel_shutdown(&ch, UA_SHUTDOWNREASON_CLOSE);
+    ck_assert_uint_eq(ch.state, UA_SECURECHANNELSTATE_CLOSING);
+    ck_assert_uint_eq(ch.shutdownReason, UA_SHUTDOWNREASON_CLOSE);
+} END_TEST
+
+START_TEST(shutdown_closingIsNoop) {
+    ch.state = UA_SECURECHANNELSTATE_CLOSING;
+    ch.shutdownReason = UA_SHUTDOWNREASON_CLOSE;
+    UA_SecureChannel_shutdown(&ch, UA_SHUTDOWNREASON_ABORT);
+    ck_assert_uint_eq(ch.state, UA_SECURECHANNELSTATE_CLOSING);
+    ck_assert_uint_eq(ch.shutdownReason, UA_SHUTDOWNREASON_CLOSE);
+} END_TEST
+
 static Suite *
 testSuite(void) {
     Suite *s = suite_create("SecureChannel unit");
@@ -381,6 +497,14 @@ testSuite(void) {
     tcase_add_test(tc_mode, setSecurityMode_nonePolicyWithSign_rejected);
     tcase_add_test(tc_mode, setSecurityMode_noneMode_accepted);
     tcase_add_test(tc_mode, setSecurityPolicy_alreadyConfigured_rejected);
+    tcase_add_loop_test(tc_mode, setSecurityPolicy_explicitSequenceNumbers, 0, 4);
+    tcase_add_loop_test(tc_mode, channelBoundSignature_usesPolicyHash, 0, 4);
+    tcase_add_test(tc_mode,
+                   setSecurityPolicyWithoutOPN_withoutCertificate_hasNoContext);
+#ifdef UA_ENABLE_ENCRYPTION
+    tcase_add_test(tc_mode,
+                   setSecurityPolicyWithoutOPN_enhancedPolicy_rejected);
+#endif
     suite_add_tcase(s, tc_mode);
 
     TCase *tc_hel = tcase_create("processHELACK");
@@ -410,6 +534,8 @@ testSuite(void) {
     tcase_add_test(tc_state, isConnected_closingState_returnsFalse);
     tcase_add_test(tc_state, clear_emptyChannel_doesNotCrash);
     tcase_add_test(tc_state, shutdown_notConnected_isNoop);
+    tcase_add_test(tc_state, shutdown_withoutOwnedConnection_setsStateAndReason);
+    tcase_add_test(tc_state, shutdown_closingIsNoop);
     suite_add_tcase(s, tc_state);
 
     return s;

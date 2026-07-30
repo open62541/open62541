@@ -179,7 +179,8 @@ parse_nodeid(UA_NodeId *id, const u8 *pos, const u8 *end,
         /* NamespaceIndex */
         UA_UInt32 tmp;
         size_t len = (size_t)(body - 1 - ns);
-        if(UA_readNumber((const UA_Byte*)ns, len, &tmp) != len)
+        if(UA_readNumber((const UA_Byte*)ns, len, &tmp) != len ||
+           tmp > UA_UINT16_MAX)
             return UA_STATUSCODE_BADDECODINGERROR;
         id->namespaceIndex = (UA_UInt16)tmp;
         if(nsMapping)
@@ -226,11 +227,17 @@ parse_expandednodeid(UA_ExpandedNodeId *id, const u8 *pos, const u8 *end,
     if(svu) {
         /* ServerUri */
         UA_String serverUri = {(size_t)(sve - svu), (UA_Byte*)(uintptr_t)svu};
+        UA_String tmp = serverUri;
+        UA_StatusCode res = UA_String_unescape(&serverUri, true, UA_ESCAPING_PERCENT);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
         size_t i = 0;
         for(; i < serverUrisSize; i++) {
             if(UA_String_equal(&serverUri, &serverUris[i]))
                 break;
         }
+        if(tmp.data != serverUri.data)
+            UA_String_clear(&serverUri);
         if(i == serverUrisSize) {
             /* The ServerUri cannot be mapped. Return the entire input as a
              * string NodeId. */
@@ -254,15 +261,20 @@ parse_expandednodeid(UA_ExpandedNodeId *id, const u8 *pos, const u8 *end,
          * If this fails, keep the full NamespaceUri. */
         if(id->serverIndex == 0)
             res = escapedUri2Index(nsuri, &id->nodeId.namespaceIndex, nsMapping);
-        if(res != UA_STATUSCODE_GOOD)
-            res = UA_String_copy(&nsuri, &id->namespaceUri); /* Keep the Uri without mapping */
+        if(res != UA_STATUSCODE_GOOD) {
+            /* Keep the unescaped Uri without mapping */
+            res = UA_String_copy(&nsuri, &id->namespaceUri);
+            if(res == UA_STATUSCODE_GOOD)
+                res = UA_String_unescape(&id->namespaceUri, false, UA_ESCAPING_PERCENT);
+        }
         if(res != UA_STATUSCODE_GOOD)
             return res;
     } else if(ns) {
         /* NamespaceIndex */
         UA_UInt32 tmp;
         size_t len = (size_t)(body - 1 - ns);
-        if(UA_readNumber((const UA_Byte*)ns, len, &tmp) != len)
+        if(UA_readNumber((const UA_Byte*)ns, len, &tmp) != len ||
+           tmp > UA_UINT16_MAX)
             return UA_STATUSCODE_BADDECODINGERROR;
         id->nodeId.namespaceIndex = (UA_UInt16)tmp;
         if(nsMapping)
@@ -333,9 +345,13 @@ parse_qn(UA_QualifiedName *qn, const u8 *pos, const u8 *end,
 
  match_index:
     len = (size_t)(pos - 1 - begin);
-    if(UA_readNumber((const UA_Byte*)begin, len, &tmp) != len)
+    if(UA_readNumber((const UA_Byte*)begin, len, &tmp) != len ||
+       tmp > UA_UINT16_MAX)
         return UA_STATUSCODE_BADDECODINGERROR;
     qn->namespaceIndex = (UA_UInt16)tmp;
+    if(nsMapping)
+        qn->namespaceIndex =
+            UA_NamespaceMapping_remote2Local(nsMapping, qn->namespaceIndex);
     goto match_name;
 
  match_uri:

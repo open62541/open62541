@@ -28,19 +28,18 @@
 #include "thread_wrapper.h"
 
 static UA_Server *server_translate_browse;
-static UA_Boolean *running_translate_browse;
+static UA_atomic(uintptr_t) running_translate_browse;
 static THREAD_HANDLE server_thread_translate_browse;
 
 THREAD_CALLBACK(serverloop_register) {
-    while (*running_translate_browse)
+    while(UA_atomic_load(&running_translate_browse))
         UA_Server_run_iterate(server_translate_browse, true);
     return 0;
 }
 
 static void setup_server(void) {
     // start server
-    running_translate_browse = UA_Boolean_new();
-    *running_translate_browse = true;
+    UA_atomic_store(&running_translate_browse, true);
 
     server_translate_browse = UA_Server_newForUnitTest();
     UA_ServerConfig *server_translate_config = UA_Server_getConfig(server_translate_browse);
@@ -53,10 +52,9 @@ static void setup_server(void) {
 }
 
 static void teardown_server(void) {
-    *running_translate_browse = false;
+    UA_atomic_store(&running_translate_browse, false);
     THREAD_JOIN(server_thread_translate_browse);
     UA_Server_run_shutdown(server_translate_browse);
-    UA_Boolean_delete(running_translate_browse);
     UA_Server_delete(server_translate_browse);
 }
 
@@ -136,6 +134,39 @@ START_TEST(Service_Browse_WithMaxResults) {
         ck_assert_uint_eq(total, sum_total);
     }
 
+    UA_Server_delete(server);
+}
+END_TEST
+
+START_TEST(Service_Browse_ServerPageLimit) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    UA_Server_getConfig(server)->maxReferencesPerNode = 1;
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NS0ID(SERVER);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    UA_BrowseRequest request;
+    UA_BrowseRequest_init(&request);
+    request.nodesToBrowse = &bd;
+    request.nodesToBrowseSize = 1;
+
+    /* Both an unrestricted request and an oversized page respect the cap. */
+    for(UA_UInt32 requested = 0; requested <= 2; requested += 2) {
+        request.requestedMaxReferencesPerNode = requested;
+        UA_BrowseResponse response;
+        UA_BrowseResponse_init(&response);
+        lockServer(server);
+        Service_Browse(server, &server->adminSession, &request, &response);
+        unlockServer(server);
+        ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(response.resultsSize, 1);
+        ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(response.results[0].referencesSize, 1);
+        ck_assert_uint_gt(response.results[0].continuationPoint.length, 0);
+        UA_BrowseResponse_clear(&response);
+    }
     UA_Server_delete(server);
 }
 END_TEST
@@ -707,6 +738,70 @@ START_TEST(View_BrowseRecursive_zeroMaxReferences) {
 }
 END_TEST
 
+START_TEST(View_BrowseWithNode_usesBorrowedNode) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
+
+    UA_BrowseResult result;
+    UA_BrowseResult_init(&result);
+    UA_UInt32 maxReferences = 0;
+    lockServer(server);
+    const UA_Node *node = UA_NODESTORE_GET(server, &bd.nodeId);
+    ck_assert_ptr_nonnull(node);
+    Operation_BrowseWithNode(server, &server->adminSession, node,
+                             &maxReferences, &bd, &result);
+    UA_NODESTORE_RELEASE(server, node);
+    unlockServer(server);
+
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert(result.referencesSize > 0);
+    UA_BrowseResult_clear(&result);
+    UA_Server_delete(server);
+}
+END_TEST
+
+START_TEST(View_TranslateBrowsePathWithNode_usesBorrowedNode) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+
+    UA_RelativePathElement element;
+    UA_RelativePathElement_init(&element);
+    element.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
+    element.targetName = UA_QUALIFIEDNAME(0, "Server");
+
+    UA_BrowsePath path;
+    UA_BrowsePath_init(&path);
+    path.startingNode = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    path.relativePath.elements = &element;
+    path.relativePath.elementsSize = 1;
+
+    lockServer(server);
+    const UA_Node *node = UA_NODESTORE_GET(server, &path.startingNode);
+    ck_assert_ptr_nonnull(node);
+    UA_BrowsePathResult result =
+        translateBrowsePathToNodeIdsWithNode(server, node, &path);
+    UA_NODESTORE_RELEASE(server, node);
+    unlockServer(server);
+
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.targetsSize, 1);
+    const UA_NodeId expected = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    ck_assert(UA_NodeId_equal(&result.targets[0].targetId.nodeId,
+                              &expected));
+    UA_BrowsePathResult_clear(&result);
+    UA_Server_delete(server);
+}
+END_TEST
+
 START_TEST(View_TranslateBrowsePath_unknownStartNode) {
     /* translateBrowsePathToNodeIds with a non-existent start node returns
      * BADNODEIDUNKNOWN. */
@@ -827,7 +922,7 @@ START_TEST(Service_Browse_viewIdUnknown) {
      *     response->responseHeader.serviceResult = UA_STATUSCODE_BADVIEWIDUNKNOWN;
      *     return true;
      *   }
-     * UA_Server_browse calls Operation_Browse directly, not
+     * UA_Server_browse does not call
      * Service_Browse, so this branch is unreachable from the
      * existing public-API tests. The branch is hit when a client
      * sends a BrowseRequest with a non-null viewId. */
@@ -1073,6 +1168,7 @@ static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     tcase_add_test(tc_browse, Service_Browse_ClassMask);
     tcase_add_test(tc_browse, Service_Browse_ReferenceTypes);
     tcase_add_test(tc_browse, Service_Browse_WithMaxResults);
+    tcase_add_test(tc_browse, Service_Browse_ServerPageLimit);
     tcase_add_test(tc_browse, Service_Browse_ReclaimsOldestContinuationPoint);
     tcase_add_test(tc_browse, Service_Browse_Recursive);
     tcase_add_test(tc_browse, Service_Browse_Localization);
@@ -1090,6 +1186,9 @@ static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     tcase_add_test(tc_view_edge, View_BrowseRecursive_emptyStartNode);
     tcase_add_test(tc_view_edge, View_BrowseRecursive_invalidNode);
     tcase_add_test(tc_view_edge, View_BrowseRecursive_zeroMaxReferences);
+    tcase_add_test(tc_view_edge, View_BrowseWithNode_usesBorrowedNode);
+    tcase_add_test(tc_view_edge,
+                   View_TranslateBrowsePathWithNode_usesBorrowedNode);
     tcase_add_test(tc_view_edge, View_TranslateBrowsePath_unknownStartNode);
     tcase_add_test(tc_view_edge, View_TranslateBrowsePath_emptyPath);
     tcase_add_test(tc_view_edge, View_BrowseBothDirections_includesInverse);

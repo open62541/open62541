@@ -12,65 +12,98 @@
  *    Copyright 2018-2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
  *    Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  *    Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/types.h>
 #include <open62541/transport_generated.h>
 
 #include "ua_securechannel.h"
-#include "ua_types_encoding_binary.h"
 
 #define UA_BITMASK_MESSAGETYPE 0x00ffffffu
 #define UA_BITMASK_CHUNKTYPE 0xff000000u
 
 const UA_String UA_SECURITY_POLICY_NONE_URI =
-    {47, (UA_Byte *)"http://opcfoundation.org/UA/SecurityPolicy#None"};
+    UA_STRING_STATIC(UA_SECURITYPOLICY_URI_NONE);
 
 void
 UA_SecureChannel_init(UA_SecureChannel *channel) {
     /* Normal linked lists are initialized by zeroing out */
     memset(channel, 0, sizeof(UA_SecureChannel));
+    channel->transport = UA_SECURECHANNEL_TRANSPORT_UACP;
+    channel->encoding = UA_SECURECHANNEL_ENCODING_BINARY;
     TAILQ_INIT(&channel->chunks);
 }
 
-UA_StatusCode
-UA_SecureChannel_setSecurityPolicy(UA_SecureChannel *channel, UA_SecurityPolicy *sp,
-                                   const UA_ByteString *remoteCertificate) {
+static UA_StatusCode
+setSecurityPolicy(UA_SecureChannel *channel, UA_SecurityPolicy *sp,
+                  const UA_ByteString *remoteCertificate,
+                  UA_MessageSecurityMode securityMode,
+                  UA_Boolean createContext) {
     /* Is a policy already configured? */
     UA_CHECK_ERROR(!channel->securityPolicy, return UA_STATUSCODE_BADINTERNALERROR,
                    sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
                    "Security policy already configured");
 
-    /* Create the context */
-    UA_StatusCode res = sp->newChannelContext(sp, remoteCertificate,
-                                              &channel->channelContext);
-    res |= UA_ByteString_copy(remoteCertificate, &channel->remoteCertificate);
-    UA_CHECK_STATUS_ERROR(res, return res, sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                          "Could not set up the SecureChannel context");
+    /* Build all fallible state locally so a failure leaves the channel
+     * untouched and therefore safely clearable. */
+    void *channelContext = NULL;
+    UA_ByteString certificate = UA_BYTESTRING_NULL;
+    UA_Byte thumbprint[20] = {0};
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(createContext)
+        res = sp->newChannelContext(sp, remoteCertificate, &channelContext);
+    if(res == UA_STATUSCODE_GOOD && remoteCertificate)
+        res = UA_ByteString_copy(remoteCertificate, &certificate);
+    if(res == UA_STATUSCODE_GOOD && certificate.length > 0) {
+        UA_ByteString thumbprintString = {sizeof(thumbprint), thumbprint};
+        res = sp->makeCertThumbprint(sp, &certificate, &thumbprintString);
+    }
+    if(res != UA_STATUSCODE_GOOD) {
+        if(channelContext)
+            sp->deleteChannelContext(sp, channelContext);
+        UA_ByteString_clear(&certificate);
+        UA_LOG_ERROR(sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
+                     "Could not set up the SecureChannel policy");
+        return res;
+    }
 
-    /* Compute the certificate thumbprint */
-    UA_ByteString remoteCertificateThumbprint =
-        {20, channel->remoteCertificateThumbprint};
-    res = sp->makeCertThumbprint(sp, &channel->remoteCertificate,
-                                 &remoteCertificateThumbprint);
-    UA_CHECK_STATUS_ERROR(res, return res, sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                          "Could not create the certificate thumbprint");
-
-    /* Set the SecurityPolicy and cache the URI-derived properties (the policy
+    /* Set the SecurityPolicy and cache its properties (the policy
      * is fixed for the channel's lifetime). */
     channel->securityPolicy = sp;
-    channel->enhancedSecurity = UA_SecurityPolicy_isEnhancedSecurity(sp);
-    channel->legacySequenceNumbers = UA_SecurityPolicy_useLegacySequenceNumbers(sp);
-
-    /* Set a temporary SecurityMode. The client sets the final SecurityMode
-     * right after. The server only after fully decoding the OPN message in the
-     * OpenSecureChannel service. But we need the SecurityMode for decoding. The
-     * OPN message is always signed and encrypted when not #None. */
-    if(sp->policyType == UA_SECURITYPOLICYTYPE_NONE)
-        channel->securityMode = UA_MESSAGESECURITYMODE_NONE;
-    else
-        channel->securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    channel->channelContext = channelContext;
+    channel->remoteCertificate = certificate;
+    memcpy(channel->remoteCertificateThumbprint, thumbprint,
+           sizeof(thumbprint));
+    channel->enhancedSecurity = sp->secureChannelEnhancements;
+    channel->legacySequenceNumbers = sp->legacySequenceNumbers;
+    channel->securityMode = securityMode;
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_SecureChannel_setSecurityPolicy(UA_SecureChannel *channel,
+                                   UA_SecurityPolicy *sp,
+                                   const UA_ByteString *remoteCertificate) {
+    UA_MessageSecurityMode mode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    if(sp->policyType == UA_SECURITYPOLICYTYPE_NONE)
+        mode = UA_MESSAGESECURITYMODE_NONE;
+    return setSecurityPolicy(channel, sp, remoteCertificate, mode, true);
+}
+
+UA_StatusCode
+UA_SecureChannel_setSecurityPolicyWithoutOPN(
+    UA_SecureChannel *channel, UA_SecurityPolicy *sp,
+    const UA_ByteString *remoteCertificate,
+    UA_MessageSecurityMode securityMode) {
+    /* Enhanced SecurityPolicies bind Session signatures to values exchanged in
+     * OPN. A direct transport cannot establish that binding. */
+    if(sp->secureChannelEnhancements)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    UA_Boolean createContext =
+        remoteCertificate && remoteCertificate->length > 0;
+    return setSecurityPolicy(channel, sp, remoteCertificate, securityMode,
+                             createContext);
 }
 
 /* The #None SecurityPolicy must use the NONE SecurityMode. All other
@@ -79,7 +112,7 @@ UA_StatusCode
 UA_SecureChannel_setSecurityMode(UA_SecureChannel *channel,
                                  UA_MessageSecurityMode securityMode) {
     if(securityMode == UA_MESSAGESECURITYMODE_INVALID ||
-       securityMode > UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+       (UA_UInt32)securityMode > UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
         return UA_STATUSCODE_BADSECURITYMODEREJECTED;
     UA_SecurityPolicy *sp = channel->securityPolicy;
     if(!sp)
@@ -124,6 +157,9 @@ UA_SecureChannel_isConnected(UA_SecureChannel *channel) {
 void
 UA_SecureChannel_sendERR(UA_SecureChannel *channel, UA_TcpErrorMessage *error) {
     if(!UA_SecureChannel_isConnected(channel))
+        return;
+    /* HTTP has status codes and service faults, but no UACP ERR frame. */
+    if(channel->transport == UA_SECURECHANNEL_TRANSPORT_HTTP)
         return;
 
     hideErrors(error);
@@ -183,17 +219,23 @@ UA_SecureChannel_deleteBuffered(UA_SecureChannel *channel) {
 void
 UA_SecureChannel_shutdown(UA_SecureChannel *channel,
                           UA_ShutdownReason shutdownReason) {
-    /* No open socket or already closing -> nothing to do */
+    /* No open channel or already closing -> nothing to do */
     if(!UA_SecureChannel_isConnected(channel))
         return;
 
     /* Set the shutdown event for diagnostics */
     channel->shutdownReason = shutdownReason;
+    channel->state = UA_SECURECHANNELSTATE_CLOSING;
+
+    /* Direct transports such as HTTP have no persistent ConnectionManager
+     * connection owned by the SecureChannel. Their transport owner performs
+     * the remaining teardown after the common state transition above. */
+    UA_ConnectionManager *cm = channel->connectionManager;
+    if(!cm || channel->connectionId == 0)
+        return;
 
     /* Trigger the async closing of the connection */
-    UA_ConnectionManager *cm = channel->connectionManager;
     cm->closeConnection(cm, channel->connectionId);
-    channel->state = UA_SECURECHANNELSTATE_CLOSING;
 }
 
 void
@@ -204,7 +246,8 @@ UA_SecureChannel_clear(UA_SecureChannel *channel) {
     /* Delete the channel context for the security policy */
     UA_SecurityPolicy *sp = channel->securityPolicy;
     if(sp) {
-        sp->deleteChannelContext(sp, channel->channelContext);
+        if(channel->channelContext)
+            sp->deleteChannelContext(sp, channel->channelContext);
         channel->securityPolicy = NULL;
         channel->channelContext = NULL;
         channel->enhancedSecurity = false;     /* No policy => not enhanced */
@@ -234,6 +277,7 @@ UA_SecureChannel_clear(UA_SecureChannel *channel) {
     /* Clean up the v1.05.07 SecureChannel elements */
     UA_ByteString_clear(&channel->firstRequestSignature);
     UA_ByteString_clear(&channel->currentIKM);
+    UA_ByteString_clear(&channel->nextIKM);
     UA_ByteString_clear(&channel->channelThumbprint);
 
     /* Clean up endpointUrl and remoteAddress */
@@ -247,6 +291,10 @@ UA_SecureChannel_clear(UA_SecureChannel *channel) {
     UA_NamespaceMapping_delete(channel->namespaceMapping);
     channel->namespaceMapping = NULL;
 
+    /* Clean up the generic per-channel attributes */
+    UA_KeyValueMap_clear(&channel->attributes);
+    channel->maxMessageSizeOverride = 0;
+
     /* Reset the SecureChannel for reuse (in the client) */
     channel->securityMode = UA_MESSAGESECURITYMODE_INVALID;
     channel->shutdownReason = UA_SHUTDOWNREASON_CLOSE;
@@ -257,6 +305,8 @@ UA_SecureChannel_clear(UA_SecureChannel *channel) {
     /* Set the state to closed */
     channel->state = UA_SECURECHANNELSTATE_CLOSED;
     channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+    channel->transport = UA_SECURECHANNEL_TRANSPORT_UACP;
+    channel->encoding = UA_SECURECHANNEL_ENCODING_BINARY;
 }
 
 UA_StatusCode
@@ -326,7 +376,9 @@ UA_SecureChannel_sendOPN(UA_SecureChannel *channel,
     /* Restrict buffer to the available space for the payload */
     UA_Byte *buf_pos = buf.data;
     const UA_Byte *buf_end = &buf.data[buf.length];
-    hideBytesAsym(channel, &buf_pos, &buf_end);
+    res = hideBytesAsym(channel, &buf_pos, &buf_end);
+    UA_CHECK_STATUS(res, cm->freeNetworkBuffer(cm, channel->connectionId, &buf);
+                    return res);
 
     /* Define variables here to pacify some compilers wrt goto */
     size_t securityHeaderLength, pre_sig_length, total_length, encryptedLength;
@@ -481,7 +533,7 @@ sendSymmetricChunk(UA_MessageContext *mc) {
     res = encodeHeadersSym(mc, total_length);
     UA_CHECK_STATUS(res, goto error);
 
-    /* Sign and encrypt the messge */
+    /* Sign and encrypt the message */
     res = signAndEncryptSym(mc, pre_sig_length, total_length);
     UA_CHECK_STATUS(res, goto error);
 
@@ -622,6 +674,9 @@ sendSymmetric(UA_SecureChannel *channel, UA_UInt32 requestId,
 UA_StatusCode
 UA_SecureChannel_sendMSG(UA_SecureChannel *channel, UA_UInt32 requestId,
                          void *payload, const UA_DataType *payloadType) {
+    if(channel && channel->transport == UA_SECURECHANNEL_TRANSPORT_HTTP)
+        return UA_SecureChannel_sendMSGHttp(channel, requestId, payload,
+                                            payloadType);
     return sendSymmetric(channel, requestId, UA_MESSAGETYPE_MSG,
                          payload, payloadType);
 }
@@ -629,6 +684,9 @@ UA_SecureChannel_sendMSG(UA_SecureChannel *channel, UA_UInt32 requestId,
 UA_StatusCode
 UA_SecureChannel_sendCLO(UA_SecureChannel *channel, UA_UInt32 requestId,
                          UA_CloseSecureChannelRequest *req) {
+    /* Direct HTTP service transport has no UACP CLO frame. */
+    if(channel && channel->transport == UA_SECURECHANNEL_TRANSPORT_HTTP)
+        return UA_STATUSCODE_GOOD;
     return sendSymmetric(channel, requestId, UA_MESSAGETYPE_CLO, req,
                          &UA_TYPES[UA_TYPES_CLOSESECURECHANNELREQUEST]);
 }
@@ -746,8 +804,17 @@ unpackPayloadOPN(UA_SecureChannel *channel, UA_Chunk *chunk) {
                                   &UA_TRANSPORT[UA_TRANSPORT_SEQUENCEHEADER], NULL);
     UA_CHECK_STATUS(res, return res);
 
-    /* Set the sequence number for the channel from which to count up */
-    channel->receiveSequenceNumber = sequenceHeader.sequenceNumber;
+    /* Only the initial OPN establishes the receive sequence. Renewals remain
+     * part of the existing channel's monotonically increasing sequence. */
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    if(channel->state == UA_SECURECHANNELSTATE_OPEN) {
+        res = processSequenceNumberSym(channel, sequenceHeader.sequenceNumber);
+        UA_CHECK_STATUS(res, return res);
+    } else
+#endif
+    {
+        channel->receiveSequenceNumber = sequenceHeader.sequenceNumber;
+    }
     chunk->requestId = sequenceHeader.requestId; /* Set the RequestId of the chunk */
 
     /* Use only the payload */
@@ -918,6 +985,20 @@ UA_SecureChannel_loadBuffer(UA_SecureChannel *channel, const UA_ByteString buffe
     return UA_STATUSCODE_GOOD;
 }
 
+/* The effective message-size limit for the message currently being
+ * received: config.localMaxMessageSize (which may be 0 for "unbounded"),
+ * tightened by maxMessageSizeOverride if the application has set one via
+ * UA_Server_setSecureChannelAttribute -- it can only lower the static
+ * ceiling, never raise it. */
+static UA_UInt32
+getEffectiveMaxMessageSize(const UA_SecureChannel *channel) {
+    UA_UInt32 max = channel->config.localMaxMessageSize;
+    if(channel->maxMessageSizeOverride != 0 &&
+       (max == 0 || channel->maxMessageSizeOverride < max))
+        max = channel->maxMessageSizeOverride;
+    return max;
+}
+
 UA_StatusCode
 UA_SecureChannel_getCompleteMessage(UA_SecureChannel *channel,
                                     UA_MessageType *messageType, UA_UInt32 *requestId,
@@ -942,12 +1023,13 @@ UA_SecureChannel_getCompleteMessage(UA_SecureChannel *channel,
             UA_ByteString_clear(&chunk.bytes);
         goto extract_chunk;
 
-    case UA_CHUNKTYPE_INTERMEDIATE:
+    case UA_CHUNKTYPE_INTERMEDIATE: {
         /* Validate the resource limits */
+        UA_UInt32 maxMessageSize = getEffectiveMaxMessageSize(channel);
         if((channel->config.localMaxChunkCount != 0 &&
             channel->chunksCount >= channel->config.localMaxChunkCount) ||
-           (channel->config.localMaxMessageSize != 0 &&
-            channel->chunksLength + chunk.bytes.length > channel->config.localMaxMessageSize)) {
+           (maxMessageSize != 0 &&
+            channel->chunksLength + chunk.bytes.length > maxMessageSize)) {
             if(chunk.copied)
                 UA_ByteString_clear(&chunk.bytes);
             return UA_STATUSCODE_BADTCPMESSAGETOOLARGE;
@@ -965,6 +1047,7 @@ UA_SecureChannel_getCompleteMessage(UA_SecureChannel *channel,
         channel->chunksCount++;
         channel->chunksLength += pchunk->bytes.length;
         goto extract_chunk;
+    }
 
     case UA_CHUNKTYPE_FINAL:
     default:
@@ -974,6 +1057,7 @@ UA_SecureChannel_getCompleteMessage(UA_SecureChannel *channel,
 
     /* Compute the message size */
     size_t messageSize = chunk.bytes.length;
+    size_t messageChunks = 1; /* Include the final chunk */
     UA_Chunk *first = NULL;
     TAILQ_FOREACH(pchunk, &channel->chunks, pointers) {
         if(chunk.requestId != pchunk->requestId)
@@ -985,12 +1069,16 @@ UA_SecureChannel_getCompleteMessage(UA_SecureChannel *channel,
         }
         if(!first)
             first = pchunk;
+        messageChunks++;
         messageSize += pchunk->bytes.length;
     }
 
-    /* Validate the assembled message size */
-    if(channel->config.localMaxMessageSize != 0 &&
-       messageSize > channel->config.localMaxMessageSize) {
+    /* Validate the assembled message limits. The final chunk also counts
+     * towards localMaxChunkCount. */
+    UA_UInt32 maxMessageSize = getEffectiveMaxMessageSize(channel);
+    if((channel->config.localMaxChunkCount != 0 &&
+        messageChunks > channel->config.localMaxChunkCount) ||
+       (maxMessageSize != 0 && messageSize > maxMessageSize)) {
         if(chunk.copied)
             UA_ByteString_clear(&chunk.bytes);
         return UA_STATUSCODE_BADTCPMESSAGETOOLARGE;

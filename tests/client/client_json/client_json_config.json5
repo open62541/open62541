@@ -30,6 +30,11 @@
   requestedSessionTimeout: 1000,
   connectivityCheckInterval: 0,
   tcpReuseAddr: true,
+  webSocketMaxQueueSize: 2000000,
+  httpAllowUnencrypted: true,
+  httpTimeout: 17,
+  httpMaxMsgSize: 123456,
+  httpMaxDecompressedMsgSize: 654321,
 
   endpoint: {
     endpointUrl: "opc.tcp://localhost:4840",
@@ -89,5 +94,9 @@
 
   namespaces: [],
 
+  maxAsyncServiceCalls: 17,
+  asyncServiceCallRule: 3, // UA_RULEHANDLING_ACCEPT
+  certificateEkuRule: 2, // UA_RULEHANDLING_WARN
+  endpointDescriptionRule: 1, // UA_RULEHANDLING_ABORT
   outStandingPublishRequests: 0
 }

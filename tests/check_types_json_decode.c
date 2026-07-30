@@ -1,6 +1,9 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ */
 
 /* JSON decoding tests */
 
@@ -20,6 +23,122 @@ decode(const char *json, void *dst, const UA_DataType *type) {
     return UA_decodeJson(&src, dst, type, NULL);
 }
 
+static void
+appendRepeated(UA_ByteString *dst, const UA_String fragment, size_t count) {
+    for(size_t i = 0; i < count; i++)
+        ck_assert_uint_eq(UA_String_append(dst, fragment), UA_STATUSCODE_GOOD);
+}
+
+static const struct {
+    const char *json;
+    size_t typeIndex;
+} invalidIntegerJson[] = {
+    {"-129", UA_TYPES_SBYTE},
+    {"128", UA_TYPES_SBYTE},
+    {"-1", UA_TYPES_BYTE},
+    {"256", UA_TYPES_BYTE},
+    {"-32769", UA_TYPES_INT16},
+    {"32768", UA_TYPES_INT16},
+    {"-1", UA_TYPES_UINT16},
+    {"65536", UA_TYPES_UINT16},
+    {"-2147483649", UA_TYPES_INT32},
+    {"2147483648", UA_TYPES_INT32},
+    {"-1", UA_TYPES_UINT32},
+    {"4294967296", UA_TYPES_UINT32},
+    {"true", UA_TYPES_SBYTE},
+    {"true", UA_TYPES_BYTE},
+    {"true", UA_TYPES_INT16},
+    {"true", UA_TYPES_UINT16},
+    {"true", UA_TYPES_INT32},
+    {"true", UA_TYPES_UINT32},
+    {"\"12x\"", UA_TYPES_INT64},
+    {"\"12x\"", UA_TYPES_UINT64},
+    {"\"12.5\"", UA_TYPES_INT64},
+    {"\"12.5\"", UA_TYPES_UINT64}
+};
+
+START_TEST(json_decode_integer_rejects_invalid_input) {
+    const UA_DataType *type = &UA_TYPES[invalidIntegerJson[_i].typeIndex];
+    void *dst = UA_new(type);
+    ck_assert_ptr_nonnull(dst);
+    memset(dst, 0xA5, type->memSize);
+    UA_StatusCode res = decode(invalidIntegerJson[_i].json, dst, type);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    const UA_Byte zero[sizeof(UA_UInt64)] = {0};
+    ck_assert_uint_le(type->memSize, sizeof(zero));
+    ck_assert(memcmp(dst, zero, type->memSize) == 0);
+    UA_delete(dst, type);
+} END_TEST
+
+START_TEST(json_decode_integer_string_trailing_whitespace) {
+    UA_Int64 signedValue = 0;
+    UA_StatusCode res = decode("\"-12 \"", &signedValue, &UA_TYPES[UA_TYPES_INT64]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(signedValue, -12);
+    UA_UInt64 unsignedValue = 0;
+    res = decode("\"12 \"", &unsignedValue, &UA_TYPES[UA_TYPES_UINT64]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(unsignedValue, 12);
+} END_TEST
+
+START_TEST(json_decode_enum_compact_and_verbose) {
+    UA_Int32 value = UA_APPLICATIONTYPE_SERVER;
+
+    UA_StatusCode res = decode("1", &value,
+                               &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, UA_APPLICATIONTYPE_CLIENT);
+
+    res = decode("\"Client_1\"", &value,
+                 &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, UA_APPLICATIONTYPE_CLIENT);
+
+    /* Unknown literals are encoded as a numeric string in Verbose mode. */
+    res = decode("\"17\"", &value, &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, 17);
+
+    /* Enumeration names can contain underscores and values can be negative. */
+    res = decode("\"A_Name_-3\"", &value,
+                 &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, -3);
+
+    /* Apply JSON string unescaping before splitting name and value. */
+    res = decode("\"Client\\u005f1\"", &value,
+                 &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, UA_APPLICATIONTYPE_CLIENT);
+} END_TEST
+
+START_TEST(json_decode_enum_rejects_invalid_verbose_values) {
+    const char *invalid[] = {
+        "\"Client\"", "\"_1\"", "\"Client_\"", "\"Client_1x\"",
+        "\"Client_2147483648\"", "null", "{}"
+    };
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        UA_ApplicationType value = UA_APPLICATIONTYPE_SERVER;
+        UA_StatusCode res = decode(invalid[i], &value,
+                                   &UA_TYPES[UA_TYPES_APPLICATIONTYPE]);
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    }
+} END_TEST
+
+START_TEST(json_decode_mixed_compact_and_verbose) {
+    /* SecurityMode is Compact while the nested ApplicationType is Verbose.
+     * Other Structure fields are omitted with their default values. */
+    const char *json =
+        "{\"Server\":{\"ApplicationType\":\"Client_1\"},"
+        "\"SecurityMode\":1}";
+    UA_EndpointDescription value;
+    UA_StatusCode res = decode(json, &value,
+                               &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value.server.applicationType, UA_APPLICATIONTYPE_CLIENT);
+    ck_assert_int_eq(value.securityMode, UA_MESSAGESECURITYMODE_NONE);
+    UA_EndpointDescription_clear(&value);
+} END_TEST
 /* ============================================================
  * 1. Variant_decodeJsonUnwrapExtensionObject
  * ============================================================ */
@@ -99,11 +218,9 @@ START_TEST(json_decode_eo_unknown_type_no_body) {
     UA_ExtensionObject eo;
     UA_ExtensionObject_init(&eo);
     UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
-    if(res == UA_STATUSCODE_GOOD) {
-        ck_assert(eo.encoding == UA_EXTENSIONOBJECT_ENCODED_BYTESTRING ||
-                  eo.encoding == UA_EXTENSIONOBJECT_ENCODED_XML);
-        ck_assert(eo.content.encoded.body.length > 0);
-    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
+    ck_assert(eo.content.encoded.body.length > 0);
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
@@ -132,9 +249,73 @@ START_TEST(json_decode_eo_known_type_no_body_field) {
     UA_ExtensionObject eo;
     UA_ExtensionObject_init(&eo);
     UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
-    if(res == UA_STATUSCODE_GOOD) {
-        ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_DECODED);
-    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_DECODED);
+    ck_assert_ptr_eq(eo.content.decoded.type, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    UA_Argument *argument = (UA_Argument *)eo.content.decoded.data;
+    const UA_String expectedName = UA_STRING_STATIC("arg2");
+    ck_assert(UA_String_equal(&argument->name, &expectedName));
+    ck_assert_uint_eq(argument->valueRank, -1);
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_typeid_in_middle) {
+    const char *json =
+        "{\"Name\":\"middle\",\"UaTypeId\":\"i=296\","
+        "\"DataType\":\"i=1\",\"ValueRank\":-1}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_Argument *argument = (UA_Argument*)eo.content.decoded.data;
+    const UA_String expected = UA_STRING_STATIC("middle");
+    ck_assert(UA_String_equal(&argument->name, &expected));
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_typeid_last) {
+    const char *json =
+        "{\"Name\":\"last\",\"DataType\":\"i=1\","
+        "\"ValueRank\":-1,\"UaTypeId\":\"i=296\"}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_Argument *argument = (UA_Argument*)eo.content.decoded.data;
+    const UA_String expected = UA_STRING_STATIC("last");
+    ck_assert(UA_String_equal(&argument->name, &expected));
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_duplicate_typeid) {
+    const char *json =
+        "{\"UaTypeId\":\"i=296\",\"Name\":\"duplicate\","
+        "\"UaTypeId\":\"i=296\",\"DataType\":\"i=1\","
+        "\"ValueRank\":-1}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_duplicate_unknown_body_field) {
+    const char *json =
+        "{\"UaTypeId\":\"i=99999\",\"Field\":1,\"Field\":2}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_known_type_encoding_without_body) {
+    const char *json =
+        "{\"UaTypeId\":\"i=296\",\"UaEncoding\":1,\"Name\":\"arg2\"}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
@@ -171,6 +352,41 @@ START_TEST(json_decode_eo_bytestring_encoding) {
     if(res == UA_STATUSCODE_GOOD) {
         ck_assert(eo.encoding == UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
     }
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_known_bytestring_stays_encoded) {
+    const char *json =
+        "{\"UaTypeId\":\"i=296\",\"UaEncoding\":1,"
+        "\"UaBody\":\"dGVzdA==\"}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert(UA_NodeId_equal(&eo.content.encoded.typeId,
+                              &UA_TYPES[UA_TYPES_ARGUMENT].typeId));
+    const UA_ByteString expected = UA_BYTESTRING("test");
+    ck_assert(UA_ByteString_equal(&eo.content.encoded.body, &expected));
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(json_decode_eo_unknown_json_roundtrip) {
+    const char *json = "{\"Field\":1,\"UaTypeId\":\"i=99999\"}";
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
+
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    res = UA_encodeJson(&eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
+                        &encoded, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    const char *expected = json;
+    ck_assert_uint_eq(encoded.length, strlen(expected));
+    ck_assert(memcmp(encoded.data, expected, encoded.length) == 0);
+    UA_ByteString_clear(&encoded);
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
@@ -305,11 +521,39 @@ START_TEST(json_decode_variant_null_value) {
     UA_Variant v;
     UA_Variant_init(&v);
     UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
-    /* Allocates memory for the type but leaves it zero-initialized */
-    if(res == UA_STATUSCODE_GOOD) {
-        ck_assert(v.type != NULL);
-    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
     UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(json_decode_variant_nullable_value_omitted) {
+    const char *json = "{\"UaType\":12}";
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(v.type == &UA_TYPES[UA_TYPES_STRING]);
+    ck_assert(v.data != NULL);
+    UA_String *value = (UA_String*)v.data;
+    ck_assert(value->data == NULL);
+    UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(json_decode_variant_rejects_diagnosticinfo) {
+    const char *json = "{\"UaType\":25,\"Value\":{}}";
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(json_decode_datavalue_rejects_nested_datavalue) {
+    const char *json = "{\"UaType\":23,\"Value\":{}}";
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    UA_StatusCode res = decode(json, &value, &UA_TYPES[UA_TYPES_DATAVALUE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_DataValue_clear(&value);
 } END_TEST
 
 /* Variant Int32 array */
@@ -365,6 +609,16 @@ START_TEST(json_decode_variant_dimension_mismatch) {
     UA_Variant_clear(&v);
 } END_TEST
 
+START_TEST(json_decode_variant_zero_dimension) {
+    const char *json =
+        "{\"UaType\":6,\"Value\":[],\"Dimensions\":[2,0]}";
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_Variant_clear(&v);
+} END_TEST
+
 /* Variant with 3D array */
 START_TEST(json_decode_variant_3d_array) {
     const char *json =
@@ -389,22 +643,63 @@ START_TEST(json_decode_variant_array_of_variants) {
     UA_Variant v;
     UA_Variant_init(&v);
     UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
-    /* Array of variants is allowed (scalar variant in variant is not) */
-    if(res == UA_STATUSCODE_GOOD) {
-        ck_assert(v.type == &UA_TYPES[UA_TYPES_VARIANT]);
-        ck_assert_uint_eq(v.arrayLength, 2);
-    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(v.type == &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(v.arrayLength, 2);
     UA_Variant_clear(&v);
 } END_TEST
 
+START_TEST(json_decode_variant_rejects_null_nonnullable_array_element) {
+    const char *json = "{\"UaType\":6,\"Value\":[null]}";
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(json_decode_variant_dimensions_overflow) {
+    const char *json =
+        "{\"UaType\":6,\"Value\":[1],"
+        "\"Dimensions\":[4294967295,4294967295,2]}";
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(json_decode_variant_nesting_limit) {
+    UA_ByteString json = UA_BYTESTRING_NULL;
+    appendRepeated(&json, UA_STRING("{\"UaType\":24,\"Value\":["), 99);
+    ck_assert_uint_eq(UA_String_append(
+        &json, UA_STRING("{\"UaType\":6,\"Value\":1}")), UA_STATUSCODE_GOOD);
+    appendRepeated(&json, UA_STRING("]}"), 99);
+
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_StatusCode res = UA_decodeJson(&json, &value,
+                                      &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&value);
+
+    UA_ByteString_clear(&json);
+    appendRepeated(&json, UA_STRING("{\"UaType\":24,\"Value\":["), 100);
+    ck_assert_uint_eq(UA_String_append(
+        &json, UA_STRING("{\"UaType\":6,\"Value\":1}")), UA_STATUSCODE_GOOD);
+    appendRepeated(&json, UA_STRING("]}"), 100);
+    UA_Variant_init(&value);
+    res = UA_decodeJson(&json, &value, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_Variant_clear(&value);
+    UA_ByteString_clear(&json);
+} END_TEST
+
 /* ============================================================
- * 4. removeFieldFromEncoding – exercised through EO unknown type
- *    (includes quote-stripping logic)
+ * 4. Unknown JSON ExtensionObject preservation
  * ============================================================ */
 
-/* EO unknown type with UaTypeId before UaEncoding – exercises
- * removeFieldFromEncoding with encIndex > typeIdIndex */
-START_TEST(json_decode_eo_remove_field_enc_after_typeid) {
+START_TEST(json_decode_eo_preserve_encoding_after_typeid) {
     const char *json =
         "{\"UaTypeId\":\"i=99999\","
         "\"UaEncoding\":0,"
@@ -412,13 +707,15 @@ START_TEST(json_decode_eo_remove_field_enc_after_typeid) {
     UA_ExtensionObject eo;
     UA_ExtensionObject_init(&eo);
     UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
-    /* removeFieldFromEncoding removes UaEncoding (after) then UaTypeId (before) */
-    (void)res;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
+    ck_assert_uint_eq(eo.content.encoded.body.length, strlen(json));
+    ck_assert(memcmp(eo.content.encoded.body.data, json, strlen(json)) == 0);
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
 /* EO unknown type with UaEncoding before UaTypeId */
-START_TEST(json_decode_eo_remove_field_enc_before_typeid) {
+START_TEST(json_decode_eo_preserve_encoding_before_typeid) {
     const char *json =
         "{\"UaEncoding\":0,"
         "\"UaTypeId\":\"i=99999\","
@@ -426,34 +723,35 @@ START_TEST(json_decode_eo_remove_field_enc_before_typeid) {
     UA_ExtensionObject eo;
     UA_ExtensionObject_init(&eo);
     UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
-    (void)res;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
+    ck_assert_uint_eq(eo.content.encoded.body.length, strlen(json));
+    ck_assert(memcmp(eo.content.encoded.body.data, json, strlen(json)) == 0);
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
-/* EO unknown type with only UaTypeId (no UaEncoding) – single-field removal */
-START_TEST(json_decode_eo_remove_only_typeid) {
+START_TEST(json_decode_eo_preserve_only_typeid) {
     const char *json =
         "{\"UaTypeId\":\"i=99999\","
         "\"Data\":42}";
     UA_ExtensionObject eo;
     UA_ExtensionObject_init(&eo);
     UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
-    if(res == UA_STATUSCODE_GOOD) {
-        /* Body should not contain UaTypeId */
-        ck_assert(eo.content.encoded.body.length > 0);
-    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
+    ck_assert_uint_eq(eo.content.encoded.body.length, strlen(json));
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
-/* EO unknown type where UaTypeId is the first field (no previous element) -
- * exercises the else branch in removeFieldFromEncoding */
-START_TEST(json_decode_eo_remove_first_field) {
+START_TEST(json_decode_eo_preserve_first_typeid) {
     const char *json =
         "{\"UaTypeId\":\"i=88888\",\"A\":1,\"B\":2}";
     UA_ExtensionObject eo;
     UA_ExtensionObject_init(&eo);
     UA_StatusCode res = decode(json, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
-    (void)res;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_JSON);
+    ck_assert_uint_eq(eo.content.encoded.body.length, strlen(json));
     UA_ExtensionObject_clear(&eo);
 } END_TEST
 
@@ -532,6 +830,20 @@ START_TEST(json_decode_variant_eo_empty_array) {
  * 6. decodeJsonStructure – bad encoding errors
  * ============================================================ */
 
+START_TEST(json_decode_structure_null_array) {
+    UA_FindServersRequest request;
+    UA_FindServersRequest_init(&request);
+    UA_StatusCode res =
+        decode("{\"LocaleIds\":null,\"ServerUris\":null}", &request,
+               &UA_TYPES[UA_TYPES_FINDSERVERSREQUEST]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(request.localeIdsSize, 0);
+    ck_assert_ptr_null(request.localeIds);
+    ck_assert_uint_eq(request.serverUrisSize, 0);
+    ck_assert_ptr_null(request.serverUris);
+    UA_FindServersRequest_clear(&request);
+} END_TEST
+
 /* Structure with missing required field name – exercises decodeFields error */
 START_TEST(json_decode_structure_bad_field) {
     /* ReadRequest expects specific fields; giving garbage */
@@ -546,28 +858,29 @@ START_TEST(json_decode_structure_bad_field) {
 
 /* Deeply nested structure to test depth limit */
 START_TEST(json_decode_structure_deep_nesting) {
-    /* DiagnosticInfo with deeply nested InnerDiagnosticInfo */
-    /* Build a deeply nested JSON string */
-    char buf[4096];
-    int pos = 0;
-    int depth = 50;
-    for(int i = 0; i < depth; i++) {
-        if((size_t)pos >= sizeof(buf)) break;
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
-                        "{\"SymbolicId\":%d,\"InnerDiagnosticInfo\":", i);
-    }
-    if((size_t)pos < sizeof(buf))
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "null");
-    for(int i = 0; i < depth; i++) {
-        if((size_t)pos >= sizeof(buf)) break;
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "}");
-    }
+    UA_ByteString json = UA_BYTESTRING_NULL;
+    appendRepeated(&json, UA_STRING("{\"InnerDiagnosticInfo\":"), 99);
+    ck_assert_uint_eq(UA_String_append(&json, UA_STRING("{}")),
+                      UA_STATUSCODE_GOOD);
+    appendRepeated(&json, UA_STRING("}"), 99);
+
     UA_DiagnosticInfo di;
     UA_DiagnosticInfo_init(&di);
-    UA_StatusCode res = decode(buf, &di, &UA_TYPES[UA_TYPES_DIAGNOSTICINFO]);
-    /* Should hit depth limit and return error */
-    (void)res;
+    UA_StatusCode res = UA_decodeJson(&json, &di,
+                                      &UA_TYPES[UA_TYPES_DIAGNOSTICINFO], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_DiagnosticInfo_clear(&di);
+
+    UA_ByteString_clear(&json);
+    appendRepeated(&json, UA_STRING("{\"InnerDiagnosticInfo\":"), 100);
+    ck_assert_uint_eq(UA_String_append(&json, UA_STRING("{}")),
+                      UA_STATUSCODE_GOOD);
+    appendRepeated(&json, UA_STRING("}"), 100);
+    UA_DiagnosticInfo_init(&di);
+    res = UA_decodeJson(&json, &di, &UA_TYPES[UA_TYPES_DIAGNOSTICINFO], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_DiagnosticInfo_clear(&di);
+    UA_ByteString_clear(&json);
 } END_TEST
 
 /* ============================================================
@@ -620,6 +933,27 @@ START_TEST(json_decode_large_object_tokenizer_realloc) {
     UA_StatusCode res = decode(buf, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
     /* Should succeed; the tokenizer had to realloc */
     (void)res;
+    UA_ExtensionObject_clear(&eo);
+    free(buf);
+} END_TEST
+
+START_TEST(json_decode_rejects_too_many_extensionobject_fields) {
+    size_t bufsize = 32768;
+    char *buf = (char*)malloc(bufsize);
+    ck_assert(buf != NULL);
+    int pos = snprintf(buf, bufsize, "{\"UaTypeId\":\"i=99999\"");
+    for(size_t i = 0; i < UA_DATATYPE_MEMBERS_MAX + 3; i++) {
+        ck_assert((size_t)pos < bufsize);
+        pos += snprintf(buf + pos, bufsize - (size_t)pos,
+                        ",\"field%zu\":0", i);
+    }
+    ck_assert((size_t)pos < bufsize);
+    snprintf(buf + pos, bufsize - (size_t)pos, "}");
+
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_init(&eo);
+    UA_StatusCode res = decode(buf, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
     UA_ExtensionObject_clear(&eo);
     free(buf);
 } END_TEST
@@ -840,6 +1174,27 @@ START_TEST(json_decode_datetime_not_string) {
     ck_assert(res != UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(json_decode_datetime_bounds_and_validation) {
+    UA_DateTime value = 42;
+    UA_StatusCode res = decode("\"0001-01-01T00:00:00Z\"", &value,
+                               &UA_TYPES[UA_TYPES_DATETIME]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, 0);
+
+    const char *invalid[] = {
+        "\"2024-02-30T00:00:00Z\"",
+        "\"2024-01-01X00:00:00Z\"",
+        "\"2024-01-01T24:00:00Z\"",
+        "\"2024-01-01T00:00:00.Z\"",
+        "\"2024-1\""
+    };
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        value = 0;
+        res = decode(invalid[i], &value, &UA_TYPES[UA_TYPES_DATETIME]);
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    }
+} END_TEST
+
 /* ============================================================
  * Extra: DataValue, DiagnosticInfo, round-trip, malformed JSON
  * ============================================================ */
@@ -881,6 +1236,61 @@ START_TEST(json_decode_invalid_json) {
     UA_StatusCode res = decode(json, &v, &UA_TYPES[UA_TYPES_VARIANT]);
     ck_assert(res != UA_STATUSCODE_GOOD);
     UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(json_decode_initializes_destination_on_tokenizer_error) {
+    UA_String value;
+    memset(&value, 0xa5, sizeof(value));
+    UA_StatusCode res = decode("[", &value, &UA_TYPES[UA_TYPES_STRING]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_uint_eq(value.length, 0);
+    ck_assert(value.data == NULL);
+} END_TEST
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static void *
+failJsonMalloc(size_t size) {
+    return NULL;
+}
+
+/* A failed decoder can leave tokens unread. The trailing-token check must
+ * preserve its allocation error, in both complete and boundary decoding. */
+START_TEST(json_decode_preserves_allocation_error) {
+    UA_ByteString input = UA_STRING("\"value\"");
+    UA_String value;
+    UA_DecodeJsonOptions options;
+    memset(&options, 0, sizeof(options));
+    size_t decodedLength = 0;
+    options.decodedLength = &decodedLength;
+    void *(*savedMalloc)(size_t) = UA_mallocSingleton;
+    UA_mallocSingleton = failJsonMalloc;
+    UA_StatusCode res = UA_decodeJson(&input, &value, &UA_TYPES[UA_TYPES_STRING],
+                                      _i == 0 ? NULL : &options);
+    UA_mallocSingleton = savedMalloc;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(value.length, 0);
+    ck_assert_ptr_null(value.data);
+    UA_String_clear(&value);
+} END_TEST
+#endif
+
+START_TEST(json_decode_reports_boundary_with_trailing_input) {
+    const char *json = "42 trailing";
+    UA_ByteString src = UA_BYTESTRING((char*)(uintptr_t)json);
+    UA_Int32 value = 0;
+    size_t decodedLength = 0;
+    UA_DecodeJsonOptions options;
+    memset(&options, 0, sizeof(options));
+    options.decodedLength = &decodedLength;
+    UA_StatusCode res = UA_decodeJson(&src, &value, &UA_TYPES[UA_TYPES_INT32],
+                                      &options);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(value, 42);
+    ck_assert_uint_eq(decodedLength, 2);
+
+    value = 0;
+    res = UA_decodeJson(&src, &value, &UA_TYPES[UA_TYPES_INT32], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
 } END_TEST
 
 /* Truncated JSON */
@@ -951,11 +1361,37 @@ START_TEST(json_decode_statuscode) {
     }
 } END_TEST
 
+/* QualifiedName null */
+START_TEST(json_decode_qualifiedname_null) {
+    UA_QualifiedName val;
+    UA_QualifiedName_init(&val);
+
+    UA_ByteString encode;
+    UA_ByteString_init(&encode);
+    UA_encodeJson(&val, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], &encode, NULL);
+
+    UA_QualifiedName decoded;
+    UA_QualifiedName_init(&decoded);
+    UA_StatusCode res = UA_decodeJson(&encode, &decoded, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], NULL);
+
+    ck_assert_uint_eq(UA_STATUSCODE_GOOD, res);
+    UA_ByteString_clear(&encode);
+} END_TEST
+
 /* ============================================================
  * Suite setup
  * ============================================================ */
 int main(void) {
     Suite *s = suite_create("JSON Decode Ext");
+
+    TCase *tc_modes = tcase_create("CompactAndVerbose");
+    tcase_add_loop_test(tc_modes, json_decode_integer_rejects_invalid_input, 0,
+                        (int)(sizeof(invalidIntegerJson) / sizeof(invalidIntegerJson[0])));
+    tcase_add_test(tc_modes, json_decode_integer_string_trailing_whitespace);
+    tcase_add_test(tc_modes, json_decode_enum_compact_and_verbose);
+    tcase_add_test(tc_modes, json_decode_enum_rejects_invalid_verbose_values);
+    tcase_add_test(tc_modes, json_decode_mixed_compact_and_verbose);
+    suite_add_tcase(s, tc_modes);
 
     TCase *tc_variant_eo = tcase_create("VariantEO");
     tcase_add_test(tc_variant_eo, json_decode_variant_unwrap_eo_known_type);
@@ -968,9 +1404,16 @@ int main(void) {
     tcase_add_test(tc_eo, json_decode_eo_unknown_type_no_body);
     tcase_add_test(tc_eo, json_decode_eo_known_type_with_body);
     tcase_add_test(tc_eo, json_decode_eo_known_type_no_body_field);
+    tcase_add_test(tc_eo, json_decode_eo_typeid_in_middle);
+    tcase_add_test(tc_eo, json_decode_eo_typeid_last);
+    tcase_add_test(tc_eo, json_decode_eo_duplicate_typeid);
+    tcase_add_test(tc_eo, json_decode_eo_duplicate_unknown_body_field);
+    tcase_add_test(tc_eo, json_decode_eo_known_type_encoding_without_body);
     tcase_add_test(tc_eo, json_decode_eo_empty_object);
     tcase_add_test(tc_eo, json_decode_eo_null);
     tcase_add_test(tc_eo, json_decode_eo_bytestring_encoding);
+    tcase_add_test(tc_eo, json_decode_eo_known_bytestring_stays_encoded);
+    tcase_add_test(tc_eo, json_decode_eo_unknown_json_roundtrip);
     tcase_add_test(tc_eo, json_decode_eo_xml_encoding);
     tcase_add_test(tc_eo, json_decode_eo_invalid_encoding);
     tcase_add_test(tc_eo, json_decode_eo_missing_typeid);
@@ -986,20 +1429,28 @@ int main(void) {
     tcase_add_test(tc_variant, json_decode_variant_scalar_with_dimensions);
     tcase_add_test(tc_variant, json_decode_variant_containing_variant);
     tcase_add_test(tc_variant, json_decode_variant_null_value);
+    tcase_add_test(tc_variant, json_decode_variant_nullable_value_omitted);
+    tcase_add_test(tc_variant, json_decode_variant_rejects_diagnosticinfo);
+    tcase_add_test(tc_variant, json_decode_datavalue_rejects_nested_datavalue);
     tcase_add_test(tc_variant, json_decode_variant_int_array);
     tcase_add_test(tc_variant, json_decode_variant_2d_array);
     tcase_add_test(tc_variant, json_decode_variant_1d_dimension);
     tcase_add_test(tc_variant, json_decode_variant_dimension_mismatch);
+    tcase_add_test(tc_variant, json_decode_variant_zero_dimension);
     tcase_add_test(tc_variant, json_decode_variant_3d_array);
     tcase_add_test(tc_variant, json_decode_variant_array_of_variants);
+    tcase_add_test(tc_variant,
+                   json_decode_variant_rejects_null_nonnullable_array_element);
+    tcase_add_test(tc_variant, json_decode_variant_dimensions_overflow);
+    tcase_add_test(tc_variant, json_decode_variant_nesting_limit);
     suite_add_tcase(s, tc_variant);
 
-    TCase *tc_remove = tcase_create("RemoveField");
-    tcase_add_test(tc_remove, json_decode_eo_remove_field_enc_after_typeid);
-    tcase_add_test(tc_remove, json_decode_eo_remove_field_enc_before_typeid);
-    tcase_add_test(tc_remove, json_decode_eo_remove_only_typeid);
-    tcase_add_test(tc_remove, json_decode_eo_remove_first_field);
-    suite_add_tcase(s, tc_remove);
+    TCase *tc_preserve = tcase_create("PreserveUnknownExtensionObject");
+    tcase_add_test(tc_preserve, json_decode_eo_preserve_encoding_after_typeid);
+    tcase_add_test(tc_preserve, json_decode_eo_preserve_encoding_before_typeid);
+    tcase_add_test(tc_preserve, json_decode_eo_preserve_only_typeid);
+    tcase_add_test(tc_preserve, json_decode_eo_preserve_first_typeid);
+    suite_add_tcase(s, tc_preserve);
 
     TCase *tc_unwrap = tcase_create("ArrayUnwrap");
     tcase_add_test(tc_unwrap, json_decode_variant_eo_array_unwrap);
@@ -1009,6 +1460,7 @@ int main(void) {
     suite_add_tcase(s, tc_unwrap);
 
     TCase *tc_struct = tcase_create("Structure");
+    tcase_add_test(tc_struct, json_decode_structure_null_array);
     tcase_add_test(tc_struct, json_decode_structure_bad_field);
     tcase_add_test(tc_struct, json_decode_structure_deep_nesting);
     suite_add_tcase(s, tc_struct);
@@ -1016,6 +1468,8 @@ int main(void) {
     TCase *tc_tokenize = tcase_create("Tokenize");
     tcase_add_test(tc_tokenize, json_decode_large_json_tokenizer_realloc);
     tcase_add_test(tc_tokenize, json_decode_large_object_tokenizer_realloc);
+    tcase_add_test(tc_tokenize,
+                   json_decode_rejects_too_many_extensionobject_fields);
     suite_add_tcase(s, tc_tokenize);
 
     TCase *tc_string = tcase_create("StringDecode");
@@ -1047,18 +1501,27 @@ int main(void) {
     tcase_add_test(tc_datetime, json_decode_datetime_negative_year);
     tcase_add_test(tc_datetime, json_decode_datetime_plus_year);
     tcase_add_test(tc_datetime, json_decode_datetime_not_string);
+    tcase_add_test(tc_datetime, json_decode_datetime_bounds_and_validation);
     suite_add_tcase(s, tc_datetime);
 
     TCase *tc_extra = tcase_create("Extra");
     tcase_add_test(tc_extra, json_decode_datavalue_with_timestamps);
     tcase_add_test(tc_extra, json_decode_datavalue_null);
     tcase_add_test(tc_extra, json_decode_invalid_json);
+    tcase_add_test(tc_extra,
+                   json_decode_initializes_destination_on_tokenizer_error);
+    tcase_add_test(tc_extra,
+                   json_decode_reports_boundary_with_trailing_input);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_loop_test(tc_extra, json_decode_preserves_allocation_error, 0, 2);
+#endif
     tcase_add_test(tc_extra, json_decode_truncated_json);
     tcase_add_test(tc_extra, json_decode_null_arguments);
     tcase_add_test(tc_extra, json_decode_roundtrip_int32);
     tcase_add_test(tc_extra, json_decode_diagnosticinfo);
     tcase_add_test(tc_extra, json_decode_diagnosticinfo_null);
     tcase_add_test(tc_extra, json_decode_statuscode);
+    tcase_add_test(tc_extra, json_decode_qualifiedname_null);
     suite_add_tcase(s, tc_extra);
 
     SRunner *sr = srunner_create(s);

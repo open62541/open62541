@@ -17,9 +17,11 @@
 
 #if defined(UA_ENABLE_JSON_ENCODING)
 
-#include "ua_types_encoding_json.h"
+#include "ua_types_encoding.h"
+#include "util/ua_util_internal.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 
 #include "../deps/utf8.h"
@@ -43,27 +45,53 @@ encodeJsonStructureContent(CtxJson *ctx, const void *src,
                            const UA_DataType *type);
 
 static status
+encodeJsonUnionContent(CtxJson *ctx, const void *src,
+                       const UA_DataType *type);
+
+static status
+writeJsonStringContent(CtxJson *ctx, const UA_String *src);
+
+static status
 decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type);
+
+static status
+decodeJsonStructureExtensionObject(ParseCtx *ctx, void *dst,
+                                   const UA_DataType *type);
+
+static status
+decodeJsonUnionExtensionObject(ParseCtx *ctx, void *dst,
+                               const UA_DataType *type);
 
 #define ENCODE_JSON(TYPE) static status \
     TYPE##_encodeJson(CtxJson *ctx, const void *p, const UA_DataType *type)
 
 static status UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
 writeChar(CtxJson *ctx, char c) {
+    if(ctx->calcOnly) {
+        if((uintptr_t)ctx->pos >= (uintptr_t)ctx->end)
+            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        ctx->pos = (UA_Byte*)((uintptr_t)ctx->pos + 1u);
+        return UA_STATUSCODE_GOOD;
+    }
     if(ctx->pos >= ctx->end)
         return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
-    if(!ctx->calcOnly)
-        *ctx->pos = (UA_Byte)c;
-    ctx->pos++;
+    *ctx->pos++ = (UA_Byte)c;
     return UA_STATUSCODE_GOOD;
 }
 
 static status UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
 writeChars(CtxJson *ctx, const char *c, size_t len) {
-    if(ctx->pos + len > ctx->end)
+    if(ctx->calcOnly) {
+        uintptr_t pos = (uintptr_t)ctx->pos;
+        uintptr_t end = (uintptr_t)ctx->end;
+        if(len > end - pos)
+            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        ctx->pos = (UA_Byte*)(pos + len);
+        return UA_STATUSCODE_GOOD;
+    }
+    if(len > (size_t)(ctx->end - ctx->pos))
         return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
-    if(!ctx->calcOnly)
-        memcpy(ctx->pos, c, len);
+    memcpy(ctx->pos, c, len);
     ctx->pos += len;
     return UA_STATUSCODE_GOOD;
 }
@@ -98,7 +126,7 @@ writeJsonBeforeElement(CtxJson *ctx, UA_Boolean distinct) {
 
 WRITE_JSON_ELEMENT(ObjStart) {
     /* Increase depth, save: before first key-value no comma needed. */
-    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION - 1)
+    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION)
         return UA_STATUSCODE_BADENCODINGERROR;
     ctx->depth++;
     ctx->commaNeeded[ctx->depth] = false;
@@ -124,7 +152,7 @@ WRITE_JSON_ELEMENT(ObjEnd) {
 
 WRITE_JSON_ELEMENT(ArrStart) {
     /* Increase depth, save: before first array entry no comma needed. */
-    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION - 1)
+    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION)
         return UA_STATUSCODE_BADENCODINGERROR;
     ctx->depth++;
     ctx->commaNeeded[ctx->depth] = false;
@@ -188,6 +216,10 @@ static const char* UA_JSONKEY_ENCODING = "UaEncoding";
 static const char* UA_JSONKEY_TYPEID = "UaTypeId";
 static const char* UA_JSONKEY_BODY = "UaBody";
 
+/* Structures and Unions */
+static const char* UA_JSONKEY_ENCODINGMASK = "EncodingMask";
+static const char* UA_JSONKEY_SWITCHFIELD = "SwitchField";
+
 /* StatusCode */
 static const char* UA_JSONKEY_CODE = "Code";
 static const char* UA_JSONKEY_SYMBOL = "Symbol";
@@ -217,14 +249,23 @@ writeJsonKey(CtxJson *ctx, const char* key) {
     return ret;
 }
 
+static UA_Boolean
+isJsonNullable(const UA_DataType *type) {
+    return (type->typeKind >= UA_DATATYPEKIND_STRING &&
+            type->typeKind <= UA_DATATYPEKIND_DIAGNOSTICINFO &&
+            type->typeKind != UA_DATATYPEKIND_STATUSCODE);
+}
+
 static bool
-isNull(const void *p, const UA_DataType *type) {
-    if(UA_DataType_isNumeric(type) ||
-       type->typeKind == UA_DATATYPEKIND_BOOLEAN)
-        return false;
+isJsonDefaultValue(const void *p, const UA_DataType *type) {
     UA_STACKARRAY(char, buf, type->memSize);
     memset(buf, 0, type->memSize);
     return UA_equal(buf, p, type);
+}
+
+static bool
+isNull(const void *p, const UA_DataType *type) {
+    return isJsonNullable(type) && isJsonDefaultValue(p, type);
 }
 
 ENCODE_JSON(Boolean) {
@@ -310,6 +351,29 @@ ENCODE_JSON(Int32) {
     return UA_STATUSCODE_GOOD;
 }
 
+ENCODE_JSON(Enum) {
+    if(ctx->useCompactEncoding)
+        return Int32_encodeJson(ctx, p, type);
+
+    status ret = writeJsonQuote(ctx);
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    const UA_Int32 value = *(const UA_Int32*)p;
+    for(size_t i = 0; i < type->membersSize; i++) {
+        const UA_DataTypeMember *member = &type->members[i];
+        if((UA_Int32)(intptr_t)member->memberType != value ||
+           !member->memberName)
+            continue;
+
+        UA_String name = UA_STRING((char*)(uintptr_t)member->memberName);
+        ret |= writeJsonStringContent(ctx, &name);
+        ret |= writeChar(ctx, '_');
+        break;
+    }
+#endif
+    ret |= Int32_encodeJson(ctx, p, type);
+    return ret | writeJsonQuote(ctx);
+}
+
 ENCODE_JSON(UInt64) {
     const UA_UInt64 *src = (const UA_UInt64*)p;
     char buf[23];
@@ -350,7 +414,9 @@ ENCODE_JSON(Float) {
         return writeChars(ctx, "\"Infinity\"", 10);
     if(*src == -INFINITY)
         return writeChars(ctx, "\"-Infinity\"", 11);
-    len = dtoa((UA_Double)*src, buffer);
+    if(*src == 0.0f && signbit(*src))
+        return writeChars(ctx, "-0.0", 4);
+    len = ftoa(*src, buffer);
     if(ctx->pos + len > ctx->end)
         return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
     if(!ctx->calcOnly)
@@ -365,10 +431,12 @@ ENCODE_JSON(Double) {
     size_t len;
     if(*src != *src)
         return writeChars(ctx, "\"NaN\"", 5);
-    if(*src == INFINITY)
+    if(*src == (UA_Double)INFINITY)
         return writeChars(ctx, "\"Infinity\"", 10);
-    if(*src == -INFINITY)
+    if(*src == -(UA_Double)INFINITY)
         return writeChars(ctx, "\"-Infinity\"", 11);
+    if(*src == 0.0 && signbit(*src))
+        return writeChars(ctx, "-0.0", 4);
     len = dtoa(*src, buffer);
     if(ctx->pos + len > ctx->end)
         return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
@@ -405,20 +473,9 @@ encodeJsonArray(CtxJson *ctx, const void *ptr, size_t length,
 static const char hexmap[16] =
     {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
 
-ENCODE_JSON(String) {
-    const UA_String *src = (const UA_String*)p;
-    if(!src->data)
-        return writeChars(ctx, "null", 4);
-
+static status
+writeJsonStringContent(CtxJson *ctx, const UA_String *src) {
     status ret = UA_STATUSCODE_GOOD;
-    if(src->length == 0) {
-        ret |= writeJsonQuote(ctx);
-        ret |= writeJsonQuote(ctx);
-        return ret;
-    }
-
-    ret |= writeJsonQuote(ctx);
-
     const unsigned char *end = src->data + src->length;
     for(const unsigned char *pos = src->data; pos < end; pos++) {
         /* Skip to the first character that needs escaping */
@@ -478,6 +535,16 @@ ENCODE_JSON(String) {
         ctx->pos += escape_len;
     }
 
+    return ret;
+}
+
+ENCODE_JSON(String) {
+    const UA_String *src = (const UA_String*)p;
+    if(!src->data)
+        return writeChars(ctx, "null", 4);
+
+    status ret = writeJsonQuote(ctx);
+    ret |= writeJsonStringContent(ctx, src);
     return ret | writeJsonQuote(ctx);
 }
 
@@ -529,6 +596,15 @@ ENCODE_JSON(Guid) {
 
 ENCODE_JSON(DateTime) {
     const UA_DateTime *src = (const UA_DateTime*)p;
+    if(*src == 0)
+        return writeChars(ctx, "\"0001-01-01T00:00:00Z\"", 22);
+
+    UA_DateTimeStruct date = UA_DateTime_toStruct(*src);
+    if(date.year < 1)
+        return writeChars(ctx, "\"0001-01-01T00:00:00Z\"", 22);
+    if(date.year > 9999)
+        return writeChars(ctx, "\"9999-12-31T23:59:59.9999999Z\"", 30);
+
     UA_Byte buffer[40];
     UA_String str = {40, buffer};
     encodeDateTime(*src, &str);
@@ -559,10 +635,14 @@ ENCODE_JSON(ExpandedNodeId) {
 ENCODE_JSON(LocalizedText) {
     const UA_LocalizedText *src = (const UA_LocalizedText*)p;
     status ret = writeJsonObjStart(ctx);
-    ret |= writeJsonKey(ctx, UA_JSONKEY_LOCALE);
-    ret |= String_encodeJson(ctx, &src->locale, NULL);
-    ret |= writeJsonKey(ctx, UA_JSONKEY_TEXT);
-    ret |= String_encodeJson(ctx, &src->text, NULL);
+    if(src->locale.length > 0) {
+        ret |= writeJsonKey(ctx, UA_JSONKEY_LOCALE);
+        ret |= String_encodeJson(ctx, &src->locale, NULL);
+    }
+    if(src->text.length > 0) {
+        ret |= writeJsonKey(ctx, UA_JSONKEY_TEXT);
+        ret |= String_encodeJson(ctx, &src->text, NULL);
+    }
     return ret | writeJsonObjEnd(ctx);
 }
 
@@ -580,14 +660,17 @@ ENCODE_JSON(QualifiedName) {
 
 ENCODE_JSON(StatusCode) {
     const UA_StatusCode *src = (const UA_StatusCode*)p;
-    const char *codename = UA_StatusCode_name(*src);
-    UA_String statusDescription = UA_STRING((char*)(uintptr_t)codename);
     status ret = UA_STATUSCODE_GOOD;
     ret |= writeJsonObjStart(ctx);
     if(*src > UA_STATUSCODE_GOOD) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_CODE);
         ret |= UInt32_encodeJson(ctx, src, NULL);
-        if(codename) {
+        const char *codename = NULL;
+        if(!ctx->useCompactEncoding)
+            codename = UA_StatusCode_name(*src);
+        if(codename && codename[0] != '\0') {
+            UA_String statusDescription =
+                UA_STRING((char*)(uintptr_t)codename);
             ret |= writeJsonKey(ctx, UA_JSONKEY_SYMBOL);
             ret |= String_encodeJson(ctx, &statusDescription, NULL);
         }
@@ -599,7 +682,17 @@ ENCODE_JSON(StatusCode) {
 ENCODE_JSON(ExtensionObject) {
     const UA_ExtensionObject *src = (const UA_ExtensionObject*)p;
     if(src->encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
-        return writeChars(ctx, "null", 4);
+        return writeChars(ctx, "{}", 2);
+
+    /* Unknown JSON datatypes retain their complete wire representation. */
+    if(src->encoding == UA_EXTENSIONOBJECT_ENCODED_JSON) {
+        if(src->content.encoded.body.length < 2 ||
+           src->content.encoded.body.data[0] != '{' ||
+           src->content.encoded.body.data[src->content.encoded.body.length - 1] != '}')
+            return UA_STATUSCODE_BADENCODINGERROR;
+        return writeChars(ctx, (const char*)src->content.encoded.body.data,
+                          src->content.encoded.body.length);
+    }
 
     /* Must have a type set if data is decoded */
     if(src->encoding != UA_EXTENSIONOBJECT_ENCODED_BYTESTRING &&
@@ -628,15 +721,17 @@ ENCODE_JSON(ExtensionObject) {
             ret |= writeChar(ctx, '2');
         }
         ret |= writeJsonKey(ctx, UA_JSONKEY_BODY);
-        ret |= String_encodeJson(ctx, &src->content.encoded.body, NULL);
+        ret |= ByteString_encodeJson(ctx, &src->content.encoded.body, NULL);
         return ret | writeJsonObjEnd(ctx);
     }
 
     const UA_DataType *t = src->content.decoded.type;
-    if(t->typeKind == UA_DATATYPEKIND_STRUCTURE) {
-        /* Write structures in-situ.
-         * TODO: Structures with optional fields and unions */
+    if(t->typeKind == UA_DATATYPEKIND_STRUCTURE ||
+       t->typeKind == UA_DATATYPEKIND_OPTSTRUCT) {
+        /* Write structures in-situ. */
         ret |= encodeJsonStructureContent(ctx, src->content.decoded.data, t);
+    } else if(t->typeKind == UA_DATATYPEKIND_UNION) {
+        ret |= encodeJsonUnionContent(ctx, src->content.decoded.data, t);
     } else {
         /* NON-STANDARD: The standard 1.05 doesn't let us print non-structure
          * types in ExtensionObjects (e.g. enums). Print them in the body. */
@@ -704,40 +799,84 @@ encodeArrayJsonWrapExtensionObject(CtxJson *ctx, const void *data,
     return ret | writeJsonArrEnd(ctx, type);
 }
 
+static UA_Boolean
+variantDimensionsValid(size_t arrayLength, size_t dimensionsSize,
+                       const UA_UInt32 *dimensions) {
+    if(dimensionsSize == 0 || !dimensions)
+        return false;
+
+    size_t total = 1;
+    for(size_t i = 0; i < dimensionsSize; i++) {
+        UA_UInt32 dimension = dimensions[i];
+        if(dimension == 0 || total > SIZE_MAX / dimension)
+            return false;
+        total *= dimension;
+    }
+    return total == arrayLength;
+}
+
 static UA_StatusCode
-encodeVariantInner(CtxJson *ctx, const UA_Variant *src) {
+encodeVariantInner(CtxJson *ctx, const UA_Variant *src,
+                   UA_Boolean insideDataValue) {
     /* If type is 0 (NULL) the Variant contains a NULL value and the containing
      * JSON object shall be omitted or replaced by the JSON literal ‘null’ (when
      * an element of a JSON array). */
     if(!src->type)
         return UA_STATUSCODE_GOOD;
 
+    /* These combinations are excluded by the Variant definition. */
+    if(src->type->typeKind == UA_DATATYPEKIND_DIAGNOSTICINFO ||
+       (insideDataValue && src->type->typeKind == UA_DATATYPEKIND_DATAVALUE))
+        return UA_STATUSCODE_BADENCODINGERROR;
+
     /* Set the array type in the encoding mask */
     const bool isArray = src->arrayLength > 0 || src->data <= UA_EMPTY_ARRAY_SENTINEL;
     const bool hasDimensions = isArray && src->arrayDimensionsSize > 1;
+    if(src->type->typeKind == UA_DATATYPEKIND_VARIANT && !isArray)
+        return UA_STATUSCODE_BADENCODINGERROR;
+    if(!isArray && src->arrayDimensionsSize > 0)
+        return UA_STATUSCODE_BADENCODINGERROR;
+    if(hasDimensions &&
+       !variantDimensionsValid(src->arrayLength, src->arrayDimensionsSize,
+                               src->arrayDimensions))
+        return UA_STATUSCODE_BADENCODINGERROR;
 
-    /* Wrap the value in an ExtensionObject if not builtin. We cannot directly
-     * encode a variant inside a variant (but arrays of variant are possible) */
-    UA_Boolean wrapEO = (src->type->typeKind > UA_DATATYPEKIND_DIAGNOSTICINFO);
-    if(src->type == &UA_TYPES[UA_TYPES_VARIANT] && !isArray)
-        wrapEO = true;
+    /* Enumerations lose their concrete type in a Variant and are represented
+     * as Int32 in both the Compact and Verbose encodings. */
+    const UA_DataType *valueType = src->type;
+    if(valueType->typeKind == UA_DATATYPEKIND_ENUM)
+        valueType = &UA_TYPES[UA_TYPES_INT32];
+
+    /* Non-builtin values are wrapped in ExtensionObjects. */
+    UA_Boolean wrapEO =
+        (valueType->typeKind > UA_DATATYPEKIND_DIAGNOSTICINFO);
 
     status ret = UA_STATUSCODE_GOOD;
 
     /* Write the type number */
-    UA_UInt32 typeId = src->type->typeKind + 1;
+    UA_UInt32 typeId = valueType->typeKind + 1;
     if(wrapEO)
         typeId = UA_TYPES[UA_TYPES_EXTENSIONOBJECT].typeKind + 1;
     ret |= writeJsonKey(ctx, UA_JSONKEY_TYPE);
     ret |= UInt32_encodeJson(ctx, &typeId, NULL);
 
-    /* Write the value */
-    ret |= writeJsonKey(ctx, UA_JSONKEY_VALUE);
-    if(!isArray) {
-        ret |= encodeScalarJsonWrapExtensionObject(ctx, src);
-    } else {
-        ret |= encodeArrayJsonWrapExtensionObject(ctx, src->data,
-                                                  src->arrayLength, src->type);
+    /* A nullable scalar with its default value has no Value field. */
+    UA_Boolean nullValue = false;
+    if(!isArray && isJsonNullable(valueType))
+        nullValue = (!src->data || isNull(src->data, valueType));
+
+    if(!nullValue) {
+        if(!src->data && !isArray)
+            return UA_STATUSCODE_BADENCODINGERROR;
+        ret |= writeJsonKey(ctx, UA_JSONKEY_VALUE);
+        if(!isArray) {
+            UA_Variant value = *src;
+            value.type = valueType;
+            ret |= encodeScalarJsonWrapExtensionObject(ctx, &value);
+        } else {
+            ret |= encodeArrayJsonWrapExtensionObject(ctx, src->data,
+                                                      src->arrayLength, valueType);
+        }
     }
 
     /* Write the dimensions */
@@ -754,24 +893,28 @@ ENCODE_JSON(Variant) {
     const UA_Variant *src = (const UA_Variant*)p;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= writeJsonObjStart(ctx);
-    res |= encodeVariantInner(ctx, src);
+    res |= encodeVariantInner(ctx, src, false);
     res |= writeJsonObjEnd(ctx);
     return res;
 }
 
 ENCODE_JSON(DataValue) {
     const UA_DataValue *src = (const UA_DataValue*)p;
-    UA_Boolean hasValue = src->hasValue;
-    UA_Boolean hasStatus = src->hasStatus;
-    UA_Boolean hasSourceTimestamp = src->hasSourceTimestamp;
-    UA_Boolean hasSourcePicoseconds = src->hasSourcePicoseconds;
-    UA_Boolean hasServerTimestamp = src->hasServerTimestamp;
-    UA_Boolean hasServerPicoseconds = src->hasServerPicoseconds;
+    UA_Boolean hasValue = src->hasValue && src->value.type;
+    UA_Boolean hasStatus = src->hasStatus && src->status != UA_STATUSCODE_GOOD;
+    UA_Boolean hasSourceTimestamp =
+        src->hasSourceTimestamp && src->sourceTimestamp != 0;
+    UA_Boolean hasSourcePicoseconds =
+        src->hasSourcePicoseconds && src->sourcePicoseconds != 0;
+    UA_Boolean hasServerTimestamp =
+        src->hasServerTimestamp && src->serverTimestamp != 0;
+    UA_Boolean hasServerPicoseconds =
+        src->hasServerPicoseconds && src->serverPicoseconds != 0;
 
     status ret = writeJsonObjStart(ctx);
 
     if(hasValue)
-        ret |= encodeVariantInner(ctx, &src->value);
+        ret |= encodeVariantInner(ctx, &src->value, true);
 
     if(hasStatus) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_STATUS);
@@ -801,41 +944,59 @@ ENCODE_JSON(DataValue) {
     return ret | writeJsonObjEnd(ctx);
 }
 
+static UA_Boolean
+diagnosticInfoHasContent(const UA_DiagnosticInfo *src, size_t depth) {
+    if((src->hasSymbolicId && src->symbolicId != -1) ||
+       (src->hasNamespaceUri && src->namespaceUri != -1) ||
+       (src->hasLocalizedText && src->localizedText != -1) ||
+       (src->hasLocale && src->locale != -1) ||
+       (src->hasAdditionalInfo && src->additionalInfo.length > 0) ||
+       (src->hasInnerStatusCode &&
+        src->innerStatusCode != UA_STATUSCODE_GOOD))
+        return true;
+    if(depth >= UA_JSON_ENCODING_MAX_RECURSION)
+        return true;
+    return (src->hasInnerDiagnosticInfo && src->innerDiagnosticInfo &&
+            diagnosticInfoHasContent(src->innerDiagnosticInfo, depth + 1));
+}
+
 ENCODE_JSON(DiagnosticInfo) {
     const UA_DiagnosticInfo *src = (const UA_DiagnosticInfo*)p;
     status ret = writeJsonObjStart(ctx);
 
-    if(src->hasSymbolicId) {
+    if(src->hasSymbolicId && src->symbolicId != -1) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_SYMBOLICID);
         ret |= Int32_encodeJson(ctx, &src->symbolicId, NULL);
     }
 
-    if(src->hasNamespaceUri) {
+    if(src->hasNamespaceUri && src->namespaceUri != -1) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_NAMESPACEURI);
         ret |= Int32_encodeJson(ctx, &src->namespaceUri, NULL);
     }
 
-    if(src->hasLocalizedText) {
+    if(src->hasLocalizedText && src->localizedText != -1) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_LOCALIZEDTEXT);
         ret |= Int32_encodeJson(ctx, &src->localizedText, NULL);
     }
 
-    if(src->hasLocale) {
+    if(src->hasLocale && src->locale != -1) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_LOCALE);
         ret |= Int32_encodeJson(ctx, &src->locale, NULL);
     }
 
-    if(src->hasAdditionalInfo) {
+    if(src->hasAdditionalInfo && src->additionalInfo.length > 0) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_ADDITIONALINFO);
         ret |= String_encodeJson(ctx, &src->additionalInfo, NULL);
     }
 
-    if(src->hasInnerStatusCode) {
+    if(src->hasInnerStatusCode &&
+       src->innerStatusCode != UA_STATUSCODE_GOOD) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_INNERSTATUSCODE);
         ret |= StatusCode_encodeJson(ctx, &src->innerStatusCode, NULL);
     }
 
-    if(src->hasInnerDiagnosticInfo && src->innerDiagnosticInfo) {
+    if(src->hasInnerDiagnosticInfo && src->innerDiagnosticInfo &&
+       diagnosticInfoHasContent(src->innerDiagnosticInfo, 0)) {
         ret |= writeJsonKey(ctx, UA_JSONKEY_INNERDIAGNOSTICINFO);
         ret |= DiagnosticInfo_encodeJson(ctx, src->innerDiagnosticInfo, NULL);
     }
@@ -844,31 +1005,139 @@ ENCODE_JSON(DiagnosticInfo) {
 }
 
 static status
+getJsonEncodingMask(const void *src, const UA_DataType *type,
+                    UA_UInt32 *encodingMask) {
+    uintptr_t ptr = (uintptr_t)src;
+    size_t optionalIndex = 0;
+    *encodingMask = 0;
+
+    for(size_t i = 0; i < type->membersSize; i++) {
+        const UA_DataTypeMember *m = &type->members[i];
+        ptr += m->padding;
+
+        const void *data = NULL;
+        if(m->isArray) {
+            ptr += sizeof(size_t);
+            data = *(void *const *)ptr;
+            ptr += sizeof(void*);
+        } else if(m->isOptional) {
+            data = *(void *const *)ptr;
+            ptr += sizeof(void*);
+        } else {
+            ptr += m->memberType->memSize;
+        }
+
+        if(!m->isOptional)
+            continue;
+        if(optionalIndex >= 32)
+            return UA_STATUSCODE_BADENCODINGERROR;
+        if(data)
+            *encodingMask |= (UA_UInt32)1 << optionalIndex;
+        optionalIndex++;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static status
 encodeJsonStructureContent(CtxJson *ctx, const void *src,
                            const UA_DataType *type) {
     uintptr_t ptr = (uintptr_t) src;
-    u8 membersSize = type->membersSize;
+    size_t membersSize = type->membersSize;
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
+
+    if(ctx->useCompactEncoding &&
+       type->typeKind == UA_DATATYPEKIND_OPTSTRUCT) {
+        UA_UInt32 encodingMask = 0;
+        ret = getJsonEncodingMask(src, type, &encodingMask);
+        if(ret != UA_STATUSCODE_GOOD)
+            return ret;
+        ret |= writeJsonKey(ctx, UA_JSONKEY_ENCODINGMASK);
+        ret |= UInt32_encodeJson(ctx, &encodingMask, NULL);
+    }
+
     for(size_t i = 0; i < membersSize && ret == UA_STATUSCODE_GOOD; ++i) {
         const UA_DataTypeMember *m = &type->members[i];
         const UA_DataType *mt = m->memberType;
         if(m->memberName == NULL)
             return UA_STATUSCODE_BADENCODINGERROR;
-        ret |= writeJsonKey(ctx, m->memberName);
-        if(!m->isArray) {
-            ptr += m->padding;
-            size_t memSize = mt->memSize;
-            ret |= encodeJsonJumpTable[mt->typeKind](ctx, (const void*) ptr, mt);
-            ptr += memSize;
-        } else {
-            ptr += m->padding;
-            const size_t length = *((const size_t*) ptr);
-            ptr += sizeof (size_t);
-            ret |= encodeJsonArray(ctx, *(void * const *)ptr, length, mt);
-            ptr += sizeof (void*);
+        ptr += m->padding;
+
+        if(m->isArray) {
+            const size_t length = *(const size_t*)ptr;
+            ptr += sizeof(size_t);
+            const void *data = *(void *const *)ptr;
+            ptr += sizeof(void*);
+            if(m->isOptional && !data)
+                continue;
+            if(ctx->useCompactEncoding && (!data || length == 0))
+                continue;
+            ret |= writeJsonKey(ctx, m->memberName);
+            if(data)
+                ret |= encodeJsonArray(ctx, data, length, mt);
+            else
+                ret |= writeChars(ctx, "null", 4);
+            continue;
         }
+
+        if(m->isOptional) {
+            const void *data = *(void *const *)ptr;
+            ptr += sizeof(void*);
+            if(!data)
+                continue;
+            if(ctx->useCompactEncoding && isJsonDefaultValue(data, mt))
+                continue;
+            ret |= writeJsonKey(ctx, m->memberName);
+            ret |= encodeJsonJumpTable[mt->typeKind](ctx, data, mt);
+            continue;
+        }
+
+        const void *data = (const void*)ptr;
+        if(ctx->useCompactEncoding && isJsonDefaultValue(data, mt)) {
+            ptr += mt->memSize;
+            continue;
+        }
+        ret |= writeJsonKey(ctx, m->memberName);
+        ret |= encodeJsonJumpTable[mt->typeKind](ctx, data, mt);
+        ptr += mt->memSize;
     }
     return ret;
+}
+
+static status
+encodeJsonUnionContent(CtxJson *ctx, const void *src,
+                       const UA_DataType *type) {
+    const UA_UInt32 selection = *(const UA_UInt32*)src;
+    if(selection == 0)
+        return UA_STATUSCODE_GOOD;
+    if(selection > type->membersSize)
+        return UA_STATUSCODE_BADENCODINGERROR;
+
+    const UA_DataTypeMember *m = &type->members[selection - 1];
+    if(!m->memberName)
+        return UA_STATUSCODE_BADENCODINGERROR;
+    const UA_DataType *mt = m->memberType;
+    uintptr_t ptr = (uintptr_t)src + m->padding;
+    status ret = UA_STATUSCODE_GOOD;
+    if(ctx->useCompactEncoding) {
+        ret |= writeJsonKey(ctx, UA_JSONKEY_SWITCHFIELD);
+        ret |= UInt32_encodeJson(ctx, &selection, NULL);
+    }
+    if(!m->isArray) {
+        if(ctx->useCompactEncoding && isJsonDefaultValue((const void*)ptr, mt))
+            return ret;
+        ret |= writeJsonKey(ctx, m->memberName);
+        return ret | encodeJsonJumpTable[mt->typeKind](ctx, (const void*)ptr, mt);
+    }
+
+    const size_t length = *(const size_t*)ptr;
+    ptr += sizeof(size_t);
+    const void *data = *(void *const *)ptr;
+    if(ctx->useCompactEncoding && (!data || length == 0))
+        return ret;
+    ret |= writeJsonKey(ctx, m->memberName);
+    if(!data)
+        return ret | writeChars(ctx, "null", 4);
+    return ret | encodeJsonArray(ctx, data, length, mt);
 }
 
 static status
@@ -878,6 +1147,13 @@ encodeJsonStructure(CtxJson *ctx, const void *src, const UA_DataType *type) {
     res |= encodeJsonStructureContent(ctx, src, type);
     res |= writeJsonObjEnd(ctx);
     return res;
+}
+
+static status
+encodeJsonUnion(CtxJson *ctx, const void *src, const UA_DataType *type) {
+    status ret = writeJsonObjStart(ctx);
+    ret |= encodeJsonUnionContent(ctx, src, type);
+    return ret | writeJsonObjEnd(ctx);
 }
 
 static status
@@ -913,10 +1189,10 @@ const encodeJsonSignature encodeJsonJumpTable[UA_DATATYPEKINDS] = {
     Variant_encodeJson,
     DiagnosticInfo_encodeJson,
     encodeJsonNotImplemented, /* Decimal */
-    Int32_encodeJson, /* Enum */
+    Enum_encodeJson,
     encodeJsonStructure,
-    encodeJsonNotImplemented, /* Structure with optional fields */
-    encodeJsonNotImplemented, /* Union */
+    encodeJsonStructure, /* Structure with optional fields */
+    encodeJsonUnion,
     encodeJsonNotImplemented /* BitfieldCluster */
 };
 
@@ -945,15 +1221,13 @@ UA_encodeJson(const void *src, const UA_DataType *type,
     ctx.end = &outBuf->data[outBuf->length];
     ctx.depth = 0;
     ctx.calcOnly = false;
-    ctx.useReversible = true; /* default */
     if(options) {
         ctx.namespaceMapping = options->namespaceMapping;
         ctx.serverUris = options->serverUris;
         ctx.serverUrisSize = options->serverUrisSize;
-        ctx.useReversible = options->useReversible;
+        ctx.useCompactEncoding = options->useCompactEncoding;
         ctx.prettyPrint = options->prettyPrint;
         ctx.unquotedKeys = options->unquotedKeys;
-        ctx.stringNodeIds = options->stringNodeIds;
     }
 
     /* Encode */
@@ -974,10 +1248,8 @@ UA_print(const void *p, const UA_DataType *type, UA_String *output) {
 
     UA_EncodeJsonOptions options;
     memset(&options, 0, sizeof(UA_EncodeJsonOptions));
-    options.useReversible = true;
     options.prettyPrint = true;
     options.unquotedKeys = true;
-    options.stringNodeIds = true;
     return UA_encodeJson(p, type, output, &options);
 }
 
@@ -1000,15 +1272,13 @@ UA_calcSizeJson(const void *src, const UA_DataType *type,
     ctx.pos = (UA_Byte*)0x01;
     ctx.end = (const UA_Byte*)(uintptr_t)SIZE_MAX;
     ctx.depth = 0;
-    ctx.useReversible = true; /* default */
     if(options) {
         ctx.namespaceMapping = options->namespaceMapping;
         ctx.serverUris = options->serverUris;
         ctx.serverUrisSize = options->serverUrisSize;
-        ctx.useReversible = options->useReversible;
+        ctx.useCompactEncoding = options->useCompactEncoding;
         ctx.prettyPrint = options->prettyPrint;
         ctx.unquotedKeys = options->unquotedKeys;
-        ctx.stringNodeIds = options->stringNodeIds;
     }
 
     ctx.calcOnly = true;
@@ -1078,7 +1348,7 @@ skipObject(ParseCtx *ctx) {
 }
 
 static status
-Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type);
+Array_decodeJson(ParseCtx *ctx, void *dst_, const UA_DataType *type);
 
 static status
 Variant_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void *p,
@@ -1100,6 +1370,62 @@ jsoneq(const char *json, const cj5_token *tok, const char *searchKey) {
         return 0;
 
     return -1;
+}
+
+/* Fields whose value position is collected while walking an object once in
+ * forward direction. Decoding can then jump directly to the value, independent
+ * of the order in which the fields appeared. */
+typedef struct {
+    const char *fieldName;
+    size_t valueIndex;
+} JsonFieldIndex;
+
+/* An in-situ encoded ExtensionObject can contain every member of a structured
+ * DataType plus its three metadata fields. Larger objects cannot describe a
+ * DataType representable by this library. */
+#define UA_JSON_MAX_EXTENSIONOBJECT_FIELDS (UA_DATATYPE_MEMBERS_MAX + 3)
+
+/* Scan the current object once, reject duplicate names and collect the value
+ * positions for the requested fields. The context is advanced past the object. */
+static status
+scanObjectFields(ParseCtx *ctx, JsonFieldIndex *fields, size_t fieldsSize) {
+    UA_assert(currentTokenType(ctx) == CJ5_TOKEN_OBJECT);
+    size_t keyCount = (size_t)ctx->tokens[ctx->index].size / 2;
+    if(keyCount > UA_JSON_MAX_EXTENSIONOBJECT_FIELDS)
+        return UA_STATUSCODE_BADDECODINGERROR;
+
+    size_t keys[UA_JSON_MAX_EXTENSIONOBJECT_FIELDS];
+    ctx->index++;
+
+    for(size_t i = 0; i < keyCount; i++) {
+        UA_assert(currentTokenType(ctx) == CJ5_TOKEN_STRING);
+        const cj5_token *key = &ctx->tokens[ctx->index];
+        size_t keyLength = getTokenLength(key);
+
+        /* Duplicate names are invalid, including unknown in-situ Structure
+         * fields of an ExtensionObject. */
+        for(size_t j = 0; j < i; j++) {
+            const cj5_token *previous = &ctx->tokens[keys[j]];
+            if(keyLength == getTokenLength(previous) &&
+               memcmp(&ctx->json5[key->start], &ctx->json5[previous->start],
+                      keyLength) == 0)
+                return UA_STATUSCODE_BADDECODINGERROR;
+        }
+        keys[i] = ctx->index;
+
+        /* Record the value position of interesting fields. */
+        ctx->index++;
+        UA_assert(ctx->index < ctx->tokensSize);
+        for(size_t j = 0; j < fieldsSize; j++) {
+            if(jsoneq(ctx->json5, key, fields[j].fieldName) == 0) {
+                fields[j].valueIndex = ctx->index;
+                break;
+            }
+        }
+
+        skipObject(ctx);
+    }
+    return UA_STATUSCODE_GOOD;
 }
 
 DECODE_JSON(Boolean) {
@@ -1283,23 +1609,23 @@ DECODE_JSON(Double) {
         ctx->index++;
 
         if(tokenSize == 8 && memcmp(tokenData, "Infinity", 8) == 0) {
-            *dst = INFINITY;
+            *dst = (UA_Double)INFINITY;
             return UA_STATUSCODE_GOOD;
         }
 
         if(tokenSize == 9 && memcmp(tokenData, "-Infinity", 9) == 0) {
             /* workaround an MSVC 2013 issue */
-            *dst = -INFINITY;
+            *dst = -(UA_Double)INFINITY;
             return UA_STATUSCODE_GOOD;
         }
 
         if(tokenSize == 3 && memcmp(tokenData, "NaN", 3) == 0) {
-            *dst = NAN;
+            *dst = (UA_Double)NAN;
             return UA_STATUSCODE_GOOD;
         }
 
         if(tokenSize == 4 && memcmp(tokenData, "-NaN", 4) == 0) {
-            *dst = NAN;
+            *dst = (UA_Double)NAN;
             return UA_STATUSCODE_GOOD;
         }
 
@@ -1345,6 +1671,7 @@ DECODE_JSON(Guid) {
 DECODE_JSON(String) {
     UA_String *dst = (UA_String*)p;
     CHECK_TOKEN_BOUNDS;
+    CHECK_NULL_SKIP;
     CHECK_STRING;
     GET_TOKEN;
     (void)tokenData;
@@ -1387,9 +1714,59 @@ DECODE_JSON(String) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* Compact Enumerations are JSON numbers. Verbose Enumerations are strings in
+ * the form <name>_<value>, or just <value> if the literal is unknown. The
+ * numeric suffix is sufficient for decoding; UA_DataType intentionally does
+ * not carry the optional literal-name metadata. */
+DECODE_JSON(Enum) {
+    if(currentTokenType(ctx) == CJ5_TOKEN_NUMBER)
+        return Int32_decodeJson(ctx, p, type);
+    if(currentTokenType(ctx) != CJ5_TOKEN_STRING)
+        return UA_STATUSCODE_BADDECODINGERROR;
+
+    UA_String encoded = UA_STRING_NULL;
+    status ret = String_decodeJson(ctx, &encoded, &UA_TYPES[UA_TYPES_STRING]);
+    if(ret != UA_STATUSCODE_GOOD)
+        return ret;
+
+    /* Use the suffix after the final underscore, if present. Enumeration
+     * names can themselves contain underscores. */
+    size_t numberStart = 0;
+    for(size_t i = encoded.length; i > 0; i--) {
+        if(encoded.data[i - 1] != '_')
+            continue;
+        if(i == 1 || i == encoded.length) {
+            ret = UA_STATUSCODE_BADDECODINGERROR;
+            goto cleanup;
+        }
+        numberStart = i;
+        break;
+    }
+
+    size_t numberLength = encoded.length - numberStart;
+    if(numberLength == 0) {
+        ret = UA_STATUSCODE_BADDECODINGERROR;
+        goto cleanup;
+    }
+
+    UA_Int64 value = 0;
+    size_t parsed = parseInt64((const char*)&encoded.data[numberStart],
+                               numberLength, &value);
+    if(parsed != numberLength || value < UA_INT32_MIN || value > UA_INT32_MAX) {
+        ret = UA_STATUSCODE_BADDECODINGERROR;
+        goto cleanup;
+    }
+    *(UA_Int32*)p = (UA_Int32)value;
+
+ cleanup:
+    UA_String_clear(&encoded);
+    return ret;
+}
+
 DECODE_JSON(ByteString) {
     UA_ByteString *dst = (UA_ByteString*)p;
     CHECK_TOKEN_BOUNDS;
+    CHECK_NULL_SKIP;
     CHECK_STRING;
     GET_TOKEN;
 
@@ -1423,6 +1800,7 @@ DECODE_JSON(LocalizedText) {
 
 DECODE_JSON(QualifiedName) {
     UA_QualifiedName *dst = (UA_QualifiedName*)p;
+    CHECK_NULL_SKIP;
     UA_String str;
     UA_String_init(&str);
     status res = String_decodeJson(ctx, &str, NULL);
@@ -1492,132 +1870,86 @@ DECODE_JSON(ExpandedNodeId) {
 DECODE_JSON(DateTime) {
     UA_DateTime *dst = (UA_DateTime*)p;
     CHECK_TOKEN_BOUNDS;
+    CHECK_NULL_SKIP;
     CHECK_STRING;
     GET_TOKEN;
 
-    /* The last character has to be 'Z'. We can omit some length checks later on
-     * because we know the atoi functions stop before the 'Z'. */
-    if(tokenSize == 0 || tokenData[tokenSize-1] != 'Z')
+    /* YYYY-MM-DDTHH:MM:SS[.fffffff]Z */
+    if(tokenSize < 20 || tokenData[tokenSize-1] != 'Z' ||
+       tokenData[4] != '-' || tokenData[7] != '-' ||
+       tokenData[10] != 'T' || tokenData[13] != ':' ||
+       tokenData[16] != ':')
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    struct musl_tm dts;
-    memset(&dts, 0, sizeof(dts));
+    const size_t positions[6] = {0, 5, 8, 11, 14, 17};
+    UA_UInt16 values[6];
+    for(size_t i = 0; i < 6; i++) {
+        UA_UInt64 value = 0;
+        size_t digits = (i == 0) ? 4 : 2;
+        if(parseUInt64(&tokenData[positions[i]], digits, &value) != digits)
+            return UA_STATUSCODE_BADDECODINGERROR;
+        values[i] = (UA_UInt16)value;
+    }
 
-    size_t pos = 0;
-    size_t len;
-
-    /* Parse the year. The ISO standard asks for four digits. But we accept up
-     * to five with an optional plus or minus in front due to the range of the
-     * DateTime 64bit integer. But in that case we require the year and the
-     * month to be separated by a '-'. Otherwise we cannot know where the month
-     * starts. */
-    if(tokenData[0] == '-' || tokenData[0] == '+')
-        pos++;
-    UA_Int64 year = 0;
-    len = parseInt64(&tokenData[pos], 5, &year);
-    pos += len;
-    if(len != 4 && tokenData[pos] != '-')
-        return UA_STATUSCODE_BADDECODINGERROR;
-    if(tokenData[0] == '-')
-        year = -year;
-    dts.tm_year = (UA_Int16)year - 1900;
-    if(tokenData[pos] == '-')
-        pos++;
-
-    /* Parse the month */
-    UA_UInt64 month = 0;
-    len = parseUInt64(&tokenData[pos], 2, &month);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_mon = (UA_UInt16)month - 1;
-    if(tokenData[pos] == '-')
-        pos++;
-
-    /* Parse the day and check the T between date and time */
-    UA_UInt64 day = 0;
-    len = parseUInt64(&tokenData[pos], 2, &day);
-    pos += len;
-    UA_CHECK(len == 2 || tokenData[pos] != 'T',
-             return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_mday = (UA_UInt16)day;
-    pos++;
-
-    /* Parse the hour */
-    UA_UInt64 hour = 0;
-    len = parseUInt64(&tokenData[pos], 2, &hour);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_hour = (UA_UInt16)hour;
-    if(tokenData[pos] == ':')
-        pos++;
-
-    /* Parse the minute */
-    UA_UInt64 min = 0;
-    len = parseUInt64(&tokenData[pos], 2, &min);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_min = (UA_UInt16)min;
-    if(tokenData[pos] == ':')
-        pos++;
-
-    /* Parse the second */
-    UA_UInt64 sec = 0;
-    len = parseUInt64(&tokenData[pos], 2, &sec);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_sec = (UA_UInt16)sec;
-
-    /* Compute the seconds since the Unix epoch */
-    long long sinceunix = musl_tm_to_secs(&dts);
-
-    /* Are we within the range that can be represented? */
-    long long sinceunix_min =
-        (long long)(UA_INT64_MIN / UA_DATETIME_SEC) -
-        (long long)(UA_DATETIME_UNIX_EPOCH / UA_DATETIME_SEC) -
-        (long long)1; /* manual correction due to rounding */
-    long long sinceunix_max = (long long)
-        ((UA_INT64_MAX - UA_DATETIME_UNIX_EPOCH) / UA_DATETIME_SEC);
-    if(sinceunix < sinceunix_min || sinceunix > sinceunix_max)
+    UA_UInt16 daysInMonth = 31;
+    switch(values[1]) {
+    case 2:
+        daysInMonth = (UA_UInt16)
+            (((values[0] % 4 == 0 && values[0] % 100 != 0) ||
+              values[0] % 400 == 0) ? 29 : 28);
+        break;
+    case 4: case 6: case 9: case 11:
+        daysInMonth = 30;
+        break;
+    default:
+        break;
+    }
+    if(values[0] < 1 || values[1] < 1 || values[1] > 12 ||
+       values[2] < 1 || values[2] > daysInMonth || values[3] > 23 ||
+       values[4] > 59 || values[5] > 59)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    /* Convert to DateTime. Add or subtract one extra second here to prevent
-     * underflow/overflow. This is reverted once the fractional part has been
-     * added. */
-    sinceunix -= (sinceunix > 0) ? 1 : -1;
-    UA_DateTime dt = (UA_DateTime)
-        (sinceunix + (UA_DATETIME_UNIX_EPOCH / UA_DATETIME_SEC)) * UA_DATETIME_SEC;
-
-    /* Parse the fraction of the second if defined */
-    if(tokenData[pos] == ',' || tokenData[pos] == '.') {
+    size_t pos = 19;
+    UA_UInt32 fraction = 0;
+    size_t fractionDigits = 0;
+    if(pos < tokenSize - 1 &&
+       (tokenData[pos] == '.' || tokenData[pos] == ',')) {
         pos++;
-        double frac = 0.0;
-        double denom = 0.1;
-        while(pos < tokenSize &&
-              tokenData[pos] >= '0' && tokenData[pos] <= '9') {
-            frac += denom * (tokenData[pos] - '0');
-            denom *= 0.1;
+        while(pos < tokenSize - 1 && tokenData[pos] >= '0' &&
+              tokenData[pos] <= '9') {
+            if(fractionDigits < 7)
+                fraction = fraction * 10 + (UA_UInt32)(tokenData[pos] - '0');
+            fractionDigits++;
             pos++;
         }
-        frac += 0.00000005; /* Correct rounding when converting to integer */
-        dt += (UA_DateTime)(frac * UA_DATETIME_SEC);
-    }
-
-    /* Remove the underflow/overflow protection (see above) */
-    if(sinceunix > 0) {
-        if(dt > UA_INT64_MAX - UA_DATETIME_SEC)
+        if(fractionDigits == 0)
             return UA_STATUSCODE_BADDECODINGERROR;
-        dt += UA_DATETIME_SEC;
-    } else {
-        if(dt < UA_INT64_MIN + UA_DATETIME_SEC)
-            return UA_STATUSCODE_BADDECODINGERROR;
-        dt -= UA_DATETIME_SEC;
+        while(fractionDigits < 7) {
+            fraction *= 10;
+            fractionDigits++;
+        }
     }
-
-    /* We must be at the end of the string (ending with 'Z' as checked above) */
     if(pos != tokenSize - 1)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    *dst = dt;
+    /* The minimum JSON DateTime is the null value. */
+    if(values[0] == 1 && values[1] == 1 && values[2] == 1 &&
+       values[3] == 0 && values[4] == 0 && values[5] == 0 && fraction == 0) {
+        *dst = 0;
+    } else {
+        UA_DateTimeStruct date;
+        memset(&date, 0, sizeof(date));
+        date.year = (UA_Int16)values[0];
+        date.month = values[1];
+        date.day = values[2];
+        date.hour = values[3];
+        date.min = values[4];
+        date.sec = values[5];
+        date.milliSec = (UA_UInt16)(fraction / 10000);
+        date.microSec = (UA_UInt16)((fraction % 10000) / 10);
+        date.nanoSec = (UA_UInt16)((fraction % 10) * 100);
+        *dst = UA_DateTime_fromStruct(date);
+    }
 
     ctx->index++;
     return UA_STATUSCODE_GOOD;
@@ -1647,7 +1979,7 @@ getExtensionObjectType(ParseCtx *ctx) {
         return NULL;
 
     size_t oldIndex = ctx->index;
-    ctx->index = (UA_UInt16)typeIdIndex;
+    ctx->index = typeIdIndex;
 
     /* Decode the type NodeId */
     UA_NodeId typeId;
@@ -1753,6 +2085,8 @@ Array_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void **dst,
     ctx->index++; /* Go to first array member */
 
     /* Allocate memory */
+    if(length > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADDECODINGERROR;
     *dst = UA_calloc(length, type->memSize);
     if(*dst == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -1762,9 +2096,13 @@ Array_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void **dst,
     uintptr_t ptr = (uintptr_t)*dst;
     for(size_t i = 0; i < length; i++) {
         UA_assert(ctx->tokens[ctx->index].type == CJ5_TOKEN_OBJECT);
-        if(type->typeKind == UA_DATATYPEKIND_STRUCTURE) {
+        if(type->typeKind == UA_DATATYPEKIND_STRUCTURE ||
+           type->typeKind == UA_DATATYPEKIND_OPTSTRUCT) {
             /* Decode structure in-situ in the ExtensionObject */
-            ret = decodeJsonStructure(ctx, (void*)ptr, type);
+            ret = decodeJsonStructureExtensionObject(ctx, (void*)ptr, type);
+        } else if(type->typeKind == UA_DATATYPEKIND_UNION) {
+            /* Decode union in-situ in the ExtensionObject */
+            ret = decodeJsonUnionExtensionObject(ctx, (void*)ptr, type);
         } else {
             /* Get the body field and decode it */
             DecodeEntry entries[3] = {
@@ -1787,7 +2125,8 @@ Array_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void **dst,
 }
 
 static status
-decodeJSONVariant(ParseCtx *ctx, UA_Variant *dst) {
+decodeJSONVariant(ParseCtx *ctx, UA_Variant *dst,
+                  UA_Boolean insideDataValue) {
     /* Empty variant == null */
     if(ctx->tokens[ctx->index].size == 0) {
         ctx->index++;
@@ -1820,12 +2159,19 @@ decodeJSONVariant(ParseCtx *ctx, UA_Variant *dst) {
         return UA_STATUSCODE_BADDECODINGERROR;
     const UA_DataType *type = &UA_TYPES[typeKind];
 
+    /* These combinations are excluded by the Variant definition. */
+    if(type->typeKind == UA_DATATYPEKIND_DIAGNOSTICINFO ||
+       (insideDataValue && type->typeKind == UA_DATATYPEKIND_DATAVALUE))
+        return UA_STATUSCODE_BADDECODINGERROR;
+
     /* Value is an array? */
     UA_Boolean isArray =
         (valueIndex > 0 && ctx->tokens[valueIndex].type == CJ5_TOKEN_ARRAY);
+    if(type->typeKind == UA_DATATYPEKIND_VARIANT && !isArray)
+        return UA_STATUSCODE_BADDECODINGERROR;
 
     /* Adjust the depth and set the value index as current */
-    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION - 1)
+    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION)
         return UA_STATUSCODE_BADDECODINGERROR;
     size_t beginIndex = ctx->index;
     ctx->index = valueIndex;
@@ -1840,9 +2186,15 @@ decodeJSONVariant(ParseCtx *ctx, UA_Variant *dst) {
             goto out;
         }
 
-        /* A variant cannot contain a variant. But it can contain an array of
-         * variants */
-        if(type->typeKind == UA_DATATYPEKIND_VARIANT) {
+        /* Missing values are only valid for nullable types. */
+        if(valueIndex == 0 && !isJsonNullable(type)) {
+            res = UA_STATUSCODE_BADDECODINGERROR;
+            goto out;
+        }
+
+        /* JSON null is only valid for nullable types. */
+        if(valueIndex > 0 && ctx->tokens[valueIndex].type == CJ5_TOKEN_NULL &&
+           !isJsonNullable(type)) {
             res = UA_STATUSCODE_BADDECODINGERROR;
             goto out;
         }
@@ -1888,11 +2240,11 @@ decodeJSONVariant(ParseCtx *ctx, UA_Variant *dst) {
             UA_assert(dst->arrayDimensionsSize == 0 || dst->arrayDimensions);
 
             /* Validate the dimensions */
-            size_t total = 1;
-            for(size_t i = 0; i < dst->arrayDimensionsSize; i++)
-                total *= dst->arrayDimensions[i];
-            if(total != dst->arrayLength)
-                res |= UA_STATUSCODE_BADDECODINGERROR;
+            if(res == UA_STATUSCODE_GOOD &&
+               !variantDimensionsValid(dst->arrayLength,
+                                       dst->arrayDimensionsSize,
+                                       dst->arrayDimensions))
+                res = UA_STATUSCODE_BADDECODINGERROR;
 
             /* Only keep >= 2 dimensions */
             if(dst->arrayDimensionsSize == 1) {
@@ -1914,7 +2266,7 @@ DECODE_JSON(Variant) {
     UA_Variant *dst = (UA_Variant*)p;
     CHECK_NULL_SKIP; /* Treat null as an empty variant */
     CHECK_OBJECT;
-    return decodeJSONVariant(ctx, dst);
+    return decodeJSONVariant(ctx, dst, false);
 }
 
 DECODE_JSON(DataValue) {
@@ -1924,7 +2276,7 @@ DECODE_JSON(DataValue) {
 
     /* Decode the Variant in-situ */
     size_t beginIndex = ctx->index;
-    status ret = decodeJSONVariant(ctx, &dst->value);
+    status ret = decodeJSONVariant(ctx, &dst->value, true);
     ctx->index = beginIndex;
     dst->hasValue = (dst->value.type != NULL);
     if(ret != UA_STATUSCODE_GOOD)
@@ -1967,63 +2319,6 @@ tokenToByteString(ParseCtx *ctx, UA_ByteString *p) {
     return UA_STATUSCODE_GOOD;
 }
 
-/* Remove an unwanted field from an object. The original data is in ctx->json5.
- * ctx->index points to the beginning of the object. That object was copied
- * verbatim into the encoding ByteString. tokenIndex points to the field (after
- * the field name) that shall be removed. */
-static void
-removeFieldFromEncoding(ParseCtx *ctx, UA_ByteString *encoding,
-                        size_t parentIndex, size_t tokenIndex) {
-    /* Which part of the encoding to cut out */
-    unsigned objStart = ctx->tokens[parentIndex].start;
-    unsigned objEnd = ctx->tokens[parentIndex].end;
-    unsigned start = ctx->tokens[tokenIndex-1].start;
-    unsigned end = ctx->tokens[tokenIndex].end + 1; /* One char after */
-
-    UA_Boolean haveBefore = (parentIndex < tokenIndex - 2);
-    if(haveBefore) {
-        /* Find where the previous token ended. This also removes the comma
-         * between the previous and the current element. */
-        for(size_t i = parentIndex + 2; i < tokenIndex - 1; i++) {
-            if(ctx->tokens[i].end + 1 > start)
-                start = ctx->tokens[i].end + 1;
-        }
-        if(ctx->json5[start] == '"' || ctx->json5[start] == '\'')
-            start++;
-    } else {
-        /* No previous element. Remove the quoation marks of the field name. */
-        start = ctx->tokens[tokenIndex-1].start;
-        if(start > 0 && (ctx->json5[start-1] == '"' || ctx->json5[start-1] == '\''))
-            start--;
-
-        /* Find the beginning of the next field in the object.
-         * This removes the comma after the current field. */
-        size_t oldIndex = ctx->index;
-        ctx->index = tokenIndex;
-        skipObject(ctx);
-        if(ctx->index < ctx->tokensSize && ctx->tokens[ctx->index].start < objEnd) {
-            end = ctx->tokens[ctx->index].start;
-            if(ctx->json5[end-1] == '"' || ctx->json5[end-1] == '\'')
-                end--;
-        }
-        ctx->index = oldIndex;
-    }
-
-    UA_assert(end > start);
-    UA_assert(start > objStart);
-
-    /* Move the offset from ctx->json5 to encoding->data */
-    start -= objStart;
-    end -= objStart;
-
-    UA_assert(end <= encoding->length);
-
-    /* Cut out the field we want to remove */
-    size_t after_len = encoding->length - end;
-    memmove(encoding->data + start, encoding->data + end, after_len);
-    encoding->length -= (end - start);
-}
-
 DECODE_JSON(ExtensionObject) {
     UA_ExtensionObject *dst = (UA_ExtensionObject*)p;
     CHECK_NULL_SKIP; /* Treat a null value as an empty DataValue */
@@ -2035,14 +2330,21 @@ DECODE_JSON(ExtensionObject) {
         return UA_STATUSCODE_GOOD;
     }
 
-    /* Store the index where the ExtensionObject begins */
+    /* Scan the object once for metadata and duplicate keys. */
     size_t beginIndex = ctx->index;
+    JsonFieldIndex fields[3] = {
+        {UA_JSONKEY_TYPEID, SIZE_MAX},
+        {UA_JSONKEY_ENCODING, SIZE_MAX},
+        {UA_JSONKEY_BODY, SIZE_MAX}
+    };
+    status ret = scanObjectFields(ctx, fields, 3);
+    if(ret != UA_STATUSCODE_GOOD)
+        return ret;
 
-    /* Search for non-JSON encoding */
+    /* Decode the optional non-JSON encoding. */
     UA_UInt64 encoding = 0;
-    size_t encIndex = 0;
-    status ret = lookAheadForKey(ctx, UA_JSONKEY_ENCODING, &encIndex);
-    if(ret == UA_STATUSCODE_GOOD) {
+    size_t encIndex = fields[1].valueIndex;
+    if(encIndex != SIZE_MAX) {
         const char *extObjEncoding = &ctx->json5[ctx->tokens[encIndex].start];
         size_t len = parseUInt64(extObjEncoding,
                                  getTokenLength(&ctx->tokens[encIndex]),
@@ -2051,76 +2353,43 @@ DECODE_JSON(ExtensionObject) {
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
-    /* Get the type NodeId index */
-    size_t typeIdIndex = 0;
-    ret = lookAheadForKey(ctx, UA_JSONKEY_TYPEID, &typeIdIndex);
-    if(ret != UA_STATUSCODE_GOOD)
+    /* Decode the type NodeId. */
+    size_t typeIdIndex = fields[0].valueIndex;
+    if(typeIdIndex == SIZE_MAX)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    /* Decode the type NodeId */
     UA_NodeId typeId;
     UA_NodeId_init(&typeId);
-    ctx->index = (UA_UInt16)typeIdIndex;
-    ret = NodeId_decodeJson(ctx, &typeId, &UA_TYPES[UA_TYPES_NODEID]);
-    ctx->index = beginIndex;
+    ParseCtx decodeCtx = *ctx;
+    decodeCtx.index = typeIdIndex;
+    ret = NodeId_decodeJson(&decodeCtx, &typeId, &UA_TYPES[UA_TYPES_NODEID]);
     if(ret != UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(&typeId); /* We don't have the global cleanup */
         return UA_STATUSCODE_BADDECODINGERROR;
     }
 
-    /* Lookup the type */
-    type = UA_findDataTypeWithCustom(&typeId, ctx->customTypes);
+    size_t bodyIndex = fields[2].valueIndex;
 
-    /* Unknown body type */
-    if(!type) {
-        /* FIXME: We need UA_EXTENSIONOBJECT_ENCODED_JSON when we parse an
-         * unknown type in JSON. But it is not defined in the standard. */
-        dst->encoding = (encoding != 2) ?
+    /* Binary and XML bodies stay encoded even if the datatype is known. */
+    if(encoding != 0) {
+        dst->encoding = (encoding == 1) ?
             UA_EXTENSIONOBJECT_ENCODED_BYTESTRING :
             UA_EXTENSIONOBJECT_ENCODED_XML;
         dst->content.encoded.typeId = typeId;
+        if(bodyIndex == SIZE_MAX)
+            return UA_STATUSCODE_BADDECODINGERROR;
+        decodeCtx.index = bodyIndex;
+        return ByteString_decodeJson(&decodeCtx,
+                                     &dst->content.encoded.body, NULL);
+    }
 
-        /* Get the body field index */
-        size_t bodyIndex = 0;
-        ret = lookAheadForKey(ctx, UA_JSONKEY_BODY, &bodyIndex);
-        if(ret != UA_STATUSCODE_GOOD) {
-            /* Only JSON structures can be encoded in-situ */
-            if(encoding != 0)
-                return UA_STATUSCODE_BADDECODINGERROR;
-
-            /* Extract the entire ExtensionObject object as the body */
-            size_t parentIndex = ctx->index;
-            ret = tokenToByteString(ctx, &dst->content.encoded.body);
-            if(ret != UA_STATUSCODE_GOOD)
-                return ret;
-
-            /* Remove the UaEncoding and UaTypeId field from the encoding.
-             * Remove the later field first. */
-            if(encIndex != 0 && encIndex > typeIdIndex)
-                removeFieldFromEncoding(ctx, &dst->content.encoded.body,
-                                        parentIndex, encIndex);
-
-            removeFieldFromEncoding(ctx, &dst->content.encoded.body,
-                                    parentIndex, typeIdIndex);
-
-            if(encIndex != 0 && encIndex < typeIdIndex)
-                removeFieldFromEncoding(ctx, &dst->content.encoded.body,
-                                        parentIndex, encIndex);
-
-            return UA_STATUSCODE_GOOD;
-        }
-
-        ctx->index = bodyIndex;
-        if(encoding != 0) {
-            /* Decode the body as a ByteString */
-            ret = ByteString_decodeJson(ctx, &dst->content.encoded.body, NULL);
-        } else {
-            /* Use the JSON encoding directly */
-            ret = tokenToByteString(ctx, &dst->content.encoded.body);
-        }
-        ctx->index = beginIndex;
-        skipObject(ctx);
-        return ret;
+    /* Lookup the JSON datatype. */
+    type = UA_findDataTypeWithCustom(&typeId, ctx->customTypes);
+    if(!type) {
+        dst->encoding = UA_EXTENSIONOBJECT_ENCODED_JSON;
+        dst->content.encoded.typeId = typeId;
+        decodeCtx.index = beginIndex;
+        return tokenToByteString(&decodeCtx, &dst->content.encoded.body);
     }
 
     /* No need to keep the TypeId */
@@ -2137,19 +2406,25 @@ DECODE_JSON(ExtensionObject) {
     dst->content.decoded.type = type;
     dst->encoding = UA_EXTENSIONOBJECT_DECODED;
 
-    /* Get the body field index */
     decodeJsonSignature decodeType = decodeJsonJumpTable[type->typeKind];
-    size_t bodyIndex = ctx->index;
-    ret = lookAheadForKey(ctx, UA_JSONKEY_BODY, &bodyIndex); /* Can fail */
-    if(ret == UA_STATUSCODE_GOOD) {
-        ctx->index = bodyIndex;
-        ret = decodeType(ctx, dst->content.decoded.data, type);
-        ctx->index = beginIndex;
-        skipObject(ctx);
-        return ret;
+    if(bodyIndex != SIZE_MAX) {
+        decodeCtx.index = bodyIndex;
+        return decodeType(&decodeCtx, dst->content.decoded.data, type);
     }
 
-    return decodeType(ctx, dst->content.decoded.data, type);
+    /* Only JSON structures without an explicit encoding can be in-situ. */
+    if(encoding != 0)
+        return UA_STATUSCODE_BADDECODINGERROR;
+
+    decodeCtx.index = beginIndex;
+    if(type->typeKind == UA_DATATYPEKIND_STRUCTURE ||
+       type->typeKind == UA_DATATYPEKIND_OPTSTRUCT)
+        return decodeJsonStructureExtensionObject(
+            &decodeCtx, dst->content.decoded.data, type);
+    if(type->typeKind == UA_DATATYPEKIND_UNION)
+        return decodeJsonUnionExtensionObject(
+            &decodeCtx, dst->content.decoded.data, type);
+    return decodeType(&decodeCtx, dst->content.decoded.data, type);
 }
 
 static status
@@ -2251,13 +2526,14 @@ DiagnosticInfoInner_decodeJson(ParseCtx* ctx, void* dst, const UA_DataType* type
     return DiagnosticInfo_decodeJson(ctx, inner, type);
 }
 
-status
-decodeFields(ParseCtx *ctx, DecodeEntry *entries, size_t entryCount) {
+static status
+decodeFieldsInternal(ParseCtx *ctx, DecodeEntry *entries, size_t entryCount,
+                     UA_Boolean allowUnknown) {
     CHECK_TOKEN_BOUNDS;
     CHECK_NULL_SKIP; /* null is treated like an empty object */
 
-    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION - 1)
-        return UA_STATUSCODE_BADENCODINGERROR;
+    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION)
+        return UA_STATUSCODE_BADDECODINGERROR;
 
     /* Keys and values are counted separately */
     CHECK_OBJECT;
@@ -2301,6 +2577,11 @@ decodeFields(ParseCtx *ctx, DecodeEntry *entries, size_t entryCount) {
 
         /* The key is unknown */
         if(!entry) {
+            if(allowUnknown) {
+                ctx->index++; /* key -> value */
+                skipObject(ctx);
+                continue;
+            }
             ret = UA_STATUSCODE_BADDECODINGERROR;
             break;
         }
@@ -2316,8 +2597,12 @@ decodeFields(ParseCtx *ctx, DecodeEntry *entries, size_t entryCount) {
             continue;
         }
 
-        /* A null-value, skip the decoding (the value is already initialized) */
+        /* A null-value is only valid for nullable fields. */
         if(currentTokenType(ctx) == CJ5_TOKEN_NULL && !entry->function) {
+            if(!entry->type || !isJsonNullable(entry->type)) {
+                ctx->depth--;
+                return UA_STATUSCODE_BADDECODINGERROR;
+            }
             ctx->index++; /* skip null value */
             continue;
         }
@@ -2335,10 +2620,31 @@ decodeFields(ParseCtx *ctx, DecodeEntry *entries, size_t entryCount) {
     return ret;
 }
 
+status
+decodeFields(ParseCtx *ctx, DecodeEntry *entries, size_t entryCount) {
+    return decodeFieldsInternal(ctx, entries, entryCount, false);
+}
+
+status
+decodeFieldsAllowUnknown(ParseCtx *ctx, DecodeEntry *entries,
+                         size_t entryCount) {
+    return decodeFieldsInternal(ctx, entries, entryCount, true);
+}
+
 static status
-Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type) {
+Array_decodeJson(ParseCtx *ctx, void *dst_, const UA_DataType *type) {
+    void **dst = (void**)dst_;
+
     /* Save the length of the array */
     size_t *size_ptr = (size_t*) dst - 1;
+
+    /* A null JSON array represents a null OPC UA array. */
+    if(currentTokenType(ctx) == CJ5_TOKEN_NULL) {
+        *size_ptr = 0;
+        *dst = NULL;
+        ctx->index++;
+        return UA_STATUSCODE_GOOD;
+    }
 
     if(currentTokenType(ctx) != CJ5_TOKEN_ARRAY)
         return UA_STATUSCODE_BADDECODINGERROR;
@@ -2356,6 +2662,8 @@ Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type) {
     }
 
     /* Allocate memory */
+    if(length > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADDECODINGERROR;
     *dst = UA_calloc(length, type->memSize);
     if(*dst == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -2365,6 +2673,11 @@ Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type) {
     uintptr_t ptr = (uintptr_t)*dst;
     for(size_t i = 0; i < length; ++i) {
         if(ctx->tokens[ctx->index].type == CJ5_TOKEN_NULL) {
+            if(!isJsonNullable(type)) {
+                UA_Array_delete(*dst, i, type);
+                *dst = NULL;
+                return UA_STATUSCODE_BADDECODINGERROR;
+            }
             ptr += type->memSize;
             ctx->index++;
             continue;
@@ -2384,42 +2697,221 @@ Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type) {
 }
 
 static status
-decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type) {
-    /* Check the recursion limit */
-    if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION - 1)
-        return UA_STATUSCODE_BADENCODINGERROR;
-    ctx->depth++;
+OptionalScalar_decodeJson(ParseCtx *ctx, void *dst,
+                          const UA_DataType *type) {
+    void *value = UA_calloc(1, type->memSize);
+    if(!value)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    *(void**)dst = value;
+    if(currentTokenType(ctx) == CJ5_TOKEN_NULL) {
+        ctx->index++;
+        return UA_STATUSCODE_GOOD;
+    }
+    return decodeJsonJumpTable[type->typeKind](ctx, value, type);
+}
 
+static status
+OptionalArray_decodeJson(ParseCtx *ctx, void *dst,
+                         const UA_DataType *type) {
+    if(currentTokenType(ctx) == CJ5_TOKEN_NULL) {
+        size_t *length = (size_t*)dst - 1;
+        *length = 0;
+        *(void**)dst = UA_EMPTY_ARRAY_SENTINEL;
+        ctx->index++;
+        return UA_STATUSCODE_GOOD;
+    }
+    return Array_decodeJson(ctx, dst, type);
+}
+
+static status
+decodeJsonStructureInternal(ParseCtx *ctx, void *dst, const UA_DataType *type,
+                            UA_Boolean extensionObject) {
     uintptr_t ptr = (uintptr_t)dst;
     status ret = UA_STATUSCODE_GOOD;
-    u8 membersSize = type->membersSize;
+    const UA_Boolean optional = (type->typeKind == UA_DATATYPEKIND_OPTSTRUCT);
+    size_t offset = (extensionObject ? 1 : 0) + (optional ? 1 : 0);
+    size_t membersSize = type->membersSize + offset;
     UA_STACKARRAY(DecodeEntry, entries, membersSize);
-    for(size_t i = 0; i < membersSize; ++i) {
+    memset(entries, 0, sizeof(DecodeEntry) * membersSize);
+    size_t entryIndex = 0;
+    if(extensionObject) {
+        entries[entryIndex++] =
+            (DecodeEntry){UA_JSONKEY_TYPEID, NULL, NULL, false, NULL};
+    }
+    UA_UInt32 encodingMask = 0;
+    size_t encodingMaskIndex = SIZE_MAX;
+    if(optional) {
+        encodingMaskIndex = entryIndex;
+        entries[entryIndex++] =
+            (DecodeEntry){UA_JSONKEY_ENCODINGMASK, &encodingMask, NULL, false,
+                          &UA_TYPES[UA_TYPES_UINT32]};
+    }
+    for(size_t i = 0; i < type->membersSize; ++i, ++entryIndex) {
         const UA_DataTypeMember *m = &type->members[i];
         const UA_DataType *mt = m->memberType;
-        entries[i].type = mt;
-        entries[i].fieldName = m->memberName;
-        entries[i].found = false;
+        entries[entryIndex].type = mt;
+        entries[entryIndex].fieldName = m->memberName;
         if(!m->isArray) {
             ptr += m->padding;
-            entries[i].fieldPointer = (void*)ptr;
-            entries[i].function = NULL;
-            ptr += mt->memSize;
+            entries[entryIndex].fieldPointer = (void*)ptr;
+            if(m->isOptional)
+                entries[entryIndex].function = OptionalScalar_decodeJson;
+            ptr += m->isOptional ? sizeof(void*) : mt->memSize;
         } else {
             ptr += m->padding;
             ptr += sizeof(size_t);
-            entries[i].fieldPointer = (void*)ptr;
-            entries[i].function = (decodeJsonSignature)Array_decodeJson;
+            entries[entryIndex].fieldPointer = (void*)ptr;
+            entries[entryIndex].function = m->isOptional ?
+                OptionalArray_decodeJson : Array_decodeJson;
             ptr += sizeof(void*);
         }
     }
 
     ret = decodeFields(ctx, entries, membersSize);
 
-    if(ctx->depth == 0)
-        return UA_STATUSCODE_BADENCODINGERROR;
-    ctx->depth--;
+    /* Compact JSON uses EncodingMask. Materialize optional fields whose bit is
+     * set even when their default value was omitted from the object. */
+    if(ret == UA_STATUSCODE_GOOD && optional &&
+       entries[encodingMaskIndex].found) {
+        size_t optionalIndex = 0;
+        entryIndex = offset;
+        for(size_t i = 0; i < type->membersSize; i++, entryIndex++) {
+            const UA_DataTypeMember *m = &type->members[i];
+            if(!m->isOptional)
+                continue;
+            if(optionalIndex >= 32) {
+                ret = UA_STATUSCODE_BADDECODINGERROR;
+                break;
+            }
+            UA_Boolean inMask =
+                (encodingMask & ((UA_UInt32)1 << optionalIndex)) != 0;
+            if(entries[entryIndex].found != inMask) {
+                if(entries[entryIndex].found) {
+                    ret = UA_STATUSCODE_BADDECODINGERROR;
+                    break;
+                }
+                if(m->isArray) {
+                    *(void**)entries[entryIndex].fieldPointer =
+                        UA_EMPTY_ARRAY_SENTINEL;
+                } else {
+                    void *value = UA_calloc(1, m->memberType->memSize);
+                    if(!value) {
+                        ret = UA_STATUSCODE_BADOUTOFMEMORY;
+                        break;
+                    }
+                    *(void**)entries[entryIndex].fieldPointer = value;
+                }
+            }
+            optionalIndex++;
+        }
+        if(optionalIndex < 32 &&
+           (encodingMask >> optionalIndex) != 0)
+            ret = UA_STATUSCODE_BADDECODINGERROR;
+    }
+
     return ret;
+}
+
+static status
+decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type) {
+    return decodeJsonStructureInternal(ctx, dst, type, false);
+}
+
+static status
+decodeJsonStructureExtensionObject(ParseCtx *ctx, void *dst,
+                                   const UA_DataType *type) {
+    return decodeJsonStructureInternal(ctx, dst, type, true);
+}
+
+static status
+decodeJsonUnionInternal(ParseCtx *ctx, void *dst, const UA_DataType *type,
+                        UA_Boolean extensionObject) {
+    CHECK_OBJECT;
+
+    /* Determine the selected member before decoding. This prevents two member
+     * fields from being decoded into the same union storage on malformed input. */
+    ParseCtx scan = *ctx;
+    size_t keyCount = (size_t)scan.tokens[scan.index].size / 2;
+    scan.index++;
+    UA_UInt32 selection = 0;
+    UA_UInt32 switchField = 0;
+    UA_Boolean switchFound = false;
+    UA_Boolean typeIdFound = false;
+    for(size_t key = 0; key < keyCount; key++) {
+        UA_assert(currentTokenType(&scan) == CJ5_TOKEN_STRING);
+        const cj5_token *keyToken = &scan.tokens[scan.index++];
+        size_t valueIndex = scan.index;
+
+        if(jsoneq(scan.json5, keyToken, UA_JSONKEY_TYPEID) == 0) {
+            if(!extensionObject || typeIdFound)
+                return UA_STATUSCODE_BADDECODINGERROR;
+            typeIdFound = true;
+        } else if(jsoneq(scan.json5, keyToken, UA_JSONKEY_SWITCHFIELD) == 0) {
+            if(switchFound)
+                return UA_STATUSCODE_BADDECODINGERROR;
+            switchFound = true;
+            status ret = UInt32_decodeJson(&scan, &switchField,
+                                           &UA_TYPES[UA_TYPES_UINT32]);
+            if(ret != UA_STATUSCODE_GOOD)
+                return ret;
+        } else {
+            UA_UInt32 memberSelection = 0;
+            for(size_t i = 0; i < type->membersSize; i++) {
+                if(jsoneq(scan.json5, keyToken,
+                          type->members[i].memberName) == 0) {
+                    memberSelection = (UA_UInt32)i + 1;
+                    break;
+                }
+            }
+            if(memberSelection == 0 || selection != 0)
+                return UA_STATUSCODE_BADDECODINGERROR;
+            selection = memberSelection;
+        }
+
+        scan.index = valueIndex;
+        skipObject(&scan);
+    }
+
+    if(switchField > type->membersSize ||
+       (selection != 0 && switchFound && switchField != selection))
+        return UA_STATUSCODE_BADDECODINGERROR;
+    if(selection == 0)
+        selection = switchField;
+
+    DecodeEntry entries[3];
+    memset(entries, 0, sizeof(entries));
+    size_t entriesSize = 0;
+    if(extensionObject)
+        entries[entriesSize++] =
+            (DecodeEntry){UA_JSONKEY_TYPEID, NULL, NULL, false, NULL};
+    entries[entriesSize++] =
+        (DecodeEntry){UA_JSONKEY_SWITCHFIELD, NULL, NULL, false, NULL};
+    if(selection != 0) {
+        const UA_DataTypeMember *m = &type->members[selection - 1];
+        entries[entriesSize].fieldName = m->memberName;
+        entries[entriesSize].type = m->memberType;
+        uintptr_t ptr = (uintptr_t)dst + m->padding;
+        if(m->isArray) {
+            ptr += sizeof(size_t);
+            entries[entriesSize].function = Array_decodeJson;
+        }
+        entries[entriesSize].fieldPointer = (void*)ptr;
+        entriesSize++;
+    }
+
+    *(UA_UInt32*)dst = selection;
+    return decodeFields(ctx, entries, entriesSize);
+}
+
+static status
+decodeJsonUnion(ParseCtx *ctx, void *dst, const UA_DataType *type) {
+    return decodeJsonUnionInternal(ctx, dst, type, false);
+}
+
+static status
+decodeJsonUnionExtensionObject(ParseCtx *ctx, void *dst,
+                               const UA_DataType *type) {
+    return decodeJsonUnionInternal(ctx, dst, type, true);
 }
 
 static status
@@ -2455,10 +2947,10 @@ const decodeJsonSignature decodeJsonJumpTable[UA_DATATYPEKINDS] = {
     Variant_decodeJson,
     DiagnosticInfo_decodeJson,
     decodeJsonNotImplemented, /* Decimal */
-    Int32_decodeJson, /* Enum */
+    Enum_decodeJson,
     decodeJsonStructure,
-    decodeJsonNotImplemented, /* Structure with optional fields */
-    decodeJsonNotImplemented, /* Union */
+    decodeJsonStructure, /* Structure with optional fields */
+    decodeJsonUnion,
     decodeJsonNotImplemented /* BitfieldCluster */
 };
 
@@ -2475,6 +2967,10 @@ tokenize(ParseCtx *ctx, const UA_ByteString *src, size_t tokensSize,
      * have needed */
     if(r.error == CJ5_ERROR_OVERFLOW &&
        tokensSize != r.num_tokens) {
+#if SIZE_MAX <= UINT_MAX
+        if((size_t)r.num_tokens > SIZE_MAX / sizeof(cj5_token))
+            return UA_STATUSCODE_BADDECODINGERROR;
+#endif
         ctx->tokens = (cj5_token*)
             UA_malloc(sizeof(cj5_token) * r.num_tokens);
         if(!ctx->tokens)
@@ -2503,6 +2999,9 @@ UA_decodeJson(const UA_ByteString *src, void *dst, const UA_DataType *type,
     if(!dst || !src || !type)
         return UA_STATUSCODE_BADARGUMENTSMISSING;
 
+    /* The destination is always initialized, including tokenizer failures. */
+    memset(dst, 0, type->memSize);
+
     /* Set up the context */
     cj5_token tokens[UA_JSON_MAXTOKENCOUNT];
     ParseCtx ctx;
@@ -2522,12 +3021,12 @@ UA_decodeJson(const UA_ByteString *src, void *dst, const UA_DataType *type,
     if(ret != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    memset(dst, 0, type->memSize); /* Initialize the value */
     ret = decodeJsonJumpTable[type->typeKind](&ctx, dst, type);
 
-    /* Sanity check if all tokens were processed */
-    if(ctx.index != ctx.tokensSize &&
-       ctx.index != ctx.tokensSize - 1)
+    /* Boundary decoding intentionally stops after the first JSON value.
+     * Preserve decoding failures, especially allocation errors. */
+    if(ret == UA_STATUSCODE_GOOD && (!options || !options->decodedLength) &&
+       ctx.index != ctx.tokensSize)
         ret = UA_STATUSCODE_BADDECODINGERROR;
 
  cleanup:

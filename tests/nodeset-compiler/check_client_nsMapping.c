@@ -20,29 +20,29 @@
 #include "client/ua_client_internal.h"
 
 UA_Server *server;
-UA_Boolean running;
+UA_atomic(uintptr_t) running;
 THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
 
 static void setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
 
     size_t idx = LONG_MAX;
     UA_StatusCode retval = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/DI/"), &idx);
     if(retval != UA_STATUSCODE_GOOD) {
-        retval = namespace_tests_di_generated(server);
+        retval = namespace_tests_di_generated(server, true);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     }
     retval = UA_Server_getNamespaceByName(server, UA_STRING("http://PLCopen.org/OpcUa/IEC61131-3/"), &idx);
     if(retval != UA_STATUSCODE_GOOD) {
-        retval = namespace_tests_plc_generated(server);
+        retval = namespace_tests_plc_generated(server, true);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     }
 
@@ -66,7 +66,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);

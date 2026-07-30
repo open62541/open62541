@@ -8,6 +8,9 @@
 #include <open62541/server.h>
 #include <open62541/driver/alarms_conditions.h>
 #include <open62541/server_config_default.h>
+#include "server/ua_server_internal.h"
+#include "server/ua_services.h"
+#include "server/ua_subscription.h"
 #include "test_helpers.h"
 
 #include <check.h>
@@ -35,6 +38,9 @@ static void setup(void) {
 
 static void teardown(void) {
 #ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
+    /* Tests with Sessions start the server */
+    if(UA_Server_getLifecycleState(server_ac) != UA_LIFECYCLESTATE_STOPPED)
+        ck_assert_uint_eq(UA_Server_run_shutdown(server_ac), UA_STATUSCODE_GOOD);
     acDriver_ac->drv.stop(&acDriver_ac->drv);
     ck_assert_uint_eq(UA_Server_removeDriver(server_ac, &acDriver_ac->drv),
                       UA_STATUSCODE_GOOD);
@@ -1471,6 +1477,61 @@ START_TEST(confirmCallback_withRemoveBranch) {
     acDriver_ac->deleteCondition(acDriver_ac, cond, source);
 } END_TEST
 
+/* Calling Acknowledge with an empty (data == NULL) EventId argument must be
+ * rejected instead of being dereferenced while matching it against the
+ * condition's branches. */
+START_TEST(acknowledgeMethodCallback_emptyEventId) {
+    UA_Server_getConfig(server_ac)->allowEmptyVariables = UA_RULEHANDLING_ACCEPT;
+
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createTestCondition(
+        server_ac,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE),
+        "EmptyEventIdAckCond", source);
+
+    UA_Variant val;
+    UA_Boolean enabled = true;
+    UA_Variant_setScalar(&val, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_StatusCode retval = acDriver_ac->setConditionVariableFieldProperty(acDriver_ac, cond, &val,
+        UA_QUALIFIEDNAME(0, "EnabledState"),
+        UA_QUALIFIEDNAME(0, "Id"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Boolean retain = true;
+    UA_Variant_setScalar(&val, &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    retval = acDriver_ac->setConditionField(acDriver_ac, cond, &val,
+                                            UA_QUALIFIEDNAME(0, "Retain"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ByteString eventId = UA_BYTESTRING_NULL;
+    retval = acDriver_ac->triggerConditionEvent(acDriver_ac, cond, source, &eventId);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&eventId);
+
+    /* EventId argument is a ByteString that is empty: data == NULL. An
+     * argument without a type is already rejected by the argument type check
+     * before the method callback runs. */
+    UA_Variant in[2];
+    UA_ByteString emptyEventId = UA_BYTESTRING_NULL;
+    UA_Variant_setScalar(&in[0], &emptyEventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "ack");
+    UA_Variant_init(&in[1]);
+    UA_Variant_setScalar(&in[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = cond;
+    req.methodId = UA_NODEID_NUMERIC(0, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE);
+    req.inputArguments = in;
+    req.inputArgumentsSize = 2;
+
+    UA_CallMethodResult result = UA_Server_call(server_ac, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADEVENTIDUNKNOWN);
+    UA_CallMethodResult_clear(&result);
+
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
 /* Test enable/disable with re-enable: cover the enteringEnabled callback path fully */
 START_TEST(enableDisable_reEnable) {
     UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
@@ -1712,6 +1773,1143 @@ START_TEST(addDriver_rejectsDuplicateAlarmsConditions) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(conditionRefresh_replacedInputArguments) {
+    (void)createTestCondition(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_OFFNORMALALARMTYPE),
+        "Condition refresh validation", UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER));
+
+    const UA_NodeId inputArgumentsId = UA_NODEID_NUMERIC(
+        0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH_INPUTARGUMENTS);
+    UA_StatusCode retval =
+        UA_Server_deleteNode(server_ac, inputArgumentsId, true);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Argument argument;
+    UA_Argument_init(&argument);
+    argument.name = UA_STRING("SubscriptionId");
+    argument.dataType = UA_TYPES[UA_TYPES_BOOLEAN].typeId;
+    argument.valueRank = UA_VALUERANK_SCALAR;
+
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "InputArguments");
+    attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
+    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    UA_UInt32 arrayDimension = 1;
+    attr.arrayDimensionsSize = 1;
+    attr.arrayDimensions = &arrayDimension;
+    UA_Variant_setArray(&attr.value, &argument, 1,
+                        &UA_TYPES[UA_TYPES_ARGUMENT]);
+
+    retval = UA_Server_addVariableNode(
+        server_ac, inputArgumentsId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
+        UA_QUALIFIEDNAME(0, "InputArguments"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE), attr, NULL, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Boolean value = true;
+    UA_Variant input;
+    UA_Variant_init(&input);
+    UA_Variant_setScalar(&input, &value, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_CallMethodRequest request;
+    UA_CallMethodRequest_init(&request);
+    request.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE);
+    request.methodId = UA_NODEID_NUMERIC(
+        0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH);
+    request.inputArgumentsSize = 1;
+    request.inputArguments = &input;
+
+    UA_CallMethodResult result = UA_Server_call(server_ac, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    UA_CallMethodResult_clear(&result);
+}
+END_TEST
+
+static const UA_UInt32 eventMethodIds[] = {
+    UA_NS0ID_CONDITIONTYPE_ADDCOMMENT,
+    UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+    UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM
+};
+
+static UA_StatusCode
+callConditionMethod(UA_NodeId condition, UA_UInt32 methodId,
+                    size_t inputSize, UA_Variant *input) {
+    UA_CallMethodRequest request;
+    UA_CallMethodRequest_init(&request);
+    request.objectId = condition;
+    request.methodId = UA_NODEID_NUMERIC(0, methodId);
+    request.inputArgumentsSize = inputSize;
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server_ac, &request);
+    UA_StatusCode status = result.statusCode;
+    ck_assert_uint_eq(result.outputArgumentsSize, 0);
+    UA_CallMethodResult_clear(&result);
+    return status;
+}
+
+static void
+setMethodConditionState(UA_NodeId condition, char *name, UA_Boolean state) {
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &state, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    ck_assert_uint_eq(acDriver_ac->setConditionVariableFieldProperty(
+        acDriver_ac, condition, &value, UA_QUALIFIEDNAME(0, name),
+        UA_QUALIFIEDNAME(0, "Id")), UA_STATUSCODE_GOOD);
+}
+
+static void
+assertMethodConditionState(UA_NodeId condition, char *name, UA_Boolean expected) {
+    UA_QualifiedName path[2] = {UA_QUALIFIEDNAME(0, name), UA_QUALIFIEDNAME(0, "Id")};
+    UA_BrowsePathResult result =
+        UA_Server_browseSimplifiedBrowsePath(server_ac, condition, 2, path);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.targetsSize, 1);
+    UA_Variant value;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Server_readValue(
+        server_ac, result.targets[0].targetId.nodeId, &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_BOOLEAN]));
+    ck_assert_uint_eq(*(UA_Boolean *)value.data, expected);
+    UA_Variant_clear(&value);
+    UA_BrowsePathResult_clear(&result);
+}
+
+static void
+setMethodConditionRetain(UA_NodeId condition, UA_Boolean retain) {
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    ck_assert_uint_eq(acDriver_ac->setConditionField(
+        acDriver_ac, condition, &value, UA_QUALIFIEDNAME(0, "Retain")),
+        UA_STATUSCODE_GOOD);
+}
+
+static UA_NodeId
+createMethodCondition(void) {
+    return createTestCondition(server_ac,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OFFNORMALALARMTYPE), "Method condition",
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER));
+}
+
+static UA_ByteString
+triggerMethodCondition(UA_NodeId condition) {
+    UA_ByteString eventId = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(acDriver_ac->triggerConditionEvent(
+        acDriver_ac, condition, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &eventId),
+        UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(eventId.length, 0);
+    return eventId;
+}
+
+START_TEST(conditionMethods_enableDisable) {
+    UA_NodeId condition = createMethodCondition();
+    assertMethodConditionState(condition, "EnabledState", false);
+    ck_assert_uint_eq(callConditionMethod(condition, UA_NS0ID_CONDITIONTYPE_DISABLE, 0, NULL),
+                      UA_STATUSCODE_BADCONDITIONALREADYDISABLED);
+    ck_assert_uint_eq(callConditionMethod(condition, UA_NS0ID_CONDITIONTYPE_ENABLE, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+    assertMethodConditionState(condition, "EnabledState", true);
+    ck_assert_uint_eq(callConditionMethod(condition, UA_NS0ID_CONDITIONTYPE_ENABLE, 0, NULL),
+                      UA_STATUSCODE_BADCONDITIONALREADYENABLED);
+    ck_assert_uint_eq(callConditionMethod(condition, UA_NS0ID_CONDITIONTYPE_DISABLE, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+    assertMethodConditionState(condition, "EnabledState", false);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionMethods_commentAndState) {
+    unsigned method = (unsigned)_i / 2;
+    UA_NodeId condition = createMethodCondition();
+    setMethodConditionState(condition, "EnabledState", true);
+    setMethodConditionState(condition, "AckedState", false);
+    setMethodConditionState(condition, "ConfirmedState", false);
+    setMethodConditionRetain(condition, true);
+
+    UA_LocalizedText previous = UA_LOCALIZEDTEXT("en", "previous comment");
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &previous, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    ck_assert_uint_eq(acDriver_ac->setConditionField(
+        acDriver_ac, condition, &value, UA_QUALIFIEDNAME(0, "Comment")), UA_STATUSCODE_GOOD);
+    UA_ByteString eventId = triggerMethodCondition(condition);
+    UA_LocalizedText comment = (_i % 2) ? UA_LOCALIZEDTEXT(NULL, NULL) :
+        UA_LOCALIZEDTEXT("en", "operator comment");
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&input[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    ck_assert_uint_eq(callConditionMethod(condition, eventMethodIds[method], 2, input),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(readConditionField(server_ac, condition, "Comment", &value),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]));
+    ck_assert(UA_LocalizedText_equal((UA_LocalizedText *)value.data,
+                                    (_i % 2) ? &previous : &comment));
+    UA_Variant_clear(&value);
+    if(method > 0)
+        assertMethodConditionState(condition, method == 1 ? "AckedState" : "ConfirmedState", true);
+
+    /* The successful call replaces the last event ID. */
+    ck_assert_uint_eq(callConditionMethod(condition, eventMethodIds[method], 2, input),
+                      UA_STATUSCODE_BADEVENTIDUNKNOWN);
+    UA_ByteString_clear(&eventId);
+    if(method > 0) {
+        eventId = triggerMethodCondition(condition);
+        ck_assert_uint_eq(callConditionMethod(condition, eventMethodIds[method], 2, input),
+            method == 1 ? UA_STATUSCODE_BADCONDITIONBRANCHALREADYACKED :
+                          UA_STATUSCODE_BADCONDITIONBRANCHALREADYCONFIRMED);
+        UA_ByteString_clear(&eventId);
+    }
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionMethods_notRetained) {
+    UA_NodeId condition = createMethodCondition();
+    setMethodConditionState(condition, "EnabledState", true);
+    setMethodConditionRetain(condition, true);
+    UA_ByteString eventId = triggerMethodCondition(condition);
+    setMethodConditionRetain(condition, false);
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "ignored comment");
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&input[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    ck_assert_uint_eq(callConditionMethod(condition, eventMethodIds[_i], 2, input),
+                      UA_STATUSCODE_BADCONDITIONDISABLED);
+    assertMethodConditionState(condition, "EnabledState", true);
+    UA_ByteString_clear(&eventId);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionMethods_validateCallbackArguments) {
+    UA_NodeId condition = createMethodCondition();
+    UA_NodeId sessionId = UA_NODEID_NULL;
+    UA_ByteString eventId = UA_BYTESTRING("unknown");
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "ignored comment");
+    UA_UInt32 invalid = 42;
+    for(unsigned method = 0; method < 3; method++) {
+        UA_NodeId methodId = UA_NODEID_NUMERIC(0, eventMethodIds[method]);
+        UA_MethodCallback callback = NULL;
+        ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server_ac, methodId, &callback),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(callback != NULL);
+        /* Callback validation also protects against changed InputArguments metadata. */
+        for(unsigned malformed = 0; malformed < 4; malformed++) {
+            UA_Variant input[2];
+            UA_Variant_setScalar(&input[0], &eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+            UA_Variant_setScalar(&input[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+            if(malformed == 1)
+                UA_Variant_setScalar(&input[0], &invalid, &UA_TYPES[UA_TYPES_UINT32]);
+            if(malformed == 2)
+                UA_Variant_setScalar(&input[1], &invalid, &UA_TYPES[UA_TYPES_UINT32]);
+            if(malformed == 3)
+                UA_Variant_setArray(&input[0], &eventId, 1, &UA_TYPES[UA_TYPES_BYTESTRING]);
+            ck_assert_uint_eq(callback(server_ac, &sessionId, NULL, &methodId, NULL,
+                &condition, NULL, malformed == 0 ? 0 : 2, input, 0, NULL),
+                UA_STATUSCODE_BADINVALIDARGUMENT);
+        }
+    }
+    assertMethodConditionState(condition, "EnabledState", false);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionMethods_rejectTypeAndStoppedDriver) {
+    UA_NodeId condition = createMethodCondition();
+    UA_NodeId sessionId = UA_NODEID_NULL;
+    UA_NodeId typeId = UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE);
+    UA_ByteString eventId = UA_BYTESTRING("unknown");
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "ignored comment");
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&input[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    static const UA_UInt32 methods[] = {
+        UA_NS0ID_CONDITIONTYPE_ENABLE, UA_NS0ID_CONDITIONTYPE_DISABLE,
+        UA_NS0ID_CONDITIONTYPE_ADDCOMMENT,
+        UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+        UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM
+    };
+    for(unsigned i = 0; i < 5; i++) {
+        UA_NodeId methodId = UA_NODEID_NUMERIC(0, methods[i]);
+        UA_MethodCallback callback = NULL;
+        ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server_ac, methodId, &callback),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(callback != NULL);
+        ck_assert_uint_eq(callback(server_ac, &sessionId, NULL, &methodId, NULL,
+            &typeId, NULL, i < 2 ? 0 : 2, input, 0, NULL), UA_STATUSCODE_BADNODEIDINVALID);
+        acDriver_ac->drv.stop(&acDriver_ac->drv);
+        ck_assert_uint_eq(callback(server_ac, &sessionId, NULL, &methodId, NULL,
+            &condition, NULL, i < 2 ? 0 : 2, input, 0, NULL), UA_STATUSCODE_BADNOTSUPPORTED);
+        ck_assert_uint_eq(acDriver_ac->drv.start(&acDriver_ac->drv), UA_STATUSCODE_GOOD);
+    }
+    assertMethodConditionState(condition, "EnabledState", false);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionRefresh_callbackValidation) {
+    UA_NodeId condition = createMethodCondition();
+    UA_NodeId sessionId = UA_NODEID_NULL;
+    UA_NodeId typeId = UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE);
+    UA_UInt32 id = 0;
+    UA_Boolean invalid = true;
+    for(unsigned method = 0; method < 2; method++) {
+        UA_NodeId methodId = UA_NODEID_NUMERIC(0, method == 0 ?
+            UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH : UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2);
+        UA_MethodCallback callback = NULL;
+        ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server_ac, methodId, &callback),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(callback != NULL);
+        for(unsigned malformed = 0; malformed < 3; malformed++) {
+            UA_Variant input[2], output;
+            UA_Variant_init(&output);
+            UA_Variant_setScalar(&input[0], &id, &UA_TYPES[UA_TYPES_UINT32]);
+            UA_Variant_setScalar(&input[1], &id, &UA_TYPES[UA_TYPES_UINT32]);
+            if(malformed == 2)
+                UA_Variant_setScalar(&input[method], &invalid, &UA_TYPES[UA_TYPES_BOOLEAN]);
+            ck_assert_uint_eq(callback(server_ac, &sessionId, NULL, &methodId, NULL,
+                &typeId, NULL, malformed == 0 ? 0 : method + 1, input,
+                malformed == 1 ? 1 : 0, &output), malformed == 1 ?
+                UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_BADINVALIDARGUMENT);
+            ck_assert(UA_Variant_isEmpty(&output));
+        }
+    }
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionDriver_rejectInvalidLifecycle) {
+    UA_AlarmConditionsDriver *unattached = UA_AlarmsConditionsDriver(UA_KEYVALUEMAP_NULL);
+    ck_assert_ptr_ne(unattached, NULL);
+    ck_assert_uint_eq(unattached->drv.start(&unattached->drv), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(unattached->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert_uint_eq(unattached->drv.free(&unattached->drv), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(acDriver_ac->drv.start(&acDriver_ac->drv), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->drv.free(&acDriver_ac->drv), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->drv.state, UA_LIFECYCLESTATE_STARTED);
+    UA_NodeId condition = createMethodCondition();
+    assertMethodConditionState(condition, "EnabledState", false);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionDriver_stoppedOperationsPreserveState) {
+    UA_NodeId condition = createMethodCondition();
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId type = UA_NODEID_NUMERIC(0, UA_NS0ID_OFFNORMALALARMTYPE);
+    UA_NodeId sentinel = UA_NODEID_NUMERIC(1, 12345);
+    UA_NodeId output = sentinel;
+    UA_ByteString eventId = UA_BYTESTRING("unchanged");
+    UA_ByteString originalEventId = eventId;
+    UA_Boolean enabled = true;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    acDriver_ac->drv.stop(&acDriver_ac->drv);
+
+    ck_assert_uint_eq(acDriver_ac->setConditionField(acDriver_ac, condition, &value,
+        UA_QUALIFIEDNAME(0, "Retain")), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->setConditionVariableFieldProperty(acDriver_ac, condition,
+        &value, UA_QUALIFIEDNAME(0, "EnabledState"), UA_QUALIFIEDNAME(0, "Id")),
+        UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->triggerConditionEvent(acDriver_ac, condition, source,
+        &eventId), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->addConditionOptionalField(acDriver_ac, condition, type,
+        UA_QUALIFIEDNAME(0, "LocalTime"), &output), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->addConditionBegin(acDriver_ac, UA_NODEID_NULL, type,
+        UA_QUALIFIEDNAME(1, "Stopped condition"), &output), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->addConditionFinish(acDriver_ac, condition, source,
+        UA_NODEID_NULL), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->createCondition(acDriver_ac, UA_NODEID_NULL, type,
+        UA_QUALIFIEDNAME(1, "Stopped condition"), source, UA_NODEID_NULL, &output),
+        UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->setConditionTwoStateVariableCallback(acDriver_ac, condition,
+        source, false, testTwoStateCallback, UA_ENTERING_ENABLEDSTATE),
+        UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, condition, source),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->setLimitState(acDriver_ac, condition, 50.0),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(acDriver_ac->setExpirationDate(acDriver_ac, condition, UA_BYTESTRING_NULL),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert(UA_NodeId_equal(&output, &sentinel));
+    ck_assert_ptr_eq(eventId.data, originalEventId.data);
+    ck_assert_uint_eq(eventId.length, originalEventId.length);
+
+    ck_assert_uint_eq(acDriver_ac->drv.start(&acDriver_ac->drv), UA_STATUSCODE_GOOD);
+    assertMethodConditionState(condition, "EnabledState", false);
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(readConditionField(server_ac, condition, "Retain", &value),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_BOOLEAN]));
+    ck_assert(!*(UA_Boolean *)value.data);
+    UA_Variant_clear(&value);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionOptionalField_objectTypeAndChildren) {
+    UA_NodeId condition = createMethodCondition();
+    UA_NodeId field = UA_NODEID_NULL;
+    ck_assert_uint_eq(acDriver_ac->addConditionOptionalField(acDriver_ac, condition,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE),
+        UA_QUALIFIEDNAME(0, "ShelvingState"), &field), UA_STATUSCODE_GOOD);
+    UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, field, &nodeClass), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nodeClass, UA_NODECLASS_OBJECT);
+
+    UA_BrowseDescription description;
+    UA_BrowseDescription_init(&description);
+    description.nodeId = field;
+    description.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASTYPEDEFINITION);
+    UA_BrowseResult result = UA_Server_browse(server_ac, 0, &description);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.referencesSize, 1);
+    UA_NodeId expectedType = UA_NODEID_NUMERIC(0, UA_NS0ID_SHELVEDSTATEMACHINETYPE);
+    ck_assert(UA_NodeId_equal(&result.references[0].nodeId.nodeId, &expectedType));
+    UA_BrowseResult_clear(&result);
+
+    UA_QualifiedName path[2] = {UA_QUALIFIEDNAME(0, "ShelvingState"),
+                              UA_QUALIFIEDNAME(0, "CurrentState")};
+    UA_BrowsePathResult child = UA_Server_browseSimplifiedBrowsePath(server_ac, condition, 2, path);
+    ck_assert_uint_eq(child.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(child.targetsSize, 1);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, child.targets[0].targetId.nodeId,
+                                            &nodeClass), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nodeClass, UA_NODECLASS_VARIABLE);
+    UA_BrowsePathResult_clear(&child);
+    UA_NodeId_clear(&field);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+START_TEST(conditionOptionalField_rejectMethod) {
+    UA_NodeId condition = createMethodCondition();
+    UA_NodeId sentinel = UA_NODEID_NUMERIC(1, 12345);
+    UA_NodeId output = sentinel;
+    ck_assert_uint_eq(acDriver_ac->addConditionOptionalField(acDriver_ac, condition,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE),
+        UA_QUALIFIEDNAME(0, "Confirm"), &output), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert(UA_NodeId_equal(&output, &sentinel));
+    assertMethodConditionState(condition, "ConfirmedState", false);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+typedef struct {
+    size_t count;
+    UA_UInt32 eventTypes[8];
+    UA_Boolean invalid;
+} RefreshEvents;
+
+static void
+recordRefreshEvent(UA_Server *server, UA_UInt32 monitoredItemId,
+                   void *context, const UA_KeyValueMap fields) {
+    RefreshEvents *events = (RefreshEvents *)context;
+    if(fields.mapSize != 1 || events->count >= 8 ||
+       !UA_Variant_hasScalarType(&fields.map[0].value, &UA_TYPES[UA_TYPES_NODEID])) {
+        events->invalid = true;
+        return;
+    }
+    UA_NodeId *type = (UA_NodeId *)fields.map[0].value.data;
+    if(type->namespaceIndex != 0 || type->identifierType != UA_NODEIDTYPE_NUMERIC) {
+        events->invalid = true;
+        return;
+    }
+    events->eventTypes[events->count++] = type->identifier.numeric;
+}
+
+static UA_UInt32
+createRefreshMonitoredItem(RefreshEvents *events) {
+    UA_SimpleAttributeOperand field;
+    UA_SimpleAttributeOperand_init(&field);
+    ck_assert_uint_eq(UA_SimpleAttributeOperand_parse(&field, UA_STRING("/EventType")),
+                      UA_STATUSCODE_GOOD);
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClauses = &field;
+    filter.selectClausesSize = 1;
+    UA_MonitoredItemCreateResult result = UA_Server_createEventMonitoredItem(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), filter, events, recordRefreshEvent);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_UInt32 id = result.monitoredItemId;
+    UA_MonitoredItemCreateResult_clear(&result);
+    UA_SimpleAttributeOperand_clear(&field);
+    return id;
+}
+
+static void
+assertRefreshEvents(const RefreshEvents *events, UA_Boolean refreshed) {
+    ck_assert(!events->invalid);
+    ck_assert_uint_eq(events->count, refreshed ? 3 : 0);
+    if(refreshed) {
+        ck_assert_uint_eq(events->eventTypes[0], UA_NS0ID_REFRESHSTARTEVENTTYPE);
+        ck_assert_uint_eq(events->eventTypes[1], UA_NS0ID_OFFNORMALALARMTYPE);
+        ck_assert_uint_eq(events->eventTypes[2], UA_NS0ID_REFRESHENDEVENTTYPE);
+    }
+}
+
+static UA_StatusCode
+callConditionRefreshMethod(UA_UInt32 method, size_t inputSize, UA_Variant *input) {
+    return callConditionMethod(UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE),
+                               method, inputSize, input);
+}
+
+START_TEST(conditionRefreshMethods_targetsAndRetention) {
+    UA_EventLoop *el = UA_Server_getConfig(server_ac)->eventLoop;
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    UA_NodeId retained = createMethodCondition();
+    setMethodConditionState(retained, "EnabledState", true);
+    setMethodConditionRetain(retained, true);
+    UA_ByteString eventId = triggerMethodCondition(retained);
+    UA_ByteString_clear(&eventId);
+
+    /* A condition that has emitted no event, and one no longer retained, must
+     * both be omitted from the refreshed notification sequence. */
+    UA_NodeId neverTriggered = createMethodCondition();
+    UA_NodeId notRetained = createMethodCondition();
+    setMethodConditionState(notRetained, "EnabledState", true);
+    setMethodConditionRetain(notRetained, true);
+    eventId = triggerMethodCondition(notRetained);
+    UA_ByteString_clear(&eventId);
+    setMethodConditionRetain(notRetained, false);
+
+    RefreshEvents events[2] = {{0}, {0}};
+    UA_UInt32 ids[2];
+    ids[0] = createRefreshMonitoredItem(&events[0]);
+    ids[1] = createRefreshMonitoredItem(&events[1]);
+    UA_UInt32 subscriptionId = 0; /* Local MonitoredItems use the admin subscription. */
+    UA_UInt32 target = _i == 2 ? ids[1] : ids[0];
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &subscriptionId, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&input[1], &target, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_UInt32 method = _i == 0 ? UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH :
+        UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2;
+    ck_assert_uint_eq(callConditionRefreshMethod(method, _i == 0 ? 1 : 2, input),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_run_iterate(server_ac, false);
+    assertRefreshEvents(&events[0], _i != 2);
+    assertRefreshEvents(&events[1], _i != 1);
+
+    /* Removing one item invalidates only its refresh target. */
+    ck_assert_uint_eq(UA_Server_deleteMonitoredItem(server_ac, ids[0]), UA_STATUSCODE_GOOD);
+    target = ids[0];
+    ck_assert_uint_eq(callConditionRefreshMethod(UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2,
+                                                  2, input), UA_STATUSCODE_BADMONITOREDITEMIDINVALID);
+    memset(&events[1], 0, sizeof(events[1]));
+    target = ids[1];
+    ck_assert_uint_eq(callConditionRefreshMethod(UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2,
+                                                  2, input), UA_STATUSCODE_GOOD);
+    UA_Server_run_iterate(server_ac, false);
+    assertRefreshEvents(&events[1], true);
+    ck_assert_uint_eq(UA_Server_deleteMonitoredItem(server_ac, ids[1]), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callConditionRefreshMethod(UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH,
+                                                  1, input), UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
+    UA_NodeId_clear(&retained);
+    UA_NodeId_clear(&neverTriggered);
+    UA_NodeId_clear(&notRetained);
+}
+END_TEST
+
+START_TEST(conditionRefresh_acceptsIntegerId) {
+    UA_EventLoop *el = UA_Server_getConfig(server_ac)->eventLoop;
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    UA_NodeId condition = createTestCondition(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_OFFNORMALALARMTYPE),
+        "Refresh argument types", UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER));
+
+    UA_SimpleAttributeOperand field;
+    UA_SimpleAttributeOperand_init(&field);
+    ck_assert_uint_eq(UA_SimpleAttributeOperand_parse(&field, UA_STRING("/EventType")),
+                      UA_STATUSCODE_GOOD);
+    UA_EventFilter filter = {0};
+    filter.selectClauses = &field;
+    filter.selectClausesSize = 1;
+    RefreshEvents events = {0};
+    UA_MonitoredItemCreateResult item = UA_Server_createEventMonitoredItem(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), filter, &events,
+        recordRefreshEvent);
+    UA_SimpleAttributeOperand_clear(&field);
+    ck_assert_uint_eq(item.statusCode, UA_STATUSCODE_GOOD);
+
+    /* Local MonitoredItems use the admin subscription. Test both the declared
+     * IntegerId type and UInt32, which the Method service adjusts to IntegerId. */
+    UA_UInt32 subscriptionId = 0;
+    const UA_DataType *type = &UA_TYPES[_i < 2 ? UA_TYPES_UINT32 : UA_TYPES_INTEGERID];
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &subscriptionId, type);
+    UA_Variant_setScalar(&input[1], &item.monitoredItemId, type);
+    UA_CallMethodRequest request = {0};
+    request.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE);
+    request.methodId = UA_NODEID_NUMERIC(0, (_i % 2) == 0 ?
+        UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH : UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2);
+    request.inputArgumentsSize = (_i % 2) == 0 ? 1 : 2;
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server_ac, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.outputArgumentsSize, 0);
+    UA_CallMethodResult_clear(&result);
+    UA_Server_run_iterate(server_ac, false);
+
+    ck_assert(!events.invalid);
+    ck_assert_uint_eq(events.count, 2);
+    ck_assert_uint_eq(events.eventTypes[0], UA_NS0ID_REFRESHSTARTEVENTTYPE);
+    ck_assert_uint_eq(events.eventTypes[1], UA_NS0ID_REFRESHENDEVENTTYPE);
+    ck_assert_uint_eq(UA_Server_deleteMonitoredItem(server_ac, item.monitoredItemId),
+                      UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateResult_clear(&item);
+    UA_NodeId_clear(&condition);
+}
+END_TEST
+
+/* Helper: enable a condition, set Retain and trigger an event. Returns the
+ * EventId of the event. */
+static UA_ByteString
+triggerRetainedCondition(const UA_NodeId cond, const UA_NodeId source) {
+    UA_Variant val;
+    UA_Boolean enabled = true;
+    UA_Variant_setScalar(&val, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_StatusCode retval = acDriver_ac->setConditionVariableFieldProperty(
+        acDriver_ac, cond, &val, UA_QUALIFIEDNAME(0, "EnabledState"),
+        UA_QUALIFIEDNAME(0, "Id"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Boolean retain = true;
+    UA_Variant_setScalar(&val, &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    retval = acDriver_ac->setConditionField(acDriver_ac, cond, &val,
+                                            UA_QUALIFIEDNAME(0, "Retain"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ByteString eventId = UA_BYTESTRING_NULL;
+    retval = acDriver_ac->triggerConditionEvent(acDriver_ac, cond, source, &eventId);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(eventId.length > 0);
+    return eventId;
+}
+
+/* Helper: read the Id of a TwoStateVariable field (e.g. "AckedState") */
+static UA_Boolean
+readTwoStateVariableId(const UA_NodeId cond, const char *field) {
+    UA_QualifiedName path[2] = {UA_QUALIFIEDNAME(0, (char*)(uintptr_t)field),
+                                UA_QUALIFIEDNAME(0, "Id")};
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server_ac, cond, 2, path);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_StatusCode retval =
+        UA_Server_readValue(server_ac, bpr.targets[0].targetId.nodeId, &value);
+    UA_BrowsePathResult_clear(&bpr);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_BOOLEAN]));
+    UA_Boolean id = *(UA_Boolean*)value.data;
+    UA_Variant_clear(&value);
+    return id;
+}
+
+/* Helper: create a Session without a SecureChannel. Sessions need a started
+ * server; teardown shuts it down again. */
+static UA_Session *
+createTestSession(const char *userId) {
+    if(UA_Server_getLifecycleState(server_ac) == UA_LIFECYCLESTATE_STOPPED) {
+        /* The server starts the driver again */
+        acDriver_ac->drv.stop(&acDriver_ac->drv);
+        ck_assert_uint_eq(UA_Server_run_startup(server_ac), UA_STATUSCODE_GOOD);
+    }
+    UA_CreateSessionRequest request;
+    UA_CreateSessionRequest_init(&request);
+    request.requestedSessionTimeout = UA_UINT32_MAX;
+    UA_Session *session = NULL;
+    lockServer(server_ac);
+    UA_StatusCode retval = UA_Session_create(server_ac, NULL, &request, &session);
+    if(retval == UA_STATUSCODE_GOOD && userId) {
+        UA_String_clear(&session->clientUserIdOfSession);
+        session->clientUserIdOfSession = UA_STRING_ALLOC(userId);
+    }
+    unlockServer(server_ac);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    return session;
+}
+
+/* Helper: create a Subscription with a MonitoredItem on the Server object. An
+ * event item selects EventId and EventType, otherwise the BrowseName is
+ * monitored. */
+static UA_UInt32
+createTestSubscription(UA_Session *session, UA_Boolean eventItem) {
+    UA_CreateSubscriptionRequest subRequest;
+    UA_CreateSubscriptionRequest_init(&subRequest);
+    subRequest.publishingEnabled = true;
+    UA_CreateSubscriptionResponse subResponse;
+    UA_CreateSubscriptionResponse_init(&subResponse);
+    lockServer(server_ac);
+    Service_CreateSubscription(server_ac, session, &subRequest, &subResponse);
+    unlockServer(server_ac);
+    ck_assert_uint_eq(subResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_UInt32 subscriptionId = subResponse.subscriptionId;
+    UA_CreateSubscriptionResponse_clear(&subResponse);
+
+    UA_QualifiedName fieldNames[2] = {UA_QUALIFIEDNAME(0, "EventId"),
+                                      UA_QUALIFIEDNAME(0, "EventType")};
+    UA_SimpleAttributeOperand selectClauses[2];
+    for(size_t i = 0; i < 2; i++) {
+        UA_SimpleAttributeOperand_init(&selectClauses[i]);
+        selectClauses[i].typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
+        selectClauses[i].browsePathSize = 1;
+        selectClauses[i].browsePath = &fieldNames[i];
+        selectClauses[i].attributeId = UA_ATTRIBUTEID_VALUE;
+    }
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClausesSize = 2;
+    filter.selectClauses = selectClauses;
+
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    item.itemToMonitor.attributeId = eventItem ?
+        UA_ATTRIBUTEID_EVENTNOTIFIER : UA_ATTRIBUTEID_BROWSENAME;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+    item.requestedParameters.queueSize = 10;
+    if(eventItem)
+        UA_ExtensionObject_setValue(&item.requestedParameters.filter, &filter,
+                                    &UA_TYPES[UA_TYPES_EVENTFILTER]);
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subscriptionId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.itemsToCreateSize = 1;
+    request.itemsToCreate = &item;
+    UA_CreateMonitoredItemsResponse response;
+    UA_CreateMonitoredItemsResponse_init(&response);
+    lockServer(server_ac);
+    Service_CreateMonitoredItems(server_ac, session, &request, &response);
+    unlockServer(server_ac);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+    return subscriptionId;
+}
+
+/* Helper: count the queued event notifications of an EventType and copy the
+ * EventId of the last one */
+static size_t
+getQueuedEventId(UA_Session *session, UA_UInt32 subscriptionId,
+                 const UA_NodeId eventType, UA_ByteString *eventId) {
+    size_t found = 0;
+    lockServer(server_ac);
+    UA_Subscription *sub = UA_Session_getSubscriptionById(session, subscriptionId);
+    UA_Notification *n;
+    if(sub) {
+        TAILQ_FOREACH(n, &sub->notificationQueue, subEntry) {
+            UA_EventFieldList *efl = &n->data.event;
+            if(efl->eventFieldsSize != 2 ||
+               !UA_Variant_hasScalarType(&efl->eventFields[0],
+                                         &UA_TYPES[UA_TYPES_BYTESTRING]) ||
+               !UA_Variant_hasScalarType(&efl->eventFields[1],
+                                         &UA_TYPES[UA_TYPES_NODEID]) ||
+               !UA_NodeId_equal((UA_NodeId*)efl->eventFields[1].data, &eventType))
+                continue;
+            found++;
+            UA_ByteString_clear(eventId);
+            UA_ByteString_copy((UA_ByteString*)efl->eventFields[0].data, eventId);
+        }
+    }
+    unlockServer(server_ac);
+    return found;
+}
+
+/* Helper: call a method with the given Session (NULL for the admin Session) */
+static UA_StatusCode
+callMethod(UA_Session *session, const UA_NodeId objectId, UA_UInt32 methodId,
+           size_t inputSize, UA_Variant *input) {
+    UA_CallMethodRequest request;
+    UA_CallMethodRequest_init(&request);
+    request.objectId = objectId;
+    request.methodId = UA_NODEID_NUMERIC(0, methodId);
+    request.inputArgumentsSize = inputSize;
+    request.inputArguments = input;
+    UA_CallMethodResult result;
+    UA_CallMethodResult_init(&result);
+    lockServer(server_ac);
+    Operation_CallMethod(server_ac, session ? session : &server_ac->adminSession,
+                         &request, &result);
+    unlockServer(server_ac);
+    UA_StatusCode retval = result.statusCode;
+    UA_CallMethodResult_clear(&result);
+    return retval;
+}
+
+/* Helper: call Acknowledge, Confirm or AddComment on a condition */
+static UA_StatusCode
+callEventIdMethod(UA_Session *session, const UA_NodeId cond, UA_UInt32 methodId,
+                  const UA_ByteString *eventId, const UA_LocalizedText comment) {
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], (void*)(uintptr_t)eventId,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&input[1], (void*)(uintptr_t)&comment,
+                         &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    return callMethod(session, cond, methodId, 2, input);
+}
+
+static UA_StatusCode
+callConditionRefresh(UA_Session *session, UA_UInt32 subscriptionId) {
+    UA_Variant input;
+    UA_Variant_setScalar(&input, &subscriptionId, &UA_TYPES[UA_TYPES_UINT32]);
+    return callMethod(session, UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE),
+                      UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH, 1, &input);
+}
+
+/* ConditionRefresh sends the retained events with their original EventId
+ * (Part 9, 5.5.7). Another client can still acknowledge with that EventId. */
+START_TEST(conditionRefresh_keepsEventId) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType,
+                                         "RefreshEventIdCondition", source);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+
+    /* Subscribe after the event, so that only the refresh is queued */
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId),
+                      UA_STATUSCODE_GOOD);
+
+    UA_ByteString refreshedId = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType,
+                                       &refreshedId), 1);
+    ck_assert(UA_ByteString_equal(&refreshedId, &eventId));
+    UA_ByteString_clear(&refreshedId);
+
+    /* The admin Session acknowledges with the original EventId */
+    UA_StatusCode retval =
+        callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                          &eventId, UA_LOCALIZEDTEXT("", ""));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(readTwoStateVariableId(cond, "AckedState"));
+
+    UA_ByteString_clear(&eventId);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
+/* ConditionRefresh follows a Subscription to the Session it is transferred to.
+ * The refresh targets are removed with the MonitoredItems. */
+START_TEST(conditionRefresh_transferredSubscription) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType,
+                                         "TransferRefreshCondition", source);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+
+    /* The default AccessControl allows the transfer for the same user */
+    UA_Session *oldSession = createTestSession("operator");
+    UA_Session *newSession = createTestSession("operator");
+    UA_UInt32 subscriptionId = createTestSubscription(oldSession, true);
+
+    UA_TransferSubscriptionsRequest request;
+    UA_TransferSubscriptionsRequest_init(&request);
+    request.subscriptionIdsSize = 1;
+    request.subscriptionIds = &subscriptionId;
+    UA_TransferSubscriptionsResponse response;
+    UA_TransferSubscriptionsResponse_init(&response);
+    lockServer(server_ac);
+    Service_TransferSubscriptions(server_ac, newSession, &request, &response);
+    unlockServer(server_ac);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_TransferSubscriptionsResponse_clear(&response);
+
+    /* The new Session refreshes, the old one no longer can */
+    ck_assert_uint_eq(callConditionRefresh(newSession, subscriptionId),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString refreshedId = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(getQueuedEventId(newSession, subscriptionId, alarmType,
+                                       &refreshedId), 1);
+    ck_assert(UA_ByteString_equal(&refreshedId, &eventId));
+    UA_ByteString_clear(&refreshedId);
+    ck_assert_uint_eq(callConditionRefresh(oldSession, subscriptionId),
+                      UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
+
+    /* Deleting the old Subscription with its Session keeps the targets */
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &oldSession->sessionId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callConditionRefresh(newSession, subscriptionId),
+                      UA_STATUSCODE_GOOD);
+
+    /* Deleting the transferred Subscription removes them */
+    UA_DeleteSubscriptionsRequest delRequest;
+    UA_DeleteSubscriptionsRequest_init(&delRequest);
+    delRequest.subscriptionIdsSize = 1;
+    delRequest.subscriptionIds = &subscriptionId;
+    UA_DeleteSubscriptionsResponse delResponse;
+    UA_DeleteSubscriptionsResponse_init(&delResponse);
+    lockServer(server_ac);
+    Service_DeleteSubscriptions(server_ac, newSession, &delRequest, &delResponse);
+    unlockServer(server_ac);
+    ck_assert_uint_eq(delResponse.resultsSize, 1);
+    ck_assert_uint_eq(delResponse.results[0], UA_STATUSCODE_GOOD);
+    UA_DeleteSubscriptionsResponse_clear(&delResponse);
+    ck_assert_uint_eq(callConditionRefresh(newSession, subscriptionId),
+                      UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
+
+    UA_ByteString_clear(&eventId);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &newSession->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
+/* ConditionRefresh on a Subscription without event MonitoredItems has nothing
+ * to do (Part 9, 5.5.7) */
+START_TEST(conditionRefresh_noEventItems) {
+    /* The first condition registers the method callbacks */
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createTestCondition(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_OFFNORMALALARMTYPE),
+        "NoEventItemsCondition", source);
+
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, false);
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId + 1),
+                      UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
+/* Helper: whether the Comment field of a condition has the given text */
+static UA_Boolean
+hasComment(const UA_NodeId cond, const UA_String text) {
+    UA_Variant fieldVal;
+    UA_Variant_init(&fieldVal);
+    UA_StatusCode retval = readConditionField(server_ac, cond, "Comment", &fieldVal);
+    UA_Boolean found = (retval == UA_STATUSCODE_GOOD &&
+        UA_Variant_hasScalarType(&fieldVal, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]) &&
+        UA_String_equal(&((UA_LocalizedText*)fieldVal.data)->text, &text));
+    UA_Variant_clear(&fieldVal);
+    return found;
+}
+
+/* Application callback that counts its calls and returns a configured status */
+static size_t stateCallbackCount = 0;
+static UA_StatusCode stateCallbackStatus = UA_STATUSCODE_GOOD;
+static UA_StatusCode
+statusStateCallbackFn(UA_Server *s, const UA_NodeId *conditionId) {
+    (void)s; (void)conditionId;
+    stateCallbackCount++;
+    return stateCallbackStatus;
+}
+
+/* A Bad status of the application callback refuses Acknowledge and Confirm.
+ * The Call returns it, and neither the state nor the comment changes. */
+START_TEST(ackConfirmCallback_refuses) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType,
+                                         "RefusingCallbackCondition", source);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+
+    UA_StatusCode retval = acDriver_ac->setConditionTwoStateVariableCallback(
+        acDriver_ac, cond, source, false, statusStateCallbackFn, UA_ENTERING_ACKEDSTATE);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    retval = acDriver_ac->setConditionTwoStateVariableCallback(
+        acDriver_ac, cond, source, false, statusStateCallbackFn,
+        UA_ENTERING_CONFIRMEDSTATE);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Refused */
+    stateCallbackCount = 0;
+    stateCallbackStatus = UA_STATUSCODE_BADUSERACCESSDENIED;
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "Operator note");
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                               &eventId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert(!readTwoStateVariableId(cond, "AckedState"));
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM,
+                               &eventId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert(!readTwoStateVariableId(cond, "ConfirmedState"));
+    ck_assert_uint_eq(stateCallbackCount, 2);
+
+    ck_assert(!hasComment(cond, comment.text));
+
+    UA_ByteString lastId = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 0);
+
+    /* Accepted. Each Call runs the callback and triggers the event once. */
+    stateCallbackCount = 0;
+    stateCallbackStatus = UA_STATUSCODE_GOOD;
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                               &eventId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(readTwoStateVariableId(cond, "AckedState"));
+    ck_assert(hasComment(cond, comment.text));
+    ck_assert_uint_eq(stateCallbackCount, 1);
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 1);
+
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(readTwoStateVariableId(cond, "ConfirmedState"));
+    ck_assert_uint_eq(stateCallbackCount, 2);
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 2);
+
+    UA_ByteString_clear(&lastId);
+    UA_ByteString_clear(&eventId);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
+/* A comment is ignored only if both its locale and text are empty. An empty
+ * text with a locale resets it (Part 9, 5.5.6 and 5.7.3). */
+START_TEST(comment_emptyLocale) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType,
+                                         "EmptyLocaleCommentCondition", source);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+
+    /* Each call triggers an event with a new EventId */
+    UA_ByteString lastId = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        callEventIdMethod(NULL, cond, UA_NS0ID_CONDITIONTYPE_ADDCOMMENT, &eventId,
+                          UA_LOCALIZEDTEXT("", "Shift note"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(hasComment(cond, UA_STRING("Shift note")));
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 1);
+
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_CONDITIONTYPE_ADDCOMMENT, &lastId,
+                               UA_LOCALIZEDTEXT("", ""));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(hasComment(cond, UA_STRING("Shift note")));
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 2);
+
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_CONDITIONTYPE_ADDCOMMENT, &lastId,
+                               UA_LOCALIZEDTEXT("en", ""));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(hasComment(cond, UA_STRING(""))); /* empty, not NULL text */
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 3);
+
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                               &lastId, UA_LOCALIZEDTEXT("", "Acknowledged by operator"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(hasComment(cond, UA_STRING("Acknowledged by operator")));
+
+    UA_ByteString_clear(&lastId);
+    UA_ByteString_clear(&eventId);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
+/* ExpirationLimit defaults to two weeks (Part 9, 5.8.24.7) */
+START_TEST(certificateExpirationAlarm_expirationLimit) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createTestCondition(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_CERTIFICATEEXPIRATIONALARMTYPE),
+        "CertificateExpirationCondition", source);
+
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_StatusCode retval = readConditionField(server_ac, cond, "ExpirationLimit", &value);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_DURATION]) ||
+              UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_DOUBLE]));
+    ck_assert(*(UA_Double*)value.data == 14.0 * 24 * 60 * 60 * 1000);
+    UA_Variant_clear(&value);
+
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
+/* Acknowledge, Confirm and AddComment on a condition and source with string
+ * NodeIds. Every return path must free the NodeId copies (leak checker). */
+START_TEST(ackConfirm_stringNodeIds) {
+    UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
+    oAttr.displayName = UA_LOCALIZEDTEXT("en", "StringSource");
+    UA_NodeId source = UA_NODEID_STRING(1, "ac.string.source");
+    UA_StatusCode retval =
+        UA_Server_addObjectNode(server_ac, source,
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                UA_QUALIFIEDNAME(1, "StringSource"),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE),
+                                oAttr, NULL, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = UA_NODEID_NULL;
+    retval = acDriver_ac->createCondition(acDriver_ac,
+        UA_NODEID_STRING(1, "ac.string.condition"), alarmType,
+        UA_QUALIFIEDNAME(0, "StringNodeIdCondition"), source, UA_NODEID_NULL, &cond);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "Operator note");
+
+    /* Confirm, then the already confirmed path */
+    UA_ByteString lastId = UA_BYTESTRING_NULL;
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM,
+                               &eventId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(readTwoStateVariableId(cond, "ConfirmedState"));
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 1);
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADCONDITIONBRANCHALREADYCONFIRMED);
+
+    /* Acknowledge, then the already acknowledged path */
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType, &lastId), 2);
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADCONDITIONBRANCHALREADYACKED);
+
+    /* The not retained paths */
+    UA_Variant val;
+    UA_Boolean retain = false;
+    UA_Variant_setScalar(&val, &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    retval = acDriver_ac->setConditionField(acDriver_ac, cond, &val,
+                                            UA_QUALIFIEDNAME(0, "Retain"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADCONDITIONDISABLED);
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADCONDITIONDISABLED);
+    retval = callEventIdMethod(NULL, cond, UA_NS0ID_CONDITIONTYPE_ADDCOMMENT,
+                               &lastId, comment);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADCONDITIONDISABLED);
+
+    /* Severity change without an event */
+    UA_UInt16 severity = 500;
+    UA_Variant_setScalar(&val, &severity, &UA_TYPES[UA_TYPES_UINT16]);
+    retval = acDriver_ac->setConditionField(acDriver_ac, cond, &val,
+                                            UA_QUALIFIEDNAME(0, "Severity"));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ByteString_clear(&lastId);
+    UA_ByteString_clear(&eventId);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    retval = acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&cond);
+} END_TEST
+
 #endif /* UA_TEST_ENABLE_ALARMS_CONDITIONS */
 
 int main(void) {
@@ -1725,9 +2923,22 @@ int main(void) {
     tcase_add_test(tc_call, deleteCondition_notFound);
     tcase_add_test(tc_call, createCondition_nullOutNodeId);
     tcase_add_test(tc_call, addConditionBegin_nullOutNodeId);
+    tcase_add_test(tc_call, conditionRefresh_replacedInputArguments);
+    tcase_add_loop_test(tc_call, conditionRefresh_acceptsIntegerId, 0, 4);
+    tcase_add_test(tc_call, conditionRefresh_keepsEventId);
+    tcase_add_test(tc_call, conditionRefresh_transferredSubscription);
+    tcase_add_test(tc_call, conditionRefresh_noEventItems);
 #endif
     tcase_add_checked_fixture(tc_call, setup, teardown);
     suite_add_tcase(s, tc_call);
+
+    TCase *tc_refresh = tcase_create("Condition refresh");
+#ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
+    tcase_add_loop_test(tc_refresh, conditionRefreshMethods_targetsAndRetention, 0, 3);
+    tcase_add_test(tc_refresh, conditionRefresh_callbackValidation);
+#endif
+    tcase_add_checked_fixture(tc_refresh, setup, teardown);
+    suite_add_tcase(s, tc_refresh);
 
     TCase *tc_fields = tcase_create("Condition Fields");
 #ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
@@ -1763,6 +2974,8 @@ int main(void) {
     tcase_add_test(tc_state, activeState_triggerCycle);
     tcase_add_test(tc_state, ackCallback_withRemoveBranch);
     tcase_add_test(tc_state, confirmCallback_withRemoveBranch);
+    tcase_add_test(tc_state, acknowledgeMethodCallback_emptyEventId);
+    tcase_add_test(tc_state, ackConfirmCallback_refuses);
     tcase_add_test(tc_state, setCallback_outOfRange);
 #endif
     tcase_add_checked_fixture(tc_state, setup, teardown);
@@ -1796,9 +3009,33 @@ int main(void) {
     tcase_add_test(tc_misc, triggerAlarmCondition_fullPath);
     tcase_add_test(tc_misc, triggerCondition_multipleTimes);
     tcase_add_test(tc_misc, addDriver_rejectsDuplicateAlarmsConditions);
+    tcase_add_test(tc_misc, comment_emptyLocale);
+    tcase_add_test(tc_misc, certificateExpirationAlarm_expirationLimit);
+    tcase_add_test(tc_misc, ackConfirm_stringNodeIds);
 #endif
     tcase_add_checked_fixture(tc_misc, setup, teardown);
     suite_add_tcase(s, tc_misc);
+
+    TCase *tc_methods = tcase_create("Condition methods");
+#ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
+    tcase_add_test(tc_methods, conditionMethods_enableDisable);
+    tcase_add_loop_test(tc_methods, conditionMethods_commentAndState, 0, 6);
+    tcase_add_loop_test(tc_methods, conditionMethods_notRetained, 0, 3);
+    tcase_add_test(tc_methods, conditionMethods_validateCallbackArguments);
+    tcase_add_test(tc_methods, conditionMethods_rejectTypeAndStoppedDriver);
+#endif
+    tcase_add_checked_fixture(tc_methods, setup, teardown);
+    suite_add_tcase(s, tc_methods);
+
+    TCase *tc_driver = tcase_create("Condition driver lifecycle");
+#ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
+    tcase_add_test(tc_driver, conditionDriver_rejectInvalidLifecycle);
+    tcase_add_test(tc_driver, conditionDriver_stoppedOperationsPreserveState);
+    tcase_add_test(tc_driver, conditionOptionalField_objectTypeAndChildren);
+    tcase_add_test(tc_driver, conditionOptionalField_rejectMethod);
+#endif
+    tcase_add_checked_fixture(tc_driver, setup, teardown);
+    suite_add_tcase(s, tc_driver);
 
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);

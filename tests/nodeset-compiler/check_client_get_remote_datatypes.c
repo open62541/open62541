@@ -8,28 +8,29 @@
 #include <check.h>
 #include <stdlib.h>
 
+#include "server/ua_server_internal.h"
 #include "test_helpers.h"
 #include "thread_wrapper.h"
 
 static UA_Server *server;
 static UA_Client *client;
-static UA_Boolean running;
+static UA_atomic(uintptr_t) running;
 static THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
 
 static void
 setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
 
     // Add DI datatypes to server
-    const UA_StatusCode resDi = namespace_tests_di_generated(server);
+    const UA_StatusCode resDi = namespace_tests_di_generated(server, true);
     ck_assert_uint_eq(resDi, UA_STATUSCODE_GOOD);
     size_t diIndex = 0;
     const UA_StatusCode resIdx = UA_Server_getNamespaceByName(server,
@@ -52,7 +53,7 @@ static void
 teardown(void) {
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -76,6 +77,23 @@ START_TEST(GetRemoteDatatypes_di) {
     const UA_NodeId dataTypeId = UA_NODEID_NUMERIC(diIdx, 15889);
     const UA_DataType* dt = UA_Client_findDataType(client, &dataTypeId);
     ck_assert(NULL != dt);
+
+    /* Neither a built-in type nor an already loaded structure adds a type. */
+    UA_NodeId knownTypes[2] = {UA_NODEID_NUMERIC(0, UA_NS0ID_INT32), dataTypeId};
+    UA_DataTypeArray *known = array;
+    ck_assert_uint_eq(UA_Client_getRemoteDataTypes(client, 2, knownTypes, &known),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(known);
+
+    // A failed request sets the output to NULL
+    lockServer(server);
+    UA_Server_getConfig(server)->maxNodesPerRead = 1;
+    unlockServer(server);
+    UA_DataTypeArray* array2 = array;
+    const UA_StatusCode resGet2 =
+        UA_Client_getRemoteDataTypes(client, 1, &dataTypeId, &array2);
+    ck_assert_uint_eq(resGet2, UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    ck_assert(NULL == array2);
 }
 END_TEST
 

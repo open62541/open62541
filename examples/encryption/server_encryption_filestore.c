@@ -10,13 +10,14 @@
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
 
+#include <stdlib.h>
 #include <signal.h>
 
 #include "common.h"
 
-static UA_Boolean running = true;
+static volatile UA_Boolean running = true;
 static void stopHandler(int sig) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "received ctrl-c");
+    (void)sig;
     running = false;
 }
 

@@ -4,6 +4,7 @@
  *
  *    Copyright 2019 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
  *    Copyright 2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/server.h>
@@ -18,6 +19,12 @@ UA_ServerConfig_clear(UA_ServerConfig *config) {
     /* Server Description */
     UA_BuildInfo_clear(&config->buildInfo);
     UA_ApplicationDescription_clear(&config->applicationDescription);
+    /* Also allow cleanup after rejecting a nonzero count with no array. */
+    if((uintptr_t)config->serverProfileArray > (uintptr_t)UA_EMPTY_ARRAY_SENTINEL)
+        UA_Array_delete(config->serverProfileArray, config->serverProfileArraySize,
+                        &UA_TYPES[UA_TYPES_STRING]);
+    config->serverProfileArray = NULL;
+    config->serverProfileArraySize = 0;
 
     /* Stop and delete the EventLoop */
     UA_EventLoop *el = config->eventLoop;
@@ -38,6 +45,8 @@ UA_ServerConfig_clear(UA_ServerConfig *config) {
                     &UA_TYPES[UA_TYPES_STRING]);
     config->serverUrls = NULL;
     config->serverUrlsSize = 0;
+
+    UA_String_clear(&config->httpListenAddress);
 
     /* Security Policies */
     for(size_t i = 0; i < config->securityPoliciesSize; ++i) {

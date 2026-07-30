@@ -17,7 +17,7 @@
     "endpointUrl": {
       "type": "string",
       "description": "OPC UA server endpoint URL",
-      "pattern": "^opc\\.tcp://.*"
+      "pattern": "^opc\\.(tcp|wss|https|http)://.*"
     },
     "sessionName": {
       "type": "string",
@@ -68,6 +68,27 @@
       "type": "boolean",
       "description": "Reuse TCP address",
       "default": true
+    },
+    "httpAllowUnencrypted": {
+      "type": "boolean",
+      "description": "Allow the non-standard unencrypted opc.http transport",
+      "default": false
+    },
+    "httpTimeout": {
+      "type": "integer",
+      "description": "Default HTTP binding and request timeout in seconds",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "httpMaxMsgSize": {
+      "type": "integer",
+      "description": "Maximum encoded HTTP request or response size",
+      "minimum": 0
+    },
+    "httpMaxDecompressedMsgSize": {
+      "type": "integer",
+      "description": "Maximum decompressed HTTP response size",
+      "minimum": 0
     },
     "endpoint": {
       "$ref": "#/definitions/EndpointDescription",
@@ -132,6 +153,19 @@
         "type": "string"
       },
       "description": "List of namespace URIs"
+    },
+    "maxAsyncServiceCalls": {
+      "type": "integer",
+      "description": "Maximum number of outstanding application-level asynchronous service calls; 0 disables the limit",
+      "minimum": 0,
+      "default": 32
+    },
+    "asyncServiceCallRule": {
+      "type": "integer",
+      "description": "Behavior at the asynchronous service-call limit: Default (0) or Abort (1) rejects; Warn (2) logs and waits; Accept (3) waits silently",
+      "minimum": 0,
+      "maximum": 3,
+      "default": 0
     },
     "outStandingPublishRequests": {
       "type": "integer",

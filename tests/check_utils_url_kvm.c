@@ -1,6 +1,9 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ */
 
 #include <open62541/types.h>
 #include <open62541/types_generated.h>
@@ -71,19 +74,38 @@ START_TEST(parse_url_https) {
     UA_String host, path;
     UA_UInt16 port = 0;
     UA_StatusCode res = UA_parseEndpointUrl(&url, &host, &port, &path);
-    /* BUG: opc.https is a valid OPC UA endpoint scheme (Part 6) but
-     * UA_parseEndpointUrl does not support it. See COVERAGE_BUGS.md #6. */
-    ck_assert(res != UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_String expectedHost = UA_STRING("host");
+    ck_assert(UA_String_equal(&host, &expectedHost));
+    ck_assert_uint_eq(port, 443);
+    UA_String expectedPath = UA_STRING("path");
+    ck_assert(UA_String_equal(&path, &expectedPath));
 } END_TEST
 
-START_TEST(parse_url_wss) {
-    UA_String url = UA_STRING("opc.wss://host:8080");
+START_TEST(parse_url_http) {
+    UA_String url = UA_STRING("opc.http://localhost:8080/ua");
     UA_String host, path;
     UA_UInt16 port = 0;
     UA_StatusCode res = UA_parseEndpointUrl(&url, &host, &port, &path);
-    /* BUG: opc.wss is a valid OPC UA endpoint scheme (Part 6) but
-     * UA_parseEndpointUrl does not support it. See COVERAGE_BUGS.md #6. */
-    ck_assert(res != UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_String expectedHost = UA_STRING("localhost");
+    ck_assert(UA_String_equal(&host, &expectedHost));
+    ck_assert_uint_eq(port, 8080);
+    UA_String expectedPath = UA_STRING("ua");
+    ck_assert(UA_String_equal(&path, &expectedPath));
+} END_TEST
+
+START_TEST(parse_url_wss) {
+    UA_String url = UA_STRING("opc.wss://host:8080/path");
+    UA_String host, path;
+    UA_UInt16 port = 0;
+    UA_StatusCode res = UA_parseEndpointUrl(&url, &host, &port, &path);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_String expectedHost = UA_STRING("host");
+    ck_assert(UA_String_equal(&host, &expectedHost));
+    ck_assert_uint_eq(port, 8080);
+    UA_String expectedPath = UA_STRING("path");
+    ck_assert(UA_String_equal(&path, &expectedPath));
 } END_TEST
 
 /* ========== parseEndpointUrlEthernet ========== */
@@ -744,6 +766,7 @@ int main(void) {
     tcase_add_test(tc_url, parse_url_ipv6_noport);
     tcase_add_test(tc_url, parse_url_invalid);
     tcase_add_test(tc_url, parse_url_https);
+    tcase_add_test(tc_url, parse_url_http);
     tcase_add_test(tc_url, parse_url_wss);
     tcase_add_test(tc_url, parse_url_ethernet);
     tcase_add_test(tc_url, parse_url_ethernet_vlan);

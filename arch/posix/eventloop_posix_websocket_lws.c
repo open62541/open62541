@@ -1,6 +1,9 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ */
 
 #include <open62541/plugin/eventloop.h>
 #include "eventloop_posix_lws.h"
@@ -35,12 +38,21 @@ struct WSConnection {
     WSState state;
     char *address;
     char *path;
+    char *subprotocol;
+    struct lws_protocols protocols[2];
     UA_UInt16 port;
     UA_Boolean useSSL;
+    UA_LWSTlsBinding tls;
+    UA_Boolean borrowedVhost;
+    UA_Boolean binaryOnly;
     UA_ByteString receive;
     size_t receiveSize;
+    size_t recvMaxMessageSize;
+    size_t sendMaxMessageSize;
+    size_t sendMaxQueueSize;
+    size_t sendQueueSize;
     TAILQ_HEAD(, WSMessage) outgoing;
-    UA_DelayedCallback freeCallback;
+    UA_DelayedCallback removeCallback;
     void *application;
     void *context;
     UA_ConnectionManager_connectionCallback callback;
@@ -48,26 +60,27 @@ struct WSConnection {
 
 struct WSManager {
     UA_ConnectionManager cm;
+    UA_LWSTlsState tls;
+    size_t pendingRemovals;
     struct lws_context *lwsContext;
     LIST_HEAD(, WSConnection) connections;
     uintptr_t lastId;
 };
 
 static int wsCallback(struct lws*, enum lws_callback_reasons, void*, void*, size_t);
-static const struct lws_protocols wsProtocols[] = {
-    {"open62541", wsCallback, 0, 0, 0, NULL, 0},
-    LWS_PROTOCOL_LIST_TERM
-};
-
 static const UA_KeyValueRestriction wsParams[] = {
     {{0, UA_STRING_STATIC("address")}, &UA_TYPES[UA_TYPES_STRING], false, true, false},
     {{0, UA_STRING_STATIC("port")}, &UA_TYPES[UA_TYPES_UINT16], true, true, false},
     {{0, UA_STRING_STATIC("listen")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false},
     {{0, UA_STRING_STATIC("path")}, &UA_TYPES[UA_TYPES_STRING], false, true, false},
-    {{0, UA_STRING_STATIC("useSSL")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false},
-    {{0, UA_STRING_STATIC("certificate")}, &UA_TYPES[UA_TYPES_BYTESTRING], false, true, false},
-    {{0, UA_STRING_STATIC("private-key")}, &UA_TYPES[UA_TYPES_BYTESTRING], false, true, false},
-    {{0, UA_STRING_STATIC("private-key-password")}, &UA_TYPES[UA_TYPES_STRING], false, true, false},
+    {{0, UA_STRING_STATIC("subprotocol")}, &UA_TYPES[UA_TYPES_STRING], false, true, false},
+    {{0, UA_STRING_STATIC("binary-only")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false},
+    {{0, UA_STRING_STATIC("tls")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false},
+    {{0, UA_STRING_STATIC("tls-verify-hostname")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false},
+    {{0, UA_STRING_STATIC("tls-client-auth")}, &UA_TYPES[UA_TYPES_STRING], false, true, false},
+    {{0, UA_STRING_STATIC("recv-max-message-size")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
+    {{0, UA_STRING_STATIC("send-max-message-size")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
+    {{0, UA_STRING_STATIC("send-max-queue-size")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
     {{0, UA_STRING_STATIC("validate")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false}
 };
 
@@ -83,7 +96,7 @@ static char *copyString(const UA_String *s, const char *fallback) {
 
 static void notify(WSConnection *c, UA_ConnectionState state, UA_ByteString msg,
                    UA_Boolean metadata) {
-    UA_KeyValuePair kv[2];
+    UA_KeyValuePair kv[3];
     size_t size = 0;
     UA_String address = {c->address ? strlen(c->address) : 0,
                          (UA_Byte*)c->address};
@@ -99,6 +112,10 @@ static void notify(WSConnection *c, UA_ConnectionState state, UA_ByteString msg,
                                  &UA_TYPES[UA_TYPES_UINT16]);
         }
     }
+    if(c->tls.status != UA_STATUSCODE_GOOD) {
+        kv[size].key = UA_QUALIFIEDNAME(0, "status");
+        UA_Variant_setScalar(&kv[size++].value, &c->tls.status, &UA_TYPES[UA_TYPES_STATUSCODE]);
+    }
     UA_KeyValueMap params = {size, kv};
     c->callback(&c->manager->cm, c->id, c->application, &c->context,
                 state, &params, msg);
@@ -110,38 +127,49 @@ static void clearMessages(WSConnection *c) {
         TAILQ_REMOVE(&c->outgoing, m, next);
         UA_free(m);
     }
+    c->sendQueueSize = 0;
 }
 
 static void destroyConnection(WSConnection *c) {
     if(c->ownsVhost && c->vhost)
         lws_vhost_destroy(c->vhost);
+    if(c->borrowedVhost && c->tls.context)
+        c->tls.context->users--;
+    UA_LWS_unbindTls(c->manager->cm.eventSource.eventLoop, &c->tls);
     UA_free(c->address);
     UA_free(c->path);
+    UA_free(c->subprotocol);
     UA_ByteString_clear(&c->receive);
     clearMessages(c);
     UA_free(c);
 }
 
-static void freeConnection(void *application, void *context) {
+static void removeWSConnectionDelayed(void *application, void *context) {
     (void)application;
-    destroyConnection((WSConnection*)context);
+    WSConnection *c = (WSConnection*)context;
+    notify(c, UA_CONNECTIONSTATE_CLOSING, UA_BYTESTRING_NULL, false);
+    WSManager *m = c->manager;
+    destroyConnection(c);
+    m->pendingRemovals--;
+    if(m->cm.eventSource.state == UA_EVENTSOURCESTATE_STOPPING &&
+       LIST_EMPTY(&m->connections) && !m->pendingRemovals)
+        m->cm.eventSource.state = UA_EVENTSOURCESTATE_STOPPED;
 }
 
-static void removeConnection(WSConnection *c) {
+static void removeWSConnection(WSConnection *c) {
     if(c->state == WS_STATE_REMOVED)
         return;
     WSManager *m = c->manager;
     LIST_REMOVE(c, next);
-    if(c->state != WS_STATE_CLOSING)
-        notify(c, UA_CONNECTIONSTATE_CLOSING, UA_BYTESTRING_NULL, false);
     c->state = WS_STATE_REMOVED;
     c->wsi = NULL;
-    c->freeCallback.callback = freeConnection;
-    c->freeCallback.context = c;
+    m->pendingRemovals++;
+    c->removeCallback.callback = removeWSConnectionDelayed;
+    c->removeCallback.context = c;
     m->cm.eventSource.eventLoop->addDelayedCallback(m->cm.eventSource.eventLoop,
-                                                     &c->freeCallback);
+                                                     &c->removeCallback);
     if(m->cm.eventSource.state == UA_EVENTSOURCESTATE_STOPPING &&
-       LIST_EMPTY(&m->connections))
+       LIST_EMPTY(&m->connections) && !m->pendingRemovals)
         m->cm.eventSource.state = UA_EVENTSOURCESTATE_STOPPED;
 }
 
@@ -163,9 +191,15 @@ static int writePending(WSConnection *c) {
         return 0;
     UA_Byte *payload = (UA_Byte*)(m + 1) + LWS_PRE;
     int written = lws_write(c->wsi, payload, m->size, LWS_WRITE_BINARY);
-    if(written < 0 || (size_t)written != m->size)
+    if(written < 0 || (size_t)written != m->size) {
+        UA_LOG_WARNING(c->manager->cm.eventSource.eventLoop->logger,
+                       UA_LOGCATEGORY_NETWORK,
+                       "WebSocket %lu\t| Could not write the queued frame",
+                       (unsigned long)c->id);
         return -1;
+    }
     TAILQ_REMOVE(&c->outgoing, m, next);
+    c->sendQueueSize -= m->size;
     UA_free(m);
     if(!TAILQ_EMPTY(&c->outgoing))
         UA_LWS_requestWritable(c->wsi);
@@ -174,7 +208,90 @@ static int writePending(WSConnection *c) {
 
 static int wsCallback(struct lws *wsi, enum lws_callback_reasons reason,
                       void *user, void *in, size_t len) {
+    int tlsResult = UA_LWS_tlsCallback(wsi, reason, user, in, len);
+    if(tlsResult != -2)
+        return tlsResult;
     WSConnection *c = (WSConnection*)lws_get_opaque_user_data(wsi);
+    if(reason == LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION) {
+        WSConnection *listener =
+            (WSConnection*)lws_get_vhost_user(lws_get_vhost(wsi));
+        if(!listener)
+            return -1;
+
+        int protocolLength = lws_hdr_total_length(wsi, WSI_TOKEN_PROTOCOL);
+        if(listener->subprotocol) {
+            if(protocolLength <= 0) {
+                UA_LOG_DEBUG(listener->manager->cm.eventSource.eventLoop->logger,
+                             UA_LOGCATEGORY_NETWORK,
+                             "WebSocket listener %lu\t| Client did not offer "
+                             "the required subprotocol",
+                             (unsigned long)listener->id);
+                return -1;
+            }
+            char *offered = (char*)UA_malloc((size_t)protocolLength + 1);
+            if(!offered)
+                return -1;
+            int copied = lws_hdr_copy(wsi, offered, protocolLength + 1,
+                                      WSI_TOKEN_PROTOCOL);
+            UA_Boolean supported = false;
+            if(copied == protocolLength) {
+                const char *pos = offered;
+                size_t expected = strlen(listener->subprotocol);
+                while(*pos) {
+                    while(*pos == ' ' || *pos == '\t' || *pos == ',')
+                        pos++;
+                    const char *end = pos;
+                    while(*end && *end != ',')
+                        end++;
+                    const char *trimmed = end;
+                    while(trimmed > pos &&
+                          (trimmed[-1] == ' ' || trimmed[-1] == '\t'))
+                        trimmed--;
+                    if((size_t)(trimmed - pos) == expected &&
+                       memcmp(pos, listener->subprotocol, expected) == 0) {
+                        supported = true;
+                        break;
+                    }
+                    pos = end;
+                }
+            }
+            UA_free(offered);
+            if(!supported) {
+                UA_LOG_DEBUG(listener->manager->cm.eventSource.eventLoop->logger,
+                             UA_LOGCATEGORY_NETWORK,
+                             "WebSocket listener %lu\t| Client offered no "
+                             "supported subprotocol",
+                             (unsigned long)listener->id);
+                return -1;
+            }
+        } else if(protocolLength > 0) {
+            UA_LOG_DEBUG(listener->manager->cm.eventSource.eventLoop->logger,
+                         UA_LOGCATEGORY_NETWORK,
+                         "WebSocket listener %lu\t| Unexpected subprotocol",
+                         (unsigned long)listener->id);
+            return -1;
+        }
+
+        int pathLength = lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI);
+        size_t expectedLength = strlen(listener->path);
+        if(pathLength < 0 || (size_t)pathLength != expectedLength)
+            return -1;
+        char *requestedPath = (char*)UA_malloc((size_t)pathLength + 1);
+        if(!requestedPath)
+            return -1;
+        int copied = lws_hdr_copy(wsi, requestedPath, pathLength + 1,
+                                  WSI_TOKEN_GET_URI);
+        UA_Boolean pathMatches =
+            copied == pathLength &&
+            memcmp(requestedPath, listener->path, expectedLength) == 0;
+        UA_free(requestedPath);
+        if(!pathMatches)
+            UA_LOG_DEBUG(listener->manager->cm.eventSource.eventLoop->logger,
+                         UA_LOGCATEGORY_NETWORK,
+                         "WebSocket listener %lu\t| Requested path does not match",
+                         (unsigned long)listener->id);
+        return pathMatches ? 0 : -1;
+    }
     if(reason == LWS_CALLBACK_ESTABLISHED && !c) {
         WSConnection *listener = (WSConnection*)lws_get_vhost_user(lws_get_vhost(wsi));
         if(!listener)
@@ -184,12 +301,20 @@ static int wsCallback(struct lws *wsi, enum lws_callback_reasons reason,
             return -1;
         c->wsi = wsi;
         c->vhost = listener->vhost;
+        c->borrowedVhost = true;
+        c->tls.context = listener->tls.context;
+        if(c->tls.context)
+            c->tls.context->users++;
         char peer[128] = {0};
         lws_get_peer_simple(wsi, peer, sizeof(peer));
         c->address = copyString(NULL, peer);
         c->application = listener->application;
         c->context = listener->context;
         c->callback = listener->callback;
+        c->binaryOnly = listener->binaryOnly;
+        c->recvMaxMessageSize = listener->recvMaxMessageSize;
+        c->sendMaxMessageSize = listener->sendMaxMessageSize;
+        c->sendMaxQueueSize = listener->sendMaxQueueSize;
         lws_set_opaque_user_data(wsi, c);
     }
     if(!c)
@@ -199,9 +324,6 @@ static int wsCallback(struct lws *wsi, enum lws_callback_reasons reason,
     case LWS_CALLBACK_ESTABLISHED:
     case LWS_CALLBACK_CLIENT_ESTABLISHED:
         c->wsi = wsi;
-        if(c->useSSL && !c->listener &&
-           UA_LWS_verifyPeerCertificate(&c->manager->cm, wsi) != UA_STATUSCODE_GOOD)
-            return -1;
         c->state = WS_STATE_ESTABLISHED;
         notify(c, UA_CONNECTIONSTATE_ESTABLISHED, UA_BYTESTRING_NULL, true);
         UA_free(c->path);
@@ -209,14 +331,30 @@ static int wsCallback(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
     case LWS_CALLBACK_RECEIVE:
     case LWS_CALLBACK_CLIENT_RECEIVE: {
-        if(!lws_frame_is_binary(wsi))
+        if(c->binaryOnly && !lws_frame_is_binary(wsi)) {
+            UA_LOG_WARNING(c->manager->cm.eventSource.eventLoop->logger,
+                           UA_LOGCATEGORY_NETWORK,
+                           "WebSocket %lu\t| Text frame rejected on a "
+                           "binary-only connection", (unsigned long)c->id);
             return -1;
+        }
         if(lws_is_first_fragment(wsi)) {
             UA_ByteString_clear(&c->receive);
             c->receiveSize = 0;
         }
-        size_t required = c->receiveSize + len +
-                          lws_remaining_packet_payload(wsi);
+        size_t remaining = lws_remaining_packet_payload(wsi);
+        if(len > SIZE_MAX - c->receiveSize ||
+           remaining > SIZE_MAX - c->receiveSize - len)
+            return -1;
+        size_t required = c->receiveSize + len + remaining;
+        if(c->recvMaxMessageSize > 0 && required > c->recvMaxMessageSize) {
+            UA_LOG_WARNING(c->manager->cm.eventSource.eventLoop->logger,
+                           UA_LOGCATEGORY_NETWORK,
+                           "WebSocket %lu\t| Incoming frame exceeds the "
+                           "configured limit", (unsigned long)c->id);
+            lws_close_reason(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE, NULL, 0);
+            return -1;
+        }
         if(required > c->receive.length) {
             UA_Byte *data = (UA_Byte*)UA_realloc(c->receive.data, required);
             if(!data)
@@ -240,9 +378,16 @@ static int wsCallback(struct lws *wsi, enum lws_callback_reasons reason,
             return -1;
         return writePending(c);
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+        UA_LOG_WARNING(c->manager->cm.eventSource.eventLoop->logger,
+                       UA_LOGCATEGORY_NETWORK,
+                       "WebSocket %lu\t| Connection failed%s%s",
+                       (unsigned long)c->id, in ? ": " : "",
+                       in ? (const char*)in : "");
+        removeWSConnection(c);
+        return 0;
     case LWS_CALLBACK_CLOSED:
     case LWS_CALLBACK_CLIENT_CLOSED:
-        removeConnection(c);
+        removeWSConnection(c);
         return 0;
     default:
         return lws_callback_http_dummy(wsi, reason, user, in, len);
@@ -251,7 +396,8 @@ static int wsCallback(struct lws *wsi, enum lws_callback_reasons reason,
 
 static UA_StatusCode start(UA_ConnectionManager *cm) {
     WSManager *m = (WSManager*)cm;
-    m->lwsContext = UA_LWS_acquireContext(cm->eventSource.eventLoop);
+    if(!m->lwsContext)
+        m->lwsContext = UA_LWS_acquireContext(cm->eventSource.eventLoop);
     if(!m->lwsContext)
         return UA_STATUSCODE_BADINTERNALERROR;
     cm->eventSource.state = UA_EVENTSOURCESTATE_STARTED;
@@ -266,15 +412,20 @@ static void stop(UA_ConnectionManager *cm) {
     WSConnection *c, *tmp;
     LIST_FOREACH_SAFE(c, &m->connections, next, tmp)
         closeConnection(cm, c->id);
-    if(LIST_EMPTY(&m->connections))
+    if(LIST_EMPTY(&m->connections) && !m->pendingRemovals)
         cm->eventSource.state = UA_EVENTSOURCESTATE_STOPPED;
 }
 
 static UA_StatusCode deleteManager(UA_ConnectionManager *cm) {
     WSManager *m = (WSManager*)cm;
+    if(cm->eventSource.state >= UA_EVENTSOURCESTATE_STARTING || m->pendingRemovals)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    UA_StatusCode res = UA_LWS_clearTlsConfig(&m->tls);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     if(m->lwsContext)
         UA_LWS_releaseContext(cm->eventSource.eventLoop);
-    UA_LWS_clearCertificateGroup(cm);
+    UA_KeyValueMap_clear(&cm->eventSource.params);
     UA_String_clear(&cm->eventSource.name);
     UA_free(m);
     return UA_STATUSCODE_GOOD;
@@ -292,106 +443,130 @@ static UA_StatusCode openConnection(UA_ConnectionManager *cm,
                                     const UA_KeyValueMap *params,
                                     void *application, void *context,
                                     UA_ConnectionManager_connectionCallback cb) {
-    UA_StatusCode res = UA_KeyValueRestriction_validate(
-        cm->eventSource.eventLoop->logger, "WebSocket", wsParams,
-        sizeof(wsParams) / sizeof(wsParams[0]), params);
+    UA_StatusCode res = UA_KeyValueMap_validate(
+        params, wsParams, sizeof(wsParams) / sizeof(wsParams[0]), false,
+        cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_EVENTLOOP, "WebSocket");
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    for(size_t i = 0; i < params->mapSize; i++) {
+        size_t j;
+        for(j = 0; j < sizeof(wsParams) / sizeof(wsParams[0]); j++)
+            if(UA_QualifiedName_equal(&params->map[i].key, &wsParams[j].name))
+                break;
+        if(j == sizeof(wsParams) / sizeof(wsParams[0]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
     const UA_Boolean *validate = (const UA_Boolean*)UA_KeyValueMap_getScalar(
         params, UA_QUALIFIEDNAME(0, "validate"), &UA_TYPES[UA_TYPES_BOOLEAN]);
-    if(validate && *validate)
-        return UA_STATUSCODE_GOOD;
-    if(!cb || cm->eventSource.state != UA_EVENTSOURCESTATE_STARTED)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
     const UA_UInt16 *port = (const UA_UInt16*)UA_KeyValueMap_getScalar(
         params, UA_QUALIFIEDNAME(0, "port"), &UA_TYPES[UA_TYPES_UINT16]);
     const UA_String *address = (const UA_String*)UA_KeyValueMap_getScalar(
         params, UA_QUALIFIEDNAME(0, "address"), &UA_TYPES[UA_TYPES_STRING]);
     const UA_String *path = (const UA_String*)UA_KeyValueMap_getScalar(
         params, UA_QUALIFIEDNAME(0, "path"), &UA_TYPES[UA_TYPES_STRING]);
+    const UA_String *subprotocol = (const UA_String*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "subprotocol"), &UA_TYPES[UA_TYPES_STRING]);
+    const UA_Boolean *binaryOnly = (const UA_Boolean*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "binary-only"), &UA_TYPES[UA_TYPES_BOOLEAN]);
     const UA_Boolean *listen = (const UA_Boolean*)UA_KeyValueMap_getScalar(
         params, UA_QUALIFIEDNAME(0, "listen"), &UA_TYPES[UA_TYPES_BOOLEAN]);
     const UA_Boolean *useSSL = (const UA_Boolean*)UA_KeyValueMap_getScalar(
-        params, UA_QUALIFIEDNAME(0, "useSSL"), &UA_TYPES[UA_TYPES_BOOLEAN]);
-    const UA_ByteString *certificate = (const UA_ByteString*)UA_KeyValueMap_getScalar(
-        params, UA_QUALIFIEDNAME(0, "certificate"), &UA_TYPES[UA_TYPES_BYTESTRING]);
-    const UA_ByteString *privateKey = (const UA_ByteString*)UA_KeyValueMap_getScalar(
-        params, UA_QUALIFIEDNAME(0, "private-key"), &UA_TYPES[UA_TYPES_BYTESTRING]);
-    const UA_String *keyPassword = (const UA_String*)UA_KeyValueMap_getScalar(
-        params, UA_QUALIFIEDNAME(0, "private-key-password"), &UA_TYPES[UA_TYPES_STRING]);
+        params, UA_QUALIFIEDNAME(0, "tls"), &UA_TYPES[UA_TYPES_BOOLEAN]);
+    const UA_UInt32 *recvMaxMessageSize = (const UA_UInt32*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "recv-max-message-size"), &UA_TYPES[UA_TYPES_UINT32]);
+    const UA_UInt32 *sendMaxMessageSize = (const UA_UInt32*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "send-max-message-size"), &UA_TYPES[UA_TYPES_UINT32]);
+    const UA_UInt32 *sendMaxQueueSize = (const UA_UInt32*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "send-max-queue-size"), &UA_TYPES[UA_TYPES_UINT32]);
     if((!listen || !*listen) && (!address || !address->length))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if((path && path->length > 0 && path->data[0] != '/') ||
+       (subprotocol && subprotocol->length == 0))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_Boolean secure = useSSL && *useSSL;
-#ifdef LWS_WITH_MBEDTLS
-    if(secure && cm->certificateGroup)
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-#endif
-    if((certificate && !privateKey) || (!certificate && privateKey) ||
-       (certificate && (certificate->length > UINT_MAX ||
-                        privateKey->length > UINT_MAX)) ||
-       (certificate && !secure) || ((listen && *listen) && secure && !certificate))
+    WSManager *m = (WSManager*)cm;
+    UA_LWSTlsState *tlsContext = secure ? &m->tls : NULL;
+    UA_LWSTlsOptions tlsOptions;
+    res = UA_LWS_validateTls(&m->tls, listen && *listen, secure, params, &tlsOptions);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(validate && *validate)
+        return UA_STATUSCODE_GOOD;
+    if(!cb || cm->eventSource.state != UA_EVENTSOURCESTATE_STARTED)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    WSManager *m = (WSManager*)cm;
+    UA_StatusCode failureStatus = UA_STATUSCODE_BADNOTCONNECTED;
     WSConnection *c = newConnection(m);
     if(!c)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     c->listener = listen && *listen;
     c->useSSL = secure;
+    c->tls.options = tlsOptions;
+    c->binaryOnly = !binaryOnly || *binaryOnly;
+    c->recvMaxMessageSize = recvMaxMessageSize ? *recvMaxMessageSize : 0;
+    c->sendMaxMessageSize = sendMaxMessageSize ? *sendMaxMessageSize : 0;
+    c->sendMaxQueueSize = sendMaxQueueSize ? *sendMaxQueueSize : 0;
     c->address = copyString(address, "");
-    if(!c->listener)
-        c->path = copyString(path, "/");
+    c->path = copyString(path && path->length > 0 ? path : NULL, "/");
+    if(subprotocol)
+        c->subprotocol = copyString(subprotocol, "");
     c->port = *port;
     c->application = application;
     c->context = context;
     c->callback = cb;
-    if(!c->address || (!c->listener && !c->path))
+    if(!c->address || !c->path || (subprotocol && !c->subprotocol)) {
+        failureStatus = UA_STATUSCODE_BADOUTOFMEMORY;
         goto fail;
+    }
+
+    /* libwebsockets needs a local protocol name for callback dispatch. This
+     * fallback is not sent as a WebSocket subprotocol. */
+    c->protocols[0].name = c->subprotocol ? c->subprotocol : "websocket";
+    c->protocols[0].callback = wsCallback;
 
     struct lws_context_creation_info vi;
     memset(&vi, 0, sizeof(vi));
-    vi.protocols = wsProtocols;
+    vi.protocols = c->protocols;
     vi.user = c;
     vi.port = c->listener ? c->port : CONTEXT_PORT_NO_LISTEN;
     vi.iface = c->listener && c->address[0] ? c->address : NULL;
     if(c->useSSL)
         vi.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-#ifdef LWS_WITH_TLS
-    char *password = copyString(keyPassword, "");
-    if(keyPassword && !password)
-        goto fail;
-    if(certificate) {
-        if(c->listener) {
-            vi.server_ssl_cert_mem = certificate->data;
-            vi.server_ssl_cert_mem_len = (unsigned int)certificate->length;
-            vi.server_ssl_private_key_mem = privateKey->data;
-            vi.server_ssl_private_key_mem_len = (unsigned int)privateKey->length;
-            vi.ssl_private_key_password = password;
-        } else {
-            vi.client_ssl_cert_mem = certificate->data;
-            vi.client_ssl_cert_mem_len = (unsigned int)certificate->length;
-            vi.client_ssl_key_mem = privateKey->data;
-            vi.client_ssl_key_mem_len = (unsigned int)privateKey->length;
-            vi.client_ssl_private_key_password = password;
-        }
-    }
-#else
-    char *password = NULL;
-    if(c->useSSL || certificate)
-        goto fail;
-#endif
+    UA_LWS_configureTls(&vi, tlsContext, c->listener, &tlsOptions);
+    UA_LWS_useContextLogger(&vi, m->lwsContext);
+    UA_LWS_bindTls(cm->eventSource.eventLoop, &c->tls, NULL, tlsContext, c->listener);
     c->vhost = lws_create_vhost(m->lwsContext, &vi);
     if(c->vhost && c->useSSL && !c->listener &&
        lws_init_vhost_client_ssl(&vi, c->vhost)) {
         lws_vhost_destroy(c->vhost);
         c->vhost = NULL;
     }
-    UA_free(password);
-    if(!c->vhost)
+    UA_LWS_clearActiveLogger();
+
+    if(!c->vhost) {
+        UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "WebSocket %lu\t| Could not create the %s vhost for "
+                       "%s:%u", (unsigned long)c->id,
+                       c->listener ? "listener" : "client", c->address,
+                       (unsigned)c->port);
+        failureStatus = UA_STATUSCODE_BADCONNECTIONREJECTED;
         goto fail;
+    }
     c->ownsVhost = true;
+    c->tls.vhost = c->vhost;
+    if(c->tls.status != UA_STATUSCODE_GOOD)
+        goto failVhost;
 
     if(c->listener) {
+        if(c->address[0] == 0) {
+            const char *hostname = lws_canonical_hostname(m->lwsContext);
+            char *hostnameCopy = copyString(NULL, hostname ? hostname : "");
+            if(!hostnameCopy)
+                goto failVhost;
+            UA_free(c->address);
+            c->address = hostnameCopy;
+        }
         c->port = (UA_UInt16)lws_get_vhost_listen_port(c->vhost);
         c->state = WS_STATE_ESTABLISHED;
         notify(c, UA_CONNECTIONSTATE_ESTABLISHED, UA_BYTESTRING_NULL, true);
@@ -407,19 +582,23 @@ static UA_StatusCode openConnection(UA_ConnectionManager *cm,
     ci.origin = c->address;
     ci.port = c->port;
     ci.path = c->path;
-    ci.protocol = "open62541";
-    ci.local_protocol_name = "open62541";
+    ci.protocol = c->subprotocol;
+    ci.local_protocol_name = c->protocols[0].name;
     ci.opaque_user_data = c;
-    if(c->useSSL) {
+    if(c->useSSL)
         ci.ssl_connection |= LCCSCF_USE_SSL;
-        if(cm->certificateGroup)
-            ci.ssl_connection |= LCCSCF_ALLOW_INSECURE |
-                                 LCCSCF_ALLOW_SELFSIGNED |
-                                 LCCSCF_ALLOW_EXPIRED;
-    }
     c->wsi = lws_client_connect_via_info(&ci);
-    if(!c->wsi)
+    if(!c->wsi) {
+        /* The connection-error callback can run before
+         * lws_client_connect_via_info returns. In that case removal and the
+         * closing notification have already been scheduled. */
+        if(c->state == WS_STATE_REMOVED)
+            return UA_STATUSCODE_GOOD;
+        UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "WebSocket %lu\t| Could not start the connection to %s:%u%s",
+                       (unsigned long)c->id, c->address, (unsigned)c->port, c->path);
         goto failVhost;
+    }
     notify(c, UA_CONNECTIONSTATE_OPENING, UA_BYTESTRING_NULL, true);
     return UA_STATUSCODE_GOOD;
 
@@ -430,12 +609,14 @@ failVhost:
 fail:
     LIST_REMOVE(c, next);
     destroyConnection(c);
-    return UA_STATUSCODE_BADNOTCONNECTED;
+    return failureStatus;
 }
 
 static UA_StatusCode allocBuffer(UA_ConnectionManager *cm, uintptr_t id,
                                  UA_ByteString *buf, size_t size) {
-    (void)cm; (void)id;
+    WSConnection *c = findConnection((WSManager*)cm, id);
+    if(c && c->sendMaxMessageSize > 0 && size > c->sendMaxMessageSize)
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
     if(size > SIZE_MAX - sizeof(WSMessage) - LWS_PRE)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     WSMessage *msg = (WSMessage*)UA_malloc(sizeof(WSMessage) + LWS_PRE + size);
@@ -465,8 +646,25 @@ static UA_StatusCode sendConnection(UA_ConnectionManager *cm, uintptr_t id,
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
     WSMessage *msg = (WSMessage*)(buf->data - LWS_PRE) - 1;
+    if(buf->length > msg->size) {
+        freeBuffer(cm, id, buf);
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+    }
+    /* The caller can shorten the allocated buffer to the encoded message.
+     * Send exactly that length as one WebSocket message. */
+    msg->size = buf->length;
+    if(c->sendMaxQueueSize > 0 &&
+       (msg->size > c->sendMaxQueueSize ||
+        c->sendQueueSize > c->sendMaxQueueSize - msg->size)) {
+        UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "WebSocket %lu\t| Outgoing queue limit exceeded",
+                       (unsigned long)id);
+        freeBuffer(cm, id, buf);
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+    }
     *buf = UA_BYTESTRING_NULL;
     TAILQ_INSERT_TAIL(&c->outgoing, msg, next);
+    c->sendQueueSize += msg->size;
     UA_LWS_requestWritable(c->wsi);
     return UA_STATUSCODE_GOOD;
 }
@@ -478,12 +676,11 @@ static UA_StatusCode closeConnection(UA_ConnectionManager *cm, uintptr_t id) {
     if(c->state == WS_STATE_CLOSING)
         return UA_STATUSCODE_GOOD;
     c->state = WS_STATE_CLOSING;
-    notify(c, UA_CONNECTIONSTATE_CLOSING, UA_BYTESTRING_NULL, false);
     if(c->listener) {
         lws_vhost_destroy(c->vhost);
         c->vhost = NULL;
         c->ownsVhost = false;
-        removeConnection(c);
+        removeWSConnection(c);
     } else {
         lws_set_timeout(c->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
         UA_LWS_requestWritable(c->wsi);
@@ -492,7 +689,7 @@ static UA_StatusCode closeConnection(UA_ConnectionManager *cm, uintptr_t id) {
 }
 
 UA_ConnectionManager *
-UA_ConnectionManager_new_LWS_WebSocket(const UA_String name) {
+UA_ConnectionManager_new_LWS_WebSocket(const UA_String name, UA_TlsConfig *tlsConfig) {
     static const UA_String protocol = UA_STRING_STATIC("websocket");
     WSManager *m = (WSManager*)UA_calloc(1, sizeof(*m));
     if(!m)
@@ -510,6 +707,11 @@ UA_ConnectionManager_new_LWS_WebSocket(const UA_String name) {
     m->cm.freeNetworkBuffer = freeBuffer;
     m->cm.sendWithConnection = sendConnection;
     m->cm.closeConnection = closeConnection;
+    if(UA_LWS_initTlsConfig(&m->tls, tlsConfig) != UA_STATUSCODE_GOOD) {
+        UA_String_clear(&m->cm.eventSource.name);
+        UA_free(m);
+        return NULL;
+    }
     return &m->cm;
 }
 

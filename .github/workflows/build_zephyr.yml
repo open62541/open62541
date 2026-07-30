@@ -27,3 +27,10 @@ jobs:
             python3 -m pip install -r zephyr/scripts/requirements.txt
             cd server
             west build -p -b native_sim
+
+      - name: Run event-loop and TCP fallback tests
+        run: |
+            cd examples/zephyr
+            west build -p -b native_sim/native/64 \
+              "$GITHUB_WORKSPACE/tests/zephyr/eventloop" -d build-eventloop
+            timeout 60 build-eventloop/zephyr/zephyr.exe

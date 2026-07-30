@@ -14,17 +14,18 @@
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
 #include <open62541/types.h>
+#include <stdlib.h>
 #include <check.h>
 #include "testing_clock.h"
 #include "thread_wrapper.h"
 #include "test_helpers.h"
 
 static UA_Server *server;
-static UA_Boolean running;
+static UA_atomic(uintptr_t) running;
 static THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
@@ -65,13 +66,13 @@ static void setup(void) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
         varAttr, NULL, NULL);
 
-    running = true;
+    UA_atomic_store(&running, true);
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -105,6 +106,26 @@ START_TEST(hl_writeAccessLevel) {
     UA_StatusCode res = UA_Client_writeAccessLevelAttribute(client,
         UA_NODEID_NUMERIC(1, 62001), &al);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    disconnectClient(client);
+} END_TEST
+
+START_TEST(hl_writeRbacAttributes) {
+    UA_Client *client = connectClient();
+    UA_Variant permissions;
+    UA_RolePermissionType permission;
+    UA_RolePermissionType_init(&permission);
+    permission.roleId = UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_ANONYMOUS);
+    permission.permissions = UA_PERMISSIONTYPE_BROWSE;
+    UA_Variant_setArray(&permissions, &permission, 1,
+                        &UA_TYPES[UA_TYPES_ROLEPERMISSIONTYPE]);
+    UA_StatusCode res = UA_Client_writeRolePermissionsAttribute(client,
+        UA_NODEID_NUMERIC(1, 62001), &permissions);
+    ck_assert(UA_StatusCode_isBad(res));
+
+    UA_AccessRestrictionType restrictions = UA_ACCESSRESTRICTIONTYPE_NONE;
+    res = UA_Client_writeAccessRestrictionsAttribute(client,
+        UA_NODEID_NUMERIC(1, 62001), &restrictions);
+    ck_assert(UA_StatusCode_isBad(res));
     disconnectClient(client);
 } END_TEST
 
@@ -637,6 +658,7 @@ static Suite *testSuite_clientHL2(void) {
     tcase_add_checked_fixture(tc_write, setup, teardown);
     tcase_add_test(tc_write, hl_writeWriteMask);
     tcase_add_test(tc_write, hl_writeAccessLevel);
+    tcase_add_test(tc_write, hl_writeRbacAttributes);
     tcase_add_test(tc_write, hl_writeMinSampling);
     tcase_add_test(tc_write, hl_writeHistorizing);
     tcase_add_test(tc_write, hl_writeValueRank);

@@ -29,17 +29,17 @@
 #include "thread_wrapper.h"
 
 UA_Server *server;
-UA_Boolean running;
+UA_atomic(uintptr_t) running;
 THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
     UA_Server_run_iterate(server, true);
     return 0;
 }
 
 static void setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
 
     /* Load server certificate and private key */
     UA_ByteString certificate;
@@ -74,6 +74,11 @@ static void setup(void) {
     UA_CertificateGroup_AcceptAll(&config->secureChannelPKI);
     UA_CertificateGroup_AcceptAll(&config->sessionPKI);
 
+    /* Set the ApplicationUri used in the server certificate */
+    UA_String_clear(&config->applicationDescription.applicationUri);
+    config->applicationDescription.applicationUri =
+        UA_STRING_ALLOC("urn:open62541.server.application");
+
     /* Add username/password auth */
     UA_UsernamePasswordLogin login;
     login.password = UA_STRING("admin");
@@ -87,10 +92,22 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
+}
+
+static void
+assertCertificateUserId(const UA_Client *client) {
+    UA_Variant userId;
+    UA_Variant_init(&userId);
+    UA_StatusCode res = UA_Server_getSessionAttributeCopy(
+        server, &client->sessionId, UA_QUALIFIEDNAME(0, "clientUserId"), &userId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&userId, &UA_TYPES[UA_TYPES_STRING]));
+    ck_assert_uint_gt(((UA_String*)userId.data)->length, 0);
+    UA_Variant_clear(&userId);
 }
 
 START_TEST(Client_connect_certificate) {
@@ -235,7 +252,7 @@ START_TEST(client_connect_none_username_eccpnist256) {
     privateKey.data = KEY_P256_DER_DATA;
 
     /* Stop the server */
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
 
@@ -257,7 +274,7 @@ START_TEST(client_connect_none_username_eccpnist256) {
         UA_STRING_ALLOC("urn:unconfigured:application");
 
     /* Start the server */
-    running = true;
+    UA_atomic_store(&running, true);
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 
@@ -320,7 +337,7 @@ START_TEST(client_connect_ecc_username_eccpnist256) {
     privateKey.data = KEY_P256_DER_DATA;
 
     /* Stop the server */
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
 
@@ -343,7 +360,7 @@ START_TEST(client_connect_ecc_username_eccpnist256) {
         UA_STRING_ALLOC("urn:unconfigured:application");
 
     /* Start the server */
-    running = true;
+    UA_atomic_store(&running, true);
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 
@@ -485,6 +502,7 @@ START_TEST(client_authenticate_with_certificate) {
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
 
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    assertCertificateUserId(client);
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);
@@ -528,6 +546,7 @@ START_TEST(client_authenticate_none_with_certificate) {
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
 
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    assertCertificateUserId(client);
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);

@@ -4,6 +4,7 @@
  *    Copyright 2023 (c) Fraunhofer IOSB (Author: Noel Graf)
  *    Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  *    Copyright 2026 (c) o6 Automation GmbH (Author: Moritz Bruder)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/plugin/log.h>
@@ -15,9 +16,9 @@
 #include "open62541/plugin/securitypolicy_default.h"
 #ifdef UA_ENABLE_ENCRYPTION
 #include "open62541/plugin/certificategroup_default.h"
+#endif
 #include <stdio.h>
 #include <errno.h>
-#endif
 
 #define MAX_TOKENS 1024
 
@@ -69,10 +70,8 @@ nextToken(ParsingCtx *ctx) {
 typedef UA_StatusCode
 (*parseJsonSignature)(ParsingCtx *ctx, void *configField, size_t *configFieldSize);
 
-#ifdef UA_ENABLE_ENCRYPTION
 static UA_ByteString
 loadCertificateFile(const char *const path);
-#endif
 
 /*----------------------Basic Types------------------------*/
 #if 0
@@ -184,6 +183,8 @@ PARSE_JSON(LocalizedTextField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field = (char*)UA_malloc(tok.size + 1);
+            if(!field)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field, &str_len);
 
@@ -264,6 +265,8 @@ PARSE_JSON(DurationRangeField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "min") == 0)
@@ -294,6 +297,8 @@ PARSE_JSON(UInt32RangeField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "min") == 0)
@@ -325,6 +330,8 @@ PARSE_JSON(StringArrayField) {
     }
     cj5_token tok = nextToken(ctx);
     UA_String *stringArray = (UA_String*)UA_malloc(sizeof(UA_String) * tok.size);
+    if(!stringArray && tok.size > 0)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     size_t stringArraySize = 0;
     for(size_t j = tok.size; j > 0; j--) {
         UA_String out = {.length = 0, .data = NULL};
@@ -354,6 +361,33 @@ PARSE_JSON(StringArrayField) {
     UA_Array_delete(stringArray, stringArraySize, &UA_TYPES[UA_TYPES_STRING]);
     return retval;
 }
+/* Profile declarations require actual strings, not JSON null values. Decode
+ * into a temporary owned array so failures leave the old declaration intact. */
+PARSE_JSON(ServerProfileArrayField) {
+    cj5_token tok = nextToken(ctx);
+    if(tok.type != CJ5_TOKEN_ARRAY)
+        return UA_STATUSCODE_BADDECODINGERROR;
+    size_t count = tok.size;
+    UA_String *profiles = (UA_String*)UA_Array_new(count, &UA_TYPES[UA_TYPES_STRING]);
+    if(!profiles)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    for(size_t i = 0; i < count; i++) {
+        UA_StatusCode res = UA_STATUSCODE_BADDECODINGERROR;
+        if(ctx->index + 1 < ctx->result.num_tokens &&
+           ctx->result.tokens[ctx->index + 1].type == CJ5_TOKEN_STRING)
+            res = StringField_parseJson(ctx, &profiles[i], NULL);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_Array_delete(profiles, count, &UA_TYPES[UA_TYPES_STRING]);
+            return res;
+        }
+    }
+    UA_String **field = (UA_String**)configField;
+    UA_Array_delete(*field, *configFieldSize, &UA_TYPES[UA_TYPES_STRING]);
+    *field = profiles;
+    *configFieldSize = count;
+    return UA_STATUSCODE_GOOD;
+}
+
 PARSE_JSON(DateTimeField) {
     cj5_token tok = nextToken(ctx);
     UA_ByteString buf = getJsonPart(tok, ctx->json);
@@ -375,6 +409,8 @@ PARSE_JSON(BuildInfo) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "productUri") == 0)
@@ -551,6 +587,8 @@ PARSE_JSON(SubscriptionConfigurationField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "maxSubscriptions") == 0)
@@ -609,6 +647,8 @@ PARSE_JSON(TcpConfigurationField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "tcpBufSize") == 0)
@@ -643,6 +683,8 @@ PARSE_JSON(PubsubConfigurationField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "enableDeltaFrames") == 0)
@@ -678,6 +720,8 @@ PARSE_JSON(HistorizingConfigurationField) {
         switch (tok.type) {
         case CJ5_TOKEN_STRING: {
             char *field_str = (char*)UA_malloc(tok.size + 1);
+            if(!field_str)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
             unsigned int str_len = 0;
             cj5_get_str(&ctx->result, (unsigned int)ctx->index, field_str, &str_len);
             if(strcmp(field_str, "accessHistoryDataCapability") == 0)
@@ -750,18 +794,18 @@ UA_SecurityPolicy_initByUri(UA_SecurityPolicy *policy,
 
 #ifdef UA_ENABLE_ENCRYPTION
     static const UA_String basic128Rsa15Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic128Rsa15");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC128RSA15);
     static const UA_String basic256Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic256");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC256);
     static const UA_String basic256Sha256Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC256SHA256);
     static const UA_String aes128Sha256RsaOaepUri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Aes128_Sha256_RsaOaep");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_AES128_SHA256_RSAOAEP);
     static const UA_String aes256Sha256RsaPssUri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_AES256_SHA256_RSAPSS);
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL)
     static const UA_String eccNistP256Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#EccNistP256");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_ECC_NISTP256);
 #endif
 
     if(UA_String_equal(policyUri, &basic128Rsa15Uri))
@@ -792,13 +836,11 @@ PARSE_JSON(CertificateFileField) {
     UA_StatusCode retval = StringField_parseJson(ctx, &filename, NULL);
     if(retval == UA_STATUSCODE_GOOD) {
         if (filename.length > 0) {
-#ifdef UA_ENABLE_ENCRYPTION
             char *certfile = (char *)UA_malloc(filename.length + 1);
             memcpy(certfile, filename.data, filename.length);
             certfile[filename.length] = '\0';
             *certificate = loadCertificateFile((char const *)certfile);
             UA_free(certfile);
-#endif
             UA_ByteString_clear(&filename);
         } else {
             UA_LOG_WARNING(ctx->logging, UA_LOGCATEGORY_APPLICATION,
@@ -807,6 +849,76 @@ PARSE_JSON(CertificateFileField) {
         }
     }
     return retval;
+}
+
+#ifdef UA_ENABLE_LWS
+PARSE_JSON(WebSocketConfigurationField) {
+    UA_ServerConfig *config = (UA_ServerConfig*)configField;
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    cj5_token tok = nextToken(ctx);
+    for(size_t j = tok.size / 2; j > 0; j--) {
+        tok = nextToken(ctx);
+        if(tok.type != CJ5_TOKEN_STRING)
+            continue;
+
+        char *field = (char*)UA_malloc(tok.size + 1);
+        if(!field)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        unsigned int strLen = 0;
+        cj5_get_str(&ctx->result, (unsigned int)ctx->index, field, &strLen);
+
+        if(strcmp(field, "webSocketBufSize") == 0) {
+            retval = UInt32Field_parseJson(ctx, &config->webSocketBufSize, NULL);
+        } else if(strcmp(field, "webSocketMaxMsgSize") == 0) {
+            retval = UInt32Field_parseJson(ctx, &config->webSocketMaxMsgSize, NULL);
+        } else if(strcmp(field, "webSocketMaxChunks") == 0) {
+            retval = UInt32Field_parseJson(ctx, &config->webSocketMaxChunks, NULL);
+        } else if(strcmp(field, "webSocketMaxQueueSize") == 0) {
+            retval = UInt32Field_parseJson(ctx, &config->webSocketMaxQueueSize, NULL);
+        } else {
+            LOG_UNKNOWN_FIELD(ctx, field);
+        }
+        UA_free(field);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+#endif /* UA_ENABLE_LWS */
+
+PARSE_JSON(HttpConfigurationField) {
+    UA_ServerConfig *config = (UA_ServerConfig*)configField;
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    cj5_token tok = nextToken(ctx);
+    for(size_t j = tok.size / 2; j > 0; j--) {
+        tok = nextToken(ctx);
+        if(tok.type != CJ5_TOKEN_STRING)
+            continue;
+        char *field = (char*)UA_malloc(tok.size + 1);
+        if(!field)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        unsigned int strLen = 0;
+        cj5_get_str(&ctx->result, (unsigned int)ctx->index, field, &strLen);
+        if(strcmp(field, "maxMsgSize") == 0) {
+            retval = UInt32Field_parseJson(ctx, &config->httpMaxMsgSize, NULL);
+        } else if(strcmp(field, "maxDecompressedMsgSize") == 0) {
+            retval = UInt32Field_parseJson(
+                ctx, &config->httpMaxDecompressedMsgSize, NULL);
+        } else if(strcmp(field, "timeout") == 0) {
+            retval = UInt16Field_parseJson(ctx, &config->httpTimeout, NULL);
+        } else if(strcmp(field, "listenAddress") == 0) {
+            UA_String_clear(&config->httpListenAddress);
+            retval = StringField_parseJson(
+                ctx, &config->httpListenAddress, NULL);
+        } else {
+            LOG_UNKNOWN_FIELD(ctx, field);
+        }
+        UA_free(field);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
@@ -1016,16 +1128,37 @@ parseJSONServerConfig(UA_ServerConfig *config, UA_ByteString json_config) {
                     retval = RuleHandlingField_parseJson(&ctx, &config->verifyRequestTimestamp, NULL);
                 else if(strcmp(field, "allowEmptyVariables") == 0)
                     retval = RuleHandlingField_parseJson(&ctx, &config->allowEmptyVariables, NULL);
+                else if(strcmp(field, "allowUnattachedMethods") == 0)
+                    retval = RuleHandlingField_parseJson(&ctx, &config->allowUnattachedMethods, NULL);
+                else if(strcmp(field, "certificateEkuRule") == 0)
+                    retval = RuleHandlingField_parseJson(&ctx, &config->certificateEkuRule, NULL);
+                else if(strcmp(field, "serverProfileArray") == 0)
+                    retval = ServerProfileArrayField_parseJson(&ctx, &config->serverProfileArray,
+                                                               &config->serverProfileArraySize);
                 else if(strcmp(field, "serverUrls") == 0)
                     retval = StringArrayField_parseJson(&ctx, &config->serverUrls, &config->serverUrlsSize);
                 else if(strcmp(field, "tcpEnabled") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->tcpEnabled, NULL);
                 else if(strcmp(field, "tcp") == 0)
                     retval = TcpConfigurationField_parseJson(&ctx, config, NULL);
+#ifdef UA_ENABLE_LWS
+                else if(strcmp(field, "webSocketEnabled") == 0)
+                    retval = BooleanField_parseJson(&ctx, &config->webSocketEnabled, NULL);
+                else if(strcmp(field, "webSocket") == 0)
+                    retval = WebSocketConfigurationField_parseJson(&ctx, config, NULL);
+#endif
+                else if(strcmp(field, "httpEnabled") == 0)
+                    retval = BooleanField_parseJson(&ctx, &config->httpEnabled, NULL);
+                else if(strcmp(field, "httpAllowUnencrypted") == 0)
+                    retval = BooleanField_parseJson(&ctx, &config->httpAllowUnencrypted, NULL);
+                else if(strcmp(field, "http") == 0)
+                    retval = HttpConfigurationField_parseJson(&ctx, config, NULL);
                 else if(strcmp(field, "securityPolicyNoneDiscoveryOnly") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->securityPolicyNoneDiscoveryOnly, NULL);
                 else if(strcmp(field, "modellingRulesOnInstances") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->modellingRulesOnInstances, NULL);
+                else if(strcmp(field, "copyMethodsOnInstances") == 0)
+                    retval = BooleanField_parseJson(&ctx, &config->copyMethodsOnInstances, NULL);
                 else if(strcmp(field, "maxSecureChannels") == 0)
                     retval = UInt16Field_parseJson(&ctx, &config->maxSecureChannels, NULL);
                 else if(strcmp(field, "maxSecurityTokenLifetime") == 0)
@@ -1055,21 +1188,19 @@ parseJSONServerConfig(UA_ServerConfig *config, UA_ByteString json_config) {
                 else if(strcmp(field, "reverseReconnectInterval") == 0)
                     retval = UInt32Field_parseJson(&ctx, &config->reverseReconnectInterval, NULL);
 
-#if UA_MULTITHREADING >= 100
                 else if(strcmp(field, "asyncOperationTimeout") == 0)
                     retval = DoubleField_parseJson(&ctx, &config->asyncOperationTimeout, NULL);
                 else if(strcmp(field, "maxAsyncOperationQueueSize") == 0)
                     retval = UInt64Field_parseJson(&ctx, &config->maxAsyncOperationQueueSize, NULL);
-#endif
 
-#ifdef UA_ENABLE_DISCOVERY
                 else if(strcmp(field, "registeredServersEnabled") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->registeredServersEnabled, NULL);
                 else if(strcmp(field, "registeredServerCleanupTimeout") == 0)
                     retval = UInt32Field_parseJson(&ctx, &config->registeredServerCleanupTimeout, NULL);
                 else if(strcmp(field, "serversOnNetworkEnabled") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->serversOnNetworkEnabled, NULL);
-#endif
+                else if(strcmp(field, "announceRegisteredServers") == 0)
+                    retval = BooleanField_parseJson(&ctx, &config->announceRegisteredServers, NULL);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS
                 else if(strcmp(field, "subscriptionsEnabled") == 0)
@@ -1105,7 +1236,7 @@ parseJSONServerConfig(UA_ServerConfig *config, UA_ByteString json_config) {
                     /* skip value of unknown item */
                     skipUnknownItem(&ctx);
                     /* after skipUnknownItem() ctx->index points to the name of the following item.
-                       We must decrement index in oder following increment will
+                       We must decrement index in order following increment will
                        still set index to the right position (name of the following item) */
                     --ctx.index;
                 }
@@ -1570,6 +1701,10 @@ parseJSONClientConfig(UA_ClientConfig *config, UA_ByteString json_config) {
                     retval = BooleanField_parseJson(&ctx, &config->noReconnect, NULL);
                 else if(strcmp(field, "noNewSession") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->noNewSession, NULL);
+                else if(strcmp(field, "reconnectInterval") == 0)
+                    retval = UInt32Field_parseJson(&ctx, &config->reconnectInterval, NULL);
+                else if(strcmp(field, "reconnectIntervalMax") == 0)
+                    retval = UInt32Field_parseJson(&ctx, &config->reconnectIntervalMax, NULL);
                 else if(strcmp(field, "secureChannelLifeTime") == 0)
                     retval = UInt32Field_parseJson(&ctx, &config->secureChannelLifeTime, NULL);
                 else if(strcmp(field, "requestedSessionTimeout") == 0)
@@ -1578,8 +1713,32 @@ parseJSONClientConfig(UA_ClientConfig *config, UA_ByteString json_config) {
                     retval = ConnectionConfig_parseJson(&ctx, &config->localConnectionConfig, NULL);
                 else if(strcmp(field, "connectivityCheckInterval") == 0)
                     retval = UInt32Field_parseJson(&ctx, &config->connectivityCheckInterval, NULL);
+                else if(strcmp(field, "maxAsyncServiceCalls") == 0)
+                    retval = UInt32Field_parseJson(&ctx, &config->maxAsyncServiceCalls, NULL);
+                else if(strcmp(field, "asyncServiceCallRule") == 0)
+                    retval = RuleHandlingField_parseJson(&ctx, &config->asyncServiceCallRule, NULL);
+                else if(strcmp(field, "certificateEkuRule") == 0)
+                    retval = RuleHandlingField_parseJson(&ctx, &config->certificateEkuRule, NULL);
+                else if(strcmp(field, "endpointDescriptionRule") == 0)
+                    retval = RuleHandlingField_parseJson(
+                        &ctx, &config->endpointDescriptionRule, NULL);
                 else if(strcmp(field, "tcpReuseAddr") == 0)
                     retval = BooleanField_parseJson(&ctx, &config->tcpReuseAddr, NULL);
+#ifdef UA_ENABLE_LWS
+                else if(strcmp(field, "webSocketMaxQueueSize") == 0)
+                    retval = UInt32Field_parseJson(
+                        &ctx, &config->webSocketMaxQueueSize, NULL);
+#endif
+                else if(strcmp(field, "httpAllowUnencrypted") == 0)
+                    retval = BooleanField_parseJson(
+                        &ctx, &config->httpAllowUnencrypted, NULL);
+                else if(strcmp(field, "httpTimeout") == 0)
+                    retval = UInt16Field_parseJson(&ctx, &config->httpTimeout, NULL);
+                else if(strcmp(field, "httpMaxMsgSize") == 0)
+                    retval = UInt32Field_parseJson(&ctx, &config->httpMaxMsgSize, NULL);
+                else if(strcmp(field, "httpMaxDecompressedMsgSize") == 0)
+                    retval = UInt32Field_parseJson(
+                        &ctx, &config->httpMaxDecompressedMsgSize, NULL);
                 else if(strcmp(field, "endpoint") == 0)
                     retval = EndpointDescription_parseJson(&ctx, &config->endpoint, NULL);
                 else if(strcmp(field, "userTokenPolicy") == 0)
@@ -1616,7 +1775,7 @@ parseJSONClientConfig(UA_ClientConfig *config, UA_ByteString json_config) {
                     /* skip value of unknown item */
                     skipUnknownItem(&ctx);
                     /* after skipUnknownItem() ctx->index points to the name of the following item.
-                       We must decrement index in oder following increment will
+                       We must decrement index in order following increment will
                        still set index to the right position (name of the following item) */
                     --ctx.index;
                 }
@@ -1659,7 +1818,6 @@ UA_ClientConfig_loadFromFile(UA_ClientConfig *config, const UA_ByteString jsonCo
     return res;
 }
 
-#ifdef UA_ENABLE_ENCRYPTION
 static UA_ByteString
 loadCertificateFile(const char *const path) {
     UA_ByteString fileContents = UA_BYTESTRING_NULL;
@@ -1673,14 +1831,14 @@ loadCertificateFile(const char *const path) {
 
     /* Get the file length, allocate the data and read */
     if(fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
+        (void)fclose(fp); /* The preceding file operation already failed. */
         errno = 0;
         return fileContents;
     }
 
     long length = ftell(fp);
     if(length < 0) {
-        fclose(fp);
+        (void)fclose(fp); /* The preceding file operation already failed. */
         errno = 0;
         return fileContents;
     }
@@ -1689,7 +1847,7 @@ loadCertificateFile(const char *const path) {
     fileContents.data = (UA_Byte *)UA_malloc(fileContents.length * sizeof(UA_Byte));
     if(fileContents.data) {
         if(fseek(fp, 0, SEEK_SET) != 0) {
-            fclose(fp);
+            (void)fclose(fp); /* The preceding file operation already failed. */
             UA_ByteString_clear(&fileContents);
             errno = 0;
             return fileContents;
@@ -1700,8 +1858,8 @@ loadCertificateFile(const char *const path) {
     } else {
         fileContents.length = 0;
     }
-    fclose(fp);
+    if(fclose(fp) != 0)
+        UA_ByteString_clear(&fileContents);
 
     return fileContents;
 }
-#endif

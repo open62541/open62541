@@ -29,8 +29,11 @@ findNodeVersion(const UA_NodeId nodeId, UA_NodeId *outPropertyId) {
     lockServer(server);
     const UA_Node *node = UA_NODESTORE_GET(server, &nodeId);
     ck_assert_ptr_ne(node, NULL);
-    UA_StatusCode res =
-        getNodeVersionProperty(server, &node->head, outPropertyId);
+    const UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
+    UA_ReferenceTypeSet propertyRefs;
+    UA_StatusCode res = referenceTypeIndices(server, &hasProperty, &propertyRefs, true);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = getNodeVersionProperty(server, &node->head, &propertyRefs, outPropertyId);
     UA_NODESTORE_RELEASE(server, node);
     unlockServer(server);
     return res;
@@ -274,7 +277,11 @@ START_TEST(deleteNonExistentNode) {
 START_TEST(checkDefaultAttributes) {
     /* Verify VariableAttributes default */
     UA_VariableAttributes vattr = UA_VariableAttributes_default;
-    ck_assert_int_eq(vattr.valueRank, UA_VALUERANK_ANY);
+    ck_assert_int_eq(vattr.valueRank, UA_VALUERANK_SCALAR);
+
+    /* Verify VariableTypeAttributes default */
+    UA_VariableTypeAttributes vtattr = UA_VariableTypeAttributes_default;
+    ck_assert_int_eq(vtattr.valueRank, UA_VALUERANK_SCALAR);
 
     /* Verify ObjectAttributes default */
     UA_ObjectAttributes oattr = UA_ObjectAttributes_default;

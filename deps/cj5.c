@@ -2,6 +2,7 @@
 //
 // Copyright (c) 2020 Sepehr Taghdisian
 // Copyright (c) 2022, 2024 Julius Pfrommer
+// Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -49,7 +50,7 @@
 #endif
 
 /* Max nesting depth of objects and arrays */
-#define CJ5_MAX_NESTING 32
+#define CJ5_MAX_NESTING 256
 
 #define CJ5__FOURCC(_a, _b, _c, _d)                         \
     (((uint32_t)(_a) | ((uint32_t)(_b) << 8) |              \
@@ -559,10 +560,10 @@ cj5_get_float(const cj5_result *r, unsigned int tok_index, double *out) {
 
     // Detect prefixed inf/nan
     if(strncmp(tokstr, "Infinity", toksize) == 0) {
-        *out = neg ? -INFINITY : INFINITY;
+        *out = neg ? -(double)INFINITY : (double)INFINITY;
         return CJ5_ERROR_NONE;
     } else if(strncmp(tokstr, "NaN", toksize) == 0) {
-        *out = NAN;
+        *out = (double)NAN;
         return CJ5_ERROR_NONE;
     }
 
@@ -687,7 +688,7 @@ cj5_get_str(const cj5_result *r, unsigned int tok_index,
                     error = CJ5_ERROR_INVALID;
                     goto done;
                 }
-                if(pos[1] != '\\' && pos[2] != 'u') {
+                if(pos[1] != '\\' || pos[2] != 'u') {
                     error = CJ5_ERROR_INVALID;
                     goto done;
                 }

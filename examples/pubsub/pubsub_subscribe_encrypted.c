@@ -66,7 +66,7 @@ addReaderGroup(UA_Server *server) {
     UA_Server_addReaderGroup(server, connectionIdentifier, &readerGroupConfig,
                              &readerGroupIdentifier);
 
-    /* Add the encryption key informaton */
+    /* Add the encryption key information */
     UA_ByteString sk = {UA_AES128CTR_SIGNING_KEY_LENGTH, signingKey};
     UA_ByteString ek = {UA_AES128CTR_KEY_LENGTH, encryptingKey};
     UA_ByteString kn = {UA_AES128CTR_KEYNONCE_LENGTH, keyNonce};
@@ -221,6 +221,9 @@ static void fillTestDataSetMetaData(UA_DataSetMetaDataType *pMetaData) {
 static void
 run(UA_String *transportProfile, UA_NetworkAddressUrlDataType *networkAddressUrl) {
     UA_Server *server = UA_Server_new();
+
+    /* Use a different TCP port from the publisher running on the same host. */
+    UA_ServerConfig_setMinimal(UA_Server_getConfig(server), 4841, NULL);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Instantiate the PubSub SecurityPolicy */

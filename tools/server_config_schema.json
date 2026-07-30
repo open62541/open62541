@@ -26,12 +26,24 @@
       "$ref": "#/definitions/RuleHandling",
       "description": "Rule for allowing empty variables"
     },
+    "allowUnattachedMethods": {
+      "$ref": "#/definitions/RuleHandling",
+      "description": "Rule for allowing Methods without a parent"
+    },
+    "serverProfileArray": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Profile URIs supported by the current server configuration. No profiles are declared by default."
+    },
     "serverUrls": {
       "type": "array",
       "items": {
         "type": "string"
       },
-      "description": "List of server URLs"
+      "description": "List of opc.tcp, opc.ws, opc.wss, opc.http and opc.https server URLs"
     },
     "tcpEnabled": {
       "type": "boolean",
@@ -42,6 +54,29 @@
       "$ref": "#/definitions/TcpConfiguration",
       "description": "TCP configuration"
     },
+    "webSocketEnabled": {
+      "type": "boolean",
+      "description": "Enable OPC UA Binary over WebSockets",
+      "default": false
+    },
+    "webSocket": {
+      "$ref": "#/definitions/WebSocketConfiguration",
+      "description": "WebSocket transport configuration"
+    },
+    "httpEnabled": {
+      "type": "boolean",
+      "description": "Enable OPC UA services over HTTP(S)",
+      "default": false
+    },
+    "httpAllowUnencrypted": {
+      "type": "boolean",
+      "description": "Explicitly allow the non-standard unencrypted opc.http scheme for testing. Passwords remain protected unless allowNonePolicyPassword is also enabled",
+      "default": false
+    },
+    "http": {
+      "$ref": "#/definitions/HttpConfiguration",
+      "description": "HTTPS transport configuration"
+    },
     "securityPolicyNoneDiscoveryOnly": {
       "type": "boolean",
       "description": "Allow SecurityPolicy None only for discovery",
@@ -50,6 +85,11 @@
     "modellingRulesOnInstances": {
       "type": "boolean",
       "description": "Add modelling rules on instances",
+      "default": false
+    },
+    "copyMethodsOnInstances": {
+      "type": "boolean",
+      "description": "Copy Method declarations into Object instances",
       "default": false
     },
     "maxSecureChannels": {
@@ -301,6 +341,56 @@
           "type": "integer",
           "description": "TCP maximum chunks",
           "minimum": 0
+        }
+      }
+    },
+    "WebSocketConfiguration": {
+      "type": "object",
+      "properties": {
+        "webSocketBufSize": {
+          "type": "integer",
+          "description": "WebSocket chunk buffer size in bytes",
+          "minimum": 0
+        },
+        "webSocketMaxMsgSize": {
+          "type": "integer",
+          "description": "WebSocket maximum OPC UA message size in bytes; zero is unbounded",
+          "minimum": 0
+        },
+        "webSocketMaxChunks": {
+          "type": "integer",
+          "description": "WebSocket maximum OPC UA chunks per message; zero is unbounded",
+          "minimum": 0
+        },
+        "webSocketMaxQueueSize": {
+          "type": "integer",
+          "description": "Maximum bytes queued for a slow WebSocket peer",
+          "minimum": 1
+        }
+      }
+    },
+    "HttpConfiguration": {
+      "type": "object",
+      "properties": {
+        "maxMsgSize": {
+          "type": "integer",
+          "description": "Maximum OPC UA HTTP message size on the wire in bytes; zero is unbounded",
+          "minimum": 0
+        },
+        "maxDecompressedMsgSize": {
+          "type": "integer",
+          "description": "Maximum request body size after HTTP content decompression; zero uses the secure 64 MiB default",
+          "minimum": 0
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "HTTP request timeout in seconds",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "listenAddress": {
+          "type": "string",
+          "description": "HTTPS bind address; an empty string listens on all interfaces while the ServerUrl remains the advertised endpoint"
         }
       }
     },

@@ -9,6 +9,7 @@
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/driver/gds_receiver.h>
+#include <stdlib.h>
 
 #include <check.h>
 #include "test_helpers.h"
@@ -85,6 +86,29 @@ START_TEST(csr_generation_new_priv_key) {
 }
 END_TEST
 
+START_TEST(csr_generation_regenerate_then_retain_key) {
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    UA_NodeId groupId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId typeId = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    UA_Boolean regenerateKey = true;
+    UA_StatusCode retval =
+        UA_GDSReceiver_createSigningRequest(receiver, groupId, typeId, NULL,
+                                       &regenerateKey, NULL, &csr);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(csr.length, 0);
+    UA_ByteString_clear(&csr);
+
+    regenerateKey = false;
+    retval = UA_GDSReceiver_createSigningRequest(receiver, groupId, typeId, NULL,
+                                           &regenerateKey, NULL, &csr);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(csr.length, 0);
+    UA_ByteString_clear(&csr);
+
+    /* Teardown must not free the discarded CSR key again. */
+}
+END_TEST
+
 START_TEST(csr_generation_add_nonce) {
     UA_ByteString *csr = UA_ByteString_new();
     UA_ByteString nonce = UA_BYTESTRING("08384461199560152606491732662271");
@@ -130,6 +154,21 @@ START_TEST(csr_generation_wrong_typeId) {
 }
 END_TEST
 
+/* No SecurityPolicy with the RsaMin certificate type is configured */
+START_TEST(csr_generation_unconfigured_typeId) {
+    UA_ByteString *csr = UA_ByteString_new();
+    UA_NodeId groupId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_NodeId typeId = UA_NODEID_NUMERIC(0, UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
+    UA_Boolean regenerateKey = false;
+    UA_StatusCode retval =
+            UA_GDSReceiver_createSigningRequest(receiver, groupId, typeId, NULL, &regenerateKey, NULL, csr);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(csr->length, 0);
+
+    UA_ByteString_delete(csr);
+}
+END_TEST
+
 START_TEST(csr_generation_wrong_groupId) {
     UA_ByteString *csr = UA_ByteString_new();
     UA_String subjectName = UA_STRING("CN=open62541Server@localhost O=open62541 L=Here C=DE");
@@ -152,9 +191,11 @@ static Suite* testSuite_create_certificate(void) {
 #ifdef UA_ENABLE_ENCRYPTION
     tcase_add_test(tc_cert, csr_generation_rsaSha);
     tcase_add_test(tc_cert, csr_generation_new_priv_key);
+    tcase_add_test(tc_cert, csr_generation_regenerate_then_retain_key);
     tcase_add_test(tc_cert, csr_generation_add_nonce);
     tcase_add_test(tc_cert, csr_generation_add_subject_name);
     tcase_add_test(tc_cert, csr_generation_wrong_typeId);
+    tcase_add_test(tc_cert, csr_generation_unconfigured_typeId);
     tcase_add_test(tc_cert, csr_generation_wrong_groupId);
 #endif /* UA_ENABLE_ENCRYPTION */
     suite_add_tcase(s,tc_cert);

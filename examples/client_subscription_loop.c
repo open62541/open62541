@@ -14,6 +14,8 @@
 #include <open62541/client_subscriptions.h>
 #include <open62541/plugin/log_stdout.h>
 
+#include <stdlib.h>
+
 static void
 handler_currentTimeChanged(UA_Client *client, UA_UInt32 subId, void *subContext,
                            UA_UInt32 monId, void *monContext, UA_DataValue *value) {
@@ -148,6 +150,9 @@ int main(void) {
     /* Set callbacks */
     cc->stateCallback = stateCallback;
     cc->subscriptionInactivityCallback = subscriptionInactivityCallback;
+
+    /* Connect. The subscription is created from the stateCallback on activation. */
+    UA_Client_connectAsync(client, "opc.tcp://localhost:4840");
 
     /* Run the client until ctrl-c */
     UA_Client_runUntilInterrupt(client);

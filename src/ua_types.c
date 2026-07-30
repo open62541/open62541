@@ -13,6 +13,7 @@
  *    Copyright 2015-2016 (c) Oleksiy Vasylyev
  *    Copyright 2017 (c) Stefan Profanter, fortiss GmbH
  *    Copyright 2016 (c) Lorenz Haas
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/types.h>
@@ -54,24 +55,31 @@ typedef UA_Order
 extern const UA_orderSignature orderJumpTable[UA_DATATYPEKINDS];
 
 static UA_Order
-nodeIdOrder(const UA_NodeId *p1, const UA_NodeId *p2, const UA_DataType *_);
+nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_);
 static UA_Order
-expandedNodeIdOrder(const UA_ExpandedNodeId *p1, const UA_ExpandedNodeId *p2,
-                    const UA_DataType *_);
+expandedNodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_);
 static UA_Order
-guidOrder(const UA_Guid *p1, const UA_Guid *p2, const UA_DataType *_);
+guidOrder(const void *p1_, const void *p2_, const UA_DataType *_);
 
 const UA_DataType *
 UA_findDataTypeWithCustom(const UA_NodeId *typeId,
                           const UA_DataTypeArray *customTypes) {
-    /* Always look in built-in types first (may contain data types from all
-     * namespaces).
-     *
-     * TODO: The standard-defined types are ordered. See if binary search is
-     * more efficient. */
-    for(size_t i = 0; i < UA_TYPES_COUNT; ++i) {
-        if(nodeIdOrder(&UA_TYPES[i].typeId, typeId, NULL) == UA_ORDER_EQ)
-            return &UA_TYPES[i];
+    /* Always look in UA_TYPES first. UA_TYPES is ordered and contains only
+     * types from ns0 with a numeric identifier. So we can use binary search to
+     * speed this up. */
+    if(typeId->namespaceIndex == 0 && typeId->identifierType == UA_NODEIDTYPE_NUMERIC) {
+        size_t first = 0;
+        size_t last = UA_TYPES_COUNT;
+        while(first < last) {
+            size_t middle = first + ((last - first) >> 1);
+            UA_UInt32 middleId = UA_TYPES[middle].typeId.identifier.numeric;
+            if(middleId == typeId->identifier.numeric)
+                return &UA_TYPES[middle];
+            if(middleId < typeId->identifier.numeric)
+                first = middle + 1;
+            else
+                last = middle;
+        }
     }
 
     /* Search in the customTypes */
@@ -113,14 +121,14 @@ UA_DataType_clear(UA_DataType *type) {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     UA_free((void*)(uintptr_t)type->typeName);
     for(size_t j = 0; j < type->membersSize; ++j) {
-        UA_DataTypeMember *m = &type->members[j];
+        const UA_DataTypeMember *m = &type->members[j];
         UA_free((void*)(uintptr_t)m->memberName);
     }
 #endif
     UA_NodeId_clear(&type->typeId);
     UA_NodeId_clear(&type->binaryEncodingId);
     UA_NodeId_clear(&type->xmlEncodingId);
-    UA_free(type->members);
+    UA_free((void*)(uintptr_t)type->members);
     memset(type, 0, sizeof(UA_DataType));
 }
 
@@ -128,8 +136,14 @@ UA_StatusCode
 UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2) {
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     memcpy(t2, t1, sizeof(UA_DataType));
+    t2->typeId = UA_NODEID_NULL;
+    t2->binaryEncodingId = UA_NODEID_NULL;
+    t2->xmlEncodingId = UA_NODEID_NULL;
     t2->members = NULL;
     t2->membersSize = 0;
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    t2->typeName = NULL;
+#endif
 
     /* Copy the typename */
 #ifdef UA_ENABLE_TYPEDESCRIPTION
@@ -143,20 +157,35 @@ UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2) {
     *(void**)(uintptr_t)&t2->typeName = t2Name;
 #endif
 
+    /* Copy the node IDs */
+    res = UA_NodeId_copy(&t1->typeId, &t2->typeId);
+    if(res != UA_STATUSCODE_GOOD)
+        goto errout;
+    res = UA_NodeId_copy(&t1->binaryEncodingId, &t2->binaryEncodingId);
+    if(res != UA_STATUSCODE_GOOD)
+        goto errout;
+    res = UA_NodeId_copy(&t1->xmlEncodingId, &t2->xmlEncodingId);
+    if(res != UA_STATUSCODE_GOOD)
+        goto errout;
 
     /* Copy the members */
     if(t1->membersSize > 0) {
-        t2->members = (UA_DataTypeMember*)
+        UA_DataTypeMember *newMembers = (UA_DataTypeMember*)
             UA_calloc(t1->membersSize, sizeof(UA_DataTypeMember));
-        if(!t2->members) {
+        if(!newMembers) {
             res = UA_STATUSCODE_BADOUTOFMEMORY;
             goto errout;
         }
+        t2->members = newMembers;
+        t2->membersSize = t1->membersSize;
         for(size_t i = 0; i < t1->membersSize; i++) {
             const UA_DataTypeMember *m1 = &t1->members[i];
-            UA_DataTypeMember *m2 = &t2->members[i];
+            UA_DataTypeMember *m2 = &newMembers[i];
             memcpy(m2, m1, sizeof(UA_DataTypeMember));
+            if(m1->memberType == t1)
+                m2->memberType = t2;
 #ifdef UA_ENABLE_TYPEDESCRIPTION
+            m2->memberName = NULL;
             nameLen = strlen(m1->memberName) + 1;
             char *mName = (char*)UA_malloc(nameLen);
             if(!mName) {
@@ -167,7 +196,6 @@ UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2) {
             *(void**)(uintptr_t)&m2->memberName = mName;
 #endif
         }
-        t2->membersSize = t1->membersSize;
     }
 
  errout:
@@ -181,11 +209,13 @@ UA_cleanupDataTypeWithCustom(UA_DataTypeArray *customTypes) {
     while(customTypes) {
         UA_DataTypeArray *next = customTypes->next;
         if(customTypes->cleanup) {
-            for(size_t i = 0; i < customTypes->typesSize; ++i) {
-                UA_DataType *type = &customTypes->types[i];
-                UA_DataType_clear(type);
+            if(!customTypes->borrowed) {
+                for(size_t i = 0; i < customTypes->typesSize; ++i) {
+                    UA_DataType *type = (UA_DataType*)(uintptr_t)&customTypes->types[i];
+                    UA_DataType_clear(type);
+                }
+                UA_free((void*)(uintptr_t)customTypes->types);
             }
-            UA_free(customTypes->types);
             UA_free(customTypes);
         }
         customTypes = next;
@@ -226,22 +256,20 @@ UA_STRING(char *chars) {
     return s;
 }
 
+/* Make a copy with a trailing zero. The trailing zero is not required, but can
+ * avoid buffer overrun bugs with some libc methods. */
 UA_String
 UA_String_fromChars(const char *src) {
-    UA_String s; s.length = 0; s.data = NULL;
+    UA_String s = {0, NULL};
     if(!src)
         return s;
-    s.length = strlen(src);
-    if(s.length > 0) {
-        s.data = (u8*)UA_malloc(s.length);
-        if(UA_UNLIKELY(!s.data)) {
-            s.length = 0;
-            return s;
-        }
-        memcpy(s.data, src, s.length);
-    } else {
-        s.data = (u8*)UA_EMPTY_ARRAY_SENTINEL;
-    }
+    size_t len = strlen(src);
+    s.data = (u8*)UA_malloc(len+1);
+    if(!s.data)
+        return s;
+    memcpy(s.data, src, len);
+    s.data[len] = 0;
+    s.length = len;
     return s;
 }
 
@@ -277,16 +305,26 @@ UA_String_equal_ignorecase(const UA_String *s1, const UA_String *s2) {
     return casecmp(s1->data, s2->data, s1->length) == 0;
 }
 
+/* Make a copy with a trailing zero. The trailing zero is not required, but can
+ * avoid buffer overrun bugs with some libc methods. */
 static UA_StatusCode
 String_copy(const void *src, void *dst, const UA_DataType *_) {
     const UA_String *srcS = (const UA_String*)src;
-    UA_String *dstS = (UA_String *)dst;
-    UA_StatusCode res =
-        UA_Array_copy(srcS->data, srcS->length, (void**)&dstS->data,
-                      &UA_TYPES[UA_TYPES_BYTE]);
-    if(res == UA_STATUSCODE_GOOD)
+    UA_String *dstS = (UA_String*)dst;
+    dstS->length = 0;
+    dstS->data = NULL;
+    /* Preserve the consistency check previously provided by UA_Array_copy. */
+    if(srcS->length > 0 && !srcS->data)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(srcS->data) {
+        dstS->data = (u8*)UA_malloc(srcS->length+1);
+        if(!dstS->data)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        memcpy(dstS->data, srcS->data, srcS->length);
+        dstS->data[srcS->length] = 0;
         dstS->length = srcS->length;
-    return res;
+    }
+    return UA_STATUSCODE_GOOD;
 }
 
 static void
@@ -299,10 +337,13 @@ UA_StatusCode
 UA_String_append(UA_String *s, const UA_String s2) {
     if(s2.length == 0)
         return UA_STATUSCODE_GOOD;
-    UA_Byte *buf = (UA_Byte*)UA_realloc(s->data, s->length + s2.length);
+    UA_Byte *buf = (UA_Byte*)
+        UA_realloc((void*)((uintptr_t)s->data & ~(uintptr_t)UA_EMPTY_ARRAY_SENTINEL),
+                   s->length + s2.length + 1);
     if(!buf)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     memcpy(buf + s->length, s2.data, s2.length);
+    buf[s->length + s2.length] = 0;
     s->data = buf;
     s->length += s2.length;
     return UA_STATUSCODE_GOOD;
@@ -324,41 +365,36 @@ UA_String_vformat(UA_String *str, const char *format, va_list args) {
     va_list args2;
     va_copy(args2, args);
 
-    /* Encode initially */
+    /* Encode initially (uses a trailing zero) */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     int out = mp_vsnprintf((char*)str->data, str->length, format, args);
     if(out < 0) {
         res = UA_STATUSCODE_BADENCODINGERROR;
-        goto errout;
+        va_end(args2);
+        return res;
     }
 
-    /* Output length zero */
-    if(out == 0) {
-        str->length = 0;
-        if(str->data == NULL)
-            str->data = (UA_Byte*)UA_EMPTY_ARRAY_SENTINEL;
-        goto errout;
-    }
-
-    /* Encode into existing buffer. mp_snprintf adds a trailing \0. So out must
-     * be truly smaller than str->length for success. */
-    if(str->length > 0) {
+    if(str->length == 0) {
+        /* Allocate the output buffer and encode again (+1 length for the trailing \0) */
+        UA_String buf;
+        res = UA_ByteString_allocBuffer(&buf, (size_t)out + 1);
+        if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
+            mp_vsnprintf((char*)buf.data, buf.length, format, args2);
+            buf.length--;
+            /* Empty strings can own a buffer. Keep it on allocation failure. */
+            UA_String_clear(str);
+            *str = buf;
+        }
+    } else {
+        /* Encode into existing buffer. mp_snprintf adds a trailing \0. So out must
+         * be truly smaller than str->length for success. */
         if((size_t)out < str->length) {
             str->length = (size_t)out;
         } else {
             res = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
         }
-        goto errout;
     }
 
-    /* Allocate and encode again (+1 length for the trailing \0) */
-    res = UA_ByteString_allocBuffer(str, (size_t)out + 1);
-    if(res != UA_STATUSCODE_GOOD)
-        goto errout;
-    mp_vsnprintf((char*)str->data, str->length, format, args2);
-    str->length--;
-
- errout:
     va_end(args2);
     return res;
 }
@@ -551,7 +587,7 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
     UA_CHECK(len == 4 || str.data[pos] == '-', return UA_STATUSCODE_BADDECODINGERROR);
     if(str.data[0] == '-')
         year = -year;
-    dts.tm_year = (UA_Int16)year - 1900;
+    dts.tm_year = (int)year - 1900;
     if(str.data[pos] == '-')
         pos++;
 
@@ -618,8 +654,11 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
 
     /* Convert to DateTime. Add or subtract one extra second here to prevent
      * underflow/overflow. This is reverted once the fractional part has been
-     * added. */
-    sinceunix -= (sinceunix > 0) ? 1 : -1;
+     * added. Keep the shift in its own variable: reading the sign of sinceunix
+     * again at the end would look at the already-shifted value, and the shift
+     * moves 0 to 1 and 1 to 0 -- the two instants whose sign it changes. */
+    long long shift = (sinceunix > 0) ? 1 : -1;
+    sinceunix -= shift;
     UA_DateTime dt = (UA_DateTime)
         (sinceunix + (UA_DATETIME_UNIX_EPOCH / UA_DATETIME_SEC)) * UA_DATETIME_SEC;
 
@@ -671,7 +710,7 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
 
  finish:
     /* Remove the underflow/overflow protection (see above) */
-    if(sinceunix > 0) {
+    if(shift > 0) {
         if(dt > UA_INT64_MAX - UA_DATETIME_SEC)
             return UA_STATUSCODE_BADDECODINGERROR;
         dt += UA_DATETIME_SEC;
@@ -1249,6 +1288,7 @@ ExtensionObject_clear(void *p, const UA_DataType *_) {
     case UA_EXTENSIONOBJECT_ENCODED_NOBODY:
     case UA_EXTENSIONOBJECT_ENCODED_BYTESTRING:
     case UA_EXTENSIONOBJECT_ENCODED_XML:
+    case UA_EXTENSIONOBJECT_ENCODED_JSON:
         NodeId_clear(&eo->content.encoded.typeId, NULL);
         String_clear(&eo->content.encoded.body, NULL);
         break;
@@ -1270,6 +1310,7 @@ ExtensionObject_copy(const void *src, void *dst, const UA_DataType *_) {
     case UA_EXTENSIONOBJECT_ENCODED_NOBODY:
     case UA_EXTENSIONOBJECT_ENCODED_BYTESTRING:
     case UA_EXTENSIONOBJECT_ENCODED_XML:
+    case UA_EXTENSIONOBJECT_ENCODED_JSON:
         dstE->encoding = srcE->encoding;
         retval = NodeId_copy(&srcE->content.encoded.typeId,
                              &dstE->content.encoded.typeId, NULL);
@@ -1446,7 +1487,9 @@ UA_Variant_setScalarCopy(UA_Variant *v, const void * UA_RESTRICT p,
 void UA_Variant_setArray(UA_Variant *v, void * UA_RESTRICT array,
                          size_t arraySize, const UA_DataType *type) {
     UA_Variant_init(v);
-    v->data = array;
+    /* A variant with length zero and a data pointer is a scalar. An empty
+     * array uses the sentinel, like UA_Array_copy. NULL is a null array. */
+    v->data = (arraySize == 0 && array) ? UA_EMPTY_ARRAY_SENTINEL : array;
     v->arrayLength = arraySize;
     v->type = type;
 }
@@ -1764,7 +1807,7 @@ Variant_setRange(UA_Variant *v, void *array, size_t arraySize,
 
     /* Compute the strides */
     size_t count, block, stride, first;
-    computeStrides(v, range, &count, &block, &stride, &first);
+    computeStrides(v, thisrange, &count, &block, &stride, &first);
     if(count != arraySize)
         return UA_STATUSCODE_BADINDEXRANGEINVALID;
 
@@ -2210,12 +2253,14 @@ UA_delete(void *p, const UA_DataType *type) {
 /* Value Ordering */
 /******************/
 
-#define UA_NUMERICORDER(NAME, TYPE)                                 \
-    static UA_Order                                                 \
-    NAME(const TYPE *p1, const TYPE *p2, const UA_DataType *type) { \
-        if(*p1 != *p2)                                              \
-            return (*p1 < *p2) ? UA_ORDER_LESS : UA_ORDER_MORE;     \
-        return UA_ORDER_EQ;                                         \
+#define UA_NUMERICORDER(NAME, TYPE)                                      \
+    static UA_Order                                                      \
+    NAME(const void *p1_, const void *p2_, const UA_DataType *type) {     \
+        const TYPE *p1 = (const TYPE*)p1_;                                \
+        const TYPE *p2 = (const TYPE*)p2_;                                \
+        if(*p1 != *p2)                                                    \
+            return (*p1 < *p2) ? UA_ORDER_LESS : UA_ORDER_MORE;           \
+        return UA_ORDER_EQ;                                               \
     }
 
 UA_NUMERICORDER(booleanOrder, UA_Boolean)
@@ -2228,10 +2273,12 @@ UA_NUMERICORDER(uInt32Order, UA_UInt32)
 UA_NUMERICORDER(int64Order, UA_Int64)
 UA_NUMERICORDER(uInt64Order, UA_UInt64)
 
-#define UA_FLOATORDER(NAME, TYPE)                                   \
-    static UA_Order                                                 \
-    NAME(const TYPE *p1, const TYPE *p2, const UA_DataType *type) { \
-        if(*p1 != *p2) {                                            \
+#define UA_FLOATORDER(NAME, TYPE)                                        \
+    static UA_Order                                                      \
+    NAME(const void *p1_, const void *p2_, const UA_DataType *type) {     \
+        const TYPE *p1 = (const TYPE*)p1_;                                \
+        const TYPE *p2 = (const TYPE*)p2_;                                \
+        if(*p1 != *p2) {                                                  \
             /* p1 is NaN */                                         \
             if(*p1 != *p1) {                                        \
                 if(*p2 != *p2)                                      \
@@ -2250,7 +2297,9 @@ UA_FLOATORDER(floatOrder, UA_Float)
 UA_FLOATORDER(doubleOrder, UA_Double)
 
 static UA_Order
-guidOrder(const UA_Guid *p1, const UA_Guid *p2, const UA_DataType *type) {
+guidOrder(const void *p1_, const void *p2_, const UA_DataType *type) {
+    const UA_Guid *p1 = (const UA_Guid*)p1_;
+    const UA_Guid *p2 = (const UA_Guid*)p2_;
     if(p1->data1 != p2->data1)
         return (p1->data1 < p2->data1) ? UA_ORDER_LESS : UA_ORDER_MORE;
     if(p1->data2 != p2->data2)
@@ -2264,7 +2313,9 @@ guidOrder(const UA_Guid *p1, const UA_Guid *p2, const UA_DataType *type) {
 }
 
 static UA_Order
-stringOrder(const UA_String *p1, const UA_String *p2, const UA_DataType *type) {
+stringOrder(const void *p1_, const void *p2_, const UA_DataType *type) {
+    const UA_String *p1 = (const UA_String*)p1_;
+    const UA_String *p2 = (const UA_String*)p2_;
     if(p1->length != p2->length)
         return (p1->length < p2->length) ? UA_ORDER_LESS : UA_ORDER_MORE;
     /* For zero-length arrays, every pointer not NULL is considered a
@@ -2279,7 +2330,9 @@ stringOrder(const UA_String *p1, const UA_String *p2, const UA_DataType *type) {
 }
 
 static UA_Order
-nodeIdOrder(const UA_NodeId *p1, const UA_NodeId *p2, const UA_DataType *_) {
+nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_NodeId *p1 = (const UA_NodeId*)p1_;
+    const UA_NodeId *p2 = (const UA_NodeId*)p2_;
     /* Compare namespaceIndex */
     if(p1->namespaceIndex != p2->namespaceIndex)
         return (p1->namespaceIndex < p2->namespaceIndex) ? UA_ORDER_LESS : UA_ORDER_MORE;
@@ -2305,8 +2358,9 @@ nodeIdOrder(const UA_NodeId *p1, const UA_NodeId *p2, const UA_DataType *_) {
 }
 
 static UA_Order
-expandedNodeIdOrder(const UA_ExpandedNodeId *p1, const UA_ExpandedNodeId *p2,
-                    const UA_DataType *_) {
+expandedNodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_ExpandedNodeId *p1 = (const UA_ExpandedNodeId*)p1_;
+    const UA_ExpandedNodeId *p2 = (const UA_ExpandedNodeId*)p2_;
     if(p1->serverIndex != p2->serverIndex)
         return (p1->serverIndex < p2->serverIndex) ? UA_ORDER_LESS : UA_ORDER_MORE;
     UA_Order o = stringOrder(&p1->namespaceUri, &p2->namespaceUri, NULL);
@@ -2316,16 +2370,18 @@ expandedNodeIdOrder(const UA_ExpandedNodeId *p1, const UA_ExpandedNodeId *p2,
 }
 
 static UA_Order
-qualifiedNameOrder(const UA_QualifiedName *p1, const UA_QualifiedName *p2,
-                   const UA_DataType *_) {
+qualifiedNameOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_QualifiedName *p1 = (const UA_QualifiedName*)p1_;
+    const UA_QualifiedName *p2 = (const UA_QualifiedName*)p2_;
     if(p1->namespaceIndex != p2->namespaceIndex)
         return (p1->namespaceIndex < p2->namespaceIndex) ? UA_ORDER_LESS : UA_ORDER_MORE;
     return stringOrder(&p1->name, &p2->name, NULL);
 }
 
 static UA_Order
-localizedTextOrder(const UA_LocalizedText *p1, const UA_LocalizedText *p2,
-                   const UA_DataType *_) {
+localizedTextOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_LocalizedText *p1 = (const UA_LocalizedText*)p1_;
+    const UA_LocalizedText *p2 = (const UA_LocalizedText*)p2_;
     UA_Order o = stringOrder(&p1->locale, &p2->locale, NULL);
     if(o != UA_ORDER_EQ)
         return o;
@@ -2333,13 +2389,14 @@ localizedTextOrder(const UA_LocalizedText *p1, const UA_LocalizedText *p2,
 }
 
 static UA_Order
-extensionObjectOrder(const UA_ExtensionObject *p1, const UA_ExtensionObject *p2,
-                     const UA_DataType *_) {
+extensionObjectOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_ExtensionObject *p1 = (const UA_ExtensionObject*)p1_;
+    const UA_ExtensionObject *p2 = (const UA_ExtensionObject*)p2_;
     UA_ExtensionObjectEncoding enc1 = p1->encoding;
     UA_ExtensionObjectEncoding enc2 = p2->encoding;
-    if(enc1 > UA_EXTENSIONOBJECT_DECODED)
+    if(enc1 == UA_EXTENSIONOBJECT_DECODED_NODELETE)
         enc1 = UA_EXTENSIONOBJECT_DECODED;
-    if(enc2 > UA_EXTENSIONOBJECT_DECODED)
+    if(enc2 == UA_EXTENSIONOBJECT_DECODED_NODELETE)
         enc2 = UA_EXTENSIONOBJECT_DECODED;
     if(enc1 != enc2)
         return (enc1 < enc2) ? UA_ORDER_LESS : UA_ORDER_MORE;
@@ -2349,7 +2406,8 @@ extensionObjectOrder(const UA_ExtensionObject *p1, const UA_ExtensionObject *p2,
         return UA_ORDER_EQ;
 
     case UA_EXTENSIONOBJECT_ENCODED_BYTESTRING:
-    case UA_EXTENSIONOBJECT_ENCODED_XML: {
+    case UA_EXTENSIONOBJECT_ENCODED_XML:
+    case UA_EXTENSIONOBJECT_ENCODED_JSON: {
             UA_Order o = nodeIdOrder(&p1->content.encoded.typeId,
                                      &p2->content.encoded.typeId, NULL);
             if(o != UA_ORDER_EQ)
@@ -2397,7 +2455,9 @@ arrayOrder(const void *p1, size_t p1Length,
 }
 
 static UA_Order
-variantOrder(const UA_Variant *p1, const UA_Variant *p2, const UA_DataType *_) {
+variantOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_Variant *p1 = (const UA_Variant*)p1_;
+    const UA_Variant *p2 = (const UA_Variant*)p2_;
     if(p1->type != p2->type)
         return ((uintptr_t)p1->type < (uintptr_t)p2->type) ? UA_ORDER_LESS : UA_ORDER_MORE;
 
@@ -2432,7 +2492,9 @@ variantOrder(const UA_Variant *p1, const UA_Variant *p2, const UA_DataType *_) {
 }
 
 static UA_Order
-dataValueOrder(const UA_DataValue *p1, const UA_DataValue *p2, const UA_DataType *_) {
+dataValueOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_DataValue *p1 = (const UA_DataValue*)p1_;
+    const UA_DataValue *p2 = (const UA_DataValue*)p2_;
     /* Value */
     if(p1->hasValue != p2->hasValue)
         return (!p1->hasValue) ? UA_ORDER_LESS : UA_ORDER_MORE;
@@ -2478,8 +2540,9 @@ dataValueOrder(const UA_DataValue *p1, const UA_DataValue *p2, const UA_DataType
 }
 
 static UA_Order
-diagnosticInfoOrder(const UA_DiagnosticInfo *p1, const UA_DiagnosticInfo *p2,
-                    const UA_DataType *_) {
+diagnosticInfoOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+    const UA_DiagnosticInfo *p1 = (const UA_DiagnosticInfo*)p1_;
+    const UA_DiagnosticInfo *p2 = (const UA_DiagnosticInfo*)p2_;
     /* SymbolicId */
     if(p1->hasSymbolicId != p2->hasSymbolicId)
         return (!p1->hasSymbolicId) ? UA_ORDER_LESS : UA_ORDER_MORE;
@@ -2616,36 +2679,36 @@ notImplementedOrder(const void *p1, const void *p2, const UA_DataType *type) {
 
 const
 UA_orderSignature orderJumpTable[UA_DATATYPEKINDS] = {
-    (UA_orderSignature)booleanOrder,
-    (UA_orderSignature)sByteOrder,
-    (UA_orderSignature)byteOrder,
-    (UA_orderSignature)int16Order,
-    (UA_orderSignature)uInt16Order,
-    (UA_orderSignature)int32Order,
-    (UA_orderSignature)uInt32Order,
-    (UA_orderSignature)int64Order,
-    (UA_orderSignature)uInt64Order,
-    (UA_orderSignature)floatOrder,
-    (UA_orderSignature)doubleOrder,
-    (UA_orderSignature)stringOrder,
-    (UA_orderSignature)int64Order,  /* DateTime */
-    (UA_orderSignature)guidOrder,
-    (UA_orderSignature)stringOrder, /* ByteString */
-    (UA_orderSignature)stringOrder, /* XmlElement */
-    (UA_orderSignature)nodeIdOrder,
-    (UA_orderSignature)expandedNodeIdOrder,
-    (UA_orderSignature)uInt32Order, /* StatusCode */
-    (UA_orderSignature)qualifiedNameOrder,
-    (UA_orderSignature)localizedTextOrder,
-    (UA_orderSignature)extensionObjectOrder,
-    (UA_orderSignature)dataValueOrder,
-    (UA_orderSignature)variantOrder,
-    (UA_orderSignature)diagnosticInfoOrder,
+    booleanOrder,
+    sByteOrder,
+    byteOrder,
+    int16Order,
+    uInt16Order,
+    int32Order,
+    uInt32Order,
+    int64Order,
+    uInt64Order,
+    floatOrder,
+    doubleOrder,
+    stringOrder,
+    int64Order,  /* DateTime */
+    guidOrder,
+    stringOrder, /* ByteString */
+    stringOrder, /* XmlElement */
+    nodeIdOrder,
+    expandedNodeIdOrder,
+    uInt32Order, /* StatusCode */
+    qualifiedNameOrder,
+    localizedTextOrder,
+    extensionObjectOrder,
+    dataValueOrder,
+    variantOrder,
+    diagnosticInfoOrder,
     notImplementedOrder, /* Decimal, not implemented */
-    (UA_orderSignature)uInt32Order, /* Enumeration */
-    (UA_orderSignature)structureOrder,
-    (UA_orderSignature)structureOrder, /* Struct with Optional Fields*/
-    (UA_orderSignature)unionOrder, /* Union*/
+    uInt32Order, /* Enumeration */
+    structureOrder,
+    structureOrder, /* Struct with Optional Fields*/
+    unionOrder, /* Union*/
     notImplementedOrder /* BitfieldCluster, not implemented */
 };
 
@@ -2668,6 +2731,8 @@ UA_Array_new(size_t size, const UA_DataType *type) {
         return NULL;
     if(size == 0)
         return UA_EMPTY_ARRAY_SENTINEL;
+    if(size > SIZE_MAX / type->memSize)
+        return NULL;
     return UA_calloc(size, type->memSize);
 }
 
@@ -2687,13 +2752,17 @@ UA_Array_copy(const void *src, size_t size,
     if(UA_UNLIKELY(!type || !src))
         return UA_STATUSCODE_BADINTERNALERROR;
 
+    if(size > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    size_t byteSize = size * type->memSize;
+
     /* calloc, so we don't have to check retval in every iteration of copying */
     *dst = UA_calloc(size, type->memSize);
     if(!*dst)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
     if(type->pointerFree) {
-        memcpy(*dst, src, type->memSize * size);
+        memcpy(*dst, src, byteSize);
         return UA_STATUSCODE_GOOD;
     }
 
@@ -2718,6 +2787,11 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
     if(*size == newSize)
         return UA_STATUSCODE_GOOD;
 
+    /* The old and new representations must fit into size_t. */
+    if(*size > SIZE_MAX / type->memSize ||
+       newSize > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
     /* Empty array? */
     if(newSize == 0) {
         UA_Array_delete(*p, *size, type);
@@ -2726,16 +2800,19 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
         return UA_STATUSCODE_GOOD;
     }
 
+    size_t newByteSize = newSize * type->memSize;
+
     /* Make a copy of the members that shall be removed. Realloc can fail during
      * trimming. So we cannot clear the members already here. */
     void *deleteMembers = NULL;
     if(newSize < *size && !type->pointerFree) {
         size_t deleteSize = *size - newSize;
-        deleteMembers = UA_malloc(deleteSize * type->memSize);
+        size_t deleteByteSize = deleteSize * type->memSize;
+        deleteMembers = UA_malloc(deleteByteSize);
         if(!deleteMembers)
             return UA_STATUSCODE_BADOUTOFMEMORY;
-        memcpy(deleteMembers, (void*)((uintptr_t)*p + (newSize * type->memSize)),
-               deleteSize * type->memSize); /* shallow copy */
+        memcpy(deleteMembers, (void*)((uintptr_t)*p + newByteSize),
+               deleteByteSize); /* shallow copy */
     }
 
     void *oldP = *p;
@@ -2743,7 +2820,7 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
         oldP = NULL;
 
     /* Realloc */
-    void *newP = UA_realloc(oldP, newSize * type->memSize);
+    void *newP = UA_realloc(oldP, newByteSize);
     if(!newP) {
         if(deleteMembers)
             UA_free(deleteMembers);
@@ -2753,8 +2830,9 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
     /* Clear removed members or initialize the new ones. Note that deleteMembers
      * depends on type->pointerFree. */
     if(newSize > *size) {
-        memset((void*)((uintptr_t)newP + (*size * type->memSize)), 0,
-               (newSize - *size) * type->memSize);
+        size_t oldByteSize = *size * type->memSize;
+        memset((void*)((uintptr_t)newP + oldByteSize), 0,
+               newByteSize - oldByteSize);
     } else if(deleteMembers) {
         UA_Array_delete(deleteMembers, *size - newSize, type);
     }
@@ -2770,6 +2848,8 @@ UA_Array_append(void **p, size_t *size, void *newElem,
                 const UA_DataType *type) {
     /* Resize the array */
     size_t oldSize = *size;
+    if(oldSize == SIZE_MAX)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     UA_StatusCode res = UA_Array_resize(p, size, oldSize+1, type);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -2879,9 +2959,25 @@ UA_DataType_isNumeric(const UA_DataType *type) {
 /* Parse NumericRange */
 /**********************/
 
+/* An index that does not fit into 32 bits still has a valid syntax. It cannot
+ * address an element, so it saturates and the range checks return
+ * Bad_IndexRangeNoData or partial results. Bad_IndexRangeInvalid is only for
+ * an invalid syntax (Part 4, 7.27). */
+static size_t
+readIndex(const UA_Byte *buf, size_t buflen, UA_UInt32 *index) {
+    size_t progress = UA_readNumber(buf, buflen, index);
+    if(progress > 0)
+        return progress;
+    while(progress < buflen && buf[progress] >= '0' && buf[progress] <= '9')
+        progress++;
+    if(progress > 0)
+        *index = UA_UINT32_MAX;
+    return progress;
+}
+
 static size_t
 readDimension(UA_Byte *buf, size_t buflen, UA_NumericRangeDimension *dim) {
-    size_t progress = UA_readNumber(buf, buflen, &dim->min);
+    size_t progress = readIndex(buf, buflen, &dim->min);
     if(progress == 0)
         return 0;
     if(buflen <= progress + 1 || buf[progress] != ':') {
@@ -2890,7 +2986,7 @@ readDimension(UA_Byte *buf, size_t buflen, UA_NumericRangeDimension *dim) {
     }
 
     ++progress;
-    size_t progress2 = UA_readNumber(&buf[progress], buflen - progress, &dim->max);
+    size_t progress2 = readIndex(&buf[progress], buflen - progress, &dim->max);
     if(progress2 == 0)
         return 0;
 
@@ -2911,6 +3007,13 @@ UA_NumericRange_parse(UA_NumericRange *range, const UA_String str) {
     while(true) {
         /* alloc dimensions */
         if(idx >= dimensionsMax) {
+            /* UA_Variant_copyRange and UA_Variant_setRange index at most
+             * UA_MAX_ARRAY_DIMS dimensions. A longer range has a valid syntax
+             * but addresses no data (Part 4, 7.27). */
+            if(dimensionsMax >= UA_MAX_ARRAY_DIMS) {
+                retval = UA_STATUSCODE_BADINDEXRANGENODATA;
+                break;
+            }
             UA_NumericRangeDimension *newds;
             size_t newdssize = sizeof(UA_NumericRangeDimension) * (dimensionsMax + 2);
             newds = (UA_NumericRangeDimension*)UA_realloc(dimensions, newdssize);

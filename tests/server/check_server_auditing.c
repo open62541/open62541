@@ -6,6 +6,8 @@
 #include <open62541/server_config_default.h>
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
+#include <open62541/client_highlevel.h>
+#include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/types.h>
 
 #include "test_helpers.h"
@@ -16,15 +18,15 @@
 
 /* The body of this test exercises the auditing notification path and uses
  * threading. Guard the platform-specific includes AND the body so reduced
- * build configs that don't enable auditing still compile cleanly. */
-#ifdef UA_ENABLE_AUDITING
+ * configs without auditing or thread-safe server support compile cleanly. */
+#if defined(UA_ENABLE_AUDITING) && UA_MULTITHREADING >= 100
 #include <stdio.h>
 #include "thread_wrapper.h"
-#endif /* UA_ENABLE_AUDITING */
+#endif
 
-#ifdef UA_ENABLE_AUDITING
+#if defined(UA_ENABLE_AUDITING) && UA_MULTITHREADING >= 100
 static UA_Server *server = NULL;
-static UA_Boolean running = false;
+static UA_atomic(uintptr_t) running = false;
 static THREAD_HANDLE server_thread;
 
 /* Counters per audit-event type. Updated from the server thread and from the
@@ -42,6 +44,21 @@ static UA_atomic(size_t) sessionActivateCalls = 0;
 static UA_atomic(size_t) sessionCancelCalls = 0;
 static UA_atomic(size_t) channelOpenCalls = 0;
 
+/* Write audits whose payload carries /SourceNode == expectedSourceNode.
+ * expectedSourceNode is set by the test thread before the write. */
+static UA_NodeId expectedSourceNode;
+static UA_atomic(size_t) writeSourceNodeMatches = 0;
+
+/* ActivateSession audits with a UserNameIdentityToken: how many named the
+ * expected user, and how many of those carried a non-empty password. */
+static UA_atomic(size_t) activateUserTokens = 0;
+static UA_atomic(size_t) activateTokenPasswords = 0;
+
+/* Rejected ActivateSession audits, and how many of them carried a SessionId */
+static UA_atomic(size_t) activateRejected = 0;
+static UA_atomic(size_t) activateRejectedWithSessionId = 0;
+
+
 /* Atomic increment built on UA_atomic_cmpxchg (config.h has no fetch-add) */
 static void
 counterInc(UA_atomic(size_t) *c) {
@@ -54,20 +71,83 @@ counterInc(UA_atomic(size_t) *c) {
     }
 }
 
+/* The same for the AuditActivateSessionEventType events received by a local
+ * event MonitoredItem on the Server object selecting /UserIdentityToken. */
+static UA_atomic(size_t) eventUserTokens = 0;
+static UA_atomic(size_t) eventTokenPasswords = 0;
+
+static void
+countUserToken(const UA_Variant *v, UA_atomic(size_t) *tokens,
+               UA_atomic(size_t) *passwords) {
+    const UA_UserNameIdentityToken *tok = NULL;
+    if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN])) {
+        tok = (const UA_UserNameIdentityToken*)v->data;
+    } else if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT])) {
+        const UA_ExtensionObject *eo = (const UA_ExtensionObject*)v->data;
+        if(eo->encoding >= UA_EXTENSIONOBJECT_DECODED &&
+           eo->content.decoded.type == &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN])
+            tok = (const UA_UserNameIdentityToken*)eo->content.decoded.data;
+    }
+    const UA_String user1 = UA_STRING_STATIC("user1");
+    if(!tok || !UA_String_equal(&tok->userName, &user1))
+        return;
+    counterInc(tokens);
+    if(tok->password.length > 0)
+        counterInc(passwords);
+}
+
+static void
+activateEventCb(UA_Server *s, UA_UInt32 monId, void *monContext,
+                const UA_KeyValueMap eventFields) {
+    (void)s; (void)monId; (void)monContext;
+    if(eventFields.mapSize > 0)
+        countUserToken(&eventFields.map[0].value, &eventUserTokens,
+                       &eventTokenPasswords);
+}
+
 static void
 auditCb(UA_Server *s, UA_ApplicationNotificationType type,
         const UA_KeyValueMap payload) {
-    (void)s; (void)payload;
+    (void)s;
     counterInc(&totalAuditCalls);
     switch(type) {
-    case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_UPDATE_WRITE:
-        counterInc(&writeAuditCalls); break;
+    case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_UPDATE_WRITE: {
+        counterInc(&writeAuditCalls);
+        const UA_NodeId *src = (const UA_NodeId*)
+            UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "/SourceNode"),
+                                     &UA_TYPES[UA_TYPES_NODEID]);
+        if(src && UA_NodeId_equal(src, &expectedSourceNode))
+            counterInc(&writeSourceNodeMatches);
+        break;
+    }
     case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_UPDATE_METHOD:
         counterInc(&methodAuditCalls); break;
     case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_SECURITY_SESSION_CREATE:
         counterInc(&sessionCreateCalls); break;
-    case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_SECURITY_SESSION_ACTIVATE:
-        counterInc(&sessionActivateCalls); break;
+    case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_SECURITY_SESSION_ACTIVATE: {
+        counterInc(&sessionActivateCalls);
+        const UA_UserNameIdentityToken *tok = (const UA_UserNameIdentityToken*)
+            UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "/UserIdentityToken"),
+                                     &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN]);
+        const UA_String user1 = UA_STRING_STATIC("user1");
+        if(tok && UA_String_equal(&tok->userName, &user1)) {
+            counterInc(&activateUserTokens);
+            if(tok->password.length > 0)
+                counterInc(&activateTokenPasswords);
+        }
+        const UA_Boolean *status = (const UA_Boolean*)
+            UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "/Status"),
+                                     &UA_TYPES[UA_TYPES_BOOLEAN]);
+        if(status && !*status) {
+            counterInc(&activateRejected);
+            const UA_NodeId *sid = (const UA_NodeId*)
+                UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "/SessionId"),
+                                         &UA_TYPES[UA_TYPES_NODEID]);
+            if(sid && !UA_NodeId_isNull(sid))
+                counterInc(&activateRejectedWithSessionId);
+        }
+        break;
+    }
     case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_SECURITY_SESSION_CANCEL:
         counterInc(&sessionCancelCalls); break;
     case UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_SECURITY_CHANNEL_OPEN:
@@ -85,7 +165,7 @@ globalCb(UA_Server *s, UA_ApplicationNotificationType type,
 }
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
@@ -99,6 +179,14 @@ static void resetCounters(void) {
     UA_atomic_store(&sessionActivateCalls, 0);
     UA_atomic_store(&sessionCancelCalls, 0);
     UA_atomic_store(&channelOpenCalls, 0);
+    UA_atomic_store(&writeSourceNodeMatches, 0);
+    UA_atomic_store(&activateUserTokens, 0);
+    UA_atomic_store(&activateTokenPasswords, 0);
+    UA_atomic_store(&eventUserTokens, 0);
+    UA_atomic_store(&eventTokenPasswords, 0);
+    UA_atomic_store(&activateRejected, 0);
+    UA_atomic_store(&activateRejectedWithSessionId, 0);
+    expectedSourceNode = UA_NODEID_NULL;
 }
 
 static void setup(void) {
@@ -110,14 +198,19 @@ static void setup(void) {
     cfg->auditMethodUpdateEnabled = true;
     cfg->auditNotificationCallback = auditCb;
     cfg->globalNotificationCallback = globalCb;
+    /* Anonymous stays allowed for the other tests; add one username login */
+    UA_UsernamePasswordLogin login =
+        {UA_STRING_STATIC("user1"), UA_STRING_STATIC("password")};
+    UA_AccessControl_default(cfg, true, NULL, 1, &login);
+    cfg->allowNonePolicyPassword = true;
     resetCounters();
     UA_Server_run_startup(server);
-    running = true;
+    UA_atomic_store(&running, true);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -156,6 +249,35 @@ START_TEST(WriteEmitsAuditEvent) {
      * fires for a write update. */
     ck_assert(UA_atomic_load(&writeAuditCalls) > writesBefore ||
               UA_atomic_load(&totalGlobalCalls) > globalBefore);
+} END_TEST
+
+/* Test: the AUDIT_UPDATE_WRITE notification payload carries /SourceNode, the
+ * NodeId of the written node (the SourceNode of the AuditWriteUpdateEvent). */
+START_TEST(WriteAuditPayloadHasSourceNode) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Int32 v = 0;
+    UA_Variant_setScalar(&attr.value, &v, &UA_TYPES[UA_TYPES_INT32]);
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    UA_NodeId id = UA_NODEID_STRING(1, "audit.var.src");
+    UA_StatusCode r = UA_Server_addVariableNode(server, id,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "audit.var.src"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, NULL);
+    ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
+
+    expectedSourceNode = id;
+    size_t matchesBefore = UA_atomic_load(&writeSourceNodeMatches);
+
+    UA_Variant newVal;
+    UA_Int32 nv = 5;
+    UA_Variant_setScalar(&newVal, &nv, &UA_TYPES[UA_TYPES_INT32]);
+    r = UA_Server_writeValue(server, id, newVal);
+    ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_gt(UA_atomic_load(&writeSourceNodeMatches), matchesBefore);
 } END_TEST
 
 /* Test: with auditingEnabled=false, no audit event is emitted. */
@@ -229,6 +351,63 @@ START_TEST(ClientConnectEmitsSessionAuditEvents) {
     UA_Client_delete(client);
 } END_TEST
 
+/* Test: the ActivateSession audit names the user but omits the password. */
+START_TEST(ActivateSessionAuditOmitsPassword) {
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    /* Also check the generated AuditActivateSessionEventType event */
+    UA_EventFilter ef;
+    UA_EventFilter_init(&ef);
+    ef.selectClauses = (UA_SimpleAttributeOperand*)
+        UA_Array_new(1, &UA_TYPES[UA_TYPES_SIMPLEATTRIBUTEOPERAND]);
+    ck_assert_ptr_ne(ef.selectClauses, NULL);
+    ef.selectClausesSize = 1;
+    UA_StatusCode res = UA_SimpleAttributeOperand_parse(&ef.selectClauses[0],
+                                                        UA_STRING("/UserIdentityToken"));
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateResult mon =
+        UA_Server_createEventMonitoredItem(server, UA_NS0ID(SERVER), ef, NULL,
+                                           activateEventCb);
+    ck_assert_uint_eq(mon.statusCode, UA_STATUSCODE_GOOD);
+    UA_EventFilter_clear(&ef);
+#endif
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_ptr_ne(client, NULL);
+    UA_StatusCode r = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
+                                                "user1", "password");
+    ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
+    for(int i = 0; i < 100 && UA_atomic_load(&activateUserTokens) == 0; i++)
+        UA_Client_run_iterate(client, 10);
+    ck_assert_uint_gt(UA_atomic_load(&activateUserTokens), 0);
+    ck_assert_uint_eq(UA_atomic_load(&activateTokenPasswords), 0);
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    for(int i = 0; i < 100 && UA_atomic_load(&eventUserTokens) == 0; i++)
+        UA_Client_run_iterate(client, 10);
+    ck_assert_uint_gt(UA_atomic_load(&eventUserTokens), 0);
+    ck_assert_uint_eq(UA_atomic_load(&eventTokenPasswords), 0);
+    UA_Server_deleteMonitoredItem(server, mon.monitoredItemId);
+#endif
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
+
+/* Test: a rejected ActivateSession is audited with the SessionId of the
+ * Session the request was issued on (Part 5, 6.4.7). */
+START_TEST(RejectedActivateSessionAuditHasSessionId) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_ptr_ne(client, NULL);
+    UA_StatusCode r = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
+                                                "user1", "wrongpassword");
+    ck_assert_int_ne(r, UA_STATUSCODE_GOOD);
+    for(int i = 0; i < 100 && UA_atomic_load(&activateRejected) == 0; i++)
+        UA_Client_run_iterate(client, 10);
+    ck_assert_uint_gt(UA_atomic_load(&activateRejected), 0);
+    ck_assert_uint_eq(UA_atomic_load(&activateRejectedWithSessionId),
+                      UA_atomic_load(&activateRejected));
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
+
 /* Test: enabling write-update auditing dynamically and disabling it again
  * exercises the conditional code path in UA_Server_writeValue. */
 START_TEST(ToggleWriteUpdateFlag) {
@@ -273,8 +452,11 @@ static Suite* testSuite(void) {
     tcase_add_checked_fixture(tc, setup, teardown);
     tcase_set_timeout(tc, 60);
     tcase_add_test(tc, WriteEmitsAuditEvent);
+    tcase_add_test(tc, WriteAuditPayloadHasSourceNode);
     tcase_add_test(tc, NoAuditWhenDisabled);
     tcase_add_test(tc, ClientConnectEmitsSessionAuditEvents);
+    tcase_add_test(tc, ActivateSessionAuditOmitsPassword);
+    tcase_add_test(tc, RejectedActivateSessionAuditHasSessionId);
     tcase_add_test(tc, ToggleWriteUpdateFlag);
     suite_add_tcase(s, tc);
     return s;
@@ -289,6 +471,6 @@ int main(void) {
     return (failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-#else  /* !UA_ENABLE_AUDITING */
+#else /* Auditing disabled or no thread-safe server support */
 int main(void) { return EXIT_SUCCESS; }
 #endif

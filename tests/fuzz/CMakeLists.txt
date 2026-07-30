@@ -16,7 +16,8 @@ if (UA_BUILD_FUZZING_CORPUS)
     file(MAKE_DIRECTORY ${PROJECT_BINARY_DIR}/corpus/custom)
 
     add_executable(corpus_generator ua_debug_dump_pkgs_file.c corpus_generator.c
-                                    ${PROJECT_SOURCE_DIR}/tests/testing-plugins/testing_networklayers.c)
+                                    ${PROJECT_SOURCE_DIR}/tests/testing-plugins/test_helpers.c
+                                    ${PROJECT_SOURCE_DIR}/tests/testing-plugins/testing_clock.c)
     target_link_libraries(corpus_generator open62541 ${open62541_LIBRARIES})
     assign_source_group(corpus_generator)
     set_target_properties(corpus_generator PROPERTIES FOLDER "open62541/corpus_generator")
@@ -54,7 +55,9 @@ else()
 endif()
 
 list(APPEND LIBS "${open62541_LIBRARIES}")
-link_libraries("-fsanitize=address,undefined,fuzzer")
+if(NOT UA_BUILD_OSS_FUZZ)
+    link_libraries("-fsanitize=address,undefined,fuzzer")
+endif()
 
 # the fuzzer test are built directly on the open62541 object files. so they can
 # access symbols that are hidden/not exported to the shared library
@@ -87,6 +90,8 @@ target_sources(fuzz_client PRIVATE
     ${PROJECT_SOURCE_DIR}/tests/testing-plugins/testing_clock.c)
 add_fuzzer(fuzz_pubsub_connection_config fuzz_pubsub_connection_config.cc)
 add_fuzzer(fuzz_binary_message fuzz_binary_message.cc)
+add_fuzzer(fuzz_opn_message fuzz_opn_message.cc)
+add_fuzzer(fuzz_msg_message fuzz_msg_message.cc)
 add_fuzzer(fuzz_tcp_message fuzz_tcp_message.cc)
 add_fuzzer(fuzz_binary_decode fuzz_binary_decode.cc)
 add_fuzzer(fuzz_datatype_description fuzz_datatype_description.cc)
@@ -95,7 +100,7 @@ add_fuzzer(fuzz_attributeoperand fuzz_attributeoperand.cc)
 add_fuzzer(fuzz_parse_string fuzz_parse_string.cc)
 
 # Fuzzer for mdns dependency
-if(UA_ENABLE_DISCOVERY_MULTICAST_MDNSD)
+if(UA_ENABLE_DRIVER_MDNS_MDNSD)
     add_fuzzer(fuzz_mdns_message fuzz_mdns_message.cc)
     add_fuzzer(fuzz_mdns_xht fuzz_mdns_xht.cc)
 endif()
@@ -134,6 +139,18 @@ file(GLOB CORPUS_FILES ${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_binary_message_corp
 SET(CORPUS_CMDS "")
 FOREACH(f ${CORPUS_FILES})
     LIST(APPEND CORPUS_CMDS COMMAND ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fuzz_binary_message "${f}")
+ENDFOREACH(f)
+
+file(GLOB OPN_CORPUS_FILES
+     ${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_binary_message_corpus/generated/*_opn.bin)
+FOREACH(f ${OPN_CORPUS_FILES})
+    LIST(APPEND CORPUS_CMDS COMMAND ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fuzz_opn_message "${f}")
+ENDFOREACH(f)
+
+file(GLOB MSG_CORPUS_FILES
+     ${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_binary_message_corpus/generated/*_msg_*.bin)
+FOREACH(f ${MSG_CORPUS_FILES})
+    LIST(APPEND CORPUS_CMDS COMMAND ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fuzz_msg_message "${f}")
 ENDFOREACH(f)
 
 

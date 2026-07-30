@@ -6,9 +6,11 @@
 #include <open62541/types_generated.h>
 #include <open62541/util.h>
 
-#include "ua_types_encoding_xml.h"
+#include "ua_types_encoding.h"
+#include "util/ua_util_internal.h"
 
 #include <check.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -36,7 +38,7 @@ static UA_DataType xmlOptionalStructureType = {
 };
 
 static UA_DataTypeArray xmlOptionalStructureTypes = {
-    NULL, 1, &xmlOptionalStructureType, false
+    NULL, 1, &xmlOptionalStructureType, false, false
 };
 
 #if defined(_MSC_VER)
@@ -905,26 +907,25 @@ START_TEST(UA_OptionalStructure_xml_roundtrip) {
 END_TEST
 
 START_TEST(UA_DefaultStructure_xml_encode) {
-    UA_CurrencyUnitType currency;
-    UA_CurrencyUnitType_init(&currency);
+    UA_BuildInfo buildInfo;
+    UA_BuildInfo_init(&buildInfo);
     UA_ByteString encoded = UA_BYTESTRING_NULL;
 
     UA_StatusCode retval = UA_encodeXml(
-        &currency, &UA_TYPES[UA_TYPES_CURRENCYUNITTYPE], &encoded, NULL);
+        &buildInfo, &UA_TYPES[UA_TYPES_BUILDINFO], &encoded, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_ByteString expected =
-        UA_BYTESTRING("<CurrencyUnitType></CurrencyUnitType>");
+        UA_BYTESTRING("<BuildInfo></BuildInfo>");
     ck_assert(UA_ByteString_equal(&encoded, &expected));
     UA_ByteString_clear(&encoded);
 
     /* Empty and null Strings are distinct. Keep an empty String present. */
-    currency.alphabeticCode = UA_STRING("");
+    buildInfo.productUri = UA_STRING("");
     retval = UA_encodeXml(
-        &currency, &UA_TYPES[UA_TYPES_CURRENCYUNITTYPE], &encoded, NULL);
+        &buildInfo, &UA_TYPES[UA_TYPES_BUILDINFO], &encoded, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     expected = UA_BYTESTRING(
-        "<CurrencyUnitType><AlphabeticCode></AlphabeticCode>"
-        "</CurrencyUnitType>");
+        "<BuildInfo><ProductUri></ProductUri></BuildInfo>");
     ck_assert(UA_ByteString_equal(&encoded, &expected));
     UA_ByteString_clear(&encoded);
 
@@ -995,7 +996,7 @@ START_TEST(UA_String_escapesimple_xml_encode) {
     status s = UA_encodeXml(&src, type, &buf, NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
-    char *result = "<String>\b\th\"e\fl\nl\\o\r</String>";
+    char *result = "<String>\b\th&quot;e\fl\nl\\o\r</String>";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
@@ -1013,9 +1014,48 @@ START_TEST(UA_String_escapeutf_xml_encode) {
     status s = UA_encodeXml(&src, type, &buf, NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
-    char *result = "<String>he\\zsdl\alo€ \x26\x3A asdasd</String>";
+    char *result = "<String>he\\zsdl\alo€ &amp;\x3A asdasd</String>";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
+    UA_ByteString_clear(&buf);
+}
+END_TEST
+
+START_TEST(UA_String_markup_xml_encode) {
+    UA_String src = UA_STRING("a<b & c>d \"e\" 'f'");
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_STRING];
+    size_t size = UA_calcSizeXml((void*)&src, type, NULL);
+
+    UA_ByteString buf;
+    UA_ByteString_allocBuffer(&buf, size + 1);
+
+    status s = UA_encodeXml(&src, type, &buf, NULL);
+    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
+
+    char *result = "<String>a&lt;b &amp; c&gt;d &quot;e&quot; &apos;f&apos;</String>";
+    buf.data[size] = 0; /* zero terminate */
+    ck_assert_str_eq(result, (char*)buf.data);
+    UA_ByteString_clear(&buf);
+}
+END_TEST
+
+START_TEST(UA_String_markup_xml_roundtrip) {
+    UA_String src = UA_STRING("a<b & c>d \"e\" 'f'");
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_STRING];
+    size_t size = UA_calcSizeXml((void*)&src, type, NULL);
+
+    UA_ByteString buf;
+    UA_ByteString_allocBuffer(&buf, size);
+    status s = UA_encodeXml(&src, type, &buf, NULL);
+    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
+
+    UA_String out;
+    UA_String_init(&out);
+    s = UA_decodeXml(&buf, &out, type, NULL);
+    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&src, &out));
+
+    UA_String_clear(&out);
     UA_ByteString_clear(&buf);
 }
 END_TEST
@@ -1606,7 +1646,8 @@ START_TEST(UA_LocalizedText_null_locale_xml_encode) {
     status s = UA_encodeXml((void*)&src, type, &buf, NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
-    char *result = "<LocalizedText><Locale>en</Locale><Text></Text></LocalizedText>";
+    /* The absent text is skipped instead of encoded as an empty element */
+    char *result = "<LocalizedText><Locale>en</Locale></LocalizedText>";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
 
@@ -1627,12 +1668,101 @@ START_TEST(UA_LocalizedText_null_xml_encode) {
     status s = UA_encodeXml((void*)&src, type, &buf, NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
-    char *result = "<LocalizedText><Locale></Locale><Text></Text></LocalizedText>";
+    /* Both sub-fields are absent and are skipped */
+    char *result = "<LocalizedText></LocalizedText>";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
 
     UA_ByteString_clear(&buf);
     UA_LocalizedText_clear(&src);
+}
+END_TEST
+
+START_TEST(UA_LocalizedText_null_locale_xml_roundtrip) {
+    /* A LocalizedText without a Locale keeps its text and the absent Locale
+     * stays absent over decode -> encode -> decode. */
+    UA_LocalizedText out;
+    UA_LocalizedText_init(&out);
+    UA_ByteString buf = UA_STRING("<LocalizedText>"
+                                    "<Text>hello</Text>"
+                                  "</LocalizedText>");
+
+    UA_StatusCode retval = UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT], NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(out.locale.data, NULL);
+    ck_assert_uint_eq(out.text.length, 5);
+    ck_assert_int_eq(out.text.data[0], 'h');
+
+    /* The absent Locale is not re-encoded as an empty element */
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    retval = UA_encodeXml(&out, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT], &encoded, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_ByteString expected = UA_BYTESTRING(
+        "<LocalizedText><Text>hello</Text></LocalizedText>");
+    ck_assert(UA_ByteString_equal(&encoded, &expected));
+
+    UA_LocalizedText out2;
+    UA_LocalizedText_init(&out2);
+    retval = UA_decodeXml(&encoded, &out2, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT], NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_order(&out, &out2, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]),
+                      UA_ORDER_EQ);
+    ck_assert_uint_eq(out2.text.length, 5);
+    ck_assert_int_eq(out2.text.data[0], 'h');
+
+    /* An empty-but-present Locale stays present as well */
+    UA_LocalizedText_clear(&out2);
+    UA_ByteString_clear(&encoded);
+    buf = UA_STRING("<LocalizedText><Locale></Locale>"
+                    "<Text>hello</Text></LocalizedText>");
+    retval = UA_decodeXml(&buf, &out2, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT], NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(out2.locale.data, (UA_Byte*)UA_EMPTY_ARRAY_SENTINEL);
+    retval = UA_encodeXml(&out2, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT], &encoded, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    expected = UA_BYTESTRING(
+        "<LocalizedText><Locale></Locale><Text>hello</Text></LocalizedText>");
+    ck_assert(UA_ByteString_equal(&encoded, &expected));
+
+    UA_LocalizedText_clear(&out);
+    UA_LocalizedText_clear(&out2);
+    UA_ByteString_clear(&encoded);
+}
+END_TEST
+
+START_TEST(UA_QualifiedName_null_name_xml_roundtrip) {
+    /* A QualifiedName without a Name keeps its NamespaceIndex and the absent
+     * Name stays absent over decode -> encode -> decode. */
+    UA_QualifiedName out;
+    UA_QualifiedName_init(&out);
+    UA_ByteString buf = UA_STRING("<QualifiedName>"
+                                    "<NamespaceIndex>0</NamespaceIndex>"
+                                  "</QualifiedName>");
+
+    UA_StatusCode retval = UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(out.name.data, NULL);
+    ck_assert_uint_eq(out.namespaceIndex, 0);
+
+    /* The absent Name is not re-encoded as an empty element */
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    retval = UA_encodeXml(&out, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], &encoded, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_ByteString expected = UA_BYTESTRING(
+        "<QualifiedName><NamespaceIndex>0</NamespaceIndex></QualifiedName>");
+    ck_assert(UA_ByteString_equal(&encoded, &expected));
+
+    UA_QualifiedName out2;
+    UA_QualifiedName_init(&out2);
+    retval = UA_decodeXml(&encoded, &out2, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_order(&out, &out2, &UA_TYPES[UA_TYPES_QUALIFIEDNAME]),
+                      UA_ORDER_EQ);
+    ck_assert_ptr_eq(out2.name.data, NULL);
+
+    UA_QualifiedName_clear(&out);
+    UA_QualifiedName_clear(&out2);
+    UA_ByteString_clear(&encoded);
 }
 END_TEST
 
@@ -2298,6 +2428,20 @@ END_TEST
 
 
 // ---------------------------DECODE-------------------------------------
+
+#if SIZE_MAX > UINT_MAX
+START_TEST(UA_oversize_input_xml_decode) {
+    UA_Byte dummy = 0;
+    UA_ByteString buf = {(size_t)UINT_MAX + 1, &dummy};
+    UA_Boolean out = false;
+
+    UA_StatusCode retval =
+        UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_BOOLEAN], NULL);
+
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+}
+END_TEST
+#endif
 
 
 /* Boolean */
@@ -4154,6 +4298,78 @@ START_TEST(UA_Variant_String_xml_decode) {
 }
 END_TEST
 
+START_TEST(UA_Variant_Matrix_xml_roundtrip) {
+    UA_Int32 values[] = {11, 21, 31, 12, 22, 32};
+    UA_UInt32 dimensions[] = {3, 2};
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_Variant_setArray(&value, values, 6, &UA_TYPES[UA_TYPES_INT32]);
+    value.arrayDimensions = dimensions;
+    value.arrayDimensionsSize = 2;
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(encoded.length, UA_calcSizeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], NULL));
+    UA_Variant decoded;
+    UA_Variant_init(&decoded);
+    ck_assert_uint_eq(UA_decodeXml(&encoded, &decoded, &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_equal(&value, &decoded, &UA_TYPES[UA_TYPES_VARIANT]));
+    UA_Variant_clear(&decoded);
+    UA_ByteString_clear(&encoded);
+} END_TEST
+
+START_TEST(UA_Variant_Matrix_structures_xml_roundtrip) {
+    UA_String optional = UA_STRING("matrix element");
+    XmlOptionalStructure elements[2] = {{1, &optional}, {2, NULL}};
+    UA_UInt32 dimensions[] = {1, 2};
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_Variant_setArray(&value, elements, 2, &xmlOptionalStructureType);
+    value.arrayDimensions = dimensions;
+    value.arrayDimensionsSize = 2;
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_DecodeXmlOptions options;
+    memset(&options, 0, sizeof(options));
+    options.customTypes = &xmlOptionalStructureTypes;
+    UA_Variant decoded;
+    UA_Variant_init(&decoded);
+    ck_assert_uint_eq(UA_decodeXml(&encoded, &decoded, &UA_TYPES[UA_TYPES_VARIANT], &options),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_equal(&value, &decoded, &UA_TYPES[UA_TYPES_VARIANT]));
+    UA_Variant_clear(&decoded);
+    UA_ByteString_clear(&encoded);
+} END_TEST
+
+START_TEST(UA_Variant_Matrix_xml_invalid_dimensions) {
+    UA_Int32 values[] = {1, 2};
+    UA_UInt32 dimensions[] = {2, 2};
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_Variant_setArray(&value, values, 2, &UA_TYPES[UA_TYPES_INT32]);
+    value.arrayDimensions = dimensions;
+    value.arrayDimensionsSize = 2;
+    /* A supplied buffer preserves the encoder's precise failure code. */
+    UA_Byte storage[512];
+    UA_ByteString encoded = {sizeof(storage), storage};
+    ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
+                      UA_STATUSCODE_BADENCODINGERROR);
+    dimensions[1] = 0;
+    encoded.length = sizeof(storage);
+    ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
+                      UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    dimensions[1] = UA_UINT32_MAX;
+    encoded.length = sizeof(storage);
+    ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
+                      UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    value.arrayDimensions = NULL;
+    encoded.length = sizeof(storage);
+    ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+} END_TEST
+
 START_TEST(UA_Variant_Matrix_xml_decode) {
     UA_Variant out;
     UA_Variant_init(&out);
@@ -4186,6 +4402,23 @@ START_TEST(UA_Variant_Matrix_xml_decode) {
     ck_assert_ptr_eq(out.type, &UA_TYPES[UA_TYPES_INT32]);
 
     UA_Variant_clear(&out);
+}
+END_TEST
+
+START_TEST(UA_Variant_Matrix_EmptyElements_xml_decode) {
+    /* Enough dimensions that the tokens are allocated on the heap. The empty
+     * <Elements/> is the last token, so there is no element to take the type
+     * from. */
+    char xml[2048] = "<Variant><Value><Matrix><Dimensions>";
+    for(size_t i = 0; i < 64; i++)
+        strcat(xml, "<Int32>0</Int32>");
+    strcat(xml, "</Dimensions><Elements/></Matrix></Value></Variant>");
+
+    UA_Variant out;
+    UA_Variant_init(&out);
+    UA_ByteString buf = UA_STRING(xml);
+    UA_StatusCode retval = UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
 }
 END_TEST
 
@@ -4519,6 +4752,8 @@ static Suite *testSuite_builtin_xml(void) {
     tcase_add_test(tc_xml_encode, UA_String_Null_xml_encode);
     tcase_add_test(tc_xml_encode, UA_String_escapesimple_xml_encode);
     tcase_add_test(tc_xml_encode, UA_String_escapeutf_xml_encode);
+    tcase_add_test(tc_xml_encode, UA_String_markup_xml_encode);
+    tcase_add_test(tc_xml_encode, UA_String_markup_xml_roundtrip);
     tcase_add_test(tc_xml_encode, UA_String_special_xml_encode);
 
     tcase_add_test(tc_xml_encode, UA_DateTime_xml_encode);
@@ -4555,6 +4790,9 @@ static Suite *testSuite_builtin_xml(void) {
     tcase_add_test(tc_xml_encode, UA_LocalizedText_empty_text_xml_encode);
     tcase_add_test(tc_xml_encode, UA_LocalizedText_null_locale_xml_encode);
     tcase_add_test(tc_xml_encode, UA_LocalizedText_null_xml_encode);
+    tcase_add_test(tc_xml_encode, UA_LocalizedText_null_locale_xml_roundtrip);
+
+    tcase_add_test(tc_xml_encode, UA_QualifiedName_null_name_xml_roundtrip);
 
     tcase_add_test(tc_xml_encode, UA_UInt32_print_xml_encode);
     tcase_add_test(tc_xml_encode, UA_ExpandedNodeId_print_xml_encode);
@@ -4579,6 +4817,9 @@ static Suite *testSuite_builtin_xml(void) {
 
     TCase *tc_xml_decode = tcase_create("xml_decode");
 
+#if SIZE_MAX > UINT_MAX
+    tcase_add_test(tc_xml_decode, UA_oversize_input_xml_decode);
+#endif
     tcase_add_test(tc_xml_decode, UA_Boolean_true_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Boolean_false_xml_decode);
 
@@ -4688,7 +4929,11 @@ static Suite *testSuite_builtin_xml(void) {
 
     tcase_add_test(tc_xml_decode, UA_Array_Variant_String_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Variant_String_xml_decode);
+    tcase_add_test(tc_xml_encode, UA_Variant_Matrix_xml_roundtrip);
+    tcase_add_test(tc_xml_encode, UA_Variant_Matrix_structures_xml_roundtrip);
+    tcase_add_test(tc_xml_encode, UA_Variant_Matrix_xml_invalid_dimensions);
     tcase_add_test(tc_xml_decode, UA_Variant_Matrix_xml_decode);
+    tcase_add_test(tc_xml_decode, UA_Variant_Matrix_EmptyElements_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Variant_unwrapped_byte_xml_decode);
 
     /* tcase_add_test(tc_xml_decode, UA_Array_Boolean_xml_decode); */

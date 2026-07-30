@@ -9,6 +9,8 @@
 #include "util/ua_util_internal.h"
 
 #include <stdlib.h>
+#include <stdio.h>
+#include <time.h>
 #include <check.h>
 #include <float.h>
 #include <math.h>
@@ -1013,6 +1015,74 @@ START_TEST(UA_ExpandedNodeId_encodeShallWorkOnExample) {
 }
 END_TEST
 
+/* Part 6, 5.2.2.10: with a NamespaceUri, the NamespaceIndex is encoded as 0,
+ * whatever the NodeId holds. */
+START_TEST(UA_ExpandedNodeId_encodeWithUriWritesIndexZero) {
+    UA_ExpandedNodeId src = UA_EXPANDEDNODEID_NUMERIC(3, 1000);
+    src.namespaceUri = UA_STRING("urn:x");
+
+    UA_ByteString dst = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        UA_encodeBinary(&src, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &dst, NULL);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    /* Four-byte form: mask, namespace (1 byte), identifier (2 bytes) */
+    ck_assert_uint_eq(dst.data[0], 0x80 | 0x01);
+    ck_assert_uint_eq(dst.data[1], 0);
+    ck_assert_uint_eq(dst.length,
+                      UA_calcSizeBinary(&src, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], NULL));
+
+    UA_ExpandedNodeId back;
+    retval = UA_decodeBinary(&dst, &back, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], NULL);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(back.nodeId.namespaceIndex, 0);
+    ck_assert_uint_eq(back.nodeId.identifier.numeric, 1000);
+    ck_assert(UA_String_equal(&back.namespaceUri, &src.namespaceUri));
+    UA_ExpandedNodeId_clear(&back);
+    UA_ByteString_clear(&dst);
+}
+END_TEST
+
+/* Part 6, 5.2.2.5: a DateTime at or before 1601-01-01 is encoded as 0, one at
+ * or after 9999-12-31 23:59:59 as the maximum Int64. Arrays included. */
+START_TEST(UA_DateTime_encodeClampsToTheValidRange) {
+    const UA_DateTime last = 265046774399LL * UA_DATETIME_SEC;
+    UA_DateTime in[5] = {-1, 0, 5, last - 1, last};
+    UA_DateTime out[5] = {0, 0, 5, last - 1, UA_INT64_MAX};
+
+    /* Arrays must not be memcpy'd, or they would skip the clamping */
+    ck_assert(!UA_TYPES[UA_TYPES_DATETIME].overlayable);
+
+    for(size_t i = 0; i < 5; i++) {
+        UA_ByteString dst = UA_BYTESTRING_NULL;
+        UA_StatusCode retval =
+            UA_encodeBinary(&in[i], &UA_TYPES[UA_TYPES_DATETIME], &dst, NULL);
+        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+        UA_DateTime back;
+        retval = UA_decodeBinary(&dst, &back, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(back, out[i]);
+        UA_ByteString_clear(&dst);
+    }
+
+    UA_Variant v;
+    UA_Variant_setArray(&v, in, 5, &UA_TYPES[UA_TYPES_DATETIME]);
+    UA_ByteString dst = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        UA_encodeBinary(&v, &UA_TYPES[UA_TYPES_VARIANT], &dst, NULL);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(dst.length,
+                      UA_calcSizeBinary(&v, &UA_TYPES[UA_TYPES_VARIANT], NULL));
+    UA_Variant back;
+    retval = UA_decodeBinary(&dst, &back, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(back.arrayLength, 5);
+    for(size_t i = 0; i < 5; i++)
+        ck_assert_int_eq(((UA_DateTime*)back.data)[i], out[i]);
+    UA_Variant_clear(&back);
+    UA_ByteString_clear(&dst);
+}
+END_TEST
+
 START_TEST(UA_DataValue_encodeShallWorkOnExampleWithoutVariant) {
     // given
     UA_DataValue src;
@@ -1301,6 +1371,47 @@ START_TEST(UA_Array_copyUA_StringShallWorkOnExample) {
 }
 END_TEST
 
+START_TEST(UA_Array_allocationOverflowShallBeRejected) {
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_STRING];
+    size_t overflowSize = SIZE_MAX / type->memSize + 1;
+
+    ck_assert_ptr_eq(UA_Array_new(overflowSize, type), NULL);
+
+    UA_String src = UA_STRING_STATIC("x");
+    void *dst = &src;
+    UA_StatusCode retval = UA_Array_copy(&src, overflowSize, &dst, type);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_ptr_eq(dst, &src);
+
+    void *array = UA_EMPTY_ARRAY_SENTINEL;
+    size_t arraySize = 0;
+    retval = UA_Array_resize(&array, &arraySize, overflowSize, type);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_ptr_eq(array, UA_EMPTY_ARRAY_SENTINEL);
+    ck_assert_uint_eq(arraySize, 0);
+
+    arraySize = overflowSize;
+    retval = UA_Array_resize(&array, &arraySize, 0, type);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_ptr_eq(array, UA_EMPTY_ARRAY_SENTINEL);
+    ck_assert_uint_eq(arraySize, overflowSize);
+}
+END_TEST
+
+START_TEST(UA_Array_appendSizeOverflowShallBeRejected) {
+    void *array = UA_EMPTY_ARRAY_SENTINEL;
+    size_t arraySize = SIZE_MAX;
+    UA_Byte value = 42;
+
+    UA_StatusCode retval = UA_Array_append(&array, &arraySize, &value,
+                                           &UA_TYPES[UA_TYPES_BYTE]);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_ptr_eq(array, UA_EMPTY_ARRAY_SENTINEL);
+    ck_assert_uint_eq(arraySize, SIZE_MAX);
+    ck_assert_uint_eq(value, 42);
+}
+END_TEST
+
 START_TEST(UA_DiagnosticInfo_copyShallWorkOnExample) {
     //given
     UA_DiagnosticInfo value, innerValue, copiedValue;
@@ -1508,6 +1619,60 @@ START_TEST(UA_Variant_copyShallWorkOnByteStringIndexRange) {
     UA_StatusCode retval = UA_Variant_copyRange(&src, &dst, nr);
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
     UA_Variant_clear(&dst);
+}
+END_TEST
+
+/* An array of length zero is an empty array, not a scalar */
+START_TEST(UA_Variant_setArrayWithSizeZeroIsEmptyArray) {
+    UA_Int32 values[1] = {42};
+    UA_Variant v;
+    UA_Variant_setArray(&v, values, 0, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert(!UA_Variant_isScalar(&v));
+    ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_INT32]));
+    ck_assert_ptr_eq(v.data, UA_EMPTY_ARRAY_SENTINEL);
+    ck_assert_uint_eq(v.arrayLength, 0);
+
+    /* Copied and cleared as an empty array. The array is not taken over. */
+    UA_Variant copy;
+    ck_assert_uint_eq(UA_Variant_copy(&v, &copy), UA_STATUSCODE_GOOD);
+    ck_assert(!UA_Variant_isScalar(&copy));
+    ck_assert_uint_eq(copy.arrayLength, 0);
+    UA_Variant_clear(&copy);
+    UA_Variant_clear(&v);
+    ck_assert_int_eq(values[0], 42);
+
+    /* NULL with length zero remains a null array */
+    UA_Variant_setArray(&v, NULL, 0, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_ptr_eq(v.data, NULL);
+    ck_assert(!UA_Variant_isScalar(&v));
+}
+END_TEST
+
+START_TEST(UA_Variant_setRangeRejectsUnclampedSourceSize) {
+    UA_UInt32 initial[10] = {0};
+    UA_Variant value;
+    UA_Variant_init(&value);
+    UA_StatusCode res =
+        UA_Variant_setArrayCopy(&value, initial, 10,
+                                &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_UInt32 source[13] = {0};
+    UA_NumericRangeDimension dimension = {3, 15};
+    UA_NumericRange range = {1, &dimension};
+    res = UA_Variant_setRangeCopy(&value, source, 13, range);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINDEXRANGEINVALID);
+
+    /* A source matching the reduced range is written */
+    UA_UInt32 fitting[7] = {1, 2, 3, 4, 5, 6, 7};
+    res = UA_Variant_setRangeCopy(&value, fitting, 7, range);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_UInt32 *data = (UA_UInt32*)value.data;
+    ck_assert_uint_eq(data[2], 0);
+    ck_assert_uint_eq(data[3], 1);
+    ck_assert_uint_eq(data[9], 7);
+
+    UA_Variant_clear(&value);
 }
 END_TEST
 
@@ -1821,6 +1986,7 @@ START_TEST(UA_StatusCode_isGoodUncertain) {
     ck_assert(UA_StatusCode_isUncertain(UA_STATUSCODE_BADINTERNALERROR) == false);
 } END_TEST
 
+#ifdef UA_ENABLE_TYPEDESCRIPTION
 START_TEST(UA_findDataTypeByName_test) {
     UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "Boolean");
     const UA_DataType *type = UA_findDataTypeByName(&qn);
@@ -1846,6 +2012,8 @@ START_TEST(UA_findDataTypeByName_test) {
     type = UA_findDataTypeByName(&qn);
     ck_assert_ptr_eq(type, NULL);
 } END_TEST
+
+#endif
 
 START_TEST(UA_Variant_isArray_test) {
     UA_Variant v;
@@ -1939,6 +2107,246 @@ START_TEST(UA_DataType_getStructMember_test) {
 } END_TEST
 #endif
 
+START_TEST(UA_ExtensionObject_decodeNullEncodingId) {
+    UA_NodeId nullId = UA_NODEID_NULL;
+    ck_assert_ptr_eq(UA_findDataTypeByBinary(&nullId), NULL);
+
+    UA_Byte data[] = {0, 0, 1, 1, 0, 0, 0, 5};
+    UA_ByteString input = {sizeof(data), data};
+    UA_ExtensionObject eo;
+    size_t offset = 0;
+    ck_assert_uint_eq(UA_decodeBinaryInternal(&input, &offset, &eo,
+                      &UA_TYPES[UA_TYPES_EXTENSIONOBJECT], NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(offset, input.length);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert(UA_NodeId_isNull(&eo.content.encoded.typeId));
+    ck_assert_uint_eq(eo.content.encoded.body.length, 1);
+    ck_assert_uint_eq(eo.content.encoded.body.data[0], 5);
+    UA_ExtensionObject_clear(&eo);
+
+    /* Numeric zero in another namespace can be a registered encoding id. */
+    UA_DataType custom = UA_TYPES[UA_TYPES_BOOLEAN];
+    custom.typeId = UA_NODEID_NUMERIC(1, 123);
+    custom.binaryEncodingId = UA_NODEID_NUMERIC(1, 0);
+    UA_DataTypeArray customTypes = {NULL, 1, &custom, false, false};
+    UA_DecodeBinaryOptions options = {0};
+    options.customTypes = &customTypes;
+    UA_Byte namespaced[] = {1, 1, 0, 0, 1, 1, 0, 0, 0, 5};
+    input.data = namespaced;
+    input.length = sizeof(namespaced);
+    offset = 0;
+    ck_assert_uint_eq(UA_decodeBinaryInternal(&input, &offset, &eo,
+                      &UA_TYPES[UA_TYPES_EXTENSIONOBJECT], &options), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_DECODED);
+    ck_assert_ptr_eq(eo.content.decoded.type, &custom);
+    UA_ExtensionObject_clear(&eo);
+
+    /* Legitimate null ExtensionObjects still have no body. */
+    data[2] = 0;
+    input.data = data;
+    input.length = 3;
+    ck_assert_uint_eq(UA_decodeBinary(&input, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
+                                     NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(eo.encoding, UA_EXTENSIONOBJECT_ENCODED_NOBODY);
+    UA_ExtensionObject_clear(&eo);
+} END_TEST
+
+START_TEST(UA_Variant_decodeNullEncodingId) {
+    UA_Byte data[] = {0x96, 2, 0, 0, 0,
+                     0, 0, 1, 1, 0, 0, 0, 5,
+                     0, 0, 1, 1, 0, 0, 0, 0};
+    UA_ByteString input = {sizeof(data), data};
+    UA_Variant v;
+    ck_assert_uint_eq(UA_decodeBinary(&input, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(v.type, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(v.arrayLength, 2);
+    UA_ExtensionObject *eo = (UA_ExtensionObject*)v.data;
+    ck_assert_uint_eq(eo[0].encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert_uint_eq(eo[1].encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert_uint_eq(eo[0].content.encoded.body.data[0], 5);
+    ck_assert_uint_eq(eo[1].content.encoded.body.data[0], 0);
+    UA_Variant_clear(&v);
+
+    data[4] = 0x16;
+    input.data = data + 4;
+    input.length = 9;
+    ck_assert_uint_eq(UA_decodeBinary(&input, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]));
+    eo = (UA_ExtensionObject*)v.data;
+    ck_assert_uint_eq(eo->encoding, UA_EXTENSIONOBJECT_ENCODED_BYTESTRING);
+    ck_assert_uint_eq(eo->content.encoded.body.data[0], 5);
+    UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(UA_Variant_decodeReservedTypeIds) {
+    UA_Byte scalar[] = {0, 3, 0, 0, 0, 0x00, 0x80, 0xff};
+    UA_Byte nullScalar[] = {0, 0xff, 0xff, 0xff, 0xff};
+    UA_Byte emptyScalar[] = {0, 0, 0, 0, 0};
+    UA_Byte nullArray[] = {0x80, 0xff, 0xff, 0xff, 0xff};
+    UA_Byte emptyArray[] = {0x80, 0, 0, 0, 0};
+    UA_Byte array[] = {0x80, 2, 0, 0, 0,
+                      3, 0, 0, 0, 0x00, 0x80, 0xff,
+                      1, 0, 0, 0, 0x05};
+    UA_Byte matrix[] = {0xc0, 2, 0, 0, 0,
+                       3, 0, 0, 0, 0x00, 0x80, 0xff,
+                       1, 0, 0, 0, 0x05,
+                       2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+    UA_ByteString inputs[] = {
+        {sizeof(scalar), scalar}, {sizeof(nullScalar), nullScalar},
+        {sizeof(emptyScalar), emptyScalar}, {sizeof(nullArray), nullArray},
+        {sizeof(emptyArray), emptyArray}, {sizeof(array), array},
+        {sizeof(matrix), matrix}
+    };
+
+    for(UA_Byte id = 26; id <= 31; id++) {
+        for(size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+            UA_ByteString *input = &inputs[i];
+            UA_Byte flags = input->data[0] & 0xc0;
+            input->data[0] = flags | id;
+            UA_Variant v;
+            size_t offset = 0;
+            ck_assert_uint_eq(UA_decodeBinaryInternal(input, &offset, &v,
+                              &UA_TYPES[UA_TYPES_VARIANT], NULL), UA_STATUSCODE_GOOD);
+            ck_assert_uint_eq(offset, input->length);
+            ck_assert_ptr_eq(v.type, &UA_TYPES[UA_TYPES_BYTESTRING]);
+            ck_assert_int_eq(UA_Variant_isScalar(&v), flags == 0);
+            if(flags & 0x80)
+                ck_assert_uint_eq(v.arrayLength, i >= 5 ? 2 : 0);
+            if(flags & 0x40) {
+                ck_assert_uint_eq(v.arrayDimensionsSize, 2);
+                ck_assert_uint_eq(v.arrayDimensions[0], 1);
+                ck_assert_uint_eq(v.arrayDimensions[1], 2);
+            }
+
+            /* Preserve payload, null/empty distinctions and dimensions, but
+             * re-encode with the ordinary ByteString wire type id (15). */
+            UA_ByteString encoded = UA_BYTESTRING_NULL;
+            ck_assert_uint_eq(UA_encodeBinary(&v, &UA_TYPES[UA_TYPES_VARIANT],
+                                              &encoded, NULL), UA_STATUSCODE_GOOD);
+            input->data[0] = flags | 15;
+            ck_assert(UA_ByteString_equal(input, &encoded));
+            UA_ByteString_clear(&encoded);
+            UA_Variant_clear(&v);
+        }
+    }
+} END_TEST
+
+START_TEST(UA_Variant_decodeReservedTypeIdsMalformed) {
+    UA_Byte scalar[] = {0, 3, 0, 0, 0, 0x00, 0x80, 0xff};
+    UA_Byte matrix[] = {0xc0, 2, 0, 0, 0,
+                       1, 0, 0, 0, 0x05, 1, 0, 0, 0, 0x06,
+                       2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+    UA_ByteString inputs[] = {{sizeof(scalar), scalar}, {sizeof(matrix), matrix}};
+    for(UA_Byte id = 26; id <= 31; id++) {
+        scalar[0] = id;
+        matrix[0] = 0xc0 | id;
+        for(size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+            for(size_t length = 1; length < inputs[i].length; length++) {
+                UA_ByteString truncated = {length, inputs[i].data};
+                UA_Variant v;
+                ck_assert_uint_eq(UA_decodeBinary(&truncated, &v,
+                                  &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                                  UA_STATUSCODE_BADDECODINGERROR);
+                UA_Variant_clear(&v);
+            }
+        }
+    }
+
+    /* Only ids 26..31 are normalized; higher ids still fail. */
+    for(UA_Byte id = 32; id <= 63; id++) {
+        scalar[0] = id;
+        UA_Variant v;
+        ck_assert_uint_eq(UA_decodeBinary(&inputs[0], &v,
+                          &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                          UA_STATUSCODE_BADDECODINGERROR);
+        UA_Variant_clear(&v);
+    }
+} END_TEST
+
+START_TEST(UA_Variant_decodeScalarDimensions) {
+    /* Reject the illegal flag even without trailing bytes. */
+    UA_Byte data[] = {0x46, 0xff, 0xff, 0xff, 0xff, 0xde, 0xad, 0xbe, 0xef};
+    UA_ByteString input = {sizeof(data), data};
+    UA_Variant v;
+    for(size_t len = 5; len <= sizeof(data); len += 4) {
+        input.length = len;
+        ck_assert_uint_eq(UA_decodeBinary(&input, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                          UA_STATUSCODE_BADDECODINGERROR);
+        UA_Variant_clear(&v);
+    }
+    data[0] = 0x06;
+    input.length = 5;
+    ck_assert_uint_eq(UA_decodeBinary(&input, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(*(UA_Int32*)v.data, -1);
+    UA_Variant_clear(&v);
+} END_TEST
+
+START_TEST(UA_type_lookup_boundaries) {
+    for(size_t i = 0; i < UA_TYPES_COUNT; ++i) {
+        ck_assert_uint_eq(UA_TYPES[i].typeId.namespaceIndex, 0);
+        ck_assert_int_eq(UA_TYPES[i].typeId.identifierType, UA_NODEIDTYPE_NUMERIC);
+        ck_assert(UA_findDataType(&UA_TYPES[i].typeId) == &UA_TYPES[i]);
+        if(i > 0)
+            ck_assert_int_eq(UA_NodeId_order(&UA_TYPES[i-1].typeId,
+                                            &UA_TYPES[i].typeId), UA_ORDER_LESS);
+    }
+
+    UA_NodeId missing[6];
+    missing[0] = UA_NODEID_NUMERIC(0, 0);
+    missing[1] = UA_NODEID_NUMERIC(0, UA_UINT32_MAX);
+    missing[2] = UA_NODEID_NUMERIC(1, 1);
+    missing[3] = UA_NODEID_STRING(0, "Boolean");
+    missing[4] = UA_NODEID_GUID(0, UA_GUID_NULL);
+    missing[5] = UA_NODEID_BYTESTRING(0, "Boolean");
+    for(size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i)
+        ck_assert_ptr_eq(UA_findDataType(&missing[i]), NULL);
+
+    /* A missing numeric identifier inside the standard type range. */
+    for(size_t i = 1; i < UA_TYPES_COUNT; ++i) {
+        UA_UInt32 previous = UA_TYPES[i-1].typeId.identifier.numeric;
+        if(UA_TYPES[i].typeId.identifier.numeric > previous + 1) {
+            UA_NodeId gap = UA_NODEID_NUMERIC(0, previous + 1);
+            ck_assert_ptr_eq(UA_findDataType(&gap), NULL);
+        }
+    }
+
+    /* Unsorted custom arrays and chained arrays still use linear lookup. */
+    UA_DataType custom[2] = {UA_TYPES[UA_TYPES_BOOLEAN], UA_TYPES[UA_TYPES_INT32]};
+    custom[0].typeId = UA_NODEID_STRING(2, "Custom");
+    custom[1].typeId = UA_NODEID_NUMERIC(0, 0);
+    UA_DataTypeArray tail = {NULL, 1, &custom[1], false, false};
+    UA_DataTypeArray head = {&tail, 1, &custom[0], false, false};
+    for(size_t i = 0; i < 2; ++i)
+        ck_assert(UA_findDataTypeWithCustom(&custom[i].typeId, &head) == &custom[i]);
+    ck_assert(UA_findDataTypeWithCustom(&UA_TYPES[0].typeId, &head) == &UA_TYPES[0]);
+    ck_assert_ptr_eq(UA_findDataTypeWithCustom(&missing[1], &head), NULL);
+
+    /* Skipping UA_TYPES must still find custom types of every NodeId kind. */
+    for(size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+        custom[1].typeId = missing[i];
+        ck_assert(UA_findDataTypeWithCustom(&missing[i], &head) == &custom[1]);
+    }
+} END_TEST
+
+START_TEST(UA_type_lookup_speed) {
+    clock_t begin, finish;
+    begin = clock();
+
+    UA_NodeId readRequestId = UA_TYPES[UA_TYPES_READREQUEST].typeId;
+
+    for(size_t i = 0; i < 1000; i++) {
+        const UA_DataType *t = UA_findDataType(&readRequestId);
+        ck_assert(t == &UA_TYPES[UA_TYPES_READREQUEST]);
+    }
+
+    finish = clock();
+    double time_spent = (double)(finish - begin) / CLOCKS_PER_SEC;
+    printf("duration of the type lookup was %f s\n", time_spent);
+} END_TEST
+
 static Suite *testSuite_builtin(void) {
     Suite *s = suite_create("Built-in Data Types 62541-6 Table 1");
 
@@ -1970,6 +2378,11 @@ static Suite *testSuite_builtin(void) {
     tcase_add_test(tc_decode, UA_Variant_decodeWithArrayFlagSetShallSetVTAndAllocateMemoryForArray);
     tcase_add_test(tc_decode, UA_Variant_decodeWithOutDeleteMembersShallFailInCheckMem);
     tcase_add_test(tc_decode, UA_Variant_decodeWithTooSmallSourceShallReturnWithError);
+    tcase_add_test(tc_decode, UA_ExtensionObject_decodeNullEncodingId);
+    tcase_add_test(tc_decode, UA_Variant_decodeNullEncodingId);
+    tcase_add_test(tc_decode, UA_Variant_decodeReservedTypeIds);
+    tcase_add_test(tc_decode, UA_Variant_decodeReservedTypeIdsMalformed);
+    tcase_add_test(tc_decode, UA_Variant_decodeScalarDimensions);
     suite_add_tcase(s, tc_decode);
 
     TCase *tc_encode = tcase_create("encode");
@@ -1987,6 +2400,8 @@ static Suite *testSuite_builtin(void) {
     tcase_add_test(tc_encode, UA_String_encodeShallWorkOnExample);
     tcase_add_test(tc_encode, UA_String_encodeShallWorkOnEmpty);
     tcase_add_test(tc_encode, UA_ExpandedNodeId_encodeShallWorkOnExample);
+    tcase_add_test(tc_encode, UA_ExpandedNodeId_encodeWithUriWritesIndexZero);
+    tcase_add_test(tc_encode, UA_DateTime_encodeClampsToTheValidRange);
     tcase_add_test(tc_encode, UA_DataValue_encodeShallWorkOnExampleWithoutVariant);
     tcase_add_test(tc_encode, UA_DataValue_encodeShallWorkOnExampleWithVariant);
     tcase_add_test(tc_encode, UA_ExtensionObject_encodeDecodeShallWorkOnExtensionObject);
@@ -2015,11 +2430,15 @@ static Suite *testSuite_builtin(void) {
     TCase *tc_copy = tcase_create("copy");
     tcase_add_test(tc_copy, UA_Array_copyByteArrayShallWorkOnExample);
     tcase_add_test(tc_copy, UA_Array_copyUA_StringShallWorkOnExample);
+    tcase_add_test(tc_copy, UA_Array_allocationOverflowShallBeRejected);
+    tcase_add_test(tc_copy, UA_Array_appendSizeOverflowShallBeRejected);
     tcase_add_test(tc_copy, UA_ExtensionObject_copyShallWorkOnExample);
     tcase_add_test(tc_copy, UA_Variant_copyShallWorkOnSingleValueExample);
     tcase_add_test(tc_copy, UA_Variant_copyShallWorkOn1DArrayExample);
     tcase_add_test(tc_copy, UA_Variant_copyShallWorkOn2DArrayExample);
     tcase_add_test(tc_copy, UA_Variant_copyShallWorkOnByteStringIndexRange);
+    tcase_add_test(tc_copy, UA_Variant_setRangeRejectsUnclampedSourceSize);
+    tcase_add_test(tc_copy, UA_Variant_setArrayWithSizeZeroIsEmptyArray);
 
     tcase_add_test(tc_copy, UA_DiagnosticInfo_copyShallWorkOnExample);
     tcase_add_test(tc_copy, UA_ApplicationDescription_copyShallWorkOnExample);
@@ -2031,8 +2450,12 @@ static Suite *testSuite_builtin(void) {
 
     TCase *tc_utils = tcase_create("utils");
     tcase_add_test(tc_utils, UA_StatusCode_utils);
+    tcase_add_test(tc_utils, UA_type_lookup_speed);
+    tcase_add_test(tc_utils, UA_type_lookup_boundaries);
     tcase_add_test(tc_utils, UA_StatusCode_isGoodUncertain);
+#ifdef UA_ENABLE_TYPEDESCRIPTION
     tcase_add_test(tc_utils, UA_findDataTypeByName_test);
+#endif
     tcase_add_test(tc_utils, UA_Variant_isArray_test);
     tcase_add_test(tc_utils, UA_DateTime_toUnixTime_test);
     tcase_add_test(tc_utils, UA_DataType_isNumeric_test);

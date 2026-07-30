@@ -15,6 +15,7 @@
  * implementation shallow-copies logging/eventLoop and requires the
  * caller to not free both source and destination. The integration
  * tests already cover copy indirectly through UA_Client_newWithConfig.
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/client.h>
@@ -31,17 +32,17 @@
 #include <string.h>
 
 static UA_Server *server;
-static UA_Boolean running;
+static UA_atomic(uintptr_t) running;
 static THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
 
 static void setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     UA_Server_run_startup(server);
@@ -49,7 +50,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -111,11 +112,20 @@ START_TEST(ClientConfig_setDefault_populatesBasics) {
     ck_assert(cfg.timeout > 0);
     /* SecureChannel lifetime is set. */
     ck_assert(cfg.secureChannelLifeTime > 0);
+    /* Async service back-pressure defaults to a non-blocking limit. */
+    ck_assert_uint_eq(cfg.maxAsyncServiceCalls, 32);
+    ck_assert_uint_eq(cfg.asyncServiceCallRule, UA_RULEHANDLING_DEFAULT);
+    ck_assert_uint_eq(cfg.certificateEkuRule, UA_RULEHANDLING_DEFAULT);
+    ck_assert_uint_eq(cfg.endpointDescriptionRule, UA_RULEHANDLING_DEFAULT);
     /* Logging is allocated. */
     ck_assert_ptr_ne(cfg.logging, NULL);
     /* EventLoop is allocated. */
     ck_assert_ptr_ne(cfg.eventLoop, NULL);
     ck_assert_uint_eq(cfg.externalEventLoop, false);
+    ck_assert(!cfg.httpAllowUnencrypted);
+    ck_assert_uint_gt(cfg.httpTimeout, 0);
+    ck_assert_uint_gt(cfg.httpMaxMsgSize, 0);
+    ck_assert_uint_eq(cfg.httpMaxDecompressedMsgSize, cfg.httpMaxMsgSize);
     /* ApplicationDescription has a non-empty applicationUri. */
     ck_assert(cfg.clientDescription.applicationUri.length > 0);
 
@@ -128,12 +138,28 @@ START_TEST(ClientConfig_setDefault_preservesCustomValues) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.timeout = 99999;
     cfg.secureChannelLifeTime = 77777;
+    cfg.maxAsyncServiceCalls = 23;
+    cfg.asyncServiceCallRule = UA_RULEHANDLING_ACCEPT;
+    cfg.certificateEkuRule = UA_RULEHANDLING_WARN;
+    cfg.endpointDescriptionRule = UA_RULEHANDLING_ABORT;
+    cfg.httpAllowUnencrypted = true;
+    cfg.httpTimeout = 42;
+    cfg.httpMaxMsgSize = 1234;
+    cfg.httpMaxDecompressedMsgSize = 5678;
 
     UA_StatusCode rv = UA_ClientConfig_setDefault(&cfg);
     ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
 
     ck_assert_uint_eq(cfg.timeout, 99999);
     ck_assert_uint_eq(cfg.secureChannelLifeTime, 77777);
+    ck_assert_uint_eq(cfg.maxAsyncServiceCalls, 23);
+    ck_assert_uint_eq(cfg.asyncServiceCallRule, UA_RULEHANDLING_ACCEPT);
+    ck_assert_uint_eq(cfg.certificateEkuRule, UA_RULEHANDLING_WARN);
+    ck_assert_uint_eq(cfg.endpointDescriptionRule, UA_RULEHANDLING_ABORT);
+    ck_assert(cfg.httpAllowUnencrypted);
+    ck_assert_uint_eq(cfg.httpTimeout, 42);
+    ck_assert_uint_eq(cfg.httpMaxMsgSize, 1234);
+    ck_assert_uint_eq(cfg.httpMaxDecompressedMsgSize, 5678);
 
     UA_ClientConfig_clear(&cfg);
 } END_TEST

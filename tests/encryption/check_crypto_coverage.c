@@ -37,6 +37,10 @@
 #include "certificates.h"
 #include "thread_wrapper.h"
 
+#ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
+#include <mbedtls/version.h>
+#endif
+
 /* memmem is a GNU extension (declared in <string.h> with _GNU_SOURCE on
  * glibc). Provide a portable fallback for MSVC and other non-glibc targets
  * so the PEM-header check below compiles on all platforms supported by the
@@ -80,6 +84,23 @@ static void setup_utils(void) {
 static void teardown_utils(void) {
     UA_Server_delete(utilServer);
 }
+
+#ifdef UA_ENABLE_ENCRYPTION_OPENSSL
+START_TEST(verify_malformed_pem_chain) {
+    UA_ByteString cert;
+    ck_assert_uint_eq(UA_ByteString_allocBuffer(&cert, 128), UA_STATUSCODE_GOOD);
+    memset(cert.data, 'A', cert.length);
+    memcpy(&cert.data[54], "-----BEGIN CERTIFICATE-----", 27);
+    cert.data[81] = 0;
+
+    UA_ServerConfig *config = UA_Server_getConfig(utilServer);
+    UA_StatusCode retval = config->secureChannelPKI.verifyCertificate(
+        &config->secureChannelPKI, &cert);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADCERTIFICATEINVALID);
+    UA_ByteString_clear(&cert);
+}
+END_TEST
+#endif
 
 START_TEST(verify_application_uri_match) {
     UA_ByteString cert;
@@ -196,6 +217,74 @@ START_TEST(check_key_pair_mismatch) {
     key.data = KEY_DER_DATA;
     UA_StatusCode retval = UA_CertificateUtils_checkKeyPair(&cert, &key);
     ck_assert(retval != UA_STATUSCODE_GOOD);
+}
+END_TEST
+
+START_TEST(check_private_key_valid) {
+    UA_ByteString key = {KEY_DER_LENGTH, KEY_DER_DATA};
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&key), UA_STATUSCODE_GOOD);
+}
+END_TEST
+
+/* The last byte of KEY_DER_DATA belongs to qInv, a private component of the
+ * RSA key. Its public key still matches CERT_DER_DATA. OpenSSL and mbedTLS 3
+ * still decode the key. Then only the check of the private key finds the
+ * change. mbedTLS 4 checks the private components when it decodes the key. */
+START_TEST(check_private_key_changed_component) {
+    UA_ByteString cert = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_ByteString original = {KEY_DER_LENGTH, KEY_DER_DATA};
+    UA_ByteString key;
+    ck_assert_uint_eq(UA_ByteString_copy(&original, &key), UA_STATUSCODE_GOOD);
+    key.data[key.length - 1] ^= 0xff;
+#if defined(UA_ENABLE_ENCRYPTION_MBEDTLS) && MBEDTLS_VERSION_NUMBER >= 0x04000000
+    ck_assert_uint_eq(UA_CertificateUtils_checkKeyPair(&cert, &key),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+#else
+    ck_assert_uint_eq(UA_CertificateUtils_checkKeyPair(&cert, &key), UA_STATUSCODE_GOOD);
+#endif
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&key),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    UA_ByteString_clear(&key);
+}
+END_TEST
+
+/* KEY_P256_DER_DATA is a SEC1 key that ends with the y coordinate of its
+ * public point Q = d*G. The y coordinate is replaced with p - y. The point
+ * -Q = (x, p - y) is on the curve, so the key still decodes. But -Q is not
+ * d*G. */
+START_TEST(check_private_key_ecc_wrong_public_point) {
+    static const UA_Byte p[32] = {
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    UA_ByteString original = {KEY_P256_DER_LENGTH, KEY_P256_DER_DATA};
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&original),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString key;
+    ck_assert_uint_eq(UA_ByteString_copy(&original, &key), UA_STATUSCODE_GOOD);
+    UA_Byte *y = &key.data[key.length - sizeof(p)];
+    unsigned borrow = 0;
+    for(size_t i = sizeof(p); i > 0; i--) {
+        unsigned diff = (unsigned)p[i - 1] - y[i - 1] - borrow;
+        y[i - 1] = (UA_Byte)diff;
+        borrow = (diff >> 8) & 1;
+    }
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&key),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    UA_ByteString_clear(&key);
+}
+END_TEST
+
+/* A certificate is not a private key. An encrypted private key cannot be
+ * decoded without its password. */
+START_TEST(check_private_key_not_decodable) {
+    UA_ByteString cert = {CERT_DER_LENGTH, CERT_DER_DATA};
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&cert),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    UA_ByteString encrypted = {KEY_PEM_PASSWORD_3DES_LENGTH, KEY_PEM_PASSWORD_3DES_DATA};
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&encrypted),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
 }
 END_TEST
 
@@ -317,6 +406,47 @@ START_TEST(check_ca_intermediate) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
+START_TEST(certificate_utils_reject_invalid_arguments) {
+    UA_ByteString invalid = {1, NULL};
+    UA_ByteString malformed = UA_BYTESTRING("not-a-certificate");
+    UA_ByteString cert = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_String uri = UA_STRING("urn:test");
+    UA_DateTime expiry = 0;
+    UA_String output = UA_STRING_NULL;
+    size_t keySize = 0;
+
+    ck_assert_uint_eq(
+        UA_CertificateUtils_verifyApplicationUri(&invalid, &uri),
+        UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_getExpirationDate(NULL, &expiry),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_getExpirationDate(&cert, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_getSubjectName(&invalid, &output),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_getThumbprint(&cert, &output),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_getKeySize(&cert, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_comparePublicKeys(&malformed, &cert),
+                      UA_STATUSCODE_BADCERTIFICATEINVALID);
+    ck_assert_uint_eq(UA_CertificateUtils_checkKeyPair(&cert, &invalid),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_checkCA(&invalid),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+
+    UA_ByteString invalidPassword = {1, NULL};
+    UA_ByteString decrypted = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(
+        UA_CertificateUtils_decryptPrivateKey(cert, invalidPassword, &decrypted),
+        UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_CertificateUtils_getCertCommonName(&invalid, &output),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+}
+END_TEST
+#endif
+
 /* ===== Suite 2: SecurityPolicy None ===== */
 
 START_TEST(policy_none_update_certificate) {
@@ -437,7 +567,7 @@ START_TEST(policy_none_channel_context) {
     /* generateKey */
     UA_ByteString out;
     UA_ByteString_allocBuffer(&out, 32);
-    retval = sp.generateKey(&sp, ctx, &key, &key, &out);
+    retval = sp.generateKey(&sp, ctx, UA_KEYDERIVATION_LOCAL, &key, &key, NULL, &out);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_ByteString_clear(&out);
 
@@ -477,11 +607,9 @@ START_TEST(accept_all_verify) {
     cg.logging = UA_Log_Stdout;
     UA_CertificateGroup_AcceptAll(&cg);
 
-    UA_ByteString cert;
-    cert.length = CERT_DER_LENGTH;
-    cert.data = CERT_DER_DATA;
-    UA_StatusCode retval = cg.verifyCertificate(&cg, &cert);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    /* The server and the client accept all certificates without
+     * verifyCertificate */
+    ck_assert(cg.verifyCertificate == NULL);
 
     /* All other function pointers should be NULL */
     ck_assert(cg.getTrustList == NULL);
@@ -505,12 +633,7 @@ START_TEST(accept_all_reinit) {
 
     /* Call again — should clear and re-init */
     UA_CertificateGroup_AcceptAll(&cg);
-
-    UA_ByteString cert;
-    cert.length = CERT_DER_LENGTH;
-    cert.data = CERT_DER_DATA;
-    UA_StatusCode retval = cg.verifyCertificate(&cg, &cert);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(cg.verifyCertificate == NULL);
 
     cg.clear(&cg);
 }
@@ -566,10 +689,11 @@ START_TEST(certificate_generation_ip_san) {
     UA_String subject[3] = {UA_STRING_STATIC("C=DE"),
                             UA_STRING_STATIC("O=TestOrganization"),
                             UA_STRING_STATIC("CN=TestServer@localhost")};
+    UA_Byte ipSanData[] = {'I', 'P', ':', '1', '2', '7', '.', '0', '.', '0', '.', '1'};
     UA_String subjectAltName[3] = {
         UA_STRING_STATIC("DNS:localhost"),
         UA_STRING_STATIC("URI:urn:test.application"),
-        UA_STRING_STATIC("IP:127.0.0.1")
+        {sizeof(ipSanData), ipSanData}
     };
     UA_KeyValueMap *kvm = UA_KeyValueMap_new();
     UA_UInt16 expiresIn = 14;
@@ -806,17 +930,17 @@ END_TEST
 /* ===== Suite 6: SecurityPolicy Update Certificate via Server ===== */
 
 static UA_Server *policyServer;
-static UA_Boolean policyRunning;
+static UA_atomic(uintptr_t) policyRunning;
 THREAD_HANDLE policy_server_thread;
 
 THREAD_CALLBACK(policyServerloop) {
-    while(policyRunning)
+    while(UA_atomic_load(&policyRunning))
         UA_Server_run_iterate(policyServer, true);
     return 0;
 }
 
 static void setup_policy(void) {
-    policyRunning = true;
+    UA_atomic_store(&policyRunning, true);
 
     UA_ByteString certificate;
     certificate.length = CERT_DER_LENGTH;
@@ -837,14 +961,14 @@ static void setup_policy(void) {
 
     UA_String_clear(&config->applicationDescription.applicationUri);
     config->applicationDescription.applicationUri =
-        UA_STRING_ALLOC("urn:unconfigured:application");
+        UA_STRING_ALLOC("urn:open62541.unconfigured.application");
 
     UA_Server_run_startup(policyServer);
     THREAD_CREATE(policy_server_thread, policyServerloop);
 }
 
 static void teardown_policy(void) {
-    policyRunning = false;
+    UA_atomic_store(&policyRunning, false);
     THREAD_JOIN(policy_server_thread);
     UA_Server_run_shutdown(policyServer);
     UA_Server_delete(policyServer);
@@ -981,6 +1105,9 @@ static Suite *testSuite_crypto_coverage(void) {
     TCase *tc_utils = tcase_create("CertificateUtils");
     tcase_add_checked_fixture(tc_utils, setup_utils, teardown_utils);
 #ifdef UA_ENABLE_ENCRYPTION
+#ifdef UA_ENABLE_ENCRYPTION_OPENSSL
+    tcase_add_test(tc_utils, verify_malformed_pem_chain);
+#endif
     tcase_add_test(tc_utils, verify_application_uri_match);
     tcase_add_test(tc_utils, verify_application_uri_mismatch);
     tcase_add_test(tc_utils, get_expiration_date);
@@ -991,6 +1118,10 @@ static Suite *testSuite_crypto_coverage(void) {
     tcase_add_test(tc_utils, compare_public_keys_different);
     tcase_add_test(tc_utils, check_key_pair_valid);
     tcase_add_test(tc_utils, check_key_pair_mismatch);
+    tcase_add_test(tc_utils, check_private_key_valid);
+    tcase_add_test(tc_utils, check_private_key_changed_component);
+    tcase_add_test(tc_utils, check_private_key_ecc_wrong_public_point);
+    tcase_add_test(tc_utils, check_private_key_not_decodable);
     tcase_add_test(tc_utils, check_ca_true);
     tcase_add_test(tc_utils, check_ca_false);
     tcase_add_test(tc_utils, decrypt_private_key_no_password);
@@ -1001,6 +1132,9 @@ static Suite *testSuite_crypto_coverage(void) {
     tcase_add_test(tc_utils, check_key_pair_pem);
     tcase_add_test(tc_utils, verify_application_uri_pem);
     tcase_add_test(tc_utils, check_ca_intermediate);
+#ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
+    tcase_add_test(tc_utils, certificate_utils_reject_invalid_arguments);
+#endif
 #endif
     suite_add_tcase(s, tc_utils);
 

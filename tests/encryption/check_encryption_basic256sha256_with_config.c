@@ -1,7 +1,10 @@
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
+#include <open62541/plugin/certificategroup_default.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
+
+#include <stdlib.h>
 
 #include "certificates.h"
 #include "check.h"
@@ -9,7 +12,7 @@
 #include "test_helpers.h"
 
 UA_Server *server;
-UA_Boolean running;
+UA_atomic(uintptr_t) running;
 THREAD_HANDLE server_thread;
 
 const size_t trustListSize = 0;
@@ -35,7 +38,7 @@ static void initialize_server_config(UA_ServerConfig *config) {
 
     UA_String_clear(&config->applicationDescription.applicationUri);
     config->applicationDescription.applicationUri =
-        UA_STRING_ALLOC("urn:unconfigured:application");
+        UA_STRING_ALLOC("urn:open62541.unconfigured.application");
 }
 
 static UA_Server *create_server(void) {
@@ -56,7 +59,7 @@ static UA_Server *create_server(void) {
 }
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
@@ -65,13 +68,13 @@ static void setup(void) {
     server = create_server();
     ck_assert(server != NULL);
 
-    running = true;
+    UA_atomic_store(&running, true);
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -88,6 +91,11 @@ START_TEST(encryption_connect) {
     UA_ClientConfig_setDefaultEncryption(config, certificate, privateKey,
                                          trustList, trustListSize,
                                          revocationList, revocationListSize);
+
+    /* This test is about the config being copied into the server (see
+     * create_server() above), not about trust-list enforcement -- use
+     * AcceptAll explicitly instead of relying on an empty trust list. */
+    UA_CertificateGroup_AcceptAll(&config->certificateVerification);
 
     UA_String_clear(&config->clientDescription.applicationUri);
     config->clientDescription.applicationUri =

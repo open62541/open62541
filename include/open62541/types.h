@@ -13,6 +13,7 @@
  *    Copyright 2017 (c) Thomas Stalder, Blue Time Concept SA
  *    Copyright 2023 (c) Fraunhofer IOSB (Author: Andreas Ebner)
  *    Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_TYPES_H_
@@ -200,11 +201,14 @@ UA_EXPORT UA_Boolean UA_StatusCode_equalTop(UA_StatusCode s1, UA_StatusCode s2);
 /**
  * String
  * ^^^^^^
- * A sequence of Unicode characters. Strings are just an array of UA_Byte. */
+ * A sequence of Unicode characters. Strings are just an array of UA_Byte. The
+ * data might not be null-terminated, but can be. Owned strings can have an
+ * allocated buffer even when .length == 0 and must be cleared when they go out
+ * of scope, regardless of their length. */
 
-typedef struct {
+typedef struct UA_String {
     size_t length; /* The length of the string */
-    UA_Byte *data; /* The content (not null-terminated) */
+    UA_Byte *data; /* The content (not necessarily null-terminated) */
 } UA_String;
 
 UA_EXPORT extern const UA_String UA_STRING_NULL;
@@ -287,7 +291,8 @@ typedef int64_t UA_DateTime;
 /* The current time in UTC time */
 UA_DateTime UA_EXPORT UA_DateTime_now(void);
 
-/* Offset between local time and UTC time */
+/* Offset between local time and UTC time. On POSIX, building with
+ * UA_ARCH_LOCAL_TIME_IS_UTC enabled returns zero without timezone conversion. */
 UA_Int64 UA_EXPORT UA_DateTime_localTimeUtcOffset(void);
 
 /* CPU clock invariant to system time changes. Use only to measure durations,
@@ -338,7 +343,7 @@ UA_DateTime_fromUnixTime(UA_Int64 unixDate);
  * Guid
  * ^^^^
  * A 16 byte value that can be used as a globally unique identifier. */
-typedef struct {
+typedef struct UA_Guid {
     UA_UInt32 data1;
     UA_UInt16 data2;
     UA_UInt16 data3;
@@ -420,7 +425,7 @@ enum UA_NodeIdType {
     UA_NODEIDTYPE_BYTESTRING = 5
 };
 
-typedef struct {
+typedef struct UA_NodeId {
     UA_UInt16 namespaceIndex;
     enum UA_NodeIdType identifierType;
     union {
@@ -523,7 +528,7 @@ UA_UInt32 UA_EXPORT UA_NodeId_hash(const UA_NodeId *n);
  * ^^^^^^^^^^^^^^
  * A NodeId that allows the namespace URI to be specified instead of an index. */
 
-typedef struct {
+typedef struct UA_ExpandedNodeId {
     UA_NodeId nodeId;
     UA_String namespaceUri;
     UA_UInt32 serverIndex;
@@ -619,7 +624,7 @@ UA_ExpandedNodeId_hash(const UA_ExpandedNodeId *n);
  * ^^^^^^^^^^^^^
  * A name qualified by a namespace. */
 
-typedef struct {
+typedef struct UA_QualifiedName {
     UA_UInt16 namespaceIndex;
     UA_String name;
 } UA_QualifiedName;
@@ -676,7 +681,7 @@ UA_QualifiedName_parseEx(UA_QualifiedName *qn, const UA_String str,
  * ^^^^^^^^^^^^^
  * Human readable text with an optional locale identifier. */
 
-typedef struct {
+typedef struct UA_LocalizedText {
     UA_String locale;
     UA_String text;
 } UA_LocalizedText;
@@ -698,12 +703,12 @@ UA_LOCALIZEDTEXT_ALLOC(const char *locale, const char *text);
  * index and the comma separates dimensions. A single value indicates a range
  * with a single element (min==max). */
 
-typedef struct {
+typedef struct UA_NumericRangeDimension {
     UA_UInt32 min;
     UA_UInt32 max;
 } UA_NumericRangeDimension;
 
-typedef struct  {
+typedef struct UA_NumericRange {
     size_t dimensionsSize;
     UA_NumericRangeDimension *dimensions;
 } UA_NumericRange;
@@ -761,7 +766,7 @@ typedef enum {
                               * The array dimensions also borrowed. */
 } UA_VariantStorageType;
 
-typedef struct {
+typedef struct UA_Variant {
     const UA_DataType *type;      /* The data type description */
     UA_VariantStorageType storageType;
     size_t arrayLength;           /* The number of elements in the data array */
@@ -801,7 +806,9 @@ UA_StatusCode UA_EXPORT
 UA_Variant_setScalarCopy(UA_Variant *v, const void *p, const UA_DataType *type);
 
 /* Set the variant to an existing array value. The array is cleared together
- * with the variant. */
+ * with the variant. With arraySize zero, the variant is an empty array (with
+ * UA_EMPTY_ARRAY_SENTINEL as data) and the array is not taken over. A NULL
+ * array with arraySize zero is a null array. */
 void UA_EXPORT
 UA_Variant_setArray(UA_Variant *v, void *array, size_t arraySize,
                     const UA_DataType *type);
@@ -845,12 +852,14 @@ typedef enum {
     UA_EXTENSIONOBJECT_ENCODED_BYTESTRING = 1,
     UA_EXTENSIONOBJECT_ENCODED_XML        = 2,
     UA_EXTENSIONOBJECT_DECODED            = 3,
-    UA_EXTENSIONOBJECT_DECODED_NODELETE   = 4 /* Don't delete the content
-                                                 together with the
-                                                 ExtensionObject */
+    UA_EXTENSIONOBJECT_DECODED_NODELETE   = 4, /* Don't delete the content
+                                                  together with the
+                                                  ExtensionObject */
+    UA_EXTENSIONOBJECT_ENCODED_JSON       = 5  /* Internal JSON representation
+                                                 for an unknown datatype */
 } UA_ExtensionObjectEncoding;
 
-typedef struct {
+typedef struct UA_ExtensionObject {
     UA_ExtensionObjectEncoding encoding;
     union {
         struct {
@@ -896,7 +905,7 @@ UA_ExtensionObject_hasDecodedType(const UA_ExtensionObject *eo,
  * ^^^^^^^^^
  * A data value with an associated status code and timestamps. */
 
-typedef struct {
+typedef struct UA_DataValue {
     UA_Variant    value;
     UA_DateTime   sourceTimestamp;
     UA_DateTime   serverTimestamp;
@@ -971,9 +980,10 @@ typedef struct UA_DiagnosticInfo {
  * type operations as static inline functions. */
 
 /* UA_DataTypeMember describes the fields of structures/unions/etc. In addition
- * it is used to describe the possible values of enums. For enums, the
- * memberType value is cast to an integer to represent the enum value. */
-typedef struct {
+ * it can describe the possible values of enums. Enum members are optional; if
+ * present, the memberType value is cast to an integer to represent the enum
+ * value. */
+typedef struct UA_DataTypeMember {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     const char *memberName;       /* Human-readable member name */
 #endif
@@ -1027,6 +1037,8 @@ typedef enum {
     UA_DATATYPEKIND_BITFIELDCLUSTER = 30 /* bitfields + padding */
 } UA_DataTypeKind;
 
+#define UA_DATATYPE_MEMBERS_MAX 511
+
 struct UA_DataType {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     const char *typeName;
@@ -1035,13 +1047,13 @@ struct UA_DataType {
     UA_NodeId binaryEncodingId; /* NodeId of datatype when encoded as binary */
     UA_NodeId xmlEncodingId;    /* NodeId of datatype when encoded as XML */
     UA_UInt32 memSize     : 16; /* Size of the struct in memory */
-    UA_UInt32 typeKind    : 6;  /* Dispatch index for the handling routines */
+    UA_UInt32 typeKind    : 5;  /* Dispatch index for the handling routines */
     UA_UInt32 pointerFree : 1;  /* The type (and its members) contains no
                                  * pointers that need to be freed */
     UA_UInt32 overlayable : 1;  /* The type has the identical memory layout
                                  * in memory and on the binary stream. */
-    UA_UInt32 membersSize : 8;  /* How many members does the type have? */
-    UA_DataTypeMember *members;
+    UA_UInt32 membersSize : 9;  /* How many members does the type have? */
+    const UA_DataTypeMember *members;
 };
 
 /* Clean up type definition with heap-allocated data */
@@ -1056,10 +1068,13 @@ UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2);
 typedef struct UA_DataTypeArray {
     struct UA_DataTypeArray *next;
     size_t typesSize;
-    UA_DataType *types;
-    UA_Boolean cleanup; /* Free the array structure and its content when the
-                         * client or server configuration containing it is
-                         * cleaned up */
+    const UA_DataType *types;
+    UA_Boolean cleanup;  /* Free this entry when its client/server configuration
+                          * is cleaned up. Also clear and free the datatypes
+                          * unless borrowed is true. */
+    UA_Boolean borrowed; /* The datatypes and their referenced data are borrowed:
+                          * leave them untouched during cleanup. They must remain
+                          * valid for the lifetime of the configuration. */
 } UA_DataTypeArray;
 
 /* Returns the offset and type of a structure member. The return value is false
@@ -1227,7 +1242,7 @@ UA_NamespaceMapping_delete(UA_NamespaceMapping *nm);
  * Encoding and decoding routines for the binary format. For the binary decoding
  * additional data types can be forwarded. */
 
-typedef struct {
+typedef struct UA_EncodeBinaryOptions {
     /* Mapping of namespace indices in NodeIds and of NamespaceUris in
      * ExpandedNodeIds. */
     UA_NamespaceMapping *namespaceMapping;
@@ -1250,7 +1265,7 @@ UA_encodeBinary(const void *p, const UA_DataType *type,
 /* The structure with the decoding options may be extended in the future.
  * Zero-out the entire structure initially to ensure code-compatibility when
  * more fields are added in a later release. */
-typedef struct {
+typedef struct UA_DecodeBinaryOptions {
     /* Begin of a linked list with custom datatype definitions */
     const UA_DataTypeArray *customTypes;
 
@@ -1279,41 +1294,43 @@ UA_decodeBinary(const UA_ByteString *inBuf,
  * JSON En/Decoding
  * ----------------
  *
- * The JSON decoding can parse the official encoding from the OPC UA
- * specification. It further allows the following extensions:
+ * The JSON encoding follows OPC UA 1.05 and represents NodeIds and
+ * ExpandedNodeIds with their standard string syntax (for example
+ * ``"ns=1;i=42"``). The decoder accepts Compact and Verbose values without an
+ * a priori mode setting. The encoding is detected independently for nested
+ * values, so mixed input is supported. The decoder further allows the
+ * following extensions:
  *
  * - The strict JSON format is relaxed to also allow the JSON5 extensions
  *   (https://json5.org/). This allows for more human-readable encoding and adds
  *   convenience features such as trailing commas in arrays and comments within
  *   JSON documents.
  * - Int64/UInt64 don't necessarily have to be wrapped into a string.
- * - NodeIds and ExpandedNodeIds can be given in the string encoding (e.g.
- *   "ns=1;i=42", see `UA_NodeId_parse`). The standard encoding is to express
- *   NodeIds as JSON objects.
- *
  * These extensions are not intended to be used for the OPC UA protocol on the
  * network. They were rather added to allow more convenient configuration file
  * formats that also include data in the OPC UA type system. */
 
 #ifdef UA_ENABLE_JSON_ENCODING
 
-typedef struct {
+typedef struct UA_EncodeJsonOptions {
     /* Mapping of namespace indices in NodeIds and of NamespaceUris in
      * ExpandedNodeIds. */
     UA_NamespaceMapping *namespaceMapping;
 
     const UA_String *serverUris;
     size_t serverUrisSize;
-    UA_Boolean useReversible;
 
     UA_Boolean prettyPrint;   /* Add newlines and spaces for legibility */
 
-    /* Enabling the following options leads to non-standard compatible JSON5
+    /* Enabling unquotedKeys leads to non-standard compatible JSON5
      * encoding! Use it for pretty-printing, but not for sending messages over
      * the network. (Our own decoding can still parse it.) */
 
     UA_Boolean unquotedKeys;  /* Don't print quotes around object element keys */
-    UA_Boolean stringNodeIds; /* String encoding for NodeIds, like "ns=1;i=42" */
+
+    /* Use the OPC UA CompactEncoding. The zero-initialized default is the
+     * VerboseEncoding. */
+    UA_Boolean useCompactEncoding;
 } UA_EncodeJsonOptions;
 
 /* Returns the number of bytes the value src takes in JSON encoding. Returns
@@ -1333,7 +1350,7 @@ UA_encodeJson(const void *src, const UA_DataType *type, UA_ByteString *outBuf,
 /* The structure with the decoding options may be extended in the future.
  * Zero-out the entire structure initially to ensure code-compatibility when
  * more fields are added in a later release. */
-typedef struct {
+typedef struct UA_DecodeJsonOptions {
     /* Mapping of namespace indices in NodeIds and of NamespaceUris in
      * ExpandedNodeIds. */
     UA_NamespaceMapping *namespaceMapping;
@@ -1375,7 +1392,7 @@ UA_decodeJson(const UA_ByteString *src, void *dst, const UA_DataType *type,
 /* The structure with the encoding options may be extended in the future.
  * Zero-out the entire structure initially to ensure code-compatibility when
  * more fields are added in a later release. */
-typedef struct {
+typedef struct UA_EncodeXmlOptions {
     UA_NamespaceMapping *namespaceMapping;
     const UA_String *serverUris;
     size_t serverUrisSize;
@@ -1398,7 +1415,7 @@ UA_encodeXml(const void *src, const UA_DataType *type, UA_ByteString *outBuf,
 /* The structure with the decoding options may be extended in the future.
  * Zero-out the entire structure initially to ensure code-compatibility when
  * more fields are added in a later release. */
-typedef struct {
+typedef struct UA_DecodeXmlOptions {
     UA_Boolean unwrapped; /* The value xxx is not wrapped in an XML element - as
                            * in <Type>xxx</Type> */
 

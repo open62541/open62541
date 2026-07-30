@@ -15,7 +15,6 @@
 
 #include "ua_server_internal.h"
 
-#ifdef UA_ENABLE_DISCOVERY
 
 /***************/
 /* FindServers */
@@ -84,7 +83,6 @@ setApplicationDescriptionFromRegisteredServer(size_t localeIdsSize,
     return retval;
 }
 
-#endif /* UA_ENABLE_DISCOVERY */
 
 static UA_StatusCode
 process_FindServers(UA_Server *server, UA_Session *session, UA_String endpointUrl,
@@ -112,21 +110,8 @@ process_FindServers(UA_Server *server, UA_Session *session, UA_String endpointUr
     }
 
     /* Direct access to the out-variables */
-    size_t serversSize;
     UA_ApplicationDescription *servers;
 
-#ifndef UA_ENABLE_DISCOVERY
-    if(!foundSelf)
-        return UA_STATUSCODE_GOOD;
-    res = UA_Array_copy(&sc->applicationDescription, 1, (void**)outServers,
-                        &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    *outServersSize = 1;
-
-    serversSize = 1;
-    servers = *outServers;
-#else
     /* Allocate enough memory, including memory for the "self" response */
     size_t maxResults = server->registeredServersSize + 1;
     *outServers = (UA_ApplicationDescription*)
@@ -150,6 +135,8 @@ process_FindServers(UA_Server *server, UA_Session *session, UA_String endpointUr
 
     /* Copy registered ApplicationDescriptions into the response */
     LIST_FOREACH(current, &server->registeredServers, pointers) {
+        if(!sc->registeredServersEnabled)
+            break;
         UA_Boolean usable = (serverUrisSize == 0);
         if(!usable) {
             /* If client only requested a specific set of servers */
@@ -184,32 +171,29 @@ process_FindServers(UA_Server *server, UA_Session *session, UA_String endpointUr
     }
 
     *outServersSize = pos;
-    serversSize = pos;
-#endif /* UA_ENABLE_DISCOVERY */
 
-    /* Mirror back the expected EndpointUrl */
-    if(endpointUrl.length > 0) {
-        for(size_t i = 0; i < serversSize; i++) {
-            UA_ApplicationDescription *ad = &servers[i];
-            UA_Array_delete(ad->discoveryUrls, ad->discoveryUrlsSize,
+    /* Mirror back the expected EndpointUrl for the local server only.
+     * Registered servers retain the DiscoveryUrls they registered with. */
+    if(endpointUrl.length > 0 && foundSelf) {
+        UA_ApplicationDescription *ad = &servers[0];
+        UA_Array_delete(ad->discoveryUrls, ad->discoveryUrlsSize,
+                        &UA_TYPES[UA_TYPES_STRING]);
+        ad->discoveryUrls = NULL;
+        ad->discoveryUrlsSize = 0;
+        res = UA_Array_copy(&endpointUrl, 1, (void**)&ad->discoveryUrls,
                             &UA_TYPES[UA_TYPES_STRING]);
-            ad->discoveryUrls = NULL;
-            ad->discoveryUrlsSize = 0;
-            res = UA_Array_copy(&endpointUrl, 1, (void**)&ad->discoveryUrls,
-                                &UA_TYPES[UA_TYPES_STRING]);
-            if(res != UA_STATUSCODE_GOOD)
-                break;
+        if(res == UA_STATUSCODE_GOOD)
             ad->discoveryUrlsSize = 1;
-        }
     }
 
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_Boolean
 Service_FindServers(UA_Server *server, UA_Session *session,
-                    const UA_FindServersRequest *request,
-                    UA_FindServersResponse *response) {
+                    const void *request_, void *response_) {
+    const UA_FindServersRequest *request = (const UA_FindServersRequest*)request_;
+    UA_FindServersResponse *response = (UA_FindServersResponse*)response_;
     response->responseHeader.serviceResult =
         process_FindServers(server, session, request->endpointUrl,
                             request->localeIdsSize, request->localeIds,
@@ -238,18 +222,18 @@ UA_Server_findServers(UA_Server *server, UA_String endpointUrl,
 /* FindServersOnNetwork */
 /************************/
 
-#if defined(UA_ENABLE_DISCOVERY)
 
 static void
 notifyServerOnNetwork(UA_Server *server,
                       const UA_ServerOnNetwork *son,
-                      const UA_KeyValueMap params,
+                      const UA_KeyValueMap params, UA_Boolean announce,
                       UA_Boolean added, UA_Boolean updated,
                       UA_Boolean removed) {
-    UA_STATIC_THREAD_LOCAL UA_KeyValuePair kvp[6] = {
+    UA_STATIC_THREAD_LOCAL UA_KeyValuePair kvp[7] = {
         {{0, UA_STRING_STATIC("server-on-network")}, {0}},
         {{0, UA_STRING_STATIC("remote-address")}, {0}},
         {{0, UA_STRING_STATIC("ttl")}, {0}},
+        {{0, UA_STRING_STATIC("announce")}, {0}},
         {{0, UA_STRING_STATIC("server-added")}, {0}},
         {{0, UA_STRING_STATIC("server-updated")}, {0}},
         {{0, UA_STRING_STATIC("server-removed")}, {0}},
@@ -275,10 +259,11 @@ notifyServerOnNetwork(UA_Server *server,
                          &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
     UA_Variant_setScalar(&kvp[1].value, &remote, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setScalar(&kvp[2].value, &ttl, &UA_TYPES[UA_TYPES_UINT32]);
-    UA_Variant_setScalar(&kvp[3].value, &added, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    UA_Variant_setScalar(&kvp[4].value, &updated, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    UA_Variant_setScalar(&kvp[5].value, &removed, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    UA_KeyValueMap kvm = {6, kvp};
+    UA_Variant_setScalar(&kvp[3].value, &announce, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&kvp[4].value, &added, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&kvp[5].value, &updated, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&kvp[6].value, &removed, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_KeyValueMap kvm = {7, kvp};
 
     notifyApplication(server,
                       UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK,
@@ -365,16 +350,16 @@ process_FindServersOnNetwork(UA_Server *server, UA_Session *session,
     if(recordCount == 0)
         return UA_STATUSCODE_GOOD;
 
-    /* Iterate over all candidate records, apply the capability filter first
-     * and only then enforce the response size limit. */
-    UA_UInt32 filteredCount = 0;
-    UA_STACKARRAY(UA_ServerOnNetwork*, filtered, recordCount);
+    /* Count matching records first. This avoids a temporary stack array sized
+     * from the unbounded discovery cache. The service mutex keeps the array
+     * stable between this pass and the copy pass below. */
+    size_t filteredCount = 0;
     for(size_t i = 0; i < recordCount; i++) {
         UA_ServerOnNetwork *son = &server->serversOnNetwork[i + recordOffset];
         if(!entryMatchesCapabilityFilter(serverCapabilityFilterSize,
                                          serverCapabilityFilter, son))
             continue;
-        filtered[filteredCount++] = son;
+        filteredCount++;
         if(maxRecordsToReturn > 0 && filteredCount >= maxRecordsToReturn)
             break;
     }
@@ -390,10 +375,17 @@ process_FindServersOnNetwork(UA_Server *server, UA_Session *session,
         return UA_STATUSCODE_BADOUTOFMEMORY;
     *outServersSize = filteredCount;
 
-    /* Copy the server entries */
+    /* Copy the matching entries in their original order */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < filteredCount; i++) {
-        res |= UA_ServerOnNetwork_copy(filtered[i], &(*outServers)[i]);
+    size_t pos = 0;
+    for(size_t i = 0; i < recordCount && pos < filteredCount; i++) {
+        UA_ServerOnNetwork *son = &server->serversOnNetwork[i + recordOffset];
+        if(!entryMatchesCapabilityFilter(serverCapabilityFilterSize,
+                                         serverCapabilityFilter, son))
+            continue;
+        res = UA_ServerOnNetwork_copy(son, &(*outServers)[pos++]);
+        if(res != UA_STATUSCODE_GOOD)
+            break;
     }
 
     /* Clean up the array if copying failed */
@@ -409,8 +401,9 @@ process_FindServersOnNetwork(UA_Server *server, UA_Session *session,
 
 UA_Boolean
 Service_FindServersOnNetwork(UA_Server *server, UA_Session *session,
-                             const UA_FindServersOnNetworkRequest *request,
-                             UA_FindServersOnNetworkResponse *response) {
+                             const void *request_, void *response_) {
+    const UA_FindServersOnNetworkRequest *request = (const UA_FindServersOnNetworkRequest*)request_;
+    UA_FindServersOnNetworkResponse *response = (UA_FindServersOnNetworkResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
     response->responseHeader.serviceResult =
         process_FindServersOnNetwork(server, session,
@@ -456,17 +449,16 @@ findServerOnNetworkIndex(UA_Server *server,
     return NULL;
 }
 
-UA_StatusCode
-UA_Server_registerServerOnNetwork(UA_Server *server,
-                                  const UA_ServerOnNetwork *newSon,
-                                  const UA_KeyValueMap params) {
+static UA_StatusCode
+addServerOnNetwork(UA_Server *server, const UA_ServerOnNetwork *newSon,
+                   const UA_KeyValueMap params, UA_Boolean announce) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
     if(!newSon)
         return UA_STATUSCODE_BADINTERNALERROR;
 
     if(!server->config.serversOnNetworkEnabled)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
-
-    lockServer(server);
 
     /* Search a matching entry */
     UA_StatusCode res;
@@ -478,22 +470,19 @@ UA_Server_registerServerOnNetwork(UA_Server *server,
         /* Make a copy */
         UA_ServerOnNetwork tmp;
         res = UA_ServerOnNetwork_copy(newSon, &tmp);
-        if(res != UA_STATUSCODE_GOOD) {
-            unlockServer(server);
+        if(res != UA_STATUSCODE_GOOD)
             return res;
-        }
 
         /* Replace the previous entry */
         UA_ServerOnNetwork_clear(son);
         *son = tmp;
 
         /* Notify the application about an updated entry */
-        notifyServerOnNetwork(server, son, params, false, true, false);
+        notifyServerOnNetwork(server, son, params, announce, false, true, false);
 
         /* All new RecordIds in increasing order */
         resetDiscoveryResetIds(server);
 
-        unlockServer(server);
         return UA_STATUSCODE_GOOD;
     }
 
@@ -501,26 +490,22 @@ UA_Server_registerServerOnNetwork(UA_Server *server,
     res = UA_Array_appendCopy((void**)&server->serversOnNetwork,
                               &server->serversOnNetworkSize, newSon,
                               &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(res != UA_STATUSCODE_GOOD)
         return res;
-    }
 
     /* Increase the record id counter and use it */
     son = &server->serversOnNetwork[server->serversOnNetworkSize-1];
     son->recordId = ++server->serversOnNetworkRecordCounter;
 
     /* Notify the application about an added entry */
-    notifyServerOnNetwork(server, son, params, true, false, false);
+    notifyServerOnNetwork(server, son, params, announce, true, false, false);
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
-UA_StatusCode
-UA_Server_deregisterServerOnNetwork(UA_Server *server,
-                                    const UA_String serverName) {
-    lockServer(server);
+static UA_StatusCode
+removeServerOnNetwork(UA_Server *server, const UA_String serverName) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(!server->config.serversOnNetworkEnabled)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
@@ -533,7 +518,7 @@ UA_Server_deregisterServerOnNetwork(UA_Server *server,
 
         /* Notify the application about removed entry */
         notifyServerOnNetwork(server, son, UA_KEYVALUEMAP_NULL,
-                              false, false, true);
+                              false, false, false, true);
 
         /* Move the last entry in the current position */
         UA_ServerOnNetwork_clear(son);
@@ -554,18 +539,79 @@ UA_Server_deregisterServerOnNetwork(UA_Server *server,
         break;
     }
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
-#endif /* if defined(UA_ENABLE_DISCOVERY) */
+/* The mDNS drivers announce the ServerOnNetwork entries with the service name
+ * _opcua-tcp. That service name is for opc.tcp DiscoveryUrls only (Part 12,
+ * C.3). Returns the first opc.tcp DiscoveryUrl of the registration or NULL. A
+ * registration has a ServerOnNetwork entry only if it has such a url. */
+static const UA_String *
+getTcpDiscoveryUrl(const UA_RegisteredServer *rs) {
+    const UA_String prefix = UA_STRING_STATIC("opc.tcp://");
+    for(size_t i = 0; i < rs->discoveryUrlsSize; i++) {
+        const UA_String *url = &rs->discoveryUrls[i];
+        if(url->length >= prefix.length &&
+           memcmp(url->data, prefix.data, prefix.length) == 0)
+            return url;
+    }
+    return NULL;
+}
+
+/* The entry belongs to a registered server. Only the registration changes and
+ * removes it. For example, the registered server can also announce itself over
+ * mDNS. Then the received information must not replace the entry and the
+ * expiry of the received information must not remove it. */
+static UA_Boolean
+isRegisteredServerOnNetwork(UA_Server *server, const UA_String serverName) {
+    if(!server->config.serversOnNetworkEnabled)
+        return false;
+    RegisteredServerRecord *rs;
+    LIST_FOREACH(rs, &server->registeredServers, pointers) {
+        if(getTcpDiscoveryUrl(&rs->registeredServer) &&
+           UA_String_equal(&rs->mdnsServerName, &serverName))
+            return true;
+    }
+    return false;
+}
+
+UA_StatusCode
+UA_Server_registerServerOnNetwork(UA_Server *server,
+                                  const UA_ServerOnNetwork *newSon,
+                                  const UA_KeyValueMap params) {
+    const UA_Boolean *announce = (const UA_Boolean*)
+        UA_KeyValueMap_getScalar(&params, UA_QUALIFIEDNAME(0, "announce"),
+                                 &UA_TYPES[UA_TYPES_BOOLEAN]);
+    lockServer(server);
+    UA_StatusCode res;
+    if(newSon && isRegisteredServerOnNetwork(server, newSon->serverName))
+        res = UA_STATUSCODE_BADNOTWRITABLE;
+    else
+        res = addServerOnNetwork(server, newSon, params,
+                                 announce ? *announce : false);
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_deregisterServerOnNetwork(UA_Server *server,
+                                    const UA_String serverName) {
+    lockServer(server);
+    UA_StatusCode res;
+    if(isRegisteredServerOnNetwork(server, serverName))
+        res = UA_STATUSCODE_BADNODELETERIGHTS;
+    else
+        res = removeServerOnNetwork(server, serverName);
+    unlockServer(server);
+    return res;
+}
 
 /****************/
 /* GetEndpoints */
 /****************/
 
 static UA_String basic256Sha256Uri =
-    UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+    UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC256SHA256);
 
 /* Get an encrypted policy or NULL if no encrypted policy is defined */
 UA_SecurityPolicy *
@@ -585,7 +631,7 @@ getDefaultEncryptedSecurityPolicy(UA_Server *server,
          * bound to a secured SecureChannel - they must never be used to secure
          * an auth token over #None. Only the static-RSA encryption policies
          * (e.g. Basic256Sha256, Aes*_RsaOaep/RsaPss) qualify. */
-        if(UA_SecurityPolicy_isEcc(sp) || UA_SecurityPolicy_isEnhancedSecurity(sp))
+        if(UA_SecurityPolicy_isEcc(sp) || sp->secureChannelEnhancements)
             continue;
         /* Return early with Basic256Sha256 when available. "Secure enough" and
          * most clients support it.*/
@@ -597,6 +643,24 @@ getDefaultEncryptedSecurityPolicy(UA_Server *server,
         }
     }
     return best;
+}
+
+const UA_ByteString *
+getUserTokenEncryptionCertificate(UA_Server *server,
+                                  const UA_EndpointDescription *ed) {
+    for(size_t i = 0; i < ed->userIdentityTokensSize; i++) {
+        const UA_UserTokenPolicy *utp = &ed->userIdentityTokens[i];
+        if(utp->tokenType == UA_USERTOKENTYPE_ANONYMOUS ||
+           utp->securityPolicyUri.length == 0)
+            continue;
+        UA_SecurityPolicy *encSP =
+            getSecurityPolicyByUri(server, &utp->securityPolicyUri);
+        if(!encSP || encSP->policyType == UA_SECURITYPOLICYTYPE_NONE ||
+           encSP->localCertificate.length == 0)
+            continue;
+        return &encSP->localCertificate;
+    }
+    return NULL;
 }
 
 static const char *securityModeStrs[4] = {"-invalid", "-none", "-sign", "-sign+encrypt"};
@@ -617,6 +681,11 @@ static UA_StatusCode
 updateEndpointUserIdentityToken(UA_Server *server,
                                 UA_SecurityPolicyType policyType,
                                 UA_EndpointDescription *ed) {
+    /* Public endpoint configurations must be checked before indexing by mode. */
+    if((UA_UInt32)ed->securityMode < UA_MESSAGESECURITYMODE_NONE ||
+       (UA_UInt32)ed->securityMode > UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return UA_STATUSCODE_BADSECURITYMODEREJECTED;
+
     /* Don't modify the UserIdentityTokens if there are manually configured
      * entries */
     if(ed->userIdentityTokensSize > 0)
@@ -644,11 +713,11 @@ updateEndpointUserIdentityToken(UA_Server *server,
         utp = &ed->userIdentityTokens[ed->userIdentityTokensSize - 1];
         UA_String_clear(&utp->securityPolicyUri);
 
-#ifdef UA_ENABLE_ENCRYPTION
         /* Anonymous tokens don't need encryption. All other tokens require
          * encryption with the exception of Username/Password if also the
          * allowNonePolicyPassword option has been set. The same logic is used
-         * in selectEndpointAndTokenPolicy (ua_services_session.c). */
+         * in selectEndpointAndTokenPolicy (ua_services_session.c), which
+         * rejects the tokens removed here. */
         if(utp->tokenType != UA_USERTOKENTYPE_ANONYMOUS &&
            UA_String_equal(&ed->securityPolicyUri, &UA_SECURITY_POLICY_NONE_URI) &&
            (!sc->allowNonePolicyPassword || utp->tokenType != UA_USERTOKENTYPE_USERNAME)) {
@@ -660,11 +729,14 @@ updateEndpointUserIdentityToken(UA_Server *server,
             else
                 encSP = getSecurityPolicyByUri(server, &ed->securityPolicyUri);
             if(!encSP) {
-                /* No encrypted SecurityPolicy available */
-                UA_LOG_WARNING(sc->logging, UA_LOGCATEGORY_CLIENT,
-                               "Removing a UserTokenPolicy that would allow the "
-                               "password to be transmitted without encryption "
-                               "(Can be enabled via config->allowNonePolicyPassword)");
+                /* No encrypted SecurityPolicy available. An x509 token
+                 * carries no secret and is offered by default with a session
+                 * PKI. So it is removed without a warning. */
+                if(utp->tokenType != UA_USERTOKENTYPE_CERTIFICATE)
+                    UA_LOG_WARNING(sc->logging, UA_LOGCATEGORY_CLIENT,
+                                   "Removing a UserTokenPolicy that would allow the "
+                                   "password to be transmitted without encryption "
+                                   "(Can be enabled via config->allowNonePolicyPassword)");
                 UA_StatusCode res2 =
                     UA_Array_resize((void **)&ed->userIdentityTokens,
                                     &ed->userIdentityTokensSize,
@@ -675,7 +747,6 @@ updateEndpointUserIdentityToken(UA_Server *server,
             }
             res |= UA_String_copy(&encSP->policyUri, &utp->securityPolicyUri);
         }
-#endif
 
         /* Append the SecurityMode and SecurityPolicy postfix to the PolicyId to
          * make it unique */
@@ -686,7 +757,9 @@ updateEndpointUserIdentityToken(UA_Server *server,
             postfix = securityPolicyUriPostfix(ed->securityPolicyUri);
         size_t newLen = utp->policyId.length + postfix.length +
             strlen(securityModeStrs[ed->securityMode]);
-        UA_Byte *newString = (UA_Byte*)UA_realloc(utp->policyId.data, newLen);
+        UA_Byte *newString = (UA_Byte*)
+            UA_realloc((void*)((uintptr_t)utp->policyId.data &
+                               ~(uintptr_t)UA_EMPTY_ARRAY_SENTINEL), newLen);
         if(!newString)
             continue;
         size_t pos = utp->policyId.length;
@@ -703,6 +776,108 @@ updateEndpointUserIdentityToken(UA_Server *server,
 
 /* Also reused to create the EndpointDescription array in the
  * CreateSessionResponse */
+static const UA_String wsBinaryTransportProfile = UA_STRING_STATIC(
+    "http://opcfoundation.org/UA-Profile/Transport/ws-uasc-uabinary");
+static const UA_String wssBinaryTransportProfile = UA_STRING_STATIC(
+    "http://opcfoundation.org/UA-Profile/Transport/wss-uasc-uabinary");
+#ifdef UA_ENABLE_JSON_ENCODING
+static UA_Boolean
+isHttpJsonTransportProfile(const UA_String *profileUri) {
+    return UA_String_equal(profileUri, &UA_HTTP_PROFILE_HTTPS_JSON) ||
+        UA_String_equal(profileUri, &UA_HTTP_PROFILE_HTTP_JSON);
+}
+
+/* Binary and JSON HTTP transports use distinct endpoint URLs. The configured
+ * URL is the Binary endpoint. JSON is pinned to its /json child endpoint. */
+static UA_StatusCode
+httpProfileEndpointUrl(const UA_String *url, const UA_String *profileUri,
+                       UA_String *profileUrl) {
+    static const UA_String suffix = UA_STRING_STATIC("/json");
+    UA_Boolean hasSuffix =
+        url->length >= suffix.length &&
+        memcmp(&url->data[url->length - suffix.length], suffix.data,
+               suffix.length) == 0;
+    UA_Boolean json = isHttpJsonTransportProfile(profileUri);
+    if(json == hasSuffix)
+        return UA_String_copy(url, profileUrl);
+    if(json) {
+        if(url->length > 0 && url->data[url->length - 1] == '/')
+            return UA_String_format(profileUrl, "%Sjson", *url);
+        return UA_String_format(profileUrl, "%S/json", *url);
+    }
+    UA_String binaryUrl = {url->length - suffix.length, url->data};
+    UA_String hostname = UA_STRING_NULL;
+    UA_String path = UA_STRING_NULL;
+    UA_UInt16 port = 0;
+    if(UA_parseEndpointUrl(&binaryUrl, &hostname, &port, &path) ==
+           UA_STATUSCODE_GOOD &&
+       path.length == 0)
+        return UA_String_format(profileUrl, "%S/", binaryUrl);
+    return UA_String_copy(&binaryUrl, profileUrl);
+}
+#endif
+
+static UA_Boolean
+isSecureWebSocketEndpointUrl(const UA_String *url) {
+    const UA_String prefix = UA_STRING_STATIC("opc.wss://");
+    return url->length >= prefix.length &&
+        memcmp(url->data, prefix.data, prefix.length) == 0;
+}
+
+static UA_Boolean
+isInsecureWebSocketEndpointUrl(const UA_String *url) {
+    const UA_String prefix = UA_STRING_STATIC("opc.ws://");
+    return url->length >= prefix.length &&
+        memcmp(url->data, prefix.data, prefix.length) == 0;
+}
+
+static UA_StatusCode
+setCurrentEndpoint(UA_Server *server, const UA_EndpointDescription *source,
+                   UA_SecurityPolicy *sp, const UA_String endpointUrl,
+                   const UA_String *currentEndpointUrl,
+                   const UA_String *transportProfileUri,
+                   UA_EndpointDescription *ed) {
+    UA_StatusCode res = UA_EndpointDescription_copy(source, ed);
+    UA_String_clear(&ed->transportProfileUri);
+    res |= UA_String_copy(transportProfileUri, &ed->transportProfileUri);
+    UA_ApplicationDescription_clear(&ed->server);
+    res |= UA_ApplicationDescription_copy(
+        &server->config.applicationDescription, &ed->server);
+
+    /* Set the local certificate configured for the SecurityPolicy */
+    UA_ByteString_clear(&ed->serverCertificate);
+    res |= UA_ByteString_copy(&sp->localCertificate, &ed->serverCertificate);
+
+    /* Set the User Identity Token list from the AccessControl plugin. This
+     * also selects an appropriate SecurityPolicy for the AuthenticationToken. */
+    res |= updateEndpointUserIdentityToken(server, sp->policyType, ed);
+
+    /* OPC UA Part 4 §5.4.2: A client needs a certificate to encrypt credentials
+     * if the endpoint uses None but a token policy requires encryption. */
+    if(ed->serverCertificate.length == 0) {
+        const UA_ByteString *encCert = getUserTokenEncryptionCertificate(server, ed);
+        if(encCert)
+            res |= UA_ByteString_copy(encCert, &ed->serverCertificate);
+    }
+
+    UA_String_clear(&ed->endpointUrl);
+    if(endpointUrl.length == 0)
+        return res | UA_String_copy(currentEndpointUrl, &ed->endpointUrl);
+
+    /* Mirror the requested URL and include it in the discovery URLs. */
+    res |= UA_String_copy(&endpointUrl, &ed->endpointUrl);
+    size_t i = 0;
+    for(; i < ed->server.discoveryUrlsSize; i++) {
+        if(UA_String_equal(&ed->endpointUrl, &ed->server.discoveryUrls[i]))
+            break;
+    }
+    if(i == ed->server.discoveryUrlsSize)
+        res |= UA_Array_appendCopy((void **)&ed->server.discoveryUrls,
+                                   &ed->server.discoveryUrlsSize, &endpointUrl,
+                                   &UA_TYPES[UA_TYPES_STRING]);
+    return res;
+}
+
 UA_StatusCode
 setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
                          UA_String *profileUris, size_t profileUrisSize,
@@ -715,8 +890,17 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
         clone_times = sc->applicationDescription.discoveryUrlsSize;
 
     /* Allocate the array */
+    size_t maxTransportProfiles = 1;
+#ifdef UA_ENABLE_JSON_ENCODING
+    maxTransportProfiles = 2;
+#endif
+    if(clone_times > 0 &&
+       sc->endpointsSize > SIZE_MAX / clone_times / maxTransportProfiles)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    size_t allocationSize =
+        sc->endpointsSize * clone_times * maxTransportProfiles;
     *arr = (UA_EndpointDescription*)
-        UA_Array_new(sc->endpointsSize * clone_times,
+        UA_Array_new(allocationSize,
                      &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     if(!*arr)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -725,19 +909,6 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     for(size_t j = 0; j < sc->endpointsSize; ++j) {
         const UA_EndpointDescription *ep = &sc->endpoints[j];
-
-        /* Test if the supported binary profile shall be returned */
-        UA_Boolean usable = (profileUrisSize == 0);
-        if(!usable) {
-            for(size_t i = 0; i < profileUrisSize; ++i) {
-                if(!UA_String_equal(&profileUris[i], &ep->transportProfileUri))
-                    continue;
-                usable = true;
-                break;
-            }
-        }
-        if(!usable)
-            continue;
 
         /* Get the SecurityPolicy */
         UA_SecurityPolicy *sp =
@@ -751,72 +922,82 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
 
         /* Copy into the results */
         for(size_t i = 0; i < clone_times; ++i) {
-            /* Copy the endpoint with a current ApplicationDescription */
-            UA_EndpointDescription *ed = &(*arr)[pos];
-            retval |= UA_EndpointDescription_copy(&sc->endpoints[j], ed);
-            UA_ApplicationDescription_clear(&ed->server);
-            retval |= UA_ApplicationDescription_copy(&sc->applicationDescription,
-                                                     &ed->server);
+            const UA_String *currentEndpointUrl = &endpointUrl;
+            if(endpointUrl.length == 0)
+                currentEndpointUrl = &sc->applicationDescription.discoveryUrls[i];
+            UA_Boolean secureHttp = false;
+            UA_Boolean httpEndpoint =
+                getHttpUrlSecurity(currentEndpointUrl, &secureHttp);
 
-            /* Set the local certificate configured for the SecurityPolicy */
-            UA_ByteString_clear(&ed->serverCertificate);
-            retval |= UA_ByteString_copy(&sp->localCertificate,
-                                         &ed->serverCertificate);
+            /* Plain HTTP provides no transport security and therefore exposes
+             * only SecurityPolicy None endpoints. For HTTPS, represent TLS
+             * confidentiality as SignAndEncrypt so shared Session and identity
+             * token handling does not require redundant token encryption. */
+            if(httpEndpoint && !secureHttp &&
+               sp->policyType != UA_SECURITYPOLICYTYPE_NONE)
+                continue;
 
-            /* Set the User Identity Token list from the AccessControl plugin.
-             * This also selects an appropriate SecurityPolicy for the
-             * AuthenticationToken. */
-            retval |= updateEndpointUserIdentityToken(server, sp->policyType, ed);
-
-            /* OPC UA Part 4 §5.4.2:
-             *
-             * If the endpoint uses None security but a token policy requires
-             * encryption, the client needs a certificate to encrypt the token.
-             * Set serverCertificate from the first token policy's encryption
-             * SecurityPolicy so the client can encrypt the credential. */
-            if(ed->serverCertificate.length == 0) {
-                for(size_t ti = 0; ti < ed->userIdentityTokensSize; ti++) {
-                    UA_UserTokenPolicy *utp = &ed->userIdentityTokens[ti];
-                    if(utp->securityPolicyUri.length == 0)
-                        continue;
-                    UA_SecurityPolicy *encSP =
-                        getSecurityPolicyByUri(server, &utp->securityPolicyUri);
-                    if(!encSP || encSP->localCertificate.length == 0)
-                        continue;
-                    retval |= UA_ByteString_copy(&encSP->localCertificate,
-                                                 &ed->serverCertificate);
-                    break;
-                }
+            const UA_String *transportProfileUris[2] = {
+                &ep->transportProfileUri, NULL};
+            size_t transportProfileUrisSize = 1;
+            if(isSecureWebSocketEndpointUrl(currentEndpointUrl))
+                transportProfileUris[0] = &wssBinaryTransportProfile;
+            else if(isInsecureWebSocketEndpointUrl(currentEndpointUrl))
+                transportProfileUris[0] = &wsBinaryTransportProfile;
+            else if(httpEndpoint && secureHttp) {
+                transportProfileUris[0] = &UA_HTTP_PROFILE_HTTPS_BINARY;
+#ifdef UA_ENABLE_JSON_ENCODING
+                transportProfileUris[1] = &UA_HTTP_PROFILE_HTTPS_JSON;
+                transportProfileUrisSize = 2;
+#endif
+            } else if(httpEndpoint) {
+                transportProfileUris[0] = &UA_HTTP_PROFILE_HTTP_BINARY;
+#ifdef UA_ENABLE_JSON_ENCODING
+                transportProfileUris[1] = &UA_HTTP_PROFILE_HTTP_JSON;
+                transportProfileUrisSize = 2;
+#endif
             }
 
-            /* Set the EndpointURL */
-            UA_String_clear(&ed->endpointUrl);
-            if(endpointUrl.length == 0) {
-                retval |= UA_String_copy(&sc->applicationDescription.discoveryUrls[i],
-                                         &ed->endpointUrl);
-            } else {
-                /* Mirror back the requested EndpointUrl and also add it to the
-                 * array of discovery urls */
-                retval |= UA_String_copy(&endpointUrl, &ed->endpointUrl);
+            for(size_t tp = 0; tp < transportProfileUrisSize; tp++) {
+                const UA_String *transportProfileUri = transportProfileUris[tp];
 
-                /* Check if the ServerUrl is already present in the DiscoveryUrl
-                 * array */
-                size_t k = 0;
-                for(; k < ed->server.discoveryUrlsSize; k++) {
-                    if(UA_String_equal(&ed->endpointUrl, &ed->server.discoveryUrls[k]))
+                /* Test if the effective transport profile shall be returned */
+                UA_Boolean usable = (profileUrisSize == 0);
+                if(!usable) {
+                    for(size_t p = 0; p < profileUrisSize; ++p) {
+                        if(!UA_String_equal(&profileUris[p],
+                                            transportProfileUri))
+                            continue;
+                        usable = true;
                         break;
+                    }
                 }
-                if(k == ed->server.discoveryUrlsSize) {
-                    retval |= UA_Array_appendCopy((void **)&ed->server.discoveryUrls,
-                                                  &ed->server.discoveryUrlsSize,
-                                                  &endpointUrl,
-                                                  &UA_TYPES[UA_TYPES_STRING]);
-                }
-            }
-            if(retval != UA_STATUSCODE_GOOD)
-                goto error;
+                if(!usable)
+                    continue;
 
-            pos++;
+                UA_String profileEndpointUrl = UA_STRING_NULL;
+#ifdef UA_ENABLE_JSON_ENCODING
+                if(httpEndpoint)
+                    retval |= httpProfileEndpointUrl(
+                        currentEndpointUrl, transportProfileUri,
+                        &profileEndpointUrl);
+#endif
+                const UA_String *effectiveUrl = currentEndpointUrl;
+                if(profileEndpointUrl.length > 0)
+                    effectiveUrl = &profileEndpointUrl;
+                UA_EndpointDescription effectiveEndpoint = *ep;
+                if(httpEndpoint)
+                    effectiveEndpoint.securityMode =
+                        UA_SecureChannel_httpSecurityMode(secureHttp);
+                retval |= setCurrentEndpoint(
+                    server, &effectiveEndpoint, sp, *effectiveUrl, effectiveUrl,
+                    transportProfileUri, &(*arr)[pos]);
+                UA_String_clear(&profileEndpointUrl);
+                if(retval != UA_STATUSCODE_GOOD)
+                    goto error;
+
+                pos++;
+            }
         }
     }
 
@@ -824,7 +1005,7 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
     return UA_STATUSCODE_GOOD;
 
  error:
-    UA_Array_delete(*arr, sc->endpointsSize * clone_times,
+    UA_Array_delete(*arr, allocationSize,
                     &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     *arr = NULL;
     return retval;
@@ -832,8 +1013,9 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
 
 UA_Boolean
 Service_GetEndpoints(UA_Server *server, UA_Session *session,
-                     const UA_GetEndpointsRequest *request,
-                     UA_GetEndpointsResponse *response) {
+                     const void *request_, void *response_) {
+    const UA_GetEndpointsRequest *request = (const UA_GetEndpointsRequest*)request_;
+    UA_GetEndpointsResponse *response = (UA_GetEndpointsResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -853,7 +1035,6 @@ Service_GetEndpoints(UA_Server *server, UA_Session *session,
 /* RegisterServer */
 /******************/
 
-#ifdef UA_ENABLE_DISCOVERY
 
 static void
 notifyRegisteredServer(UA_Server *server, UA_Session *session,
@@ -913,6 +1094,21 @@ findRegisteredServer(UA_Server *server, const UA_String serverUri,
     return NULL;
 }
 
+/* Removes the record and its ServerOnNetwork entry. The caller notifies the
+ * application about the removed registration. */
+static void
+removeRegisteredServerRecord(UA_Server *server, RegisteredServerRecord *rs) {
+    if(server->config.serversOnNetworkEnabled &&
+       getTcpDiscoveryUrl(&rs->registeredServer))
+        removeServerOnNetwork(server, rs->mdnsServerName);
+
+    LIST_REMOVE(rs, pointers);
+    UA_RegisteredServer_clear(&rs->registeredServer);
+    UA_String_clear(&rs->mdnsServerName);
+    UA_free(rs);
+    server->registeredServersSize--;
+}
+
 static UA_StatusCode
 process_RegisterServer(UA_Server *server, UA_Session *session,
                        const UA_RegisteredServer *requestServer,
@@ -923,14 +1119,35 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
                        UA_Boolean allocateResponseConfigResults) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Only support RegisterServer on discovery servers */
+    /* Registration management is enabled explicitly in the server config. */
     UA_ServerConfig *sc = &server->config;
-    if(sc->applicationDescription.applicationType != UA_APPLICATIONTYPE_DISCOVERYSERVER)
+    if(!sc->registeredServersEnabled)
         return UA_STATUSCODE_BADSERVICEUNSUPPORTED;
+
+    /* No Session backs RegisterServer(2), so only the channel can
+     * authenticate the caller. A local call without a channel is exempt. */
+    UA_SecureChannel *rsChannel = session->channel;
+    if(rsChannel && rsChannel->remoteCertificate.length == 0)
+        return UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+
+    /* The certificate must also match the claimed serverUri, otherwise a
+     * differently-identified peer could still overwrite another entry. */
+    if(rsChannel && rsChannel->remoteCertificate.length > 0 &&
+       UA_CertificateUtils_verifyApplicationUri(&rsChannel->remoteCertificate,
+                                                &requestServer->serverUri) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+
+    /* Check the presence of at least one ServerName */
+    if(requestServer->serverNamesSize == 0)
+        return UA_STATUSCODE_BADSERVERNAMEMISSING;
 
     /* Check the presence of at least one DiscoveryUrl */
     if(requestServer->discoveryUrlsSize == 0)
         return UA_STATUSCODE_BADDISCOVERYURLMISSING;
+
+    /* Bound the records queued for mDNS probing by one registration. */
+    if(requestServer->discoveryUrlsSize > 16)
+        return UA_STATUSCODE_BADTOOMANYOPERATIONS;
 
     /* If a semaphore file path is defined, check that the file exists */
     if(requestServer->semaphoreFilePath.length) {
@@ -975,15 +1192,16 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
             if(*responseConfigurationResults)
                 (*responseConfigurationResults)[i] = UA_STATUSCODE_GOOD;
             mdnsConfig = (UA_MdnsDiscoveryConfiguration *)eo->content.decoded.data;
-            if(!mdnsServerName)
+            /* mDNS names must not be empty */
+            if(!mdnsServerName && mdnsConfig->mdnsServerName.length > 0)
                 mdnsServerName = &mdnsConfig->mdnsServerName;
         }
     }
 
-    /* Override the mDNS server name with the first "normal" name */
-    if(!mdnsServerName && requestServer->serverNamesSize > 0)
-        mdnsServerName = &requestServer->serverNames[0].text;
+    /* Without an mDNS name, use the first ServerName */
     if(!mdnsServerName)
+        mdnsServerName = &requestServer->serverNames[0].text;
+    if(mdnsServerName->length == 0)
         return UA_STATUSCODE_BADSERVERNAMEMISSING;
 
     /* Find the server from the request in the record list */
@@ -991,6 +1209,11 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
         findRegisteredServer(server, requestServer->serverUri,
                              requestServer->discoveryUrlsSize,
                              requestServer->discoveryUrls);
+
+    /* Allow updates and removals even when the registration table is full. */
+    if(requestServer->isOnline && !rs &&
+       server->registeredServersSize >= server->maxRegisteredServers)
+        return UA_STATUSCODE_BADTOOMANYOPERATIONS;
 
     /* Server is shutting down. Remove it from the registered servers list */
     if(!requestServer->isOnline) {
@@ -1008,19 +1231,29 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
                                false, false, true);
 
         /* Remove server record */
-        LIST_REMOVE(rs, pointers);
-        UA_RegisteredServer_clear(&rs->registeredServer);
-        UA_free(rs);
-        server->registeredServersSize--;
+        removeRegisteredServerRecord(server, rs);
         return UA_STATUSCODE_GOOD;
     }
 
-    /* Make a copy of the RegisteredServer structure */
+    /* Make a copy of the RegisteredServer structure and the mDNS name */
     UA_RegisteredServer tmpServer;
     UA_StatusCode res =
         UA_RegisteredServer_copy(requestServer, &tmpServer);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    UA_String tmpMdnsServerName;
+    res = UA_String_copy(mdnsServerName, &tmpMdnsServerName);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_RegisteredServer_clear(&tmpServer);
+        return res;
+    }
+
+    /* The url for the ServerOnNetwork entry. Points into the request. */
+    const UA_String *tcpDiscoveryUrl = getTcpDiscoveryUrl(requestServer);
+
+    /* The previous registration has an entry under the same name. Else an
+     * entry with that name is a received or local one. */
+    UA_Boolean ownEntry = false;
 
     if(!rs) {
         UA_LOG_DEBUG_SESSION(sc->logging, session,
@@ -1032,6 +1265,7 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
             UA_calloc(1, sizeof(RegisteredServerRecord));
         if(!rs) {
             UA_RegisteredServer_clear(&tmpServer);
+            UA_String_clear(&tmpMdnsServerName);
             return UA_STATUSCODE_BADOUTOFMEMORY;
         }
 
@@ -1045,6 +1279,19 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
         LIST_INSERT_HEAD(&server->registeredServers, rs, pointers);
         server->registeredServersSize++;
     } else {
+        /* Remove the ServerOnNetwork entry of the previous registration if
+         * it is not replaced below. That is if the mDNS name changed or if
+         * there is no opc.tcp DiscoveryUrl anymore. */
+        if(sc->serversOnNetworkEnabled &&
+           getTcpDiscoveryUrl(&rs->registeredServer) &&
+           (!tcpDiscoveryUrl ||
+            !UA_String_equal(&rs->mdnsServerName, &tmpMdnsServerName)))
+            removeServerOnNetwork(server, rs->mdnsServerName);
+        ownEntry = sc->serversOnNetworkEnabled &&
+            getTcpDiscoveryUrl(&rs->registeredServer) &&
+            UA_String_equal(&rs->mdnsServerName, &tmpMdnsServerName);
+        UA_String_clear(&rs->mdnsServerName);
+
         /* Clear the data of the previous record */
         UA_RegisteredServer_clear(&rs->registeredServer);
 
@@ -1060,14 +1307,60 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
     UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
     rs->lastSeen = nowMonotonic;
     rs->registeredServer = tmpServer;
+    rs->mdnsServerName = tmpMdnsServerName;
+
+    /* Add or update the ServerOnNetwork entry. The registration succeeds also
+     * if this fails. */
+    if(sc->serversOnNetworkEnabled && tcpDiscoveryUrl) {
+        UA_ServerOnNetwork son;
+        UA_ServerOnNetwork_init(&son);
+        son.serverName = rs->mdnsServerName;
+        son.discoveryUrl = *tcpDiscoveryUrl;
+
+        /* Without capabilities, use "NA" (no capability information is
+         * available) as the mDNS drivers do */
+        UA_String na = UA_STRING("NA");
+        if(mdnsConfig && mdnsConfig->serverCapabilitiesSize > 0) {
+            son.serverCapabilitiesSize = mdnsConfig->serverCapabilitiesSize;
+            son.serverCapabilities = mdnsConfig->serverCapabilities;
+        } else {
+            son.serverCapabilitiesSize = 1;
+            son.serverCapabilities = &na;
+        }
+
+        /* Servers register again periodically. Updating an unchanged entry
+         * would give new RecordIds to all entries. An identical received or
+         * local entry is replaced, so that the announce flag gets applied. */
+        const UA_ServerOnNetwork *current =
+            findServerOnNetworkIndex(server, son.serverName);
+        if(current && ownEntry && rs->announce == sc->announceRegisteredServers) {
+            son.recordId = current->recordId; /* Not part of the comparison */
+            if(UA_order(&son, current,
+                        &UA_TYPES[UA_TYPES_SERVERONNETWORK]) == UA_ORDER_EQ)
+                return UA_STATUSCODE_GOOD;
+        }
+
+        res = addServerOnNetwork(server, &son, UA_KEYVALUEMAP_NULL,
+                                 sc->announceRegisteredServers);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING_SESSION(sc->logging, session,
+                                   "Could not add the ServerOnNetwork entry "
+                                   "for the registered server %S (%s)",
+                                   requestServer->serverUri,
+                                   UA_StatusCode_name(res));
+        } else {
+            rs->announce = sc->announceRegisteredServers;
+        }
+    }
 
     return UA_STATUSCODE_GOOD;
 }
 
 UA_Boolean
 Service_RegisterServer(UA_Server *server, UA_Session *session,
-                       const UA_RegisterServerRequest *request,
-                       UA_RegisterServerResponse *response) {
+                       const void *request_, void *response_) {
+    const UA_RegisterServerRequest *request = (const UA_RegisterServerRequest*)request_;
+    UA_RegisterServerResponse *response = (UA_RegisterServerResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing RegisterServerRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -1079,8 +1372,9 @@ Service_RegisterServer(UA_Server *server, UA_Session *session,
 
 UA_Boolean
 Service_RegisterServer2(UA_Server *server, UA_Session *session,
-                        const UA_RegisterServer2Request *request,
-                        UA_RegisterServer2Response *response) {
+                        const void *request_, void *response_) {
+    const UA_RegisterServer2Request *request = (const UA_RegisterServer2Request*)request_;
+    UA_RegisterServer2Response *response = (UA_RegisterServer2Response*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing RegisterServer2Request");
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -1130,10 +1424,7 @@ UA_Server_deregisterServer(UA_Server *server, const UA_String serverUri,
                            false, false, true);
 
     /* Remove server record */
-    LIST_REMOVE(rs, pointers);
-    UA_RegisteredServer_clear(&rs->registeredServer);
-    UA_free(rs);
-    server->registeredServersSize--;
+    removeRegisteredServerRecord(server, rs);
 
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
@@ -1188,11 +1479,6 @@ cleanupRegisteredServers(UA_Server *server) {
                                0, NULL, false, false, true);
 
         /* Remove the record */
-        LIST_REMOVE(current, pointers);
-        UA_RegisteredServer_clear(rs);
-        UA_free(current);
-        server->registeredServersSize--;
+        removeRegisteredServerRecord(server, current);
     }
 }
-
-#endif /* UA_ENABLE_DISCOVERY */

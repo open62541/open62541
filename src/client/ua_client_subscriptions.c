@@ -75,6 +75,7 @@ Subscription_create(UA_Client *client, UA_Client_Subscription *newSub,
     newSub->publishingInterval = response->revisedPublishingInterval;
     newSub->maxKeepAliveCount = response->revisedMaxKeepAliveCount;
     ZIP_INIT(&newSub->monitoredItems);
+    newSub->pendingRekeys = 0;
     LIST_INSERT_HEAD(&client->subscriptions, newSub, listEntry);
 
     /* Immediately send the first publish requests if there are none
@@ -99,8 +100,8 @@ Subscriptions_create_handler(UA_Client *client, void *data,
     Subscription_create(client, newSub, response);
 
 cleanup:
-    if(cc->userCallback)
-        cc->userCallback(client, cc->userData, requestId, response);
+    if(cc->callback.createSubscription)
+        cc->callback.createSubscription(client, cc->userData, requestId, response);
     UA_free(cc);
 }
 
@@ -161,7 +162,7 @@ UA_Client_Subscriptions_create_async(UA_Client *client, const UA_CreateSubscript
     sub->statusChangeCallback = statusChangeCallback;
     sub->deleteCallback = deleteCallback;
 
-    cc->userCallback = (UA_ClientAsyncServiceCallback)createCallback;
+    cc->callback.createSubscription = createCallback;
     cc->userData = userdata;
     cc->clientData = sub;
 
@@ -213,8 +214,8 @@ Subscription_modify_handler(UA_Client *client, void *data,
                     (UA_UInt32)(uintptr_t)cc->clientData);
     }
 
-    if(cc->userCallback)
-        cc->userCallback(client, cc->userData, requestId, response);
+    if(cc->callback.modifySubscription)
+        cc->callback.modifySubscription(client, cc->userData, requestId, response);
     UA_free(cc);
 }
 
@@ -293,6 +294,12 @@ UA_Client_Subscriptions_modify_async(UA_Client *client,
                                      void *userdata, UA_UInt32 *requestId) {
     lockClient(client);
 
+    UA_StatusCode res = __Client_AsyncServiceAdmission(client);
+    if(res != UA_STATUSCODE_GOOD) {
+        unlockClient(client);
+        return res;
+    }
+
     UA_Client_Subscription *sub = findSubscriptionById(client, request.subscriptionId);
     if(!sub) {
         unlockClient(client);
@@ -307,14 +314,14 @@ UA_Client_Subscriptions_modify_async(UA_Client *client,
 
     cc->clientData = (void *)(uintptr_t)request.subscriptionId;
     cc->userData = userdata;
-    cc->userCallback = (UA_ClientAsyncServiceCallback)callback;
+    cc->callback.modifySubscription = callback;
 
-    UA_StatusCode res =
-        __Client_AsyncService(client, &request,
-                              &UA_TYPES[UA_TYPES_MODIFYSUBSCRIPTIONREQUEST],
-                              Subscription_modify_handler,
-                              &UA_TYPES[UA_TYPES_MODIFYSUBSCRIPTIONRESPONSE],
-                              cc, requestId);
+    res = __Client_AsyncServiceAdmitted(
+        client, &request, &UA_TYPES[UA_TYPES_MODIFYSUBSCRIPTIONREQUEST],
+        Subscription_modify_handler,
+        &UA_TYPES[UA_TYPES_MODIFYSUBSCRIPTIONRESPONSE], cc, requestId);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_free(cc);
 
     unlockClient(client);
     return res;
@@ -330,13 +337,18 @@ MonitoredItem_delete_wrapper(void *data, UA_Client_MonitoredItem *mon) {
             return NULL;
         }
         MonitoredItem_delete(deleteMonitoredItem->client, deleteMonitoredItem->sub, mon);
+        /* A targeted deletion can remove the entire Subscription from the
+         * callback. Stop the tree walk before it visits saved child pointers. */
+        if(deleteMonitoredItem->monitoredItemId)
+            return deleteMonitoredItem;
     }
     return NULL;
 }
 
 static void
-__Client_Subscription_deleteInternal(UA_Client *client,
-                                     UA_Client_Subscription *sub) {
+deleteSubscription(UA_Client *client, UA_Client_Subscription *sub) {
+    /* The Subscription is already detached so callbacks can clear the live
+     * list without encountering it again. */
     /* Remove the MonitoredItems */
     struct UA_Client_MonitoredItem_ForDelete deleteMonitoredItem;
     memset(&deleteMonitoredItem, 0, sizeof(struct UA_Client_MonitoredItem_ForDelete));
@@ -352,9 +364,14 @@ __Client_Subscription_deleteInternal(UA_Client *client,
         sub->deleteCallback(client, subId, subC);
     }
 
-    /* Remove */
-    LIST_REMOVE(sub, listEntry);
     UA_free(sub);
+}
+
+static void
+__Client_Subscription_deleteInternal(UA_Client *client,
+                                     UA_Client_Subscription *sub) {
+    LIST_REMOVE(sub, listEntry);
+    deleteSubscription(client, sub);
 }
 
 static void
@@ -390,7 +407,7 @@ __Client_Subscription_processDelete(UA_Client *client,
 
 typedef struct {
     UA_DeleteSubscriptionsRequest request;
-    UA_ClientAsyncServiceCallback userCallback;
+    UA_ClientAsyncDeleteSubscriptionsCallback userCallback;
     void *userData;
 } DeleteSubscriptionCallback;
 
@@ -428,7 +445,7 @@ UA_Client_Subscriptions_delete_async(UA_Client *client,
         UA_malloc(sizeof(DeleteSubscriptionCallback));
     if(!dsc)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    dsc->userCallback = (UA_ClientAsyncServiceCallback)callback;
+    dsc->userCallback = callback;
     dsc->userData = userdata;
     UA_StatusCode res = UA_DeleteSubscriptionsRequest_copy(&request, &dsc->request);
     if(res != UA_STATUSCODE_GOOD) {
@@ -512,8 +529,12 @@ MonitoredItem_delete(UA_Client *client, UA_Client_Subscription *sub,
     UA_LOCK_ASSERT(&client->clientMutex);
 
     ZIP_REMOVE(MonitorItemsTree, &sub->monitoredItems, mon);
+    UA_UInt32 subId = sub->subscriptionId;
+    void *subContext = sub->context;
+    if(mon->pendingParameters.clientHandle != 0)
+        sub->pendingRekeys--;
     if(mon->deleteCallback)
-        mon->deleteCallback(client, sub->subscriptionId, sub->context,
+        mon->deleteCallback(client, subId, subContext,
                             mon->monitoredItemId, mon->context);
     EventFields_clear(&mon->eventFields);
     UA_MonitoringParameters_clear(&mon->parameters);
@@ -656,12 +677,18 @@ Client_MonitoredItems_create(UA_Client *client,
     /* Failure -> Delete created MonitoredItems. Directly call deleteCallback if
      * creation failed. The MonitoredItemId is not yet known, use zero. */
     if(res != UA_STATUSCODE_GOOD) {
+        void *subContext = sub->context;
         for(size_t i = 0; i < request.itemsToCreateSize; i++) {
-            if(mons[i])
-                MonitoredItem_delete(client, sub, mons[i]);
-            else if(deleteCallbacks && contexts)
+            if(mons[i]) {
+                if(findSubscriptionById(client, request.subscriptionId) != sub)
+                    continue;
+                UA_Client_MonitoredItem *mon = findMonitoredItemByHandle(sub,
+                    request.itemsToCreate[i].requestedParameters.clientHandle);
+                if(mon)
+                    MonitoredItem_delete(client, sub, mon);
+            } else if(deleteCallbacks && deleteCallbacks[i])
                 deleteCallbacks[i](client, request.subscriptionId,
-                                   sub->context, 0, contexts[i]);
+                                   subContext, 0, contexts ? contexts[i] : NULL);
         }
         UA_CreateMonitoredItemsRequest_clear(&request);
         response->responseHeader.serviceResult = res;
@@ -678,16 +705,30 @@ Client_MonitoredItems_create(UA_Client *client,
        response->resultsSize != request.itemsToCreateSize)
         response->responseHeader.serviceResult = UA_STATUSCODE_BADINTERNALERROR;
 
+    /* The Subscription and its MonitoredItems are removed if the Session was
+     * closed while waiting for the response. Look them up again. */
+    sub = findSubscriptionById(client, request.subscriptionId);
+    if(!sub && response->responseHeader.serviceResult == UA_STATUSCODE_GOOD)
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
+
     /* Update the MonitoredItems */
-    for(size_t i = 0; i < request.itemsToCreateSize; i++) {
-        UA_assert(mons[i]);
-        UA_MonitoredItemCreateResult *item = &response->results[i];
-        if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD ||
-           item->statusCode != UA_STATUSCODE_GOOD) {
-            MonitoredItem_delete(client, sub, mons[i]);
+    for(size_t i = 0; sub && i < request.itemsToCreateSize; i++) {
+        if(findSubscriptionById(client, request.subscriptionId) != sub)
+            break;
+        UA_Client_MonitoredItem *mon = findMonitoredItemByHandle(sub,
+            request.itemsToCreate[i].requestedParameters.clientHandle);
+        if(!mon)
+            continue;
+        if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
+            MonitoredItem_delete(client, sub, mon);
             continue;
         }
-        MonitoredItem_createFinish(client, sub, mons[i], item);
+        UA_MonitoredItemCreateResult *item = &response->results[i];
+        if(item->statusCode != UA_STATUSCODE_GOOD) {
+            MonitoredItem_delete(client, sub, mon);
+            continue;
+        }
+        MonitoredItem_createFinish(client, sub, mon, item);
     }
 
     UA_CreateMonitoredItemsRequest_clear(&request);
@@ -814,6 +855,8 @@ MonitoredItems_create_async_handler(UA_Client *client, void *data,
 
     /* Update the MonitoredItems */
     for(size_t i = 0; sub && i < monSize; i++) {
+        if(findSubscriptionById(client, subId) != sub)
+            break;
         /* Get the MonitoredItem from the ClientHandle */
         UA_Client_MonitoredItem *mon =
             findMonitoredItemByHandle(sub, monHandles[i]);
@@ -821,9 +864,12 @@ MonitoredItems_create_async_handler(UA_Client *client, void *data,
             continue;
 
         /* Delete MonitoredItem if the creation failed */
+        if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
+            MonitoredItem_delete(client, sub, mon);
+            continue;
+        }
         UA_MonitoredItemCreateResult *item = &response->results[i];
-        if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD ||
-           item->statusCode != UA_STATUSCODE_GOOD) {
+        if(item->statusCode != UA_STATUSCODE_GOOD) {
             MonitoredItem_delete(client, sub, mon);
             continue;
         }
@@ -833,11 +879,8 @@ MonitoredItems_create_async_handler(UA_Client *client, void *data,
     }
 
     /* Notify the application */
-    if(cc->userCallback) {
-        UA_ClientAsyncCreateMonitoredItemsCallback cb =
-            (UA_ClientAsyncCreateMonitoredItemsCallback)cc->userCallback;
-        cb(client, cc->userData, requestId, response);
-    }
+    if(cc->callback.createMonitoredItems)
+        cc->callback.createMonitoredItems(client, cc->userData, requestId, response);
 
     /* Clean up */
     UA_free(handles);
@@ -851,9 +894,13 @@ Client_MonitoredItems_createAsync(UA_Client *client,
                                   const UA_CreateMonitoredItemsRequest *constRequest,
                                   void **contexts, void **handlingCallbacks,
                                   UA_Client_DeleteMonitoredItemCallback *deleteCallbacks,
-                                  UA_ClientAsyncServiceCallback createCallback,
+                                  UA_ClientAsyncCreateMonitoredItemsCallback createCallback,
                                   void *userdata, UA_UInt32 *requestId) {
     UA_LOCK_ASSERT(&client->clientMutex);
+
+    UA_StatusCode res = __Client_AsyncServiceAdmission(client);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Get the Subscription */
     UA_Client_Subscription *sub =
@@ -868,8 +915,7 @@ Client_MonitoredItems_createAsync(UA_Client *client,
     /* Make a mutable copy. We modify the request to set the internal
      * clientHandle. */
     UA_CreateMonitoredItemsRequest request;
-    UA_StatusCode res =
-        UA_CreateMonitoredItemsRequest_copy(constRequest, &request);
+    res = UA_CreateMonitoredItemsRequest_copy(constRequest, &request);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -903,12 +949,18 @@ Client_MonitoredItems_createAsync(UA_Client *client,
     /* Failure -> Delete created MonitoredItems. Directly call deleteCallback if
      * creation failed. The MonitoredItemId is not yet known, use zero. */
     if(res != UA_STATUSCODE_GOOD) {
+        void *subContext = sub->context;
         for(size_t i = 0; i < request.itemsToCreateSize; i++) {
-            if(mons[i])
-                MonitoredItem_delete(client, sub, mons[i]);
-            else if(deleteCallbacks && contexts)
+            if(mons[i]) {
+                if(findSubscriptionById(client, request.subscriptionId) != sub)
+                    continue;
+                UA_Client_MonitoredItem *mon = findMonitoredItemByHandle(sub,
+                    request.itemsToCreate[i].requestedParameters.clientHandle);
+                if(mon)
+                    MonitoredItem_delete(client, sub, mon);
+            } else if(deleteCallbacks && deleteCallbacks[i])
                 deleteCallbacks[i](client, request.subscriptionId,
-                                   sub->context, 0, contexts[i]);
+                                   subContext, 0, contexts ? contexts[i] : NULL);
         }
         UA_free(handles);
         UA_free(cc);
@@ -923,21 +975,24 @@ Client_MonitoredItems_createAsync(UA_Client *client,
         handles[i+2] = mons[i]->parameters.clientHandle;
     }
     cc->clientData = handles;
-    cc->userCallback = createCallback;
+    cc->callback.createMonitoredItems = createCallback;
     cc->userData = userdata;
 
     /* Call the service asynchronously */
-    res = __Client_AsyncService(client, &request,
-                                &UA_TYPES[UA_TYPES_CREATEMONITOREDITEMSREQUEST],
-                                MonitoredItems_create_async_handler,
-                                &UA_TYPES[UA_TYPES_CREATEMONITOREDITEMSRESPONSE],
-                                cc, requestId);
+    res = __Client_AsyncServiceAdmitted(
+        client, &request, &UA_TYPES[UA_TYPES_CREATEMONITOREDITEMSREQUEST],
+        MonitoredItems_create_async_handler,
+        &UA_TYPES[UA_TYPES_CREATEMONITOREDITEMSRESPONSE], cc, requestId);
 
     /* Manually clean up the context in the failure case */
     if(res != UA_STATUSCODE_GOOD) {
         for(size_t i = 0; i < request.itemsToCreateSize; i++) {
-            UA_assert(mons[i]);
-            MonitoredItem_delete(client, sub, mons[i]);
+            if(findSubscriptionById(client, request.subscriptionId) != sub)
+                break;
+            UA_Client_MonitoredItem *mon = findMonitoredItemByHandle(sub,
+                request.itemsToCreate[i].requestedParameters.clientHandle);
+            if(mon)
+                MonitoredItem_delete(client, sub, mon);
         }
         UA_free(handles);
         UA_free(cc);
@@ -960,7 +1015,7 @@ UA_Client_MonitoredItems_createDataChanges_async(UA_Client *client,
     UA_StatusCode res =
         Client_MonitoredItems_createAsync(client, &request, contexts,
                                           (void **)callbacks, deleteCallbacks,
-                                          (UA_ClientAsyncServiceCallback)createCallback,
+                                          createCallback,
                                           userdata, requestId);
     unlockClient(client);
     return res;
@@ -978,7 +1033,7 @@ UA_Client_MonitoredItems_createEvents_async(UA_Client *client,
     UA_StatusCode res =
         Client_MonitoredItems_createAsync(client, &request, contexts,
                                           (void **)callbacks, deleteCallbacks,
-                                          (UA_ClientAsyncServiceCallback)createCallback,
+                                          createCallback,
                                           userdata, requestId);
     unlockClient(client);
     return res;
@@ -992,13 +1047,18 @@ MonitoredItems_delete(UA_Client *client, UA_Client_Subscription *sub,
     return;
 #endif
 
+    /* Check that the request and response size match, use the same index for both */
+    if(request->monitoredItemIdsSize != response->resultsSize)
+        return;
+
     /* Loop over deleted MonitoredItems */
     struct UA_Client_MonitoredItem_ForDelete deleteMonitoredItem;
     memset(&deleteMonitoredItem, 0, sizeof(struct UA_Client_MonitoredItem_ForDelete));
     deleteMonitoredItem.client = client;
     deleteMonitoredItem.sub = sub;
+    UA_UInt32 subId = sub->subscriptionId;
 
-    for(size_t i = 0; i < response->resultsSize; i++) {
+    for(size_t i = 0; i < request->monitoredItemIdsSize; i++) {
         if(response->results[i] != UA_STATUSCODE_GOOD &&
            response->results[i] != UA_STATUSCODE_BADMONITOREDITEMIDINVALID) {
             continue;
@@ -1007,6 +1067,8 @@ MonitoredItems_delete(UA_Client *client, UA_Client_Subscription *sub,
         /* Delete the internal representation */
         ZIP_ITER(MonitorItemsTree,&sub->monitoredItems,
                  MonitoredItem_delete_wrapper, &deleteMonitoredItem);
+        if(findSubscriptionById(client, subId) != sub)
+            return;
     }
 }
 
@@ -1035,8 +1097,8 @@ MonitoredItems_delete_handler(UA_Client *client, void *d, UA_UInt32 requestId, v
     MonitoredItems_delete(client, sub, request, response);
 
 cleanup:
-    if(cc->userCallback)
-        cc->userCallback(client, cc->userData, requestId, response);
+    if(cc->callback.deleteMonitoredItems)
+        cc->callback.deleteMonitoredItems(client, cc->userData, requestId, response);
     UA_DeleteMonitoredItemsRequest_delete(request);
     UA_free(cc);
 
@@ -1051,7 +1113,7 @@ UA_Client_MonitoredItems_delete(UA_Client *client,
     __UA_Client_Service(client, &request, &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSREQUEST],
                         &response, &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSRESPONSE]);
 
-    /* A problem occured remote? */
+    /* A problem occurred remote? */
     if(response.responseHeader.serviceResult != UA_STATUSCODE_GOOD)
         return response;
 
@@ -1093,7 +1155,7 @@ UA_Client_MonitoredItems_delete_async(UA_Client *client,
 
     UA_DeleteMonitoredItemsRequest_copy(&request, req_copy);
     cc->clientData = req_copy;
-    cc->userCallback = (UA_ClientAsyncServiceCallback)callback;
+    cc->callback.deleteMonitoredItems = callback;
     cc->userData = userdata;
 
     UA_StatusCode res =
@@ -1189,6 +1251,10 @@ MonitoredItems_prepareModify(UA_Client *client, UA_Client_Subscription *sub,
         UA_Client_MonitoredItem *mon = mons[i];
         if(!mon)
             continue;
+        /* Newly entering the pending re-key state (a fresh handle is
+         * always non-zero); a supersede keeps it pending, no double count. */
+        if(mon->pendingParameters.clientHandle == 0)
+            sub->pendingRekeys++;
         UA_MonitoringParameters_clear(&mon->pendingParameters);
         mon->pendingParameters = preparedParameters[i];
         memset(&preparedParameters[i], 0, sizeof(UA_MonitoringParameters));
@@ -1214,8 +1280,10 @@ MonitoredItems_reconcileModify(UA_Client_Subscription *sub,
         UA_Client_MonitoredItem *mon =
             findMonitoredItemById(sub, mimr->monitoredItemId);
         if(mon && mon->pendingParameters.clientHandle ==
-                  mimr->requestedParameters.clientHandle)
+                  mimr->requestedParameters.clientHandle) {
             UA_MonitoringParameters_clear(&mon->pendingParameters);
+            sub->pendingRekeys--;
+        }
     }
 }
 
@@ -1257,7 +1325,11 @@ UA_Client_MonitoredItems_modify(UA_Client *client,
                      &UA_TYPES[UA_TYPES_MODIFYMONITOREDITEMSREQUEST], &response,
                      &UA_TYPES[UA_TYPES_MODIFYMONITOREDITEMSRESPONSE]);
 
-    MonitoredItems_reconcileModify(sub, &modifiedRequest, &response);
+    /* The Subscription is removed if the Session was closed while waiting for
+     * the response */
+    sub = findSubscriptionById(client, modifiedRequest.subscriptionId);
+    if(sub)
+        MonitoredItems_reconcileModify(sub, &modifiedRequest, &response);
 
     unlockClient(client);
 
@@ -1281,11 +1353,9 @@ MonitoredItems_modify_async_handler(UA_Client *client, void *data,
     if(sub)
         MonitoredItems_reconcileModify(sub, request, response);
 
-    if(cc->userCallback) {
-        UA_ClientAsyncModifyMonitoredItemsCallback cb =
-            (UA_ClientAsyncModifyMonitoredItemsCallback)cc->userCallback;
-        cb(client, cc->userData, requestId, response);
-    }
+    if(cc->callback.modifyMonitoredItems)
+        cc->callback.modifyMonitoredItems(client, cc->userData,
+                                          requestId, response);
 
     UA_ModifyMonitoredItemsRequest_delete(request);
     UA_free(cc);
@@ -1310,6 +1380,13 @@ UA_Client_MonitoredItems_modify_async(UA_Client *client,
 
     lockClient(client);
 
+    res = __Client_AsyncServiceAdmission(client);
+    if(res != UA_STATUSCODE_GOOD) {
+        unlockClient(client);
+        UA_ModifyMonitoredItemsRequest_delete(requestCopy);
+        return res;
+    }
+
     /* Get the subscription */
     UA_Client_Subscription *sub = findSubscriptionById(client, request.subscriptionId);
     if(!sub) {
@@ -1333,15 +1410,14 @@ UA_Client_MonitoredItems_modify_async(UA_Client *client,
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     cc->clientData = requestCopy;
-    cc->userCallback = (UA_ClientAsyncServiceCallback)callback;
+    cc->callback.modifyMonitoredItems = callback;
     cc->userData = userdata;
 
     /* Call the service */
-    UA_StatusCode statusCode = __Client_AsyncService(
+    UA_StatusCode statusCode = __Client_AsyncServiceAdmitted(
         client, requestCopy, &UA_TYPES[UA_TYPES_MODIFYMONITOREDITEMSREQUEST],
         MonitoredItems_modify_async_handler,
         &UA_TYPES[UA_TYPES_MODIFYMONITOREDITEMSRESPONSE], cc, requestId);
-
     if(statusCode != UA_STATUSCODE_GOOD) {
         MonitoredItems_reconcileModify(sub, requestCopy, NULL);
         UA_ModifyMonitoredItemsRequest_delete(requestCopy);
@@ -1457,6 +1533,11 @@ findMonitoredItemForNotification(UA_Client_Subscription *sub,
     /* A notification is the authoritative signal that the server has started
      * to use the modified settings. Promote the embedded pending slot and
      * re-key the existing tree node. */
+    /* Skip the O(n) scan entirely when no re-key is pending: stops a
+     * malicious server from burning CPU on the single client thread by
+     * flooding notifications with unknown clientHandles (O(N*n)). */
+    if(sub->pendingRekeys == 0)
+        return NULL;
     mon = (UA_Client_MonitoredItem*)
         ZIP_ITER(MonitorItemsTree, &sub->monitoredItems,
                  MonitoredItem_findPendingByHandle, &clientHandle);
@@ -1467,15 +1548,17 @@ findMonitoredItemForNotification(UA_Client_Subscription *sub,
     UA_MonitoringParameters_clear(&mon->parameters);
     mon->parameters = mon->pendingParameters;
     UA_MonitoringParameters_init(&mon->pendingParameters);
+    sub->pendingRekeys--;
     EventFields_clear(&mon->eventFields);
     ZIP_INSERT(MonitorItemsTree, &sub->monitoredItems, mon);
     return mon;
 }
 
-static void
+static UA_Boolean
 processDataChangeNotification(UA_Client *client, UA_Client_Subscription *sub,
                               UA_DataChangeNotification *dataChangeNotification) {
     UA_LOCK_ASSERT(&client->clientMutex);
+    UA_UInt32 subId = sub->subscriptionId;
 
     for(size_t j = 0; j < dataChangeNotification->monitoredItemsSize; ++j) {
         UA_MonitoredItemNotification *min = &dataChangeNotification->monitoredItems[j];
@@ -1501,17 +1584,20 @@ processDataChangeNotification(UA_Client *client, UA_Client_Subscription *sub,
         if(mon->handler.dataChangeCallback) {
             void *subC = sub->context;
             void *monC = mon->context;
-            UA_UInt32 subId = sub->subscriptionId;
             UA_UInt32 monId = mon->monitoredItemId;
             mon->handler.dataChangeCallback(client, subId, subC, monId, monC, &min->value);
+            if(findSubscriptionById(client, subId) != sub)
+                return false;
         }
     }
+    return true;
 }
 
-static void
+static UA_Boolean
 processEventNotification(UA_Client *client, UA_Client_Subscription *sub,
                          UA_EventNotificationList *eventNotificationList) {
     UA_LOCK_ASSERT(&client->clientMutex);
+    UA_UInt32 subId = sub->subscriptionId;
 
     for(size_t j = 0; j < eventNotificationList->eventsSize; ++j) {
         UA_EventFieldList *efl = &eventNotificationList->events[j];
@@ -1534,6 +1620,9 @@ processEventNotification(UA_Client *client, UA_Client_Subscription *sub,
                          "EventNotification");
             continue;
         }
+
+        if(!mon->handler.eventCallback)
+            continue;
 
         /* Build the callback metadata from the active filter only when it is
          * first needed. After a promotion the cache is empty and rebuilt from
@@ -1563,50 +1652,66 @@ processEventNotification(UA_Client *client, UA_Client_Subscription *sub,
         mon->handler.eventCallback(client, sub->subscriptionId, sub->context,
                                    mon->monitoredItemId, mon->context,
                                    mon->eventFields);
+        if(findSubscriptionById(client, subId) != sub)
+            return false;
     }
+    return true;
 }
 
-static void
+static UA_Boolean
 processNotificationMessage(UA_Client *client, UA_Client_Subscription *sub,
                            UA_ExtensionObject *msg) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
     if(msg->encoding != UA_EXTENSIONOBJECT_DECODED)
-        return;
+        return true;
 
     /* Handle DataChangeNotification */
     if(msg->content.decoded.type == &UA_TYPES[UA_TYPES_DATACHANGENOTIFICATION]) {
         UA_DataChangeNotification *dataChangeNotification =
             (UA_DataChangeNotification *)msg->content.decoded.data;
-        processDataChangeNotification(client, sub, dataChangeNotification);
-        return;
+        return processDataChangeNotification(client, sub, dataChangeNotification);
     }
 
     /* Handle EventNotification */
     if(msg->content.decoded.type == &UA_TYPES[UA_TYPES_EVENTNOTIFICATIONLIST]) {
         UA_EventNotificationList *eventNotificationList =
             (UA_EventNotificationList *)msg->content.decoded.data;
-        processEventNotification(client, sub, eventNotificationList);
-        return;
+        return processEventNotification(client, sub, eventNotificationList);
     }
 
     /* Handle StatusChangeNotification */
     if(msg->content.decoded.type == &UA_TYPES[UA_TYPES_STATUSCHANGENOTIFICATION]) {
+        UA_StatusChangeNotification *scn =
+            (UA_StatusChangeNotification*)msg->content.decoded.data;
+        UA_StatusCode status = scn->status;
+        UA_UInt32 subId = sub->subscriptionId;
         if(sub->statusChangeCallback) {
             void *subC = sub->context;
-            UA_UInt32 subId = sub->subscriptionId;
-            sub->statusChangeCallback(client, subId, subC,
-                                      (UA_StatusChangeNotification*)msg->content.decoded.data);
+            sub->statusChangeCallback(client, subId, subC, scn);
+            if(findSubscriptionById(client, subId) != sub)
+                return false;
         } else {
             UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
                            "Dropped a StatusChangeNotification since no "
                            "callback is registered");
         }
-        return;
+        /* The server has deleted the Subscription or transferred it to another
+         * Session (Part 4, 5.14.1.1 and 5.14.7.1). Delete it locally. */
+        if(UA_StatusCode_isBad(status) ||
+           status == UA_STATUSCODE_GOODSUBSCRIPTIONTRANSFERRED) {
+            UA_LOG_INFO(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                        "Subscription %" PRIu32 " | Removed after a "
+                        "StatusChange with status %s", subId, UA_StatusCode_name(status));
+            __Client_Subscription_deleteInternal(client, sub);
+            return false;
+        }
+        return true;
     }
 
     UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
                    "Unknown notification message type");
+    return true;
 }
 
 void
@@ -1718,8 +1823,10 @@ __Client_Subscriptions_processPublishResponse(UA_Client *client, UA_PublishReque
         sub->sequenceNumber = msg->sequenceNumber;
 
     /* Process the notification messages */
-    for(size_t k = 0; k < msg->notificationDataSize; ++k)
-        processNotificationMessage(client, sub, &msg->notificationData[k]);
+    for(size_t k = 0; k < msg->notificationDataSize; ++k) {
+        if(!processNotificationMessage(client, sub, &msg->notificationData[k]))
+            return;
+    }
 
     /* Add the current NotificationMessage (SequenceNumber) to the list of
      * pending acks to be acknowledged. But only if it is in the list of
@@ -1772,9 +1879,16 @@ __Client_Subscriptions_clear(UA_Client *client) {
     }
 
     UA_Client_Subscription *sub;
-    UA_Client_Subscription *tmps;
-    LIST_FOREACH_SAFE(sub, &client->subscriptions, listEntry, tmps)
-        __Client_Subscription_deleteInternal(client, sub); /* force local removal */
+    /* Deletion callbacks may remove other subscriptions as well. */
+    while((sub = LIST_FIRST(&client->subscriptions))) {
+        /* Pop the head before callbacks run. Do not retain the next entry
+         * across deletion, since a callback can remove it as well. */
+        LIST_FIRST(&client->subscriptions) = LIST_NEXT(sub, listEntry);
+        if(LIST_FIRST(&client->subscriptions))
+            LIST_FIRST(&client->subscriptions)->listEntry.le_prev =
+                &LIST_FIRST(&client->subscriptions);
+        deleteSubscription(client, sub);
+    }
 
     client->monitoredItemHandles = 0;
 }
@@ -1799,6 +1913,8 @@ __Client_Subscriptions_backgroundPublishInactivityCheck(UA_Client *client) {
                 void *subC = sub->context;
                 UA_UInt32 subId = sub->subscriptionId;
                 client->config.subscriptionInactivityCallback(client, subId, subC);
+                if(findSubscriptionById(client, subId) != sub)
+                    return;
             }
             UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
                            "Inactivity for Subscription %" PRIu32 ".",
@@ -1832,7 +1948,7 @@ __Client_Subscriptions_backgroundPublish(UA_Client *client) {
             return;
         }
 
-        retval = __Client_AsyncService(client, request,
+        retval = __Client_AsyncServiceInternal(client, request,
                                          &UA_TYPES[UA_TYPES_PUBLISHREQUEST],
                                          processPublishResponseAsync,
                                          &UA_TYPES[UA_TYPES_PUBLISHRESPONSE],
@@ -1864,16 +1980,34 @@ UA_Client_MonitoredItems_setMonitoringMode(UA_Client *client,
     return response;
 }
 
+static void
+MonitoredItems_setMonitoringMode_async_handler(UA_Client *client, void *userdata,
+                                               UA_UInt32 requestId, void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.setMonitoringMode)
+        ctx->callback.setMonitoringMode(
+            client, ctx->userdata, requestId,
+            (UA_SetMonitoringModeResponse*)response);
+}
+
 UA_StatusCode
 UA_Client_MonitoredItems_setMonitoringMode_async(UA_Client *client,
                                                  const UA_SetMonitoringModeRequest request,
                                                  UA_ClientAsyncSetMonitoringModeCallback callback,
                                                  void *userdata, UA_UInt32 *requestId) {
-    return __UA_Client_AsyncService(client, &request,
-                                    &UA_TYPES[UA_TYPES_SETMONITORINGMODEREQUEST],
-                                    (UA_ClientAsyncServiceCallback)callback,
-                                    &UA_TYPES[UA_TYPES_SETMONITORINGMODERESPONSE],
-                                    userdata, requestId);
+    UA_AsyncCallbackContext ctx;
+    UA_StatusCode res;
+    ctx.callback.setMonitoringMode = callback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    res = __Client_AsyncServiceWithContext(
+        client, &request, &UA_TYPES[UA_TYPES_SETMONITORINGMODEREQUEST],
+        MonitoredItems_setMonitoringMode_async_handler,
+        &UA_TYPES[UA_TYPES_SETMONITORINGMODERESPONSE], NULL, &ctx, requestId);
+    unlockClient(client);
+    return res;
 }
 
 UA_SetTriggeringResponse
@@ -1885,14 +2019,32 @@ UA_Client_MonitoredItems_setTriggering(UA_Client *client,
     return response;
 }
 
+static void
+MonitoredItems_setTriggering_async_handler(UA_Client *client, void *userdata,
+                                           UA_UInt32 requestId, void *response) {
+    UA_AsyncCallbackContext *ctx = (UA_AsyncCallbackContext*)userdata;
+    if(ctx->callback.setTriggering)
+        ctx->callback.setTriggering(
+            client, ctx->userdata, requestId,
+            (UA_SetTriggeringResponse*)response);
+}
+
 UA_StatusCode
 UA_Client_MonitoredItems_setTriggering_async(UA_Client *client,
                                              const UA_SetTriggeringRequest request,
                                              UA_ClientAsyncSetTriggeringCallback callback,
                                              void *userdata, UA_UInt32 *requestId) {
-    return __UA_Client_AsyncService(client, &request,
-                                    &UA_TYPES[UA_TYPES_SETTRIGGERINGREQUEST],
-                                    (UA_ClientAsyncServiceCallback)callback,
-                                    &UA_TYPES[UA_TYPES_SETTRIGGERINGRESPONSE],
-                                    userdata, requestId);
+    UA_AsyncCallbackContext ctx;
+    UA_StatusCode res;
+    ctx.callback.setTriggering = callback;
+    ctx.userdata = userdata;
+    ctx.resultType = NULL;
+    ctx.attributeId = UA_ATTRIBUTEID_INVALID;
+    lockClient(client);
+    res = __Client_AsyncServiceWithContext(
+        client, &request, &UA_TYPES[UA_TYPES_SETTRIGGERINGREQUEST],
+        MonitoredItems_setTriggering_async_handler,
+        &UA_TYPES[UA_TYPES_SETTRIGGERINGRESPONSE], NULL, &ctx, requestId);
+    unlockClient(client);
+    return res;
 }
