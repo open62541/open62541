@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The .bsd of a model whose optional fields are only declared in the NodeSet
+     XML. The derived types repeat the inherited fields. -->
+<opc:TypeDictionary xmlns:opc="http://opcfoundation.org/BinarySchema/"
+                    xmlns:ua="http://opcfoundation.org/UA/"
+                    xmlns:tns="urn:open62541:test:optional-fields"
+                    TargetNamespace="urn:open62541:test:optional-fields">
+  <opc:StructuredType Name="Person" BaseType="ua:ExtensionObject">
+    <opc:Field Name="Id" TypeName="opc:UInt32"/>
+    <opc:Field Name="Age" TypeName="opc:UInt32"/>
+  </opc:StructuredType>
+  <!-- No optional fields of its own -->
+  <opc:StructuredType Name="Teacher" BaseType="tns:Person">
+    <opc:Field Name="Id" TypeName="opc:UInt32"/>
+    <opc:Field Name="Age" TypeName="opc:UInt32"/>
+    <opc:Field Name="Subject" TypeName="opc:UInt32"/>
+  </opc:StructuredType>
+  <!-- Inherited and own optional fields, two levels -->
+  <opc:StructuredType Name="Student" BaseType="tns:Person">
+    <opc:Field Name="Id" TypeName="opc:UInt32"/>
+    <opc:Field Name="Age" TypeName="opc:UInt32"/>
+    <opc:Field Name="University" TypeName="opc:UInt32"/>
+  </opc:StructuredType>
+  <opc:StructuredType Name="Assistant" BaseType="tns:Student">
+    <opc:Field Name="Id" TypeName="opc:UInt32"/>
+    <opc:Field Name="Age" TypeName="opc:UInt32"/>
+    <opc:Field Name="University" TypeName="opc:UInt32"/>
+    <opc:Field Name="Salary" TypeName="opc:UInt32"/>
+  </opc:StructuredType>
+  <!-- Owns pointers only because of the inherited optional field -->
+  <opc:StructuredType Name="Course" BaseType="ua:ExtensionObject">
+    <opc:Field Name="Teacher" TypeName="tns:Teacher"/>
+  </opc:StructuredType>
+</opc:TypeDictionary>

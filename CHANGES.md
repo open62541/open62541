@@ -503,6 +503,28 @@ enable registration management and network discovery services. mDNS announcement
 and browsing require an attached driver, built with
 `UA_ENABLE_DRIVER_MDNS_MDNSD` or `UA_ENABLE_DRIVER_MDNS_AVAHI`.
 
+### Optional structure fields from the NodeSet XML
+
+The datatype generator honours the `IsOptional` fields of the NodeSet XML
+passed via `FILE_XML` (`--xml`) and generates `UA_DATATYPEKIND_OPTSTRUCT`
+structures even when the .bsd omits the encoding-mask bits. Fields that are
+inherited from a base type stay optional in the derived types. The FULL
+namespace zero hands `Opc.Ua.NodeSet2.xml` to the generator.
+
+In namespace zero this affects only the Part 26 `UA_LogRecord`: `eventType`,
+`sourceNode`, `sourceName` and `traceContext` are now pointers, NULL if the
+field is absent. The layout and the binary encoding change also when the
+LogObject driver is disabled. Rebuild applications that use the type.
+
+### NodeIds of OPC UA 1.05.07
+
+`NodeIds.csv` takes the names for the NodeIds of Part 26 from UA 1.05.07. The
+standard has reassigned these numbers, so 54 macros `UA_NS0ID_*` of older drafts
+are removed without a replacement. They belong to the
+`TRUSTLISTOUTOFDATEALARMTYPE`, `PUBSUBDIAGNOSTICSROOTTYPE`,
+`PUBSUBDIAGNOSTICSCONNECTIONTYPE` and `NONEXCLUSIVELEVELALARMTYPE`. Use the
+NodeId of the node in the nodeset that the application loads.
+
 ### Optional UTC-only local time on POSIX
 
 The POSIX CMake option `UA_ARCH_LOCAL_TIME_IS_UTC` (default OFF) makes
