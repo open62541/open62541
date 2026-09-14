@@ -416,6 +416,11 @@ class NodeSet:
                 {}, [], False, "types", [], [str(schema / "Opc.Ua.Types.bsd")],
                 [nodeIds], [], {0: "http://opcfoundation.org/UA/"})
             standard.create_types()
+        # The .bsd omits the encoding mask of some types with optional fields
+        standardNodeset = schema / "Opc.Ua.NodeSet2.xml"
+        if standardNodeset.exists():
+            standard.applyOptionalFields(
+                standard.createOptionalFieldTable(str(standardNodeset)))
         for namespace, datatypes in standard.types.items():
             for datatype in datatypes.values():
                 if datatype.nodeId is None:
