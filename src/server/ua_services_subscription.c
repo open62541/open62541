@@ -183,6 +183,25 @@ Service_CreateSubscription(UA_Server *server, UA_Session *session,
     return true;
 }
 
+struct UpdateSamplingContext {
+    UA_Server *server;
+    UA_Double oldPublishingInterval;
+};
+
+static void *
+updateSamplingIntervalVisitor(void *context, UA_MonitoredItem *mon) {
+    struct UpdateSamplingContext *ctx =
+        (struct UpdateSamplingContext*)context;
+
+    if(mon->parameters.samplingInterval == mon->subscription->publishingInterval ||
+       mon->parameters.samplingInterval == ctx->oldPublishingInterval) {
+        UA_MonitoredItem_unregisterSampling(ctx->server, mon);
+        UA_MonitoredItem_registerSampling(ctx->server, mon);
+    }
+
+    return NULL;
+}
+
 UA_Boolean
 Service_ModifySubscription(UA_Server *server, UA_Session *session,
                            const void *request_, void *response_) {
@@ -216,20 +235,17 @@ Service_ModifySubscription(UA_Server *server, UA_Session *session,
         /* Change the repeated callback to the new interval. This cannot fail as
          * memory is reused. */
         if(sub->publishCallbackId > 0)
-            changeRepeatedCallbackInterval(server, sub->publishCallbackId,
-                                           sub->publishingInterval);
+            Subscription_setPublishTimer(server, sub);
 
         /* For each MonitoredItem check if it was/shall be attached to the
          * publish interval. This ensures that we have less cyclic callbacks
          * registered and that the notifications are fresh. */
-        UA_MonitoredItem *mon;
-        LIST_FOREACH(mon, &sub->monitoredItems, listEntry) {
-            if(mon->parameters.samplingInterval == sub->publishingInterval ||
-               mon->parameters.samplingInterval == oldPublishingInterval) {
-                UA_MonitoredItem_unregisterSampling(server, mon);
-                UA_MonitoredItem_registerSampling(server, mon);
-            }
-        }
+        struct UpdateSamplingContext ctx;
+        ctx.server = server;
+        ctx.oldPublishingInterval = oldPublishingInterval;
+
+        ZIP_ITER(UA_MonitoredItemIdTree, &sub->monitoredItemsById,
+                 updateSamplingIntervalVisitor, &ctx);
     }
 
     /* If the priority has changed, re-enter the subscription to the
@@ -535,6 +551,30 @@ setTransferredSequenceNumbers(const UA_Subscription *sub, UA_TransferResult *res
     return UA_STATUSCODE_GOOD;
 }
 
+static void *
+setMonitoredItemSubscriptionVisitor(void *context, UA_MonitoredItem *mon) {
+    mon->subscription = (UA_Subscription*)context;
+    return NULL;
+}
+
+/* The Session has the identity of the Session the Subscription was detached
+ * from. Same rules as the default AccessControl for attached Subscriptions: The
+ * same user. For anonymous users the same client application, which is only
+ * verified (against the client certificate) on secure SecureChannels. */
+static UA_Boolean
+isDetachedSubscriptionOwner(const UA_Subscription *sub, const UA_Session *session) {
+    if(!sub->ownerKnown || sub->ownerTokenType != session->userTokenType ||
+       !UA_String_equal(&sub->ownerUserId, &session->clientUserIdOfSession))
+        return false;
+    if(sub->ownerUserId.length > 0)
+        return true;
+    UA_Boolean secure = session->channel &&
+        session->channel->securityMode != UA_MESSAGESECURITYMODE_NONE;
+    return sub->ownerSecure && secure && sub->ownerApplicationUri.length > 0 &&
+        UA_String_equal(&sub->ownerApplicationUri,
+                        &session->clientDescription.applicationUri);
+}
+
 static void
 Operation_TransferSubscription(UA_Server *server, UA_Session *session,
                                const void *context /* UA_Boolean */,
@@ -565,6 +605,13 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 #ifdef UA_ENABLE_DIAGNOSTICS
         sub->transferredToSameClientCount++;
 #endif
+        return;
+    }
+
+    /* A detached Subscription has no Session to compare against. Check the
+     * identity of the Session it was detached from. */
+    if(!oldSession && !isDetachedSubscriptionOwner(sub, session)) {
+        result->statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
         return;
     }
 
@@ -610,6 +657,11 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
      * that all backpointers are set correctly. */
     memcpy(newSub, sub, sizeof(UA_Subscription));
 
+    /* The owner identity remains with (and is freed by) the original */
+    newSub->ownerKnown = false;
+    UA_String_init(&newSub->ownerUserId);
+    UA_String_init(&newSub->ownerApplicationUri);
+
     /* Set to the same state as the original subscription */
     newSub->publishCallbackId = 0;
     result->statusCode = Subscription_setState(server, newSub, sub->state);
@@ -629,14 +681,11 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
     sub->wasTransferred = true;
 
     /* Move over the MonitoredItems and adjust the backpointers */
-    LIST_INIT(&newSub->monitoredItems);
-    UA_MonitoredItem *mon, *mon_tmp;
-    LIST_FOREACH_SAFE(mon, &sub->monitoredItems, listEntry, mon_tmp) {
-        LIST_REMOVE(mon, listEntry);
-        mon->subscription = newSub;
-        LIST_INSERT_HEAD(&newSub->monitoredItems, mon, listEntry);
-    }
+    newSub->monitoredItemsById = sub->monitoredItemsById;
+    ZIP_INIT(&sub->monitoredItemsById);
     sub->monitoredItemsSize = 0;
+    ZIP_ITER(UA_MonitoredItemIdTree, &newSub->monitoredItemsById,
+             setMonitoredItemSubscriptionVisitor, newSub);
 
     /* Move over the samplingMonitoredItems and adjust the backpointers */
     LIST_INIT(&newSub->samplingMonitoredItems);
@@ -688,8 +737,21 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
     /* Set StatusChange in the original subscription and force publish. This
      * also removes the Subscription, even if there was no PublishResponse
      * queued to send a StatusChangeNotification. */
+    UA_Boolean publishReqQueued = oldSession && oldSession->responseQueueSize > 0;
     sub->statusChange = UA_STATUSCODE_GOODSUBSCRIPTIONTRANSFERRED;
     UA_Subscription_publish(server, sub);
+
+    /* No PublishRequest was queued on the old Session, so the original
+     * subscription remains until it can send the StatusChangeNotification.
+     * Mark it late and move it to the front of the Session's queue. Then the
+     * next PublishRequest of the old Session is answered with the
+     * StatusChangeNotification and not with the notifications (or keep-alive)
+     * of another late Subscription. */
+    if(oldSession && !publishReqQueued && sub->session == oldSession) {
+        sub->late = true;
+        TAILQ_REMOVE(&oldSession->subscriptions, sub, sessionListEntry);
+        TAILQ_INSERT_HEAD(&oldSession->subscriptions, sub, sessionListEntry);
+    }
 
     /* Re-create notifications with the current values for the new subscription */
     if(*sendInitialValues)

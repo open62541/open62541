@@ -1,36 +1,37 @@
+########################
+# Basic CMake Settings #
+###################### #
+
 cmake_minimum_required(VERSION 3.13)
+# set(CMAKE_VERBOSE_MAKEFILE ON)
 
-# Default android platform of android.toolchain.cmake is "19" but we need "24" for "epoll_create1" and "<ifaddrs.h>"
-set(ANDROID_PLATFORM 24)
-
+# Define the open62541 project
 if(UA_BUILD_FUZZING OR UA_BUILD_OSS_FUZZ OR UA_BUILD_FUZZING_CORPUS)
     project(open62541) # We need to have C++ support configured for fuzzing
 else()
     project(open62541 C) # Do not look for a C++ compiler
 endif()
 
+# Early Zephyr handling. The actual architecture definitions are below.
 if(ZEPHYR_BASE)
   if(NOT CONFIG_OPEN62541)
     return()
   endif()
-  include(arch/zephyr/zephyr.cmake)
-  add_compile_definitions(UA_ARCH_HEADER="${PROJECT_SOURCE_DIR}/arch/zephyr/zephyr_arch.h")
+  include(arch/zephyr/zephyr_base.cmake)
 endif()
 
-# set(CMAKE_VERBOSE_MAKEFILE ON)
+# Early Android handling.
+# android.toolchain.cmake is "19" but we need "24" for epoll_create1 and ifaddrs.h.
+set(ANDROID_PLATFORM 24)
 
+# Load CMake packages
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/tools/cmake")
-
 find_package(Python3 REQUIRED)
 find_package(Git)
-
 include(AssignSourceGroup)
 include(GNUInstallDirs)
 
-#############################
-# Compiled binaries folders #
-#############################
-
+# Put binaries into a /bin subfolder
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -44,7 +45,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # overwritten with more detailed information if git is available.
 set(OPEN62541_VER_MAJOR 1)
 set(OPEN62541_VER_MINOR 5)
-set(OPEN62541_VER_PATCH 6)
+set(OPEN62541_VER_PATCH 10)
 set(OPEN62541_VER_LABEL "") # like "-rc1" or "-g4538abcd" or "-g4538abcd-dirty"
 set(OPEN62541_VER_COMMIT "unknown-commit")
 
@@ -72,6 +73,7 @@ set(UA_ARCHITECTURES "none" "posix" "win32" "zephyr" "freertos-lwip" "posix-lwip
 set(UA_ARCHITECTURE "" CACHE STRING "Architecture to build open62541 for")
 SET_PROPERTY(CACHE UA_ARCHITECTURE PROPERTY STRINGS "" ${UA_ARCHITECTURES})
 
+# Use win32 or posix if no architecture is selected
 if("${UA_ARCHITECTURE}" STREQUAL "")
     if(WIN32)
         set(UA_ARCHITECTURE "win32" CACHE STRING ""  FORCE)
@@ -111,15 +113,11 @@ option(UA_ENABLE_AMALGAMATION "Concatenate the library to a single file open6254
 option(BUILD_SHARED_LIBS "Enable building of shared libraries (dll/so)" OFF)
 set(UA_LOGLEVEL 100 CACHE STRING "Minimal level for logs (in addition to the log plugin settings) (100=TRACE, 200=DEBUG, 300=INFO, 400=WARNING, 500=ERROR, 600=FATAL)")
 option(UA_ENABLE_DIAGNOSTICS "Enable diagnostics information exposed by the server" ON)
-option(UA_ENABLE_METHODCALLS "Enable the Method service set" ON)
 option(UA_ENABLE_SUBSCRIPTIONS "Enable subscriptions support" ON)
 option(UA_ENABLE_SUBSCRIPTIONS_EVENTS "Enable event monitoring" ON)
-option(UA_ENABLE_DA "Enable OPC UA DataAccess (Part 8) definitions" ON)
 option(UA_ENABLE_HISTORIZING "Enable basic support for historical access (client and server)" ON)
-option(UA_ENABLE_DISCOVERY "Enable Discovery Service (LDS)" ON)
 option(UA_ENABLE_JSON_ENCODING "Enable JSON encoding" ON)
 option(UA_ENABLE_XML_ENCODING "Enable XML encoding" ON)
-option(UA_ENABLE_NODESETLOADER "Enable nodesetLoader public API" OFF)
 option(UA_ENABLE_DATATYPES_ALL "Generate all datatypes for namespace zero (uses more binary space)" ON)
 option(UA_ENABLE_RBAC "Enable Role-Based Access Control (EXPERIMENTAL - NOT FOR PRODUCTION)" OFF)
 
@@ -135,7 +133,8 @@ if(UA_INFORMATION_MODEL_AUTOLOAD AND NOT UA_BUILD_FUZZING)
     # Detect whether any loaded companion spec requires the RoleSet node
     set(UA_NODESET_INJECTOR_NEEDS_ROLESET OFF)
     foreach(_model ${UA_INFORMATION_MODEL_AUTOLOAD})
-        if(_model STREQUAL "GDS" OR _model STREQUAL "Onboarding" OR _model STREQUAL "UAFX-Data")
+        if(_model STREQUAL "GDS" OR _model STREQUAL "Onboarding" OR _model STREQUAL "UAFX-Data" OR
+           _model STREQUAL "DemoModel" OR _model STREQUAL "TestModel")
             set(UA_NODESET_INJECTOR_NEEDS_ROLESET ON)
         endif()
     endforeach()
@@ -159,13 +158,20 @@ option(UA_ENABLE_INLINABLE_EXPORT "Export 'static inline' methods as regular API
 mark_as_advanced(UA_ENABLE_INLINABLE_EXPORT)
 
 # Drivers
+option(UA_ENABLE_DRIVER_FILE_TRANSFER "Enable the file transfer driver" ON)
+mark_as_advanced(UA_ENABLE_DRIVER_FILE_TRANSFER)
 option(UA_ENABLE_DRIVER_GDS_RECEIVER "Enable the GDS Receiver driver" OFF)
 mark_as_advanced(UA_ENABLE_DRIVER_GDS_RECEIVER)
 option(UA_ENABLE_DRIVER_MDNS_AVAHI "Enable the Avahi mDNS discovery driver" OFF)
 mark_as_advanced(UA_ENABLE_DRIVER_MDNS_AVAHI)
-set(UA_ENABLE_DISCOVERY_MULTICAST_MDNSD OFF)
-set(UA_ENABLE_DISCOVERY_MULTICAST_AVAHI OFF)
 set(UA_FILE_MDNSD "${PROJECT_SOURCE_DIR}/deps/mdnsd/libmdnsd/mdnsd.c")
+set(MDNS_MDNSD_DEFAULT OFF)
+if(UA_ARCHITECTURE_POSIX AND NOT UA_ARCHITECTURE_LWIP AND
+   NOT UA_ENABLE_DRIVER_MDNS_AVAHI AND EXISTS "${UA_FILE_MDNSD}")
+    set(MDNS_MDNSD_DEFAULT ON)
+endif()
+option(UA_ENABLE_DRIVER_MDNS_MDNSD "Enable the bundled mdnsd mDNS discovery driver" ${MDNS_MDNSD_DEFAULT})
+mark_as_advanced(UA_ENABLE_DRIVER_MDNS_MDNSD)
 
 option(UA_ENABLE_LWS
        "Enable the libwebsockets provider for HTTP and WebSocket transports"
@@ -202,7 +208,7 @@ if(UA_ENABLE_EVENTLOOP_GLIB)
     endif()
 endif()
 
-# security provider
+# Security provider
 set(UA_ENCRYPTION_PLUGINS "MBEDTLS" "OPENSSL" "LIBRESSL")
 set(UA_ENABLE_ENCRYPTION OFF CACHE STRING "Encryption support (LibreSSL EXPERIMENTAL)")
 SET_PROPERTY(CACHE UA_ENABLE_ENCRYPTION PROPERTY STRINGS "OFF" ${UA_ENCRYPTION_PLUGINS})
@@ -302,7 +308,6 @@ endif()
 
 if(UA_BUILD_FUZZING OR UA_BUILD_OSS_FUZZ OR UA_BUILD_FUZZING_CORPUS)
     # Force enable options not passed in the build script, to also fuzzy-test this code
-    set(UA_ENABLE_DISCOVERY ON CACHE STRING "" FORCE)
     set(UA_ENABLE_HISTORIZING ON CACHE STRING "" FORCE)
     set(UA_ENABLE_JSON_ENCODING ON CACHE STRING "" FORCE)
     set(UA_ENABLE_SUBSCRIPTIONS ON CACHE STRING "" FORCE)
@@ -313,18 +318,6 @@ endif()
 #if((UA_ENABLE_SUBSCRIPTIONS_EVENTS) AND (NOT (UA_ENABLE_SUBSCRIPTIONS AND UA_NAMESPACE_ZERO STREQUAL "FULL")))
 #    message(FATAL_ERROR "Unable to enable events without UA_ENABLE_SUBSCRIPTIONS and full namespace 0")
 #endif()
-
-if(UA_ENABLE_DRIVER_MDNS_AVAHI AND NOT UA_ENABLE_DISCOVERY)
-    message(FATAL_ERROR "UA_ENABLE_DRIVER_MDNS_AVAHI requires UA_ENABLE_DISCOVERY")
-endif()
-
-if(UA_ENABLE_DISCOVERY)
-    if(UA_ENABLE_DRIVER_MDNS_AVAHI)
-        set(UA_ENABLE_DISCOVERY_MULTICAST_AVAHI ON)
-    elseif(UA_ARCHITECTURE_POSIX AND EXISTS "${UA_FILE_MDNSD}")
-        set(UA_ENABLE_DISCOVERY_MULTICAST_MDNSD ON)
-    endif()
-endif()
 
 # Advanced options
 option(UA_ENABLE_COVERAGE "Enable gcov coverage" OFF)
@@ -364,9 +357,6 @@ endif()
 
 option(UA_ENABLE_PUBSUB_INFORMATIONMODEL "Enable PubSub information model twin" ${UA_ENABLE_PUBSUB})
 if(UA_ENABLE_PUBSUB_INFORMATIONMODEL)
-    if(NOT UA_ENABLE_METHODCALLS)
-        message(FATAL_ERROR "PubSub information model representation requires UA_ENABLE_METHODCALLS.")
-    endif()
     if(UA_NAMESPACE_ZERO STREQUAL "MINIMAL")
         message(FATAL_ERROR "PubSub information model representation cannot be used with MINIMAL namespace zero.")
     endif()
@@ -388,6 +378,7 @@ option(UA_ENABLE_MQTT "Enable MQTT connections for the EventLoop" OFF)
 mark_as_advanced(UA_ENABLE_MQTT)
 if(UA_ENABLE_MQTT)
     set(UA_FILE_MQTT "${PROJECT_SOURCE_DIR}/deps/mqtt-c/src/mqtt.c")
+    message(WARNING "The MQTT-C library (UA_ENABLE_MQTT) is deprecated and has known, unfixed issues. Only use it with a trusted broker over a protected connection.")
     if(NOT EXISTS "${UA_FILE_MQTT}")
         message(FATAL_ERROR "UA_ENABLE_MQTT requires the mqtt-c dependency. "
                             "Fetch submodules or provide deps/mqtt-c locally.")
@@ -510,20 +501,30 @@ set(open62541_LIBRARIES "")
 set(open62541_PUBLIC_LIBRARIES "")
 set(pkgcfg_libsprivate "")
 set(pkgcfg_requiresprivate "")
-if("${UA_ARCHITECTURE}" STREQUAL "posix")
-    list(APPEND open62541_LIBRARIES "m")
-    list(APPEND pkgcfg_libsprivate "-lm")
-    if(UA_MULTITHREADING GREATER_EQUAL 100 OR UA_BUILD_UNIT_TESTS AND NOT ANDROID_NDK_TOOLCHAIN_INCLUDED)
-        list(APPEND open62541_PUBLIC_LIBRARIES "pthread")
-        list(APPEND pkgcfg_libsprivate "-lpthread")
-    endif()
-    if(NOT APPLE AND (NOT ${CMAKE_SYSTEM_NAME} MATCHES "OpenBSD") AND NOT ANDROID_NDK_TOOLCHAIN_INCLUDED)
-        list(APPEND open62541_LIBRARIES "rt")
-        list(APPEND pkgcfg_libsprivate "-lrt")
-    endif()
+
+unset(UA_ARCHITECTURE_INCLUDE) # To be set by the architecture-specific cmake file
+if("${UA_ARCHITECTURE}" STREQUAL "none" OR
+   "${UA_ARCHITECTURE}" STREQUAL "posix" OR
+   "${UA_ARCHITECTURE}" STREQUAL "posix-lwip" OR
+   "${UA_ARCHITECTURE}" STREQUAL "win32")
+    include("${PROJECT_SOURCE_DIR}/arch/posix/posix.cmake")
+elseif(UA_ARCHITECTURE_FREERTOS)
+    include("${PROJECT_SOURCE_DIR}/arch/freertos/freertos.cmake")
+elseif("${UA_ARCHITECTURE}" STREQUAL "zephyr")
+    include("${PROJECT_SOURCE_DIR}/arch/zephyr/zephyr.cmake")
+endif()
+
+if("${UA_ARCHITECTURE}" STREQUAL "posix-lwip")
+    # The default TAP interface is shared across EventLoops. Its initialization
+    # is synchronized independently of UA_MULTITHREADING.
+    list(APPEND open62541_PUBLIC_LIBRARIES "pthread")
+    list(APPEND pkgcfg_libsprivate "-lpthread")
 elseif("${UA_ARCHITECTURE}" STREQUAL "win32")
     list(APPEND open62541_LIBRARIES "ws2_32")
     list(APPEND open62541_LIBRARIES "iphlpapi")
+    # bcrypt provides BCryptGenRandom, used as a random source for
+    # identifiers that must not repeat across server processes
+    list(APPEND open62541_LIBRARIES "bcrypt")
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL)
@@ -532,10 +533,6 @@ if(UA_ENABLE_ENCRYPTION_OPENSSL)
     find_package(OpenSSL REQUIRED)
     list(APPEND open62541_LIBRARIES "${OPENSSL_LIBRARIES}")
     list(APPEND pkgcfg_requiresprivate "openssl")
-    if(WIN32)
-        # Add bestcrypt for windows systems
-        list(APPEND open62541_LIBRARIES bcrypt)
-    endif()
 endif()
 
 if(UA_ENABLE_ENCRYPTION_LIBRESSL)
@@ -544,8 +541,7 @@ if(UA_ENABLE_ENCRYPTION_LIBRESSL)
     list(APPEND open62541_LIBRARIES ${LIBRESSL_LIBRARIES})
     list(APPEND pkgcfg_requiresprivate "openssl")
     if(WIN32)
-        # Add bestcrypt for random generator and ws2_32 for crypto
-        list(APPEND open62541_LIBRARIES ws2_32 bcrypt)
+        list(APPEND open62541_LIBRARIES ws2_32)
     endif()
 endif()
 
@@ -556,10 +552,6 @@ if(UA_ENABLE_ENCRYPTION_MBEDTLS)
     find_package(MbedTLS REQUIRED)
     list(APPEND open62541_LIBRARIES ${MBEDTLS_LIBRARIES})
     list(APPEND pkgcfg_requiresprivate "mbedtls")
-    if(WIN32)
-        # Add bestcrypt for windows systems
-        list(APPEND open62541_LIBRARIES bcrypt)
-    endif()
 endif()
 
 if(UA_ENABLE_TPM2_SECURITY)
@@ -585,6 +577,7 @@ if(UA_ENABLE_LWS)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
         set_source_files_properties(
             ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_lws.c
+            ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_lws_tls.c
             ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http.c
             ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_client.c
             ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_server.c
@@ -639,7 +632,7 @@ if(MINGW)
     list(APPEND open62541_LIBRARIES ws2_32 ssp)
 endif()
 
-if(UA_ENABLE_DISCOVERY_MULTICAST_AVAHI)
+if(UA_ENABLE_DRIVER_MDNS_AVAHI)
     find_package(PkgConfig REQUIRED)
     pkg_search_module(AVAHI REQUIRED avahi-client)
     include_directories(${AVAHI_INCLUDE_DIRS})
@@ -888,8 +881,20 @@ if(MSVC)
   endif()
 endif()
 
-if(UA_BUILD_FUZZING OR UA_BUILD_OSS_FUZZ)
-    add_compile_definitions(UA_ARCH_HEADER="${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_arch.h")
+option(UA_ENABLE_MALLOC_SINGLETON "Enable allocator hooks for allocation failure tests" OFF)
+mark_as_advanced(UA_ENABLE_MALLOC_SINGLETON)
+if(UA_ENABLE_MALLOC_SINGLETON)
+    add_compile_definitions(UA_ENABLE_MALLOC_SINGLETON)
+    if(NOT UA_BUILD_FUZZING AND NOT UA_BUILD_OSS_FUZZ)
+        add_compile_definitions(UA_ENABLE_MALLOC_SINGLETON_IMPLEMENTATION)
+    endif()
+endif()
+if(UA_BUILD_FUZZING OR UA_BUILD_OSS_FUZZ OR UA_ENABLE_MALLOC_SINGLETON)
+    if(MSVC)
+        add_compile_options("/FI${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_arch.h")
+    else()
+        add_compile_options("SHELL:-include \"${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_arch.h\"")
+    endif()
 endif()
 
 #########################
@@ -904,6 +909,7 @@ configure_file(include/open62541/config.h.in ${PROJECT_BINARY_DIR}/src_generated
 
 # Exported headers
 set(exported_headers ${PROJECT_BINARY_DIR}/src_generated/open62541/config.h
+                     ${PROJECT_BINARY_DIR}/src_generated/open62541/${UA_ARCHITECTURE_INCLUDE}
                      ${PROJECT_BINARY_DIR}/src_generated/open62541/statuscodes.h
                      ${PROJECT_BINARY_DIR}/src_generated/open62541/nodeids.h
                      ${PROJECT_SOURCE_DIR}/include/open62541/common.h
@@ -924,6 +930,7 @@ set(exported_headers ${PROJECT_BINARY_DIR}/src_generated/open62541/config.h
                      ${PROJECT_SOURCE_DIR}/include/open62541/server.h
                      ${PROJECT_SOURCE_DIR}/include/open62541/driver/alarms_conditions.h
                      ${PROJECT_SOURCE_DIR}/include/open62541/driver/mdns.h
+                     ${PROJECT_SOURCE_DIR}/include/open62541/driver/file_transfer.h
                      ${PROJECT_SOURCE_DIR}/include/open62541/pubsub.h
                      ${PROJECT_SOURCE_DIR}/include/open62541/plugin/nodestore.h)
 
@@ -938,12 +945,14 @@ set(lib_headers ${PROJECT_SOURCE_DIR}/deps/open62541_queue.h
                 ${PROJECT_SOURCE_DIR}/deps/mp_printf.h
                 ${PROJECT_SOURCE_DIR}/deps/utf8.h
                 ${PROJECT_SOURCE_DIR}/deps/itoa.h
+                ${PROJECT_SOURCE_DIR}/deps/yxml.h
                 ${PROJECT_SOURCE_DIR}/deps/ziptree.h
                 ${PROJECT_SOURCE_DIR}/deps/parse_num.h
-                ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_binary.h
+                ${PROJECT_SOURCE_DIR}/src/ua_types_encoding.h
                 ${PROJECT_BINARY_DIR}/src_generated/open62541/transport_generated.h
                 ${PROJECT_SOURCE_DIR}/src/ua_securechannel.h
                 ${PROJECT_SOURCE_DIR}/src/util/ua_util_internal.h
+                ${PROJECT_SOURCE_DIR}/src/util/nodeset_loader/ua_nodeset_loader_internal.h
                 ${PROJECT_SOURCE_DIR}/src/server/ua_session.h
                 ${PROJECT_SOURCE_DIR}/src/server/ua_subscription.h
                 ${PROJECT_SOURCE_DIR}/src/server/ua_services.h
@@ -956,7 +965,7 @@ if(UA_ENABLE_AMALGAMATION OR (UA_ENABLE_ENCRYPTION AND UA_ARCHITECTURE_WIN32))
 endif()
 
 set(lib_sources ${PROJECT_SOURCE_DIR}/src/ua_types.c
-                ${PROJECT_SOURCE_DIR}/src/ua_types_definition.c
+                ${PROJECT_SOURCE_DIR}/src/ua_types_description.c
                 ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_binary.c
                 ${PROJECT_BINARY_DIR}/src_generated/open62541/types_generated.c
                 ${PROJECT_BINARY_DIR}/src_generated/open62541/transport_generated.c
@@ -964,6 +973,9 @@ set(lib_sources ${PROJECT_SOURCE_DIR}/src/ua_types.c
                 ${PROJECT_SOURCE_DIR}/src/util/ua_util.c
                 ${PROJECT_SOURCE_DIR}/src/util/ua_types_lex.c
                 ${PROJECT_SOURCE_DIR}/src/util/ua_encryptedsecret.c
+                ${PROJECT_SOURCE_DIR}/src/util/nodeset_loader/ua_nodeset.c
+                ${PROJECT_SOURCE_DIR}/src/util/nodeset_loader/ua_nodeset_loader.c
+                ${PROJECT_SOURCE_DIR}/src/util/nodeset_loader/ua_nodeset_loader_apply.c
                 ${PROJECT_SOURCE_DIR}/src/ua_securechannel.c
                 ${PROJECT_SOURCE_DIR}/src/ua_securechannel_crypto.c
                 # server
@@ -973,6 +985,7 @@ set(lib_sources ${PROJECT_SOURCE_DIR}/src/ua_types.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_server_ns0.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_server_ns0_diagnostics.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_server_config.c
+                ${PROJECT_SOURCE_DIR}/src/server/ua_server_discovery.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_transport_tcp.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_transport_tcp_reverse.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_server_utils.c
@@ -991,19 +1004,37 @@ set(lib_sources ${PROJECT_SOURCE_DIR}/src/ua_types.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_services_subscription.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_services_monitoreditem.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_services_securechannel.c
-                ${PROJECT_SOURCE_DIR}/src/server/ua_services_nodemanagement.c)
+                ${PROJECT_SOURCE_DIR}/src/server/ua_services_nodemanagement.c
+                # client
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client.c
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client_connect.c
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client_connect_http.c
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client_discovery.c
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client_highlevel.c
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client_subscriptions.c
+                ${PROJECT_SOURCE_DIR}/src/client/ua_client_util.c)
 
 if(UA_ENABLE_DRIVER_GDS_RECEIVER)
     list(APPEND exported_headers
          ${PROJECT_SOURCE_DIR}/include/open62541/driver/gds_receiver.h)
     list(APPEND lib_headers
+         ${PROJECT_SOURCE_DIR}/drivers/gds_common/gds_common.h
          ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_internal.h)
     list(APPEND lib_sources
+         ${PROJECT_SOURCE_DIR}/drivers/gds_common/gds_common.c
          ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver.c
-         ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_ns0.c)
+         ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_ns0.c
+         ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_trustlist.c)
 endif()
 
 if(UA_ENABLE_RBAC)
+    # RBAC uses the well-known TrustedApplication role and the matching
+    # IdentityCriteriaType value. Both are missing from tools/schema, which is
+    # an older revision than the ua-nodeset submodule used for FULL.
+    # TODO: lift the restriction by aligning tools/schema with that revision.
+    if(NOT UA_NAMESPACE_ZERO STREQUAL "FULL")
+        message(FATAL_ERROR "RBAC requires UA_NAMESPACE_ZERO=FULL")
+    endif()
     list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/src/server/ua_server_rbac.c)
     list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/src/server/ua_server_ns0_rbac.c)
     list(APPEND internal_headers ${PROJECT_SOURCE_DIR}/src/server/ua_server_rbac.h)
@@ -1024,22 +1055,14 @@ set(lib_sources ${lib_sources}
                 ${PROJECT_SOURCE_DIR}/deps/mp_printf.c
                 ${PROJECT_SOURCE_DIR}/deps/utf8.c
                 ${PROJECT_SOURCE_DIR}/deps/itoa.c
+                ${PROJECT_SOURCE_DIR}/deps/yxml.c
                 ${PROJECT_SOURCE_DIR}/deps/ziptree.c
-                ${PROJECT_SOURCE_DIR}/deps/parse_num.c)
+                ${PROJECT_SOURCE_DIR}/deps/parse_num.c
+                ${PROJECT_SOURCE_DIR}/deps/strtod.c)
 
 if(UA_GENERATED_NAMESPACE_ZERO)
     list(APPEND lib_headers ${PROJECT_BINARY_DIR}/src_generated/open62541/namespace0_generated.h)
     list(APPEND lib_sources ${PROJECT_BINARY_DIR}/src_generated/open62541/namespace0_generated.c)
-endif()
-
-if(UA_ENABLE_DISCOVERY OR UA_ENABLE_AMALGAMATION)
-    list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/src/client/ua_client.c
-                            ${PROJECT_SOURCE_DIR}/src/client/ua_client_connect.c
-                            ${PROJECT_SOURCE_DIR}/src/client/ua_client_connect_http.c
-                            ${PROJECT_SOURCE_DIR}/src/client/ua_client_discovery.c
-                            ${PROJECT_SOURCE_DIR}/src/client/ua_client_highlevel.c
-                            ${PROJECT_SOURCE_DIR}/src/client/ua_client_subscriptions.c
-                            ${PROJECT_SOURCE_DIR}/src/client/ua_client_util.c)
 endif()
 
 if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
@@ -1053,12 +1076,20 @@ if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
                             ${PROJECT_SOURCE_DIR}/src/util/ua_eventfilter_grammar.c)
 endif()
 
+if(UA_ENABLE_DIAGNOSTICS)
+    # ua_server_ns0_diagnostics.c looks up struct members by name via
+    # UA_DataType_getStructMember, which only exists with type descriptions
+    if(NOT UA_ENABLE_TYPEDESCRIPTION)
+        message(FATAL_ERROR "Diagnostics require type descriptions to be enabled")
+    endif()
+endif()
+
 if(UA_ENABLE_JSON_ENCODING)
     if(NOT UA_ENABLE_TYPEDESCRIPTION)
         message(FATAL_ERROR "JSON encoding requires parsing and type descriptions to be enabled")
     endif()
-    list(APPEND lib_headers ${PROJECT_SOURCE_DIR}/deps/cj5.h
-                            ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_json.h)
+    # The encoding header uses cj5 types. Keep cj5 first for amalgamation.
+    list(PREPEND lib_headers ${PROJECT_SOURCE_DIR}/deps/cj5.h)
     list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/deps/cj5.c
                             ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_json.c)
     if(UA_ENABLE_PUBSUB)
@@ -1090,158 +1121,14 @@ if(UA_ENABLE_XML_ENCODING)
     if(NOT UA_ENABLE_TYPEDESCRIPTION)
         message(FATAL_ERROR "XML encoding requires parsing and type descriptions to be enabled")
     endif()
-    list(APPEND lib_headers ${PROJECT_SOURCE_DIR}/deps/yxml.h
-                            ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_xml.h)
-    list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/deps/yxml.c
-                            ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_xml.c)
+    list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/src/ua_types_encoding_xml.c)
 else()
     message(WARNING "UA_ENABLE_XML_ENCODING is not enabled. Value attributes will not be extracted from XML.")
 endif()
 
-if(UA_DEBUG_DUMP_PKGS)
-    list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/plugins/ua_debug_dump_pkgs.c)
-endif()
+include("${PROJECT_SOURCE_DIR}/tools/cmake/mdnsd.cmake")
 
-if(UA_ENABLE_DISCOVERY_MULTICAST_MDNSD)
-    if(NOT UA_ARCHITECTURE_POSIX)
-        message(FATAL_ERROR "The bundled mdnsd discovery driver requires UA_ARCHITECTURE=posix")
-    endif()
-
-    # Copy mdnsd libmdnsd files into src_generated/mdnsd/.
-    set(MDNSD_GENERATED_DIR "${PROJECT_BINARY_DIR}/src_generated/mdnsd")
-    file(MAKE_DIRECTORY "${MDNSD_GENERATED_DIR}")
-
-    set(MDNSD_LIBMDNSD_HEADERS 1035.h xht.h sdtxt.h inet.h mdnsd.h)
-    set(MDNSD_LIBMDNSD_SOURCES 1035.c xht.c sdtxt.c inet.c mdnsd.c log.c)
-
-    foreach(_f IN LISTS MDNSD_LIBMDNSD_HEADERS MDNSD_LIBMDNSD_SOURCES)
-        configure_file(
-            "${PROJECT_SOURCE_DIR}/deps/mdnsd/libmdnsd/${_f}"
-            "${MDNSD_GENERATED_DIR}/${_f}"
-            COPYONLY)
-        file(READ "${MDNSD_GENERATED_DIR}/${_f}" _content)
-        # Ensure open62541/config.h (which sets _GNU_SOURCE etc.) is included
-        # before any system header, then remove any original config.h include.
-        string(PREPEND _content "#include \"open62541/config.h\"\n")
-        string(REGEX REPLACE "#include \"config\\.h\"\n?" "" _content "${_content}")
-        string(REGEX REPLACE "([^A-Za-z0-9_])class([^A-Za-z0-9_])" "\\1clazz\\2"
-               _content "${_content}")
-        string(REGEX REPLACE "([^A-Za-z0-9_])class([^A-Za-z0-9_])" "\\1clazz\\2"
-               _content "${_content}")
-        string(REGEX REPLACE "([^A-Za-z0-9_])new([^A-Za-z0-9_])" "\\1new_\\2"
-               _content "${_content}")
-        string(REGEX REPLACE "([^A-Za-z0-9_])new([^A-Za-z0-9_])" "\\1new_\\2"
-               _content "${_content}")
-        if(_f STREQUAL "mdnsd.h")
-            string(REPLACE "#define DBG(fmt, args...)  mdnsd_log(LOG_DEBUG, \"%s(): \" fmt, __func__, ##args)"
-                           "#define DBG(fmt, ...)  mdnsd_log(LOG_DEBUG, \"%s(): \" fmt, __func__, __VA_ARGS__)"
-                           _content "${_content}")
-            string(REPLACE "#define INFO(fmt, args...) mdnsd_log(LOG_INFO, \"%s(): \" fmt, __func__, ##args)"
-                           "#define INFO(fmt, ...) mdnsd_log(LOG_INFO, \"%s(): \" fmt, __func__, __VA_ARGS__)"
-                           _content "${_content}")
-            string(REPLACE "#define NOTE(fmt, args...) mdnsd_log(LOG_NOTICE, fmt, ##args)"
-                           "#define NOTE(...) mdnsd_log(LOG_NOTICE, __VA_ARGS__)"
-                           _content "${_content}")
-            string(REPLACE "#define WARN(fmt, args...) mdnsd_log(LOG_WARNING, fmt, ##args)"
-                           "#define WARN(...) mdnsd_log(LOG_WARNING, __VA_ARGS__)"
-                           _content "${_content}")
-            string(REPLACE "#define ERR(fmt, args...)  mdnsd_log(LOG_ERR, fmt, ##args)"
-                           "#define ERR(...)  mdnsd_log(LOG_ERR, __VA_ARGS__)"
-                           _content "${_content}")
-        endif()
-        if(_f STREQUAL "xht.c")
-            string(REPLACE
-[=[	_xht_set(h, ckey, cval, 1);]=]
-[=[	if (!_xht_set(h, ckey, cval, 1)) {
-		free(ckey);
-		free(cval);
-	}]=]
-                _content "${_content}")
-        elseif(_f STREQUAL "mdnsd.c")
-            string(REPLACE
-[=[		c->rr.rdname = strdup(r->known.ns.name);]=]
-[=[		if (!r->known.ns.name) {
-			free(c->rr.rdata);
-			free(c->rr.name);
-			free(c);
-			return 1;
-		}
-		c->rr.rdname = strdup(r->known.ns.name);]=]
-                _content "${_content}")
-            string(REPLACE
-[=[		c->rr.rdname = strdup(r->known.srv.name);]=]
-[=[		if (!r->known.srv.name) {
-			free(c->rr.rdata);
-			free(c->rr.name);
-			free(c);
-			return 1;
-		}
-		c->rr.rdname = strdup(r->known.srv.name);]=]
-                _content "${_content}")
-            string(REPLACE
-[=[	memset(buf, 0, sizeof(buf));]=]
-[=[	memset(buf, 0, sizeof(buf));
-	memset(&from, 0, sizeof(from));]=]
-                _content "${_content}")
-            string(REPLACE
-[=[static bool _is_local_ipv4(mdns_daemon_t *d, struct in_addr ip)]=]
-[=[static bool _is_local_ipv4(mdns_daemon_t *d, const struct in_addr *ip)]=]
-                _content "${_content}")
-            string(REPLACE
-[=[	if (ip.s_addr == d->addr.s_addr)]=]
-[=[	if (ip->s_addr == d->addr.s_addr)]=]
-                _content "${_content}")
-            string(REPLACE
-[=[		if (sin->sin_addr.s_addr == ip.s_addr)]=]
-[=[		if (sin->sin_addr.s_addr == ip->s_addr)]=]
-                _content "${_content}")
-            string(REPLACE
-[=[	return _is_local_ipv4(d, ((const struct sockaddr_in *)from)->sin_addr);]=]
-[=[	if (inet_family(from) != AF_INET)
-		return false;
-
-	const struct sockaddr_in *sin4 = (const struct sockaddr_in *)from;
-	return _is_local_ipv4(d, &sin4->sin_addr);]=]
-                _content "${_content}")
-        endif()
-        file(WRITE "${MDNSD_GENERATED_DIR}/${_f}" "${_content}")
-    endforeach()
-
-    file(WRITE "${MDNSD_GENERATED_DIR}/config.h"
-         "#include \"open62541/config.h\"\n")
-
-    # Suppress warnings from the generated (upstream) mdnsd C files.
-    set_source_files_properties(
-        ${MDNSD_GENERATED_DIR}/1035.c
-        ${MDNSD_GENERATED_DIR}/xht.c
-        ${MDNSD_GENERATED_DIR}/sdtxt.c
-        ${MDNSD_GENERATED_DIR}/inet.c
-        ${MDNSD_GENERATED_DIR}/mdnsd.c
-        ${MDNSD_GENERATED_DIR}/log.c
-        PROPERTIES COMPILE_FLAGS
-            "-Wno-c++-compat -Wno-variadic-macros -Wno-pedantic -Wno-implicit-function-declaration -Wno-nested-externs -Wno-int-to-pointer-cast -Wno-format-nonliteral -Wno-pointer-sign")
-    set_source_files_properties(
-        ${PROJECT_SOURCE_DIR}/drivers/discovery_mdns_mdnsd.c
-        PROPERTIES COMPILE_FLAGS
-            "-Wno-variadic-macros")
-
-    list(APPEND lib_headers
-        ${MDNSD_GENERATED_DIR}/1035.h
-        ${MDNSD_GENERATED_DIR}/xht.h
-        ${MDNSD_GENERATED_DIR}/sdtxt.h
-        ${MDNSD_GENERATED_DIR}/inet.h
-        ${MDNSD_GENERATED_DIR}/mdnsd.h)
-    list(APPEND lib_sources
-        ${PROJECT_SOURCE_DIR}/drivers/discovery_mdns_mdnsd.c
-        ${MDNSD_GENERATED_DIR}/1035.c
-        ${MDNSD_GENERATED_DIR}/xht.c
-        ${MDNSD_GENERATED_DIR}/sdtxt.c
-        ${MDNSD_GENERATED_DIR}/inet.c
-        ${MDNSD_GENERATED_DIR}/mdnsd.c
-        ${MDNSD_GENERATED_DIR}/log.c)
-endif()
-
-if(UA_ENABLE_DISCOVERY_MULTICAST_AVAHI)
+if(UA_ENABLE_DRIVER_MDNS_AVAHI)
     list(APPEND lib_sources
          ${PROJECT_SOURCE_DIR}/drivers/discovery_mdns_avahi.c)
 endif()
@@ -1346,34 +1233,22 @@ elseif(UA_ARCHITECTURE_POSIX OR UA_ENABLE_AMALGAMATION)
     endif()
 endif()
 
-if(UA_ARCHITECTURE_FREERTOS)
-    # Assume the FreeRTOS POSIX "Simulator".
-    # Change this to directly include the source files if required.
-    set(FREERTOS_KERNEL_PATH "~/software/FreeRTOSv202411.00/FreeRTOS/Source" CACHE STRING "")
-    set(FREERTOS_PORT_PATH "~/software/FreeRTOSv202411.00/FreeRTOS/Demo/Posix_GCC" CACHE STRING "")
-    include(arch/freertos/freertos.cmake)
-    include_directories(${FREERTOS_PORT_PATH} "${FREERTOS_KERNEL_PATH}/include")
-    include_directories("${FREERTOS_KERNEL_PATH}/portable/ThirdParty/GCC/Posix")
-    add_compile_definitions(projCOVERAGE_TEST=0)
-    add_compile_definitions(projENABLE_TRACING=0)
-    list(APPEND open62541_LIBRARIES freertos_config freertos_kernel)
-endif()
-
 if(UA_ENABLE_LWS)
     list(APPEND plugin_sources
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_lws.h
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_internal.h
+         ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_compression.h
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_client.c
          ${PROJECT_SOURCE_DIR}/deps/picohttpparser.h
          ${PROJECT_SOURCE_DIR}/deps/picohttpparser.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_parser.h
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_parser.c
-         ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_compression.h
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_compression.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_http_server.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_websocket_lws.c
-         ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_lws.c)
+         ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_lws.c
+         ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_lws_tls.c)
     if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         set_source_files_properties(
             ${PROJECT_SOURCE_DIR}/deps/picohttpparser.c
@@ -1387,6 +1262,22 @@ endif()
 
 if(UA_ENABLE_MQTT)
     list(APPEND plugin_sources ${PROJECT_SOURCE_DIR}/arch/common/eventloop_mqtt.c)
+endif()
+
+# The file transfer driver uses the OS-specific file handling definitions.
+# It is appended after the eventloop sources so that the amalgamation
+# integrates the architecture header before the driver code.
+if(UA_ENABLE_DRIVER_FILE_TRANSFER)
+    list(APPEND lib_headers
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_internal.h)
+    list(APPEND plugin_sources
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_driver.c
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_ns0.c
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_file.c
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_directory.c
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_backend_localfs.c
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_backend_memory.c
+         ${PROJECT_SOURCE_DIR}/drivers/file_transfer/file_transfer_temporary.c)
 endif()
 
 # For file based server and client configuration
@@ -1425,8 +1316,8 @@ endif()
 
 if(UA_ENABLE_ENCRYPTION_MBEDTLS OR UA_ENABLE_AMALGAMATION)
     list(INSERT plugin_sources 0
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/securitypolicy_common.h
          ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/securitypolicy_mbedtls_compat.h
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/securitypolicy_common.h
          ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/securitypolicy_ecc.h
          ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/securitypolicy_rsa.h)
     list(APPEND plugin_sources
@@ -1455,12 +1346,10 @@ if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL OR UA_ENABLE_AM
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_common.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_basic128rsa15.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_basic256.c
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_basic256sha256.c
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_aes128sha256rsaoaep.c
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_aes256sha256rsapss.c
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_generic_rsa.c
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_pubsub_aesctr.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_eccnistp256.c
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_eccnistp256_aesgcm.c
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_eccnistp256_chachapoly.c
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_generic_ecc_aead.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_eccnistp384.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_eccbrainpoolp256r1.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/securitypolicy_eccbrainpoolp384r1.c
@@ -1476,24 +1365,6 @@ if(UA_ENABLE_TPM2_SECURITY)
          ${PROJECT_SOURCE_DIR}/plugins/crypto/pkcs11/securitypolicy_pubsub_aes256ctr_tpm.c)
 endif()
 
-if(UA_ENABLE_DISCOVERY)
-    list(APPEND lib_sources ${PROJECT_SOURCE_DIR}/src/server/ua_server_discovery.c)
-endif()
-
-if(UA_ENABLE_NODESETLOADER)
-    # This is required because of issues with policy CMP0077.
-    # Source: https://stackoverflow.com/a/54404924
-    option(ENABLE_BUILD_INTO_OPEN62541 "make nodesetLoader part of the open62541 library" off)
-    set(ENABLE_BUILD_INTO_OPEN62541 on)
-
-    add_subdirectory(${PROJECT_SOURCE_DIR}/deps/nodesetLoader)
-
-    list(APPEND lib_sources ${NODESETLOADER_SOURCES})
-    list(APPEND plugin_headers ${PROJECT_SOURCE_DIR}/plugins/include/open62541/plugin/nodesetloader.h)
-    list(APPEND plugin_sources ${PROJECT_SOURCE_DIR}/plugins/ua_nodesetloader.c)
-    list(APPEND open62541_LIBRARIES ${NODESETLOADER_DEPS_LIBS})
-endif()
-
 #########################
 # Generate source files #
 #########################
@@ -1503,7 +1374,9 @@ set(UA_NS0_NODESETS)
 
 if(UA_NAMESPACE_ZERO STREQUAL "FULL")
     # Use the "full" schema files also for datatypes and statuscodes
-    set(UA_SCHEMA_DIR ${UA_NODESET_DIR}/Schema CACHE INTERNAL "")
+    if(NOT UA_SCHEMA_DIR)
+        set(UA_SCHEMA_DIR ${UA_NODESET_DIR}/Schema CACHE PATH "Schema directory")
+    endif()
 
     # Set the full ns0 nodeset
     list(APPEND UA_NS0_NODESETS Opc.Ua.NodeSet2.xml)
@@ -1518,7 +1391,9 @@ if(UA_NAMESPACE_ZERO STREQUAL "FULL")
     endif()
 else()
     # Directory with the schema files for installation
-    set(UA_SCHEMA_DIR ${PROJECT_SOURCE_DIR}/tools/schema CACHE INTERNAL "")
+    if(NOT UA_SCHEMA_DIR)
+        set(UA_SCHEMA_DIR ${PROJECT_SOURCE_DIR}/tools/schema CACHE PATH "Schema directory")
+    endif()
 
     # Set the reduced Nodeset for NS0
     list(APPEND UA_NS0_NODESETS Opc.Ua.NodeSet2.Reduced.xml)
@@ -1527,8 +1402,9 @@ else()
     set(UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_minimal.txt
                           ${UA_SCHEMA_DIR}/datatypes_discovery.txt)
 
-    if(UA_ENABLE_METHODCALLS)
-        list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_method.txt)
+    list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_method.txt)
+    if(UA_ENABLE_DRIVER_FILE_TRANSFER)
+        list(APPEND UA_NS0_NODESETS Opc.Ua.NodeSet2.FileTransferMinimal.xml)
     endif()
 
     if(UA_ENABLE_DIAGNOSTICS)
@@ -1545,12 +1421,12 @@ else()
         endif()
     endif()
 
-    if(UA_ENABLE_SUBSCRIPTIONS)
-        list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_subscriptions.txt)
-    endif()
+    # The client subscription API is compiled even without server subscriptions.
+    list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_subscriptions.txt)
 
     if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
         list(APPEND UA_NS0_NODESETS Opc.Ua.NodeSet2.EventsMinimal.xml)
+        list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_events.txt)
     endif()
 
     if(UA_ENABLE_HISTORIZING)
@@ -1569,14 +1445,12 @@ else()
         endif()
     endif()
 
-    if(UA_ENABLE_DA)
-        list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_dataaccess.txt)
-        list(APPEND UA_NS0_NODESETS Opc.Ua.NodeSet2.Part8_Subset.xml)
-    endif()
+    list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_dataaccess.txt)
+    list(APPEND UA_NS0_NODESETS Opc.Ua.NodeSet2.Part8_Subset.xml)
 
-    if(UA_ENABLE_TYPEDESCRIPTION)
-        list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_typedescription.txt)
-    endif()
+    # Remote DataType discovery in the client also needs these types when the
+    # optional type and member names (UA_ENABLE_TYPEDESCRIPTION) are disabled.
+    list(APPEND UA_NS0_DATATYPES ${UA_SCHEMA_DIR}/datatypes_typedescription.txt)
 endif()
 
 set(UA_NS0_NODEIDS ${UA_SCHEMA_DIR}/NodeIds.csv)
@@ -1636,14 +1510,14 @@ if(UA_ENABLE_AMALGAMATION)
     add_custom_command(OUTPUT ${PROJECT_BINARY_DIR}/open62541.h
                        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py
                                ${OPEN62541_VERSION} ${CMAKE_CURRENT_BINARY_DIR}/open62541.h
-                               ${exported_headers} ${NODESETLOADER_PUBLIC_HEADERS} ${plugin_headers}
+                               ${exported_headers} ${plugin_headers}
                        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py
                                ${exported_headers} ${plugin_headers})
 
     add_custom_command(OUTPUT ${PROJECT_BINARY_DIR}/open62541.c
                        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py
                                ${OPEN62541_VERSION} ${CMAKE_CURRENT_BINARY_DIR}/open62541.c
-                               ${lib_headers} ${NODESETLOADER_PRIVATE_HEADERS} ${lib_sources} ${plugin_sources}
+                               ${lib_headers} ${lib_sources} ${plugin_sources}
                        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py ${lib_headers}
                                ${lib_sources} ${plugin_sources})
 
@@ -1675,6 +1549,12 @@ else()
     add_custom_target(open62541-code-generation DEPENDS open62541-generator-types
                                                         open62541-generator-transport
                                                         open62541-generator-statuscode)
+endif()
+
+if(UA_ENABLE_AMALGAMATION)
+    # Serialize shared generators before their outputs are concatenated. File
+    # dependencies alone can launch duplicate generators in parallel Make builds.
+    add_dependencies(open62541-amalgamation open62541-code-generation)
 endif()
 
 # Generate Nodeset injector source files
@@ -1752,25 +1632,29 @@ function(include_directories_private)
 endfunction()
 
 include_directories_private("${PROJECT_SOURCE_DIR}/deps")
-if(UA_ENABLE_DISCOVERY_MULTICAST_MDNSD)
+if(UA_ENABLE_DRIVER_MDNS_MDNSD)
     include_directories_private("${PROJECT_BINARY_DIR}/src_generated/mdnsd")
 endif()
 
 if(UA_ARCHITECTURE_LWIP)
-    include_directories_private(${LWIP_INCLUDE_DIRS})
+    target_include_directories(open62541-object SYSTEM PRIVATE ${LWIP_INCLUDE_DIRS})
+    target_include_directories(open62541-plugins SYSTEM PRIVATE ${LWIP_INCLUDE_DIRS})
 endif()
 if(UA_ENABLE_ENCRYPTION_MBEDTLS)
     target_include_directories(open62541-object SYSTEM PRIVATE ${MBEDTLS_INCLUDE_DIRS})
     target_include_directories(open62541-plugins SYSTEM PRIVATE ${MBEDTLS_INCLUDE_DIRS})
+    if(UA_ARCHITECTURE_ZEPHYR AND CONFIG_MBEDTLS_BUILTIN)
+        # Compile with the mbedTLS configuration of the Zephyr build
+        # (MBEDTLS_CONFIG_FILE), which its interface target provides.
+        target_link_libraries(open62541-object PRIVATE mbedTLS)
+        target_link_libraries(open62541-plugins PRIVATE mbedTLS)
+    endif()
 endif()
 if(UA_ENABLE_ENCRYPTION_OPENSSL)
     include_directories_private(${OPENSSL_INCLUDE_DIR})
 endif()
 if(UA_ENABLE_ENCRYPTION_LIBRESSL)
     include_directories_private(${LIBRESSL_INCLUDE_DIR})
-endif()
-if(UA_ENABLE_NODESETLOADER)
-    include_directories_private(${NODESETLOADER_PRIVATE_INCLUDES})
 endif()
 if(UA_ENABLE_LWS)
     include_directories_private(${LIBWEBSOCKETS_INCLUDE_DIR})
@@ -1787,10 +1671,6 @@ endfunction()
 include_directories_public("${PROJECT_SOURCE_DIR}/include"
                            "${PROJECT_SOURCE_DIR}/plugins/include"
                            "${PROJECT_BINARY_DIR}/src_generated")
-
-if(UA_ENABLE_NODESETLOADER)
-    include_directories_public(${NODESETLOADER_PUBLIC_INCLUDES})
-endif()
 
 # Ensure that the open62541::open62541 alias can be used inside open62541's build
 add_library(open62541::open62541 ALIAS open62541)
@@ -1933,9 +1813,12 @@ endif()
 # export library (either static or shared depending on BUILD_SHARED_LIBS)
 # On the FreeRTOS architecture the open62541 target links against build-only
 # targets (freertos_kernel/freertos_config) that are not part of any export
-# set, so exporting the target fails at configure time. Still install the
-# library artifacts, but leave the target out of the export set there.
-if(UA_ARCHITECTURE_FREERTOS)
+# set, so exporting the target fails at configure time. The same applies when
+# open62541 is consumed as a Zephyr module: the target then links the
+# Zephyr-provided mbedTLS targets (mbedTLSBase/mbedTLSX509/mbedTLSCrypto),
+# which are likewise not in any export set of ours. Still install the library
+# artifacts, but leave the target out of the export set in both cases.
+if(UA_ARCHITECTURE_FREERTOS OR ZEPHYR_BASE)
 install(TARGETS open62541
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -1959,7 +1842,7 @@ endforeach()
 # Create the CMake package files (open62541Config.cmake, ConfigVersion,
 # Targets). open62541Config.cmake includes open62541Targets.cmake, so they
 # must be installed together or not at all.
-if(NOT UA_ARCHITECTURE_FREERTOS)
+if(NOT UA_ARCHITECTURE_FREERTOS AND NOT ZEPHYR_BASE AND NOT CMAKE_SKIP_INSTALL_RULES)
 # Create open62541Config.cmake
 include(CMakePackageConfigHelpers)
 set(cmake_configfile_install ${CMAKE_INSTALL_LIBDIR}/cmake/open62541)
@@ -1988,19 +1871,13 @@ install(EXPORT open62541Targets
 export(TARGETS open62541
        NAMESPACE open62541::
        FILE ${CMAKE_CURRENT_BINARY_DIR}/open62541Targets.cmake)
-endif()
+endif() # NOT UA_ARCHITECTURE_FREERTOS AND NOT ZEPHYR_BASE
 
 # Generate and install open62541.pc
 set(pkgcfgpubliclibs "")
 foreach(lib ${open62541_PUBLIC_LIBRARIES})
     set(pkgcfgpubliclibs "${pkgcfgpubliclibs}-l${lib} ")
 endforeach()
-
-if(BUILD_SHARED_LIBS)
-    foreach(lib ${open62541_LIBRARIES})
-        set(pkgcfgpubliclibs "${pkgcfgpubliclibs}-l${lib} ")
-    endforeach()
-endif()
 
 if(UA_ENABLE_AMALGAMATION)
     set(PC_EXTRA_CFLAGS "-DUA_ENABLE_AMALGAMATION")
@@ -2053,7 +1930,7 @@ set(BASE_PATH_ARCH "${PROJECT_SOURCE_DIR}/arch")
 set(BASE_PATH_GENERATED "${PROJECT_BINARY_DIR}/src_generated/open62541")
 
 foreach ( file ${FILES_TO_INSTALL} )
-    # Construct a relative path by replacing any occurence of the absolute path
+    # Construct a relative path by replacing any occurrence of the absolute path
     set(full_path ${file})
     string(REPLACE ${BASE_PATH_MAIN} "" file ${file})
     string(REPLACE ${BASE_PATH_PLUGINS} "" file ${file})

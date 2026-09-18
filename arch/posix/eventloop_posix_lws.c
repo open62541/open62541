@@ -139,20 +139,16 @@ connectionCallback(UA_ConnectionManager *cm, LWS_FD *conn, short event) {
     eventfd.events = 0;
     eventfd.revents = 0;
 
-    if(event == UA_FDEVENT_ERR) {
-        UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_EVENTLOOP,
-                     "Error in Connection Callback for FD %d", conn->rfd.fd);
-    }
-    if(event == UA_FDEVENT_OUT) {
-        eventfd.events = LWS_POLLOUT;
-        eventfd.revents =  LWS_POLLOUT;
-        lws_service_fd(context, &eventfd);
-    }
-    if(event == UA_FDEVENT_IN) {
-        eventfd.events = LWS_POLLIN;
-        eventfd.revents =  LWS_POLLIN;
-        lws_service_fd(context, &eventfd);
-    }
+    /* Service simultaneous readiness together. TLS may need to write before
+     * it can consume pending input. Forward socket errors for LWS cleanup. */
+    if(event & UA_FDEVENT_OUT)
+        eventfd.events |= LWS_POLLOUT;
+    if(event & UA_FDEVENT_IN)
+        eventfd.events |= LWS_POLLIN;
+    eventfd.revents = eventfd.events;
+    if(event & UA_FDEVENT_ERR)
+        eventfd.revents |= LWS_POLLHUP;
+    lws_service_fd(context, &eventfd);
 
     /* Perform at most one forced-service pass per socket callback. The LWS
      * event-library backends follow the same pattern and reschedule remaining
@@ -207,7 +203,7 @@ sock_accept_custom(struct lws *wsi) {
     UA_EventLoopPOSIX *el = priv->io_loop;
     UA_LOCK(&el->elMutex);
 
-    lws_sockfd_type fd =  lws_get_socket_fd(wsi);
+    uintptr_t fd = (uintptr_t)lws_get_socket_fd(wsi);
     LWS_FD *conn = (LWS_FD*)ZIP_FIND(UA_FDTree, &priv->cm.fds, &fd);
     if(conn) { /* File descriptor may already be registered. */
         UA_UNLOCK(&el->elMutex);
@@ -232,6 +228,7 @@ sock_accept_custom(struct lws *wsi) {
 
     UA_StatusCode retval = UA_EventLoopPOSIX_registerFD(el, &newConn->rfd);
     if(retval == UA_STATUSCODE_GOOD) {
+        newConn->rfd.connectionId = (uintptr_t)newConn->rfd.fd;
         ZIP_INSERT(UA_FDTree, &priv->cm.fds, &newConn->rfd);
         priv->cm.fdsSize++;
     } else {
@@ -249,7 +246,7 @@ io_custom(struct lws *wsi, unsigned int flags) {
     UA_EventLoopPOSIX *el = priv->io_loop;
     UA_LOCK(&el->elMutex);
 
-    lws_sockfd_type fd = lws_get_socket_fd(wsi);
+    uintptr_t fd = (uintptr_t)lws_get_socket_fd(wsi);
     LWS_FD *conn = (LWS_FD*)ZIP_FIND(UA_FDTree, &priv->cm.fds, &fd);
     if(!conn) {
         /* Logical streams have no fd of their own. Apply their event changes
@@ -502,6 +499,7 @@ UA_LWS_acquireContext(UA_EventLoop *eventLoop) {
 #else
         info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
 #endif
+        info.user = eventLoop;
         info.port = CONTEXT_PORT_NO_LISTEN;
         info.log_cx = logContext;
         info.event_lib_custom = &evlib_open62541;

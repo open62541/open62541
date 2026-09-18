@@ -24,6 +24,14 @@ endif()
 include_directories(${CHECK_INCLUDE_DIRS})
 link_directories(${CHECK_LIBRARY_DIRS})
 
+# Apply compatibility assertions to every test, including optional test suites.
+set(UA_CHECK_COMPAT_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/testing-plugins/check_compat.h")
+if(MSVC)
+    add_compile_options("/FI${UA_CHECK_COMPAT_HEADER}")
+else()
+    add_compile_options("SHELL:-include \"${UA_CHECK_COMPAT_HEADER}\"")
+endif()
+
 # Valgrind dependency
 if(NOT MSVC AND UA_ENABLE_UNIT_TESTS_MEMCHECK)
     find_package(Valgrind REQUIRED)
@@ -42,11 +50,11 @@ include_directories("${PROJECT_SOURCE_DIR}/src/util")
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/testing-plugins")
 # #include <src_generated/<...>.h>
 include_directories("${PROJECT_BINARY_DIR}")
-include_directories("${PROJECT_BINARY_DIR}/../plugins")
+include_directories("${PROJECT_SOURCE_DIR}/plugins")
 
 if(UA_ARCHITECTURE_LWIP)
     # lwip includes
-    include_directories(${LWIP_INCLUDE_DIRS})
+    include_directories(SYSTEM ${LWIP_INCLUDE_DIRS})
 endif()
 
 if(UA_ENABLE_ENCRYPTION_MBEDTLS)
@@ -122,7 +130,7 @@ target_compile_definitions(open62541-testplugins PRIVATE -DUA_DYNAMIC_LINKING_EX
 
 # Unit Test Definition Macro
 # For now we need to disable the libc freeres. See https://github.com/open62541/open62541/pull/1003#issuecomment-315045143
-# This also requires to disable the phtread cache with no-nptl-pthread-stackcache
+# This also requires to disable the pthread cache with no-nptl-pthread-stackcache
 set(VALGRIND_FLAGS --trace-children=yes --leak-check=full --run-libc-freeres=yes --track-fds=yes)
 if(NOT MSVC AND UA_ENABLE_UNIT_TESTS_MEMCHECK)
     execute_process(COMMAND valgrind --version OUTPUT_VARIABLE VALGRIND_VERSION_STRING OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -211,7 +219,7 @@ function(ua_add_test test_path_relative)
     if(MSVC)
         target_compile_options(${TEST_NAME} PRIVATE /FI${PROJECT_SOURCE_DIR}/tests/testing-plugins/check_subtest_logging.h)
     else()
-        target_compile_options(${TEST_NAME} PRIVATE -include ${PROJECT_SOURCE_DIR}/tests/testing-plugins/check_subtest_logging.h)
+        target_compile_options(${TEST_NAME} PRIVATE "SHELL:-include \"${PROJECT_SOURCE_DIR}/tests/testing-plugins/check_subtest_logging.h\"")
     endif()
     target_compile_definitions(${TEST_NAME} PRIVATE -DUA_UNITTEST)
     set_target_properties(${TEST_NAME} PROPERTIES FOLDER "tests")
@@ -264,7 +272,8 @@ if(UA_ENABLE_JSON_ENCODING)
     configure_file(${CMAKE_SOURCE_DIR}/tests/client/client_json/server_cert.der ${CMAKE_BINARY_DIR}/tests/server_cert.der COPYONLY)
     configure_file(${CMAKE_SOURCE_DIR}/tests/client/client_json/server_key.der ${CMAKE_BINARY_DIR}/tests/server_key.der COPYONLY)
 
-    if(UA_ENABLE_ENCRYPTION)
+    # pkiFolder configures the certificate filestore, which is not built on QNX
+    if(UA_ENABLE_ENCRYPTION AND NOT CMAKE_SYSTEM_NAME STREQUAL "QNX")
         ua_add_test(server/check_json_config_pki.c)
     endif()
 
@@ -302,6 +311,8 @@ ua_add_test(check_utils_trustlist_path.c)
 ua_add_test(check_types_copy_complex.c)
 ua_add_test(check_types_print.c)
 ua_add_test(check_types_definition.c)
+ua_add_test(check_types_namespace_mapping.c)
+ua_add_test(check_types_allocation_failures.c)
 ua_add_test(check_encoding_roundtrip.c)
 ua_add_test(check_types_builtin_binary.c)
 ua_add_test(check_utils_url_kvm.c)
@@ -310,7 +321,25 @@ ua_add_test(check_securechannel_unit.c)
 ua_add_test(check_timer.c)
 ua_add_test(check_eventloop.c)
 ua_add_test(check_eventloop_tcp.c)
+if(NOT UA_ARCHITECTURE_LWIP)
+    ua_add_test(check_eventloop_tcp_dns.c)
+endif()
 ua_add_test(check_eventloop_udp.c)
+if(UA_ARCHITECTURE_POSIX)
+    ua_add_test(check_eventloop_udp_dns.c)
+    if(NOT UA_ARCHITECTURE_LWIP)
+        ua_add_test(check_eventloop_tcp_candidates.c)
+    endif()
+endif()
+
+if(UA_ARCHITECTURE_LWIP AND UA_ARCHITECTURE_POSIX)
+    ua_add_test(check_eventloop_lwip.c)
+    ua_add_test(check_eventloop_lwip_dns.c)
+    target_link_options(check_eventloop_lwip_dns PRIVATE
+        -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo
+        -Wl,--wrap=lwip_getaddrinfo -Wl,--wrap=lwip_freeaddrinfo)
+    set_tests_properties(check_eventloop_lwip PROPERTIES TIMEOUT 120)
+endif()
 
 if(UA_ARCHITECTURE_WIN32)
     ua_add_test(check_eventloop_iocp.c)
@@ -354,6 +383,9 @@ configure_file(${CMAKE_SOURCE_DIR}/tests/client/client_json/client_key.der
                ${CMAKE_BINARY_DIR}/tests/client_key.der COPYONLY)
 
 if(UA_ENABLE_LWS)
+    if(UA_LWS_USES_OPENSSL AND UA_ENABLE_ENCRYPTION)
+        ua_add_test(check_eventloop_tls.c)
+    endif()
     ua_add_test(check_eventloop_http.c WRAPPER ${Python3_EXECUTABLE}
                 ${PROJECT_SOURCE_DIR}/tools/lws/httpServer.py --run-test)
     target_include_directories(check_eventloop_http PRIVATE
@@ -382,6 +414,7 @@ ua_add_test(server/check_services_nodemanagement.c)
 ua_add_test(server/check_discovery_coverage.c)
 ua_add_test(server/check_server_callbacks.c)
 ua_add_test(server/check_server_http_protocol.c)
+ua_add_test(server/check_server_websocket_protocol.c)
 
 if(${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     ua_add_test(server/check_server_password.c EXTRALIBS -lcrypt)
@@ -390,6 +423,7 @@ else()
 endif()
 
 if (UA_MULTITHREADING GREATER_EQUAL 100)
+    ua_add_test(multithreading/check_mt_shutdown.c)
     ua_add_test(multithreading/check_mt_addVariableNode.c)
     ua_add_test(multithreading/check_mt_addVariableTypeNode.c)
     ua_add_test(multithreading/check_mt_addObjectNode.c)
@@ -401,10 +435,9 @@ if (UA_MULTITHREADING GREATER_EQUAL 100)
     ua_add_test(server/check_server_asyncop.c)
 endif()
 
-if(UA_ENABLE_METHODCALLS)
-    ua_add_test(server/check_services_call.c)
-    ua_add_test(server/check_services_method_coverage.c)
-endif()
+ua_add_test(server/check_server_async_tutorial.c)
+ua_add_test(server/check_services_call.c)
+ua_add_test(server/check_services_method_coverage.c)
 
 if(UA_ENABLE_SUBSCRIPTIONS)
     ua_add_test(server/check_services_subscriptions.c)
@@ -415,19 +448,25 @@ ua_add_test(server/check_subscription_publishqueue.c)
         ua_add_test(server/check_subscription_events_local.c)
         ua_add_test(server/check_modelchange_network.c)
         ua_add_test(server/check_subscription_event_filter.c)
+        ua_add_test(server/check_subscription_event_filter_cast.c)
     endif()
 endif()
 
 ua_add_test(server/check_nodestore.c)
 
 if(UA_ENABLE_HISTORIZING)
+    ua_add_test(server/check_services_history.c)
     ua_add_test(server/check_server_historical_data.c)
     ua_add_test(server/check_server_historical_data_circular.c)
 endif()
 
 ua_add_test(server/check_session.c)
+# Bound teardown regressions even when Check runs tests without forking.
+set_tests_properties(check_session PROPERTIES TIMEOUT 300)
 ua_add_test(server/check_session_errorpaths.c)
+ua_add_test(server/check_session_authtoken_rng.c)
 ua_add_test(server/check_server.c)
+ua_add_test(server/check_server_profiles.c)
 ua_add_test(server/check_server_utils_coverage.c)
 ua_add_test(server/check_services_securechannel.c)
 ua_add_test(server/check_server_auditing.c)
@@ -456,7 +495,14 @@ endif()
 if(UA_ENABLE_SUBSCRIPTIONS)
     ua_add_test(server/check_services_subscriptions_modify.c)
     ua_add_test(server/check_local_monitored_item.c)
-ua_add_test(server/check_datachange_deadband_typekinds.c)
+    ua_add_test(server/check_datachange_deadband_typekinds.c)
+endif()
+
+if(NOT WIN32)
+    ua_add_test(server/check_findservers_on_network.c)
+    if(UA_ENABLE_MALLOC_SINGLETON AND UA_ENABLE_DRIVER_MDNS_MDNSD)
+        ua_add_test(server/check_discovery_mdns_alloc.c)
+    endif()
 endif()
 
 if(UA_ENABLE_PUBSUB)
@@ -467,6 +513,7 @@ if(UA_ENABLE_PUBSUB)
     ua_add_test(pubsub/check_pubsub_state_machine_extra.c)
     ua_add_test(pubsub/check_pubsub_connection_udp.c)
     ua_add_test(pubsub/check_pubsub_publish.c)
+    ua_add_test(pubsub/check_pubsub_runtime.c)
     ua_add_test(pubsub/check_pubsub_get_state.c)
     ua_add_test(pubsub/check_pubsub_udp_unicast.c)
     ua_add_test(pubsub/check_pubsub_publisherid.c)
@@ -476,11 +523,12 @@ if(UA_ENABLE_PUBSUB)
     ua_add_test(pubsub/check_pubsub_publishspeed.c)
 
     ua_add_test(pubsub/check_pubsub_offset.c)
+    ua_add_test(pubsub/check_pubsub_stack.c)
     if(UA_ARCHITECTURE_POSIX AND NOT APPLE)
         ua_add_test(pubsub/check_pubsub_custom_state_machine.c)
     endif()
 
-    if(UA_ENABLE_ENCRYPTION_MBEDTLS)
+    if(UA_ENABLE_ENCRYPTION)
         ua_add_test(pubsub/check_pubsub_encryption.c)
         ua_add_test(pubsub/check_pubsub_encryption_aes256.c)
         ua_add_test(pubsub/check_pubsub_decryption.c)
@@ -500,6 +548,12 @@ if(UA_ENABLE_PUBSUB)
     if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
         ua_add_test(pubsub/check_pubsub_connection_ethernet.c)
         ua_add_test(pubsub/check_pubsub_publish_ethernet.c)
+        set_tests_properties(check_pubsub_publish_ethernet PROPERTIES
+                             SKIP_RETURN_CODE 77 TIMEOUT 30)
+        if(UA_ENABLE_UNIT_TESTS_MEMCHECK)
+            # Include Valgrind startup and its final leak check in the deadline.
+            set_tests_properties(check_pubsub_publish_ethernet PROPERTIES TIMEOUT 120)
+        endif()
         #ua_add_test(pubsub/check_pubsub_connection_ethernet_etf.c)
         #ua_add_test(pubsub/check_pubsub_publish_ethernet_etf.c)
         #ua_add_test(pubsub/check_pubsub_connection_xdp.c)
@@ -515,6 +569,8 @@ if(UA_ENABLE_PUBSUB)
     endif()
     if(UA_ENABLE_PUBSUB_FILE_CONFIG)
         ua_add_test(pubsub/check_pubsub_configuration.c)
+        target_compile_definitions(check_pubsub_configuration PRIVATE
+            UA_TEST_PUBSUB_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/pubsub/")
     endif()
 endif()
 
@@ -529,9 +585,13 @@ if(UA_ENABLE_SUBSCRIPTIONS_EVENTS AND UA_NAMESPACE_ZERO STREQUAL "FULL")
     ua_add_test(server/check_server_alarmsconditions.c)
 endif()
 
-if(UA_ENABLE_ASYNCOPERATIONS)
-    ua_add_test(server/check_server_asyncop.c)
+if(UA_ENABLE_DRIVER_FILE_TRANSFER AND UA_GENERATED_NAMESPACE_ZERO)
+    ua_add_test(server/check_server_filetransfer.c)
+    ua_add_test(client/check_client_filetransfer.c)
 endif()
+
+# Single-threaded counterpart of check_server_asyncop.c, built in every configuration
+ua_add_test(server/check_server_asyncop_singlethreaded.c)
 
 ua_add_test(server/check_server_reverseconnect.c)
 
@@ -557,6 +617,7 @@ if(UA_ENABLE_SUBSCRIPTIONS)
     ua_add_test(client/check_client_subscriptions.c)
     ua_add_test(client/check_client_subscriptions_datachange.c)
     ua_add_test(client/check_subscriptionWithactivateSession.c)
+    ua_add_test(client/check_client_reconnect.c)
 endif()
 
 if(UA_ENABLE_HISTORIZING)
@@ -570,6 +631,7 @@ endif()
 ua_add_test(encryption/check_certificategroup_none.c)
 
 if(UA_ENABLE_ENCRYPTION)
+    ua_add_test(encryption/check_encryptedsecret.c)
     ua_add_test(client/check_client_encryption.c)
     ua_add_test(encryption/check_crl_validation.c)
     ua_add_test(encryption/check_cert_validation_client_response.c)
@@ -583,17 +645,17 @@ if(UA_ENABLE_ENCRYPTION)
         MESSAGE(WARNING "Certificate authentication with LibreSSL as crypto backend is not supported.")
     endif()
 
-    if(UA_ENABLE_DISCOVERY)
-        ua_add_test(server/check_discovery.c)
-    endif()
+    ua_add_test(server/check_discovery.c)
 
     if(UA_ENABLE_DRIVER_GDS_RECEIVER)
         ua_add_test(encryption/check_gds_informationmodel.c)
+        ua_add_test(encryption/check_gds_common.c)
+        target_include_directories(check_gds_common PRIVATE
+                                   ${PROJECT_SOURCE_DIR}/drivers/gds_common)
     endif()
 endif()
 
-if(UA_ENABLE_DISCOVERY AND (UA_ENABLE_DISCOVERY_MULTICAST_MDNSD OR
-                            UA_ENABLE_DISCOVERY_MULTICAST_AVAHI))
+if(UA_ENABLE_DRIVER_MDNS_MDNSD OR UA_ENABLE_DRIVER_MDNS_AVAHI)
     ua_add_test(server/check_discovery_mdnsd.c)
     if(NOT MSVC)
         target_compile_options(check_discovery_mdnsd PRIVATE
@@ -612,10 +674,13 @@ if(UA_ENABLE_ENCRYPTION_MBEDTLS)
     ua_add_test(encryption/check_username_connect_none.c)
     ua_add_test(encryption/check_encryption_key_password.c)
     ua_add_test(encryption/check_cert_generation.c)
+    ua_add_test(encryption/check_cert_generation_time.c)
     if(UA_ENABLE_DRIVER_GDS_RECEIVER)
         ua_add_test(encryption/check_csr_generation.c)
+        ua_add_test(encryption/check_gds_csr_key.c)
         ua_add_test(encryption/check_update_certificate.c)
         ua_add_test(encryption/check_gds_receiver_lifecycle.c)
+        ua_add_test(encryption/check_gds_trustlist.c)
     endif()
     ua_add_test(encryption/check_update_trustlist.c)
     ua_add_test(encryption/check_certificategroup.c)
@@ -634,13 +699,27 @@ if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL)
     ua_add_test(encryption/check_cert_generation.c)
     if(UA_ENABLE_DRIVER_GDS_RECEIVER)
         ua_add_test(encryption/check_csr_generation.c)
+        ua_add_test(encryption/check_gds_csr_key.c)
         ua_add_test(encryption/check_update_certificate.c)
         ua_add_test(encryption/check_gds_receiver_lifecycle.c)
+        ua_add_test(encryption/check_gds_trustlist.c)
     endif()
     ua_add_test(encryption/check_update_trustlist.c)
     ua_add_test(encryption/check_username_connect_none.c)
     ua_add_test(encryption/check_certificategroup.c)
     ua_add_test(encryption/check_securitypolicy_crypto.c)
+endif()
+
+if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL OR
+   (UA_ENABLE_ENCRYPTION_MBEDTLS AND MBEDTLS_VERSION_MAJOR GREATER_EQUAL 3))
+    ua_add_test(encryption/check_hmac_verify_constanttime.c)
+    if(UA_ENABLE_ENCRYPTION_MBEDTLS)
+        target_include_directories(check_hmac_verify_constanttime PRIVATE
+                                   ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls)
+    else()
+        target_include_directories(check_hmac_verify_constanttime PRIVATE
+                                   ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
+    endif()
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR
@@ -651,8 +730,12 @@ endif()
 # The AEAD ECC policies (AesGcm / ChaChaPoly) are implemented only in the
 # OpenSSL backend, so their tests are OpenSSL-only.
 if(UA_ENABLE_ENCRYPTION_OPENSSL)
+    ua_add_test(encryption/check_openssl_aead.c)
+    target_include_directories(check_openssl_aead PRIVATE
+                               ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
     ua_add_test(encryption/check_encryption_eccnistp256_aesgcm.c)
     ua_add_test(encryption/check_encryption_eccnistp256_chachapoly.c)
+    ua_add_test(encryption/check_encryption_ecc_aead.c)
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR
@@ -669,14 +752,15 @@ endif()
 add_subdirectory(nodeset-compiler)
 
 # Tests for Nodeset Loader
-if(UA_ENABLE_NODESETLOADER)
-    add_subdirectory(nodeset-loader)
-endif()
+add_subdirectory(nodeset-loader)
 
 # Tests for interfaces
 if(UA_NAMESPACE_ZERO STREQUAL "FULL")
     ua_add_test(server/check_interfaces.c EXTRASOURCES ${NODESET_COMPILER_OUTPUT_DIR}/namespace_tests_interfaces_generated.c)
     target_include_directories(check_interfaces PRIVATE ${NODESET_COMPILER_OUTPUT_DIR})
+    ua_add_test(server/check_server_ns0_serverconfiguration.c)
+    target_compile_definitions(check_server_ns0_serverconfiguration PRIVATE
+        UA_SERVERCAPABILITIES_CSV="${UA_SCHEMA_DIR}/ServerCapabilities.csv")
 endif()
 
 # The replay implementation is available only for 64-bit Linux builds with
@@ -684,6 +768,8 @@ endif()
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux" AND NOT UA_FORCE_32BIT AND
    PCAP_INCLUDE_DIR)
     ua_add_test(network_replay/check_network_replay.c)
+    target_compile_definitions(check_network_replay PRIVATE
+        UA_TEST_PCAP_DIR="${CMAKE_CURRENT_SOURCE_DIR}/network_replay/")
 endif()
 
 # Cross-SDK interoperability test binaries (standalone, no check framework)
@@ -763,4 +849,23 @@ if(UA_BUILD_INTEROP_TESTS)
             FOLDER "tests"
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/tests")
     endif()
+endif()
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/companion/catalog.txt")
+# A single inventory drives the runtime loader and compiled companion tests.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/companion/catalog.txt" companion_files REGEX "^(nodeset|profile) ")
+set(companion_header "")
+foreach(entry IN LISTS companion_files)
+    string(REGEX REPLACE "^[^ ]+ " "" path "${entry}")
+    string(APPEND companion_header "    OPEN62541_NODESET_DIR \"${path}\",\n")
+endforeach()
+file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/src_generated/tests")
+file(WRITE "${PROJECT_BINARY_DIR}/src_generated/tests/companion_models.h" "${companion_header}")
+option(UA_BUILD_COMPANION_TESTS "Build individual and combined compiled companion-spec tests" OFF)
+if(UA_BUILD_COMPANION_TESTS)
+    if(NOT UA_NAMESPACE_ZERO STREQUAL "FULL" OR NOT UA_ENABLE_XML_ENCODING)
+        message(FATAL_ERROR "Companion tests require FULL namespace zero and XML encoding")
+    endif()
+    add_subdirectory(companion)
 endif()

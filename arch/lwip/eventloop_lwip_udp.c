@@ -104,18 +104,26 @@ setMulticastInterface(const char *netif_name, struct addrinfo *info,
                       MulticastRequest *req, const UA_Logger *logger) {
     struct netif *netif = NULL;
     u8_t netif_index = 0;
+    struct netif *netif_by_name = NULL;
+
+    LOCK_TCPIP_CORE();
+    /* User input can be shorter than the minimum "xx0" netif name.
+     * netif_find unconditionally reads the number from netif_name[2]. */
+    if(strlen(netif_name) >= 3)
+        netif_by_name = netif_find(netif_name);
 
 #if LWIP_SINGLE_NETIF
     /* If only one network interface is available, use netif_default */
     netif = netif_default;
     if(!netif || !netif_is_up(netif)) {
+        UNLOCK_TCPIP_CORE();
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_SERVER,
                         "UDP\t| No active network interface found.");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
     /* Check if the interface name matches */
-    if(strcmp(netif->name, netif_name) == 0) {
+    if(netif_by_name == netif) {
         netif_index = netif_get_index(netif);
     } else {
     /* Convert IP to string and compare */
@@ -147,7 +155,7 @@ setMulticastInterface(const char *netif_name, struct addrinfo *info,
             continue;
 
         /* Check if the interface name matches */
-        if(strcmp(netif->name, netif_name) == 0) {
+        if(netif_by_name == netif) {
             netif_index = netif_get_index(netif);
             break;
         }
@@ -179,6 +187,7 @@ setMulticastInterface(const char *netif_name, struct addrinfo *info,
 
     /* If no interface was found */
     if(!netif || netif_index == 0) {
+        UNLOCK_TCPIP_CORE();
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_SERVER,
                      "UDP\t| No matching network interface found.");
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -189,6 +198,7 @@ setMulticastInterface(const char *netif_name, struct addrinfo *info,
 #if LWIP_IGMP
         req->ipv4.imr_interface.s_addr = ip4_addr_get_u32(ip_2_ip4(&netif->ip_addr));
 #else
+        UNLOCK_TCPIP_CORE();
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_SERVER,
                      "UDP\t| IGMP (IPv4 multicast) is not enabled in lwIP.");
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -199,12 +209,14 @@ setMulticastInterface(const char *netif_name, struct addrinfo *info,
 #if LWIP_IPV6_MLD
         req->ipv6.ipv6mr_interface = netif_index;
 #else
+        UNLOCK_TCPIP_CORE();
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_SERVER,
                         "UDP\t| MLD (IPv6 multicast) is not enabled in lwIP.");
         return UA_STATUSCODE_BADINTERNALERROR;
 #endif
     }
 #endif /* UA_IPV6 && LWIP_IPV6 */
+    UNLOCK_TCPIP_CORE();
     return UA_STATUSCODE_GOOD;
 }
 
@@ -241,7 +253,13 @@ setupMulticastRequest(UA_FD socket, MulticastRequest *req, const UA_KeyValueMap 
     }
 
     /* Set the interface index */
-    UA_STACKARRAY(char, interfaceAsChar, sizeof(char) * netif->length + 1);
+    if(netif->length >= UA_MAXHOSTNAME_LENGTH) {
+        UA_LOG_ERROR(logger, UA_LOGCATEGORY_NETWORK,
+                     "UDP %u\t| Network interface name too long",
+                     (unsigned)socket);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    char interfaceAsChar[UA_MAXHOSTNAME_LENGTH];
     memcpy(interfaceAsChar, netif->data, netif->length);
     interfaceAsChar[netif->length] = 0;
     return setMulticastInterface(interfaceAsChar, info, req, logger);
@@ -284,7 +302,7 @@ getHostAndPortFromParams(const UA_KeyValueMap *params, char *hostname,
     return 1;
 }
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
 static int
 getConnectionInfoFromParams(const UA_KeyValueMap *params,
                             char *hostname, char *portStr,
@@ -377,6 +395,11 @@ setTimeToLive(UA_SOCKET sockfd, UA_UInt32 messageTTL,
 static UA_StatusCode
 setSocketPriority(UA_SOCKET sockfd, UA_UInt32 socketPriority,
                   const UA_Logger *logger) {
+#ifndef SO_PRIORITY
+    (void)sockfd;
+    (void)logger;
+    return socketPriority == 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTSUPPORTED;
+#else
     int prio = (int)socketPriority;
     if(UA_setsockopt(sockfd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(int)) < 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
@@ -387,6 +410,7 @@ setSocketPriority(UA_SOCKET sockfd, UA_UInt32 socketPriority,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
     return UA_STATUSCODE_GOOD;
+#endif
 }
 #endif
 
@@ -587,8 +611,10 @@ UDP_delayedClose(void *application, void *context) {
 
 /* Gets called when a socket receives data or closes */
 static void
-UDP_connectionSocketCallback(UA_LWIPConnectionManager *pcm, UDP_FD *conn,
+UDP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
                              short event) {
+    UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)es;
+    UDP_FD *conn = (UDP_FD*)rfd;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
@@ -780,7 +806,7 @@ UDP_registerListenSocket(UA_LWIPConnectionManager *pcm, UA_UInt16 port,
     newudpfd->rfd.fd = listenSocket;
     newudpfd->rfd.es = &pcm->cm.eventSource;
     newudpfd->rfd.listenEvents = UA_FDEVENT_IN;
-    newudpfd->rfd.eventSourceCB = (UA_FDCallback)UDP_connectionSocketCallback;
+    newudpfd->rfd.eventSourceCB = UDP_connectionSocketCallback;
     newudpfd->applicationCB = connectionCallback;
     newudpfd->application = application;
     newudpfd->context = context;
@@ -797,6 +823,7 @@ UDP_registerListenSocket(UA_LWIPConnectionManager *pcm, UA_UInt16 port,
     }
 
     /* Register internally in the EventSource */
+    newudpfd->rfd.connectionId = (uintptr_t)newudpfd->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newudpfd->rfd);
     pcm->fdsSize++;
 
@@ -818,7 +845,7 @@ UDP_registerListenSockets(UA_LWIPConnectionManager *pcm, const char *hostname,
                           UA_Boolean validate) {
     UA_LOCK_ASSERT(&((UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop)->elMutex);
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     /* Get all the interface and IPv4/6 combinations for the configured hostname */
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
@@ -920,10 +947,9 @@ static UA_StatusCode
 UDP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP *)cm->eventSource.eventLoop;
-    UA_FD fd = (UA_FD)connectionId;
 
     UA_LOCK(&el->elMutex);
-    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!rfd) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Cannot close UDP connection %u - not found",
@@ -946,8 +972,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOCK(&el->elMutex);
 
     /* Look up the registered UDP socket */
-    UA_FD fd = (UA_FD)connectionId;
-    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_UNLOCK(&el->elMutex);
         UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
@@ -1018,7 +1043,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 static UA_StatusCode
 registerSocketAndDestinationForSend(const UA_KeyValueMap *params,
                                     const char *hostname, struct addrinfo *info,
-                                    int error, UDP_FD *ufd, UA_FD *sock,
+                                    UDP_FD *ufd, UA_FD *sock,
                                     const UA_Logger *logger) {
     UA_FD newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
     *sock = newSock;
@@ -1063,7 +1088,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     char portStr[UA_MAXPORTSTR_LENGTH];
     struct addrinfo *info = NULL;
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     int error = getConnectionInfoFromParams(params, hostname,
                                             portStr, &info, el->eventLoop.logger);
     if(error < 0 || info == NULL) {
@@ -1087,12 +1112,10 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
              "UDP\t| Open a connection to \"%s\" on port %s", hostname, portStr);
 
-    info = (struct addrinfo*)UA_calloc(1, sizeof(struct addrinfo));
-#if UA_IPV6
-    info->ai_family = AF_UNSPEC; /* Allow IPv4 and IPv6 */
-#else
-    info->ai_family = AF_INET;   /* IPv4 only */
-#endif
+    /* Literal IPv4 needs no resolver allocation. Keep its description local. */
+    struct addrinfo literal = {0};
+    info = &literal;
+    info->ai_family = AF_INET;
     info->ai_socktype = SOCK_DGRAM;
     info->ai_protocol = IPPROTO_UDP;
 
@@ -1120,19 +1143,26 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Error allocating memory for the socket, closing");
+#if UA_HAS_GETADDRINFO
+        UA_freeaddrinfo(info);
+#endif
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
     /* Create a socket and register the destination address from the provided parameters */
     UA_FD newSock = UA_INVALID_FD;
-    UA_StatusCode res =
-        registerSocketAndDestinationForSend(params, hostname, info,
-                                            error, conn, &newSock,
-                                            el->eventLoop.logger);
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+    UA_StatusCode res = UA_STATUSCODE_BADCONNECTIONREJECTED;
+    /* Only local setup failures select another destination. Sending a datagram
+     * never retries on another address because delivery cannot be inferred. */
+    for(struct addrinfo *ai = info; ai; ai = ai->ai_next) {
+        res = registerSocketAndDestinationForSend(params, hostname, ai,
+                                                  conn, &newSock,
+                                                  el->eventLoop.logger);
+        if(res == UA_STATUSCODE_GOOD)
+            break;
+    }
+#if UA_HAS_GETADDRINFO
     UA_freeaddrinfo(info);
-#else
-    UA_free(info);
 #endif
     if(validate && res == UA_STATUSCODE_GOOD) {
         UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
@@ -1150,7 +1180,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     conn->rfd.fd = newSock;
     conn->rfd.listenEvents = 0;
     conn->rfd.es = &pcm->cm.eventSource;
-    conn->rfd.eventSourceCB = (UA_FDCallback)UDP_connectionSocketCallback;
+    conn->rfd.eventSourceCB = UDP_connectionSocketCallback;
     conn->applicationCB = connectionCallback;
     conn->application = application;
     conn->context = context;
@@ -1166,6 +1196,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     }
 
     /* Register internally in the EventSource */
+    conn->rfd.connectionId = (uintptr_t)conn->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
     pcm->fdsSize++;
 
@@ -1224,8 +1255,8 @@ UDP_openReceiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *p
         char hn[UA_MAXHOSTNAME_LENGTH];
         if(hostStrings[i].length >= sizeof(hn))
             continue;
-        memcpy(hn, hostStrings[i].data, hostStrings->length);
-        hn[hostStrings->length] = '\0';
+        memcpy(hn, hostStrings[i].data, hostStrings[i].length);
+        hn[hostStrings[i].length] = '\0';
         UA_StatusCode rv =
             UDP_registerListenSockets(pcm, hn, *port, params, application,
                                       context, connectionCallback, validate);
@@ -1254,9 +1285,8 @@ UDP_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "UDP",
-                                        &UDPConfigParameters[1],
-                                        UDP_PARAMETERSSIZE-1, params);
+        UA_KeyValueMap_validate(params, &UDPConfigParameters[1], UDP_PARAMETERSSIZE-1, false,
+                                el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "UDP");
     if(res != UA_STATUSCODE_GOOD) {
         UA_UNLOCK(&el->elMutex);
         return res;
@@ -1288,7 +1318,8 @@ UDP_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 }
 
 static UA_StatusCode
-UDP_eventSourceStart(UA_ConnectionManager *cm) {
+UDP_eventSourceStart(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
     if(!el)
@@ -1307,9 +1338,8 @@ UDP_eventSourceStart(UA_ConnectionManager *cm) {
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "UDP",
-                                        udpManagerParams, UDP_MANAGERPARAMS,
-                                        &cm->eventSource.params);
+        UA_KeyValueMap_validate(&cm->eventSource.params, udpManagerParams, UDP_MANAGERPARAMS,
+                                false, el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "UDP");
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
 
@@ -1334,7 +1364,8 @@ UDP_shutdownCB(void *application, UA_RegisteredFD *rfd) {
 }
 
 static void
-UDP_eventSourceStop(UA_ConnectionManager *cm) {
+UDP_eventSourceStop(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
     (void)el;
@@ -1357,7 +1388,8 @@ UDP_eventSourceStop(UA_ConnectionManager *cm) {
 }
 
 static UA_StatusCode
-UDP_eventSourceDelete(UA_ConnectionManager *cm) {
+UDP_eventSourceDelete(UA_EventSource *es) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
     if(cm->eventSource.state >= UA_EVENTSOURCESTATE_STARTING) {
         UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_EVENTLOOP,
@@ -1385,9 +1417,9 @@ UA_ConnectionManager_new_LWIP_UDP(const UA_String eventSourceName) {
 
     cm->cm.eventSource.eventSourceType = UA_EVENTSOURCETYPE_CONNECTIONMANAGER;
     UA_String_copy(&eventSourceName, &cm->cm.eventSource.name);
-    cm->cm.eventSource.start = (UA_StatusCode (*)(UA_EventSource *))UDP_eventSourceStart;
-    cm->cm.eventSource.stop = (void (*)(UA_EventSource *))UDP_eventSourceStop;
-    cm->cm.eventSource.free = (UA_StatusCode (*)(UA_EventSource *))UDP_eventSourceDelete;
+    cm->cm.eventSource.start = UDP_eventSourceStart;
+    cm->cm.eventSource.stop = UDP_eventSourceStop;
+    cm->cm.eventSource.free = UDP_eventSourceDelete;
     cm->cm.protocol = UA_STRING((char*)(uintptr_t)udpName);
     cm->cm.openConnection = UDP_openConnection;
     cm->cm.allocNetworkBuffer = UA_EventLoopLWIP_allocNetworkBuffer;

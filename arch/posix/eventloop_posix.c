@@ -12,6 +12,34 @@
 
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        UA_getnameinfo(address, (socklen_t)addressLength, host, sizeof(host),
+                       port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        const char *description = strerror(error);
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
+
 /*********/
 /* Timer */
 /*********/
@@ -19,8 +47,8 @@
 UA_DateTime
 UA_EventLoopPOSIX_nextTimer(UA_EventLoop *public_el) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
-    if(el->delayedHead1 > (UA_DelayedCallback *)0x01 ||
-       el->delayedHead2 > (UA_DelayedCallback *)0x01)
+    if(UA_atomic_load(&el->delayedHead1) > (UA_DelayedCallback *)0x01 ||
+       UA_atomic_load(&el->delayedHead2) > (UA_DelayedCallback *)0x01)
         return el->eventLoop.dateTime_nowMonotonic(&el->eventLoop);
     return UA_Timer_next(&el->timer);
 }
@@ -28,7 +56,7 @@ UA_EventLoopPOSIX_nextTimer(UA_EventLoop *public_el) {
 UA_StatusCode
 UA_EventLoopPOSIX_addTimer(UA_EventLoop *public_el, UA_Callback cb,
                            void *application, void *data, UA_Double interval_ms,
-                           UA_DateTime *baseTime, UA_TimerPolicy timerPolicy,
+                           const UA_DateTime *baseTime, UA_TimerPolicy timerPolicy,
                            UA_UInt64 *callbackId) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     return UA_Timer_add(&el->timer, cb, application, data, interval_ms,
@@ -40,7 +68,7 @@ UA_StatusCode
 UA_EventLoopPOSIX_modifyTimer(UA_EventLoop *public_el,
                               UA_UInt64 callbackId,
                               UA_Double interval_ms,
-                              UA_DateTime *baseTime,
+                              const UA_DateTime *baseTime,
                               UA_TimerPolicy timerPolicy) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)public_el;
     return UA_Timer_modify(&el->timer, callbackId, interval_ms,
@@ -78,12 +106,12 @@ static void
 resetDelayedQueue(UA_EventLoopPOSIX *el,
                   UA_atomic(UA_DelayedCallback*)* oldHead,
                   UA_atomic(UA_atomic(UA_DelayedCallback*)*)* oldTail) {
-    if(el->delayedHead1 <= (UA_DelayedCallback *)0x01 &&
-       el->delayedHead2 <= (UA_DelayedCallback *)0x01)
+    if(UA_atomic_load(&el->delayedHead1) <= (UA_DelayedCallback *)0x01 &&
+       UA_atomic_load(&el->delayedHead2) <= (UA_DelayedCallback *)0x01)
         return; /* The queue is empty */
 
     /* Get the location of the active and the inactive head */
-    UA_Boolean active1 = (el->delayedHead1 != (UA_DelayedCallback*)0x01);
+    UA_Boolean active1 = (UA_atomic_load(&el->delayedHead1) != (UA_DelayedCallback*)0x01);
     UA_atomic(UA_DelayedCallback*)* activeHead = (active1) ? &el->delayedHead1 : &el->delayedHead2;
     UA_atomic(UA_DelayedCallback*)* inactiveHead = (active1) ? &el->delayedHead2 : &el->delayedHead1;
 
@@ -122,7 +150,7 @@ UA_EventLoopPOSIX_removeDelayedCallback(UA_EventLoop *public_el,
     for(; cur; cur = next) {
         /* Spin-loop until the next-pointer of cur is updated.
          * The element pointed to by tail must appear eventually. */
-        next = cur->next;
+        next = UA_atomic_load(&cur->next);
         while(!next && cur != last)
             next = UA_atomic_load(&cur->next);
         if(cur == dc)
@@ -153,7 +181,7 @@ UA_EventLoopPOSIX_processDelayed(UA_EventLoopPOSIX *el) {
     /* Loop until we reach the tail (or head and tail are both NULL) */
     UA_DelayedCallback *next;
     for(; dc; dc = next) {
-        next = dc->next;
+        next = UA_atomic_load(&dc->next);
         while(!next && dc != last)
             next = UA_atomic_load(&dc->next);
         if(!dc->callback)
@@ -275,7 +303,8 @@ checkClosed(UA_EventLoopPOSIX *el) {
     }
 
     /* Not closed until all delayed callbacks are processed */
-    if(el->delayedHead1 != NULL && el->delayedHead2 != NULL)
+    if(UA_atomic_load(&el->delayedHead1) != NULL &&
+       UA_atomic_load(&el->delayedHead2) != NULL)
         return;
 
     /* Close the self-pipe when everything else is done */
@@ -373,7 +402,8 @@ UA_EventLoopPOSIX_run(UA_EventLoop *public_el, UA_UInt32 timeout) {
      * itself). In that case we don't want to wait (indefinitely) for an event
      * to happen. Process queued events but don't sleep. Then process the
      * delayed callbacks in the next iteration. */
-    if(el->delayedHead1 != NULL && el->delayedHead2 != NULL)
+    if(UA_atomic_load(&el->delayedHead1) != NULL &&
+       UA_atomic_load(&el->delayedHead2) != NULL)
         timeout = 0;
 
     /* Compute the remaining time */
@@ -684,7 +714,7 @@ UA_EventLoopPOSIX_allocateStaticBuffers(UA_POSIXConnectionManager *pcm) {
 /******************/
 
 enum ZIP_CMP
-cmpFD(const UA_FD *a, const UA_FD *b) {
+cmpConnectionId(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
@@ -876,12 +906,15 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
         /* Event signaled for the fd? */
         short event = 0;
         if(FD_ISSET(rfd->fd, &readset)) {
-            event = UA_FDEVENT_IN;
-        } else if(FD_ISSET(rfd->fd, &writeset)) {
-            event = UA_FDEVENT_OUT;
-        } else if(FD_ISSET(rfd->fd, &errset)) {
+            event |= UA_FDEVENT_IN;
+        }
+        if(FD_ISSET(rfd->fd, &writeset)) {
+            event |= UA_FDEVENT_OUT;
+        }
+        if(!event && FD_ISSET(rfd->fd, &errset)) {
             event = UA_FDEVENT_ERR;
-        } else {
+        }
+        if(!event) {
             continue;
         }
 
@@ -1014,15 +1047,14 @@ UA_EventLoopPOSIX_pollFDs(UA_EventLoopPOSIX *el, UA_DateTime listenTimeout) {
         if(rfd->dc.callback)
             continue;
 
-        /* Get the event */
+        /* Forward both directions so pending input cannot starve writes. */
         short revent = 0;
-        if((epoll_events[i].events & EPOLLIN) == EPOLLIN) {
-            revent = UA_FDEVENT_IN;
-        } else if((epoll_events[i].events & EPOLLOUT) == EPOLLOUT) {
-            revent = UA_FDEVENT_OUT;
-        } else {
+        if(epoll_events[i].events & EPOLLIN)
+            revent |= UA_FDEVENT_IN;
+        if(epoll_events[i].events & EPOLLOUT)
+            revent |= UA_FDEVENT_OUT;
+        if(!revent)
             revent = UA_FDEVENT_ERR;
-        }
 
         /* Call the EventSource callback */
         rfd->eventSourceCB(rfd->es, rfd, revent);

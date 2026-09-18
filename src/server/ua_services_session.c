@@ -59,16 +59,41 @@ notifySession(UA_Server *server, UA_Session *session,
     notifyApplication(server, type, payloadMap);
 }
 
-/* Delayed callback to free the session memory */
 static void
-removeSessionCallback(void *application /* UA_Server */,
-                      void *context /* session_list_entry */) {
+cleanupSessionEntry(UA_Server *server, session_list_entry *entry) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = &entry->session;
+
+    UA_Session_detachFromSecureChannel(server, session);
+#ifdef UA_ENABLE_AUDITING
+    auditCloseSessionEvent(server, session);
+#endif
+    notifySession(server, session, UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CLOSED);
+
+    /* Callback into userland access control. The session context remains valid
+     * until this delayed teardown runs. */
+    if(server->config.accessControl.closeSession) {
+        server->config.accessControl.
+            closeSession(server, &server->config.accessControl,
+                         &session->sessionId, session->context);
+    }
+
+    UA_Session_clear(session, server);
+    UA_free(entry);
+}
+
+/* Queued after the Session's async responses. Their SERVICE_END notifications
+ * run before SESSION_CLOSED and before the Session context is released. */
+static void
+cleanupSessionEntryCallback(void *application /* UA_Server */,
+                            void *context /* session_list_entry */) {
     UA_Server *server = (UA_Server*)application;
     session_list_entry *entry = (session_list_entry*)context;
     lockServer(server);
-    UA_Session_clear(&entry->session, server);
+    cleanupSessionEntry(server, entry);
+    UA_assert(server->sessionCleanupPending > 0);
+    server->sessionCleanupPending--;
     unlockServer(server);
-    UA_free(entry);
 }
 
 void
@@ -76,8 +101,33 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
                   UA_ShutdownReason shutdownReason) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* When the session times out, detach
-     * subscriptions so they can be recovered via TransferSubscriptions. */
+    /* Closing a Session can invoke user callbacks that re-enter the server.
+     * Mark it closed before teardown and make repeated removal idempotent. */
+    if(session->state == UA_SESSIONSTATE_CLOSED)
+        return;
+    UA_Boolean wasActivated =
+        (session->state == UA_SESSIONSTATE_ACTIVATED);
+    session->state = UA_SESSIONSTATE_CLOSED;
+
+    /* Queue async responses before Session cleanup. Already-ready responses
+     * keep their queue position. Late results only return operation storage. */
+    UA_AsyncManager_cancelSession(server, session);
+
+    /* Deactivate the session */
+    if(wasActivated)
+        server->activeSessionCount--;
+
+    /* Detach the session from the session manager and make the capacity
+     * available */
+    session_list_entry *sentry = container_of(session, session_list_entry, session);
+    LIST_REMOVE(sentry, pointers);
+    server->sessionCount--;
+
+    /* Detach recoverable Subscriptions immediately when the Session times out.
+     * Otherwise remove them now. The Session is already closed and absent from
+     * lookup, so callbacks during Subscription teardown cannot remove it again.
+     * Keeping this synchronous also makes the Subscription state consistent
+     * as soon as UA_Session_remove returns. */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     UA_Subscription *sub, *tempsub;
     TAILQ_FOREACH_SAFE(sub, &session->subscriptions, sessionListEntry, tempsub) {
@@ -89,35 +139,7 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
             UA_Subscription_delete(server, sub, true);
         }
     }
-
-    UA_PublishResponseEntry *entry;
-    while((entry = UA_Session_dequeuePublishReq(session))) {
-        UA_PublishResponse_clear(&entry->response);
-        UA_free(entry);
-    }
 #endif
-
-    /* Callback into userland access control */
-    if(server->config.accessControl.closeSession) {
-        server->config.accessControl.
-            closeSession(server, &server->config.accessControl,
-                         &session->sessionId, session->context);
-    }
-
-    /* Detach the Session from the SecureChannel */
-    UA_Session_detachFromSecureChannel(server, session);
-
-    /* Deactivate the session */
-    if(session->activated) {
-        session->activated = false;
-        server->activeSessionCount--;
-    }
-
-    /* Detach the session from the session manager and make the capacity
-     * available */
-    session_list_entry *sentry = container_of(session, session_list_entry, session);
-    LIST_REMOVE(sentry, pointers);
-    server->sessionCount--;
 
     switch(shutdownReason) {
     case UA_SHUTDOWNREASON_CLOSE:
@@ -140,18 +162,19 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
         break;
     }
 
-    /* Create an audit event
-     * TODO: Include the shutdown reason in the audit event */
-#ifdef UA_ENABLE_AUDITING
-    auditCloseSessionEvent(server, session);
-#endif
+    /* Final deletion disables the drained async manager before callbacks run.
+     * Reclaim inline even though the reentrancy guard sets the server STOPPING;
+     * an external EventLoop can outlive the server. */
+    if(server->state == UA_LIFECYCLESTATE_STOPPED || !server->asyncManager.driver.server) {
+        cleanupSessionEntry(server, sentry);
+        return;
+    }
 
-    /* Notify the application */
-    notifySession(server, session, UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CLOSED);
-
-    /* Add a delayed callback to remove the session when the currently
-     * scheduled jobs have completed */
-    sentry->cleanupCallback.callback = removeSessionCallback;
+    /* Destructively tear down and free the Session after the currently
+     * scheduled jobs have completed. Shutdown waits for this callback before
+     * stopping the EventLoop. */
+    server->sessionCleanupPending++;
+    sentry->cleanupCallback.callback = cleanupSessionEntryCallback;
     sentry->cleanupCallback.application = server;
     sentry->cleanupCallback.context = sentry;
     UA_EventLoop *el = server->config.eventLoop;
@@ -256,7 +279,7 @@ signCreateSessionResponse(UA_Server *server, UA_SecureChannel *channel,
      * secureChannelEnhancements = true, the algorithm field in
      * SignatureData shall be NULL or empty and receivers shall
      * ignore the value. */
-    if(!UA_SecurityPolicy_isEnhancedSecurity(sp))
+    if(!sp->secureChannelEnhancements)
         retval = UA_String_copy(&signAlg->uri, &signatureData->algorithm);
     retval |= UA_ByteString_allocBuffer(&signatureData->signature, signatureSize);
     if(retval != UA_STATUSCODE_GOOD)
@@ -264,7 +287,7 @@ signCreateSessionResponse(UA_Server *server, UA_SecureChannel *channel,
 
     /* Build the data to sign. */
     UA_ByteString dataToSign = UA_BYTESTRING_NULL;
-    if(UA_SecurityPolicy_isEnhancedSecurity(sp)) {
+    if(sp->secureChannelEnhancements) {
         /* Channel-bound v1.05.07 signature (see the cert-role table at
          * UA_SecureChannel_buildCreateSessionSignatureData). */
         retval = UA_SecureChannel_buildCreateSessionSignatureData(
@@ -363,6 +386,8 @@ addEphemeralKeyAdditionalHeader(UA_Server *server, UA_Session *session,
     UA_assert(session->sessionSp && session->sessionSpContext);
     UA_SecurityPolicy *sp = session->sessionSp;
     void *spContext = session->sessionSpContext;
+    if(!sp->generateEphemeralKey)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
 
     /* Allocate additional parameters */
     UA_AdditionalParametersType *ap = UA_AdditionalParametersType_new();
@@ -387,13 +412,7 @@ addEphemeralKeyAdditionalHeader(UA_Server *server, UA_Session *session,
     UA_EphemeralKeyType ephKey;
     UA_EphemeralKeyType_init(&ephKey);
 
-    /* Allocate the ephemeral key buffer to the exact size of the ephemeral key
-     * for the used ECC policy so that the nonce generation function knows that
-     * it needs to generate an ephemeral key and not some other random byte
-     * string.
-     *
-     * TODO: There should be a more stable way to signal the generation of an
-     * ephemeral key */
+    /* Allocate the ephemeral public key buffer. */
     res = UA_ByteString_allocBuffer(&ephKey.publicKey, sp->nonceLength);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -408,10 +427,7 @@ addEphemeralKeyAdditionalHeader(UA_Server *server, UA_Session *session,
     }
 
     /* Generate the ephemeral key and signature */
-    ephKey.publicKey.data[0] = 'e';
-    ephKey.publicKey.data[1] = 'p';
-    ephKey.publicKey.data[2] = 'h';
-    res |= sp->generateNonce(sp, spContext, &ephKey.publicKey);
+    res |= sp->generateEphemeralKey(sp, spContext, &ephKey.publicKey);
     res |= sp->asymSignatureAlgorithm.sign(sp, spContext, &ephKey.publicKey,
                                            &ephKey.signature);
 
@@ -423,16 +439,56 @@ addEphemeralKeyAdditionalHeader(UA_Server *server, UA_Session *session,
     return res;
 }
 
+/* Remove the oldest Session that has not completed ActivateSession yet. Such
+ * a Session is not yet an authenticated client and, like an un-activated
+ * Session pinning a SecureChannel, must not be allowed to exhaust the Session
+ * table and block CreateSession for everyone else. The list is ordered
+ * newest-first, so keep scanning to the end to find the oldest match. */
+static UA_Boolean
+purgeOldestUnactivatedSession(UA_Server *server) {
+    session_list_entry *sentry, *oldest = NULL;
+    LIST_FOREACH(sentry, &server->sessions, pointers) {
+        if(sentry->session.state == UA_SESSIONSTATE_CREATE_REQUESTED ||
+           sentry->session.state == UA_SESSIONSTATE_CREATED)
+            oldest = sentry;
+    }
+    if(!oldest)
+        return false;
+    UA_LOG_INFO_SESSION(server->config.logging, &oldest->session,
+                        "Session was purged since maxSessions was reached "
+                        "and the Session was not yet activated");
+    UA_Session_remove(server, &oldest->session, UA_SHUTDOWNREASON_PURGE);
+    return true;
+}
+
 /* Creates and adds a session. But it is not yet attached to a secure channel. */
 UA_StatusCode
 UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
                   const UA_CreateSessionRequest *request, UA_Session **session) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    if(server->sessionCount >= server->config.maxSessions) {
-        UA_LOG_ERROR_CHANNEL(server->config.logging, channel,
-                             "CreateSession: Could not create a Session - "
-                             "Server limits reached");
+    if(server->state == UA_LIFECYCLESTATE_STOPPING ||
+       server->state == UA_LIFECYCLESTATE_STOPPED)
+        return UA_STATUSCODE_BADSHUTDOWN;
+
+    if(server->config.maxSessions != 0 &&
+       server->sessionCount >= server->config.maxSessions &&
+       !purgeOldestUnactivatedSession(server)) {
+        if(channel) {
+            UA_LOG_WARNING_CHANNEL(
+                server->config.logging, channel,
+                "CreateSession: Rejecting Session creation because the configured "
+                "Session resource limit has been reached (%u active, limit %u)",
+                (unsigned)server->sessionCount,
+                (unsigned)server->config.maxSessions);
+        } else {
+            UA_LOG_WARNING(
+                server->config.logging, UA_LOGCATEGORY_SESSION,
+                "CreateSession: Rejecting Session creation because the configured "
+                "Session resource limit has been reached (%u active, limit %u)",
+                (unsigned)server->sessionCount,
+                (unsigned)server->config.maxSessions);
+        }
         return UA_STATUSCODE_BADTOOMANYSESSIONS;
     }
 
@@ -444,7 +500,7 @@ UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
     /* Initialize the Session */
     UA_Session_init(&newentry->session);
     newentry->session.sessionId = UA_NODEID_GUID(1, UA_Guid_random());
-    newentry->session.authenticationToken = UA_NODEID_GUID(1, UA_Guid_random());
+    newentry->session.authenticationToken = UA_NODEID_GUID(1, UA_Guid_secureRandom());
 
     newentry->session.timeout = server->config.maxSessionTimeout;
     if(request->requestedSessionTimeout <= server->config.maxSessionTimeout &&
@@ -467,6 +523,8 @@ UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
     /* Notify the application */
     notifySession(server, &newentry->session,
                   UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED);
+    if(newentry->session.state == UA_SESSIONSTATE_CLOSED)
+        return UA_STATUSCODE_BADSESSIONCLOSED;
 
     /* Return */
     *session = &newentry->session;
@@ -696,6 +754,28 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
                                                   NULL, 0,
                                                   &response->serverEndpoints,
                                                   &response->serverEndpointsSize);
+
+    /* Part 4, 5.7.2.2: "If the securityPolicyUri is None and none of the
+     * UserTokenPolicies requires encryption, the Server shall not send an
+     * ApplicationInstanceCertificate". Conversely, the certificate must be sent
+     * if one of the UserTokenPolicies requires encryption. Also when the Client
+     * provided no certificate (and no sessionSp was instantiated above). Use
+     * the same certificate the GetEndpoints response announces for that. */
+    if(response->serverCertificate.length == 0 &&
+       sp->policyType == UA_SECURITYPOLICYTYPE_NONE) {
+        for(size_t i = 0; i < response->serverEndpointsSize; i++) {
+            const UA_EndpointDescription *ed = &response->serverEndpoints[i];
+            if(!UA_String_equal(&ed->securityPolicyUri, &sp->policyUri))
+                continue;
+            const UA_ByteString *encCert =
+                getUserTokenEncryptionCertificate(server, ed);
+            if(!encCert)
+                continue;
+            rh->serviceResult |=
+                UA_ByteString_copy(encCert, &response->serverCertificate);
+            break;
+        }
+    }
 
     if(rh->serviceResult != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_CHANNEL(server->config.logging, channel,
@@ -970,8 +1050,8 @@ checkActivateSessionX509(UA_Server *server, UA_SecureChannel *channel, UA_Sessio
      * used only when BOTH the SecureChannel AND the user-token SecurityPolicy
      * are enhanced; a legacy RSA / old-ECC user token uses the legacy layout
      * even over an enhanced (AesGcm) SecureChannel. */
-    if(UA_SecurityPolicy_isEnhancedSecurity(channel->securityPolicy) &&
-       UA_SecurityPolicy_isEnhancedSecurity(tokenSp)) {
+    if(channel->securityPolicy->secureChannelEnhancements &&
+       tokenSp->secureChannelEnhancements) {
         if(tokenSignature->signature.length == 0) {
             res = UA_STATUSCODE_BADUSERSIGNATUREINVALID;
             goto out;
@@ -1069,6 +1149,34 @@ decryptUserToken(UA_Server *server, UA_Session *session, UA_SecureChannel *chann
     return res;
 }
 
+static UA_StatusCode
+getClientUserId(const UA_ExtensionObject *userIdentityToken,
+                UA_UserTokenType tokenType, UA_String *clientUserId) {
+    UA_String_init(clientUserId);
+    if(tokenType == UA_USERTOKENTYPE_ANONYMOUS)
+        return UA_STATUSCODE_GOOD;
+    if(userIdentityToken->encoding < UA_EXTENSIONOBJECT_DECODED)
+        return UA_STATUSCODE_BADIDENTITYTOKENINVALID;
+
+    if(tokenType == UA_USERTOKENTYPE_USERNAME) {
+        const UA_UserNameIdentityToken *userToken =
+            (const UA_UserNameIdentityToken*)userIdentityToken->content.decoded.data;
+        return UA_String_copy(&userToken->userName, clientUserId);
+    }
+
+    if(tokenType == UA_USERTOKENTYPE_CERTIFICATE) {
+        const UA_X509IdentityToken *userCertToken =
+            (const UA_X509IdentityToken*)userIdentityToken->content.decoded.data;
+        UA_ByteString certificateData = userCertToken->certificateData;
+        return UA_CertificateUtils_getSubjectName(&certificateData,
+                                                  clientUserId);
+    }
+
+    /* Issued tokens have no generic stable identifier. Their token type still
+     * distinguishes them from all other authentication mechanisms. */
+    return UA_STATUSCODE_GOOD;
+}
+
 /* TODO: Check all of the following: The Server shall verify that the
  * Certificate the Client used to create the new SecureChannel is the same as
  * the Certificate used to create the original SecureChannel. In addition, the
@@ -1079,12 +1187,16 @@ decryptUserToken(UA_Server *server, UA_Session *session, UA_SecureChannel *chann
 
 #define UA_SESSION_REJECT                                               \
     do {                                                                \
+        UA_String_clear(&clientUserId);                                  \
+        UA_ByteString_clear(&userCertificate);                           \
         server->serverDiagnosticsSummary.rejectedSessionCount++;        \
         return;                                                         \
     } while(0)
 
 #define UA_SECURITY_REJECT                                              \
     do {                                                                \
+        UA_String_clear(&clientUserId);                                  \
+        UA_ByteString_clear(&userCertificate);                           \
         server->serverDiagnosticsSummary.securityRejectedSessionCount++; \
         server->serverDiagnosticsSummary.rejectedSessionCount++;        \
         return;                                                         \
@@ -1097,6 +1209,8 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
                               UA_Session **outSession) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_ResponseHeader *rh = &resp->responseHeader;
+    UA_String clientUserId = UA_STRING_NULL;
+    UA_ByteString userCertificate = UA_BYTESTRING_NULL;
 
     /* Get the session */
     UA_Session *session =
@@ -1108,12 +1222,19 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
         UA_SESSION_REJECT;
     }
 
+    /* Return the Session the request was issued on, also if the activation is
+     * rejected below. The ActivateSession audit event refers to it: Part 5,
+     * 6.4.7 requires the SessionId of the Session the Service call was issued
+     * on and allows a null SessionId only when no Session context exists. */
+    *outSession = session;
+
     /* Part 4, §5.6.3: When the ActivateSession Service is called for the
      * first time then the Server shall reject the request if the
      * SecureChannel is not same as the one associated with the
      * CreateSession request. Subsequent calls to ActivateSession may be
      * associated with different SecureChannels. */
-    if(!session->activated && session->channel != channel) {
+    if(session->state == UA_SESSIONSTATE_CREATED &&
+       session->channel != channel) {
         UA_LOG_ERROR_CHANNEL(server->config.logging, channel,
                              "ActivateSession: The Session has to be initially "
                              "activated on the SecureChannel that created it");
@@ -1134,7 +1255,7 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
     /* Check the client signature */
     if(UA_SecureChannel_hasApplicationSecurity(channel)) {
         const UA_SecurityPolicy *csp = channel->securityPolicy;
-        if(UA_SecurityPolicy_isEnhancedSecurity(csp)) {
+        if(csp->secureChannelEnhancements) {
             /* Channel-bound v1.05.07 ClientSignature (see the cert-role table at
              * UA_SecureChannel_buildActivateSessionSignatureData). clientNonce is
              * the ClientNonce stored at CreateSession. */
@@ -1223,12 +1344,46 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
     if(rh->serviceResult != UA_STATUSCODE_GOOD)
         UA_SECURITY_REJECT;
 
+    /* An active Session cannot switch identities. Perform the comparison
+     * before access control is called so a rejected reactivation cannot mutate
+     * the existing Session context. */
+    rh->serviceResult = getClientUserId(&req->userIdentityToken,
+                                        utp->tokenType, &clientUserId);
+    if(rh->serviceResult != UA_STATUSCODE_GOOD)
+        UA_SECURITY_REJECT;
+
+    /* Subject names need not uniquely identify certificates. Keep the full
+     * certificate for comparison while preserving the diagnostic user name. */
+    if(utp->tokenType == UA_USERTOKENTYPE_CERTIFICATE) {
+        const UA_X509IdentityToken *token = (const UA_X509IdentityToken*)
+            req->userIdentityToken.content.decoded.data;
+        rh->serviceResult =
+            UA_ByteString_copy(&token->certificateData, &userCertificate);
+        if(rh->serviceResult != UA_STATUSCODE_GOOD)
+            UA_SECURITY_REJECT;
+    }
+
+    if(session->state == UA_SESSIONSTATE_ACTIVATED &&
+       (utp->tokenType != session->userTokenType ||
+        !UA_String_equal(&clientUserId, &session->clientUserIdOfSession) ||
+        !UA_ByteString_equal(&userCertificate, &session->userCertificate))) {
+        rh->serviceResult =
+            UA_STATUSCODE_BADIDENTITYCHANGENOTSUPPORTED;
+        UA_SECURITY_REJECT;
+    }
+
     /* Callback into the access control plugin.
      * This will attach a custom context pointer to the session. */
     rh->serviceResult = server->config.accessControl.
         activateSession(server, &server->config.accessControl, ed,
                         &channel->remoteCertificate, &session->sessionId,
                         &req->userIdentityToken, &session->context);
+    if(session->state == UA_SESSIONSTATE_CLOSED) {
+        rh->serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
+        UA_String_clear(&clientUserId);
+        UA_ByteString_clear(&userCertificate);
+        return;
+    }
     if(rh->serviceResult != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_SESSION(server->config.logging, session,
                              "ActivateSession: The AccessControl plugin "
@@ -1335,35 +1490,35 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
     }
 
     /* Activate the session */
-    if(!session->activated) {
-        session->activated = true;
+    UA_Boolean firstActivation = session->state != UA_SESSIONSTATE_ACTIVATED;
+    if(firstActivation) {
+        session->state = UA_SESSIONSTATE_ACTIVATED;
         server->activeSessionCount++;
         server->serverDiagnosticsSummary.cumulatedSessionCount++;
     }
 
-    /* Store the ClientUserId. tokenType can be NULL for the anonymous user. */
+    /* Transfer the validated identity without another allocation. */
     UA_String_clear(&session->clientUserIdOfSession);
-    const UA_DataType *tokenType = req->userIdentityToken.content.decoded.type;
-    if(tokenType == &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN]) {
-        const UA_UserNameIdentityToken *userToken = (UA_UserNameIdentityToken*)
-            req->userIdentityToken.content.decoded.data;
-        UA_String_copy(&userToken->userName, &session->clientUserIdOfSession);
-    } else if(tokenType == &UA_TYPES[UA_TYPES_X509IDENTITYTOKEN]) {
-        UA_X509IdentityToken* userCertToken = (UA_X509IdentityToken*)
-            req->userIdentityToken.content.decoded.data;
-        UA_CertificateUtils_getSubjectName(&userCertToken->certificateData,
-                                           &session->clientUserIdOfSession);
-    } else {
-        /* TODO: Handle issued token */
-    }
+    session->clientUserIdOfSession = clientUserId;
+    UA_String_init(&clientUserId);
+    session->userTokenType = utp->tokenType;
+    UA_ByteString_clear(&session->userCertificate);
+    session->userCertificate = userCertificate;
+    UA_ByteString_init(&userCertificate);
 
 #ifdef UA_ENABLE_DIAGNOSTICS
-    /* Add the ClientUserId to the diagnostics history. Ignoring errors in _appendCopy. */
+    /* Identity changes are rejected for active Sessions. Record the initial
+     * authenticated identity once instead of growing the history on every
+     * reactivation. */
     UA_SessionSecurityDiagnosticsDataType *ssd = &session->securityDiagnostics;
-    UA_Array_appendCopy((void**)&ssd->clientUserIdHistory,
-                        &ssd->clientUserIdHistorySize,
-                        &ssd->clientUserIdOfSession,
-                        &UA_TYPES[UA_TYPES_STRING]);
+    if(firstActivation) {
+        UA_StatusCode res =
+            UA_Array_appendCopy((void**)&ssd->clientUserIdHistory,
+                                &ssd->clientUserIdHistorySize,
+                                &session->clientUserIdOfSession,
+                                &UA_TYPES[UA_TYPES_STRING]);
+        (void)res;
+    }
 
     /* Store the auth mechanism */
     UA_String_clear(&ssd->authenticationMechanism);
@@ -1382,14 +1537,17 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
 
     /* Notify the application */
     notifySession(server, session, UA_APPLICATIONNOTIFICATIONTYPE_SESSION_ACTIVATED);
+    if(session->state == UA_SESSIONSTATE_CLOSED) {
+        rh->serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
+        UA_String_clear(&clientUserId);
+        UA_ByteString_clear(&userCertificate);
+        return;
+    }
 
     /* Log the user for which the Session was activated */
     UA_LOG_INFO_SESSION(server->config.logging, session,
                         "ActivateSession: Session activated with ClientUserId \"%S\"",
                         session->clientUserIdOfSession);
-
-    /* Return the activated session */
-    *outSession = session;
 }
 
 void
@@ -1481,10 +1639,12 @@ Service_Cancel(UA_Server *server, UA_Session *session,
             SIMPLEQ_REMOVE_HEAD(&session->responseQueue, listEntry);
         session->responseQueueSize--;
 
-        /* Send response and clean up */
-        response->responseHeader.serviceResult = UA_STATUSCODE_BADREQUESTCANCELLEDBYCLIENT;
+        /* Cancel the queued Publish response. Keep the CancelResponse good
+         * so the client receives the number of cancelled requests. */
+        pre->response.responseHeader.serviceResult =
+            UA_STATUSCODE_BADREQUESTCANCELLEDBYCLIENT;
         sendResponse(server, session->channel, pre->responseToken,
-                     (UA_Response *)response,
+                     (UA_Response *)&pre->response,
                      &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]);
         UA_PublishResponse_clear(&pre->response);
         UA_free(pre);

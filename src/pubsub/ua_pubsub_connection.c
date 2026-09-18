@@ -8,6 +8,7 @@
  * Copyright (c) 2021 Fraunhofer IOSB (Author: Jan Hermes)
  * Copyright (c) 2022 Siemens AG (Author: Thomas Fischer)
  * Copyright (c) 2022 Fraunhofer IOSB (Author: Noel Graf)
+ * Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_pubsub_internal.h"
@@ -22,17 +23,19 @@ UA_PubSubConnection_connect(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_Boolean validate);
 
 static void
-UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
-                            const UA_ByteString msg);
-
-static void
 UA_PubSubConnection_disconnect(UA_PubSubConnection *c);
 
 UA_StatusCode
 UA_PubSubConnectionConfig_copy(const UA_PubSubConnectionConfig *src,
                                UA_PubSubConnectionConfig *dst) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     memcpy(dst, src, sizeof(UA_PubSubConnectionConfig));
+    memset(&dst->publisherId, 0, sizeof(dst->publisherId));
+    dst->name = UA_STRING_NULL;
+    UA_Variant_init(&dst->address);
+    dst->transportProfileUri = UA_STRING_NULL;
+    UA_Variant_init(&dst->connectionTransportSettings);
+    dst->connectionProperties = UA_KEYVALUEMAP_NULL;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_PublisherId_copy(&src->publisherId, &dst->publisherId);
     res |= UA_String_copy(&src->name, &dst->name);
     res |= UA_Variant_copy(&src->address, &dst->address);
@@ -66,11 +69,18 @@ UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *connectionConfig) {
     UA_Variant_clear(&connectionConfig->connectionTransportSettings);
     UA_Variant_clear(&connectionConfig->address);
     UA_KeyValueMap_clear(&connectionConfig->connectionProperties);
+    memset(connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
 }
 
 UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfig *cc,
                            UA_NodeId *cId) {
+    if(!cc)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(!UA_Variant_hasScalarType(&cc->address,
+                                 &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
     /* Allocate */
     UA_PubSubConnection *c = (UA_PubSubConnection*)
         UA_calloc(1, sizeof(UA_PubSubConnection));
@@ -161,9 +171,10 @@ UA_StatusCode
 UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    /* Check with the application if we can remove */
+    /* Check with the application if we can remove. A deferred deletion calls
+     * this again when the channels are closed. Ask only on the first pass. */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
+    if(!c->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
         UA_StatusCode res = server->config.pubSubConfig.
             componentLifecycleCallback(server, c->head.identifier,
                                        UA_PUBSUBCOMPONENT_CONNECTION, true);
@@ -231,7 +242,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     return UA_STATUSCODE_GOOD;
 }
 
-static void
+void
 UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             const UA_ByteString msg) {
     UA_LOG_TRACE_PUBSUB(psm->logging, c, "Processing a received buffer");
@@ -241,43 +252,38 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
 #endif
 
     UA_Boolean processed = false;
-    UA_NetworkMessage nm;
-    memset(&nm, 0, sizeof(UA_NetworkMessage));
-
-    /* Decode the NetworkMessage with the first matching ReaderGroup */
-    UA_ReaderGroup *rg;
     UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
+    /* Each ReaderGroup must authenticate and decode with its own settings.
+     * Decryption is in-place, so retain the received ciphertext for the others. */
+    UA_ReaderGroup *rg;
     LIST_FOREACH(rg, &c->readerGroups, listEntry) {
         if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
            rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
             continue;
+        UA_ByteString copy = UA_BYTESTRING_NULL;
+        UA_ByteString buffer = msg;
+        if(rg->config.securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
+            if(UA_ByteString_copy(&msg, &copy) != UA_STATUSCODE_GOOD)
+                continue;
+            buffer = copy;
+        }
+        UA_NetworkMessage nm;
+        memset(&nm, 0, sizeof(nm));
         if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
-            res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, msg, &nm);
+            res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, buffer, &nm);
         } else {
 #ifdef UA_ENABLE_JSON_ENCODING
-            res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, msg, &nm);
+            res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, buffer, &nm);
 #else
             res = UA_STATUSCODE_BADNOTSUPPORTED;
-            UA_LOG_WARNING_PUBSUB(psm->logging, c, "JSON support is not activated");
 #endif
         }
         if(res == UA_STATUSCODE_GOOD)
-            break;
+            processed |= UA_ReaderGroup_process(psm, rg, &nm);
+        UA_NetworkMessage_clear(&nm);
+        UA_ByteString_clear(&copy);
     }
 
-    if(res != UA_STATUSCODE_GOOD)
-        goto finish;
-
-    /* Process the received message for all ReaderGroups */
-    LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-        if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-           rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
-            continue;
-        processed |= UA_ReaderGroup_process(psm, rg, &nm);
-    }
-    UA_NetworkMessage_clear(&nm);
-
- finish:
     if(!processed) {
         UA_DateTime nowM = UA_DateTime_nowMonotonic();
         if(c->silenceErrorUntil < nowM) {
@@ -449,6 +455,8 @@ typedef struct  {
                              UA_Boolean validate);
 } ConnectionProfileMapping;
 
+/* Map each transport profile to its protocol and message encoding. A null
+ * connection callback leaves channel setup to the reader or writer groups. */
 static ConnectionProfileMapping connectionProfiles[UA_PUBSUB_PROFILES_SIZE] = {
     {UA_STRING_STATIC("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp"),
      UA_STRING_STATIC("udp"), false, UA_PubSubConnection_connectUDP},
@@ -500,6 +508,8 @@ UA_PubSubConnection_attachRecvConnection(UA_PubSubManager *psm,
                                          UA_ConnectionManager *cm,
                                          UA_PubSubConnection *c,
                                          uintptr_t connectionId) {
+    /* Reuse an already attached receive channel; otherwise reserve a free
+     * slot without exceeding the connection's channel limit. */
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
         if(c->recvChannels[i] == connectionId)
             return UA_STATUSCODE_GOOD;
@@ -522,6 +532,9 @@ static void
 UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {
     if(!c->cm)
         return;
+
+    /* Request closure of every channel. Closing callbacks detach the channels
+     * and complete any pending connection deletion. */
     if(c->sendChannel != 0)
         c->cm->closeConnection(c->cm, c->sendChannel);
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
@@ -557,6 +570,8 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         /* PSC marked for deletion and the last EventLoop connection has closed */
         if(psc->deleteFlag && psc->recvChannelsSize == 0 && psc->sendChannel == 0) {
             UA_PubSubConnection_delete(psm, psc);
+            /* The last channel may have closed while deletion was pending. */
+            UA_PubSubManager_setState(psm, psm->drv.state);
             unlockServer(server);
             return;
         }
@@ -625,14 +640,27 @@ UA_PubSubConnection_connectUDP(UA_PubSubManager *psm, UA_PubSubConnection *c,
     UA_NetworkAddressUrlDataType *addressUrl = (UA_NetworkAddressUrlDataType*)
         c->config.address.data;
 
-    /* Extract hostname and port */
+    /* UDP endpoints require an explicit non-zero port. */
     UA_String address;
-    UA_UInt16 port;
+    UA_UInt16 port = 0;
     UA_StatusCode res = UA_parseEndpointUrl(&addressUrl->url, &address, &port, NULL);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not parse the UDP network URL");
         return res;
     }
+    if(port == 0) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, c,
+                            "UDP network URL requires a non-zero port");
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+
+    /* Validation via a ConnectionManager is an EventLoop operation. Before
+     * server startup the ConnectionManager is intentionally still fresh and
+     * cannot open even a validation-only connection. The static parts of the
+     * configuration have been checked above; defer transport validation and
+     * socket creation until the PubSubManager becomes operational. */
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
 
     /* Detect a wildcard address for unicast receiving. The individual
      * DataSetWriters then contain additional target hostnames for sending.
@@ -727,6 +755,11 @@ UA_PubSubConnection_connectETH(UA_PubSubManager *psm, UA_PubSubConnection *c,
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not parse the ETH network URL");
         return res;
     }
+
+    /* See the UDP path above. A fresh ConnectionManager cannot perform the
+     * validation open, so defer it until server startup. */
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
 
     UA_Boolean listen = true;
     UA_KeyValuePair kvp[7];

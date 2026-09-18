@@ -25,13 +25,13 @@
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS /* conditional compilation */
 
-#ifdef UA_ENABLE_DA
 
 /* Translate a percentage deadband into an absolute deadband based on the
  * UARange property of the variable */
 static UA_StatusCode
 setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
-                                  const UA_MonitoredItem *mon, UA_DataChangeFilter *filter) {
+                                  const UA_MonitoredItem *mon,
+                                  UA_DataChangeFilter *filter) {
     /* A valid deadband? */
     if(filter->deadbandValue < 0.0 || filter->deadbandValue > 100.0)
         return UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED;
@@ -61,7 +61,8 @@ setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
 
     /* Compute the abs deadband */
     UA_Range *euRange = (UA_Range*)rangeVal.value.data;
-    UA_Double absDeadband = (filter->deadbandValue/100.0) * (euRange->high - euRange->low);
+    UA_Double absDeadband =
+        (filter->deadbandValue/100.0) * (euRange->high - euRange->low);
 
     UA_DataValue_clear(&rangeVal);
 
@@ -77,7 +78,6 @@ setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
     return UA_STATUSCODE_GOOD;
 }
 
-#endif /* UA_ENABLE_DA */
 
 UA_Boolean
 Service_SetTriggering(UA_Server *server, UA_Session *session,
@@ -91,8 +91,18 @@ Service_SetTriggering(UA_Server *server, UA_Session *session,
         return true;
     }
 
+    /* Check the upper bound for the number of links. Every link to add or to
+     * remove is one operation. */
+    if(server->config.maxMonitoredItemsPerCall != 0 &&
+       request->linksToRemoveSize + request->linksToAddSize >
+       server->config.maxMonitoredItemsPerCall) {
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADTOOMANYOPERATIONS;
+        return true;
+    }
+
     /* Get the Subscription */
-    UA_Subscription *sub = UA_Session_getSubscriptionById(session, request->subscriptionId);
+    UA_Subscription *sub =
+        UA_Session_getSubscriptionById(session, request->subscriptionId);
     if(!sub) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
         return true;
@@ -102,11 +112,18 @@ Service_SetTriggering(UA_Server *server, UA_Session *session,
     Subscription_resetLifetime(sub);
 
     /* Get the MonitoredItem */
-    UA_MonitoredItem *mon = UA_Subscription_getMonitoredItem(sub, request->triggeringItemId);
+    UA_MonitoredItem *mon =
+        UA_Subscription_getMonitoredItem(sub, request->triggeringItemId);
     if(!mon) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
         return true;
     }
+
+    /* A link goes away with the triggered MonitoredItem (Part 4, 5.13.1.6).
+     * Links to deleted MonitoredItems are otherwise only removed when the
+     * triggering item reports. Drop them here so that they cannot pile up
+     * across requests. */
+    UA_MonitoredItem_pruneLinks(sub, mon);
 
     /* Allocate the results arrays */
     if(request->linksToRemoveSize > 0) {
@@ -124,7 +141,7 @@ Service_SetTriggering(UA_Server *server, UA_Session *session,
             UA_Array_new(request->linksToAddSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
         if(!response->addResults) {
             UA_Array_delete(response->removeResults,
-                            request->linksToAddSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
+                            request->linksToRemoveSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
             response->removeResults = NULL;
             response->removeResultsSize = 0;
             response->responseHeader.serviceResult = UA_STATUSCODE_BADOUTOFMEMORY;
@@ -154,64 +171,11 @@ checkEventFilterParam(UA_Server *server, UA_Session *session,
     UA_assert(mon->itemToMonitor.attributeId == UA_ATTRIBUTEID_EVENTNOTIFIER);
 
     /* Correct data type? */
-    if(params->filter.encoding != UA_EXTENSIONOBJECT_DECODED &&
-       params->filter.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE)
-        return UA_STATUSCODE_BADEVENTFILTERINVALID;
-    if(params->filter.content.decoded.type != &UA_TYPES[UA_TYPES_EVENTFILTER])
+    if(!UA_ExtensionObject_hasDecodedType(&params->filter, &UA_TYPES[UA_TYPES_EVENTFILTER]))
         return UA_STATUSCODE_BADEVENTFILTERINVALID;
 
-    UA_EventFilter *eventFilter = (UA_EventFilter *)params->filter.content.decoded.data;
-
-    /* Correct number of elements? */
-    if(eventFilter->selectClausesSize == 0 ||
-       eventFilter->selectClausesSize > UA_EVENTFILTER_MAXSELECT)
-        return UA_STATUSCODE_BADEVENTFILTERINVALID;
-
-    /* Allow empty where clauses --> select every event */
-    if(eventFilter->whereClause.elementsSize > UA_EVENTFILTER_MAXELEMENTS)
-        return UA_STATUSCODE_BADEVENTFILTERINVALID;
-
-    /* Check where-clause */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    const UA_ContentFilter *cf = &eventFilter->whereClause;
-    UA_ContentFilterElementResult whereRes[UA_EVENTFILTER_MAXELEMENTS];
-    for(size_t i = 0; i < cf->elementsSize; ++i) {
-        UA_ContentFilterElement *ef = &cf->elements[i];
-        whereRes[i] = UA_ContentFilterElementValidation(server, i, cf->elementsSize, ef);
-        if(whereRes[i].statusCode != UA_STATUSCODE_GOOD && res == UA_STATUSCODE_GOOD)
-            res = whereRes[i].statusCode;
-    }
-
-    /* Check select clause */
-    UA_StatusCode selectRes[UA_EVENTFILTER_MAXSELECT];
-    for(size_t i = 0; i < eventFilter->selectClausesSize; i++) {
-        const UA_SimpleAttributeOperand *sao = &eventFilter->selectClauses[i];
-        selectRes[i] = UA_SimpleAttributeOperandValidation(server, sao);
-        if(selectRes[i] != UA_STATUSCODE_GOOD && res == UA_STATUSCODE_GOOD)
-            res = selectRes[i];
-    }
-
-    /* Filter bad, return details */
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_EventFilterResult *efr = UA_EventFilterResult_new();
-        if(!efr) {
-            res = UA_STATUSCODE_BADOUTOFMEMORY;
-        } else {
-            UA_EventFilterResult tmp_efr;
-            UA_EventFilterResult_init(&tmp_efr);
-            tmp_efr.selectClauseResultsSize = eventFilter->selectClausesSize;
-            tmp_efr.selectClauseResults = selectRes;
-            tmp_efr.whereClauseResult.elementResultsSize = cf->elementsSize;
-            tmp_efr.whereClauseResult.elementResults = whereRes;
-            UA_EventFilterResult_copy(&tmp_efr, efr);
-            UA_ExtensionObject_setValue(filterResult, efr,
-                                        &UA_TYPES[UA_TYPES_EVENTFILTERRESULT]);
-        }
-    }
-
-    for(size_t i = 0; i < cf->elementsSize; ++i)
-        UA_ContentFilterElementResult_clear(&whereRes[i]);
-    return res;
+    const UA_EventFilter *eventFilter = (const UA_EventFilter*)params->filter.content.decoded.data;
+    return UA_EventFilterValidation(server, eventFilter, filterResult);
 }
 #endif
 
@@ -265,6 +229,19 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
         if(params->filter.content.decoded.type == &UA_TYPES[UA_TYPES_DATACHANGEFILTER]) {
             UA_DataChangeFilter *filter = (UA_DataChangeFilter *)
                 params->filter.content.decoded.data;
+
+            /* The trigger is a closed enumeration. Reject unknown values here;
+             * otherwise the value is stored and the sampling code cannot
+             * evaluate the filter. */
+            switch(filter->trigger) {
+            case UA_DATACHANGETRIGGER_STATUS:
+            case UA_DATACHANGETRIGGER_STATUSVALUE:
+            case UA_DATACHANGETRIGGER_STATUSVALUETIMESTAMP:
+                break;
+            default:
+                return UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID;
+            }
+
             switch(filter->deadbandType) {
             case UA_DEADBANDTYPE_NONE:
                 break;
@@ -273,7 +250,6 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
                    !valueType || !UA_DataType_isNumeric(valueType))
                     return UA_STATUSCODE_BADFILTERNOTALLOWED;
                 break;
-#ifdef UA_ENABLE_DA
             case UA_DEADBANDTYPE_PERCENT: {
                 if(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_VALUE ||
                    !valueType || !UA_DataType_isNumeric(valueType))
@@ -286,7 +262,6 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
                     return res;
                 break;
             }
-#endif
             default:
                 return UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED;
             }
@@ -325,7 +300,7 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
         UA_BOUNDEDVALUE_SETWBOUNDS(server->config.samplingIntervalLimits,
                                    params->samplingInterval, params->samplingInterval);
         /* Check for NaN */
-        if(mon->parameters.samplingInterval != mon->parameters.samplingInterval)
+        if(params->samplingInterval != params->samplingInterval)
             params->samplingInterval = server->config.samplingIntervalLimits.min;
 
         /* Minimum interval from the node */
@@ -412,6 +387,8 @@ notifyMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
                          &UA_TYPES[UA_TYPES_UINT32]);
     UA_Variant_setScalar(&notifyMonData[9].value, &mon->parameters.samplingInterval,
                          &UA_TYPES[UA_TYPES_DOUBLE]);
+    /* The filter is borrowed. Reset it without freeing the previous item's data. */
+    UA_Variant_init(&notifyMonData[10].value);
     if(mon->parameters.filter.encoding == UA_EXTENSIONOBJECT_DECODED ||
        mon->parameters.filter.encoding == UA_EXTENSIONOBJECT_DECODED_NODELETE) {
         UA_Variant_setScalar(&notifyMonData[10].value,
@@ -439,11 +416,33 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Check available capacity */
-    if(!cmc->localMon &&
-       (((server->config.maxMonitoredItems != 0) &&
-         (server->monitoredItemsSize >= server->config.maxMonitoredItems)) ||
-        ((server->config.maxMonitoredItemsPerSubscription != 0) &&
-         (cmc->sub->monitoredItemsSize >= server->config.maxMonitoredItemsPerSubscription)))) {
+    UA_Boolean serverLimitReached =
+        (server->config.maxMonitoredItems != 0 &&
+         server->monitoredItemsSize >= server->config.maxMonitoredItems);
+    UA_Boolean subscriptionLimitReached =
+        (server->config.maxMonitoredItemsPerSubscription != 0 &&
+         cmc->sub->monitoredItemsSize >=
+             server->config.maxMonitoredItemsPerSubscription);
+    if(!cmc->localMon && (serverLimitReached || subscriptionLimitReached)) {
+        if(serverLimitReached) {
+            UA_LOG_WARNING_SESSION(
+                server->config.logging, session,
+                "CreateMonitoredItems: Rejecting MonitoredItem creation because "
+                "the configured server-wide MonitoredItem resource limit has been "
+                "reached (%lu active, limit %u)",
+                (unsigned long)server->monitoredItemsSize,
+                (unsigned)server->config.maxMonitoredItems);
+        } else {
+            UA_LOG_WARNING_SESSION(
+                server->config.logging, session,
+                "CreateMonitoredItems: Rejecting MonitoredItem creation for "
+                "Subscription %u because the configured per-Subscription "
+                "MonitoredItem resource limit has been reached (%u active, "
+                "limit %u)",
+                (unsigned)cmc->sub->subscriptionId,
+                (unsigned)cmc->sub->monitoredItemsSize,
+                (unsigned)server->config.maxMonitoredItemsPerSubscription);
+        }
         result->statusCode = UA_STATUSCODE_BADTOOMANYMONITOREDITEMS;
         return;
     }
@@ -563,6 +562,11 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
     /* Register the Monitoreditem in the server and subscription */
     UA_MonitoredItem_register(server, newMon);
 
+    /* Snapshot the creation result before callbacks can change the item. */
+    UA_Double revisedSamplingInterval = newMon->parameters.samplingInterval;
+    UA_UInt32 revisedQueueSize = newMon->parameters.queueSize;
+    UA_UInt32 monitoredItemId = newMon->monitoredItemId;
+
     UA_LOG_INFO_SUBSCRIPTION(server->config.logging, cmc->sub,
                              "MonitoredItem %" PRIi32 " | "
                              "Created the MonitoredItem "
@@ -571,23 +575,30 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
                              newMon->parameters.samplingInterval,
                              (unsigned long)newMon->parameters.queueSize);
 
-    /* Notify the application. Do this before setting the MonitoringMode.
-     * Because this can trigger a _sample internally. */
+    /* Retain across application callbacks, including deletion before startup.
+     * Notify before setting the MonitoringMode, which can trigger a sample. */
+    newMon->outstandingAsyncReads++;
     notifyMonitoredItem(server, newMon,
                         UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_CREATED);
+
+    if(UA_MonitoredItem_isDeleting(newMon))
+        goto prepareResponse;
 
     /* Activate the MonitoredItem */
     result->statusCode = UA_MonitoredItem_setMonitoringMode(server, newMon,
                                                             request->monitoringMode);
     if(result->statusCode != UA_STATUSCODE_GOOD) {
         UA_MonitoredItem_delete(server, newMon, true);
+        UA_MonitoredItem_release(server, newMon);
         return;
     }
 
     /* Prepare the response */
-    result->revisedSamplingInterval = newMon->parameters.samplingInterval;
-    result->revisedQueueSize = newMon->parameters.queueSize;
-    result->monitoredItemId = newMon->monitoredItemId;
+prepareResponse:
+    UA_MonitoredItem_release(server, newMon);
+    result->revisedSamplingInterval = revisedSamplingInterval;
+    result->revisedQueueSize = revisedQueueSize;
+    result->monitoredItemId = monitoredItemId;
 }
 
 UA_Boolean
@@ -996,7 +1007,6 @@ Operation_DeleteMonitoredItem(UA_Server *server, UA_Session *session,
         *result = UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
         return;
     }
-
     UA_MonitoredItem_delete(server, mon, true);
 }
 
@@ -1040,12 +1050,9 @@ UA_StatusCode
 UA_Server_deleteMonitoredItem(UA_Server *server, UA_UInt32 monitoredItemId) {
     lockServer(server);
 
-    UA_Subscription *sub = server->adminSubscription;
-    UA_MonitoredItem *mon;
-    LIST_FOREACH(mon, &sub->monitoredItems, listEntry) {
-        if(mon->monitoredItemId == monitoredItemId)
-            break;
-    }
+    UA_MonitoredItem *mon =
+        UA_Subscription_getMonitoredItem(server->adminSubscription,
+                                         monitoredItemId);
 
     UA_StatusCode res = UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
     if(mon) {

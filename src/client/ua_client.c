@@ -24,10 +24,6 @@
 #include <open62541/transport_generated.h>
 
 #include "ua_client_internal.h"
-#include "../ua_types_encoding_binary.h"
-#ifdef UA_ENABLE_JSON_ENCODING
-# include "../ua_types_encoding_json.h"
-#endif
 
 static void
 clientHouseKeeping(void *client, void *_);
@@ -41,6 +37,10 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
 
     retval = UA_ApplicationDescription_copy(&src->clientDescription, &dst->clientDescription);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = UA_String_copy(&src->endpointUrl, &dst->endpointUrl);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -61,32 +61,24 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
         goto cleanup;
 
 #ifdef UA_ENABLE_LWS
-    retval = UA_ByteString_copy(&src->webSocketCaCertificate,
-                                &dst->webSocketCaCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
     dst->webSocketMaxQueueSize = src->webSocketMaxQueueSize;
 #endif
-    retval = UA_ByteString_copy(&src->httpCaCertificate,
-                                &dst->httpCaCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = UA_ByteString_copy(&src->httpClientCertificate,
-                                &dst->httpClientCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = UA_ByteString_copy(&src->httpClientPrivateKey,
-                                &dst->httpClientPrivateKey);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = UA_String_copy(&src->httpClientPrivateKeyPassword,
-                            &dst->httpClientPrivateKeyPassword);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
     dst->httpAllowUnencrypted = src->httpAllowUnencrypted;
     dst->httpTimeout = src->httpTimeout;
     dst->httpMaxMsgSize = src->httpMaxMsgSize;
     dst->httpMaxDecompressedMsgSize = src->httpMaxDecompressedMsgSize;
+    retval = UA_String_copy(&src->applicationUri, &dst->applicationUri);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = UA_String_copy(&src->authSecurityPolicyUri,
+                            &dst->authSecurityPolicyUri);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = UA_String_copy(&src->sessionName, &dst->sessionName);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     retval = UA_Array_copy(src->sessionLocaleIds, src->sessionLocaleIdsSize,
                            (void **)&dst->sessionLocaleIds, &UA_TYPES[UA_TYPES_LOCALEID]);
@@ -94,7 +86,23 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
         goto cleanup;
 
     dst->sessionLocaleIdsSize = src->sessionLocaleIdsSize;
+    retval = UA_Array_copy(src->namespaces, src->namespacesSize,
+                           (void**)&dst->namespaces, &UA_TYPES[UA_TYPES_STRING]);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    dst->namespacesSize = src->namespacesSize;
+    dst->tcpReuseAddr = src->tcpReuseAddr;
+    dst->allowNonePolicyPassword = src->allowNonePolicyPassword;
+    dst->globalNotificationCallback = src->globalNotificationCallback;
+    dst->lifecycleNotificationCallback = src->lifecycleNotificationCallback;
+    dst->serviceNotificationCallback = src->serviceNotificationCallback;
+#ifdef UA_ENABLE_ENCRYPTION
+    dst->maxTrustListSize = src->maxTrustListSize;
+    dst->maxRejectedListSize = src->maxRejectedListSize;
+#endif
     dst->connectivityCheckInterval = src->connectivityCheckInterval;
+    dst->reconnectInterval = src->reconnectInterval;
+    dst->reconnectIntervalMax = src->reconnectIntervalMax;
     dst->certificateVerification = src->certificateVerification;
     dst->clientContext = src->clientContext;
     dst->customDataTypes = src->customDataTypes;
@@ -104,8 +112,12 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     dst->maxAsyncServiceCalls = src->maxAsyncServiceCalls;
     dst->asyncServiceCallRule = src->asyncServiceCallRule;
     dst->certificateEkuRule = src->certificateEkuRule;
+    dst->endpointDescriptionRule = src->endpointDescriptionRule;
     dst->localConnectionConfig = src->localConnectionConfig;
     dst->logging = src->logging;
+    dst->noSession = src->noSession;
+    dst->noReconnect = src->noReconnect;
+    dst->noNewSession = src->noNewSession;
     if(src->certificateVerification.logging == NULL)
         dst->certificateVerification.logging = dst->logging;
 #ifdef UA_ENABLE_SUBSCRIPTIONS
@@ -119,11 +131,14 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     dst->subscriptionInactivityCallback = src->subscriptionInactivityCallback;
 #endif
     dst->timeout = src->timeout;
-    dst->userTokenPolicy = src->userTokenPolicy;
     dst->securityPolicies = src->securityPolicies;
     dst->securityPoliciesSize = src->securityPoliciesSize;
+    dst->securityPolicyHistory = src->securityPolicyHistory;
     dst->authSecurityPolicies = src->authSecurityPolicies;
     dst->authSecurityPoliciesSize = src->authSecurityPoliciesSize;
+#ifdef UA_ENABLE_ENCRYPTION
+    dst->privateKeyPasswordCallback = src->privateKeyPasswordCallback;
+#endif
 
 cleanup:
     if(retval != UA_STATUSCODE_GOOD) {
@@ -133,6 +148,7 @@ cleanup:
         dst->eventLoop = NULL;
         dst->logging = NULL;
         dst->securityPolicies = NULL;
+        dst->securityPolicyHistory = NULL;
         UA_ClientConfig_clear(dst);
     }
     return retval;
@@ -167,7 +183,7 @@ UA_Client_newWithConfig(const UA_ClientConfig *config) {
     client->namespaces[0] = UA_STRING_ALLOC("http://opcfoundation.org/UA/");
     client->namespaces[1] = UA_STRING_NULL; /* Gets set when we connect to the server */
     for(size_t i = 0; i < config->namespacesSize; i++) {
-        res |= UA_String_copy(&client->namespaces[i+2], &config->namespaces[i]);
+        res |= UA_String_copy(&config->namespaces[i], &client->namespaces[i+2]);
     }
     if(res != UA_STATUSCODE_GOOD)
         goto error;
@@ -182,6 +198,21 @@ error:
 
 void
 UA_ClientConfig_clear(UA_ClientConfig *config) {
+    /* Stop and delete owned managers before their borrowed verification group
+     * and other configuration resources are cleared. */
+    UA_EventLoop *el = config->eventLoop;
+    if(el && !config->externalEventLoop) {
+        if(el->state != UA_EVENTLOOPSTATE_FRESH &&
+           el->state != UA_EVENTLOOPSTATE_STOPPED) {
+            el->stop(el);
+            while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
+                el->run(el, 100);
+            }
+        }
+        el->free(el);
+        config->eventLoop = NULL;
+    }
+
     UA_ApplicationDescription_clear(&config->clientDescription);
     UA_String_clear(&config->endpointUrl);
     UA_ExtensionObject_clear(&config->userIdentityToken);
@@ -200,13 +231,6 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
     UA_UserTokenPolicy_clear(&config->userTokenPolicy);
 
     UA_String_clear(&config->applicationUri);
-#ifdef UA_ENABLE_LWS
-    UA_ByteString_clear(&config->webSocketCaCertificate);
-#endif
-    UA_ByteString_clear(&config->httpCaCertificate);
-    UA_ByteString_clear(&config->httpClientCertificate);
-    UA_ByteString_clear(&config->httpClientPrivateKey);
-    UA_String_clear(&config->httpClientPrivateKeyPassword);
 
     if(config->certificateVerification.clear)
         config->certificateVerification.clear(&config->certificateVerification);
@@ -219,18 +243,13 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
         config->securityPolicies = 0;
     }
 
-    /* Stop and delete the EventLoop */
-    UA_EventLoop *el = config->eventLoop;
-    if(el && !config->externalEventLoop) {
-        if(el->state != UA_EVENTLOOPSTATE_FRESH &&
-           el->state != UA_EVENTLOOPSTATE_STOPPED) {
-            el->stop(el);
-            while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
-                el->run(el, 100);
-            }
-        }
-        el->free(el);
-        config->eventLoop = NULL;
+    while(config->securityPolicyHistory) {
+        UA_ClientConfig_PolicyHistory *previous = config->securityPolicyHistory;
+        config->securityPolicyHistory = previous->next;
+        for(size_t i = 0; i < previous->policiesSize; i++)
+            previous->policies[i].clear(&previous->policies[i]);
+        UA_free(previous->policies);
+        UA_free(previous);
     }
 
     /* Logging */
@@ -245,6 +264,12 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
     }
     config->sessionLocaleIds = NULL;
     config->sessionLocaleIdsSize = 0;
+
+    UA_Array_delete(config->namespaces, config->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
+    config->namespaces = NULL;
+    config->namespacesSize = 0;
+    config->securityPoliciesSize = 0;
+    config->authSecurityPoliciesSize = 0;
 
     /* Custom Data Types */
     UA_cleanupDataTypeWithCustom(config->customDataTypes);
@@ -292,6 +317,7 @@ UA_Client_clear(UA_Client *client) {
     /* Remove the internal regular callback */
     UA_Client_removeCallback(client, client->houseKeepingCallbackId);
     client->houseKeepingCallbackId = 0;
+    resetReconnect(client);
 
     /* Clean up the SecureChannel */
     UA_SecureChannel_clear(&client->channel);
@@ -357,16 +383,68 @@ void
 setConnectStatus(UA_Client *client, UA_StatusCode status) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
-    client->connectStatus = status;
-    if(status != UA_STATUSCODE_GOOD)
+    /* Closing a timed-out channel cancels outstanding handshake requests.
+     * Keep the timeout as the cause until a new connect resets the status. */
+    if(client->connectStatus != UA_STATUSCODE_BADTIMEOUT)
+        client->connectStatus = status;
+    if(client->connectStatus != UA_STATUSCODE_GOOD)
         closeSecureChannel(client);
 
     notifyClientState(client);
 }
 
+/* Keep the one-second housekeeping interval. During an async connect, align
+ * its ticks with the deadline so the EventLoop wakes up even on a silent link. */
+static UA_StatusCode
+scheduleHouseKeeping(UA_Client *client) {
+    UA_EventLoop *el = client->config.eventLoop;
+    const UA_DateTime *baseTime = client->connectDeadline ? &client->connectDeadline : NULL;
+    UA_TimerPolicy policy = baseTime ? UA_TIMERPOLICY_BASETIME : UA_TIMERPOLICY_CURRENTTIME;
+    UA_StatusCode res;
+    if(client->houseKeepingCallbackId)
+        res = el->modifyTimer(el, client->houseKeepingCallbackId, 1000.0, baseTime, policy);
+    else
+        res = el->addTimer(el, clientHouseKeeping, client, NULL, 1000.0, baseTime,
+                           policy, &client->houseKeepingCallbackId);
+
+    /* An external loop may already be waiting with the old poll timeout. */
+    if(res == UA_STATUSCODE_GOOD && baseTime && el->state == UA_EVENTLOOPSTATE_STARTED &&
+       el->cancel)
+        el->cancel(el);
+    return res;
+}
+
+UA_StatusCode
+setConnectDeadline(UA_Client *client, UA_DateTime deadline) {
+    if(client->connectDeadline == deadline)
+        return UA_STATUSCODE_GOOD;
+    client->connectDeadline = deadline;
+    /* Startup installs the timer if this is the first connect. */
+    if(!client->houseKeepingCallbackId)
+        return UA_STATUSCODE_GOOD;
+    return scheduleHouseKeeping(client);
+}
+
 void
 notifyClientState(UA_Client *client) {
     UA_LOCK_ASSERT(&client->clientMutex);
+
+    /* Network callbacks can run before the next timer dispatch. Check the
+     * deadline before reporting a successful handshake. */
+    if(client->connectDeadline) {
+        UA_EventLoop *el = client->config.eventLoop;
+        if(client->connectStatus != UA_STATUSCODE_GOOD) {
+            setConnectDeadline(client, 0);
+        } else if(el->dateTime_nowMonotonic(el) >= client->connectDeadline) {
+            setConnectDeadline(client, 0);
+            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "The connection has timed out before it could be fully opened");
+            setConnectStatus(client, UA_STATUSCODE_BADTIMEOUT);
+            return;
+        } else if(isFullyConnected(client)) {
+            setConnectDeadline(client, 0);
+        }
+    }
 
     if(client->connectStatus == client->oldConnectStatus &&
        client->channel.state == client->oldChannelState &&
@@ -822,7 +900,7 @@ __Client_Service(UA_Client *client, const void *request,
                  const UA_DataType *responseType) {
     UA_ResponseHeader *respHeader = (UA_ResponseHeader*)response;
 
-    /* Initialize. Response is valied in case of aborting. */
+    /* Initialize. Response is valid in case of aborting. */
     UA_init(response, responseType);
 
     /* Verify that the EventLoop is running */
@@ -897,8 +975,12 @@ __Client_Service(UA_Client *client, const void *request,
         if(retval != UA_STATUSCODE_GOOD)
             break;
 
-        /* The channel is no longer the same or was closed */
-        if(channelId != client->channel.securityToken.channelId) {
+        /* The channel is no longer the same or was closed. The response can
+         * no longer arrive, also if the client re-dials with the connectStatus
+         * staying Good. */
+        if(channelId != client->channel.securityToken.channelId ||
+           (client->channel.transport != UA_SECURECHANNEL_TRANSPORT_HTTP &&
+            client->channel.state != UA_SECURECHANNELSTATE_OPEN)) {
             retval = UA_STATUSCODE_BADSECURECHANNELCLOSED;
             break;
         }
@@ -1028,6 +1110,20 @@ __Client_AsyncServiceAdmission(UA_Client *client) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* Services that are not bound to a Session (Part 4, 5.4, 5.6, and the
+ * CloseSession that ends one) */
+static UA_Boolean
+isSessionlessRequest(const UA_DataType *requestType) {
+    return requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_GETENDPOINTSREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_FINDSERVERSREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_FINDSERVERSONNETWORKREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_REGISTERSERVERREQUEST] ||
+        requestType == &UA_TYPES[UA_TYPES_REGISTERSERVER2REQUEST];
+}
+
 static UA_StatusCode
 asyncServiceWithContext(UA_Client *client, const void *request,
                         const UA_DataType *requestType,
@@ -1045,6 +1141,15 @@ asyncServiceWithContext(UA_Client *client, const void *request,
                      "SecureChannel must be connected to send request");
         return UA_STATUSCODE_BADSERVERNOTCONNECTED;
     }
+
+    /* A request bound to a Session goes out only once the Session is
+     * activated. Sent while it is being (re-)activated, it would carry no
+     * AuthenticationToken. The server answers BadSessionIdInvalid, and
+     * processing that answer discards the Session being activated. */
+    if(!client->config.noSession &&
+       client->sessionState != UA_SESSIONSTATE_ACTIVATED &&
+       !isSessionlessRequest(requestType))
+        return UA_STATUSCODE_BADSESSIONNOTACTIVATED;
 
     if(applicationCall && !admitted) {
         UA_StatusCode res = __Client_AsyncServiceAdmission(client);
@@ -1293,6 +1398,11 @@ __Client_backgroundConnectivity(UA_Client *client) {
     if(!client->config.connectivityCheckInterval)
         return;
 
+    /* Only probe the server once the Session is activated. A Read during
+     * session activation can be rejected with a ServiceFault. */
+    if(client->sessionState != UA_SESSIONSTATE_ACTIVATED)
+        return;
+
     if(client->pendingConnectivityCheck)
         return;
 
@@ -1330,6 +1440,10 @@ clientHouseKeeping(void *client_, void *_) {
     UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_CLIENT,
                  "Internally check the the client state and "
                  "required activities");
+
+    /* Abort an async connect that takes too long */
+    if(client->connectDeadline)
+        notifyClientState(client);
 
     /* Renew Secure Channel */
     __Client_renewSecureChannel(client);
@@ -1370,10 +1484,7 @@ __UA_Client_startup(UA_Client *client) {
      * mutex again */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
     if(!client->houseKeepingCallbackId) {
-        rv = el->addTimer(el, clientHouseKeeping,
-                          client, NULL, 1000.0, NULL,
-                          UA_TIMERPOLICY_CURRENTTIME,
-                          &client->houseKeepingCallbackId);
+        rv = scheduleHouseKeeping(client);
         UA_CHECK_STATUS(rv, return rv);
     }
 

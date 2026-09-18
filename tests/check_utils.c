@@ -3,13 +3,35 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include <open62541/client.h>
+#include <open62541/plugin/log_stdout.h>
+#include <open62541/plugin/log_syslog.h>
 
 #include <dtoa.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdarg.h>
 
 #include "util/ua_util_internal.h"
 #include "check.h"
+
+static void
+logMessage(const UA_Logger *logger, UA_LogCategory category, const char *message, ...) {
+    va_list args;
+    va_start(args, message);
+    logger->log(logger->context, UA_LOGLEVEL_INFO, category, message, args);
+    va_end(args);
+}
+
+START_TEST(logInvalidCategory) {
+    static const UA_Int32 categories[] = {-1, UA_INT32_MAX};
+    logMessage(UA_Log_Stdout, (UA_LogCategory)categories[_i],
+               "Testing an out-of-range log category");
+#if defined(__linux__) || defined(__unix__)
+    UA_Logger syslogger = UA_Log_Syslog();
+    logMessage(&syslogger, (UA_LogCategory)categories[_i],
+               "Testing an out-of-range log category");
+#endif
+} END_TEST
 
 /* vs2008 does not have INFINITY and NAN defined */
 #ifndef INFINITY
@@ -233,6 +255,12 @@ START_TEST(readNumber) {
 
     ck_assert_uint_eq(UA_readNumber((UA_Byte*)"123456789", 9, &result), 9);
     ck_assert_uint_eq(result, 123456789);
+
+    /* The largest value that fits, then one more */
+    ck_assert_uint_eq(UA_readNumber((UA_Byte*)"4294967295", 10, &result), 10);
+    ck_assert_uint_eq(result, UA_UINT32_MAX);
+    ck_assert_uint_eq(UA_readNumber((UA_Byte*)"4294967296", 10, &result), 0);
+    ck_assert_uint_eq(UA_readNumber((UA_Byte*)"99999999999", 11, &result), 0);
 }
 END_TEST
 
@@ -333,6 +361,10 @@ START_TEST(readNumberWithBase) {
 
     ck_assert_uint_eq(UA_readNumberWithBase((UA_Byte*)"123456789", 9, &result, 8), 7);
     ck_assert_uint_eq(result, 01234567);
+
+    ck_assert_uint_eq(UA_readNumberWithBase((UA_Byte*)"ffffffff", 8, &result, 16), 8);
+    ck_assert_uint_eq(result, UA_UINT32_MAX);
+    ck_assert_uint_eq(UA_readNumberWithBase((UA_Byte*)"100000000", 9, &result, 16), 0);
 }
 END_TEST
 
@@ -687,6 +719,30 @@ START_TEST(kvmContain) {
     ck_assert(!UA_KeyValueMap_contains(kvm, UA_QUALIFIEDNAME(0, "value-2")));
 
     UA_KeyValueMap_delete(kvm);
+} END_TEST
+
+/* UA_KeyValueMap_clear() must leave the map in a state that can be reused
+ * through UA_KeyValueMap_set() without operating on the freed array. */
+START_TEST(kvmClearThenReuse) {
+    UA_KeyValueMap kvm = UA_KEYVALUEMAP_NULL;
+
+    UA_UInt16 value_1 = 1;
+    UA_KeyValueMap_setScalar(&kvm, UA_QUALIFIEDNAME(0, "value-1"), (void *)&value_1,
+                             &UA_TYPES[UA_TYPES_UINT16]);
+    ck_assert_uint_eq(kvm.mapSize, 1);
+
+    UA_KeyValueMap_clear(&kvm);
+    ck_assert_uint_eq(kvm.mapSize, 0);
+    ck_assert_ptr_eq(kvm.map, NULL);
+
+    UA_UInt16 value_2 = 2;
+    UA_StatusCode res =
+        UA_KeyValueMap_setScalar(&kvm, UA_QUALIFIEDNAME(0, "value-2"), (void *)&value_2,
+                                 &UA_TYPES[UA_TYPES_UINT16]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_KeyValueMap_contains(&kvm, UA_QUALIFIEDNAME(0, "value-2")));
+
+    UA_KeyValueMap_clear(&kvm);
 } END_TEST
 
 START_TEST(kvmRemove) {
@@ -1110,6 +1166,103 @@ START_TEST(trustListDataTypeOperations) {
     UA_TrustListDataType_clear(&dst);
 } END_TEST
 
+/* A borrowed view; only the destination of add/copy/set owns its arrays. */
+static UA_TrustListDataType
+trustListView(UA_ByteString *items, size_t size) {
+    UA_TrustListDataType list;
+    UA_TrustListDataType_init(&list);
+    list.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    list.trustedCertificates = items;
+    list.trustedCertificatesSize = size;
+    list.trustedCrls = items;
+    list.trustedCrlsSize = size;
+    list.issuerCertificates = items;
+    list.issuerCertificatesSize = size;
+    list.issuerCrls = items;
+    list.issuerCrlsSize = size;
+    return list;
+}
+
+START_TEST(trustListAddDeduplicatesAllLists) {
+    UA_ByteString items[2] = {UA_BYTESTRING("first"), UA_BYTESTRING("second")};
+    UA_TrustListDataType src = trustListView(items, 1);
+    UA_TrustListDataType dst;
+    UA_TrustListDataType_init(&dst);
+    ck_assert_uint_eq(UA_TrustListDataType_add(&src, &dst), UA_STATUSCODE_GOOD);
+    src = trustListView(items, 2);
+    ck_assert_uint_eq(UA_TrustListDataType_add(&src, &dst), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_TrustListDataType_add(&src, &dst), UA_STATUSCODE_GOOD);
+    ck_assert(UA_TrustListDataType_equal(&dst, &src));
+    ck_assert_uint_eq(UA_TrustListDataType_getSize(&dst),
+                      4 * (items[0].length + items[1].length));
+    ck_assert_ptr_ne(dst.trustedCertificates[0].data, items[0].data);
+    ck_assert_ptr_ne(dst.trustedCrls[0].data, items[0].data);
+    ck_assert_ptr_ne(dst.issuerCertificates[0].data, items[0].data);
+    ck_assert_ptr_ne(dst.issuerCrls[0].data, items[0].data);
+    UA_TrustListDataType_clear(&dst);
+} END_TEST
+
+START_TEST(trustListAddCopyFailurePreservesDestination) {
+    UA_ByteString original = UA_BYTESTRING("keep");
+    UA_TrustListDataType expected = trustListView(&original, 1);
+    UA_TrustListDataType dst;
+    ck_assert_uint_eq(UA_TrustListDataType_copy(&expected, &dst), UA_STATUSCODE_GOOD);
+
+    /* A nonempty ByteString without data must be rejected before copying. */
+    UA_ByteString invalid = {1, NULL};
+    UA_TrustListDataType src = trustListView(&invalid, 1);
+    src.specifiedLists = (UA_UInt32)1 << _i;
+    ck_assert_uint_eq(UA_TrustListDataType_add(&src, &dst), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert(UA_TrustListDataType_equal(&dst, &expected));
+    ck_assert_uint_eq(invalid.length, 1);
+    ck_assert_ptr_null(invalid.data);
+    UA_TrustListDataType_clear(&dst);
+} END_TEST
+
+START_TEST(trustListSetReplacesOnlySelectedList) {
+    UA_ByteString original = UA_BYTESTRING("keep");
+    UA_ByteString replacement = UA_BYTESTRING("replace");
+    UA_TrustListDataType expected = trustListView(&original, 1);
+    UA_TrustListDataType dst;
+    ck_assert_uint_eq(UA_TrustListDataType_copy(&expected, &dst), UA_STATUSCODE_GOOD);
+    UA_TrustListDataType src = trustListView(&replacement, 1);
+    src.specifiedLists = (UA_UInt32)1 << _i;
+    ck_assert_uint_eq(UA_TrustListDataType_set(&src, &dst), UA_STATUSCODE_GOOD);
+    switch(_i) {
+    case 0: expected.trustedCertificates = &replacement; break;
+    case 1: expected.trustedCrls = &replacement; break;
+    case 2: expected.issuerCertificates = &replacement; break;
+    case 3: expected.issuerCrls = &replacement; break;
+    }
+    ck_assert(UA_TrustListDataType_equal(&dst, &expected));
+    UA_TrustListDataType_clear(&dst);
+} END_TEST
+
+START_TEST(trustListRemoveAllEntries) {
+    UA_ByteString items[2] = {UA_BYTESTRING("first"), UA_BYTESTRING("second")};
+    UA_TrustListDataType src = trustListView(items, 2);
+    UA_TrustListDataType dst;
+    ck_assert_uint_eq(UA_TrustListDataType_copy(&src, &dst), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_TrustListDataType_remove(&src, &dst), UA_STATUSCODE_GOOD);
+    UA_TrustListDataType empty = trustListView(NULL, 0);
+    ck_assert(UA_TrustListDataType_equal(&dst, &empty));
+    ck_assert_uint_eq(UA_TrustListDataType_getSize(&dst), 0);
+    UA_TrustListDataType_clear(&dst);
+} END_TEST
+
+START_TEST(trustListNullArguments) {
+    UA_ByteString original = UA_BYTESTRING("keep");
+    UA_TrustListDataType expected = trustListView(&original, 1);
+    UA_TrustListDataType dst;
+    ck_assert_uint_eq(UA_TrustListDataType_copy(&expected, &dst), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_TrustListDataType_add(NULL, &dst), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_TrustListDataType_remove(NULL, &dst), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_TrustListDataType_add(&expected, NULL), UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_TrustListDataType_remove(&expected, NULL), UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert(UA_TrustListDataType_equal(&dst, &expected));
+    UA_TrustListDataType_clear(&dst);
+} END_TEST
+
 START_TEST(simpleAttributeOperandPrint) {
     UA_SimpleAttributeOperand sao;
     UA_SimpleAttributeOperand_init(&sao);
@@ -1147,6 +1300,51 @@ START_TEST(attributeOperandPrint) {
     ck_assert(out.length > 0);
     ck_assert(out.data != NULL);
 
+    UA_String_clear(&out);
+} END_TEST
+
+START_TEST(operandPrintLongNodeId) {
+    /* String and ByteString identifiers must survive printing beyond the
+     * former 512-byte temporary buffer, including percent/base64 expansion. */
+    UA_Byte identifier[768];
+    memset(identifier, '%', sizeof(identifier));
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 0);
+    id.identifierType = (_i % 2) ? UA_NODEIDTYPE_BYTESTRING : UA_NODEIDTYPE_STRING;
+    id.identifier.string = (UA_String){sizeof(identifier), identifier};
+    UA_String out = UA_STRING_NULL;
+
+    if(_i < 2) {
+        UA_AttributeOperand operand;
+        UA_AttributeOperand_init(&operand);
+        operand.nodeId = id;
+        operand.attributeId = UA_ATTRIBUTEID_VALUE;
+        ck_assert_uint_eq(UA_AttributeOperand_print(&operand, &out), UA_STATUSCODE_GOOD);
+        UA_AttributeOperand parsed;
+        ck_assert_uint_eq(UA_AttributeOperand_parse(&parsed, out), UA_STATUSCODE_GOOD);
+        ck_assert(UA_NodeId_equal(&parsed.nodeId, &id));
+        UA_AttributeOperand_clear(&parsed);
+    } else if(_i < 4) {
+        UA_SimpleAttributeOperand operand;
+        UA_SimpleAttributeOperand_init(&operand);
+        operand.typeDefinitionId = id;
+        operand.attributeId = UA_ATTRIBUTEID_VALUE;
+        ck_assert_uint_eq(UA_SimpleAttributeOperand_print(&operand, &out), UA_STATUSCODE_GOOD);
+        UA_SimpleAttributeOperand parsed;
+        ck_assert_uint_eq(UA_SimpleAttributeOperand_parse(&parsed, out), UA_STATUSCODE_GOOD);
+        ck_assert(UA_NodeId_equal(&parsed.typeDefinitionId, &id));
+        UA_SimpleAttributeOperand_clear(&parsed);
+    } else {
+        UA_ReadValueId operand;
+        UA_ReadValueId_init(&operand);
+        operand.nodeId = id;
+        operand.attributeId = UA_ATTRIBUTEID_VALUE;
+        ck_assert_uint_eq(UA_ReadValueId_print(&operand, &out), UA_STATUSCODE_GOOD);
+        UA_ReadValueId parsed;
+        ck_assert_uint_eq(UA_ReadValueId_parse(&parsed, out), UA_STATUSCODE_GOOD);
+        ck_assert(UA_NodeId_equal(&parsed.nodeId, &id));
+        UA_ReadValueId_clear(&parsed);
+    }
+    ck_assert_uint_gt(out.length, 512);
     UA_String_clear(&out);
 } END_TEST
 
@@ -1288,11 +1486,46 @@ START_TEST(parseEndpointUrl_unknownScheme_rejected) {
     ck_assert_uint_eq(res, UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
 } END_TEST
 
-/* Skipped: the parseEndpointUrlEthernet parser requires a colon after the
- * MAC for the VID/PCP components, and the various edge cases (missing
- * trailing colon, trailing colon with no value) all return BADINTERNALERROR.
- * The simple opc.tcp:// path through the URL parser is already covered by
- * the existing parseEndpointUrl_opc_tcp / parseEndpointUrl_eth tests. */
+START_TEST(parseEndpointUrl_nullInput) {
+    UA_String empty = UA_STRING_NULL;
+    UA_String expected = UA_STRING("unchanged");
+    UA_String hostname = expected;
+    UA_String path = expected;
+    UA_UInt16 port = 4840;
+    ck_assert_uint_eq(UA_parseEndpointUrl(_i == 0 ? NULL : &empty,
+                                          &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+    ck_assert(UA_String_equal(&hostname, &expected));
+    ck_assert(UA_String_equal(&path, &expected));
+    ck_assert_uint_eq(port, 4840);
+} END_TEST
+
+START_TEST(parseEndpointUrl_emptyPathAfterTrailingSlash) {
+    UA_String url = UA_STRING("opc.tcp://host//");
+    UA_String hostname = UA_STRING_NULL;
+    UA_String path = UA_STRING("unchanged");
+    UA_UInt16 port = 4840;
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path), UA_STATUSCODE_GOOD);
+    UA_String expectedHostname = UA_STRING("host");
+    ck_assert(UA_String_equal(&hostname, &expectedHostname));
+    ck_assert_uint_eq(port, 4840);
+    ck_assert_uint_eq(path.length, 0);
+    ck_assert_ptr_null(path.data);
+} END_TEST
+
+START_TEST(parseEndpointUrlEthernet_invalidSuffix) {
+    UA_String url = (_i == 0) ? UA_STRING("opc.eth://target:100,7") :
+        UA_STRING("opc.eth://target:100.7x");
+    UA_String target = UA_STRING_NULL;
+    UA_UInt16 vid = 77;
+    UA_Byte pcp = 4;
+    ck_assert_uint_eq(UA_parseEndpointUrlEthernet(&url, &target, &vid, &pcp),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    UA_String expectedTarget = UA_STRING("target");
+    ck_assert(UA_String_equal(&target, &expectedTarget));
+    ck_assert_uint_eq(vid, (_i == 0) ? 77 : 100);
+    ck_assert_uint_eq(pcp, 4);
+} END_TEST
 
 
 static Suite* testSuite_Utils(void) {
@@ -1309,6 +1542,7 @@ static Suite* testSuite_Utils(void) {
     tcase_add_test(tc_utils, doubleToString);
     tcase_add_test(tc_utils, StatusCode_msg);
     tcase_add_test(tc_utils, stringCompare);
+    tcase_add_loop_test(tc_utils, logInvalidCategory, 0, 2);
     suite_add_tcase(s,tc_utils);
 
     TCase *tc1 = tcase_create("test nodeid string");
@@ -1329,6 +1563,7 @@ static Suite* testSuite_Utils(void) {
 
     TCase *tc3 = tcase_create("test keyvaluemap");
     tcase_add_test(tc3, kvmContain);
+    tcase_add_test(tc3, kvmClearThenReuse);
     tcase_add_test(tc3, kvmRemove);
     tcase_add_test(tc3, kvmMerge);
     suite_add_tcase(s, tc3);
@@ -1364,8 +1599,14 @@ static Suite* testSuite_Utils(void) {
 
     TCase *tc8 = tcase_create("test trustlist and operand utilities");
     tcase_add_test(tc8, trustListDataTypeOperations);
+    tcase_add_test(tc8, trustListAddDeduplicatesAllLists);
+    tcase_add_loop_test(tc8, trustListAddCopyFailurePreservesDestination, 0, 4);
+    tcase_add_loop_test(tc8, trustListSetReplacesOnlySelectedList, 0, 4);
+    tcase_add_test(tc8, trustListRemoveAllEntries);
+    tcase_add_test(tc8, trustListNullArguments);
     tcase_add_test(tc8, simpleAttributeOperandPrint);
     tcase_add_test(tc8, attributeOperandPrint);
+    tcase_add_loop_test(tc8, operandPrintLongNodeId, 0, 6);
     suite_add_tcase(s, tc8);
 
     TCase *tc9 = tcase_create("attribute id name round-trip");
@@ -1379,6 +1620,9 @@ static Suite* testSuite_Utils(void) {
     tcase_add_test(tc10, parseEndpointUrl_opcUdp_scheme);
     tcase_add_test(tc10, parseEndpointUrl_opcMqtt_scheme);
     tcase_add_test(tc10, parseEndpointUrl_unknownScheme_rejected);
+    tcase_add_loop_test(tc10, parseEndpointUrl_nullInput, 0, 2);
+    tcase_add_test(tc10, parseEndpointUrl_emptyPathAfterTrailingSlash);
+    tcase_add_loop_test(tc10, parseEndpointUrlEthernet_invalidSuffix, 0, 2);
     suite_add_tcase(s, tc10);
 
     return s;

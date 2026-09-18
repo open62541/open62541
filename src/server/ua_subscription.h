@@ -25,6 +25,7 @@
 
 #include "ua_session.h"
 #include "../util/ua_util_internal.h"
+#include "ziptree.h"
 
 _UA_BEGIN_DECLS
 
@@ -81,7 +82,7 @@ UA_Notification * UA_Notification_new(void);
  *
  * There are two ways Notifications can be put into the global queue of the
  * Subscription: They are added because the MonitoringMode of the MonitoredItem
- * is "reporting". Or the MonitoringMode is "sampling" and a link is trigered
+ * is "reporting". Or the MonitoringMode is "sampling" and a link is triggered
  * that puts the last Notification into the global queue. */
 void UA_Notification_enqueueAndTrigger(UA_Server *server,
                                        UA_Notification *n);
@@ -117,8 +118,8 @@ typedef enum {
 
 struct UA_MonitoredItem {
     UA_DelayedCallback delayedFreePointers;
-    LIST_ENTRY(UA_MonitoredItem) listEntry; /* Linked list in the Subscription */
-    UA_Subscription *subscription;          /* Always non-NULL */
+    ZIP_ENTRY(UA_MonitoredItem) idTreeEntry; /* Index by Id */
+    UA_Subscription *subscription; /* NULL after logical deletion */
     UA_UInt32 monitoredItemId;
 
     /* Status and Settings */
@@ -160,7 +161,9 @@ struct UA_MonitoredItem {
     UA_DataValue lastValue;
     UA_Boolean semanticsChangedPending; /* Add the SemanticsChanged bit to the
                                          * next DataChange notification */
-    UA_UInt32 outstandingAsyncReads; /* at most UA_MONITOREDITEM_ASYNC_MAX */
+    /* Retains the item through read dispatch and result processing. Creation
+     * and deletion also hold a reference while notifying the application. */
+    UA_UInt32 outstandingAsyncReads;
 
     /* Triggering Links */
     size_t triggeringLinksSize;
@@ -174,6 +177,11 @@ struct UA_MonitoredItem {
                             * the queue size */
 };
 
+static UA_INLINE UA_Boolean
+UA_MonitoredItem_isDeleting(const UA_MonitoredItem *mon) {
+    return mon->delayedFreePointers.callback != NULL;
+}
+
 /* Mark the Value MonitoredItems on the affected node so their next
  * notification carries the SemanticsChanged StatusCode bit. */
 void
@@ -181,6 +189,7 @@ markSemanticsChanged(UA_Server *server, const UA_NodeId *affected);
 
 void UA_MonitoredItem_init(UA_MonitoredItem *mon);
 void UA_MonitoredItem_delete(UA_Server *server, UA_MonitoredItem *mon, UA_Boolean notify);
+void UA_MonitoredItem_release(UA_Server *server, UA_MonitoredItem *mon);
 void UA_MonitoredItem_removeOverflowInfoBits(UA_MonitoredItem *mon);
 void UA_MonitoredItem_register(UA_Server *server, UA_MonitoredItem *mon);
 
@@ -188,6 +197,20 @@ void
 notifyMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
                     UA_ApplicationNotificationType type);
 
+typedef ZIP_HEAD(UA_MonitoredItemIdTree, UA_MonitoredItem) UA_MonitoredItemIdTree;
+
+static enum ZIP_CMP
+UA_MonitoredItemIdTree_cmp(const UA_UInt32 *a,
+                           const UA_UInt32 *b) {
+    if(*a < *b)
+        return ZIP_CMP_LESS;
+    if(*a > *b)
+        return ZIP_CMP_MORE;
+    return ZIP_CMP_EQ;
+}
+
+ZIP_FUNCTIONS(UA_MonitoredItemIdTree, UA_MonitoredItem, idTreeEntry,
+              UA_UInt32, monitoredItemId, UA_MonitoredItemIdTree_cmp)
 /* Register sampling. Either by adding a repeated callback or by adding the
  * MonitoredItem to a linked list in the node. */
 UA_StatusCode
@@ -216,6 +239,11 @@ UA_StatusCode
 UA_MonitoredItem_addLink(UA_Subscription *sub, UA_MonitoredItem *mon,
                          UA_UInt32 linkId);
 
+/* Remove the links to MonitoredItems that no longer exist. A link goes away
+ * with the triggered MonitoredItem (Part 4, 5.13.1.6). */
+void
+UA_MonitoredItem_pruneLinks(UA_Subscription *sub, UA_MonitoredItem *mon);
+
 UA_StatusCode
 UA_MonitoredItem_createDataChangeNotification(UA_Server *server, UA_MonitoredItem *mon,
                                               const UA_DataValue *value);
@@ -237,7 +265,7 @@ typedef enum {
 } UA_SubscriptionState;
 
 /* Subscriptions are managed in a server-wide linked list. If they are attached
- * to a Session, then they are additionaly in the per-Session linked-list. A
+ * to a Session, then they are additionally in the per-Session linked-list. A
  * subscription is always generated for a Session. But the CloseSession Service
  * may keep Subscriptions intact beyond the Session lifetime. They can then be
  * re-bound to a new Session with the TransferSubscription Service. */
@@ -249,6 +277,15 @@ struct UA_Subscription {
     TAILQ_ENTRY(UA_Subscription) sessionListEntry;
     UA_Session *session; /* May be NULL if no session is attached. */
     UA_UInt32 subscriptionId;
+
+    /* Identity of the Session the Subscription was detached from (CloseSession
+     * with DeleteSubscriptions=false, Session timeout). A detached Subscription
+     * can only be transferred to a Session with the same identity. */
+    UA_Boolean ownerKnown;
+    UA_Boolean ownerSecure; /* SecureChannel with SecurityMode other than None */
+    UA_UserTokenType ownerTokenType;
+    UA_String ownerUserId;
+    UA_String ownerApplicationUri;
 
     /* Settings */
     UA_UInt32 lifeTimeCount;
@@ -279,7 +316,7 @@ struct UA_Subscription {
 
     /* MonitoredItems */
     UA_UInt32 lastMonitoredItemId; /* increase the identifiers */
-    LIST_HEAD(, UA_MonitoredItem) monitoredItems;
+    UA_MonitoredItemIdTree monitoredItemsById;
     UA_UInt32 monitoredItemsSize;
 
     /* MonitoredItems that are sampled in every publish callback (with the
@@ -329,6 +366,11 @@ UA_StatusCode
 Subscription_setState(UA_Server *server, UA_Subscription *sub,
                       UA_SubscriptionState state);
 
+/* Add the publish timer of the Subscription, or change it to the current
+ * publishing interval. The next publishing cycle ends one interval from now. */
+UA_StatusCode
+Subscription_setPublishTimer(UA_Server *server, UA_Subscription *sub);
+
 void
 Subscription_resetLifetime(UA_Subscription *sub);
 
@@ -370,6 +412,11 @@ typedef struct UA_ConditionSource UA_ConditionSource;
 #define UA_EVENTFILTER_MAXELEMENTS 64 /* Max operator elements */
 #define UA_EVENTFILTER_MAXOPERANDS 64 /* Max operands per operator */
 #define UA_EVENTFILTER_MAXSELECT   64 /* Max select clauses */
+
+/* Validate a complete event filter. filterResult may be NULL. */
+UA_StatusCode
+UA_EventFilterValidation(UA_Server *server, const UA_EventFilter *eventFilter,
+                         UA_ExtensionObject *filterResult);
 
 /* Static validation when the filter is registered */
 UA_StatusCode

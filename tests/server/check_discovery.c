@@ -6,9 +6,12 @@
 #include <open62541/client_config_default.h>
 #include <open62541/server_config_default.h>
 #include <open62541/plugin/certificategroup_default.h>
+#include <open62541/plugin/create_certificate.h>
+#include <open62541/plugin/log_stdout.h>
 
 #include "server/ua_server_internal.h"
 #include "client/ua_client_internal.h"
+#include "server/ua_services.h"
 #include "../encryption/certificates.h"
 
 #include <fcntl.h>
@@ -47,14 +50,40 @@
 #endif
 
 UA_Server *server_lds;
-UA_Boolean *running_lds;
+UA_atomic(uintptr_t) running_lds;
 THREAD_HANDLE server_thread_lds;
 UA_Client *clientRegisterRepeated;
 
 THREAD_CALLBACK(serverloop_lds) {
-    while(*running_lds)
+    while(UA_atomic_load(&running_lds))
         UA_Server_run_iterate(server_lds, true);
     return 0;
+}
+
+/* MdnsDiscoveryConfiguration of the last registration at the LDS */
+static UA_MdnsDiscoveryConfiguration receivedMdnsConfig;
+static UA_atomic(uintptr_t) receivedMdnsConfigSet;
+
+static void
+ldsNotificationCallback(UA_Server *server, UA_ApplicationNotificationType type,
+                        const UA_KeyValueMap payload) {
+    if(type != UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_REGISTERSERVER)
+        return;
+    const UA_Variant *dc =
+        UA_KeyValueMap_get(&payload, UA_QUALIFIEDNAME(0, "discovery-configuration"));
+    if(!dc || !UA_Variant_hasArrayType(dc, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]))
+        return;
+    const UA_ExtensionObject *eo = (const UA_ExtensionObject*)dc->data;
+    for(size_t i = 0; i < dc->arrayLength; i++) {
+        if(!UA_ExtensionObject_hasDecodedType(
+               &eo[i], &UA_TYPES[UA_TYPES_MDNSDISCOVERYCONFIGURATION]))
+            continue;
+        UA_MdnsDiscoveryConfiguration_clear(&receivedMdnsConfig);
+        UA_MdnsDiscoveryConfiguration_copy(
+            (const UA_MdnsDiscoveryConfiguration*)eo[i].content.decoded.data,
+            &receivedMdnsConfig);
+        UA_atomic_store(&receivedMdnsConfigSet, true);
+    }
 }
 
 static void
@@ -78,6 +107,7 @@ configure_lds_server(UA_Server *pServer) {
     UA_CertificateGroup_AcceptAll(&config_lds->secureChannelPKI);
     UA_CertificateGroup_AcceptAll(&config_lds->sessionPKI);
 
+    config_lds->registeredServersEnabled = true;
     config_lds->applicationDescription.applicationType =
         UA_APPLICATIONTYPE_DISCOVERYSERVER;
     UA_String_clear(&config_lds->applicationDescription.applicationUri);
@@ -87,13 +117,13 @@ configure_lds_server(UA_Server *pServer) {
     config_lds->applicationDescription.applicationName =
         UA_LOCALIZEDTEXT_ALLOC("en", "LDS Server");
     config_lds->registeredServerCleanupTimeout = registerTimeout;
+    config_lds->globalNotificationCallback = ldsNotificationCallback;
 }
 
 static void
 setup_lds(void) {
     // start LDS server
-    running_lds = UA_Boolean_new();
-    *running_lds = true;
+    UA_atomic_store(&running_lds, true);
 
     UA_assert(server_lds == NULL);
     server_lds = UA_Server_newForUnitTest();
@@ -108,24 +138,54 @@ setup_lds(void) {
 
 static void
 teardown_lds(void) {
-    *running_lds = false;
+    UA_atomic_store(&running_lds, false);
     THREAD_JOIN(server_thread_lds);
     UA_Server_run_shutdown(server_lds);
-    UA_Boolean_delete(running_lds);
     UA_Server_delete(server_lds);
     server_lds = NULL;
+    UA_MdnsDiscoveryConfiguration_clear(&receivedMdnsConfig);
+    UA_atomic_store(&receivedMdnsConfigSet, false);
 }
 
 UA_Server *server_register;
-UA_Boolean *running_register;
+UA_atomic(uintptr_t) running_register;
 THREAD_HANDLE server_thread_register;
 UA_UInt64 periodicRegisterCallbackId;
 
 static const UA_String registeredDiscoveryUrl =
     UA_STRING_STATIC("opc.tcp://third-party.example:16664");
 
+/* Certificate for the client that registers server_register at the LDS. Its
+ * ApplicationUri must match server_register's own applicationUri, since that
+ * is the serverUri the LDS checks the certificate against. */
+static UA_ByteString registerCert;
+static UA_ByteString registerKey;
+
+static void
+createRegisterCertificate(void) {
+    UA_String subject[3] = {UA_STRING_STATIC("C=DE"),
+                            UA_STRING_STATIC("O=SampleOrganization"),
+                            UA_STRING_STATIC("CN=Open62541Server@localhost")};
+    UA_String subjectAltName[2] = {
+        UA_STRING_STATIC("DNS:localhost"),
+        UA_STRING_STATIC("URI:urn:open62541.test.server_register")
+    };
+    UA_KeyValueMap *kvm = UA_KeyValueMap_new();
+    UA_UInt16 expiresIn = 14;
+    UA_KeyValueMap_setScalar(kvm, UA_QUALIFIEDNAME(0, "expires-in-days"),
+                             (void *)&expiresIn, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_UInt16 keyLength = 2048;
+    UA_KeyValueMap_setScalar(kvm, UA_QUALIFIEDNAME(0, "key-size-bits"),
+                             (void *)&keyLength, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_StatusCode status = UA_CreateCertificate(
+        UA_Log_Stdout, subject, 3, subjectAltName, 2,
+        UA_CERTIFICATEFORMAT_DER, kvm, &registerKey, &registerCert);
+    UA_KeyValueMap_delete(kvm);
+    ck_assert_uint_eq(status, UA_STATUSCODE_GOOD);
+}
+
 THREAD_CALLBACK(serverloop_register) {
-    while(*running_register)
+    while(UA_atomic_load(&running_register))
         UA_Server_run_iterate(server_register, true);
     return 0;
 }
@@ -133,8 +193,9 @@ THREAD_CALLBACK(serverloop_register) {
 static void
 setup_register(void) {
     // start register server
-    running_register = UA_Boolean_new();
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
+
+    createRegisterCertificate();
 
     server_register = UA_Server_newForUnitTest();
     UA_ServerConfig *config_register = UA_Server_getConfig(server_register);
@@ -168,17 +229,20 @@ setup_register(void) {
         &config_register->applicationDescription.discoveryUrlsSize,
         &registeredDiscoveryUrl, &UA_TYPES[UA_TYPES_STRING]);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    config_register->serverCapabilities =
+        UA_SERVERCAPABILITY_DA | UA_SERVERCAPABILITY_HD;
     UA_Server_run_startup(server_register);
     THREAD_CREATE(server_thread_register, serverloop_register);
 }
 
 static void
 teardown_register(void) {
-    *running_register = false;
+    UA_atomic_store(&running_register, false);
     THREAD_JOIN(server_thread_register);
     UA_Server_run_shutdown(server_register);
-    UA_Boolean_delete(running_register);
     UA_Server_delete(server_register);
+    UA_ByteString_clear(&registerCert);
+    UA_ByteString_clear(&registerKey);
 }
 
 /* The LDS can expose a registration before the asynchronous registration
@@ -186,31 +250,25 @@ teardown_register(void) {
  * advancing the fake clock by the registration timeout. */
 static void
 waitForRegisterRequestCompletion(void) {
-    *running_register = false;
+    UA_atomic_store(&running_register, false);
     THREAD_JOIN(server_thread_register);
 
-    while(UA_DiscoveryManager_getPendingRegistration(server_register, NULL))
+    for(size_t attempt = 0;
+        UA_DiscoveryManager_getPendingRegistration(server_register, NULL); attempt++) {
+        ck_assert_msg(attempt < 1000, "Discovery registration did not complete");
         UA_Server_run_iterate(server_register, true);
+    }
 
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
     THREAD_CREATE(server_thread_register, serverloop_register);
 }
 
 static UA_StatusCode
 beginRegisterServerStopped(void) {
-    /* Load certificate and private key */
-    UA_ByteString certificate;
-    certificate.length = CERT_DER_LENGTH;
-    certificate.data = CERT_DER_DATA;
-
-    UA_ByteString privateKey;
-    privateKey.length = KEY_DER_LENGTH;
-    privateKey.data = KEY_DER_DATA;
-
     UA_ClientConfig cc;
-    UA_ClientConfig_newForUnitTestWithEncryption(&cc, certificate, privateKey);
+    UA_ClientConfig_newForUnitTestWithEncryption(&cc, registerCert, registerKey);
 
-    *running_register = false;
+    UA_atomic_store(&running_register, false);
     THREAD_JOIN(server_thread_register);
 
     return UA_Server_registerDiscovery(
@@ -222,7 +280,7 @@ static void
 registerServer(void) {
     UA_StatusCode res = beginRegisterServerStopped();
 
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
     THREAD_CREATE(server_thread_register, serverloop_register);
 
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -231,26 +289,17 @@ registerServer(void) {
 
 static void
 unregisterServer(void) {
-    /* Load certificate and private key */
-    UA_ByteString certificate;
-    certificate.length = CERT_DER_LENGTH;
-    certificate.data = CERT_DER_DATA;
-
-    UA_ByteString privateKey;
-    privateKey.length = KEY_DER_LENGTH;
-    privateKey.data = KEY_DER_DATA;
-
     UA_ClientConfig cc;
-    UA_ClientConfig_newForUnitTestWithEncryption(&cc, certificate, privateKey);
+    UA_ClientConfig_newForUnitTestWithEncryption(&cc, registerCert, registerKey);
 
-    *running_register = false;
+    UA_atomic_store(&running_register, false);
     THREAD_JOIN(server_thread_register);
 
     UA_StatusCode res =
         UA_Server_deregisterDiscovery(server_register, &cc,
                                     UA_STRING("opc.tcp://localhost:4840"));
 
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
     THREAD_CREATE(server_thread_register, serverloop_register);
 
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -273,19 +322,10 @@ Server_register_semaphore(void) {
     fclose(fp);
 #endif
 
-    /* Load certificate and private key */
-    UA_ByteString certificate;
-    certificate.length = CERT_DER_LENGTH;
-    certificate.data = CERT_DER_DATA;
-
-    UA_ByteString privateKey;
-    privateKey.length = KEY_DER_LENGTH;
-    privateKey.data = KEY_DER_DATA;
-
     UA_ClientConfig cc;
-    UA_ClientConfig_newForUnitTestWithEncryption(&cc, certificate, privateKey);
+    UA_ClientConfig_newForUnitTestWithEncryption(&cc, registerCert, registerKey);
 
-    *running_register = false;
+    UA_atomic_store(&running_register, false);
     THREAD_JOIN(server_thread_register);
 
     UA_StatusCode res =
@@ -293,7 +333,7 @@ Server_register_semaphore(void) {
                                     UA_STRING("opc.tcp://localhost:4840"),
                                     UA_STRING(SEMAPHORE_PATH));
 
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
     THREAD_CREATE(server_thread_register, serverloop_register);
 
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -388,11 +428,9 @@ FindAndCheckDiscoveryUrls(const char *requestedEndpointUrl,
                           UA_Boolean expectRegistered) {
     UA_Client *client = UA_Client_newForUnitTest();
 
-    UA_StatusCode retval = UA_Client_connect(client, requestedEndpointUrl);
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(client);
-        return false;
-    }
+    /* Discovery services do not require a Session. */
+    UA_StatusCode retval = UA_Client_connectSecureChannel(client, requestedEndpointUrl);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_FindServersRequest request;
     UA_FindServersRequest_init(&request);
@@ -509,7 +547,8 @@ static void
 GetEndpointsAndCheck(const char* discoveryUrl, const char* filterTransportProfileUri,
                      const UA_String *expectedEndpointUrl) {
     UA_Client *client = UA_Client_newForUnitTest();
-    ck_assert_uint_eq(UA_Client_connect(client, discoveryUrl), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Client_connectSecureChannel(client, discoveryUrl),
+                      UA_STATUSCODE_GOOD);
 
     UA_EndpointDescription* endpointArray = NULL;
     size_t endpointArraySize = 0;
@@ -650,7 +689,7 @@ START_TEST(Server_registerInFlightTimeoutCleanup) {
     /* Keep the already-queued RegisterServer2 response pending. The first
      * clock jump expires RegisterServer2 and starts the RegisterServer
      * fallback. With the LDS stopped, the second jump expires the fallback. */
-    *running_lds = false;
+    UA_atomic_store(&running_lds, false);
     THREAD_JOIN(server_thread_lds);
     UA_Boolean register2TimedOut = false;
     if(reachedPendingResponse) {
@@ -667,9 +706,9 @@ START_TEST(Server_registerInFlightTimeoutCleanup) {
     UA_Boolean drained =
         reachedPendingResponse && drainRegisterRequestsStopped();
 
-    *running_lds = true;
+    UA_atomic_store(&running_lds, true);
     THREAD_CREATE(server_thread_lds, serverloop_lds);
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
     THREAD_CREATE(server_thread_register, serverloop_register);
 
     ck_assert_uint_eq(beginResult, UA_STATUSCODE_GOOD);
@@ -698,7 +737,7 @@ START_TEST(Server_registerInFlightCancelCleanup) {
     UA_Boolean drained =
         reachedPendingResponse && drainRegisterRequestsStopped();
 
-    *running_register = true;
+    UA_atomic_store(&running_register, true);
     THREAD_CREATE(server_thread_register, serverloop_register);
 
     ck_assert_uint_eq(beginResult, UA_STATUSCODE_GOOD);
@@ -723,10 +762,74 @@ START_TEST(Server_new_shutdown_delete) {
     UA_Server *pServer = UA_Server_newForUnitTest();
     configure_lds_server(pServer);
     UA_StatusCode retval = UA_Server_run_shutdown(pServer);
-    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_Server_delete(pServer);
 }
 END_TEST
+
+START_TEST(Server_getEndpoints_emptyPolicyId) {
+    UA_Server *pServer = UA_Server_new();
+    UA_ServerConfig *config = UA_Server_getConfig(pServer);
+    ck_assert_uint_gt(config->accessControl.userTokenPoliciesSize, 0);
+
+    UA_UserTokenPolicy *policy = &config->accessControl.userTokenPolicies[0];
+    UA_String_clear(&policy->policyId);
+    /* Empty policy IDs can use the sentinel or own a terminated buffer. */
+    if(_i == 0)
+        policy->policyId.data = (UA_Byte*)UA_EMPTY_ARRAY_SENTINEL;
+    else
+        policy->policyId = UA_STRING_ALLOC("");
+    ck_assert_uint_eq(policy->policyId.length, 0);
+    ck_assert_ptr_nonnull(policy->policyId.data);
+
+    UA_EndpointDescription *endpoints = NULL;
+    size_t endpointsSize = 0;
+    UA_StatusCode res =
+        setCurrentEndpointsArray(pServer, UA_STRING("opc.tcp://localhost:4840"),
+                                 NULL, 0, &endpoints, &endpointsSize);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(endpointsSize, 0);
+    ck_assert_uint_gt(endpoints[0].userIdentityTokensSize, 0);
+    ck_assert_uint_gt(endpoints[0].userIdentityTokens[0].policyId.length, 0);
+
+    UA_Array_delete(endpoints, endpointsSize,
+                    &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    UA_Server_delete(pServer);
+}
+END_TEST
+
+START_TEST(Server_addEndpoint_rejectsInvalidSecurityMode) {
+    static const UA_Int32 modes[] = {0, -1, 4, UA_INT32_MAX};
+    UA_Server *pServer = UA_Server_new();
+    UA_ServerConfig *config = UA_Server_getConfig(pServer);
+    size_t endpointsSize = config->endpointsSize;
+
+    UA_StatusCode res =
+        UA_ServerConfig_addEndpoint(config, UA_SECURITY_POLICY_NONE_URI,
+                                    (UA_MessageSecurityMode)modes[_i]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADSECURITYMODEREJECTED);
+    ck_assert_uint_eq(config->endpointsSize, endpointsSize);
+    UA_Server_delete(pServer);
+} END_TEST
+
+START_TEST(Server_getEndpoints_rejectsOutOfRangeSecurityMode) {
+    static const UA_Int32 modes[] = {-1, 4, UA_INT32_MAX};
+    UA_Server *pServer = UA_Server_new();
+    UA_ServerConfig *config = UA_Server_getConfig(pServer);
+    ck_assert_uint_gt(config->endpointsSize, 0);
+    config->endpoints[0].securityMode = (UA_MessageSecurityMode)modes[_i];
+
+    UA_EndpointDescription *endpoints = NULL;
+    size_t endpointsSize = 0;
+    UA_StatusCode res =
+        setCurrentEndpointsArray(pServer, UA_STRING("opc.tcp://localhost:4840"),
+                                 NULL, 0, &endpoints, &endpointsSize);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADSECURITYMODEREJECTED);
+
+    UA_Array_delete(endpoints, endpointsSize,
+                    &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    UA_Server_delete(pServer);
+} END_TEST
 
 START_TEST(Server_registerUnregister) {
     registerServer();
@@ -734,6 +837,83 @@ START_TEST(Server_registerUnregister) {
     unregisterServer();
 }
 END_TEST
+
+/* RegisterServer2 reports the ServerCapabilities of the registering server in
+ * a MdnsDiscoveryConfiguration */
+START_TEST(Server_registerServerCapabilities) {
+    UA_atomic_store(&receivedMdnsConfigSet, false);
+    registerServer();
+    ck_assert(UA_atomic_load(&receivedMdnsConfigSet));
+
+    const UA_String expected[2] = {UA_STRING_STATIC("DA"), UA_STRING_STATIC("HD")};
+    ck_assert_uint_eq(receivedMdnsConfig.serverCapabilitiesSize, 2);
+    for(size_t i = 0; i < 2; i++)
+        ck_assert(UA_String_equal(&receivedMdnsConfig.serverCapabilities[i],
+                                  &expected[i]));
+
+    /* No mDNS name. The LDS uses the first ServerName. */
+    ck_assert_uint_eq(receivedMdnsConfig.mdnsServerName.length, 0);
+
+    unregisterServer();
+}
+END_TEST
+
+START_TEST(Server_registerLimit) {
+    lockServer(server_lds);
+    server_lds->maxRegisteredServers = 1;
+    unlockServer(server_lds);
+
+    UA_RegisterServerRequest request;
+    UA_RegisterServerRequest_init(&request);
+    request.server.serverNamesSize = 1;
+    UA_LocalizedText serverName = UA_LOCALIZEDTEXT("en", "Test Server");
+    request.server.serverNames = &serverName;
+    request.server.discoveryUrlsSize = 1;
+    UA_String discoveryUrl = UA_STRING("opc.tcp://localhost:16664");
+    request.server.discoveryUrls = &discoveryUrl;
+    request.server.isOnline = true;
+
+    UA_RegisterServerResponse response;
+    UA_RegisterServerResponse_init(&response);
+    request.server.serverUri = UA_STRING("urn:open62541.test.first");
+    lockServer(server_lds);
+    Service_RegisterServer(server_lds, &server_lds->adminSession,
+                           &request, &response);
+    unlockServer(server_lds);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+
+    UA_RegisterServerResponse_clear(&response);
+    request.server.serverUri = UA_STRING("urn:open62541.test.second");
+    lockServer(server_lds);
+    Service_RegisterServer(server_lds, &server_lds->adminSession,
+                           &request, &response);
+    unlockServer(server_lds);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    UA_RegisterServerResponse_clear(&response);
+
+    request.server.serverUri = UA_STRING("urn:open62541.test.first");
+    lockServer(server_lds);
+    Service_RegisterServer(server_lds, &server_lds->adminSession, &request, &response);
+    unlockServer(server_lds);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_RegisterServerResponse_clear(&response);
+
+    request.server.isOnline = false;
+    lockServer(server_lds);
+    Service_RegisterServer(server_lds, &server_lds->adminSession, &request, &response);
+    unlockServer(server_lds);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_RegisterServerResponse_clear(&response);
+
+    request.server.isOnline = true;
+    request.server.serverUri = UA_STRING("urn:open62541.test.second");
+    lockServer(server_lds);
+    Service_RegisterServer(server_lds, &server_lds->adminSession, &request, &response);
+    unlockServer(server_lds);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_RegisterServerResponse_clear(&response);
+} END_TEST
 
 START_TEST(Server_registerTimeout) {
     registerServer();
@@ -808,12 +988,57 @@ START_TEST(Server_registerFindServers) {
 }
 END_TEST
 
+/* RegisterServer(2) must not accept a registration that arrives over a
+ * SecureChannel without a client certificate. Send the request directly (no
+ * Session, SecurityPolicy#None) and confirm both that the service call is
+ * rejected and that no entry is created for the claimed serverUri. */
+START_TEST(Server_registerServer2_withoutCertificate_rejected) {
+    while(!Client_find_discovery()) {}
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_String uninvitedUri =
+        UA_STRING("urn:open62541.test.uninvited_register_attempt");
+    UA_String uninvitedDiscoveryUrl =
+        UA_STRING("opc.tcp://uninvited.example:4842");
+
+    UA_RegisterServer2Request request;
+    UA_RegisterServer2Request_init(&request);
+    request.requestHeader.timestamp = UA_DateTime_now();
+    request.requestHeader.timeoutHint = 10000;
+    request.server.serverUri = uninvitedUri;
+    request.server.isOnline = true;
+    request.server.discoveryUrlsSize = 1;
+    request.server.discoveryUrls = &uninvitedDiscoveryUrl;
+
+    UA_RegisterServer2Response response;
+    UA_RegisterServer2Response_init(&response);
+    __UA_Client_Service(client, &request, &UA_TYPES[UA_TYPES_REGISTERSERVER2REQUEST],
+                        &response, &UA_TYPES[UA_TYPES_REGISTERSERVER2RESPONSE]);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT);
+    UA_RegisterServer2Response_clear(&response);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+
+    /* No entry must have been created for the rejected request */
+    ck_assert(FindAndCheck(NULL, 0, NULL, NULL,
+                           "urn:open62541.test.uninvited_register_attempt", NULL));
+}
+END_TEST
+
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Register Server and Client");
 
     TCase *tc_new_del = tcase_create("New Delete");
     tcase_add_test(tc_new_del, Server_new_delete);
     tcase_add_test(tc_new_del, Server_new_shutdown_delete);
+    tcase_add_loop_test(tc_new_del, Server_getEndpoints_emptyPolicyId, 0, 2);
+    tcase_add_loop_test(tc_new_del, Server_addEndpoint_rejectsInvalidSecurityMode, 0, 4);
+    tcase_add_loop_test(tc_new_del, Server_getEndpoints_rejectsOutOfRangeSecurityMode, 0, 3);
     suite_add_tcase(s,tc_new_del);
 
     TCase *tc_register = tcase_create("RegisterServer");
@@ -822,6 +1047,8 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_register, Server_registerUnregister);
     tcase_add_test(tc_register,
                    Server_findServers_preserves_registered_discoveryUrls);
+    tcase_add_test(tc_register, Server_registerServerCapabilities);
+    tcase_add_test(tc_register, Server_registerLimit);
     suite_add_tcase(s,tc_register);
 
     TCase *tc_register_find = tcase_create("RegisterServer and FindServers");
@@ -829,6 +1056,11 @@ static Suite* testSuite_Client(void) {
     tcase_add_unchecked_fixture(tc_register_find, setup_register, teardown_register);
     tcase_add_test(tc_register_find, Server_registerFindServers);
     suite_add_tcase(s,tc_register_find);
+
+    TCase *tc_register_noauth = tcase_create("RegisterServer without authentication");
+    tcase_add_unchecked_fixture(tc_register_noauth, setup_lds, teardown_lds);
+    tcase_add_test(tc_register_noauth, Server_registerServer2_withoutCertificate_rejected);
+    suite_add_tcase(s, tc_register_noauth);
 
     TCase *tc_register_races = tcase_create("RegisterServer async cleanup");
     tcase_add_unchecked_fixture(tc_register_races, setup_lds, teardown_lds);

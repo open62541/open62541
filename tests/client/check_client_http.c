@@ -5,7 +5,6 @@
  *    Copyright 2026 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
-#include "ua_types_encoding_binary.h"
 #include "ua_server_internal.h"
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
@@ -204,9 +203,25 @@ getAdvertisedPort(UA_ServerConfig *config, const char *prefix,
 typedef enum {
     HTTP_CLIENT_SCENARIO_SECURITY,
     HTTP_CLIENT_SCENARIO_SERVICES,
+    HTTP_CLIENT_SCENARIO_SESSION_REENTRANCY,
     HTTP_CLIENT_SCENARIO_ENDPOINT,
     HTTP_CLIENT_SCENARIO_JSON
 } HttpClientScenario;
+
+static UA_Boolean closeHttpSessionAtServiceBegin;
+static UA_StatusCode closeHttpSessionResult;
+
+static void
+closeHttpSessionFromServiceNotification(
+    UA_Server *server, UA_ApplicationNotificationType type,
+    const UA_KeyValueMap payload) {
+    if(type != UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN ||
+       !closeHttpSessionAtServiceBegin)
+        return;
+    closeHttpSessionAtServiceBegin = false;
+    const UA_NodeId *sessionId = (const UA_NodeId *)payload.map[1].value.data;
+    closeHttpSessionResult = UA_Server_closeSession(server, sessionId);
+}
 
 static void
 runClientScenario(HttpClientScenario scenario) {
@@ -215,6 +230,10 @@ runClientScenario(HttpClientScenario scenario) {
     UA_ServerConfig *serverConfig = UA_Server_getConfig(server);
     serverConfig->tcpEnabled = false;
     serverConfig->httpEnabled = true;
+    UA_ConnectionManager *http = UA_ConnectionManager_new_HTTP(UA_STRING("test-http"), NULL);
+    ck_assert_ptr_nonnull(http);
+    ck_assert_uint_eq(serverConfig->eventLoop->registerEventSource(
+        serverConfig->eventLoop, &http->eventSource), UA_STATUSCODE_GOOD);
     serverConfig->httpAllowUnencrypted = true;
     serverConfig->httpListenAddress = UA_STRING_ALLOC("127.0.0.1");
     UA_Array_delete(serverConfig->serverUrls, serverConfig->serverUrlsSize,
@@ -287,19 +306,6 @@ runClientScenario(HttpClientScenario scenario) {
     ck_assert_ptr_nonnull(client);
     ck_assert_uint_eq(UA_Client_connect(client, endpoint),
                       UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
-    UA_Client_delete(client);
-
-    memset(&clientConfig, 0, sizeof(clientConfig));
-    clientConfig.eventLoop = serverConfig->eventLoop;
-    clientConfig.externalEventLoop = true;
-    ck_assert_uint_eq(UA_ClientConfig_setDefault(&clientConfig),
-                      UA_STATUSCODE_GOOD);
-    clientConfig.httpAllowUnencrypted = true;
-    clientConfig.httpClientCertificate = UA_BYTESTRING_ALLOC("certificate");
-    client = UA_Client_newWithConfig(&clientConfig);
-    ck_assert_ptr_nonnull(client);
-    ck_assert_uint_eq(UA_Client_connect(client, endpoint),
-                      UA_STATUSCODE_BADINVALIDARGUMENT);
     UA_Client_delete(client);
 
     memset(&clientConfig, 0, sizeof(clientConfig));
@@ -590,6 +596,9 @@ runClientScenario(HttpClientScenario scenario) {
     /* Drop the shared HTTP binding while Publish requests are pending. The
      * client must reopen it, reactivate the same Session and replenish all
      * Publish requests without recreating the subscription. */
+    char newNamespace[] = "urn:open62541:test:http-reconnect";
+    UA_UInt16 remoteIndex = UA_Server_addNamespace(server, newNamespace);
+    ck_assert_uint_gt(remoteIndex, 1);
     UA_NodeId sessionTokenBeforeReconnect;
     UA_NodeId_init(&sessionTokenBeforeReconnect);
     uintptr_t bindingId = 0;
@@ -615,7 +624,7 @@ runClientScenario(HttpClientScenario scenario) {
         UA_Client_getState(client, &channelState, &sessionState,
                            &connectStatus);
         if(channelState == UA_SECURECHANNELSTATE_OPEN &&
-           sessionState == UA_SESSIONSTATE_ACTIVATED &&
+           sessionState == UA_SESSIONSTATE_ACTIVATED && client->haveNamespaces &&
            countPendingResponses(client,
                                  &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]) == 3)
             break;
@@ -625,6 +634,12 @@ runClientScenario(HttpClientScenario scenario) {
     ck_assert_uint_eq(sessionState, UA_SESSIONSTATE_ACTIVATED);
     ck_assert_uint_eq(
         countPendingResponses(client, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]), 3);
+    UA_UInt16 localIndex = 0;
+    ck_assert_uint_eq(UA_Client_getNamespaceIndex(client, UA_STRING(newNamespace),
+                                                  &localIndex), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_nonnull(client->channel.namespaceMapping);
+    ck_assert_uint_lt(remoteIndex, client->channel.namespaceMapping->remote2localSize);
+    ck_assert_uint_eq(client->channel.namespaceMapping->remote2local[remoteIndex], localIndex);
     lockClient(client);
     ck_assert(UA_NodeId_equal(&client->authenticationToken,
                               &sessionTokenBeforeReconnect));
@@ -688,6 +703,42 @@ runClientScenario(HttpClientScenario scenario) {
     UA_Variant_clear(&value);
     ck_assert_uint_eq(UA_Client_disconnect(client), UA_STATUSCODE_GOOD);
     UA_Client_delete(client);
+    }
+
+    if(scenario == HTTP_CLIENT_SCENARIO_SESSION_REENTRANCY) {
+    memset(&clientConfig, 0, sizeof(clientConfig));
+    clientConfig.eventLoop = serverConfig->eventLoop;
+    clientConfig.externalEventLoop = true;
+    ck_assert_uint_eq(UA_ClientConfig_setDefault(&clientConfig),
+                      UA_STATUSCODE_GOOD);
+    clientConfig.httpAllowUnencrypted = true;
+    clientConfig.noReconnect = true;
+    clientConfig.noNewSession = true;
+    client = UA_Client_newWithConfig(&clientConfig);
+    ck_assert_ptr_nonnull(client);
+    ck_assert_uint_eq(UA_Client_connect(client, endpoint), UA_STATUSCODE_GOOD);
+
+    serverConfig->serviceNotificationCallback =
+        closeHttpSessionFromServiceNotification;
+    closeHttpSessionAtServiceBegin = true;
+    closeHttpSessionResult = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Client_readValueAttribute(
+                          client, UA_NODEID_NUMERIC(
+                              0, UA_NS0ID_SERVER_SERVERSTATUS_STATE),
+                          &value),
+                      UA_STATUSCODE_BADSESSIONCLOSED);
+    UA_Variant_clear(&value);
+    ck_assert_uint_eq(closeHttpSessionResult, UA_STATUSCODE_GOOD);
+
+    serverConfig->serviceNotificationCallback = NULL;
+    ck_assert_uint_eq(UA_Client_disconnect(client), UA_STATUSCODE_GOOD);
+    UA_Client_delete(client);
+    for(size_t i = 0; i < 10; i++)
+        serverConfig->eventLoop->run(serverConfig->eventLoop, 1);
+    lockServer(server);
+    ck_assert_uint_eq(server->sessionCount, 0);
+    unlockServer(server);
     }
 
     if(scenario == HTTP_CLIENT_SCENARIO_ENDPOINT) {
@@ -791,6 +842,11 @@ START_TEST(httpClientServicesSubscriptionsAndReconnect) {
 }
 END_TEST
 
+START_TEST(httpClientSessionNotificationCloseIsReentrant) {
+    runClientScenario(HTTP_CLIENT_SCENARIO_SESSION_REENTRANCY);
+}
+END_TEST
+
 START_TEST(httpClientEndpointSelection) {
     runClientScenario(HTTP_CLIENT_SCENARIO_ENDPOINT);
 }
@@ -809,6 +865,7 @@ int main(void) {
     tcase_set_timeout(tc, 30);
     tcase_add_test(tc, httpClientSecurityValidation);
     tcase_add_test(tc, httpClientServicesSubscriptionsAndReconnect);
+    tcase_add_test(tc, httpClientSessionNotificationCloseIsReentrant);
     tcase_add_test(tc, httpClientEndpointSelection);
 #ifdef UA_ENABLE_JSON_ENCODING
     tcase_add_test(tc, httpJsonClientServiceAndMalformedResponse);

@@ -127,8 +127,9 @@ getRemoteDataTypes(UA_Client *client, UA_ReadRequest *req,
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     dta->cleanup = true;
-    dta->types = (UA_DataType*)UA_calloc(typesSize, sizeof(UA_DataType));
-    if(!dta->types) {
+    UA_DataType *newTypes = (UA_DataType*)UA_calloc(typesSize, sizeof(UA_DataType));
+    dta->types = newTypes;
+    if(!newTypes) {
         UA_ReadResponse_clear(&rr);
         UA_cleanupDataTypeWithCustom(dta);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -160,8 +161,10 @@ getRemoteDataTypes(UA_Client *client, UA_ReadRequest *req,
 
         UA_DataTypeArray lookupTypes = *dta;
         lookupTypes.next = client->config.customDataTypes;
+        if(UA_findDataTypeWithCustom(&descr.dataTypeId, &lookupTypes))
+            continue;
 
-        res = UA_DataType_fromDescription(&dta->types[dta->typesSize], &eo,
+        res = UA_DataType_fromDescription(&newTypes[dta->typesSize], &eo,
                                           &lookupTypes);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
@@ -176,14 +179,12 @@ getRemoteDataTypes(UA_Client *client, UA_ReadRequest *req,
         dta->typesSize++;
     }
 
-    *outCustomTypes = dta;
-
     UA_ReadResponse_clear(&rr);
     UA_ReadRequest_clear(req);
-    if(dta->typesSize == 0) {
-        UA_free(dta->types);
-        dta->types = NULL;
-    }
+    if(dta->typesSize == 0)
+        UA_cleanupDataTypeWithCustom(dta);
+    else
+        *outCustomTypes = dta;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -204,6 +205,7 @@ UA_Client_getRemoteDataTypes(UA_Client *client,
                              UA_DataTypeArray **customTypes) {
     if(!customTypes)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    *customTypes = NULL;
 
     UA_ReadRequest req;
     UA_ReadRequest_init(&req);

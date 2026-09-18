@@ -27,10 +27,10 @@
 static const UA_ByteString UA_SECURITY_POLICY_BASIC128_URI =
     {56, (UA_Byte *)"http://opcfoundation.org/UA/SecurityPolicy#Basic128Rsa15"};
 
-static UA_Boolean running = true;
+static volatile UA_Boolean running = true;
 
 static void stopHandler(int sign) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER, "received ctrl-c");
+    (void)sign;
     running = false;
 }
 
@@ -52,7 +52,7 @@ addMdnsDiscoveryDriver(UA_Server *server) {
                          &UA_TYPES[UA_TYPES_UINT32]);
     UA_KeyValueMap paramsMap = {5, params};
 
-#ifdef UA_ENABLE_DISCOVERY_MULTICAST_AVAHI
+#ifdef UA_ENABLE_DRIVER_MDNS_AVAHI
     UA_MdnsDriver *mdns = UA_MdnsDriver_Avahi(paramsMap);
 #else
     UA_MdnsDriver *mdns = UA_MdnsDriver_Mdnsd(paramsMap);
@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
 
     /* Check if the server supports sign and encrypt. OPC Foundation LDS
      * requires an encrypted session for RegisterServer call, our server
-     * currently uses encrpytion optionally */
+     * currently uses encryption optionally */
     UA_EndpointDescription *endpointRegister = getRegisterEndpointFromServer(discovery_url);
     UA_free(discovery_url);
     if(endpointRegister == NULL || endpointRegister->securityMode == UA_MESSAGESECURITYMODE_INVALID) {

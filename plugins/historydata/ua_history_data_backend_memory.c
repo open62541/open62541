@@ -215,6 +215,8 @@ serverSetHistoryData_backend_memory(UA_Server *server,
         timestamp = UA_DateTime_now();
     }
     UA_DataValueMemoryStoreItem *newItem = (UA_DataValueMemoryStoreItem *)UA_calloc(1, sizeof(UA_DataValueMemoryStoreItem));
+    if (!newItem)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     newItem->timestamp = timestamp;
     UA_DataValue_copy(value, &newItem->value);
     if(!newItem->value.hasServerTimestamp) {
@@ -322,9 +324,15 @@ UA_DataValue_backend_copyRange(const UA_DataValue *src, UA_DataValue *dst,
                                const UA_NumericRange range)
 {
     memcpy(dst, src, sizeof(UA_DataValue));
-    if (src->hasValue)
-        return UA_Variant_copyRange(&src->value, &dst->value, range);
-    return UA_STATUSCODE_BADDATAUNAVAILABLE;
+    UA_Variant_init(&dst->value);
+
+    if (!src->hasValue)
+        return UA_STATUSCODE_BADDATAUNAVAILABLE;
+
+    UA_StatusCode retval = UA_Variant_copyRange(&src->value, &dst->value, range);
+    if (retval != UA_STATUSCODE_GOOD)
+        UA_Variant_clear(&dst->value);
+    return retval;
 }
 
 static UA_StatusCode
@@ -356,13 +364,19 @@ copyDataValues_backend_memory(UA_Server *server,
     size_t index = startIndex;
     size_t counter = 0;
     size_t skipedValues = 0;
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     if (reverse) {
         while (index >= endIndex && index < item->storeEnd && counter < maxValues) {
             if (skipedValues++ >= skip) {
                 if (range.dimensionsSize > 0) {
-                    UA_DataValue_backend_copyRange(&item->dataStore[index]->value, &values[counter], range);
+                    retval = UA_DataValue_backend_copyRange(&item->dataStore[index]->value, &values[counter], range);
                 } else {
-                    UA_DataValue_copy(&item->dataStore[index]->value, &values[counter]);
+                    retval = UA_DataValue_copy(&item->dataStore[index]->value, &values[counter]);
+                }
+                if (retval != UA_STATUSCODE_GOOD) {
+                    if (providedValues)
+                        *providedValues = counter;
+                    return retval;
                 }
                 ++counter;
             }
@@ -372,9 +386,14 @@ copyDataValues_backend_memory(UA_Server *server,
         while (index <= endIndex && counter < maxValues) {
             if (skipedValues++ >= skip) {
                 if (range.dimensionsSize > 0) {
-                    UA_DataValue_backend_copyRange(&item->dataStore[index]->value, &values[counter], range);
+                    retval = UA_DataValue_backend_copyRange(&item->dataStore[index]->value, &values[counter], range);
                 } else {
-                    UA_DataValue_copy(&item->dataStore[index]->value, &values[counter]);
+                    retval = UA_DataValue_copy(&item->dataStore[index]->value, &values[counter]);
+                }
+                if (retval != UA_STATUSCODE_GOOD) {
+                    if (providedValues)
+                        *providedValues = counter;
+                    return retval;
                 }
                 ++counter;
             }
@@ -386,9 +405,11 @@ copyDataValues_backend_memory(UA_Server *server,
         *providedValues = counter;
 
     if ((!reverse && (endIndex-startIndex-skip+1) > counter) || (reverse && (startIndex-endIndex-skip+1) > counter)) {
-        outContinuationPoint->length = sizeof(size_t);
         size_t t = sizeof(size_t);
         outContinuationPoint->data = (UA_Byte*)UA_malloc(t);
+        if (!outContinuationPoint->data)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        outContinuationPoint->length = sizeof(size_t);
         *((size_t*)(outContinuationPoint->data)) = skip + counter;
     }
 
@@ -425,9 +446,14 @@ insertDataValue_backend_memory(UA_Server *server,
             item->storeSize = 0;
             return UA_STATUSCODE_BADOUTOFMEMORY;
         }
+        /* The circular backend frees every non-NULL slot it writes to */
+        memset(&item->dataStore[item->storeSize], 0,
+               sizeof(UA_DataValueMemoryStoreItem*) * (newStoreSize - item->storeSize));
         item->storeSize = newStoreSize;
     }
     UA_DataValueMemoryStoreItem *newItem = (UA_DataValueMemoryStoreItem *)UA_calloc(1, sizeof(UA_DataValueMemoryStoreItem));
+    if (!newItem)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     newItem->timestamp = timestamp;
     UA_DataValue_copy(value, &newItem->value);
     if(!newItem->value.hasServerTimestamp) {
@@ -440,6 +466,8 @@ insertDataValue_backend_memory(UA_Server *server,
     }
     item->dataStore[index] = newItem;
     ++item->storeEnd;
+    /* The circular backend continues writing after the last stored value */
+    item->lastInserted = item->storeEnd;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -559,6 +587,11 @@ removeDataValue_backend_memory(UA_Server *server,
     }
     memmove(&item->dataStore[index1], &item->dataStore[index2], sizeof(UA_DataValueMemoryStoreItem*) * (item->storeEnd - index2));
     item->storeEnd -= index2 - index1;
+    /* Clear the vacated slots. The circular backend frees every non-NULL slot
+     * it writes to and continues after the last stored value. */
+    memset(&item->dataStore[item->storeEnd], 0,
+           sizeof(UA_DataValueMemoryStoreItem*) * (index2 - index1));
+    item->lastInserted = item->storeEnd;
 #else
     (void)index1;
     (void)index2;
@@ -589,6 +622,10 @@ UA_HistoryDataBackend_Memory(size_t initialNodeIdStoreSize, size_t initialDataSt
     if (!ctx)
         return result;
     ctx->dataStore = (UA_NodeIdStoreContextItem_backend_memory*)UA_calloc(initialNodeIdStoreSize, sizeof(UA_NodeIdStoreContextItem_backend_memory));
+    if (!ctx->dataStore) {
+        UA_free(ctx);
+        return result;
+    }
     ctx->initialStoreSize = initialDataStoreSize;
     ctx->storeSize = initialNodeIdStoreSize;
     ctx->storeEnd = 0;
@@ -681,6 +718,8 @@ serverSetHistoryData_backend_memory_Circular(UA_Server *server,
         timestamp = UA_DateTime_now();
     }
     UA_DataValueMemoryStoreItem *newItem = (UA_DataValueMemoryStoreItem *)UA_calloc(1, sizeof(UA_DataValueMemoryStoreItem));
+    if(!newItem)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     newItem->timestamp = timestamp;
     UA_DataValue_copy(value, &newItem->value);
     if(!newItem->value.hasServerTimestamp) {
@@ -784,6 +823,12 @@ getHistoryData_service_Circular(UA_Server *server,
                                                         &addFirst,
                                                         &addLast,
                                                         &reverse);
+    /* Reject a forged continuation-point skip value that would underflow the
+     * subtraction below. */
+    if(skip > _resultSize) {
+        *resultSize = 0;
+        return UA_STATUSCODE_BADCONTINUATIONPOINTINVALID;
+    }
     *resultSize = _resultSize - skip;
     if(*resultSize > maxSize) {
         *resultSize = maxSize;
@@ -820,6 +865,11 @@ getHistoryData_service_Circular(UA_Server *server,
                 valueSize = _resultSize - skip - addLast;
             }
         }
+        /* Never instruct the backend to copy more values than the result buffer
+         * was allocated to hold. */
+        size_t remainingCapacity = *resultSize - counter;
+        if(valueSize > remainingCapacity)
+            valueSize = remainingCapacity;
         UA_StatusCode ret = UA_STATUSCODE_GOOD;
         if(valueSize > 0)
             ret = backend->copyDataValues(server,

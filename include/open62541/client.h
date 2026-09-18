@@ -63,7 +63,7 @@ _UA_BEGIN_DECLS
  *
  * The default configuration can be used as the starting point to adjust the
  * client configuration to individual needs. UA_Client_new is implemented in the
- * /plugins folder under the CC0 license. Furthermore the client confiugration
+ * /plugins folder under the CC0 license. Furthermore the client configuration
  * only uses the public server API.
  *
  * @return Returns the configured client or NULL if an error occurs. */
@@ -160,12 +160,15 @@ UA_Client_connectSecureChannel(UA_Client *client, const char *endpointUrl);
  * call UA_Client_run_iterate repeatedly until the connection is fully
  * established. You can set a callback to client->config.stateCallback to be
  * notified when the connection status changes. Or use UA_Client_getState to get
- * the state manually. */
+ * the state manually. If the connection is not fully established within the
+ * timeout from the client configuration, it is closed with the connectStatus
+ * UA_STATUSCODE_BADTIMEOUT. A timeout of zero disables this async connect
+ * deadline. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_connectAsync(UA_Client *client, const char *endpointUrl);
 
 /* Connect async to the server with a SecureChannel, but without creating a
- * Session */
+ * Session. The same timeout applies as for UA_Client_connectAsync. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_connectSecureChannelAsync(UA_Client *client, const char *endpointUrl);
 
@@ -215,7 +218,7 @@ UA_Client_getSessionAuthenticationToken(UA_Client *client,
                                         UA_NodeId *authenticationToken,
                                         UA_ByteString *serverNonce);
 
-/* Re-activate the current session. A change of prefered locales can be done by
+/* Re-activate the current session. A change of preferred locales can be done by
  * updating the client configuration. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_activateCurrentSession(UA_Client *client);
@@ -468,8 +471,11 @@ UA_Client_addNamespace(UA_Client *client, const UA_String nsUri,
  *   to the UA_DataTypeArray array.
  * - If the dataTypesNodeSize is zero, then the type hierarchy in the server is
  *   browsed to find any unknown DataTypes.
- * - The "cleanup"-flag in the UA_DataTypeArray is set to true, so it is cleaned
- *   up together with the client configuration -- if it is added there. */
+ * - customTypes is set to NULL if the call fails or if no unknown DataTypes
+ *   are found.
+ * - The UA_DataTypeArray has cleanup = true and borrowed = false, so the
+ *   entry and its datatypes are cleaned up with the client configuration
+ *   if the entry is added there. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_getRemoteDataTypes(UA_Client *client,
                              size_t dataTypesNodesSize,
@@ -595,6 +601,14 @@ typedef void (*UA_ClientNotificationCallback)(UA_Client *client,
  * client settings. The :ref:`tutorials` provide examples for many of the
  * client settings. */
 
+/* Previous policy arrays retained by the default configuration plugin. Open
+ * SecureChannels and Sessions may still reference them. Freed with the config. */
+typedef struct UA_ClientConfig_PolicyHistory {
+    struct UA_ClientConfig_PolicyHistory *next;
+    UA_SecurityPolicy *policies;
+    size_t policiesSize;
+} UA_ClientConfig_PolicyHistory;
+
 struct UA_ClientConfig {
     void *clientContext; /* User-defined pointer attached to the client */
     UA_Logger *logging;  /* Plugin for log output */
@@ -602,7 +616,9 @@ struct UA_ClientConfig {
     /* Response timeout in ms (0 -> no timeout). If the server does not answer a
      * request within this time a StatusCode UA_STATUSCODE_BADTIMEOUT is
      * returned. This timeout can be overridden for individual requests by
-     * setting a non-null "timeoutHint" in the request header. */
+     * setting a non-null "timeoutHint" in the request header. The timeout
+     * also limits connection establishment. At zero, an asynchronous connect
+     * has no deadline and a synchronous connect has no time to wait. */
     UA_UInt32 timeout;
 
     /* Self-description of the client.
@@ -629,12 +645,38 @@ struct UA_ClientConfig {
     UA_LocaleId *sessionLocaleIds; /* Preferred locales of the client */
     size_t sessionLocaleIdsSize;
 
-    /* Basic connection behavior */
+    /* Basic connection behavior
+     *
+     * While the connectStatus is Good, the client re-dials a lost connection on
+     * its own. Any other status is final: the connection is closed and nothing
+     * is retried until UA_Client_connect* or a synchronous service call
+     * connects again. The status becomes final when the handshake, discovery
+     * or Session setup fails, the transport connection is refused or the peer
+     * closes it before the initial SecureChannel opens,
+     * a synchronous connect times out (BadTimeout), or the connection is lost
+     * with noReconnect set.
+     *
+     * The first re-dial starts right away. If it fails, the next one waits
+     * reconnectInterval, then twice as long, up to reconnectIntervalMax. If the
+     * re-dial after the longest wait fails too, the client gives up with
+     * BadConnectionRejected or BadConnectionClosed. With the defaults, this
+     * takes about 26 seconds. Synchronous calls don't wait for a pending
+     * re-dial, they connect right away.
+     *
+     * UA_Client_connect* re-activates the previous Session if the server still
+     * has it. Call UA_Client_disconnect first to get a new Session. Until the
+     * Session is activated, asynchronous requests that need a Session fail
+     * with BadSessionNotActivated. */
     UA_Boolean noSession;    /* Only open a SecureChannel, but no Session */
     UA_Boolean noReconnect;  /* Don't reconnect SecureChannel when the connection
                               * is lost without explicitly closing. */
+    UA_UInt32 reconnectInterval;    /* Wait in ms after the first failed
+                                     * re-dial, doubled for every further one
+                                     * (default: 250) */
+    UA_UInt32 reconnectIntervalMax; /* Longest wait between re-dials in ms
+                                     * (default: 10000) */
     UA_Boolean noNewSession; /* Don't automatically create a new Session when
-                              * the intial one is lost. Instead abort the
+                              * the initial one is lost. Instead abort the
                               * connection when the Session is lost. */
 
     /* Advanced Connection Settings */
@@ -646,17 +688,10 @@ struct UA_ClientConfig {
                                           * 0 -> background task disabled */
     UA_Boolean tcpReuseAddr; /* Specific to OPC UA with TCP transport. */
 #ifdef UA_ENABLE_LWS
-    UA_ByteString webSocketCaCertificate; /* DER or PEM encoded CA certificate
-                                           * for WebSocket TLS. The system trust
-                                           * store is used when empty. */
     UA_UInt32 webSocketMaxQueueSize; /* Max bytes queued for a slow WebSocket
                                       * peer (default: 16 * sendBufferSize) */
 #endif
     UA_Boolean httpAllowUnencrypted; /* Allow the non-standard opc.http scheme */
-    UA_ByteString httpCaCertificate; /* DER or PEM CA; empty uses system trust */
-    UA_ByteString httpClientCertificate; /* DER or PEM TLS client certificate */
-    UA_ByteString httpClientPrivateKey;  /* DER or PEM TLS client private key */
-    UA_String httpClientPrivateKeyPassword; /* Password for encrypted TLS key */
     UA_UInt16 httpTimeout;           /* HTTP binding/request timeout in seconds */
     UA_UInt32 httpMaxMsgSize;        /* Maximum encoded HTTP message size */
     UA_UInt32 httpMaxDecompressedMsgSize; /* Maximum expanded HTTP response */
@@ -683,7 +718,7 @@ struct UA_ClientConfig {
                                           * endpoint. */
     UA_String securityPolicyUri; /* SecurityPolicy for the SecureChannel. An
                                   * empty string indicates the client to select
-                                  * any avaialble SecurityPolicy. */
+                                  * any available SecurityPolicy. */
     UA_String authSecurityPolicyUri; /* For authentication (UserIdentityToken).
                                       * The empty string lets the client select
                                       * any matching policy. */
@@ -706,6 +741,16 @@ struct UA_ClientConfig {
      * continues silently. */
     UA_RuleHandling certificateEkuRule;
 
+    /* Compare the selected EndpointDescription from discovery with the
+     * authenticated EndpointDescriptions returned by CreateSession. Only
+     * server.applicationUri, endpointUrl, securityMode, securityPolicyUri,
+     * userIdentityTokens, transportProfileUri and securityLevel are compared,
+     * as required by Part 4. ABORT and DEFAULT reject a mismatch, WARN logs and
+     * continues, and ACCEPT continues silently. Certificate verification is
+     * separate and unaffected by this rule. The comparison is skipped when
+     * an EndpointDescription was configured directly. */
+    UA_RuleHandling endpointDescriptionRule;
+
     /* SecurityPolicies for authentication with an x509 certificate. The
      * UserIdentityToken contains only the certificate. The certificate gets
      * matched against the SecurityPolicy instance from this array. Only the
@@ -713,6 +758,7 @@ struct UA_ClientConfig {
      * UA_ClientConfig_setAuthenticationCert. */
     size_t authSecurityPoliciesSize;
     UA_SecurityPolicy *authSecurityPolicies;
+    UA_ClientConfig_PolicyHistory *securityPolicyHistory; /* Internal ownership */
 
     /* Allow clients without encryption support to connect with username and
      * password. This requires to transmit the password in plain text over the
@@ -827,9 +873,13 @@ struct UA_ClientConfig {
     /* Number of PublishResponse queued up in the server */
     UA_UInt16 outStandingPublishRequests;
 
-    /* EventLoop */
+    /* EventLoop
+     * ~~~~~~~~~
+     * A shared EventLoop must be external to every client and server using it.
+     * Otherwise, one of them can stop or delete it while others still use it.
+     * The application owns the shared EventLoop's lifetime. */
     UA_EventLoop *eventLoop;
-    UA_Boolean externalEventLoop; /* Don't delete the EventLoop with the config */
+    UA_Boolean externalEventLoop; /* Do not stop or delete the EventLoop */
 };
 
 /* Makes a deep copy of the config. Only The copies of the plugins (logger,

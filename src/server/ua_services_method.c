@@ -17,7 +17,6 @@
 #include "ua_services.h"
 #include "ua_server_internal.h"
 
-#ifdef UA_ENABLE_METHODCALLS /* conditional compilation */
 
 #define UA_MAX_METHOD_ARGUMENTS 64
 
@@ -26,12 +25,38 @@ struct GetArgumentsNodeContext {
     UA_String withBrowseName;
 };
 
+static UA_StatusCode
+getArgumentsValue(const UA_VariableNode *argRequirements,
+                  const UA_Variant **argVal, size_t *argsSize) {
+    if(argRequirements->valueSourceType != UA_VALUESOURCETYPE_INTERNAL)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!argRequirements->valueSource.internal.value.hasValue)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    const UA_Variant *value =
+        &argRequirements->valueSource.internal.value.value;
+    if(value->type != &UA_TYPES[UA_TYPES_ARGUMENT])
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    if(argVal)
+        *argVal = value;
+    *argsSize = value->arrayLength;
+    if(UA_Variant_isScalar(value))
+        *argsSize = 1;
+    if(*argsSize > UA_MAX_METHOD_ARGUMENTS)
+        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
+    return UA_STATUSCODE_GOOD;
+}
+
 static void *
 getArgumentsNodeCallback(void *context, UA_ReferenceTarget *t) {
     struct GetArgumentsNodeContext *ctx = (struct GetArgumentsNodeContext*)context;
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
     const UA_Node *refTarget =
         UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
                                           UA_NODEATTRIBUTESMASK_NODECLASS |
+                                          UA_NODEATTRIBUTESMASK_BROWSENAME |
                                           UA_NODEATTRIBUTESMASK_VALUE,
                                           UA_REFERENCETYPESET_NONE,
                                           UA_BROWSEDIRECTION_INVALID);
@@ -64,44 +89,86 @@ getArgumentsVariableNode(UA_Server *server, const UA_NodeHead *head,
     return NULL;
 }
 
+static void *
+matchOptionalInputName(void *context, UA_ReferenceTarget *t) {
+    struct GetArgumentsNodeContext *ctx = (struct GetArgumentsNodeContext*)context;
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
+    const UA_Node *description =
+        UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
+                                          UA_NODEATTRIBUTESMASK_NODECLASS |
+                                          UA_NODEATTRIBUTESMASK_BROWSENAME,
+                                          UA_REFERENCETYPESET_NONE,
+                                          UA_BROWSEDIRECTION_INVALID);
+    if(!description)
+        return NULL;
+    /* Argument names have no namespace. */
+    UA_Boolean matches = description->head.nodeClass == UA_NODECLASS_VARIABLE &&
+        UA_String_equal(&ctx->withBrowseName, &description->head.browseName.name);
+    UA_NODESTORE_RELEASE(ctx->server, description);
+    return matches ? t : NULL;
+}
+
+static UA_Boolean
+isOptionalInput(UA_Server *server, const UA_NodeHead *method,
+                const UA_ReferenceTypeSet *optionalRefs, UA_String name) {
+    struct GetArgumentsNodeContext ctx = {server, name};
+    for(size_t i = 0; i < method->referencesSize; ++i) {
+        UA_NodeReferenceKind *rk = &method->references[i];
+        if(rk->isInverse ||
+           !UA_ReferenceTypeSet_contains(optionalRefs, rk->referenceTypeIndex))
+            continue;
+        if(UA_NodeReferenceKind_iterate(rk, matchOptionalInputName, &ctx))
+            return true;
+    }
+    return false;
+}
+
 /* inputArgumentResults has the length request->inputArgumentsSize */
 static UA_StatusCode
 checkAdjustArguments(UA_Server *server, UA_Session *session,
+                     const UA_NodeHead *method,
                      const UA_VariableNode *argRequirements, size_t argsSize,
                      UA_Variant *args, UA_StatusCode *inputArgumentResults) {
     /* Verify that we have a Variant containing UA_Argument (scalar or array) in
      * the "InputArguments" node */
-    if(argRequirements->valueSourceType != UA_VALUESOURCETYPE_INTERNAL)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    if(!argRequirements->valueSource.internal.value.hasValue)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    const UA_Variant *argVal;
+    size_t argReqsSize;
+    UA_StatusCode retval =
+        getArgumentsValue(argRequirements, &argVal, &argReqsSize);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
-    const UA_Variant *argVal = &argRequirements->valueSource.internal.value.value;
-    if(argVal->type != &UA_TYPES[UA_TYPES_ARGUMENT])
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    /* Verify the number of arguments. A scalar argument value is interpreted as
-     * an array of length 1. */
-    size_t argReqsSize = argVal->arrayLength;
-    if(UA_Variant_isScalar(argVal))
-        argReqsSize = 1;
-    if(argReqsSize > argsSize)
-        return UA_STATUSCODE_BADARGUMENTSMISSING;
     if(argReqsSize < argsSize)
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
 
-    /* Type-check every argument against the definition */
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     UA_Argument *argReqs = (UA_Argument*)argVal->data;
+    if(argsSize < argReqsSize) {
+        /* Only trailing inputs described as optional may be omitted. */
+        const UA_NodeId optional =
+            UA_NODEID_NUMERIC(0, UA_NS0ID_HASOPTIONALINPUTARGUMENTDESCRIPTION);
+        UA_ReferenceTypeSet refs;
+        if(referenceTypeIndices(server, &optional, &refs, true) != UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADARGUMENTSMISSING;
+        for(size_t i = argsSize; i < argReqsSize; i++) {
+            if(!isOptionalInput(server, method, &refs, argReqs[i].name))
+                return UA_STATUSCODE_BADARGUMENTSMISSING;
+        }
+    }
+
+    /* Type-check the supplied arguments against the definition */
     const char *reason;
-    for(size_t i = 0; i < argReqsSize; ++i) {
+    for(size_t i = 0; i < argsSize; ++i) {
         /* Incompatible value. Try to correct the type if possible. */
         adjustValueType(server, &args[i], &argReqs[i].dataType);
 
-        /* Check */
+        /* compatibleValue accepts empty arrays for any ValueRank. Method
+         * callbacks rely on scalar arguments pointing to a value. */
         if(!compatibleValue(server, session, &argReqs[i].dataType, argReqs[i].valueRank,
                             argReqs[i].arrayDimensionsSize, argReqs[i].arrayDimensions,
-                            &args[i], NULL, &reason)) {
+                            &args[i], NULL, &reason) ||
+           (argReqs[i].valueRank == UA_VALUERANK_SCALAR &&
+            !UA_Variant_isEmpty(&args[i]) && !UA_Variant_isScalar(&args[i]))) {
             inputArgumentResults[i] = UA_STATUSCODE_BADTYPEMISMATCH;
             retval = UA_STATUSCODE_BADINVALIDARGUMENT;
         }
@@ -200,7 +267,8 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
                                  UA_STRING("InputArguments"));
     if(inputArguments) {
         res = checkAdjustArguments(server, session,
-                                   inputArguments, request->inputArgumentsSize,
+                                   &resolvedMethod->head, inputArguments,
+                                   request->inputArgumentsSize,
                                    mutableInputArgs, result->inputArgumentResults);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)inputArguments);
     } else if(request->inputArgumentsSize > 0) {
@@ -230,19 +298,20 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
      * pointer as the key for async operations. The memory gets deleted in
      * UA_Array_delete even if the outputArgumentsSize is zero. */
     size_t outputArgsSize = 0;
-    if(outputArguments)
-        outputArgsSize = outputArguments->valueSource.internal.value.value.arrayLength;
+    if(outputArguments) {
+        res = getArgumentsValue(outputArguments, NULL, &outputArgsSize);
+        UA_NODESTORE_RELEASE(server, (const UA_Node*)outputArguments);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
     result->outputArguments = (UA_Variant*)
         UA_Array_new(outputArgsSize+1, &UA_TYPES[UA_TYPES_VARIANT]);
     if(!result->outputArguments)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     result->outputArgumentsSize = outputArgsSize;
 
-    /* Release the output arguments node */
-    UA_NODESTORE_RELEASE(server, (const UA_Node*)outputArguments);
-
-    /* Call the method. If this is an async method, unlock the server lock for
-     * the duration of the (long-running) call. */
+    /* Invoke the method with the server mutex held. Async callbacks schedule
+     * work and return without waiting for it. */
     res = resolvedMethod->method(server, &session->sessionId, session->context,
                                  &resolvedMethod->head.nodeId,
                                  resolvedMethod->head.context,
@@ -253,7 +322,9 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
     /* TODO: Verify Output matches the argument definition */
 
 #ifdef UA_ENABLE_AUDITING
-    if(server->config.auditingEnabled && server->config.auditMethodUpdateEnabled) {
+    /* Async output remains application-owned; only audit synchronous calls. */
+    if(res != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY &&
+       server->config.auditingEnabled && server->config.auditMethodUpdateEnabled) {
         auditMethodUpdateEvent(server, session->channel, session, (res == UA_STATUSCODE_GOOD),
                                &callContext->head.nodeId, &resolvedMethod->head.nodeId,
                                res, request->inputArgumentsSize, mutableInputArgs,
@@ -321,10 +392,14 @@ callWithMethodAndObject(UA_Server *server, UA_Session *session,
             UA_NODESTORE_GET_SELECTIVE(server, &resolvedMethodId,
                                        UA_NODEATTRIBUTESMASK_NODECLASS |
                                        UA_NODEATTRIBUTESMASK_EXECUTABLE,
-                                       UA_REFERENCETYPESET_NONE,
-                                       UA_BROWSEDIRECTION_INVALID);
+                                       UA_REFERENCETYPESET_ALL,
+                                       UA_BROWSEDIRECTION_FORWARD);
         if(!resolvedMethod) {
             res = UA_STATUSCODE_BADINTERNALERROR;
+            goto errout;
+        }
+        if(resolvedMethod->head.nodeClass != UA_NODECLASS_METHOD) {
+            res = UA_STATUSCODE_BADNODECLASSINVALID;
             goto errout;
         }
     }
@@ -347,14 +422,14 @@ Operation_CallMethod(UA_Server *server, UA_Session *session,
                      UA_CallMethodResult *result) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Get the method node. We only need the nodeClass and browseName
-     * attribute. */
+    /* A directly referenced method is executed using this node. */
     const UA_Node *method =
         UA_NODESTORE_GET_SELECTIVE(server, &request->methodId,
                                    UA_NODEATTRIBUTESMASK_NODECLASS |
-                                   UA_NODEATTRIBUTESMASK_BROWSENAME,
-                                   UA_REFERENCETYPESET_NONE,
-                                   UA_BROWSEDIRECTION_INVALID);
+                                   UA_NODEATTRIBUTESMASK_BROWSENAME |
+                                   UA_NODEATTRIBUTESMASK_EXECUTABLE,
+                                   UA_REFERENCETYPESET_ALL,
+                                   UA_BROWSEDIRECTION_FORWARD);
     if(!method) {
         result->statusCode = UA_STATUSCODE_BADMETHODINVALID;
         return true;
@@ -380,6 +455,7 @@ Operation_CallMethod(UA_Server *server, UA_Session *session,
     result->statusCode =
         callWithMethodAndObject(server, session, request,
                                 result, method, object);
+    clearCallOutputIfBad(result);
 
     /* Release the method and object node */
     UA_NODESTORE_RELEASE(server, method);
@@ -393,15 +469,7 @@ UA_Server_call(UA_Server *server, const UA_CallMethodRequest *request) {
     UA_CallMethodResult result;
     UA_CallMethodResult_init(&result);
     lockServer(server);
-    Operation_CallMethod(server, &server->adminSession, request, &result);
-    /* Cancel asynchronous responses right away */
-    if(result.statusCode == UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY) {
-        if(server->config.asyncOperationCancelCallback)
-            server->config.asyncOperationCancelCallback(server, result.outputArguments);
-        result.statusCode = UA_STATUSCODE_BADWAITINGFORRESPONSE;
-    }
+    callNoAsync(server, &server->adminSession, request, &result);
     unlockServer(server);
     return result;
 }
-
-#endif /* UA_ENABLE_METHODCALLS */

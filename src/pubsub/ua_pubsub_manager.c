@@ -8,6 +8,8 @@
  * Copyright (c) 2022 Siemens AG (Author: Thomas Fischer)
  * Copyright (c) 2022 Fraunhofer IOSB (Author: Noel Graf)
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ * Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_pubsub_internal.h"
@@ -38,6 +40,32 @@ UA_PubSubState_name(UA_PubSubState state) {
     return pubSubStateNames[state];
 }
 
+UA_StatusCode
+UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, void *component,
+                                  UA_PubSubComponentType componentType,
+                                  UA_PubSubState targetState,
+                                  UA_StatusCode errorReason) {
+    switch(componentType) {
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        return UA_PubSubConnection_setPubSubState(
+            psm, (UA_PubSubConnection*)component, targetState);
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        return UA_WriterGroup_setPubSubState(
+            psm, (UA_WriterGroup*)component, targetState);
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        return UA_ReaderGroup_setPubSubState(
+            psm, (UA_ReaderGroup*)component, targetState);
+    case UA_PUBSUBCOMPONENT_DATASETREADER:
+        return UA_DataSetReader_setPubSubState(
+            psm, (UA_DataSetReader*)component, targetState, errorReason);
+    case UA_PUBSUBCOMPONENT_DATASETWRITER:
+        return UA_DataSetWriter_setPubSubState(
+            psm, (UA_DataSetWriter*)component, targetState);
+    default:
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    }
+}
+
 void
 UA_PubSubComponentHead_clear(UA_PubSubComponentHead *psch) {
     UA_NodeId_clear(&psch->identifier);
@@ -50,6 +78,8 @@ void
 UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
                                                 void *component,
                                                 UA_PubSubComponentType type) {
+    /* Suppress application lifecycle vetoes while rolling back partial
+     * creation, then restore the callback after releasing the component. */
     UA_Server *server = psm->drv.server;
     UA_StatusCode (*savedCb)(UA_Server*, const UA_NodeId,
                              const UA_PubSubComponentType, UA_Boolean) =
@@ -345,6 +375,32 @@ UA_PubSubConfigurationVersionTimeDifference(UA_DateTime now) {
     return timeDiffSince2000;
 }
 
+UA_StatusCode
+UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
+                                 UA_MessageSecurityMode securityMode) {
+    if(securityMode != UA_MESSAGESECURITYMODE_SIGN &&
+       securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return UA_STATUSCODE_GOOD;
+
+    if(!policy || !policy->newGroupContext || !policy->deleteGroupContext ||
+       !policy->verify || !policy->sign || !policy->getSignatureSize ||
+       !policy->getSignatureKeyLength || !policy->getEncryptionKeyLength ||
+       !policy->setSecurityKeys ||
+       !policy->generateNonce || !policy->clear ||
+       policy->keyMaterialLength == 0)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+
+    if(securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
+        size_t nonceLength = policy->messageNonceLength;
+        if(!policy->encrypt || !policy->decrypt || !policy->setMessageNonce ||
+           nonceLength < sizeof(UA_UInt32) ||
+           nonceLength > UA_NETWORKMESSAGE_MAX_NONCE_LENGTH)
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    }
+
+    return UA_STATUSCODE_GOOD;
+}
+
 /* Generate a new unique NodeId. This NodeId will be used for the information
  * model representation of PubSub entities. */
 #ifndef UA_ENABLE_PUBSUB_INFORMATIONMODEL
@@ -385,10 +441,22 @@ UA_Server_enableAllPubSubComponents(UA_Server *server) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    UA_StatusCode res = UA_PubSubManager_start(&psm->drv);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
+    /* Start the PubSubManager only if the server is running. Before startup the
+     * EventLoop and its ConnectionManagers are not started, so the components
+     * go to PAUSED here and to OPERATIONAL when the server startup starts the
+     * PubSubManager. Starting it here would make the connections open their
+     * transport on a ConnectionManager that is not started. */
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(server->state == UA_LIFECYCLESTATE_STARTED) {
+        res = UA_PubSubManager_start(&psm->drv);
+        if(res != UA_STATUSCODE_GOOD) {
+            unlockServer(server);
+            return res;
+        }
+    }
 
+    /* Enable children before their parent groups and connections. Their state
+     * machines wait for the parent to become operational. */
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
         UA_WriterGroup *wg;
@@ -419,6 +487,8 @@ UA_Server_enableAllPubSubComponents(UA_Server *server) {
 
 static void
 disableAllPubSubComponents(UA_PubSubManager *psm) {
+    /* Disable readers and writers before shutting down their groups and
+     * connections so target updates and publish timers stop first. */
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
         UA_ReaderGroup *rg;
@@ -456,6 +526,8 @@ UA_Server_disableAllPubSubComponents(UA_Server *server) {
 static UA_StatusCode
 getPubSubComponentType(UA_PubSubManager *psm, UA_NodeId componentId,
                        UA_PubSubComponentType *outType) {
+    /* Walk the connection hierarchy and return the type of the matching
+     * connection, group, reader or writer. */
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
         if(UA_NodeId_equal(&componentId, &c->head.identifier)) {
@@ -515,6 +587,8 @@ UA_Server_getPubSubComponentType(UA_Server *server, UA_NodeId componentId,
 static UA_StatusCode
 getPubSubComponentParent(UA_PubSubManager *psm, UA_NodeId componentId,
                          UA_NodeId *outParent) {
+    /* Resolve the parent from the containing list. Connections have no parent
+     * within this component hierarchy. */
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
         if(UA_NodeId_equal(&componentId, &c->head.identifier))
@@ -749,6 +823,28 @@ UA_PubSubManager_setState(UA_PubSubManager *psm, UA_LifecycleState state) {
     }
 }
 
+UA_PubSubState
+UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm) {
+    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
+        return UA_PUBSUBSTATE_DISABLED;
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_PUBSUBSTATE_PAUSED;
+
+    UA_PubSubState state = UA_PUBSUBSTATE_OPERATIONAL;
+    UA_PubSubConnection *connection;
+    TAILQ_FOREACH(connection, &psm->connections, listEntry) {
+        UA_PubSubState childState = connection->head.state;
+        if(childState == UA_PUBSUBSTATE_ERROR)
+            return childState;
+        if(childState == UA_PUBSUBSTATE_PREOPERATIONAL)
+            state = childState;
+        else if(childState == UA_PUBSUBSTATE_PAUSED &&
+                state == UA_PUBSUBSTATE_OPERATIONAL)
+            state = childState;
+    }
+    return state;
+}
+
 static UA_StatusCode
 UA_PubSubManager_start(UA_Driver *drv) {
     /* Check that the server backpointer is set */
@@ -799,7 +895,11 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     /* Remove the DataSets */
     UA_PublishedDataSet *tmpPDS1, *tmpPDS2;
     TAILQ_FOREACH_SAFE(tmpPDS1, &psm->publishedDataSets, listEntry, tmpPDS2) {
-        UA_PublishedDataSet_remove(psm, tmpPDS1);
+        UA_StatusCode res = UA_PublishedDataSet_remove(psm, tmpPDS1);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_WARNING_PUBSUB(psm->logging, tmpPDS1,
+                                  "The PublishedDataSet could not be removed (%s)",
+                                  UA_StatusCode_name(res));
     }
 
     /* Remove the ReserveIds*/
@@ -824,6 +924,8 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     LIST_FOREACH_SAFE(ks, &psm->pubSubKeyList, keyStorageList, ksTmp) {
         UA_PubSubKeyStorage_delete(psm, ks);
     }
+    if(!LIST_EMPTY(&psm->pubSubKeyList))
+        return UA_STATUSCODE_BADWOULDBLOCK;
 #endif
 
     return UA_STATUSCODE_GOOD;

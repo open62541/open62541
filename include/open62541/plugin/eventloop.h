@@ -36,7 +36,12 @@ typedef struct UA_InterruptManager UA_InterruptManager;
  * An OPC UA-enabled application can have several clients and servers. And
  * server can serve different transport-level protocols for OPC UA. The
  * EventLoop is a central module that provides a unified control-flow for all of
- * these. Hence, several applications can share an EventLoop.
+ * these. Hence, several clients and servers can share an EventLoop. When they
+ * do, every client and server using that EventLoop must set
+ * ``externalEventLoop`` in its configuration. Otherwise, one of them may stop
+ * and delete the EventLoop during its own shutdown or configuration cleanup,
+ * while the others still use it. The application must keep the shared
+ * EventLoop alive until all its users have finished, then stop and delete it.
  *
  * The EventLoop and the ConnectionManager implementation is
  * architecture-specific. The goal is to have a single call to "poll" (epoll,
@@ -124,7 +129,7 @@ struct UA_EventLoop {
      * EventLoop is not stopped. */
     UA_StatusCode (*free)(UA_EventLoop *el);
 
-    /* Wait for events and processs them for at most "timeout" ms or until an
+    /* Wait for events and process them for at most "timeout" ms or until an
      * unrecoverable error occurs. If timeout==0, then only already received
      * events are processed. Returns immediately after processing the first
      * (batch of) event(s). */
@@ -153,7 +158,7 @@ struct UA_EventLoop {
      * independently. If the logger uses a different time domain than the
      * EventLoop, discrepancies may appear in the logs.
      *
-     * The EventLoop clocks can be read via the following functons. See
+     * The EventLoop clocks can be read via the following functions. See
      * `open62541/types.h` for the documentation of their equivalent globally
      * defined functions. */
 
@@ -177,13 +182,13 @@ struct UA_EventLoop {
      * time. The timerId is written if the pointer is non-NULL. */
     UA_StatusCode
     (*addTimer)(UA_EventLoop *el, UA_Callback cb, void *application,
-                void *data, UA_Double interval_ms, UA_DateTime *baseTime,
+                void *data, UA_Double interval_ms, const UA_DateTime *baseTime,
                 UA_TimerPolicy timerPolicy, UA_UInt64 *timerId);
 
     /* If baseTime is NULL, use the current time as the base. */
     UA_StatusCode
     (*modifyTimer)(UA_EventLoop *el, UA_UInt64 timerId,
-                   UA_Double interval_ms, UA_DateTime *baseTime,
+                   UA_Double interval_ms, const UA_DateTime *baseTime,
                    UA_TimerPolicy timerPolicy);
 
     void (*removeTimer)(UA_EventLoop *el, UA_UInt64 timerId);
@@ -320,6 +325,66 @@ typedef void
      (UA_ConnectionManager *cm, uintptr_t connectionId,
       void *application, void **connectionContext, UA_ConnectionState state,
       const UA_KeyValueMap *params, UA_ByteString msg);
+
+/**
+ * TLS Configuration
+ * -----------------
+ * Each HTTP or WebSocket ConnectionManager has one TLS configuration shared by all its
+ * connections. Pass it to the constructor. Use separate managers when independent
+ * identities or trust policies are required. Construct and register the managers on the
+ * client/server EventLoop after configuring security and before connecting or starting
+ * the server.
+ *
+ * A NULL configuration or zero initialization selects system trust without a local
+ * identity. A successful constructor moves the configuration and zeros the source. On
+ * failure, it returns NULL and leaves ownership with the caller. The manager clears
+ * owned material when freed. Private keys must be decrypted DER; use
+ * UA_CertificateUtils_decryptPrivateKey to prepare them.
+ *
+ * UA_TLSVERIFY_BORROWED references an existing CertificateGroup. UA_TLSVERIFY_OWNED
+ * embeds a group whose lifecycle is transferred to the manager. A borrowed group must
+ * have a stable address and outlive the manager. Use the final client/server object's
+ * group or application-owned storage. For managers on a shared external EventLoop, the
+ * application must ensure this lifetime and coordinate cleanup.
+ *
+ * The CertificateGroup decides trust, issuer/CRL handling and rejected-certificate
+ * storage. An explicitly selected group with a NULL verifyCertificate accepts any
+ * chain, following the CertificateGroup contract. The transport checks the hostname and
+ * TLS certificate purpose. The application protocol verifies the OPC UA ApplicationUri.
+ *
+ * A borrowed group can be shared with SecureChannel verification or other managers when
+ * the trust policy is identical. A separate group can represent DefaultHttpsGroup. The
+ * application selects the group explicitly.
+ *
+ * The libwebsockets implementation supports TLS configuration with its OpenSSL backend.
+ * Other TLS backends reject non-NULL configurations. TLS session resumption is disabled
+ * so each new connection consults current trust settings, including changes made to a
+ * borrowed group. Mutating that group must be serialized with the EventLoop or
+ * synchronized by the plugin.
+ */
+typedef enum {
+    UA_TLSVERIFY_SYSTEM = 0,
+    UA_TLSVERIFY_BORROWED,
+    UA_TLSVERIFY_OWNED
+} UA_TlsVerificationMode;
+
+typedef struct {
+    UA_TlsVerificationMode mode;
+    union {
+        UA_CertificateGroup *borrowed;
+        UA_CertificateGroup owned;
+    } group;
+} UA_TlsVerification;
+
+typedef struct {
+    UA_ByteString certificateChain; /* Concatenated DER or PEM, leaf first */
+    UA_ByteString privateKey;       /* Decrypted DER */
+    UA_TlsVerification verification;
+} UA_TlsConfig;
+
+/* Clears identity material (including zeroing the private key) and an owned
+ * group. Never clears a borrowed group. No generic deep-copy operation exists. */
+UA_EXPORT void UA_TlsConfig_clear(UA_TlsConfig *config);
 
 struct UA_ConnectionManager {
     /* Every ConnectionManager is treated like an EventSource from the
@@ -574,7 +639,13 @@ UA_EventLoop_new_GLib(const UA_Logger *logger, void *glibMainContext);
  * 0:remote-address [string]
  *    Address of the remote side (hostname or IP address).
  *
- * **Listen Connection Connection Callback Parameters (first callback only):**
+ * **Listen Connection Connection Callback Parameters (at establishment):**
+ *
+ * Listener setup can be asynchronous: ``openConnection`` may return before
+ * binding and listening have completed. In this case, the initial
+ * ``UA_CONNECTIONSTATE_OPENING`` callback may omit the bound address and port.
+ * These are provided in the ``UA_CONNECTIONSTATE_ESTABLISHED`` callback once
+ * the listener is ready to accept connections.
  *
  * 0:listen-address [string]
  *    Local address (IP or hostname) for the new listen-connection.
@@ -780,6 +851,12 @@ UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName);
  * ``sendWithConnection`` and the accepted connection id. Sequential HTTP/1.1
  * keep-alive requests reuse the same id and context.
  *
+ * The constructor's ``tlsConfig`` may be NULL. This selects system trust without a
+ * local certificate or private key. With TLS support enabled, the manager can open TLS
+ * client connections but cannot present a client certificate or create TLS listeners.
+ * Plain connections are supported. The ``tls`` connection parameter controls whether a
+ * connection uses TLS; passing NULL does not disable TLS.
+ *
  * **Open Connection Parameters:**
  *
  * 0:address [string]
@@ -795,28 +872,35 @@ UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName);
  *    application protocol narrow the generic HTTP coding set.
  *
  * 0:timeout [uint16]
- *    Connection or request timeout in seconds (default: 30).
+ *    Connection or request timeout in seconds (default: 30). For listeners,
+ *    this is also the absolute deadline for receiving each complete request;
+ *    receiving more bytes does not extend that deadline.
+
+ * 0:max-connections [uint32]
+ *    Maximum accepted connections per HTTP listener (default: 100). A zero
+ *    value selects the default.
  *
  * 0:listen [boolean]
  *    Create a listening connection (default: false).
  *
- * 0:useSSL [bool]
+ * 0:tls [boolean]
  *    Encrypt the connection with TLS (default: false).
  *
- * 0:certificate [bytestring]
- *    DER or PEM encoded local certificate. For listeners this is the server
- *    certificate. For clients it enables mutual TLS.
+ * 0:tls-verify-hostname [boolean]
+ *    Clients only. Verify the peer's hostname (default: true). For HTTP this also
+ *    applies after an HTTP-to-HTTPS redirect, even if ``tls`` is initially false.
  *
- * 0:private-key [bytestring]
- *    DER or PEM encoded private key for ``certificate``.
+ * 0:tls-client-auth [string]
+ *    TLS listeners only. "none" (default), "optional" (verify a certificate if
+ *    presented), or "required" (require and verify a client certificate).
  *
- * 0:private-key-password [string]
- *    Password for an encrypted private key.
+ * These behavior parameters are captured when opening the connection. Listener settings
+ * apply to accepted connections. Wrong types, values and roles are rejected. Identity
+ * and trust come from the constructor configuration.
  *
- * 0:ca-certificate [bytestring]
- *    DER or PEM encoded CA certificate used to validate the TLS peer. For a
- *    listener, setting this requires clients to present a trusted certificate.
- *    A client uses the system trust store when this parameter is omitted.
+ * TLS uses the manager-wide configuration. A TLS listener requires a local certificate
+ * and key. HTTP clients also use this configuration when a plain HTTP request redirects
+ * to HTTPS.
  *
  * 0:recv-max-message-size [uint32]
  *    Maximum size of a reassembled response body for clients or request body
@@ -894,7 +978,8 @@ UA_ConnectionManager_new_POSIX_Ethernet(const UA_String eventSourceName);
  * before the ConnectionManager reaches the stopped state. Incoming chunked
  * request bodies are decoded and delivered as one reassembled message. */
 UA_EXPORT UA_ConnectionManager *
-UA_ConnectionManager_new_HTTP(const UA_String eventSourceName);
+UA_ConnectionManager_new_HTTP(const UA_String eventSourceName,
+                              UA_TlsConfig *tlsConfig);
 
 /**
  * libwebsockets WebSocket Connection Manager
@@ -903,6 +988,12 @@ UA_ConnectionManager_new_HTTP(const UA_String eventSourceName);
  * ``sendWithConnection`` is sent as one binary WebSocket message. Incoming
  * fragments belonging to one WebSocket message are reassembled and delivered
  * together in one connection callback.
+ *
+ * The constructor's ``tlsConfig`` may be NULL. This selects system trust without a
+ * local certificate or private key. With TLS support enabled, the manager can open TLS
+ * client connections but cannot present a client certificate or create TLS listeners.
+ * Plain connections are supported. The ``tls`` connection parameter controls whether a
+ * connection uses TLS; passing NULL does not disable TLS.
  *
  * **Open Connection Parameters:**
  *
@@ -929,23 +1020,22 @@ UA_ConnectionManager_new_HTTP(const UA_String eventSourceName);
  *    Reject incoming text messages and accept only binary WebSocket messages
  *    (default: true).
  *
- * 0:useSSL [bool]
- *    Encrypt the connection with TLS (default: false). TLS listeners require
- *    ``certificate`` and ``private-key``.
+ * 0:tls [boolean]
+ *    Encrypt the connection with TLS (default: false).
  *
- * 0:certificate [bytestring]
- *    DER or PEM encoded local certificate. For listeners this is the server
- *    certificate. For clients it enables mutual TLS.
+ * 0:tls-verify-hostname [boolean]
+ *    Clients only. Verify the peer's hostname (default: true).
  *
- * 0:private-key [bytestring]
- *    DER or PEM encoded private key for ``certificate``.
+ * 0:tls-client-auth [string]
+ *    TLS listeners only. "none" (default), "optional" (verify a certificate if
+ *    presented), or "required" (require and verify a client certificate).
  *
- * 0:private-key-password [string]
- *    Password for an encrypted private key.
+ * These behavior parameters are captured when opening the connection. Listener settings
+ * apply to accepted connections. Wrong types, values and roles are rejected. Identity
+ * and trust come from the constructor configuration.
  *
- * 0:ca-certificate [bytestring]
- *    DER or PEM encoded CA certificate used to validate the TLS peer for
- *    client connections. If omitted, the system trust store is used.
+ * TLS uses the manager-wide configuration. A TLS listener requires a local certificate
+ * and key.
  *
  * 0:recv-max-message-size [uint32]
  *    Maximum size of one reconstructed incoming WebSocket message. Zero or
@@ -964,12 +1054,15 @@ UA_ConnectionManager_new_HTTP(const UA_String eventSourceName);
  * 0:validate [boolean]
  *    Validate parameters without opening a connection.
  *
- * Listener callbacks provide ``listen-address`` and ``listen-port``. Active
- * and accepted connections provide ``remote-address``. Secure client
- * connections validate the server certificate and hostname using either
- * ``ca-certificate`` or the system trust store. */
+ * Listener callbacks provide ``listen-address`` and ``listen-port``. Active and
+ * accepted connections provide ``remote-address``. Secure client connections validate
+ * the server certificate and hostname using the selected CertificateGroup or the system
+ * trust store. On a TLS verification failure, closing callbacks include ``status``
+ * [StatusCode] with the group result when available.
+ */
 UA_EXPORT UA_ConnectionManager *
-UA_ConnectionManager_new_LWS_WebSocket(const UA_String eventSourceName);
+UA_ConnectionManager_new_LWS_WebSocket(const UA_String eventSourceName,
+                                       UA_TlsConfig *tlsConfig);
 
 /**
  * MQTT Connection Manager
@@ -1127,9 +1220,20 @@ typedef struct UA_EventLoopConfiguration UA_EventLoopConfiguration;
  * Defines the configuration parameters and optional callback functions for managing
  * the network interface within the EventLoop.
  *
- * The functions for initializing, polling, and shutting down the network interface
- * are optional. If they are not provided, the initialization and management of the
- * network interface must be handled externally.
+ * The interface callbacks are optional. On POSIX, omitted callbacks use the
+ * default TAP interface. It and the lwIP stack are shared by all default
+ * EventLoops and remain alive until process exit, independently of EventLoop,
+ * server, and client lifetimes. The first EventLoop start initializes them.
+ * Subsequent loops reuse that configuration; explicitly conflicting IP settings
+ * return BadConfigurationError. Omitted IP settings reuse the existing values.
+ *
+ * On other platforms the application must provide callbacks or manage the
+ * network interface externally. Custom callbacks retain application-defined
+ * ownership: netifInit is called during start and retried until it succeeds.
+ * The interface then remains initialized through loop stop/start. netifShutdown
+ * is called during deletion, after all loop activity has ended, only if
+ * netifInit succeeded. Shared custom interfaces
+ * must outlive every EventLoop using them.
  *
  * ** Configuration Parameters for the EventLoop**
  *
@@ -1156,7 +1260,7 @@ struct UA_EventLoopConfiguration {
  * LWIP EventLoop Implementation
  * -----------------------------
  * This EventLoop is built on LWIP's socket-like API.
- * The configuration paramaters must be set before starting the EventLoop.
+ * The configuration parameters must be set before starting the EventLoop.
  *
  * **Clock configuration (Linux and BSDs only)**
  *
@@ -1228,7 +1332,13 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
  * 0:remote-address [string]
  *    Address of the remote side (hostname or IP address).
  *
- * **Listen Connection Connection Callback Parameters (first callback only):**
+ * **Listen Connection Connection Callback Parameters (at establishment):**
+ *
+ * Listener setup can be asynchronous: ``openConnection`` may return before
+ * binding and listening have completed. In this case, the initial
+ * ``UA_CONNECTIONSTATE_OPENING`` callback may omit the bound address and port.
+ * These are provided in the ``UA_CONNECTIONSTATE_ESTABLISHED`` callback once
+ * the listener is ready to accept connections.
  *
  * 0:listen-address [string]
  *    Local address (IP or hostname) for the new listen-connection.

@@ -31,7 +31,7 @@ typedef struct UA_MonitoredItem UA_MonitoredItem;
  *
  * ReferenceType Bitfield Representation
  * -------------------------------------
- * ReferenceTypes have an alternative represention as an index into a bitfield
+ * ReferenceTypes have an alternative representation as an index into a bitfield
  * for fast comparison. The index is generated when the corresponding
  * ReferenceTypeNode is added. By bounding the number of ReferenceTypes that can
  * exist in the server, the bitfield can represent a set of an combination of
@@ -62,8 +62,8 @@ typedef struct UA_MonitoredItem UA_MonitoredItem;
 #define UA_REFERENCETYPEINDEX_HASORDEREDCOMPONENT 16
 #define UA_REFERENCETYPEINDEX_HASINTERFACE 17
 
-/* The maximum number of ReferrenceTypes. Must be a multiple of 32. */
-#define UA_REFERENCETYPESET_MAX 128
+/* The maximum number of ReferenceTypes. Must be a multiple of 32. */
+#define UA_REFERENCETYPESET_MAX 256
 typedef struct {
     UA_UInt32 bits[UA_REFERENCETYPESET_MAX / 32];
 } UA_ReferenceTypeSet;
@@ -382,7 +382,10 @@ typedef struct {
 
 /**
  * MethodNode
- * ---------- */
+ * ----------
+ * The callback receives the inputs supplied in the Call request. When a Method
+ * declares optional inputs, check inputSize before accessing them and apply
+ * the Method's defaults for omitted trailing inputs. */
 
 typedef struct {
     UA_NodeHead head;
@@ -489,7 +492,7 @@ struct UA_Nodestore {
     /* _getNode returns a pointer to an immutable node. Call _releaseNode to
      * indicate when the pointer is no longer accessed.
      *
-     * It can be indicated if only a subset of the attributes and referencs need
+     * It can be indicated if only a subset of the attributes and references need
      * to be accessed. That is relevant when the nodestore accesses a slow
      * storage backend for the attributes. The attribute mask is a bitfield with
      * ORed entries from UA_NodeAttributesMask. If the attributes mask is empty,
@@ -529,8 +532,12 @@ struct UA_Nodestore {
      * calling _releaseNode.
      *
      * The attribute-mask and reference-description indicate if only a subset of
-     * the attributes and referencs are to be modified. Other attributes and
-     * references shall not be changed. */
+     * the attributes and references are to be modified. Other attributes and
+     * references shall not be changed. This is a contract: through the
+     * returned pointer the server accesses only the selected attributes and
+     * references (and the non-standard entries such as the context pointer),
+     * so a nodestore that composes nodes on demand may return a node that
+     * carries only the selection rather than the complete node. */
     UA_Node * (*getEditNode)(UA_Nodestore *ns, const UA_NodeId *nodeId,
                              UA_UInt32 attributeMask,
                              UA_ReferenceTypeSet references,
@@ -547,8 +554,11 @@ struct UA_Nodestore {
      * ``getNodeFromPtr``. */
     void (*releaseNode)(UA_Nodestore *ns, const UA_Node *node);
 
-    /* Returns an editable copy of a node (needs to be deleted with the
-     * deleteNode function or inserted / replaced into the nodestore). */
+    /* Returns an editable copy of the same logical node (needs to be deleted
+     * with the deleteNode function or inserted / replaced into the nodestore).
+     * Runtime state such as MonitoredItem associations is not copied. A
+     * successful replacement must transfer that state from the old node to
+     * the replacement. */
     UA_StatusCode (*getNodeCopy)(UA_Nodestore *ns, const UA_NodeId *nodeId,
                                  UA_Node **outNode);
 
@@ -568,6 +578,31 @@ struct UA_Nodestore {
     /* Removes a node from the nodestore. */
     UA_StatusCode (*removeNode)(UA_Nodestore *ns, const UA_NodeId *nodeId);
 
+    /* Optional single-reference mutation. If editReference is NULL, the server
+     * uses getEditNode to add or delete the reference. A nodestore may omit
+     * editReference from a designated initializer or leave it unset after
+     * zero-initializing UA_Nodestore. When filling uninitialized storage field
+     * by field, set editReference to NULL explicitly if unused.
+     *
+     * A callback can return BADNOTSUPPORTED to use the same fallback for an
+     * individual edit. Otherwise return the status codes of the fallback. The
+     * caller relies on them for the second direction of the reference:
+     *
+     * - BADNODEIDUNKNOWN if the node does not exist
+     * - BADDUPLICATEREFERENCENOTALLOWED if the added reference exists already
+     *   (see UA_Node_addReference)
+     * - UNCERTAINREFERENCENOTDELETED if the deleted reference does not exist
+     *   (see UA_Node_deleteReference)
+     *
+     * A failed operation must leave the node unchanged. The caller serializes
+     * access and performs validation/model-change events. If the second
+     * direction cannot be added, the caller removes the first one again with
+     * this callback. */
+    UA_StatusCode (*editReference)(UA_Nodestore *ns, const UA_NodeId *nodeId,
+                                  UA_Byte referenceTypeIndex, UA_Boolean isForward,
+                                  const UA_ExpandedNodeId *target,
+                                  UA_UInt32 targetNameHash, UA_Boolean add);
+
     /* Maps the ReferenceTypeIndex used for the references to the NodeId of the
      * ReferenceType. The returned pointer is stable until the Nodestore is
      * deleted. */
@@ -577,6 +612,35 @@ struct UA_Nodestore {
     /* Execute a callback for every node in the nodestore. */
     void (*iterate)(UA_Nodestore *ns, UA_NodestoreVisitor visitor,
                     void *visitorCtx);
+
+    /* Optional additional references for Browse and BrowseNext. Leave NULL
+     * to browse only the references stored on the node. The server returns
+     * those references first across all pages. Supply only additional ones.
+     *
+     * referenceTypes is the resolved set of requested types and subtypes.
+     * Apply the BrowseDescription's direction, nodeClassMask and resultMask,
+     * using the preferred locales in localeIds for display names.
+     *
+     * An empty continuationPoint starts enumeration. Return at most
+     * availableSlots references. If more remain, result->continuationPoint
+     * identifies the first unreturned match. Otherwise leave it empty.
+     * The server calls only with positive availableSlots. When node references
+     * exactly fill a page, the first call is deferred until BrowseNext.
+     *
+     * Each browse has its own token, including interleaved browses of the
+     * same node. Tokens must be self-contained so they can be discarded on
+     * release or session close. A stable table index can serve as a token.
+     * Return BADCONTINUATIONPOINTINVALID if a token can no longer be resumed.
+     *
+     * The server initializes result and takes ownership of its references
+     * and token. Report errors in result->statusCode. All inputs are borrowed
+     * for the duration of the call. */
+    void (*browseReferences)(UA_Nodestore *ns,
+                             const UA_BrowseDescription *description,
+                             const UA_ReferenceTypeSet *referenceTypes,
+                             size_t localeIdsSize, const UA_LocaleId *localeIds,
+                             const UA_ByteString *continuationPoint,
+                             UA_UInt32 availableSlots, UA_BrowseResult *result);
 };
 
 /* Attributes must be of a matching type (VariableAttributes, ObjectAttributes,
@@ -598,7 +662,8 @@ UA_EXPORT UA_StatusCode
 UA_Node_insertOrUpdateDescription(UA_Node *node,
                                   const UA_LocalizedText *description);
 
-/* Reset the destination node and copy the content of the source */
+/* Reset the destination node and copy the content of the source. Runtime
+ * MonitoredItem associations are not copied. */
 UA_StatusCode UA_EXPORT
 UA_Node_copy(const UA_Node *src, UA_Node *dst);
 

@@ -20,6 +20,7 @@
 
 void UA_Session_init(UA_Session *session) {
     memset(session, 0, sizeof(UA_Session));
+    session->state = UA_SESSIONSTATE_CREATED;
     TAILQ_INIT(&session->continuationPoints);
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     SIMPLEQ_INIT(&session->responseQueue);
@@ -48,6 +49,7 @@ void UA_Session_clear(UA_Session *session, UA_Server* server) {
     UA_ByteString_clear(&session->clientCertificate);
     UA_NodeId_clear(&session->authenticationToken);
     UA_String_clear(&session->clientUserIdOfSession);
+    UA_ByteString_clear(&session->userCertificate);
     UA_NodeId_clear(&session->sessionId);
     UA_String_clear(&session->sessionName);
     UA_ByteString_clear(&session->serverNonce);
@@ -174,9 +176,7 @@ UA_Session_generateNonce(UA_Session *session) {
             return res;
     }
 
-    /* Generate plain random data. Ensure data[0] is not the 'e' of the "eph"
-     * trigger that some ECC policies use to produce an ephemeral key. */
-    session->serverNonce.data[0] = 0;
+    /* Generate plain random data. */
     return sp->generateNonce(sp, spC, &session->serverNonce);
 }
 
@@ -218,6 +218,19 @@ UA_Session_attachSubscription(UA_Session *session, UA_Subscription *sub) {
 void
 UA_Session_detachSubscription(UA_Server *server, UA_Session *session,
                               UA_Subscription *sub, UA_Boolean releasePublishResponses) {
+    /* Remember the identity of the Session. TransferSubscriptions of the
+     * detached Subscription is only allowed for the same identity. */
+    UA_String_clear(&sub->ownerUserId);
+    UA_String_clear(&sub->ownerApplicationUri);
+    sub->ownerTokenType = session->userTokenType;
+    sub->ownerSecure = session->channel &&
+        session->channel->securityMode != UA_MESSAGESECURITYMODE_NONE;
+    sub->ownerKnown =
+        UA_String_copy(&session->clientUserIdOfSession,
+                       &sub->ownerUserId) == UA_STATUSCODE_GOOD &&
+        UA_String_copy(&session->clientDescription.applicationUri,
+                       &sub->ownerApplicationUri) == UA_STATUSCODE_GOOD;
+
     /* Detach from the session */
     sub->session = NULL;
     TAILQ_REMOVE(&session->subscriptions, sub, sessionListEntry);
@@ -229,8 +242,9 @@ UA_Session_detachSubscription(UA_Server *server, UA_Session *session,
     /* Reduce the number of outstanding retransmissions */
     session->totalRetransmissionQueueSize -= sub->retransmissionQueueSize;
 
-    /* Send remaining publish responses if the last subscription was removed */
-    if(!releasePublishResponses || !TAILQ_EMPTY(&session->subscriptions))
+    /* Session cleanup drains its Publish queue when detaching the channel. */
+    if(!releasePublishResponses || session->state == UA_SESSIONSTATE_CLOSED ||
+       !TAILQ_EMPTY(&session->subscriptions))
         return;
     UA_PublishResponseEntry *pre;
     while((pre = UA_Session_dequeuePublishReq(session))) {
@@ -248,7 +262,8 @@ UA_Session_getSubscriptionById(UA_Session *session, UA_UInt32 subscriptionId) {
     UA_Subscription *sub;
     TAILQ_FOREACH(sub, &session->subscriptions, sessionListEntry) {
         /* Prevent lookup of subscriptions that are to be deleted with a statuschange */
-        if(sub->statusChange != UA_STATUSCODE_GOOD)
+        if(sub->statusChange != UA_STATUSCODE_GOOD ||
+           sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
             continue;
         if(sub->subscriptionId == subscriptionId)
             break;
@@ -261,7 +276,8 @@ getSubscriptionById(UA_Server *server, UA_UInt32 subscriptionId) {
     UA_Subscription *sub;
     LIST_FOREACH(sub, &server->subscriptions, serverListEntry) {
         /* Prevent lookup of subscriptions that are to be deleted with a statuschange */
-        if(sub->statusChange != UA_STATUSCODE_GOOD)
+        if(sub->statusChange != UA_STATUSCODE_GOOD ||
+           sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
             continue;
         if(sub->subscriptionId == subscriptionId)
             break;

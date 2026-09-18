@@ -201,11 +201,14 @@ UA_EXPORT UA_Boolean UA_StatusCode_equalTop(UA_StatusCode s1, UA_StatusCode s2);
 /**
  * String
  * ^^^^^^
- * A sequence of Unicode characters. Strings are just an array of UA_Byte. */
+ * A sequence of Unicode characters. Strings are just an array of UA_Byte. The
+ * data might not be null-terminated, but can be. Owned strings can have an
+ * allocated buffer even when .length == 0 and must be cleared when they go out
+ * of scope, regardless of their length. */
 
 typedef struct UA_String {
     size_t length; /* The length of the string */
-    UA_Byte *data; /* The content (not null-terminated) */
+    UA_Byte *data; /* The content (not necessarily null-terminated) */
 } UA_String;
 
 UA_EXPORT extern const UA_String UA_STRING_NULL;
@@ -288,7 +291,8 @@ typedef int64_t UA_DateTime;
 /* The current time in UTC time */
 UA_DateTime UA_EXPORT UA_DateTime_now(void);
 
-/* Offset between local time and UTC time */
+/* Offset between local time and UTC time. On POSIX, building with
+ * UA_ARCH_LOCAL_TIME_IS_UTC enabled returns zero without timezone conversion. */
 UA_Int64 UA_EXPORT UA_DateTime_localTimeUtcOffset(void);
 
 /* CPU clock invariant to system time changes. Use only to measure durations,
@@ -802,7 +806,9 @@ UA_StatusCode UA_EXPORT
 UA_Variant_setScalarCopy(UA_Variant *v, const void *p, const UA_DataType *type);
 
 /* Set the variant to an existing array value. The array is cleared together
- * with the variant. */
+ * with the variant. With arraySize zero, the variant is an empty array (with
+ * UA_EMPTY_ARRAY_SENTINEL as data) and the array is not taken over. A NULL
+ * array with arraySize zero is a null array. */
 void UA_EXPORT
 UA_Variant_setArray(UA_Variant *v, void *array, size_t arraySize,
                     const UA_DataType *type);
@@ -1031,6 +1037,8 @@ typedef enum {
     UA_DATATYPEKIND_BITFIELDCLUSTER = 30 /* bitfields + padding */
 } UA_DataTypeKind;
 
+#define UA_DATATYPE_MEMBERS_MAX 511
+
 struct UA_DataType {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     const char *typeName;
@@ -1039,13 +1047,13 @@ struct UA_DataType {
     UA_NodeId binaryEncodingId; /* NodeId of datatype when encoded as binary */
     UA_NodeId xmlEncodingId;    /* NodeId of datatype when encoded as XML */
     UA_UInt32 memSize     : 16; /* Size of the struct in memory */
-    UA_UInt32 typeKind    : 6;  /* Dispatch index for the handling routines */
+    UA_UInt32 typeKind    : 5;  /* Dispatch index for the handling routines */
     UA_UInt32 pointerFree : 1;  /* The type (and its members) contains no
                                  * pointers that need to be freed */
     UA_UInt32 overlayable : 1;  /* The type has the identical memory layout
                                  * in memory and on the binary stream. */
-    UA_UInt32 membersSize : 8;  /* How many members does the type have? */
-    UA_DataTypeMember *members;
+    UA_UInt32 membersSize : 9;  /* How many members does the type have? */
+    const UA_DataTypeMember *members;
 };
 
 /* Clean up type definition with heap-allocated data */
@@ -1060,10 +1068,13 @@ UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2);
 typedef struct UA_DataTypeArray {
     struct UA_DataTypeArray *next;
     size_t typesSize;
-    UA_DataType *types;
-    UA_Boolean cleanup; /* Free the array structure and its content when the
-                         * client or server configuration containing it is
-                         * cleaned up */
+    const UA_DataType *types;
+    UA_Boolean cleanup;  /* Free this entry when its client/server configuration
+                          * is cleaned up. Also clear and free the datatypes
+                          * unless borrowed is true. */
+    UA_Boolean borrowed; /* The datatypes and their referenced data are borrowed:
+                          * leave them untouched during cleanup. They must remain
+                          * valid for the lifetime of the configuration. */
 } UA_DataTypeArray;
 
 /* Returns the offset and type of a structure member. The return value is false

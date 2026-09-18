@@ -40,6 +40,7 @@
 #define SECURITY_HEADER_NM_ENCRYPTED 2
 #define SECURITY_HEADER_SEC_FOOTER_ENABLED 4
 #define SECURITY_HEADER_FORCE_KEY_RESET 8
+#define SECURITY_HEADER_KNOWN_FLAGS 15
 #define DS_MESSAGEHEADER_DS_MSG_VALID 1
 #define DS_MESSAGEHEADER_FIELD_ENCODING_MASK 6
 #define DS_MESSAGEHEADER_SEQ_NR_ENABLED_MASK 8
@@ -56,6 +57,41 @@
 static UA_Boolean UA_NetworkMessage_ExtendedFlags1Enabled(const UA_NetworkMessage* src);
 static UA_Boolean UA_NetworkMessage_ExtendedFlags2Enabled(const UA_NetworkMessage* src);
 static UA_Boolean UA_DataSetMessageHeader_DataSetFlags2Enabled(const UA_DataSetMessageHeader* src);
+
+static UA_StatusCode
+validateSecurityHeader(const UA_NetworkMessage *nm, UA_Boolean encoding) {
+    if(!nm->securityEnabled)
+        return UA_STATUSCODE_GOOD;
+
+    const UA_NetworkMessageSecurityHeader *sh = &nm->securityHeader;
+    /* UADP exposes Sign and SignAndEncrypt, but no Encrypt-only mode. */
+    if(sh->networkMessageEncrypted && !sh->networkMessageSigned)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    /* The nonce is the input to the encryption counter. Its policy-specific
+     * exact length is checked by setMessageNonce after reader dispatch. */
+    if(sh->networkMessageEncrypted && sh->messageNonceSize == 0)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    if(sh->messageNonceSize > UA_NETWORKMESSAGE_MAX_NONCE_LENGTH)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    /* A footer and ForceKeyReset affect security processing and therefore
+     * have to be authenticated. */
+    if((sh->securityFooterEnabled || sh->forceKeyReset) &&
+       !sh->networkMessageSigned)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+
+    if(encoding) {
+        if(sh->securityFooterEnabled) {
+            if(sh->securityFooterSize == 0 ||
+               sh->securityFooterSize > nm->securityFooter.length ||
+               !nm->securityFooter.data)
+                return UA_STATUSCODE_BADENCODINGERROR;
+        } else if(sh->securityFooterSize != 0 ||
+                  nm->securityFooter.length != 0) {
+            return UA_STATUSCODE_BADENCODINGERROR;
+        }
+    }
+    return UA_STATUSCODE_GOOD;
+}
 
 static UA_StatusCode
 UA_NetworkMessageHeader_encodeBinary(PubSubEncodeCtx *ctx,
@@ -309,7 +345,13 @@ UA_NetworkMessage_encodePayload(PubSubEncodeCtx *ctx,
             UA_DataSetMessage *dsm = &src->payload.dataSetMessages[i];
             const UA_DataSetMessage_EncodingMetaData *emd =
                 findEncodingMetaData(&ctx->eo, src->dataSetWriterIds[i]);
-            UA_UInt16 sz = (UA_UInt16)UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm, 0);
+            size_t dsmSize = UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm, 0);
+            /* Spec Table 161: "If the payload size exceeds 65535, the
+             * DataSetMessages shall be allocated to separate NetworkMessages."
+             * The Sizes field is UInt16, so oversized DSMs are invalid. */
+            if(dsmSize > UA_UINT16_MAX)
+                return UA_STATUSCODE_BADENCODINGERROR;
+            UA_UInt16 sz = (UA_UInt16)dsmSize;
             rv = _ENCODE_BINARY(&sz, UINT16);
             UA_CHECK_STATUS(rv, return rv);
         }
@@ -379,7 +421,11 @@ UA_StatusCode
 UA_NetworkMessage_encodeBinaryWithEncryptStart(PubSubEncodeCtx *ctx,
                                                const UA_NetworkMessage* src,
                                                UA_Byte **dataToEncryptStart) {
-    UA_StatusCode rv = UA_NetworkMessage_encodeHeaders(ctx, src);
+    /* Encode the cleartext headers first and report where payload encryption
+     * starts. Append the payload and footer within the same buffer. */
+    UA_StatusCode rv = validateSecurityHeader(src, true);
+    UA_CHECK_STATUS(rv, return rv);
+    rv = UA_NetworkMessage_encodeHeaders(ctx, src);
     if(dataToEncryptStart)
         *dataToEncryptStart = ctx->ctx.pos;
     rv |= UA_NetworkMessage_encodePayload(ctx, src);
@@ -390,6 +436,7 @@ UA_NetworkMessage_encodeBinaryWithEncryptStart(PubSubEncodeCtx *ctx,
 static UA_StatusCode
 UA_NetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
                                      UA_NetworkMessage *nm) {
+    /* Read the base flags to determine which optional headers follow. */
     UA_Byte decoded;
     UA_StatusCode rv = _DECODE_BINARY(&decoded, BYTE);
     UA_CHECK_STATUS(rv, return rv);
@@ -405,6 +452,8 @@ UA_NetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
     if((decoded & NM_PAYLOAD_HEADER_ENABLED_MASK) != 0)
         nm->payloadHeaderEnabled = true;
 
+    /* Decode the extended flags for publisher type, security and timestamps.
+     * A second flag byte selects chunking, promoted fields and message type. */
     if((decoded & NM_EXTENDEDFLAGS1_ENABLED_MASK) != 0) {
         rv = _DECODE_BINARY(&decoded, BYTE);
         UA_CHECK_STATUS(rv, return rv);
@@ -438,6 +487,8 @@ UA_NetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
         }
     }
 
+    /* Read the PublisherId using the type selected by the flags, followed by
+     * the optional DataSetClassId. */
     if(nm->publisherIdEnabled) {
         switch(nm->publisherId.idType) {
             case UA_PUBLISHERIDTYPE_BYTE:
@@ -560,13 +611,22 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
     UA_Byte *endPos = ctx->ctx.pos + promotedFieldsLength;
     if(endPos > ctx->ctx.end)
         return UA_STATUSCODE_BADDECODINGERROR;
-    
+
     size_t counter = 0;
     size_t space = 4;
-    UA_Variant *pf = (UA_Variant*)
+    UA_Variant *pf = NULL;
+
+    /* The PromotedFields are confined to the declared length. Part 14,
+     * 7.2.4.4.2. */
+    const UA_Byte *end = ctx->ctx.end;
+    ctx->ctx.end = endPos;
+
+    pf = (UA_Variant*)
         ctxCalloc(&ctx->ctx, space, UA_TYPES[UA_TYPES_VARIANT].memSize);
-    if(!pf)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+    if(!pf) {
+        rv = UA_STATUSCODE_BADOUTOFMEMORY;
+        goto cleanup;
+    }
 
     do {
         /* Increase the available space */
@@ -576,7 +636,8 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
             if(!tmp) {
                 if(!ctx->ctx.opts.calloc)
                     UA_Array_delete(pf, counter, &UA_TYPES[UA_TYPES_VARIANT]);
-                return UA_STATUSCODE_BADOUTOFMEMORY;
+                rv = UA_STATUSCODE_BADOUTOFMEMORY;
+                goto cleanup;
             }
             memcpy(tmp, pf, space * UA_TYPES[UA_TYPES_VARIANT].memSize);
             ctxFree(&ctx->ctx, pf);
@@ -584,12 +645,13 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
             space = space << 1;
         }
 
-        /* Decode the PromotedField */
+        /* Decode the PromotedField. A failed Variant can already hold
+         * allocated members, so it is cleared along with the previous ones. */
         rv = _DECODE_BINARY(&pf[counter], VARIANT);
         if(rv != UA_STATUSCODE_GOOD) {
             if(!ctx->ctx.opts.calloc)
-                UA_Array_delete(pf, counter, &UA_TYPES[UA_TYPES_VARIANT]);
-            return rv;
+                UA_Array_delete(pf, counter + 1, &UA_TYPES[UA_TYPES_VARIANT]);
+            goto cleanup;
         }
 
         counter++;
@@ -598,7 +660,9 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
     nm->promotedFields = pf;
     nm->promotedFieldsSize = (UA_UInt16)counter;
 
-    return UA_STATUSCODE_GOOD;
+ cleanup:
+    ctx->ctx.end = end;
+    return rv;
 }
 
 static UA_StatusCode
@@ -608,6 +672,9 @@ UA_SecurityHeader_decodeBinary(PubSubDecodeCtx *ctx,
     UA_Byte decoded;
     UA_StatusCode rv = _DECODE_BINARY(&decoded, BYTE);
     UA_CHECK_STATUS(rv, return rv);
+
+    if(decoded & (UA_Byte)~SECURITY_HEADER_KNOWN_FLAGS)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
 
     if((decoded & SECURITY_HEADER_NM_SIGNED) != 0)
         nm->securityHeader.networkMessageSigned = true;
@@ -644,7 +711,8 @@ UA_SecurityHeader_decodeBinary(PubSubDecodeCtx *ctx,
     /* SecurityFooterSize */
     if(nm->securityHeader.securityFooterEnabled)
         rv = _DECODE_BINARY(&nm->securityHeader.securityFooterSize, UINT16);
-    return rv;
+    UA_CHECK_STATUS(rv, return rv);
+    return validateSecurityHeader(nm, false);
 }
 
 /* If no PayloadHeader is defined, then assume the EncodingOptions reflect the
@@ -717,21 +785,25 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
 
     /* Get the payload sizes */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
-    UA_UInt16 dataSetMessageSizes[UA_NETWORKMESSAGE_MAXMESSAGECOUNT];
+    UA_Boolean sizesDeclared = false;
+    size_t dataSetMessageSizes[UA_NETWORKMESSAGE_MAXMESSAGECOUNT];
     if(nm->messageCount == 1) {
-        /* Not contained in the message, but can be inferred from the
-         * remaining message length */
-        UA_UInt16 size = (UA_UInt16)(ctx->ctx.end - ctx->ctx.pos);
-        dataSetMessageSizes[0] = size;
+        /* Not contained in the message, but can be inferred from the remaining
+         * message length. This is an upper bound only: the SecurityFooter is
+         * still part of the remainder. */
+        dataSetMessageSizes[0] = (size_t)(ctx->ctx.end - ctx->ctx.pos);
     } else {
         if(nm->payloadHeaderEnabled) {
             /* Decode from the message */
             for(size_t i = 0; i < nm->messageCount; i++) {
-                rv = _DECODE_BINARY(&dataSetMessageSizes[i], UINT16);
+                UA_UInt16 size;
+                rv = _DECODE_BINARY(&size, UINT16);
                 UA_CHECK_STATUS(rv, return rv);
-                if(dataSetMessageSizes[i] == 0)
+                dataSetMessageSizes[i] = size;
+                if(size == 0)
                     return UA_STATUSCODE_BADDECODINGERROR;
             }
+            sizesDeclared = true;
         } else {
             /* If no PayloadHeader is defined, then assume the EncodingOptions
              * reflect the DataSetMessages */
@@ -740,13 +812,18 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
         }
     }
 
-    /* Decode the DataSetMessages */
+    /* Decode the DataSetMessages. A size from the PayloadHeader states where
+     * the next one begins, however far the decoding got. Part 14, 7.2.4.5.3. */
     for(size_t i = 0; i < nm->messageCount; i++) {
         const UA_DataSetMessage_EncodingMetaData *emd =
             findEncodingMetaData(&ctx->eo, nm->dataSetWriterIds[i]);
-        rv |= UA_DataSetMessage_decodeBinary(ctx, emd,
-                                             &nm->payload.dataSetMessages[i],
-                                             dataSetMessageSizes[i]);
+        UA_Byte *dsmBegin = ctx->ctx.pos;
+        rv = UA_DataSetMessage_decodeBinary(ctx, emd,
+                                            &nm->payload.dataSetMessages[i],
+                                            dataSetMessageSizes[i]);
+        UA_CHECK_STATUS(rv, return rv);
+        if(sizesDeclared)
+            ctx->ctx.pos = dsmBegin + dataSetMessageSizes[i];
     }
 
     return rv;
@@ -777,6 +854,11 @@ UA_NetworkMessage_decodeBinary(const UA_ByteString *src,
                                UA_NetworkMessage* nm,
                                const UA_NetworkMessage_EncodingOptions *eo,
                                const UA_DecodeBinaryOptions *bo) {
+    /* Reject empty input before the decoder performs pointer arithmetic. */
+    if(src->length == 0 || !src->data) {
+        memset(nm, 0, sizeof(*nm));
+        return UA_STATUSCODE_BADDECODINGERROR;
+    }
     /* Initialize the decoding context */
     PubSubDecodeCtx ctx;
     memset(&ctx, 0, sizeof(PubSubDecodeCtx));
@@ -788,21 +870,9 @@ UA_NetworkMessage_decodeBinary(const UA_ByteString *src,
     if(bo)
         ctx.ctx.opts = *bo;
 
-    /* headers only need to be decoded when not in encryption mode
-     * because headers are already decoded when encryption mode is enabled
-     * to check for security parameters and decrypt/verify
-     *
-     * TODO: check if there is a workaround to use this function
-     *       also when encryption is enabled
-     */
-    // #ifndef UA_ENABLE_PUBSUB_ENCRYPTION
-    // if(*offset == 0) {
-    //    rv = UA_NetworkMessage_decodeHeaders(src, offset, nm);
-    //    UA_CHECK_STATUS(rv, return rv);
-    // }
-    // #endif
-
-    /* Initialize the NetworkMessage */
+    /* Initialize a complete message for decoding. Secured reader paths use
+     * the separate header and payload decoders around
+     * verification/decryption. */
     memset(nm, 0, sizeof(UA_NetworkMessage));
 
     /* Decode the header */
@@ -899,6 +969,8 @@ UA_NetworkMessage_calcSizeBinary(const UA_NetworkMessage *p,
 size_t
 UA_NetworkMessage_calcSizeBinaryInternal(PubSubEncodeCtx *ctx,
                                          const UA_NetworkMessage *p) {
+    if(validateSecurityHeader(p, true) != UA_STATUSCODE_GOOD)
+        return 0;
     UA_PubSubOffsetTable *ot = ctx->ot;
 
     size_t size = 1; /* byte */
@@ -1145,7 +1217,10 @@ UA_DataSetMessageHeader_encodeBinary(PubSubEncodeCtx *ctx,
 
     /* DataSetMessageSequenceNr */
     if(src->dataSetMessageSequenceNrEnabled) {
-        rv = _ENCODE_BINARY(&src->dataSetMessageSequenceNr, UINT16);
+        if(src->dataSetMessageSequenceNr > UA_UINT16_MAX)
+            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        UA_UInt16 sequenceNumber = (UA_UInt16)src->dataSetMessageSequenceNr;
+        rv = _ENCODE_BINARY(&sequenceNumber, UINT16);
         UA_CHECK_STATUS(rv, return rv);
     }
 
@@ -1161,9 +1236,10 @@ UA_DataSetMessageHeader_encodeBinary(PubSubEncodeCtx *ctx,
         UA_CHECK_STATUS(rv, return rv);
     }
 
-    /* Status */
+    /* UADP carries only the upper 16 bits of the StatusCode. */
     if(src->statusEnabled) {
-        rv = _ENCODE_BINARY(&src->status, UINT16);
+        UA_UInt16 status = (UA_UInt16)(src->status >> 16);
+        rv = _ENCODE_BINARY(&status, UINT16);
         UA_CHECK_STATUS(rv, return rv);
     }
 
@@ -1266,8 +1342,10 @@ UA_DataSetMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
      * } */
 
     if(dsmh->dataSetMessageSequenceNrEnabled) {
-        rv = _DECODE_BINARY(&dsmh->dataSetMessageSequenceNr, UINT16);
+        UA_UInt16 sequenceNumber = 0;
+        rv = _DECODE_BINARY(&sequenceNumber, UINT16);
         UA_CHECK_STATUS(rv, return rv);
+        dsmh->dataSetMessageSequenceNr = sequenceNumber;
     } else {
         dsmh->dataSetMessageSequenceNr = 0;
     }
@@ -1286,9 +1364,12 @@ UA_DataSetMessageHeader_decodeBinary(PubSubDecodeCtx *ctx,
         dsmh->picoSeconds = 0;
     }
 
+    /* Restore the transmitted status bits to their position in a StatusCode. */
     if(dsmh->statusEnabled) {
-        rv = _DECODE_BINARY(&dsmh->status, UINT16);
+        UA_UInt16 status = 0;
+        rv = _DECODE_BINARY(&status, UINT16);
         UA_CHECK_STATUS(rv, return rv);
+        dsmh->status = (UA_StatusCode)status << 16;
     } else {
         dsmh->status = 0;
     }
@@ -1324,6 +1405,9 @@ UA_DataSetMessage_keyFrame_rawScalar_encodeBinary(PubSubEncodeCtx *ctx,
         if(str->length > fmd->maxStringLength)
             return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
         size_t padding = fmd->maxStringLength - str->length;
+        if(ctx->ctx.pos > ctx->ctx.end ||
+           padding > (size_t)(ctx->ctx.end - ctx->ctx.pos))
+            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
         memset(ctx->ctx.pos, 0, padding);
         ctx->ctx.pos += padding;
     }
@@ -1385,10 +1469,19 @@ static UA_StatusCode
 UA_DataSetMessage_keyFrame_encodeBinary(PubSubEncodeCtx *ctx,
                                         const UA_DataSetMessage_EncodingMetaData *emd,
                                         const UA_DataSetMessage *src) {
+    if(src->header.fieldEncoding == UA_FIELDENCODING_RAWDATA &&
+       (!emd || src->fieldCount > emd->fieldsSize))
+        return UA_STATUSCODE_BADENCODINGERROR;
     /* Heartbeat: "DataSetMessage is a key frame that only contains header
-     * information" */
-    if(src->fieldCount == 0)
+     * information". For non-RawData encoding, FieldCount=0 is part of the
+     * representation and is consumed unconditionally by the decoder. */
+    if(src->fieldCount == 0) {
+        if(src->header.fieldEncoding != UA_FIELDENCODING_RAWDATA) {
+            UA_UInt16 zero = 0;
+            return _ENCODE_BINARY(&zero, UINT16);
+        }
         return UA_STATUSCODE_GOOD;
+    }
 
     /* Part 14: The FieldCount shall be omitted if RawData field encoding is set */
     UA_StatusCode rv = UA_STATUSCODE_BADINTERNALERROR;
@@ -1443,8 +1536,23 @@ UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
     /* Store the beginning */
     UA_Byte *begin = ctx->ctx.pos;
     
+    /* Compute the Valid bit without mutating the caller's message. */
+    UA_DataSetMessageHeader header = src->header;
+    if(emd && emd->configuredSize > 0) {
+        UA_DataSetMessage_EncodingMetaData unconfigured = *emd;
+        unconfigured.configuredSize = 0;
+        /* Size calculation must not append a second set of entries to an
+         * offset table that belongs to the actual encoding operation. */
+        PubSubEncodeCtx sizeCtx = *ctx;
+        sizeCtx.ot = NULL;
+        size_t actualSize = UA_DataSetMessage_calcSizeBinary(
+            &sizeCtx, &unconfigured, src, 0);
+        if(actualSize > emd->configuredSize)
+            header.dataSetMessageValid = false;
+    }
+
     /* Encode Header */
-    UA_StatusCode rv = UA_DataSetMessageHeader_encodeBinary(ctx, &src->header);
+    UA_StatusCode rv = UA_DataSetMessageHeader_encodeBinary(ctx, &header);
     UA_CHECK_STATUS(rv, return rv);
 
     /* Encode Payload */
@@ -1461,11 +1569,13 @@ UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     }
 
-    /* Zero-Padding according to a ConfiguredSize */
-    if(emd && emd->configuredSize > 0 && src->header.dataSetMessageValid) {
-        UA_Byte *configuredEnd = begin + emd->configuredSize;
-        if(configuredEnd > ctx->ctx.end)
+    /* Zero-padding according to a ConfiguredSize. Oversized payloads are
+     * marked invalid without mutating the caller's message. */
+    if(emd && emd->configuredSize > 0 && header.dataSetMessageValid) {
+        size_t remaining = (size_t)(ctx->ctx.end - begin);
+        if(emd->configuredSize > remaining)
             return UA_STATUSCODE_BADENCODINGERROR;
+        UA_Byte *configuredEnd = begin + emd->configuredSize;
         if(configuredEnd > ctx->ctx.pos) {
             size_t padding = (size_t)(configuredEnd - ctx->ctx.pos);
             memset(ctx->ctx.pos, 0, padding);
@@ -1473,6 +1583,31 @@ UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
         }
     }
     UA_CHECK_STATUS(rv, return rv);
+
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+UA_DataSetMessage_keyFrame_rawScalar_decodeBinary(PubSubDecodeCtx *ctx,
+                                                  const UA_FieldMetaData *fmd,
+                                                  const UA_DataType *type,
+                                                  void *dst) {
+    UA_StatusCode rv = decodeBinaryJumpTable[type->typeKind](&ctx->ctx, dst, type);
+    UA_CHECK_STATUS(rv, return rv);
+
+    /* TODO: Padding not yet supported for strings inside structures */
+    if(fmd->maxStringLength != 0 &&
+       (type->typeKind == UA_DATATYPEKIND_STRING ||
+        type->typeKind == UA_DATATYPEKIND_BYTESTRING)) {
+        const UA_String *str = (const UA_String *)dst;
+        if(str->length > fmd->maxStringLength)
+            return UA_STATUSCODE_BADDECODINGERROR;
+        size_t padding = fmd->maxStringLength - str->length;
+        if(ctx->ctx.pos > ctx->ctx.end ||
+           padding > (size_t)(ctx->ctx.end - ctx->ctx.pos))
+            return UA_STATUSCODE_BADDECODINGERROR;
+        ctx->ctx.pos += padding;
+    }
 
     return UA_STATUSCODE_GOOD;
 }
@@ -1504,7 +1639,8 @@ decodeRawField(PubSubDecodeCtx *ctx,
         value->value.data = ctxCalloc(&ctx->ctx, 1, type->memSize);
         if(!value->value.data)
             return UA_STATUSCODE_BADOUTOFMEMORY;
-        return decodeBinaryJumpTable[type->typeKind](&ctx->ctx, value->value.data, type);
+        return UA_DataSetMessage_keyFrame_rawScalar_decodeBinary(ctx, fmd, type,
+                                                                 value->value.data);
     }
 
     /* Decode the ArrayDimensions */
@@ -1533,15 +1669,24 @@ decodeRawField(PubSubDecodeCtx *ctx,
     value->value.data = ctxCalloc(&ctx->ctx, count, type->memSize);
     if(!value->value.data)
         return UA_STATUSCODE_BADOUTOFMEMORY;
+    value->value.arrayLength = count;
 
     /* Decode the content */
     uintptr_t val = (uintptr_t)value->value.data;
     for(size_t i = 0; i < count; i++) {
-        rv |= decodeBinaryJumpTable[type->typeKind](&ctx->ctx, (void*)val, type);
+        rv = UA_DataSetMessage_keyFrame_rawScalar_decodeBinary(ctx, fmd, type,
+                                                               (void*)val);
+        UA_CHECK_STATUS(rv, return rv);
         val += type->memSize;
     }
 
     return rv;
+}
+
+static UA_Boolean
+fieldCountFitsBuffer(const PubSubDecodeCtx *ctx, UA_UInt16 fieldCount,
+                     size_t minFieldSize) {
+    return fieldCount <= (size_t)(ctx->ctx.end - ctx->ctx.pos) / minFieldSize;
 }
 
 static UA_StatusCode
@@ -1554,6 +1699,8 @@ UA_DataSetMessage_keyFrame_decodeBinary(PubSubDecodeCtx *ctx,
     if(dsm->header.fieldEncoding != UA_FIELDENCODING_RAWDATA) {
         rv = _DECODE_BINARY(&dsm->fieldCount, UINT16);
         UA_CHECK_STATUS(rv, return rv);
+        if(!fieldCountFitsBuffer(ctx, dsm->fieldCount, 1))
+            return UA_STATUSCODE_BADDECODINGERROR;
     } else {
         if(!emd)
             return UA_STATUSCODE_BADDECODINGERROR;
@@ -1568,6 +1715,8 @@ UA_DataSetMessage_keyFrame_decodeBinary(PubSubDecodeCtx *ctx,
     if(!dsm->data.keyFrameFields)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
+    /* Decode each field according to the advertised representation. RawData
+     * uses metadata to supply the type and shape absent from the wire. */
     switch(dsm->header.fieldEncoding) {
     case UA_FIELDENCODING_VARIANT:
         for(UA_UInt16 i = 0; i < dsm->fieldCount; i++) {
@@ -1612,6 +1761,8 @@ UA_DataSetMessage_deltaFrame_decodeBinary(PubSubDecodeCtx *ctx,
 
     UA_StatusCode rv = _DECODE_BINARY(&dsm->fieldCount, UINT16);
     UA_CHECK_STATUS(rv, return rv);
+    if(!fieldCountFitsBuffer(ctx, dsm->fieldCount, 3))
+        return UA_STATUSCODE_BADDECODINGERROR;
 
     dsm->data.deltaFrameFields = (UA_DataSetMessage_DeltaFrameField *)
         ctxCalloc(&ctx->ctx, dsm->fieldCount, sizeof(UA_DataSetMessage_DeltaFrameField));
@@ -1640,8 +1791,14 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
                                UA_DataSetMessage *dsm,
                                size_t dsmSize) {
     UA_Byte *begin = ctx->ctx.pos;
+    const UA_Byte *end = ctx->ctx.end;
+    if(dsmSize > (size_t)(end - begin))
+        return UA_STATUSCODE_BADDECODINGERROR;
+    if(dsmSize != 0)
+        ctx->ctx.end = begin + dsmSize;
     UA_StatusCode rv = UA_DataSetMessageHeader_decodeBinary(ctx, &dsm->header);
-    UA_CHECK_STATUS(rv, return rv);
+    if(rv != UA_STATUSCODE_GOOD)
+        goto cleanup;
     switch(dsm->header.dataSetMessageType) {
     case UA_DATASETMESSAGE_DATAKEYFRAME:
         rv = UA_DataSetMessage_keyFrame_decodeBinary(ctx, em, dsm);
@@ -1650,19 +1807,29 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
         rv = UA_DataSetMessage_deltaFrame_decodeBinary(ctx, dsm);
         break;
     case UA_DATASETMESSAGE_KEEPALIVE:
-        return UA_STATUSCODE_GOOD; /* Keep-Alive Message contains no Payload Data */
+        break; /* Keep-Alive Message contains no Payload Data */
     default:
-        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+        rv = UA_STATUSCODE_BADNOTIMPLEMENTED;
+        goto cleanup;
     }
 
-    /* If the message could not be decoded (e.g. no metadata for the raw
-     * encoding), but technically the message is not fauly, jump to the next
-     * dsm. */
+    /* An invalid message with a known size is skipped to the next DSM. */
     if(!dsm->header.dataSetMessageValid) {
-        if(dsmSize == 0) /* Only possible if the size is known */
-            return UA_STATUSCODE_BADDECODINGERROR;
+        if(dsmSize == 0) { /* Only possible if the size is known */
+            rv = UA_STATUSCODE_BADDECODINGERROR;
+            goto cleanup;
+        }
+        /* The declared span contains the consumed header and remaining data. */
+        size_t remaining = (size_t)(ctx->ctx.end - begin);
+        size_t consumed = (size_t)(ctx->ctx.pos - begin);
+        if(dsmSize > remaining || dsmSize < consumed) {
+            rv = UA_STATUSCODE_BADDECODINGERROR;
+            goto cleanup;
+        }
         ctx->ctx.pos = begin + dsmSize;
     }
+ cleanup:
+    ctx->ctx.end = end;
     return rv;
 }
 
@@ -1677,7 +1844,7 @@ UA_DataSetMessage_rawScalar_calcSizeBinary(void *p, const UA_DataType *type,
         type->typeKind == UA_DATATYPEKIND_BYTESTRING)) {
         UA_String *str = (UA_String *)p;
         if(str->length > fmd->maxStringLength)
-            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+            return 0;
         size_t padding = fmd->maxStringLength - str->length;
         size += padding;
     }
@@ -1738,8 +1905,12 @@ UA_DataSetMessage_raw_calcSizeBinary(const UA_Variant *v, const UA_FieldMetaData
 size_t
 UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
                                  const UA_DataSetMessage_EncodingMetaData *emd,
-                                 UA_DataSetMessage *p,
+                                 const UA_DataSetMessage *p,
                                  size_t size) {
+    /* Remember the start of this DataSetMessage so padding is measured
+     * relative to the payload, even when size already includes outer headers.
+     */
+    const size_t start = size;
     UA_PubSubOffsetTable *ot = ctx->ot;
 
     size += 1; /* byte: DataSetMessage Type + Flags */
@@ -1796,12 +1967,13 @@ UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
     if(p->header.configVersionMinorVersionEnabled)
         size += 4; /* UA_UInt32_calcSizeBinary(&p->header.configVersionMinorVersion) */
 
-    /* Keyframe with no fields is a heartbeat */
-    if(p->header.dataSetMessageType == UA_DATASETMESSAGE_KEEPALIVE ||
-       (p->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME && p->fieldCount == 0))
-        return size;
-
+    /* Count the key-frame payload and record field offsets. Empty non-RawData
+     * frames still include the field count; keep-alive messages have no
+     * payload. */
     if(p->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME) {
+        if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA &&
+           (!emd || p->fieldCount > emd->fieldsSize))
+            return 0;
         if(p->header.fieldEncoding != UA_FIELDENCODING_RAWDATA)
             size += 2; /* p->data.keyFrameData.fieldCount */
 
@@ -1810,6 +1982,9 @@ UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
                 return 0;
             UA_PubSubOffset *offset = NULL;
             const UA_DataValue *v = &p->data.keyFrameFields[i];
+            const UA_FieldMetaData *fmd = NULL;
+            if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA)
+                fmd = getFieldMetaData(emd, i);
             if(ot) {
                 size_t pos = ot->offsetsSize;
                 if(!incrOffsetTable(ot))
@@ -1819,8 +1994,14 @@ UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
                 if(p->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
                     offset->offsetType = UA_PUBSUBOFFSETTYPE_DATASETFIELD_VARIANT;
                 } else if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA) {
-                    if(!v->value.type || !v->value.type->pointerFree)
-                        return 0; /* only integer types for now */
+                    if(!v->value.type)
+                        return 0;
+                    UA_Boolean fixedSizeString =
+                        fmd && fmd->maxStringLength > 0 &&
+                        (v->value.type->typeKind == UA_DATATYPEKIND_STRING ||
+                         v->value.type->typeKind == UA_DATATYPEKIND_BYTESTRING);
+                    if(!v->value.type->pointerFree && !fixedSizeString)
+                        return 0;
                     offset->offsetType = UA_PUBSUBOFFSETTYPE_DATASETFIELD_RAW;
                 } else if(p->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE) {
                     offset->offsetType = UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE;
@@ -1830,8 +2011,9 @@ UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
             if(p->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
                 size += UA_calcSizeBinary(&v->value, &UA_TYPES[UA_TYPES_VARIANT], NULL);
             } else if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA) {
-                const UA_FieldMetaData *fmd = getFieldMetaData(emd, i);
                 size = UA_DataSetMessage_raw_calcSizeBinary(&v->value, fmd, ot, size);
+                if(size == 0)
+                    return 0;
             } else if(p->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE) {
                 size += UA_calcSizeBinary(v, &UA_TYPES[UA_TYPES_DATAVALUE], NULL);
             } else {
@@ -1855,17 +2037,19 @@ UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
             else if(p->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE)
                 size += UA_calcSizeBinary(v, &UA_TYPES[UA_TYPES_DATAVALUE], NULL);
         }
-    } else {
+    } else if(p->header.dataSetMessageType != UA_DATASETMESSAGE_KEEPALIVE) {
         /* Unknown message type */
         return 0;
     }
 
-    /* Minimum message size configured.
-     * If the message is larger than the configuredSize, it shall be set to not valid. */
+    /* A configured size pads smaller messages. Oversized messages retain their
+     * actual size and are marked invalid by the encoder without mutating p. */
     if(emd && emd->configuredSize > 0) {
-        if(emd->configuredSize < size) 
-            p->header.dataSetMessageValid = false;
-        size = emd->configuredSize;
+        if(emd->configuredSize > size - start) {
+            if(emd->configuredSize > SIZE_MAX - start)
+                return 0;
+            size = start + emd->configuredSize;
+        }
     }
     
     return size;

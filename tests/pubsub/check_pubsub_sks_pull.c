@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include <open62541/client.h>
@@ -39,12 +40,12 @@ UA_String securityGroupId;
 UA_NodeId sgNodeId;
 UA_UInt32 maxKeyCount;
 UA_NodeId connection;
-UA_Boolean running;
+UA_atomic(uintptr_t) running;
 UA_ByteString allowedUsername;
 THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(sksServer, true);
     return 0;
 }
@@ -103,9 +104,19 @@ getUserExecutableOnObject_sks(UA_Server *server, UA_AccessControl *ac,
     return UA_ByteString_equal(username, &session->clientUserIdOfSession);
 }
 
+/* The stock AccessControl plugin grants every object-level method call. Use
+ * the same answer here to check what the SKS method does on its own. */
+static UA_Boolean
+getUserExecutableOnObject_allow(UA_Server *server, UA_AccessControl *ac,
+                                const UA_NodeId *sessionId, void *sessionContext,
+                                const UA_NodeId *methodId, void *methodContext,
+                                const UA_NodeId *objectId, void *objectContext) {
+    return true;
+}
+
 static void
 setup(void) {
-    running = true;
+    UA_atomic_store(&running, true);
 
     /* Load certificate and private key */
     UA_ByteString certificate;
@@ -148,7 +159,7 @@ setup(void) {
     /* Set the ApplicationUri used in the certificate */
     UA_String_clear(&config->applicationDescription.applicationUri);
     config->applicationDescription.applicationUri =
-        UA_STRING_ALLOC("urn:unconfigured:application");
+        UA_STRING_ALLOC("urn:open62541.unconfigured.application");
 
     UA_String basic256sha256 = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
     UA_AccessControl_default(config, true, &basic256sha256, 2, userNamePW);
@@ -182,7 +193,7 @@ setup(void) {
 static void
 teardown(void) {
     UA_String_clear(&securityGroupId);
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(sksServer);
     UA_Server_delete(sksServer);
@@ -275,9 +286,7 @@ START_TEST(getSecuritykeysBadSecurityModeInsufficient) {
     cc->securityMode = UA_MESSAGESECURITYMODE_SIGN;
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(client);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
     UA_CallResponse response = callGetSecurityKeys(client, securityGroupId, 1, 1);
     ck_assert(response.results != NULL);
@@ -295,9 +304,7 @@ START_TEST(getSecuritykeysBadNotFound) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_String badSecurityGroupId = UA_STRING("BadSecurityGroupId");
     UA_StatusCode expectedCode = UA_STATUSCODE_BADNOTFOUND;
     UA_CallResponse response = callGetSecurityKeys(sksClient, badSecurityGroupId, 1, 1);
@@ -316,9 +323,7 @@ START_TEST(getSecuritykeysBadUserAccessDenied) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user2", "password2");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_BADUSERACCESSDENIED;
     UA_UInt32 reqkeyCount = 1;
     UA_CallResponse response =
@@ -342,9 +347,7 @@ START_TEST(getSecuritykeysGoodAndValidOutput) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_GOOD;
     UA_UInt32 reqkeyCount = 1;
     UA_CallResponse response = callGetSecurityKeys(sksClient, securityGroupId, 1, reqkeyCount);
@@ -365,7 +368,7 @@ START_TEST(getSecuritykeysGoodAndValidOutput) {
     ck_assert(output[4].type == &UA_TYPES[UA_TYPES_DURATION] ||
               output[4].type == &UA_TYPES[UA_TYPES_DOUBLE]);
 
-    /* epected values */
+    /* expected values */
     UA_String *securityPolicyUri = (UA_String *)output[0].data;
     UA_String expectedUri = UA_STRING(policUri);
     ck_assert(UA_String_equal(securityPolicyUri, &expectedUri) == UA_TRUE);
@@ -393,9 +396,7 @@ START_TEST(requestCurrentKeyWithFutureKeys) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_GOOD;
     UA_UInt32 reqkeyCount = 1;
     UA_UInt32 reqStartingTokenId = 0;
@@ -435,9 +436,7 @@ START_TEST(requestCurrentKeyOnly) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_GOOD;
     UA_UInt32 reqkeyCount = 0;
     UA_UInt32 reqStartingTokenId = 0;
@@ -478,9 +477,7 @@ START_TEST(requestPastKey) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_GOOD;
     UA_UInt32 reqkeyCount = 0;
     UA_UInt32 reqStartingTokenId = 1;
@@ -517,9 +514,7 @@ START_TEST(requestUnknownStartingTokenId){
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_GOOD;
     UA_UInt32 reqkeyCount = UA_UINT32_MAX;
     UA_UInt32 reqStartingTokenId = UA_UINT32_MAX;
@@ -558,9 +553,7 @@ START_TEST(requestMaxFutureKeys) {
     encyrptedclientconnect(sksClient);
     /* Secure client connect */
     UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840", "user1", "password");
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Client_delete(sksClient);
-    }
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_StatusCode expectedCode = UA_STATUSCODE_GOOD;
     UA_UInt32 reqkeyCount = UA_UINT32_MAX;
     UA_UInt32 reqStartingTokenId = 0;
@@ -579,6 +572,9 @@ START_TEST(requestMaxFutureKeys) {
     UA_UInt32 firstTokenId = *(UA_UInt32 *)output[1].data;
     size_t retKeyCount = output[2].arrayLength;
     ck_assert(retKeyCount == sg->keyStorage->maxFutureKeyCount + 1 );
+    UA_Duration timeToNextKey = *(UA_Duration*)output[3].data;
+    ck_assert(timeToNextKey >= 0.0);
+    ck_assert(timeToNextKey <= sg->config.keyLifeTime);
 
     UA_ByteString *retKeys = (UA_ByteString *)output[2].data;
     UA_PubSubKeyListItem *iterator = sg->keyStorage->currentItem;
@@ -594,6 +590,58 @@ START_TEST(requestMaxFutureKeys) {
 }
 END_TEST
 
+START_TEST(SecurityGroupKeyMethodsUseSignedChannel) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    encyrptedclientconnect(client);
+    UA_Client_getConfig(client)->securityMode = UA_MESSAGESECURITYMODE_SIGN;
+    ck_assert_uint_eq(UA_Client_connectUsername(
+        client, "opc.tcp://localhost:4840", "user1", "password"), UA_STATUSCODE_GOOD);
+
+    UA_UInt32 methods[] = {UA_NS0ID_SECURITYGROUPTYPE_FORCEKEYROTATION,
+                           UA_NS0ID_SECURITYGROUPTYPE_INVALIDATEKEYS};
+    for(size_t i = 0; i < 2; i++) {
+        size_t outputSize = 0;
+        UA_Variant *output = NULL;
+        UA_StatusCode res = UA_Client_call(client, sgNodeId,
+            UA_NODEID_NUMERIC(0, methods[i]), 0, NULL, &outputSize, &output);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(outputSize, 0);
+        UA_Array_delete(output, outputSize, &UA_TYPES[UA_TYPES_VARIANT]);
+    }
+    cleanupSessionContext();
+    UA_Client_delete(client);
+} END_TEST
+/* A Session that was activated with the Anonymous UserIdentityToken carries no
+ * ClientUserId. The SecurityGroup cannot be matched against such a Session, so
+ * GetSecurityKeys must not return the keys - not even when the configured
+ * object-level check grants the call. */
+START_TEST(getSecuritykeysAnonymousSessionDenied) {
+    UA_ServerConfig *config = UA_Server_getConfig(sksServer);
+    UA_Boolean (*previousCheck)(UA_Server *, UA_AccessControl *, const UA_NodeId *,
+                                void *, const UA_NodeId *, void *, const UA_NodeId *,
+                                void *) = config->accessControl.getUserExecutableOnObject;
+    config->accessControl.getUserExecutableOnObject = getUserExecutableOnObject_allow;
+
+    UA_Client *sksClient = UA_Client_newForUnitTest();
+    encyrptedclientconnect(sksClient);
+    /* Connect without a user token, so the Session is activated anonymously */
+    UA_StatusCode retval = UA_Client_connect(sksClient, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CallResponse response = callGetSecurityKeys(sksClient, securityGroupId, 0, 0);
+    ck_assert(response.results != NULL);
+    ck_assert_msg(response.results->statusCode == UA_STATUSCODE_BADUSERACCESSDENIED,
+                  "Expected %s but error code : %s \n",
+                  UA_StatusCode_name(UA_STATUSCODE_BADUSERACCESSDENIED),
+                  UA_StatusCode_name(response.results->statusCode));
+    UA_CallResponse_clear(&response);
+    cleanupSessionContext();
+    UA_Client_delete(sksClient);
+
+    config->accessControl.getUserExecutableOnObject = previousCheck;
+}
+END_TEST
+
 int
 main(void) {
     int number_failed = 0;
@@ -602,12 +650,14 @@ main(void) {
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysBadSecurityModeInsufficient);
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysBadNotFound);
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysBadUserAccessDenied);
+    tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysAnonymousSessionDenied);
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysGoodAndValidOutput);
     tcase_add_test(tc_pubsub_sks_pull, requestCurrentKeyWithFutureKeys);
     tcase_add_test(tc_pubsub_sks_pull, requestCurrentKeyOnly);
     tcase_add_test(tc_pubsub_sks_pull, requestPastKey);
     tcase_add_test(tc_pubsub_sks_pull, requestUnknownStartingTokenId);
     tcase_add_test(tc_pubsub_sks_pull, requestMaxFutureKeys);
+    tcase_add_test(tc_pubsub_sks_pull, SecurityGroupKeyMethodsUseSignedChannel);
     Suite *s = suite_create("PubSub SKS Pull");
     suite_add_tcase(s, tc_pubsub_sks_pull);
 

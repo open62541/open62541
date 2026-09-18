@@ -170,6 +170,48 @@ START_TEST(addSecurityPolicy_eccNistP256) {
     assertPolicyUri(&config.securityPolicies[0],
                     "http://opcfoundation.org/UA/SecurityPolicy#ECC_nistP256");
 
+    /* Deprecated SecurityPolicies have level zero and get no secure Endpoints */
+    ck_assert_uint_eq(config.securityPolicies[0].securityLevel, 0);
+    retval = UA_ServerConfig_addAllSecureEndpoints(&config);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(config.endpointsSize, 0);
+
+    UA_ServerConfig_clear(&config);
+}
+END_TEST
+
+/* The deprecated ECC_curve25519 SecurityPolicy is not part of the default
+ * policy set, even with a matching Ed25519 certificate */
+START_TEST(addAllSecurityPolicies_skipsDeprecatedCurve25519) {
+    UA_StatusCode retval;
+    UA_ByteString certificate;
+    certificate.length = CERT_ED25519_DER_LENGTH;
+    certificate.data = CERT_ED25519_DER_DATA;
+    UA_ByteString privateKey;
+    privateKey.length = KEY_ED25519_DER_LENGTH;
+    privateKey.data = KEY_ED25519_DER_DATA;
+    UA_ServerConfig config;
+
+    memset(&config, 0, sizeof(config));
+    retval = UA_ServerConfig_setBasics(&config);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    retval = UA_ServerConfig_addAllSecurityPolicies(&config, &certificate, &privateKey);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_String curve25519 =
+        UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#ECC_curve25519");
+    for(size_t i = 0; i < config.securityPoliciesSize; ++i)
+        ck_assert(!UA_String_equal(&config.securityPolicies[i].policyUri, &curve25519));
+
+    /* Adding it explicitly still works, with level zero */
+    retval = UA_ServerConfig_addSecurityPolicyEccCurve25519(&config, &certificate,
+                                                            &privateKey);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    const UA_SecurityPolicy *sp =
+        &config.securityPolicies[config.securityPoliciesSize - 1];
+    ck_assert(UA_String_equal(&sp->policyUri, &curve25519));
+    ck_assert_uint_eq(sp->securityLevel, 0);
+
     UA_ServerConfig_clear(&config);
 }
 END_TEST
@@ -393,6 +435,39 @@ START_TEST(setDefaultWithSecurityPolicies_withTrustLists) {
 }
 END_TEST
 
+/* An empty trust list must still result in a real (trust-nothing) certificate
+ * verifier for both PKI groups, not a no-op that leaves whatever verifier was
+ * previously configured (the accept-all default) in place. */
+START_TEST(setDefaultWithSecurityPolicies_emptyTrustList_rejectsUntrustedCert) {
+    UA_StatusCode retval;
+    UA_ByteString certificate = rsaCertificate();
+    UA_ByteString privateKey = rsaPrivateKey();
+    UA_ServerConfig config;
+
+    memset(&config, 0, sizeof(config));
+    retval = UA_ServerConfig_setDefaultWithSecurityPolicies(&config, 4840,
+                                                            &certificate, &privateKey,
+                                                            NULL, 0, NULL, 0,
+                                                            NULL, 0);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Some other certificate that is not part of the (empty) trust list. */
+    UA_ByteString otherCert;
+    otherCert.length = APPLICATION_CERT_DER_LENGTH;
+    otherCert.data = APPLICATION_CERT_DER_DATA;
+
+    ck_assert(config.secureChannelPKI.verifyCertificate != NULL);
+    retval = config.secureChannelPKI.verifyCertificate(&config.secureChannelPKI, &otherCert);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+
+    ck_assert(config.sessionPKI.verifyCertificate != NULL);
+    retval = config.sessionPKI.verifyCertificate(&config.sessionPKI, &otherCert);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+
+    UA_ServerConfig_clear(&config);
+}
+END_TEST
+
 START_TEST(setDefaultWithSecurityPolicies_passwordCallback_success) {
     UA_StatusCode retval;
     UA_ServerConfig config;
@@ -480,6 +555,7 @@ testSuite_server_config_default(void) {
     tcase_add_test(testCase, addSecurityPolicies_individual);
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL)
     tcase_add_test(testCase, addSecurityPolicy_eccNistP256);
+    tcase_add_test(testCase, addAllSecurityPolicies_skipsDeprecatedCurve25519);
 #endif
     tcase_add_test(testCase, addEndpoint_unknownPolicy_returnsBadInvalidArgument);
     tcase_add_test(testCase, setMinimalCustomBuffer_addsOnlyNone);
@@ -489,6 +565,7 @@ testSuite_server_config_default(void) {
     tcase_add_test(testCase, setLogger_syncsCachedPointers);
     tcase_add_test(testCase, setDefaultWithSecureSecurityPolicies_withTrustLists);
     tcase_add_test(testCase, setDefaultWithSecurityPolicies_withTrustLists);
+    tcase_add_test(testCase, setDefaultWithSecurityPolicies_emptyTrustList_rejectsUntrustedCert);
     tcase_add_test(testCase, setDefaultWithSecurityPolicies_passwordCallback_success);
     tcase_add_test(testCase, setDefaultWithSecurityPolicies_passwordCallback_failure);
     tcase_add_test(testCase, setDefaultWithSecurityPolicies_passwordCallback_wrongPassword);

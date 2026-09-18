@@ -17,6 +17,7 @@
 #include <open62541/client_highlevel.h>
 #include <open62541/client_subscriptions.h>
 #include <open62541/plugin/log_stdout.h>
+#include "../common/interop_tls.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,15 +79,8 @@ configureClient(UA_ClientConfig *config, const UA_ByteString *clientCertificate,
         UA_STRING_ALLOC("urn:open62541.client.application");
     if(config->clientDescription.applicationUri.length == 0)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    res = UA_ByteString_copy(serverCertificate, &config->httpCaCertificate);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    res = UA_ByteString_copy(clientCertificate,
-                             &config->httpClientCertificate);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    res = UA_ByteString_copy(clientPrivateKey,
-                             &config->httpClientPrivateKey);
+    res = interopConfigureTls(config->eventLoop, true, clientCertificate,
+                               clientPrivateKey, serverCertificate);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Transport-profile matching keeps endpoint selection on HTTPS even when
@@ -134,9 +128,12 @@ runSubscription(UA_Client *client, const char *identityLabel) {
     UA_MonitoredItemCreateResult_clear(&itemResult);
 
     /* CurrentTime changes once per second. Three notifications require the
-     * client to replenish its long-running Publish requests after responses. */
+     * client to replenish its long-running Publish requests after responses.
+     * An event-loop iteration can return immediately when there is pending work,
+     * so bound the wait by elapsed time instead of an iteration count. */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < 150 && result.notifications < 3; i++) {
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 15 * UA_DATETIME_SEC;
+    while(result.notifications < 3 && UA_DateTime_nowMonotonic() < deadline) {
         res = UA_Client_run_iterate(client, 100);
         if(res != UA_STATUSCODE_GOOD)
             break;

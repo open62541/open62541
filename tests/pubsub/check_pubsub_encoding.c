@@ -13,6 +13,83 @@
 #include "check.h"
 #include <stdlib.h>
 
+static void
+checkEmptyHeartbeat(UA_FieldEncoding encoding, unsigned int testCase) {
+    UA_Boolean paddedKeepAlive = (testCase & 4) != 0;
+    UA_DataSetMessageType messageType = paddedKeepAlive ?
+        UA_DATASETMESSAGE_KEEPALIVE : UA_DATASETMESSAGE_DATAKEYFRAME;
+    UA_DataSetMessage messages[2];
+    memset(messages, 0, sizeof(messages));
+    for(size_t i = 0; i < 2; i++) {
+        messages[i].header.dataSetMessageValid = true;
+        messages[i].header.fieldEncoding = encoding;
+        messages[i].header.dataSetMessageType = messageType;
+    }
+
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    m.version = 1;
+    m.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    m.payloadHeaderEnabled = (testCase & 1) != 0;
+    m.messageCount = m.payloadHeaderEnabled ? 2 : 1;
+    m.dataSetWriterIds[0] = 1;
+    m.dataSetWriterIds[1] = 2;
+    m.payload.dataSetMessages = messages;
+
+    /* Each heartbeat contains a flags byte and a two-byte zero FieldCount.
+     * Two messages additionally need the payload header and DSM sizes. */
+    size_t expectedSize = m.payloadHeaderEnabled ? 16 : 4;
+    UA_DataSetMessage_EncodingMetaData metadata[2] = {{0}, {0}};
+    for(size_t i = 0; i < 2; i++) {
+        metadata[i].dataSetWriterId = m.dataSetWriterIds[i];
+        metadata[i].configuredSize = 16;
+    }
+    UA_NetworkMessage_EncodingOptions options = {m.messageCount, metadata};
+    const UA_NetworkMessage_EncodingOptions *eo = paddedKeepAlive ? &options : NULL;
+    /* Master also supports ConfiguredSize padding for keep-alives. The
+     * payload-free size calculation must still account for this padding. */
+    if(paddedKeepAlive)
+        expectedSize = m.payloadHeaderEnabled ? 42 : 17;
+    size_t calculatedSize = UA_NetworkMessage_calcSizeBinary(&m, eo);
+    ck_assert_uint_eq(calculatedSize, expectedSize);
+
+    UA_ByteString buffer = UA_BYTESTRING_NULL;
+    if(testCase & 2) {
+        UA_StatusCode res = UA_ByteString_allocBuffer(&buffer, calculatedSize);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+    UA_StatusCode res = UA_NetworkMessage_encodeBinary(&m, &buffer, eo);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(buffer.length, calculatedSize);
+
+    UA_NetworkMessage decoded;
+    res = UA_NetworkMessage_decodeBinary(&buffer, &decoded, eo, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(decoded.messageCount, m.messageCount);
+    for(size_t i = 0; i < decoded.messageCount; i++) {
+        const UA_DataSetMessage *dsm = &decoded.payload.dataSetMessages[i];
+        ck_assert(dsm->header.dataSetMessageValid);
+        ck_assert_int_eq(dsm->header.dataSetMessageType, messageType);
+        ck_assert_int_eq(dsm->header.fieldEncoding, encoding);
+        ck_assert_uint_eq(dsm->fieldCount, 0);
+        ck_assert_ptr_eq(dsm->data.keyFrameFields, NULL);
+        if(m.payloadHeaderEnabled)
+            ck_assert_uint_eq(decoded.dataSetWriterIds[i], m.dataSetWriterIds[i]);
+    }
+    UA_NetworkMessage_clear(&decoded);
+    UA_ByteString_clear(&buffer);
+}
+
+START_TEST(UA_PubSub_EnDecode_EmptyVariantHeartbeat) {
+    checkEmptyHeartbeat(UA_FIELDENCODING_VARIANT, (unsigned int)_i);
+}
+END_TEST
+
+START_TEST(UA_PubSub_EnDecode_EmptyDataValueHeartbeat) {
+    checkEmptyHeartbeat(UA_FIELDENCODING_DATAVALUE, (unsigned int)_i);
+}
+END_TEST
+
 START_TEST(UA_PubSub_EnDecode_ShallWorkOn1DS1ValueVariantKeyFrame) {
     UA_NetworkMessage m;
     memset(&m, 0, sizeof(UA_NetworkMessage));
@@ -72,6 +149,81 @@ START_TEST(UA_PubSub_EnDecode_ShallWorkOn1DS1ValueVariantKeyFrame) {
     UA_NetworkMessage_clear(&m2);
     UA_ByteString_clear(&buffer);
     UA_Array_delete(dmkf.data.keyFrameFields, dmkf.fieldCount, &UA_TYPES[UA_TYPES_DATAVALUE]);
+}
+END_TEST
+
+START_TEST(UA_PubSub_Decode_KeyFrameFieldCountMustFitBuffer) {
+    UA_Byte data[] = {0x01, 0xff, 0xff};
+    UA_ByteString buffer = {sizeof(data), data};
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    PubSubDecodeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ctx.pos = buffer.data;
+    ctx.ctx.end = buffer.data + buffer.length;
+    UA_StatusCode res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_ptr_eq(dsm.data.keyFrameFields, NULL);
+    UA_DataSetMessage_clear(&dsm);
+}
+END_TEST
+
+START_TEST(UA_PubSub_Decode_DeltaFrameFieldCountMustFitBuffer) {
+    UA_Byte data[] = {0x81, 0x01, 0xff, 0xff};
+    UA_ByteString buffer = {sizeof(data), data};
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    PubSubDecodeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ctx.pos = buffer.data;
+    ctx.ctx.end = buffer.data + buffer.length;
+    UA_StatusCode res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_ptr_eq(dsm.data.deltaFrameFields, NULL);
+    UA_DataSetMessage_clear(&dsm);
+}
+END_TEST
+
+START_TEST(UA_PubSub_Decode_RawDataSizeMustFitBuffer) {
+    UA_FieldMetaData field;
+    UA_FieldMetaData_init(&field);
+    field.dataType = UA_TYPES[UA_TYPES_BYTE].typeId;
+    field.builtInType = UA_NS0ID_BYTE;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    UA_DataSetMessage_EncodingMetaData em;
+    memset(&em, 0, sizeof(em));
+    em.fieldsSize = 1;
+    em.fields = &field;
+
+    UA_Byte data[] = {0x03, 0xaa};
+    PubSubDecodeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ctx.pos = data;
+    ctx.ctx.end = data + sizeof(data);
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    UA_StatusCode res = UA_DataSetMessage_decodeBinary(&ctx, &em, &dsm, 1);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_ptr_eq(ctx.ctx.end, data + sizeof(data));
+    UA_DataSetMessage_clear(&dsm);
+
+    memset(&dsm, 0, sizeof(dsm));
+    ctx.ctx.pos = data;
+    res = UA_DataSetMessage_decodeBinary(&ctx, &em, &dsm, sizeof(data) + 1);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_DataSetMessage_clear(&dsm);
+
+    /* A sized DSM and a single DSM with implicit size both use metadata. */
+    for(size_t size = 0; size <= sizeof(data); size += sizeof(data)) {
+        memset(&dsm, 0, sizeof(dsm));
+        ctx.ctx.pos = data;
+        res = UA_DataSetMessage_decodeBinary(&ctx, &em, &dsm, size);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_ptr_eq(ctx.ctx.pos, data + sizeof(data));
+        ck_assert_uint_eq(dsm.fieldCount, 1);
+        ck_assert_uint_eq(*(UA_Byte*)dsm.data.keyFrameFields[0].value.data, 0xaa);
+        UA_DataSetMessage_clear(&dsm);
+    }
 }
 END_TEST
 
@@ -499,6 +651,117 @@ START_TEST(UA_PubSub_Decode_WithBufferTooSmallShallReturnError) {
     UA_Array_delete(dmkf.data.keyFrameFields, dmkf.fieldCount, &UA_TYPES[UA_TYPES_DATAVALUE]);
 }
 END_TEST
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+
+static size_t fieldCountMaxAlloc = 0;
+
+static void *
+fieldCountTrackingMalloc(size_t size) {
+    if(size > fieldCountMaxAlloc)
+        fieldCountMaxAlloc = size;
+    return malloc(size);
+}
+
+static void *
+fieldCountTrackingCalloc(size_t nelem, size_t elsize) {
+    size_t sz = nelem * elsize;
+    if(sz > fieldCountMaxAlloc)
+        fieldCountMaxAlloc = sz;
+    return calloc(nelem, elsize);
+}
+
+static void *
+fieldCountTrackingRealloc(void *ptr, size_t size) {
+    if(size > fieldCountMaxAlloc)
+        fieldCountMaxAlloc = size;
+    return realloc(ptr, size);
+}
+
+static void
+fieldCountTrackingFree(void *ptr) {
+    free(ptr);
+}
+
+START_TEST(UA_PubSub_Decode_KeyFrameFieldCountExceedsRemainingReturnsBadDecodingError) {
+    /* version=1, no flags -> single DataSetMessage. DSM header valid=1,
+     * fieldEncoding=VARIANT, type=DataKeyFrame (default). fieldCount is set
+     * to 0xFFFF although no bytes remain for even a single field. A correct
+     * decoder must reject this before allocating field storage sized from
+     * the unchecked wire value; the status code alone does not catch this,
+     * since the oversized allocation also ends up failing once the
+     * (nonexistent) field data is decoded. The allocation size is observed
+     * through the UA_ENABLE_MALLOC_SINGLETON hooks. */
+    UA_Byte raw[] = {
+        0x01,             /* NetworkMessage header */
+        0x01,             /* DataSetMessage header */
+        0xFF, 0xFF        /* fieldCount = 65535 */
+    };
+    UA_ByteString buf = { sizeof(raw), raw };
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    size_t offset = 0;
+
+    void *(*origMalloc)(size_t) = UA_mallocSingleton;
+    void *(*origCalloc)(size_t, size_t) = UA_callocSingleton;
+    void *(*origRealloc)(void *, size_t) = UA_reallocSingleton;
+    void (*origFree)(void *) = UA_freeSingleton;
+
+    fieldCountMaxAlloc = 0;
+    UA_mallocSingleton = fieldCountTrackingMalloc;
+    UA_callocSingleton = fieldCountTrackingCalloc;
+    UA_reallocSingleton = fieldCountTrackingRealloc;
+    UA_freeSingleton = fieldCountTrackingFree;
+
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buf, &m, NULL, NULL);
+
+    UA_mallocSingleton = origMalloc;
+    UA_callocSingleton = origCalloc;
+    UA_reallocSingleton = origRealloc;
+    UA_freeSingleton = origFree;
+
+    ck_assert_int_eq(rv, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_uint_lt(fieldCountMaxAlloc, 1024 * 1024);
+    UA_NetworkMessage_clear(&m);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_DeltaFrameFieldCountExceedsRemainingReturnsBadDecodingError) {
+    /* Same as above, but DataSetMessageType=DataDeltaFrame via the Flags2 byte. */
+    UA_Byte raw[] = {
+        0x01,             /* NetworkMessage header */
+        0x81,             /* DataSetMessage header: valid=1, Flags2 enabled */
+        0x01,             /* Flags2: dataSetMessageType = DataDeltaFrame */
+        0xFF, 0xFF        /* fieldCount = 65535 */
+    };
+    UA_ByteString buf = { sizeof(raw), raw };
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    size_t offset = 0;
+
+    void *(*origMalloc)(size_t) = UA_mallocSingleton;
+    void *(*origCalloc)(size_t, size_t) = UA_callocSingleton;
+    void *(*origRealloc)(void *, size_t) = UA_reallocSingleton;
+    void (*origFree)(void *) = UA_freeSingleton;
+
+    fieldCountMaxAlloc = 0;
+    UA_mallocSingleton = fieldCountTrackingMalloc;
+    UA_callocSingleton = fieldCountTrackingCalloc;
+    UA_reallocSingleton = fieldCountTrackingRealloc;
+    UA_freeSingleton = fieldCountTrackingFree;
+
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buf, &m, NULL, NULL);
+
+    UA_mallocSingleton = origMalloc;
+    UA_callocSingleton = origCalloc;
+    UA_reallocSingleton = origRealloc;
+    UA_freeSingleton = origFree;
+
+    ck_assert_int_eq(rv, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_uint_lt(fieldCountMaxAlloc, 1024 * 1024);
+    UA_NetworkMessage_clear(&m);
+} END_TEST
+
+#endif /* UA_ENABLE_MALLOC_SINGLETON */
 
 START_TEST(UA_PubSub_EnDecode_ShallWorkOn1DS2ValuesVariantDeltaFrame) {
     UA_NetworkMessage m;
@@ -1473,6 +1736,35 @@ START_TEST(UA_PubSub_Decode_MultiDsmZeroSizeReturnsBadDecodingError) {
     UA_NetworkMessage_clear(&m);
 } END_TEST
 
+START_TEST(UA_PubSub_Decode_InvalidDsmSizeStaysWithinBuffer) {
+    /* An invalid DSM may be skipped when its declared size is known. The
+     * declared size is attacker-controlled and must neither advance past the
+     * receive buffer nor rewind into the already-decoded header. */
+    UA_Byte raw[] = {0x00}; /* invalid Variant KeyFrame */
+    PubSubDecodeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ctx.pos = raw;
+    ctx.ctx.end = raw + sizeof(raw);
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    UA_StatusCode res =
+        UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 10);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert((uintptr_t)ctx.ctx.pos <= (uintptr_t)ctx.ctx.end);
+    UA_DataSetMessage_clear(&dsm);
+
+    UA_Byte rawWithPayload[] = {0x00, 0x00, 0x00};
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ctx.pos = rawWithPayload;
+    ctx.ctx.end = rawWithPayload + sizeof(rawWithPayload);
+    memset(&dsm, 0, sizeof(dsm));
+    res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 1);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert((uintptr_t)ctx.ctx.pos >= (uintptr_t)rawWithPayload);
+    UA_DataSetMessage_clear(&dsm);
+} END_TEST
+
 START_TEST(UA_PubSub_Decode_InvalidPublisherIdTypeReturnsBadInternalError) {
     /* Header with publisherIdEnabled + extended flags 1.
      * ExtendedFlags1 low bits carry idType. Use invalid idType=5. */
@@ -1597,7 +1889,7 @@ START_TEST(UA_PubSub_EnDecode_SecurityHeaderAndFooter) {
     m.version = 1;
     m.networkMessageType = UA_NETWORKMESSAGE_DATASET;
     m.securityEnabled = true;
-    m.securityHeader.networkMessageSigned = false;
+    m.securityHeader.networkMessageSigned = true;
     m.securityHeader.networkMessageEncrypted = false;
     m.securityHeader.securityFooterEnabled = true;
     m.securityHeader.forceKeyReset = true;
@@ -1635,6 +1927,98 @@ START_TEST(UA_PubSub_EnDecode_SecurityHeaderAndFooter) {
     UA_NetworkMessage_clear(&m2);
     UA_ByteString_clear(&buffer);
     clearKeyFrame(&dmkf);
+} END_TEST
+
+static void
+assertSecurityHeaderRejected(UA_Byte securityFlags, UA_Byte nonceLength) {
+    UA_Byte raw[10 + UA_NETWORKMESSAGE_MAX_NONCE_LENGTH] = {
+        0x81, /* version=1, ExtendedFlags1 */
+        0x10, /* Security enabled */
+        securityFlags,
+        0x01, 0x00, 0x00, 0x00, /* SecurityTokenId */
+        nonceLength
+    };
+    /* Supply a footer-size field as well. Cases without the footer flag leave
+     * these trailing bytes untouched by header decoding. */
+    raw[8 + nonceLength] = 1;
+    raw[9 + nonceLength] = 0;
+    UA_ByteString buffer = {10 + nonceLength, raw};
+    UA_NetworkMessage message;
+    memset(&message, 0, sizeof(message));
+    size_t payloadOffset = 0;
+    UA_StatusCode res = UA_NetworkMessage_decodeBinaryHeaders(
+        &buffer, &message, NULL, NULL, &payloadOffset);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    UA_NetworkMessage_clear(&message);
+}
+
+START_TEST(UA_PubSub_Decode_RejectsInvalidSecurityFlags) {
+    assertSecurityHeaderRejected(0x10, 0); /* reserved flag */
+    assertSecurityHeaderRejected(0x02, 1); /* encrypt without sign */
+    assertSecurityHeaderRejected(0x03, 0); /* encrypt without nonce */
+    assertSecurityHeaderRejected(0x04, 0); /* unauthenticated footer */
+    assertSecurityHeaderRejected(0x08, 0); /* unauthenticated key reset */
+} END_TEST
+
+START_TEST(UA_PubSub_Encode_RejectsInconsistentSecurityFooter) {
+    UA_NetworkMessage message;
+    memset(&message, 0, sizeof(message));
+    message.version = 1;
+    message.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    message.securityEnabled = true;
+    message.securityHeader.networkMessageSigned = true;
+    message.securityHeader.securityFooterEnabled = true;
+    message.securityHeader.securityFooterSize = 4;
+
+    UA_DataSetMessage dataSetMessage;
+    fillKeyFrame(&dataSetMessage, 1);
+    message.payload.dataSetMessages = &dataSetMessage;
+    message.messageCount = 1;
+
+    UA_ByteString buffer = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_NetworkMessage_encodeBinary(&message, &buffer, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADENCODINGERROR);
+    UA_ByteString_clear(&buffer);
+    clearKeyFrame(&dataSetMessage);
+} END_TEST
+
+START_TEST(UA_PubSub_Encode_RejectsMissingRawFieldMetadata) {
+    UA_NetworkMessage message;
+    memset(&message, 0, sizeof(message));
+    message.version = 1;
+    message.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.fieldCount = 2;
+    dsm.data.keyFrameFields = (UA_DataValue*)
+        UA_calloc(dsm.fieldCount, sizeof(UA_DataValue));
+    ck_assert_ptr_ne(dsm.data.keyFrameFields, NULL);
+    UA_UInt32 values[2] = {1, 2};
+    for(size_t i = 0; i < dsm.fieldCount; i++) {
+        UA_Variant_setScalar(&dsm.data.keyFrameFields[i].value, &values[i],
+                             &UA_TYPES[UA_TYPES_UINT32]);
+        dsm.data.keyFrameFields[i].hasValue = true;
+    }
+    message.payload.dataSetMessages = &dsm;
+    message.messageCount = 1;
+
+    UA_FieldMetaData field;
+    UA_FieldMetaData_init(&field);
+    field.builtInType = UA_NS0ID_UINT32;
+    field.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    UA_DataSetMessage_EncodingMetaData metadata = {0, 1, &field, 0};
+    UA_NetworkMessage_EncodingOptions options = {1, &metadata};
+
+    UA_ByteString buffer = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&message, &buffer, &options),
+                      UA_STATUSCODE_BADENCODINGERROR);
+    UA_ByteString_clear(&buffer);
+    UA_free(dsm.data.keyFrameFields);
 } END_TEST
 
 START_TEST(UA_PubSub_EnDecode_DataSetClassIdRoundtrip) {
@@ -1687,14 +2071,388 @@ START_TEST(UA_PubSub_EnDecode_DiscoveryRequestType) {
     UA_ByteString_clear(&buffer);
 } END_TEST
 
+START_TEST(UA_PubSub_EnDecode_RawFixedSizeStrings) {
+    UA_FieldMetaData fields[4];
+    memset(fields, 0, sizeof(fields));
+    for(size_t i = 0; i < 4; i++)
+        fields[i].valueRank = UA_VALUERANK_SCALAR;
+
+    fields[0].dataType = UA_TYPES[UA_TYPES_STRING].typeId;
+    fields[0].builtInType = UA_NS0ID_STRING;
+    fields[0].maxStringLength = 8;
+    fields[1].dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    fields[1].builtInType = UA_NS0ID_UINT32;
+    fields[2].dataType = UA_TYPES[UA_TYPES_BYTESTRING].typeId;
+    fields[2].builtInType = UA_NS0ID_BYTESTRING;
+    fields[2].maxStringLength = 6;
+    fields[3].dataType = UA_TYPES[UA_TYPES_UINT16].typeId;
+    fields[3].builtInType = UA_NS0ID_UINT16;
+
+    UA_DataSetMessage_EncodingMetaData emd;
+    memset(&emd, 0, sizeof(emd));
+    emd.fields = fields;
+    emd.fieldsSize = 4;
+
+    UA_NetworkMessage_EncodingOptions eo;
+    memset(&eo, 0, sizeof(eo));
+    eo.metaData = &emd;
+    eo.metaDataSize = 1;
+
+    UA_String stringValue = UA_STRING("abc");
+    UA_UInt32 uint32Value = 0x12345678;
+    UA_ByteString byteStringValue = UA_BYTESTRING("xy");
+    UA_UInt16 uint16Value = 0x4321;
+
+    UA_DataValue values[4];
+    memset(values, 0, sizeof(values));
+    UA_Variant_setScalar(&values[0].value, &stringValue,
+                         &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&values[1].value, &uint32Value,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&values[2].value, &byteStringValue,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&values[3].value, &uint16Value,
+                         &UA_TYPES[UA_TYPES_UINT16]);
+    for(size_t i = 0; i < 4; i++)
+        values[i].hasValue = true;
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.fieldCount = 4;
+    dsm.data.keyFrameFields = values;
+
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.version = 1;
+    nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &dsm;
+
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    size_t encodedSize = UA_NetworkMessage_calcSizeBinary(&nm, &eo);
+    ck_assert_uint_gt(encodedSize, 0);
+    UA_StatusCode rv = UA_NetworkMessage_encodeBinary(&nm, &encoded, &eo);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(encoded.length, encodedSize);
+
+    /* A caller-provided buffer must also be checked before writing padding. */
+    UA_ByteString shortBuffer = UA_BYTESTRING_NULL;
+    size_t firstStringDataEnd = 1 + 1 + 4 + stringValue.length;
+    rv = UA_ByteString_allocBuffer(&shortBuffer, firstStringDataEnd);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    rv = UA_NetworkMessage_encodeBinary(&nm, &shortBuffer, &eo);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    UA_ByteString_clear(&shortBuffer);
+
+    /* The decoder must reject a fixed-size field with missing padding. */
+    UA_ByteString truncated = {firstStringDataEnd, encoded.data};
+    UA_NetworkMessage truncatedDecoded;
+    memset(&truncatedDecoded, 0, sizeof(truncatedDecoded));
+    rv = UA_NetworkMessage_decodeBinary(&truncated, &truncatedDecoded, &eo, NULL);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADDECODINGERROR);
+    UA_NetworkMessage_clear(&truncatedDecoded);
+
+    UA_NetworkMessage decoded;
+    memset(&decoded, 0, sizeof(decoded));
+    rv = UA_NetworkMessage_decodeBinary(&encoded, &decoded, &eo, NULL);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(decoded.messageCount, 1);
+    UA_DataSetMessage *decodedDsm = &decoded.payload.dataSetMessages[0];
+    ck_assert_uint_eq(decodedDsm->fieldCount, 4);
+
+    UA_String *decodedString =
+        (UA_String *)decodedDsm->data.keyFrameFields[0].value.data;
+    ck_assert(UA_String_equal(decodedString, &stringValue));
+    ck_assert_uint_eq(*(UA_UInt32 *)decodedDsm->data.keyFrameFields[1].value.data,
+                      uint32Value);
+    UA_ByteString *decodedByteString =
+        (UA_ByteString *)decodedDsm->data.keyFrameFields[2].value.data;
+    ck_assert(UA_ByteString_equal(decodedByteString, &byteStringValue));
+    ck_assert_uint_eq(*(UA_UInt16 *)decodedDsm->data.keyFrameFields[3].value.data,
+                      uint16Value);
+
+    UA_NetworkMessage_clear(&decoded);
+    UA_ByteString_clear(&encoded);
+} END_TEST
+
+START_TEST(UA_PubSub_Encode_RawFixedSizeStringTooLong) {
+    UA_FieldMetaData field;
+    memset(&field, 0, sizeof(field));
+    field.dataType = UA_TYPES[UA_TYPES_STRING].typeId;
+    field.builtInType = UA_NS0ID_STRING;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    field.maxStringLength = 3;
+
+    UA_DataSetMessage_EncodingMetaData emd;
+    memset(&emd, 0, sizeof(emd));
+    emd.fields = &field;
+    emd.fieldsSize = 1;
+    UA_NetworkMessage_EncodingOptions eo;
+    memset(&eo, 0, sizeof(eo));
+    eo.metaData = &emd;
+    eo.metaDataSize = 1;
+
+    UA_String value = UA_STRING("toolong");
+    UA_DataValue dataValue;
+    memset(&dataValue, 0, sizeof(dataValue));
+    UA_Variant_setScalar(&dataValue.value, &value, &UA_TYPES[UA_TYPES_STRING]);
+    dataValue.hasValue = true;
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.fieldCount = 1;
+    dsm.data.keyFrameFields = &dataValue;
+
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.version = 1;
+    nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &dsm;
+
+    ck_assert_uint_eq(UA_NetworkMessage_calcSizeBinary(&nm, &eo), 0);
+
+    UA_ByteString buffer = UA_BYTESTRING_NULL;
+    UA_StatusCode rv = UA_ByteString_allocBuffer(&buffer, 64);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    rv = UA_NetworkMessage_encodeBinary(&nm, &buffer, &eo);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    UA_ByteString_clear(&buffer);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_PromotedFieldTruncatedVariant) {
+    /* ExtendedFlags2 announces PromotedFields. The Int32 Variant that follows
+     * needs four bytes of data and only two are left before the end of the
+     * receive buffer, so it fails after allocating its scalar. Nothing is
+     * asserted about the allocation itself, the leak shows up under Valgrind
+     * and AddressSanitizer. */
+    UA_Byte data[] = {0x81, 0x80, 0x02, 0x01, 0x00, 0x06, 0x2a, 0x00};
+    UA_ByteString buffer;
+    buffer.data = data;
+    buffer.length = sizeof(data);
+
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(UA_NetworkMessage));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    ck_assert_uint_ne(rv, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_PromotedFieldsExceedDeclaredSize) {
+    /* ExtendedFlags2 announces PromotedFields of one byte, the Variant that
+     * follows is an Int32 and takes five. */
+    UA_Byte data[] = {0x81, 0x80, 0x02, 0x01, 0x00,
+                      0x06, 0x2a, 0x00, 0x00, 0x00,
+                      0x01, 0x00, 0x00};
+    UA_ByteString buffer;
+    buffer.data = data;
+    buffer.length = sizeof(data);
+
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(UA_NetworkMessage));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADDECODINGERROR);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_DataSetMessageStartsAtDeclaredOffset) {
+    /* The first DataSetMessage declares 5 bytes but fills only 3. The second
+     * one begins at the declared offset, where the flags are 0x00 and mark it
+     * as not valid. Reading on from where the first one ended would find a
+     * valid one instead. */
+    UA_Byte data[] = {0x41, 0x02, 0x01, 0x00, 0x02, 0x00,
+                      0x05, 0x00, 0x03, 0x00,
+                      0x01, 0x00, 0x00, 0x01, 0x00,
+                      0x00, 0x00, 0x00};
+    UA_ByteString buffer;
+    buffer.data = data;
+    buffer.length = sizeof(data);
+
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(UA_NetworkMessage));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(m.messageCount, 2);
+    ck_assert(m.payload.dataSetMessages[0].header.dataSetMessageValid);
+    ck_assert(!m.payload.dataSetMessages[1].header.dataSetMessageValid);
+    UA_NetworkMessage_clear(&m);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_PromotedFieldsTruncatedAfterString) {
+    /* A complete String followed by an Int32 that crosses the declared end.
+     * Clearing the failed message must also release the String. */
+    UA_Byte data[] = {0x81, 0x80, 0x02, 0x07, 0x00,
+                      0x0c, 0x01, 0x00, 0x00, 0x00, 'a',
+                      0x06, 0x2a, 0x00, 0x00, 0x00,
+                      0x01, 0x00, 0x00};
+    UA_ByteString buffer = {sizeof(data), data};
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    UA_NetworkMessage_clear(&m);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADDECODINGERROR);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_DataSetMessageSizeMustFit) {
+    /* Oversized first/last DSM, truncated first DSM, zero and maximal size. */
+    const UA_Byte sizes[][4] = {{10, 0, 3, 0}, {3, 0, 4, 0},
+                                 {2, 0, 4, 0}, {0, 0, 3, 0},
+                                 {3, 0, 0xff, 0xff}};
+    UA_Byte data[] = {0x41, 0x02, 0x01, 0x00, 0x02, 0x00,
+                      0x03, 0x00, 0x03, 0x00,
+                      0x01, 0x00, 0x00, 0x01, 0x00, 0x00};
+    memcpy(&data[6], sizes[_i], 4);
+    UA_ByteString buffer = {sizeof(data), data};
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    UA_NetworkMessage_clear(&m);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADDECODINGERROR);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_DeclaredSizesPreserveSecurityFooter) {
+    /* Single DSMs have no Sizes array. Multiple DSMs include padding before
+     * the footer, which must be read after the declared payload spans. */
+    UA_Byte single[] = {0x81, 0x10, 0x05, 0, 0, 0, 0, 0, 0x02, 0,
+                        0x01, 0, 0, 0xaa, 0xbb};
+    UA_Byte multiple[] = {0xc1, 0x10, 0x02, 0x01, 0, 0x02, 0,
+                          0x05, 0, 0, 0, 0, 0, 0x02, 0,
+                          0x04, 0, 0x04, 0,
+                          0x01, 0, 0, 0xcc, 0x01, 0, 0, 0xdd,
+                          0xaa, 0xbb};
+    UA_ByteString buffer = {_i ? sizeof(multiple) : sizeof(single),
+                            _i ? multiple : single};
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(m.securityFooter.length, 2);
+    ck_assert_uint_eq(m.securityFooter.data[0], 0xaa);
+    ck_assert_uint_eq(m.securityFooter.data[1], 0xbb);
+    UA_NetworkMessage_clear(&m);
+} END_TEST
+
+START_TEST(UA_PubSub_Decode_FailingDataSetMessageIsNotIgnored) {
+    /* The first DSM is an Event message, which cannot be decoded. The valid
+     * second DSM must not hide the error. */
+    UA_Byte data[] = {0x41, 0x02, 0x01, 0x00, 0x02, 0x00,
+                      0x02, 0x00, 0x03, 0x00,
+                      0x81, 0x02, 0x01, 0x00, 0x00};
+    UA_ByteString buffer = {sizeof(data), data};
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(m));
+    UA_StatusCode rv = UA_NetworkMessage_decodeBinary(&buffer, &m, NULL, NULL);
+    UA_NetworkMessage_clear(&m);
+    ck_assert_uint_ne(rv, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(UA_PubSub_EnDecode_RawArrays) {
+    UA_UInt32 dims[2] = {2, 3};
+    size_t dimsSize = (_i % 2 == 0) ? 1 : 2;
+    size_t count = (_i % 2 == 0) ? 2 : 6;
+    UA_String strings[6] = {UA_STRING("one"), UA_STRING("two"), UA_STRING("three"),
+                            UA_STRING("four"), UA_STRING("five"), UA_STRING("six")};
+    const UA_DataType *type = &UA_TYPES[_i < 2 ? UA_TYPES_UINT32 : UA_TYPES_STRING];
+    UA_UInt32 data[6] = {11, 22, 33, 44, 55, 66};
+    UA_FieldMetaData field;
+    memset(&field, 0, sizeof(field));
+    field.dataType = type->typeId;
+    field.builtInType = (UA_Byte)(type->typeKind + 1);
+    field.maxStringLength = _i < 2 ? 0 : 8;
+    field.valueRank = (UA_Int32)dimsSize;
+    field.arrayDimensions = dims;
+    field.arrayDimensionsSize = dimsSize;
+    UA_DataSetMessage_EncodingMetaData emd;
+    memset(&emd, 0, sizeof(emd));
+    emd.fields = &field;
+    emd.fieldsSize = 1;
+    UA_NetworkMessage_EncodingOptions eo;
+    memset(&eo, 0, sizeof(eo));
+    eo.metaData = &emd;
+    eo.metaDataSize = 1;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    UA_Variant_setArray(&value.value, _i < 2 ? (void*)data : (void*)strings, count, type);
+    value.value.arrayDimensions = dims;
+    value.value.arrayDimensionsSize = dimsSize;
+    value.hasValue = true;
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.fieldCount = 1;
+    dsm.data.keyFrameFields = &value;
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.version = 1;
+    nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &dsm;
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    size_t expectedSize = UA_NetworkMessage_calcSizeBinary(&nm, &eo);
+    ck_assert_uint_gt(expectedSize, 0);
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &encoded, &eo),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(encoded.length, expectedSize);
+    UA_NetworkMessage decoded;
+    memset(&decoded, 0, sizeof(decoded));
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&encoded, &decoded, &eo, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant *result = &decoded.payload.dataSetMessages[0].data.keyFrameFields[0].value;
+    ck_assert_uint_eq(result->arrayLength, count);
+    ck_assert(!UA_Variant_isScalar(result));
+    ck_assert_uint_eq(result->arrayDimensionsSize, dimsSize);
+    ck_assert_mem_eq(result->arrayDimensions, dims, dimsSize * sizeof(UA_UInt32));
+    if(_i < 2) {
+        ck_assert_mem_eq(result->data, data, count * sizeof(UA_UInt32));
+    } else {
+        for(size_t i = 0; i < count; i++)
+            ck_assert(UA_String_equal(&((UA_String*)result->data)[i], &strings[i]));
+    }
+    /* The decoded shape must survive copying and re-encoding. */
+    UA_Variant copy;
+    ck_assert_uint_eq(UA_Variant_copy(result, &copy), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_equal(result, &copy));
+    UA_Variant_clear(&copy);
+    UA_ByteString reencoded = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&decoded, &reencoded, &eo),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_ByteString_equal(&encoded, &reencoded));
+    UA_ByteString_clear(&reencoded);
+    UA_NetworkMessage_clear(&decoded);
+
+    /* Reject truncated arrays, including partial String arrays that already
+     * own allocated members and must be cleaned up on the failure path. */
+    UA_ByteString truncated = {encoded.length - 1, encoded.data};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&truncated, &decoded, &eo, NULL),
+                      UA_STATUSCODE_BADDECODINGERROR);
+    UA_NetworkMessage_clear(&decoded);
+    UA_ByteString_clear(&encoded);
+} END_TEST
+
 int main(void) {
     TCase *tc_encode = tcase_create("encode");
+    tcase_add_loop_test(tc_encode, UA_PubSub_EnDecode_EmptyVariantHeartbeat, 0, 8);
+    tcase_add_loop_test(tc_encode, UA_PubSub_EnDecode_EmptyDataValueHeartbeat, 0, 8);
     tcase_add_test(tc_encode, UA_PubSub_Encode_WithBufferTooSmallShallReturnError);
 
     TCase *tc_decode = tcase_create("decode");
     tcase_add_test(tc_decode, UA_PubSub_Decode_WithBufferTooSmallShallReturnError);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_decode, UA_PubSub_Decode_KeyFrameFieldCountExceedsRemainingReturnsBadDecodingError);
+    tcase_add_test(tc_decode, UA_PubSub_Decode_DeltaFrameFieldCountExceedsRemainingReturnsBadDecodingError);
+#endif
+    tcase_add_test(tc_decode, UA_PubSub_Decode_KeyFrameFieldCountMustFitBuffer);
+    tcase_add_test(tc_decode, UA_PubSub_Decode_DeltaFrameFieldCountMustFitBuffer);
+    tcase_add_test(tc_decode, UA_PubSub_Decode_RawDataSizeMustFitBuffer);
 
     TCase *tc_ende1 = tcase_create("encode_decode1DS");
+    tcase_add_loop_test(tc_ende1, UA_PubSub_EnDecode_RawArrays, 0, 4);
     tcase_add_test(tc_ende1, UA_PubSub_EnDecode_ShallWorkOn1DS1ValueVariantKeyFrame);
     tcase_add_test(tc_ende1, UA_PubSub_EnDecode_ShallWorkOn1DS1ValueDataValueKeyFrame);
     tcase_add_test(tc_ende1, UA_PubSub_EnDecode_ShallWorkOn1DS2ValuesVariantKeyFrame);
@@ -1708,6 +2466,8 @@ int main(void) {
     tcase_add_test(tc_ende1, UA_PubSub_EnDecode_ShallWorkOn1DS2ValuesDataValueKeyFramePH);
     tcase_add_test(tc_ende1, UA_PubSub_EnDecode_ShallWorkOn1DS2ValuesVariantKeyFrameTSProm);
     tcase_add_test(tc_ende1, UA_PubSub_EnDecode_ShallWorkOn1DS2ValuesDataValueDeltaFrameGHProm2);
+    tcase_add_test(tc_ende1, UA_PubSub_EnDecode_RawFixedSizeStrings);
+    tcase_add_test(tc_ende1, UA_PubSub_Encode_RawFixedSizeStringTooLong);
 
     TCase *tc_ende2 = tcase_create("encode_decode2DS");
     tcase_add_test(tc_ende2, UA_PubSub_EnDecode_ShallWorkOn2DSVariant);
@@ -1725,7 +2485,11 @@ int main(void) {
     tcase_add_test(tc_decode_err, UA_PubSub_Decode_PayloadHeaderCountZeroReturnsBadDecodingError);
     tcase_add_test(tc_decode_err, UA_PubSub_Decode_PayloadHeaderCountTooLargeReturnsBadDecodingError);
     tcase_add_test(tc_decode_err, UA_PubSub_Decode_MultiDsmZeroSizeReturnsBadDecodingError);
+    tcase_add_test(tc_decode_err,
+                   UA_PubSub_Decode_InvalidDsmSizeStaysWithinBuffer);
     tcase_add_test(tc_decode_err, UA_PubSub_Decode_InvalidPublisherIdTypeReturnsBadInternalError);
+    tcase_add_test(tc_decode_err, UA_PubSub_Decode_RejectsInvalidSecurityFlags);
+    tcase_add_test(tc_decode_err, UA_PubSub_Decode_PromotedFieldTruncatedVariant);
 
     TCase *tc_nm_optional = tcase_create("NetworkMessage optional headers");
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_PicosecondsRoundtrip);
@@ -1733,7 +2497,17 @@ int main(void) {
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_SecurityHeaderAndFooter);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DataSetClassIdRoundtrip);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DiscoveryRequestType);
+    tcase_add_test(tc_nm_optional, UA_PubSub_Encode_RejectsInconsistentSecurityFooter);
+    tcase_add_test(tc_nm_optional,
+                   UA_PubSub_Encode_RejectsMissingRawFieldMetadata);
 
+    TCase *tc_sizes = tcase_create("declared sizes");
+    tcase_add_test(tc_sizes, UA_PubSub_Decode_PromotedFieldsTruncatedAfterString);
+    tcase_add_loop_test(tc_sizes, UA_PubSub_Decode_DataSetMessageSizeMustFit, 0, 5);
+    tcase_add_loop_test(tc_sizes, UA_PubSub_Decode_DeclaredSizesPreserveSecurityFooter, 0, 2);
+    tcase_add_test(tc_sizes, UA_PubSub_Decode_FailingDataSetMessageIsNotIgnored);
+    tcase_add_test(tc_sizes, UA_PubSub_Decode_PromotedFieldsExceedDeclaredSize);
+    tcase_add_test(tc_sizes, UA_PubSub_Decode_DataSetMessageStartsAtDeclaredOffset);
 
     Suite *s = suite_create("PubSub NetworkMessage");
     suite_add_tcase(s, tc_encode);
@@ -1743,6 +2517,7 @@ int main(void) {
     suite_add_tcase(s, tc_pid);
     suite_add_tcase(s, tc_decode_err);
     suite_add_tcase(s, tc_nm_optional);
+    suite_add_tcase(s, tc_sizes);
 
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);

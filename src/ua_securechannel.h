@@ -24,6 +24,7 @@ typedef struct UA_SecureChannel UA_SecureChannel;
 #include <open62541/transport_generated.h>
 
 #include "open62541_queue.h"
+#include "ua_types_encoding.h"
 #include "util/ua_util_internal.h"
 
 _UA_BEGIN_DECLS
@@ -177,12 +178,9 @@ struct UA_SecureChannel {
     UA_SecurityPolicy *securityPolicy;
     void *channelContext; /* For interaction with the security policy */
 
-    /* Properties derived from the SecurityPolicy URI, cached when the policy is
-     * set (it is fixed for the channel's lifetime). This avoids re-evaluating
-     * UA_SecurityPolicy_isEnhancedSecurity / _useLegacySequenceNumbers (which
-     * scan the policy URI) on the per-chunk send and receive paths. */
-    UA_Boolean enhancedSecurity;      /* UA_SecurityPolicy_isEnhancedSecurity */
-    UA_Boolean legacySequenceNumbers; /* UA_SecurityPolicy_useLegacySequenceNumbers */
+    /* Policy properties cached for the channel's lifetime. */
+    UA_Boolean enhancedSecurity;      /* SecurityPolicy.secureChannelEnhancements */
+    UA_Boolean legacySequenceNumbers; /* Cached from the SecurityPolicy */
 
     /* OPC UA Part 6 v1.05.07 §6.7.5 "ChannelThumbprint" for
      * SecurityPolicies with secureChannelEnhancements = true.
@@ -195,11 +193,23 @@ struct UA_SecureChannel {
      * accumulator for SecurityPolicies with secureChannelEnhancements =
      * true. The IKM is the size of the policy's shared secret (e.g. 32
      * bytes for P-256). On each renewal, the policy's generateKey
-     * wrapper XORs the new shared secret with this value and writes the
-     * result back. The SecureChannel passes this value as a prefix of
-     * the `secret` ByteString to the policy's generateKey, where the
-     * policy strips and updates it. Zero-length on the first OPN. */
+     * callback XORs the new shared secret into a private copy passed as
+     * ikmInOut. The nonces are passed separately and remain unchanged.
+     * Zero-length on the first OPN (a zero-filled copy is passed).
+     *
+     * Two slots, because the two derivations of one OPN generation are not
+     * adjacent in time. Both the local- and the remote-keys pass must derive
+     * against the same previous accumulator, so `currentIKM` (IKM_n-1) stays
+     * put for the whole generation while the local-keys pass parks the new
+     * value in `nextIKM` (IKM_n). The promotion happens at the start of the
+     * next generation's local-keys pass.
+     *
+     * Advancing in the remote-keys pass instead would lose a generation on the
+     * client: it runs generateRemoteKeys only once the peer sends under the new
+     * token (Part 4 5.5.2), which may not happen before the next renewal. The
+     * client would then chain from a stale IKM while the server had moved on. */
     UA_ByteString currentIKM;
+    UA_ByteString nextIKM;
 
     /* OPC UA Part 6 v1.05.07 ChannelThumbprint: the (verified) signature
      * of the first OpenSecureChannel *response*. Captured once on the
@@ -228,6 +238,34 @@ struct UA_SecureChannel {
     /* Sessions that are bound to the SecureChannel (singly-linked list, only
      * used in the server) */
     UA_Session *sessions;
+
+    /* Generic per-channel storage for the application, addressable via
+     * UA_Server_{get,set,delete}SecureChannelAttribute. Mirrors
+     * UA_Session.attributes. */
+    UA_KeyValueMap attributes;
+
+    /* Cached from the reserved "0:maxMessageSize" entry in attributes
+     * whenever it is written, so the per-chunk size checks in
+     * UA_SecureChannel_getCompleteMessage never need to touch the map. Zero
+     * means "not set" -> config.localMaxMessageSize applies unmodified. A
+     * non-zero value can only tighten, never loosen, that static ceiling. */
+    UA_UInt32 maxMessageSizeOverride;
+
+    /* Backing storage for the handful of built-in, read-only ns0 attributes
+     * (UA_SecureChannel_getBuiltinAttribute) that are not themselves a
+     * stable, directly-addressable channel member -- e.g. connection-id
+     * needs a uintptr_t -> UA_UInt64 conversion, and security-policy-url /
+     * certificate-type-id need a default while no SecurityPolicy is set
+     * yet. Recomputed (overwritten) on every access; never owns allocated
+     * memory (String/NodeId members are always shallow references into
+     * other stable storage, e.g. the connection manager or SecurityPolicy),
+     * so UA_SecureChannel_clear does not need to clear it. */
+    struct {
+        UA_UInt64 connectionId;
+        UA_String connectionManagerName;
+        UA_String securityPolicyUri;
+        UA_NodeId certificateTypeId;
+    } builtinAttributeScratch;
 
     /* (Decrypted) chunks waiting to be processed */
     UA_ChunkQueue chunks;
@@ -313,6 +351,15 @@ UA_SecureChannel_generateLocalNonce(UA_SecureChannel *channel);
 
 UA_StatusCode
 UA_SecureChannel_generateLocalKeys(UA_SecureChannel *channel);
+
+/* Advance the IKM accumulator (SecureChannelEnhancements) over an OPN
+ * generation whose keys are never installed. The server calls this when the
+ * client renews again before it sent anything under the pending token: the
+ * client already chained that generation in its local-keys pass, so the server
+ * must chain it too. Must run before the nonces of the generation are replaced.
+ * A no-op for policies without IKM chaining. */
+UA_StatusCode
+UA_SecureChannel_advanceIKM(UA_SecureChannel *channel);
 
 UA_StatusCode
 generateRemoteKeys(UA_SecureChannel *channel);
@@ -457,7 +504,7 @@ UA_MessageContext_encode(UA_MessageContext *mc, const void *content,
 UA_StatusCode
 UA_MessageContext_finish(UA_MessageContext *mc);
 
-/* To be used when a failure occures when a MessageContext is open. Note that
+/* To be used when a failure occurs when a MessageContext is open. Note that
  * the _encode and _finish methods will clean up internally. _abort can be run
  * on a MessageContext that has already been cleaned up before. */
 void
@@ -472,7 +519,7 @@ UA_MessageContext_abort(UA_MessageContext *mc);
  * 1. loadBuffer: The chunks in the SecureChannel are cut into chunks.
  *    The chunks can still point to the buffer.
  * 2. getCompleteMessage: Assemble chunks into a complete message. This is
- *    repeated until an error occours or an empty message is returned.
+ *    repeated until an error occurs or an empty message is returned.
  * 3. persistBuffer: Make a copy of the remaining unpprocessed bytestring. So
  *    that the NetworkManager can reuse or free the packet memory.
  *
@@ -492,7 +539,7 @@ UA_SecureChannel_persistBuffer(UA_SecureChannel *channel);
 
 /* Internal methods in ua_securechannel_crypto.h */
 
-void
+UA_StatusCode
 hideBytesAsym(const UA_SecureChannel *channel, UA_Byte **buf_start,
               const UA_Byte **buf_end);
 

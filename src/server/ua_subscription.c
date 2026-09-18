@@ -27,8 +27,6 @@
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS /* conditional compilation */
 
-#define UA_MAX_RETRANSMISSIONQUEUESIZE 256
-
 /****************/
 /* Notification */
 /****************/
@@ -48,13 +46,10 @@ UA_Notification_new(void) {
     return n;
 }
 
-/* Dequeue and delete the notification */
 static void
-UA_Notification_delete(UA_Notification *n) {
+UA_Notification_deleteDetached(UA_Notification *n) {
     UA_assert(n != UA_SUBSCRIPTION_QUEUE_SENTINEL);
     UA_assert(n->mon);
-    UA_Notification_dequeueMon(n);
-    UA_Notification_dequeueSub(n);
     switch(n->mon->itemToMonitor.attributeId) {
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     case UA_ATTRIBUTEID_EVENTNOTIFIER:
@@ -66,6 +61,34 @@ UA_Notification_delete(UA_Notification *n) {
         break;
     }
     UA_free(n);
+}
+
+/* Remove the notification from its MonitoredItem and Subscription queues. */
+static void
+UA_Notification_detach(UA_Notification *n) {
+    UA_Notification_dequeueMon(n);
+    UA_Notification_dequeueSub(n);
+}
+
+/* Dequeue and delete the notification */
+static void
+UA_Notification_delete(UA_Notification *n) {
+    UA_Notification_detach(n);
+    UA_Notification_deleteDetached(n);
+}
+
+/* Delete Notifications preceding n in the queue of the MonitoredItem. These
+ * are earlier non-reporting Notifications that shall not appear after n. */
+static void
+UA_Notification_deletePredecessors(UA_Notification *n) {
+    UA_Notification *prev;
+    while((prev = TAILQ_PREV(n, NotificationQueue, monEntry))) {
+        UA_Notification_detach(prev);
+
+        /* Help the Clang scan-analyzer track the queue progress. */
+        UA_assert(prev != TAILQ_PREV(n, NotificationQueue, monEntry));
+        UA_Notification_deleteDetached(prev);
+    }
 }
 
 /* Add to the MonitoredItem queue, update all counters and then handle overflow */
@@ -200,8 +223,7 @@ UA_Notification_enqueueAndTrigger(UA_Server *server, UA_Notification *n) {
     }
 }
 
-/* Remove from the MonitoredItem queue. This only happens if the Notification is
- * deleted right after. */
+/* Remove from the MonitoredItem queue and update its counters. */
 static void
 UA_Notification_dequeueMon(UA_Notification *n) {
     UA_MonitoredItem *mon = n->mon;
@@ -269,6 +291,7 @@ UA_Subscription_new(void) {
 
     TAILQ_INIT(&newSub->retransmissionQueue);
     TAILQ_INIT(&newSub->notificationQueue);
+    ZIP_INIT(&newSub->monitoredItemsById);
     return newSub;
 }
 
@@ -277,22 +300,38 @@ delayedFreeSubscription(void *app, void *context) {
     UA_free(context);
 }
 
+static void
+deleteMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
+                    UA_Boolean notify, UA_Boolean removeFromIndex);
+
+static void *
+deleteMonitoredItemVisitor(void *context, UA_MonitoredItem *mon) {
+    deleteMonitoredItem((UA_Server*)context, mon, true, false);
+    return NULL;
+}
+
 void
 UA_Subscription_delete(UA_Server *server, UA_Subscription *sub, UA_Boolean notify) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* Removal is terminal. Callbacks during child cleanup can reenter Session
+     * closure and reach this Subscription again. */
+    if(sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
+        return;
+    Subscription_setState(server, sub, UA_SUBSCRIPTIONSTATE_REMOVING);
+
     UA_EventLoop *el = server->config.eventLoop;
 
     /* Delete monitored Items */
-    UA_assert(server->monitoredItemsSize >= sub->monitoredItemsSize);
-    UA_MonitoredItem *mon, *tmp_mon;
-    LIST_FOREACH_SAFE(mon, &sub->monitoredItems, listEntry, tmp_mon) {
-        UA_MonitoredItem_delete(server, mon, true);
-    }
-    UA_assert(sub->monitoredItemsSize == 0);
-
-    /* Unregister the publish callback and possible delayed callback */
-    Subscription_setState(server, sub, UA_SUBSCRIPTIONSTATE_REMOVING);
+    UA_UInt32 monitoredItemsSize = sub->monitoredItemsSize;
+    UA_assert(server->monitoredItemsSize >= monitoredItemsSize);
+    /* Detach the index so deletion does not rebalance a discarded tree. */
+    UA_MonitoredItemIdTree monitoredItems = sub->monitoredItemsById;
+    ZIP_INIT(&sub->monitoredItemsById);
+    sub->monitoredItemsSize = 0;
+    server->monitoredItemsSize -= monitoredItemsSize;
+    ZIP_ITER(UA_MonitoredItemIdTree, &monitoredItems,
+             deleteMonitoredItemVisitor, server);
 
     /* Remove delayed callbacks for processing remaining notifications */
     if(sub->delayedCallbackRegistered) {
@@ -310,6 +349,9 @@ UA_Subscription_delete(UA_Server *server, UA_Subscription *sub, UA_Boolean notif
     /* Detach from the session if necessary */
     if(sub->session)
         UA_Session_detachSubscription(server, sub->session, sub, true);
+    UA_String_clear(&sub->ownerUserId);
+    UA_String_clear(&sub->ownerApplicationUri);
+    sub->ownerKnown = false;
 
     /* Remove from the server if not previously registered */
     if(sub->serverListEntry.le_prev) {
@@ -359,19 +401,20 @@ Subscription_resetLifetime(UA_Subscription *sub) {
 
 UA_MonitoredItem *
 UA_Subscription_getMonitoredItem(UA_Subscription *sub, UA_UInt32 monitoredItemId) {
-    UA_MonitoredItem *mon;
-    LIST_FOREACH(mon, &sub->monitoredItems, listEntry) {
-        if(mon->monitoredItemId == monitoredItemId)
-            break;
-    }
-    return mon;
+    return ZIP_FIND(UA_MonitoredItemIdTree, &sub->monitoredItemsById,
+                    &monitoredItemId);
 }
 
 static void
 removeOldestRetransmissionMessageFromSub(UA_Subscription *sub) {
     UA_NotificationMessageEntry *oldestEntry =
-        TAILQ_LAST(&sub->retransmissionQueue, NotificationMessageQueue);
+        TAILQ_FIRST(&sub->retransmissionQueue);
+    UA_NotificationMessageEntry *next = TAILQ_NEXT(oldestEntry, listEntry);
     TAILQ_REMOVE(&sub->retransmissionQueue, oldestEntry, listEntry);
+    /* TAILQ_REMOVE already updated the head through tqe_prev. The clang static
+     * analyzer cannot follow that and reports a use-after-free of the removed
+     * entry when the queue is iterated. So set the head explicitly. */
+    TAILQ_FIRST(&sub->retransmissionQueue) = next;
     UA_NotificationMessage_clear(&oldestEntry->message);
     UA_free(oldestEntry);
     --sub->retransmissionQueueSize;
@@ -390,7 +433,7 @@ removeOldestRetransmissionMessageFromSession(UA_Session *session) {
     UA_Subscription *sub;
     TAILQ_FOREACH(sub, &session->subscriptions, sessionListEntry) {
         UA_NotificationMessageEntry *first =
-            TAILQ_LAST(&sub->retransmissionQueue, NotificationMessageQueue);
+            TAILQ_FIRST(&sub->retransmissionQueue);
         if(!first)
             continue;
         if(!oldestEntry || oldestEntry->message.publishTime > first->message.publishTime) {
@@ -409,13 +452,8 @@ UA_Subscription_addRetransmissionMessage(UA_Server *server, UA_Subscription *sub
                                          UA_NotificationMessageEntry *entry) {
     /* Release the oldest entry if there is not enough space */
     UA_Session *session = sub->session;
-    if(sub->retransmissionQueueSize >= UA_MAX_RETRANSMISSIONQUEUESIZE) {
-        UA_LOG_WARNING_SUBSCRIPTION(server->config.logging, sub,
-                                    "Subscription retransmission queue overflow");
-        removeOldestRetransmissionMessageFromSub(sub);
-    } else if(session && server->config.maxRetransmissionQueueSize > 0 &&
-              session->totalRetransmissionQueueSize >=
-              server->config.maxRetransmissionQueueSize) {
+    if(session && server->config.maxRetransmissionQueueSize > 0 &&
+       session->totalRetransmissionQueueSize >= server->config.maxRetransmissionQueueSize) {
         UA_LOG_WARNING_SUBSCRIPTION(server->config.logging, sub,
                                     "Session-wide retransmission queue overflow");
         removeOldestRetransmissionMessageFromSession(sub->session);
@@ -550,17 +588,7 @@ prepareNotificationMessage(UA_Server *server, UA_Subscription *sub,
             break;
         }
 
-        /* If there are Notifications *before this one* in the MonitoredItem-
-         * local queue, remove all of them. These are earlier Notifications that
-         * are non-reporting. And we don't want them to show up after the
-         * current Notification has been sent out. */
-        UA_Notification *prev;
-        while((prev = TAILQ_PREV(n, NotificationQueue, monEntry))) {
-            UA_Notification_delete(prev);
-
-            /* Help the Clang scan-analyzer */
-            UA_assert(prev != TAILQ_PREV(n, NotificationQueue, monEntry));
-        }
+        UA_Notification_deletePredecessors(n);
 
         /* Delete the notification, remove from the queues and decrease the counters */
         UA_Notification_delete(n);
@@ -668,10 +696,18 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
     lockServer(server);
     sub->delayedCallbackRegistered = false;
 
-    UA_Notification *n, *n_tmp;
-    TAILQ_FOREACH_SAFE(n, &sub->notificationQueue, subEntry, n_tmp) {
+    while(!TAILQ_EMPTY(&sub->notificationQueue)) {
+        UA_Notification *n = TAILQ_FIRST(&sub->notificationQueue);
         UA_MonitoredItem *mon = n->mon;
         UA_LocalMonitoredItem *localMon = (UA_LocalMonitoredItem*)mon;
+
+        UA_Notification_deletePredecessors(n);
+
+        /* Detach the current Notification before entering user code. */
+        UA_Notification_detach(n);
+
+        /* Help the Clang scan-analyzer track the queue progress. */
+        UA_assert(n != TAILQ_FIRST(&sub->notificationQueue));
 
         /* Move the content to the response */
         void *nodeContext = NULL;
@@ -693,27 +729,21 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
         default:
             getNodeContext(server, mon->itemToMonitor.nodeId, &nodeContext);
             localMon->callback.
-                dataChangeCallback(server, mon->monitoredItemId, localMon->context,
+                dataChangeCallback(server, mon->monitoredItemId,
+                                   localMon->context,
                                    &mon->itemToMonitor.nodeId, nodeContext,
                                    mon->itemToMonitor.attributeId,
                                    &n->data.dataChange.value);
             break;
         }
 
-        /* If there are Notifications *before this one* in the MonitoredItem-
-         * local queue, remove all of them. These are earlier Notifications that
-         * are non-reporting. And we don't want them to show up after the
-         * current Notification has been sent out. */
-        UA_Notification *prev;
-        while((prev = TAILQ_PREV(n, NotificationQueue, monEntry))) {
-            UA_Notification_delete(prev);
+        /* The detached Notification stayed valid throughout the callback. */
+        UA_Notification_deleteDetached(n);
 
-            /* Help the Clang scan-analyzer */
-            UA_assert(prev != TAILQ_PREV(n, NotificationQueue, monEntry));
-        }
-
-        /* Delete the notification, remove from the queues and decrease the counters */
-        UA_Notification_delete(n);
+        /* A callback-created Notification has already registered another
+         * local-publish callback. Continue in the next EventLoop iteration. */
+        if(sub->delayedCallbackRegistered)
+            break;
     }
 
     unlockServer(server);
@@ -785,7 +815,7 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
         return;
     }
 
-    /* Dsiabled subscriptions do not send notifications */
+    /* Disabled subscriptions do not send notifications */
     UA_UInt32 notifications = (sub->state == UA_SUBSCRIPTIONSTATE_ENABLED) ?
         sub->notificationQueueSize : 0;
 
@@ -824,6 +854,25 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
     UA_PublishResponse *response = &pre->response;
     UA_NotificationMessage *message = &response->notificationMessage;
     UA_NotificationMessageEntry *retransmission = NULL;
+
+    /* Allocate before consuming notifications. Adding the new message may evict
+     * an old one, so this is an upper bound on the required array size. */
+    size_t seqNumbersSize = sub->retransmissionQueueSize;
+    if(notifications > 0 && server->config.enableRetransmissionQueue)
+        seqNumbersSize++;
+    UA_UInt32 *seqNumbers = NULL;
+    if(seqNumbersSize > 0) {
+        seqNumbers = (UA_UInt32*)UA_Array_new(seqNumbersSize, &UA_TYPES[UA_TYPES_UINT32]);
+        if(!seqNumbers) {
+            UA_LOG_WARNING_SUBSCRIPTION(server->config.logging, sub,
+                                        "Could not allocate available sequence numbers. "
+                                        "The subscription is late.");
+            sub->late = true;
+            UA_Session_queuePublishReq(sub->session, pre, true); /* Re-enqueue */
+            return;
+        }
+    }
+
 #ifdef UA_ENABLE_DIAGNOSTICS
     size_t priorDataChangeNotifications = sub->dataChangeNotifications;
     size_t priorEventNotifications = sub->eventNotifications;
@@ -834,6 +883,7 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
             retransmission = (UA_NotificationMessageEntry*)
                 UA_malloc(sizeof(UA_NotificationMessageEntry));
             if(!retransmission) {
+                UA_free(seqNumbers);
                 UA_LOG_WARNING_SUBSCRIPTION(server->config.logging, sub,
                                             "Could not allocate memory for retransmission. "
                                             "The subscription is late.");
@@ -853,6 +903,7 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
             /* If the retransmission queue is enabled a retransmission message is allocated */
             if(retransmission)
                 UA_free(retransmission);
+            UA_free(seqNumbers);
             sub->late = true;
             UA_Session_queuePublishReq(sub->session, pre, true); /* Re-enqueue */
             return;
@@ -863,7 +914,9 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
 
     /* Set up the response */
     response->subscriptionId = sub->subscriptionId;
-    response->moreNotifications = (sub->notificationQueueSize > 0);
+    UA_Boolean moreNotifications = (sub->state == UA_SUBSCRIPTIONSTATE_ENABLED &&
+                                    sub->notificationQueueSize > 0);
+    response->moreNotifications = moreNotifications;
     message->publishTime = el->dateTime_now(el);
 
     /* Set sequence number to message. Started at 1 which is given during
@@ -888,17 +941,17 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
     }
 
     /* Get the available sequence numbers from the retransmission queue */
-    UA_assert(sub->retransmissionQueueSize <= UA_MAX_RETRANSMISSIONQUEUESIZE);
-    UA_UInt32 seqNumbers[UA_MAX_RETRANSMISSIONQUEUESIZE];
-    response->availableSequenceNumbers = seqNumbers;
-    response->availableSequenceNumbersSize = sub->retransmissionQueueSize;
+    UA_assert(sub->retransmissionQueueSize <= seqNumbersSize);
     size_t i = 0;
     UA_NotificationMessageEntry *nme;
     TAILQ_FOREACH(nme, &sub->retransmissionQueue, listEntry) {
-        response->availableSequenceNumbers[i] = nme->message.sequenceNumber;
-        ++i;
+        if(i == seqNumbersSize)
+            break; /* Not reached, seqNumbersSize is an upper bound */
+        seqNumbers[i++] = nme->message.sequenceNumber;
     }
     UA_assert(i == sub->retransmissionQueueSize);
+    response->availableSequenceNumbers = seqNumbers;
+    response->availableSequenceNumbersSize = i;
 
     /* Send the response */
     UA_LOG_DEBUG_SUBSCRIPTION(server->config.logging, sub,
@@ -907,14 +960,14 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
     sendResponse(server, sub->session->channel, pre->responseToken,
                  (UA_Response*)response, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]);
 
-    /* Reset the Subscription state to NORMAL. But only if all notifications
-     * have been sent out. Otherwise keep the Subscription in the LATE state. So
-     * we immediately answer incoming Publish requests.
+    /* Reset the Subscription state to NORMAL if no notifications remain to be
+     * sent or publishing is disabled. Otherwise keep the LATE state to
+     * immediately answer incoming Publish requests.
      *
      * (We also check that session->responseQueueSize > 0 in Service_Publish. To
      * avoid answering Publish requests out of order. As we additionally may have
      * scheduled a publish callback as a delayed callback. */
-    if(sub->notificationQueueSize == 0)
+    if(!moreNotifications)
         sub->late = false;
 
     /* Reset the KeepAlive after publishing */
@@ -925,8 +978,6 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
         /* NotificationMessage was moved into retransmission queue */
         UA_NotificationMessage_init(&response->notificationMessage);
     }
-    response->availableSequenceNumbers = NULL;
-    response->availableSequenceNumbersSize = 0;
     UA_PublishResponse_clear(&pre->response);
     UA_free(pre);
 
@@ -942,10 +993,10 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
     sub->notificationsCount += (sentDCN + sentEN);
 #endif
 
-    /* Repeat sending notifications if there are more notifications to send. But
-     * only call UA_MonitoredItem_sample in the regular publish callback. */
-    UA_Boolean done = (sub->notificationQueueSize == 0);
-    if(!done && !sub->delayedCallbackRegistered) {
+    /* Continue publishing only while notifications can be sent. Retained
+     * notifications with publishing disabled must not trigger another callback
+     * that advances the keep-alive counter without a publishing cycle. */
+    if(moreNotifications && !sub->delayedCallbackRegistered) {
         sub->delayedCallbackRegistered = true;
 
         sub->delayedMoreNotifications.callback = delayedPublishNotifications;
@@ -955,6 +1006,28 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
         el = server->config.eventLoop;
         el->addDelayedCallback(el, &sub->delayedMoreNotifications);
     }
+}
+
+static void *
+resendDataMonitoredItemVisitor(void *context, UA_MonitoredItem *mon) {
+    UA_Server *server = (UA_Server*)context;
+
+    /* Create only DataChange notifications */
+    if(mon->itemToMonitor.attributeId == UA_ATTRIBUTEID_EVENTNOTIFIER)
+        return NULL;
+
+    /* Only if the mode is monitoring */
+    if(mon->monitoringMode != UA_MONITORINGMODE_REPORTING)
+        return NULL;
+
+    /* If a value is queued for a data MonitoredItem, the next value in
+     * the queue is sent in the Publish response. */
+    if(mon->queueSize > 0)
+        return NULL;
+
+    /* Create a notification with the last sampled value */
+    UA_MonitoredItem_createDataChangeNotification(server, mon, &mon->lastValue);
+    return NULL;
 }
 
 void
@@ -969,24 +1042,8 @@ UA_Subscription_resendData(UA_Server *server, UA_Subscription *sub) {
      * queued for a data MonitoredItem, the next value in the queue is sent in
      * the Publish response. If no value is queued for a data MonitoredItem, the
      * last value sent is repeated in the Publish response. */
-    UA_MonitoredItem *mon;
-    LIST_FOREACH(mon, &sub->monitoredItems, listEntry) {
-        /* Create only DataChange notifications */
-        if(mon->itemToMonitor.attributeId == UA_ATTRIBUTEID_EVENTNOTIFIER)
-            continue;
-
-        /* Only if the mode is monitoring */
-        if(mon->monitoringMode != UA_MONITORINGMODE_REPORTING)
-            continue;
-
-        /* If a value is queued for a data MonitoredItem, the next value in
-         * the queue is sent in the Publish response. */
-        if(mon->queueSize > 0)
-            continue;
-
-        /* Create a notification with the last sampled value */
-        UA_MonitoredItem_createDataChangeNotification(server, mon, &mon->lastValue);
-    }
+    ZIP_ITER(UA_MonitoredItemIdTree, &sub->monitoredItemsById,
+             resendDataMonitoredItemVisitor, server);
 }
 
 void
@@ -1038,9 +1095,31 @@ sampleAndPublishCallback(UA_Server *server,
     unlockServer(server);
 }
 
+/* The publishing cycles start when the timer is (re)started. The BASETIME
+ * policy with "now" as the base time keeps the timer from being batched with
+ * other timers: batching moves the first execution by up to 1/4 of the
+ * interval, but the first (keep-alive) message is due at the end of the first
+ * publishing cycle (Part 4, 5.13.1.1). */
+UA_StatusCode
+Subscription_setPublishTimer(UA_Server *server, UA_Subscription *sub) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_DateTime now = el->dateTime_nowMonotonic(el);
+    if(sub->publishCallbackId != 0)
+        return el->modifyTimer(el, sub->publishCallbackId, sub->publishingInterval,
+                               &now, UA_TIMERPOLICY_BASETIME);
+    return el->addTimer(el, (UA_Callback)sampleAndPublishCallback, server, sub,
+                        sub->publishingInterval, &now, UA_TIMERPOLICY_BASETIME,
+                        &sub->publishCallbackId);
+}
+
 UA_StatusCode
 Subscription_setState(UA_Server *server, UA_Subscription *sub,
                       UA_SubscriptionState state) {
+    if(sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
+        return (state == UA_SUBSCRIPTIONSTATE_REMOVING) ?
+            UA_STATUSCODE_GOOD : UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
+
     if(state <= UA_SUBSCRIPTIONSTATE_REMOVING) {
         if(sub->publishCallbackId != 0) {
             removeCallback(server, sub->publishCallbackId);
@@ -1050,9 +1129,7 @@ Subscription_setState(UA_Server *server, UA_Subscription *sub,
 #endif
         }
     } else if(sub->publishCallbackId == 0) {
-        UA_StatusCode res =
-            addRepeatedCallback(server, sampleAndPublishCallback,
-                                sub, sub->publishingInterval, &sub->publishCallbackId);
+        UA_StatusCode res = Subscription_setPublishTimer(server, sub);
         if(res != UA_STATUSCODE_GOOD) {
             sub->state = UA_SUBSCRIPTIONSTATE_STOPPED;
             return res;
@@ -1238,7 +1315,7 @@ UA_MonitoredItem_removeOverflowInfoBits(UA_MonitoredItem *mon) {
     /* Assertion that at most one notification is in the queue */
     UA_assert(n == TAILQ_LAST(&mon->queue, NotificationQueue));
 
-    /* Remve the Infobits */
+    /* Remove the Infobits */
     n->data.dataChange.value.status &= ~(UA_StatusCode)
         (UA_STATUSCODE_INFOTYPE_DATAVALUE | UA_STATUSCODE_INFOBITS_OVERFLOW);
 }
@@ -1281,7 +1358,6 @@ removeMonitoredItemBackPointer(UA_Server *server, UA_Session *session,
         pos = &(*pos)->nodeListNext;
     if(*pos)
         *pos = remove->nodeListNext;
-
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1297,13 +1373,14 @@ UA_MonitoredItem_register(UA_Server *server, UA_MonitoredItem *mon) {
     UA_Subscription *sub = mon->subscription;
     mon->monitoredItemId = ++sub->lastMonitoredItemId;
     mon->subscription = sub;
-    LIST_INSERT_HEAD(&sub->monitoredItems, mon, listEntry);
+    ZIP_INSERT(UA_MonitoredItemIdTree, &sub->monitoredItemsById, mon);
     sub->monitoredItemsSize++;
     server->monitoredItemsSize++;
 }
 
 static void
-unregisterMonitoredItem(UA_Server *server, UA_MonitoredItem *mon) {
+unregisterMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
+                        UA_Boolean removeFromIndex) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(mon->samplingType == UA_MONITOREDITEMSAMPLINGTYPE_DELETED)
@@ -1314,16 +1391,22 @@ unregisterMonitoredItem(UA_Server *server, UA_MonitoredItem *mon) {
                              "MonitoredItem %" PRIi32 " | Deleting the MonitoredItem",
                              mon->monitoredItemId);
 
-    /* Deregister in Subscription and server */
-    sub->monitoredItemsSize--;
-    LIST_REMOVE(mon, listEntry);
-    server->monitoredItemsSize--;
+    /* Deregister in Subscription and server. During Subscription teardown the
+     * index and counts are already cleared before invoking user callbacks. */
+    if(removeFromIndex) {
+        sub->monitoredItemsSize--;
+        ZIP_REMOVE(UA_MonitoredItemIdTree, &sub->monitoredItemsById, mon);
+        server->monitoredItemsSize--;
+    }
     mon->samplingType = UA_MONITOREDITEMSAMPLINGTYPE_DELETED;
 }
 
 UA_StatusCode
 UA_MonitoredItem_setMonitoringMode(UA_Server *server, UA_MonitoredItem *mon,
                                    UA_MonitoringMode monitoringMode) {
+    if(UA_MonitoredItem_isDeleting(mon))
+        return UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
+
     /* Check if the MonitoringMode is valid or not */
     if(monitoringMode > UA_MONITORINGMODE_REPORTING)
         return UA_STATUSCODE_BADMONITORINGMODEINVALID;
@@ -1385,26 +1468,77 @@ UA_MonitoredItem_setMonitoringMode(UA_Server *server, UA_MonitoredItem *mon,
 }
 
 static void
-delayedFreeMonitoredItem(void *app, void *context) {
-    UA_free(context);
+clearMonitoredItem(UA_MonitoredItem *mon, UA_Boolean local) {
+    /* Remove the settings */
+    UA_ReadValueId_clear(&mon->itemToMonitor);
+    UA_MonitoringParameters_clear(&mon->parameters);
+
+    /* Remove the last samples */
+    UA_DataValue_clear(&mon->lastValue);
+
+    /* Local event callbacks may use the field map until they return. */
+    if(local) {
+        UA_LocalMonitoredItem *lm = (UA_LocalMonitoredItem*)mon;
+        for(size_t i = 0; i < lm->eventFields.mapSize; i++)
+            UA_Variant_init(&lm->eventFields.map[i].value);
+        UA_KeyValueMap_clear(&lm->eventFields);
+    }
+    UA_free(mon);
 }
 
+/* Reclamation runs only after logical deletion and the last read release. */
+static void
+delayedFreeMonitoredItem(void *application, void *context) {
+    clearMonitoredItem((UA_MonitoredItem*)context, false);
+}
+
+static void
+delayedFreeLocalMonitoredItem(void *application, void *context) {
+    clearMonitoredItem((UA_MonitoredItem*)context, true);
+}
+
+/* Release a read or deletion callback's reference. Logical deletion prevents
+ * new reads; the last reference can therefore schedule reclamation once. */
 void
-UA_MonitoredItem_delete(UA_Server *server, UA_MonitoredItem *mon, UA_Boolean notify) {
+UA_MonitoredItem_release(UA_Server *server, UA_MonitoredItem *mon) {
     UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_assert(mon->outstandingAsyncReads > 0);
+    if(--mon->outstandingAsyncReads > 0 || !UA_MonitoredItem_isDeleting(mon))
+        return;
+
+    /* Final deletion must clear values before server-owned type metadata.
+     * Teardown also removes items after the EventLoop has stopped. */
+    UA_EventLoop *el = server->config.eventLoop;
+    if(server->state == UA_LIFECYCLESTATE_STOPPED || !server->asyncManager.driver.server ||
+       el->state == UA_EVENTLOOPSTATE_STOPPED || el->state == UA_EVENTLOOPSTATE_FRESH) {
+        mon->delayedFreePointers.callback(server, mon);
+        return;
+    }
+    el->addDelayedCallback(el, &mon->delayedFreePointers);
+}
+
+static void
+deleteMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
+                    UA_Boolean notify, UA_Boolean removeFromIndex) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    /* Application callbacks can reenter deletion. Queue the embedded delayed
+     * callback only once. */
+    if(UA_MonitoredItem_isDeleting(mon))
+        return;
+    mon->delayedFreePointers.callback = (mon->subscription == server->adminSubscription) ?
+        delayedFreeLocalMonitoredItem : delayedFreeMonitoredItem;
+    mon->delayedFreePointers.application = server;
+    mon->delayedFreePointers.context = mon;
+
+    /* Keep the item alive if deletion callbacks deliver the final read. */
+    mon->outstandingAsyncReads++;
 
     /* Remove the sampling callback */
     UA_MonitoredItem_unregisterSampling(server, mon);
 
     /* Deregister in Server and Subscription */
-    unregisterMonitoredItem(server, mon);
-
-    /* Cancel outstanding async reads. The status code avoids the sample being
-     * processed. Call _processReady to ensure that the callbacks have been
-     * triggered. */
-    if(mon->outstandingAsyncReads > 0)
-        async_cancel(server, mon, UA_STATUSCODE_BADREQUESTCANCELLEDBYREQUEST, true);
-    UA_assert(mon->outstandingAsyncReads == 0);
+    unregisterMonitoredItem(server, mon, removeFromIndex);
 
     /* Remove the TriggeringLinks */
     if(mon->triggeringLinksSize > 0) {
@@ -1419,35 +1553,22 @@ UA_MonitoredItem_delete(UA_Server *server, UA_MonitoredItem *mon, UA_Boolean not
         UA_Notification_delete(notification);
     }
 
-    /* Remove the settings */
-    UA_ReadValueId_clear(&mon->itemToMonitor);
-    UA_MonitoringParameters_clear(&mon->parameters);
-
-    /* Remove the last samples */
-    UA_DataValue_clear(&mon->lastValue);
-
-    /* If this is a local MonitoredItem, clean up additional values */
-    if(mon->subscription == server->adminSubscription) {
-        UA_LocalMonitoredItem *lm = (UA_LocalMonitoredItem*)mon;
-        for(size_t i = 0; i < lm->eventFields.mapSize; i++)
-            UA_Variant_init(&lm->eventFields.map[i].value);
-        UA_KeyValueMap_clear(&lm->eventFields);
-    }
-
     /* Notify the application that the MonitoredItem is deleted.
-     * Only when the _CREATED notification was sent before. */
+     * Only when the _CREATED notification was sent before. Logical removal
+     * happens first, so recursive deletion cannot find or queue it again. */
     if(notify)
         notifyMonitoredItem(server, mon,
                             UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_DELETED);
 
-    /* Add a delayed callback to remove the MonitoredItem when the current jobs
-     * have completed. This is needed to allow that a local MonitoredItem can
-     * remove itself in the callback. */
-    mon->delayedFreePointers.callback = delayedFreeMonitoredItem;
-    mon->delayedFreePointers.application = NULL;
-    mon->delayedFreePointers.context = mon;
-    UA_EventLoop *el = server->config.eventLoop;
-    el->addDelayedCallback(el, &mon->delayedFreePointers);
+    /* Pending samples retain only the item, not its subscription or session. */
+    mon->subscription = NULL;
+    UA_MonitoredItem_release(server, mon);
+}
+
+void
+UA_MonitoredItem_delete(UA_Server *server, UA_MonitoredItem *mon,
+                        UA_Boolean notify) {
+    deleteMonitoredItem(server, mon, notify, true);
 }
 
 void
@@ -1589,6 +1710,9 @@ UA_StatusCode
 UA_MonitoredItem_registerSampling(UA_Server *server, UA_MonitoredItem *mon) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    if(UA_MonitoredItem_isDeleting(mon))
+        return UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
+
     if(mon->samplingType == UA_MONITOREDITEMSAMPLINGTYPE_DELETED)
         return UA_STATUSCODE_BADINTERNALERROR;
 
@@ -1722,6 +1846,27 @@ UA_MonitoredItem_removeLink(UA_Subscription *sub, UA_MonitoredItem *mon, UA_UInt
         return UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
 
     return UA_STATUSCODE_GOOD;
+}
+
+void
+UA_MonitoredItem_pruneLinks(UA_Subscription *sub, UA_MonitoredItem *mon) {
+    size_t kept = 0;
+    for(size_t i = 0; i < mon->triggeringLinksSize; i++) {
+        if(UA_Subscription_getMonitoredItem(sub, mon->triggeringLinks[i]))
+            mon->triggeringLinks[kept++] = mon->triggeringLinks[i];
+    }
+    if(kept == mon->triggeringLinksSize)
+        return;
+    mon->triggeringLinksSize = kept;
+    if(kept == 0) {
+        UA_free(mon->triggeringLinks);
+        mon->triggeringLinks = NULL;
+        return;
+    }
+    UA_UInt32 *tmpLinks = (UA_UInt32*)
+        UA_realloc(mon->triggeringLinks, kept * sizeof(UA_UInt32));
+    if(tmpLinks)
+        mon->triggeringLinks = tmpLinks;
 }
 
 UA_StatusCode

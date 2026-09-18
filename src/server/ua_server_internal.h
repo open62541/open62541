@@ -87,15 +87,20 @@ UA_StatusCode initNS0RBAC(UA_Server *server);
 
 #endif /* UA_ENABLE_RBAC */
 
-#ifdef UA_ENABLE_DISCOVERY
 
 typedef struct RegisteredServerRecord {
     LIST_ENTRY(RegisteredServerRecord) pointers;
     UA_RegisteredServer registeredServer;
+    /* Name of the ServerOnNetwork entry of the registration. That is the
+     * mdnsServerName from RegisterServer2 or else the first ServerName. Stored
+     * to remove the entry without the original request. */
+    UA_String mdnsServerName;
+    /* The announce flag of the ServerOnNetwork entry when it was last added
+     * or updated */
+    UA_Boolean announce;
     UA_DateTime lastSeen;
 } RegisteredServerRecord;
 
-#endif /* UA_ENABLE_DISCOVERY */
 
 typedef struct session_list_entry {
     UA_DelayedCallback cleanupCallback;
@@ -136,6 +141,9 @@ struct UA_Server {
     UA_LifecycleState state;
     UA_UInt64 houseKeepingCallbackId;
 
+    /* ServerCapabilities derived from the config during startup */
+    UA_UInt64 serverCapabilities;
+
     /* List of registered drivers. The internally created drivers furthermore
      * have direct pointers for fast access below. */
     UA_Driver *drivers; /* linked-list of all SC */
@@ -158,10 +166,14 @@ struct UA_Server {
     LIST_HEAD(session_list, session_list_entry) sessions;
     UA_UInt32 sessionCount;
     UA_UInt32 activeSessionCount;
+    UA_UInt32 sessionCleanupPending;
 
     /* Session for local access to the services for upkeep and the C API. Comes
      * equipped with all possible access rights (Session Id: 1). */
     UA_Session adminSession;
+
+    /* Non-NULL during the processing of a request */
+    const UA_RequestHeader *currentRequest;
 
     /* All server-side SecureChannels. Direct transports remain outside the
      * hard UASC token lifecycle and statistics. */
@@ -176,6 +188,9 @@ struct UA_Server {
     /* For bootstrapping, omit some consistency checks, creating a reference to
      * the parent and member instantiation */
     UA_Boolean bootstrapNS0;
+
+    /* The ServerProfileArray node holds a declaration from the config */
+    UA_Boolean serverProfileArrayDeclared;
 
     /* Current depth while recursively instantiating node children */
     size_t nodeInstantiationDepth;
@@ -241,10 +256,10 @@ struct UA_Server {
     UA_NamespaceMetadata *namespaceMetadata;
 #endif
 
-#ifdef UA_ENABLE_DISCOVERY
     /* Registered Servers */
     LIST_HEAD(, RegisteredServerRecord) registeredServers;
     size_t registeredServersSize;
+    size_t maxRegisteredServers;
 
     /* Servers On Network
      * TODO: Use a TAILQ for easier updates */
@@ -252,13 +267,17 @@ struct UA_Server {
     UA_DateTime lastCounterResetTime;
     size_t serversOnNetworkSize;
     UA_ServerOnNetwork *serversOnNetwork;
-#endif /* UA_ENABLE_DISCOVERY */
 };
 
 /* In case the configuration was updated. Make the ->next pointer in the
  * internal customTypes point into the configuration. */
 const UA_DataTypeArray *
 serverCustomTypes(UA_Server *server);
+
+/* Exact lookup followed by simple-alias resolution. Takes the service lock
+ * internally. Unregistered structured types and cyclic hierarchies fail. */
+const UA_DataType *
+resolveDataTypeRepresentation(UA_Server *server, const UA_NodeId *typeId);
 
 /* Add a DiscoveryUrl if it is not already configured. Returns true only if
  * this call added the URL, so temporary transports can remove what they own. */
@@ -267,6 +286,22 @@ addServerDiscoveryUrl(UA_Server *server, const UA_String *url);
 
 void
 removeServerDiscoveryUrl(UA_Server *server, const UA_String *url);
+
+/* Re-derive server->serverCapabilities from the configured bitmask and the
+ * ApplicationType. This validates and normalizes the configuration. */
+void
+setupServerCapabilities(UA_Server *server);
+
+/* Returns the bit of the capability identifier. Zero if it is unknown. */
+UA_UInt64
+getServerCapability(const UA_String *identifier);
+
+/* Writes the identifiers of the capabilities in the bitmask to out and returns
+ * their number. The strings point to static memory. */
+#define UA_SERVERCAPABILITIES_MAX 64
+size_t
+getServerCapabilityIdentifiers(UA_UInt64 capabilities,
+                               UA_String out[UA_SERVERCAPABILITIES_MAX]);
 
 /* Whether the URL uses opc.http or opc.https. */
 UA_Boolean
@@ -345,6 +380,27 @@ getSecurityPolicyByPostfix(const UA_Server *server,
 void
 notifySecureChannel(UA_Server *server, UA_SecureChannel *channel,
                     UA_ApplicationNotificationType type);
+
+/* The built-in, read-only ns0 SecureChannel attribute keys -- the same
+ * background information sent with the notifySecureChannel payload. Used to
+ * restrict ns0 attribute keys to this predefined set (plus the one writable
+ * "maxMessageSize") in UA_Server_{get,set,delete}SecureChannelAttribute. */
+#define UA_SECURECHANNEL_BUILTIN_ATTRIBUTES_SIZE 16
+extern const UA_QualifiedName
+    UA_SecureChannel_builtinAttributeKeys[UA_SECURECHANNEL_BUILTIN_ATTRIBUTES_SIZE];
+
+/* Computes the current value of one built-in attribute directly from the
+ * live channel state -- nothing is cached in channel->attributes. Returns
+ * false if key does not match one of UA_SecureChannel_builtinAttributeKeys.
+ * *out may shallow-reference a stable channel member, or (for values that
+ * need a conversion or a default, e.g. connection-id) channel-owned scratch
+ * storage in channel->builtinAttributeScratch -- valid for as long as the
+ * channel is, but overwritten by the next call for that same key on this
+ * channel. */
+UA_Boolean
+UA_SecureChannel_getBuiltinAttribute(UA_SecureChannel *channel,
+                                     const UA_QualifiedName *key,
+                                     UA_Variant *out);
 
 /********************/
 /* Session Handling */
@@ -497,7 +553,7 @@ UA_Node_hasSubTypeOrInstances(const UA_NodeHead *head);
  * caller. */
 UA_StatusCode
 getNodeVersionProperty(UA_Server *server, const UA_NodeHead *head,
-                       UA_NodeId *outPropertyId);
+                       const UA_ReferenceTypeSet *propertyRefs, UA_NodeId *outPropertyId);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 
@@ -680,6 +736,16 @@ UA_StatusCode
 setMethodNode_callback(UA_Server *server, const UA_NodeId methodNodeId,
                        UA_MethodCallback methodCallback);
 
+/* OutputArguments metadata is resolved dynamically and may have changed. */
+static UA_INLINE UA_StatusCode
+checkMethodOutputArguments(size_t outputSize, size_t expectedOutputSize) {
+    if(outputSize < expectedOutputSize)
+        return UA_STATUSCODE_BADARGUMENTSMISSING;
+    if(outputSize > expectedOutputSize)
+        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle);
@@ -728,28 +794,36 @@ readWithSession(UA_Server *server, UA_Session *session,
 UA_Boolean
 Operation_ReadWithNode(UA_Server *server, UA_Session *session,
                        const UA_Node *node, UA_TimestampsToReturn ttr,
-                       const UA_ReadValueId *rvi, UA_DataValue *dv);
+                       const UA_ReadValueId *rvi, UA_DataValue *dv,
+                       UA_Boolean *nonNullable);
 
 UA_Boolean
 Operation_WriteWithNode(UA_Server *server, UA_Session *session,
                         UA_Node *node, const UA_WriteValue *wv,
                         UA_StatusCode *result);
 
-/* Direct asynchronous wrappers for callers that already own a stable node
- * pointer. They retain the same async-operation storage and callbacks as the
- * NodeId-based UA_Server_*_async entry points. */
-UA_StatusCode
-readWithNode_async(UA_Server *server, UA_Session *session,
-                   const UA_Node *node, const UA_ReadValueId *operation,
-                   UA_TimestampsToReturn ttr,
-                   UA_ServerAsyncReadResultCallback callback,
-                   void *context, UA_UInt32 timeout);
+/* Synchronous facades. Results must be initialized. The optional node is
+ * borrowed for the duration of the read. All require the service mutex. */
+void
+readNoAsync(UA_Server *server, UA_Session *session, const UA_Node *node,
+            UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
+            UA_DataValue *result);
 
 UA_StatusCode
-writeWithNode_async(UA_Server *server, UA_Session *session,
-                    UA_Node *node, const UA_WriteValue *operation,
-                    UA_ServerAsyncWriteResultCallback callback,
-                    void *context, UA_UInt32 timeout);
+writeNoAsync(UA_Server *server, UA_Session *session, const UA_WriteValue *value);
+
+void
+callNoAsync(UA_Server *server, UA_Session *session,
+            const UA_CallMethodRequest *request, UA_CallMethodResult *result);
+
+UA_StatusCode
+readValueAttributeRaw(UA_Server *server, UA_Session *session,
+                      const UA_VariableNode *node, UA_DataValue *result);
+
+void
+Operation_Read_complete(UA_Server *server, UA_DataValue *value,
+                        UA_TimestampsToReturn ttr, UA_UInt32 attributeId,
+                        UA_Boolean nonNullable);
 
 UA_StatusCode
 readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
@@ -776,6 +850,12 @@ translateBrowsePathToNodeIdsWithNode(UA_Server *server,
 UA_SecurityPolicy *
 getDefaultEncryptedSecurityPolicy(UA_Server *server,
                                   UA_SecurityPolicyType type);
+
+/* Returns the Server certificate a Client needs to encrypt a UserIdentityToken
+ * for the endpoint. */
+const UA_ByteString *
+getUserTokenEncryptionCertificate(UA_Server *server,
+                                  const UA_EndpointDescription *ed);
 
 /* If the channel is non-NULL, then only compatible endpoints are returned.
  * Depending on ECC/RSA for the SecurityPolicy of the existing channel. */
@@ -814,7 +894,6 @@ UA_StatusCode
 addRepeatedCallback(UA_Server *server, UA_ServerCallback callback,
                     void *data, UA_Double interval_ms, UA_UInt64 *callbackId);
 
-#ifdef UA_ENABLE_DISCOVERY
 UA_Driver * UA_DiscoveryManager_new(void);
 
 /* Narrow registration-state access for white-box tests. */
@@ -824,7 +903,6 @@ UA_DiscoveryManager_getPendingRegistration(UA_Server *server,
 UA_StatusCode
 UA_DiscoveryManager_cancelPendingRegistration(UA_Server *server);
 void cleanupRegisteredServers(UA_Server *server);
-#endif
 
 /* Binary protocol handling shared by stream-based server transports */
 #define UA_MAXSERVERCONNECTIONS 16
@@ -879,6 +957,7 @@ UA_Driver * UA_BinaryProtocolManager_new(void);
 UA_Driver * UA_WebSocketProtocolManager_new(void);
 UA_Driver * UA_HttpProtocolManager_new(void);
 UA_StatusCode UA_HttpProtocolManager_validateConfig(UA_Driver *drv);
+UA_Boolean UA_HttpProtocolManager_isListening(const UA_Driver *drv);
 
 UA_StatusCode registerSecureChannel(UA_Server *server,
                                     UA_SecureChannel *channel);
@@ -894,6 +973,7 @@ UA_StatusCode sendHttpServiceResponse(UA_Server *server,
                                       const UA_DataType *payloadType);
 
 UA_Driver * UA_ReverseBinaryProtocolManager_new(void);
+UA_Boolean UA_ReverseBinaryProtocolManager_hasReverseConnects(const UA_Driver *drv);
 
 UA_StatusCode
 processSecureChannelMessage(UA_Server *server, UA_SecureChannel *channel,
@@ -912,6 +992,11 @@ deleteServerSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 #ifdef UA_ENABLE_PUBSUB
 UA_Driver * UA_PubSubManager_new(UA_Server *server);
+#endif
+
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+/* AuthenticationToken of the session prepared by the message fuzzer. */
+extern UA_NodeId unsafe_fuzz_authenticationToken;
 #endif
 
 /***********/
@@ -1033,11 +1118,9 @@ struct BrowseOpts {
     UA_Boolean recursive;
 };
 
-void
-Operation_Browse(UA_Server *server, UA_Session *session,
-                 const void *context /* UA_UInt32 */,
-                 const void *request /* UA_BrowseDescription */,
-                 void *response /* UA_BrowseResult */);
+/* Return all matching references without creating a continuation point. */
+UA_BrowseResult
+browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd);
 
 /* Browse a node already borrowed from the nodestore. The caller must hold the
  * service mutex and keep the node alive for the duration of the operation. */
@@ -1125,6 +1208,20 @@ UA_StatusCode initNS0(UA_Server *server);
 
 /* Connect data sources to existing NS0 nodes */
 UA_StatusCode initNS0_dataSources(UA_Server *server);
+
+/* Write the ServerConfiguration variables that mirror the
+ * ApplicationDescription of the server config */
+UA_StatusCode writeNs0ApplicationDescription(UA_Server *server);
+
+/* Copy the configured profile declarations into the AddressSpace. During
+ * startup, an empty declaration is reported. */
+UA_StatusCode writeNs0ServerProfileArray(UA_Server *server, UA_Boolean startup);
+
+/* Write the ServerCapabilities derived during startup */
+UA_StatusCode writeNs0ServerCapabilities(UA_Server *server);
+
+/* Write the MaxTrustListSize of the server config */
+UA_StatusCode writeNs0MaxTrustListSize(UA_Server *server);
 
 #ifdef UA_ENABLE_DIAGNOSTICS
 void createSessionObject(UA_Server *server, UA_Session *session);

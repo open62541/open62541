@@ -17,9 +17,9 @@
 #include <signal.h>
 #include <stdlib.h>
 
-static UA_Boolean running = true;
+static volatile UA_Boolean running = true;
 static void stopHandler(int sig) {
-    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER, "received Ctrl-c");
+    (void)sig;
     running = false;
 }
 
@@ -39,6 +39,7 @@ int main(void) {
     // NOTE: This will cause UaExpert to not show this instance in the server list.
     // See also: https://forum.unified-automation.com/topic1987.html
     // NOTE: In production, the ApplicationURI must be globally unique and stable for this application instance.
+    config->registeredServersEnabled = true;
     config->applicationDescription.applicationType = UA_APPLICATIONTYPE_DISCOVERYSERVER;
     UA_String_clear(&config->applicationDescription.applicationUri);
     config->applicationDescription.applicationUri =

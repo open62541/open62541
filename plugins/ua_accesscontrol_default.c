@@ -374,9 +374,12 @@ static UA_Boolean
 allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
                                   const UA_NodeId *oldSessionId, void *oldSessionContext,
                                   const UA_NodeId *newSessionId, void *newSessionContext) {
+    /* A detached Subscription (no old Session). The server only calls this
+     * after it has verified that the new Session has the identity of the
+     * Session the Subscription was detached from. */
     if(!oldSessionId)
-        return false;
-    
+        return true;
+
     /* Get clientUserId for both sessions */
     UA_Variant session1UserId;
     UA_Variant_init(&session1UserId);
@@ -556,12 +559,18 @@ static void clear_default(UA_AccessControl *ac) {
     }
 }
 
-UA_StatusCode
-UA_AccessControl_default(UA_ServerConfig *config,
-                         UA_Boolean allowAnonymous,
-                         const UA_String *userTokenPolicyUri,
-                         size_t usernamePasswordLoginSize,
-                         const UA_UsernamePasswordLogin *usernamePasswordLogin) {
+/* Shared implementation. The login callback has to be known *here*, before the
+ * UserTokenPolicies are built: the UserName policy is only announced when
+ * username/password login is actually possible, which is the case either when a
+ * login list is configured or when a callback verifies the credentials itself. */
+static UA_StatusCode
+setDefaultAccessControl(UA_ServerConfig *config,
+                        UA_Boolean allowAnonymous,
+                        const UA_String *userTokenPolicyUri,
+                        size_t usernamePasswordLoginSize,
+                        const UA_UsernamePasswordLogin *usernamePasswordLogin,
+                        UA_UsernamePasswordLoginCallback loginCallback,
+                        void *loginContext) {
     UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
                    "AccessControl: Unconfigured AccessControl. Users have all permissions.");
     UA_AccessControl *ac = &config->accessControl;
@@ -600,6 +609,9 @@ UA_AccessControl_default(UA_ServerConfig *config,
     memset(context, 0, sizeof(AccessControlContext));
     ac->context = context;
 
+    context->loginCallback = loginCallback;
+    context->loginContext = loginContext;
+
     /* Allow anonymous? */
     context->allowAnonymous = allowAnonymous;
     if(allowAnonymous) {
@@ -633,13 +645,12 @@ UA_AccessControl_default(UA_ServerConfig *config,
         }
     }
 
-    /* Set the allowed policies */
-    size_t policies = 0;
+    /* Set the allowed policies. x509 is always offered. A Session PKI without
+     * verifyCertificate accepts all certificates. */
+    size_t policies = 1;
     if(allowAnonymous)
         policies++;
-    if(usernamePasswordLoginSize > 0)
-        policies++;
-    if(config->sessionPKI.verifyCertificate)
+    if(usernamePasswordLoginSize > 0 || loginCallback)
         policies++;
     ac->userTokenPoliciesSize = 0;
     ac->userTokenPolicies = (UA_UserTokenPolicy *)
@@ -647,12 +658,6 @@ UA_AccessControl_default(UA_ServerConfig *config,
     if(!ac->userTokenPolicies)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     ac->userTokenPoliciesSize = policies * numOfPolcies;
-
-    if(policies == 0) {
-        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
-                       "No allowed policies set.");
-        return UA_STATUSCODE_GOOD;
-    }
 
     const UA_String *utpUri = NULL;
     policies = 0;
@@ -670,23 +675,21 @@ UA_AccessControl_default(UA_ServerConfig *config,
             policies++;
         }
 
-        if(config->sessionPKI.verifyCertificate) {
-            ac->userTokenPolicies[policies].tokenType = UA_USERTOKENTYPE_CERTIFICATE;
-            ac->userTokenPolicies[policies].policyId = UA_STRING_ALLOC(CERTIFICATE_POLICY);
+        ac->userTokenPolicies[policies].tokenType = UA_USERTOKENTYPE_CERTIFICATE;
+        ac->userTokenPolicies[policies].policyId = UA_STRING_ALLOC(CERTIFICATE_POLICY);
 #if UA_LOGLEVEL <= 400
-            if(UA_String_equal(utpUri, &UA_SECURITY_POLICY_NONE_URI)) {
-                UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
-                               "x509 Certificate Authentication configured, "
-                               "but no encrypting SecurityPolicy. "
-                               "This can leak credentials on the network.");
-            }
-#endif
-            UA_String_copy(utpUri,
-                               &ac->userTokenPolicies[policies].securityPolicyUri);
-            policies++;
+        if(UA_String_equal(utpUri, &UA_SECURITY_POLICY_NONE_URI)) {
+            UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER,
+                           "x509 Certificate Authentication configured, "
+                           "but no encrypting SecurityPolicy. "
+                           "This can leak credentials on the network.");
         }
+#endif
+        UA_String_copy(utpUri,
+                           &ac->userTokenPolicies[policies].securityPolicyUri);
+        policies++;
 
-        if(usernamePasswordLoginSize > 0) {
+        if(usernamePasswordLoginSize > 0 || loginCallback) {
             ac->userTokenPolicies[policies].tokenType = UA_USERTOKENTYPE_USERNAME;
             ac->userTokenPolicies[policies].policyId = UA_STRING_ALLOC(USERNAME_POLICY);
 #if UA_LOGLEVEL <= 400
@@ -706,6 +709,17 @@ UA_AccessControl_default(UA_ServerConfig *config,
 }
 
 UA_StatusCode
+UA_AccessControl_default(UA_ServerConfig *config,
+                         UA_Boolean allowAnonymous,
+                         const UA_String *userTokenPolicyUri,
+                         size_t usernamePasswordLoginSize,
+                         const UA_UsernamePasswordLogin *usernamePasswordLogin) {
+    return setDefaultAccessControl(config, allowAnonymous, userTokenPolicyUri,
+                                   usernamePasswordLoginSize, usernamePasswordLogin,
+                                   NULL, NULL);
+}
+
+UA_StatusCode
 UA_AccessControl_defaultWithLoginCallback(UA_ServerConfig *config,
                                           UA_Boolean allowAnonymous,
                                           const UA_String *userTokenPolicyUri,
@@ -713,16 +727,7 @@ UA_AccessControl_defaultWithLoginCallback(UA_ServerConfig *config,
                                           const UA_UsernamePasswordLogin *usernamePasswordLogin,
                                           UA_UsernamePasswordLoginCallback loginCallback,
                                           void *loginContext) {
-    AccessControlContext *context;
-    UA_StatusCode sc =
-        UA_AccessControl_default(config, allowAnonymous, userTokenPolicyUri,
-                                 usernamePasswordLoginSize, usernamePasswordLogin);
-    if(sc != UA_STATUSCODE_GOOD)
-        return sc;
-
-    context = (AccessControlContext *)config->accessControl.context;
-    context->loginCallback = loginCallback;
-    context->loginContext = loginContext;
-
-    return UA_STATUSCODE_GOOD;
+    return setDefaultAccessControl(config, allowAnonymous, userTokenPolicyUri,
+                                   usernamePasswordLoginSize, usernamePasswordLogin,
+                                   loginCallback, loginContext);
 }

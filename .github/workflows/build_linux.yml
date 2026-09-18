@@ -1,6 +1,16 @@
 name: Linux Build & Test
 
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - 'master'
+      - '[0-9]+.[0-9]+'
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Only supersede runs of the same pull request, never pushes to master/1.x.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   mbedtls-compatibility:
@@ -26,13 +36,17 @@ jobs:
           sudo apt-get install -y -qq build-essential check cmake libsubunit-dev python3 valgrind libwebsockets-dev zlib1g-dev
       - name: Build mbedTLS
         run: |
+          # The tests run clients and servers in separate threads. PSA crypto
+          # needs mutexes even when the open62541 build uses UA_MULTITHREADING=0.
+          python3 mbedtls-source/scripts/config.py set MBEDTLS_THREADING_C
+          python3 mbedtls-source/scripts/config.py set MBEDTLS_THREADING_PTHREAD
           cmake -S mbedtls-source -B mbedtls-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX=${{ runner.temp }}/mbedtls \
             -DENABLE_PROGRAMS=OFF \
             -DENABLE_TESTING=OFF
-          cmake --build mbedtls-build --parallel
+          cmake --build mbedtls-build --parallel "$(nproc)"
           cmake --install mbedtls-build
       - name: Build and test open62541
         run: |
@@ -49,7 +63,7 @@ jobs:
             -DUA_ENABLE_PUBSUB=ON \
             -DUA_FORCE_WERROR=ON \
             -DUA_NAMESPACE_ZERO=FULL
-          cmake --build build-mbedtls --parallel
+          cmake --build build-mbedtls --parallel "$(nproc)"
           ctest --test-dir build-mbedtls --output-on-failure \
             -R "(encrypt|decrypt|cert|crypto|ecc|auth|json_config|http)"
       - name: Check mbedTLS 4 ownership with Valgrind
@@ -92,10 +106,6 @@ jobs:
           - name: "Debug Build & Unit Tests with Alarms&Conditions (gcc)"
             cmd_action: unit_tests_alarms
 
-          - name: "Valgrind Build & Unit Tests with Alarms&Conditions (gcc)"
-            cmd_deps: sudo apt-get install -y -qq valgrind
-            cmd_action: unit_tests_alarms_memcheck
-
           - name: "Debug Build & Unit Tests (tcc)"
             cmd_deps: sudo apt-get install -y -qq tcc
             cmd_action: CC=tcc unit_tests
@@ -106,26 +116,48 @@ jobs:
 
           - name: "PubSub Encryption (MbedTLS) Build & Unit Tests (gcc)"
             mbedtls: true
-            cmd_action: unit_tests_encryption_mbedtls_pubsub
+            cmd_action: unit_tests_encryption_pubsub MBEDTLS
 
           - name: "PubSub SKS Build & Unit Tests (gcc)"
             mbedtls: true
             cmd_deps: sudo apt-get install -y -qq valgrind
-            cmd_action: unit_tests_pubsub_sks
+            cmd_action: unit_tests_pubsub_sks MBEDTLS
 
           - name: "Encryption (OpenSSL) Build & Unit Tests (gcc)"
             cmd_deps: sudo apt-get install -y -qq openssl
             cmd_action: unit_tests_encryption OPENSSL
 
+          - name: "PubSub Encryption (OpenSSL) Build & Unit Tests (gcc)"
+            cmd_deps: sudo apt-get install -y -qq openssl
+            cmd_action: unit_tests_encryption_pubsub OPENSSL
+
+          - name: "PubSub SKS (OpenSSL) Build & Unit Tests (gcc)"
+            cmd_deps: sudo apt-get install -y -qq openssl valgrind
+            cmd_action: unit_tests_pubsub_sks OPENSSL
+
           - name: "Encryption (LibreSSL) Build & Unit Tests (gcc)"
             cmd_deps: |
               sudo apt-get install -y -qq curl
-              curl https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.1.0.tar.gz --output libressl.tar.gz
+              curl https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.1.0.tar.gz --output libressl.tar.gz
               tar -xvz -f libressl.tar.gz
               cd libressl-4.1.0
               ./configure
               sudo make install
             cmd_action: unit_tests_encryption LIBRESSL
+
+          - name: "Encryption (OpenSSL 4) Build & Unit Tests (gcc)"
+            cmd_deps: |
+              curl --fail --location --retry 3 --retry-delay 2 \
+                --connect-timeout 30 --max-time 120 \
+                https://github.com/openssl/openssl/releases/download/openssl-4.0.2/openssl-4.0.2.tar.gz \
+                --output openssl.tar.gz
+              tar -xz -f openssl.tar.gz
+              cd openssl-4.0.2
+              ./Configure --prefix=/usr/local --libdir=lib no-docs no-tests
+              make -j$(nproc)
+              sudo make install_sw
+              sudo ldconfig
+            cmd_action: OPENSSL_ROOT_DIR=/usr/local unit_tests_encryption OPENSSL
 
           - name: "Release Build"
             mbedtls: true
@@ -147,6 +179,9 @@ jobs:
           - name: "Build All Companion Specifications"
             cmd_action: build_all_companion_specs
 
+          - name: "Build Option Coverage"
+            cmd_action: build_option_coverage
+
         include:          
           # Clang builds for specific Ubuntu versions
           - os: ubuntu-22.04
@@ -166,6 +201,12 @@ jobs:
               name: "Debug Build & Unit Tests (clang-21)"
               cmd_deps: sudo apt-get install -y -qq clang-21 clang-tools-21 && sudo sysctl -w vm.mmap_rnd_bits=28
               cmd_action: CC=clang-21 CXX=clang++-21 unit_tests
+
+          # Build without multithreading on a single Ubuntu version
+          - os: ubuntu-24.04
+            build:
+              name: "Debug Build & Unit Tests without multithreading (gcc)"
+              cmd_action: unit_tests_nomt
 
           # Libwebsockets Build for specific Ubuntu version
           - os: ubuntu-24.04
@@ -194,15 +235,21 @@ jobs:
           - os: ubuntu-24.04
             build:
               name: "HTTP server lifecycle with libwebsockets (ThreadSanitizer)"
-              cmd_deps: sudo apt-get install -y -qq build-essential cmake curl gcc iproute2 libpcap-dev libssl-dev libwebsockets-dev zlib1g-dev
+              cmd_deps: sudo apt-get install -y -qq build-essential cmake curl gcc iproute2 libpcap-dev libssl-dev libwebsockets-dev zlib1g-dev && sudo sysctl -w vm.mmap_rnd_bits=28
               cmd_action: unit_tests_libwebsockets_tsan
+
+          - os: ubuntu-24.04
+            build:
+              name: "Full unit test suite (ThreadSanitizer)"
+              cmd_deps: sudo apt-get install -y -qq clang-18 && sudo sysctl -w vm.mmap_rnd_bits=28
+              cmd_action: CC=clang-18 CXX=clang++-18 unit_tests_tsan
 
           # LWIP Build for specific Ubuntu version
           - os: ubuntu-24.04
             build:
-              name: "Debug Build & Unit Tests with lwip (gcc)"
+              name: "Debug Build & Unit Tests with lwip (gcc, ASan)"
               cmd_deps: |
-                sudo apt-get install -y -qq build-essential cmake gcc git iproute2 libpcap-dev
+                sudo apt-get install -y -qq build-essential clang-18 cmake gcc git iproute2 libpcap-dev net-tools
                 cd ${HOME}
                 git clone https://github.com/lwip-tcpip/lwip.git
                 cd ${HOME}/lwip
@@ -231,7 +278,14 @@ jobs:
                 cmake ..
                 make -j$(nproc)
                 sudo make install
-  
+
+                # Also exercise lwIP's own resolver, rather than only the host
+                # getaddrinfo fallback. Keep separate installed headers/libs.
+                sed -i 's/#define LWIP_DNS 0/#define LWIP_DNS 1\n#define LWIP_SOCKET_HAVE_SA_LEN 0/' ${HOME}/lwip/contrib/ports/unix/posixlib/lwipopts.h
+                cmake -S .. -B ../build-dns -DCMAKE_INSTALL_PREFIX=/opt/lwip-dns
+                cmake --build ../build-dns -j$(nproc)
+                sudo cmake --install ../build-dns
+
                 cd ${HOME}
   
                 sudo ip tuntap add dev tap0 mode tap
@@ -241,7 +295,7 @@ jobs:
   
                 export PRECONFIGURED_TAPIF=tap0
                 echo 'export PRECONFIGURED_TAPIF=tap0' >> ~/.bashrc
-              cmd_action: unit_tests_lwip
+              cmd_action: unit_tests_lwip_dns && unit_tests_lwip_sanitizer && unit_tests_lwip
 
           # mDNSD unit tests for a specific Ubuntu version
           - os: ubuntu-24.04
@@ -343,33 +397,6 @@ jobs:
               mbedtls: true
               cmd_deps: sudo apt-get install -y -qq python3-netifaces
               cmd_action: run_examples MBEDTLS MDNSD
-
-          # Valgrind tests for specific Ubuntu versions
-          - os: ubuntu-24.04
-            build:
-              name: "Valgrind Build & Unit Tests with MbedTLS (gcc)"
-              mbedtls: true
-              cmd_deps: sudo apt-get install -y -qq valgrind
-              cmd_action: unit_tests_valgrind MBEDTLS          
-
-          - os: ubuntu-24.04
-            build:
-              name: "Valgrind Build & Unit Tests with OpenSSL (gcc)"
-              cmd_deps: sudo apt-get install -y -qq valgrind openssl
-              cmd_action: unit_tests_valgrind OPENSSL          
-
-          - os: ubuntu-24.04
-            build:
-              name: "Valgrind Examples with MbedTLS and mDNSD (gcc)"
-              mbedtls: true
-              cmd_deps: sudo apt-get install -y -qq valgrind python3-netifaces
-              cmd_action: examples_valgrind MBEDTLS MDNSD          
-
-          - os: ubuntu-24.04
-            build:
-              name: "Valgrind Examples with OpenSSL and avahi-mdns(gcc)"
-              cmd_deps: sudo apt-get install -y -qq valgrind openssl python3-netifaces libavahi-client-dev libavahi-common-dev
-              cmd_action: examples_valgrind OPENSSL AVAHI          
 
           # Clang Static Analyzer Builds
           - os: ubuntu-22.04

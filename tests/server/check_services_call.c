@@ -34,6 +34,21 @@ methodCallback(UA_Server *serverArg,
     return UA_STATUSCODE_GOOD;
 }
 
+static UA_StatusCode
+methodCallbackBadWithOutput(UA_Server *serverArg,
+         const UA_NodeId *sessionId, void *sessionHandle,
+         const UA_NodeId *methodId, void *methodContext,
+         const UA_NodeId *objectId, void *objectContext,
+         size_t inputSize, const UA_Variant *input,
+         size_t outputSize, UA_Variant *output)
+{
+    /* Write an output value before failing */
+    UA_UInt32 value = 42;
+    if(outputSize > 0)
+        UA_Variant_setScalarCopy(&output[0], &value, &UA_TYPES[UA_TYPES_UINT32]);
+    return UA_STATUSCODE_BADUNEXPECTEDERROR;
+}
+
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
@@ -111,6 +126,26 @@ START_TEST(callMethodAndObjectExistsButMethodHasWrongNodeClass) {
     UA_CallMethodResult_init(&result);
     result = UA_Server_call(server, &callMethodRequest);
     ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADNODECLASSINVALID);
+
+    /* The service must finish synchronously for an invalid method. */
+    UA_CallRequest request;
+    UA_CallRequest_init(&request);
+    request.methodsToCall = &callMethodRequest;
+    request.methodsToCallSize = 1;
+    UA_CallResponse response;
+    UA_CallResponse_init(&response);
+
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    lockServer(server);
+    UA_Boolean finished = Service_Call(server, &server->adminSession, &request, &response);
+    unlockServer(server);
+
+    ck_assert(finished);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_BADNODECLASSINVALID);
+    UA_CallResponse_clear(&response);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(callMethodOnUnrelatedObject) {
@@ -241,6 +276,192 @@ START_TEST(callMethodWithEmptyArgument) {
                     &UA_TYPES[UA_TYPES_STATUSCODE]);
 #endif
 } END_TEST
+
+START_TEST(callMethodWithEmptyOutputArguments) {
+/* Minimal nodeset does not add any method nodes we may call here */
+#if defined(UA_GENERATED_NAMESPACE_ZERO) && defined(UA_ENABLE_SUBSCRIPTIONS)
+    /* Replace the two-element OutputArguments definition with an empty,
+     * correctly typed Argument array. The built-in callback must reject the
+     * resulting outputSize before writing output[0] and output[1]. */
+    UA_DataValue outputArguments;
+    UA_DataValue_init(&outputArguments);
+    outputArguments.hasValue = true;
+    UA_Variant_setArray(&outputArguments.value, UA_EMPTY_ARRAY_SENTINEL, 0,
+                        &UA_TYPES[UA_TYPES_ARGUMENT]);
+    UA_StatusCode res = UA_Server_setVariableNode_internalValueSource(
+        server,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS_OUTPUTARGUMENTS),
+        &outputArguments, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_UInt32 subscriptionId = 0;
+    UA_Variant inputArgument;
+    UA_Variant_init(&inputArgument);
+    UA_Variant_setScalar(&inputArgument, &subscriptionId,
+                         &UA_TYPES[UA_TYPES_UINT32]);
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    req.methodId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS);
+    req.inputArgumentsSize = 1;
+    req.inputArguments = &inputArgument;
+
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADARGUMENTSMISSING);
+    UA_CallMethodResult_clear(&result);
+#endif
+} END_TEST
+
+START_TEST(callMethodBadResultHasNoOutputArguments) {
+    /* Part 4, 5.12.2.2: The outputArguments list shall be empty if the
+     * statusCode Severity is Bad */
+    UA_Argument outputArgument;
+    UA_Argument_init(&outputArgument);
+    outputArgument.name = UA_STRING("Output");
+    outputArgument.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    outputArgument.valueRank = UA_VALUERANK_SCALAR;
+
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US","Bad with output");
+    attr.executable = true;
+    attr.userExecutable = true;
+    UA_StatusCode res =
+        UA_Server_addMethodNode(server, UA_NODEID_STRING(1, "badwithoutput"),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                UA_QUALIFIEDNAME(1, "Bad with output"),
+                                attr, &methodCallbackBadWithOutput,
+                                0, NULL, 1, &outputArgument, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.methodId = UA_NODEID_STRING(1, "badwithoutput");
+    req.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADUNEXPECTEDERROR);
+    ck_assert_uint_eq(result.outputArgumentsSize, 0);
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
+START_TEST(callMethodWithArrayForScalarArgument) {
+/* Minimal nodeset does not add any method nodes we may call here */
+#if defined(UA_GENERATED_NAMESPACE_ZERO) && defined(UA_ENABLE_SUBSCRIPTIONS)
+    /* A null UInt32 array (data NULL) and an empty ExtensionObject array (data
+     * is the sentinel) must not be accepted for the scalar SubscriptionId */
+    UA_Variant inputArguments[2];
+    UA_Variant_init(&inputArguments[0]);
+    inputArguments[0].type = &UA_TYPES[UA_TYPES_UINT32];
+    UA_Variant_init(&inputArguments[1]);
+    UA_Variant_setArray(&inputArguments[1], UA_EMPTY_ARRAY_SENTINEL, 0,
+                        &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+
+    for(size_t i = 0; i < 2; i++) {
+        UA_CallMethodRequest callMethodRequest;
+        UA_CallMethodRequest_init(&callMethodRequest);
+        callMethodRequest.inputArgumentsSize = 1;
+        callMethodRequest.inputArguments = &inputArguments[i];
+        callMethodRequest.methodId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS);
+        callMethodRequest.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+
+        UA_CallMethodResult result;
+        UA_CallMethodResult_init(&result);
+        result = UA_Server_call(server, &callMethodRequest);
+
+        ck_assert_uint_gt(result.inputArgumentResultsSize, 0);
+        ck_assert_int_eq(result.inputArgumentResults[0], UA_STATUSCODE_BADTYPEMISMATCH);
+        ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+
+        UA_CallMethodResult_clear(&result);
+    }
+#endif
+} END_TEST
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+static UA_StatusCode
+recordInputs(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+             const UA_NodeId *methodId, void *methodContext,
+             const UA_NodeId *objectId, void *objectContext,
+             size_t inputSize, const UA_Variant *input,
+             size_t outputSize, UA_Variant *output) {
+    *(size_t*)methodContext = inputSize;
+    for(size_t i = 0; i < inputSize; i++)
+        ck_assert_uint_eq(*(UA_UInt32*)input[i].data, i + 1);
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(callWithOptionalInputs) {
+    UA_Argument args[2];
+    UA_Argument_init(&args[0]);
+    args[0].name = UA_STRING("value");
+    args[0].dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    args[0].valueRank = UA_VALUERANK_SCALAR;
+    args[1] = args[0];
+    args[1].name = UA_STRING("factor");
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.executable = true;
+    size_t received = 0;
+    UA_StatusCode res = UA_Server_addMethodNode(
+        server, UA_NODEID_NULL, req.objectId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Scale"), attr, recordInputs, 2, args,
+        0, NULL, &received, &req.methodId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_NodeId optional = UA_NODEID_NUMERIC(0, UA_NS0ID_HASOPTIONALINPUTARGUMENTDESCRIPTION);
+    UA_NodeId varType = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE);
+    UA_VariableAttributes var = UA_VariableAttributes_default;
+    var.dataType = args[1].dataType;
+    UA_UInt32 values[2] = {1, 2};
+    UA_Variant_setScalar(&var.value, &values[1], &UA_TYPES[UA_TYPES_UINT32]);
+    res = UA_Server_addVariableNode(server, UA_NODEID_NULL, req.methodId, optional,
+                                    UA_QUALIFIEDNAME(1, "factor"), varType, var, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    /* A trailing optional input may be omitted. The first input is required. */
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADARGUMENTSMISSING);
+    UA_CallMethodResult_clear(&result);
+
+    UA_Variant inputs[2];
+    UA_Variant_setScalar(&inputs[0], &values[0], &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&inputs[1], &values[1], &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = inputs;
+    for(size_t n = 1; n <= 2; n++) {
+        req.inputArgumentsSize = n;
+        result = UA_Server_call(server, &req);
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(received, n);
+        UA_CallMethodResult_clear(&result);
+    }
+
+    /* Diagnostics describe only the supplied arguments. */
+    UA_String wrongType = UA_STRING("wrong type");
+    UA_Variant_setScalar(&inputs[0], &wrongType, &UA_TYPES[UA_TYPES_STRING]);
+    req.inputArgumentsSize = 1;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(result.inputArgumentResultsSize, 1);
+    ck_assert_uint_eq(result.inputArgumentResults[0], UA_STATUSCODE_BADTYPEMISMATCH);
+    UA_CallMethodResult_clear(&result);
+
+    /* With both inputs marked optional the callback can receive zero inputs. */
+    res = UA_Server_addVariableNode(server, UA_NODEID_NULL, req.methodId, optional,
+                                    UA_QUALIFIEDNAME(1, "value"), varType, var, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    req.inputArguments = NULL;
+    req.inputArgumentsSize = 0;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(received, 0);
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+#endif
 
 START_TEST(callObjectTypeMethodOnInstance) {
 /* Minimal nodeset does not add any method nodes we may call here */
@@ -404,10 +625,16 @@ int main(void) {
     tcase_add_test(tc_call, callMethodAndObjectExistsButNoFunctionPointerAttached);
     tcase_add_test(tc_call, callMethodNonExecutable);
     tcase_add_test(tc_call, callMethodOnUnrelatedObject);
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    tcase_add_test(tc_call, callWithOptionalInputs);
+#endif
     tcase_add_test(tc_call, callMethodWithMissingArguments);
     tcase_add_test(tc_call, callMethodWithTooManyArguments);
     tcase_add_test(tc_call, callMethodWithWronglyTypedArguments);
     tcase_add_test(tc_call, callMethodWithEmptyArgument);
+    tcase_add_test(tc_call, callMethodWithEmptyOutputArguments);
+    tcase_add_test(tc_call, callMethodBadResultHasNoOutputArguments);
+    tcase_add_test(tc_call, callMethodWithArrayForScalarArgument);
     tcase_add_test(tc_call, callObjectTypeMethodOnInstance);
     tcase_add_test(tc_call, callObjectTypeMethodOnInstance2);
     tcase_add_test(tc_call, callObjectTypeMethod);

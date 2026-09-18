@@ -47,7 +47,7 @@ struct UA_Session {
     UA_NodeId sessionId;
     UA_NodeId authenticationToken;
     UA_String sessionName;
-    UA_Boolean activated;
+    UA_SessionState state;
 
     /* For ECC, client and server exchange ephemeral keys used for the
      * EccEncryptedSecret. The ephemeral keys have to be attached to the session
@@ -72,6 +72,8 @@ struct UA_Session {
                                       * SecureChannel. If the SecureChannel is
                                       * #None, verify and store here. */
     UA_String clientUserIdOfSession;
+    UA_ByteString userCertificate; /* Full certificate for identity comparison */
+    UA_UserTokenType userTokenType;
     UA_Double timeout; /* in ms */
     UA_DateTime validTill;
 

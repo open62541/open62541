@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
  * Copyright (c) 2024 open62541 contributors.
+ * Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  *
  * Unit tests that exercise code paths in the PubSub state machines that are
  * not covered by the existing test suite. The targeted branches are the ones
@@ -21,6 +22,7 @@
  *     addReaderGroup/addWriterGroup.
  *   - Some null-argument and unknown-connection paths in the public
  *     addReaderGroup / addWriterGroup wrappers.
+ *   - A deferred connection delete asks the componentLifecycleCallback once.
  */
 
 #include <open62541/server.h>
@@ -31,6 +33,7 @@
 #include "ua_server_internal.h"
 
 #include "test_helpers.h"
+#include "testing_clock.h"
 
 #include <check.h>
 #include <stdlib.h>
@@ -66,13 +69,8 @@ static void
 teardown(void) {
     if(server == NULL)
         return;
-    /* Only call UA_Server_run_shutdown if the server was actually
-     * started. Tests that exercise the "server not started" branch in
-     * the state machine leave the server unstarted. */
-    if(server->state == UA_LIFECYCLESTATE_STARTED) {
-        UA_Server_run_shutdown(server);
-    }
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
     server = NULL;
     UA_NodeId_init(&connectionIdent);
     UA_NodeId_init(&writerGroupIdent);
@@ -147,6 +145,123 @@ testBeforeStateChangeCallback(UA_Server *s, const UA_NodeId id,
     UA_NodeId_copy(&id, &beforeStateChangeCallbackLastId);
     beforeStateChangeCallbackLastIdValid = true;
 }
+
+/* An enabled connection can be configured before the server and its
+ * ConnectionManagers are started. It remains PAUSED until startup and then
+ * advances automatically to OPERATIONAL. */
+START_TEST(Connection_EnableBeforeStartup_PausesAndRecovers) {
+    UA_PubSubConnectionConfig cfg;
+    memset(&cfg, 0, sizeof(UA_PubSubConnectionConfig));
+    cfg.name = UA_STRING("Pre-start Connection");
+    cfg.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_NetworkAddressUrlDataType addressUrl =
+        {UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_Variant_setScalar(&cfg.address, &addressUrl,
+                         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    cfg.enabled = true;
+
+    UA_StatusCode res =
+        UA_Server_addPubSubConnection(server, &cfg, &connectionIdent);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *connection =
+        UA_PubSubConnection_find(psm, connectionIdent);
+    ck_assert_ptr_ne(connection, NULL);
+    ck_assert_int_eq(connection->head.state, UA_PUBSUBSTATE_PAUSED);
+
+    res = UA_Server_run_startup(server);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(connection->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
+
+/* UA_Server_enableAllPubSubComponents before startup must not start the
+ * PubSubManager. Otherwise the connection opens its transport on a
+ * ConnectionManager that is not started and goes to ERROR. Instead the
+ * components wait in PAUSED and become operational with the server startup. */
+START_TEST(Server_EnableAllBeforeStartup_PausesAndRecovers) {
+    UA_PubSubConnectionConfig cfg;
+    memset(&cfg, 0, sizeof(UA_PubSubConnectionConfig));
+    cfg.name = UA_STRING("Pre-start EnableAll Connection");
+    cfg.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_NetworkAddressUrlDataType addressUrl =
+        {UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4840/")};
+    UA_Variant_setScalar(&cfg.address, &addressUrl,
+                         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    cfg.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
+    cfg.publisherId.id.uint16 = 2234;
+    UA_StatusCode res =
+        UA_Server_addPubSubConnection(server, &cfg, &connectionIdent);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    /* A WriterGroup makes the connection open a send channel */
+    addMinimalWriterGroup();
+
+    res = UA_Server_enableAllPubSubComponents(server);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *connection =
+        UA_PubSubConnection_find(psm, connectionIdent);
+    ck_assert_ptr_ne(connection, NULL);
+    ck_assert_int_eq(connection->head.state, UA_PUBSUBSTATE_PAUSED);
+
+    res = UA_Server_run_startup(server);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(connection->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupIdent);
+    ck_assert_ptr_ne(wg, NULL);
+    ck_assert_int_ne(wg->head.state, UA_PUBSUBSTATE_ERROR);
+} END_TEST
+
+/* A WriterGroup with its own UDP address can be added before the server and
+ * its ConnectionManagers are started. The transport validation is deferred
+ * until startup. */
+START_TEST(WriterGroup_UdpAddressBeforeStartup_IsAccepted) {
+    addMinimalPubSubConnection();
+
+    UA_NetworkAddressUrlDataType addressUrl =
+        {UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4841/")};
+    UA_DatagramWriterGroupTransport2DataType transport;
+    UA_DatagramWriterGroupTransport2DataType_init(&transport);
+    UA_ExtensionObject_setValue(&transport.address, &addressUrl,
+                                &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+
+    UA_UadpWriterGroupMessageDataType messageSettings;
+    UA_UadpWriterGroupMessageDataType_init(&messageSettings);
+
+    UA_WriterGroupConfig cfg;
+    memset(&cfg, 0, sizeof(UA_WriterGroupConfig));
+    cfg.name = UA_STRING("Pre-start WG");
+    cfg.publishingInterval = 100.0;
+    cfg.writerGroupId = 1;
+    cfg.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    UA_ExtensionObject_setValue(&cfg.messageSettings, &messageSettings,
+                                &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    UA_ExtensionObject_setValue(&cfg.transportSettings, &transport,
+                                &UA_TYPES[UA_TYPES_DATAGRAMWRITERGROUPTRANSPORT2DATATYPE]);
+
+    UA_StatusCode res =
+        UA_Server_addWriterGroup(server, connectionIdent, &cfg, &writerGroupIdent);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    /* The deferred validation does not prevent the group from running after
+     * the startup */
+    res = UA_Server_run_startup(server);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_enablePubSubConnection(server, connectionIdent);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_enableWriterGroup(server, writerGroupIdent);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_PubSubState st = UA_PUBSUBSTATE_DISABLED;
+    res = UA_Server_getWriterGroupState(server, writerGroupIdent, &st);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(st, UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
 
 /* WriterGroup: enabling while the parent PubSubConnection is in
  * DISABLED state must land the WriterGroup in the PAUSED state. This
@@ -459,12 +574,62 @@ START_TEST(RemoveReaderGroup_UnknownReturnsBadNotFound) {
     ck_assert_int_eq(res, UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
+/* Removal notifications per component type */
+static size_t removeNotifications[8];
+
+static UA_StatusCode
+removeCountingCallback(UA_Server *s, const UA_NodeId id,
+                       const UA_PubSubComponentType componentType,
+                       UA_Boolean remove) {
+    if(remove && (size_t)componentType < 8)
+        removeNotifications[componentType]++;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* A deferred delete (sockets still open) completes in later EventLoop
+ * iterations. The application is asked only once per component. */
+START_TEST(DeferredDeleteNotifiesOnce) {
+    UA_Server_run_startup(server);
+    addMinimalPubSubConnection();
+    addMinimalWriterGroup();
+    UA_StatusCode res = UA_Server_enableAllPubSubComponents(server);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 5; i++) {
+        UA_fakeSleep(50);
+        UA_Server_run_iterate(server, false);
+    }
+
+    UA_PubSubManager *psm = getPSM(server);
+    memset(removeNotifications, 0, sizeof(removeNotifications));
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    sc->pubSubConfig.componentLifecycleCallback = removeCountingCallback;
+    res = UA_Server_removePubSubConnection(server, connectionIdent);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 100 && psm->connectionsSize > 0; i++) {
+        UA_fakeSleep(50);
+        UA_Server_run_iterate(server, false);
+    }
+    sc->pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(psm->connectionsSize, 0);
+    ck_assert_uint_eq(removeNotifications[UA_PUBSUBCOMPONENT_CONNECTION], 1);
+    ck_assert_uint_eq(removeNotifications[UA_PUBSUBCOMPONENT_WRITERGROUP], 1);
+} END_TEST
+
 static Suite *
 stateMachineSuite(void) {
     Suite *s = suite_create("PubSub state machine edge cases");
 
+    TCase *tc_connection_state =
+        tcase_create("PubSubConnection state-machine branches");
+    tcase_add_checked_fixture(tc_connection_state, setup, teardown);
+    tcase_add_test(tc_connection_state,
+                   Connection_EnableBeforeStartup_PausesAndRecovers);
+    tcase_add_test(tc_connection_state,
+                   Server_EnableAllBeforeStartup_PausesAndRecovers);
+
     TCase *tc_wg_state = tcase_create("WriterGroup state-machine branches");
     tcase_add_checked_fixture(tc_wg_state, setup, teardown);
+    tcase_add_test(tc_wg_state, WriterGroup_UdpAddressBeforeStartup_IsAccepted);
     tcase_add_test(tc_wg_state, WriterGroup_EnableWhileConnectionDisabled_GoesToPaused);
     tcase_add_test(tc_wg_state, WriterGroup_BeforeStateChangeCallbackIsInvoked);
     tcase_add_test(tc_wg_state, WriterGroup_EnableWhenDeleteFlagSet_Fails);
@@ -487,7 +652,9 @@ stateMachineSuite(void) {
     tcase_add_test(tc_api, RemovePubSubConnection_UnknownReturnsBadNotFound);
     tcase_add_test(tc_api, RemoveWriterGroup_UnknownReturnsBadNotFound);
     tcase_add_test(tc_api, RemoveReaderGroup_UnknownReturnsBadNotFound);
+    tcase_add_test(tc_api, DeferredDeleteNotifiesOnce);
 
+    suite_add_tcase(s, tc_connection_state);
     suite_add_tcase(s, tc_wg_state);
     suite_add_tcase(s, tc_rg_state);
     suite_add_tcase(s, tc_api);

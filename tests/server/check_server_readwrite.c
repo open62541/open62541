@@ -13,17 +13,18 @@
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
 #include <open62541/types.h>
+#include <stdlib.h>
 #include <check.h>
 #include "testing_clock.h"
 #include "thread_wrapper.h"
 #include "test_helpers.h"
 
 static UA_Server *server;
-static UA_Boolean running;
+static UA_atomic(uintptr_t) running;
 static THREAD_HANDLE server_thread;
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
@@ -31,13 +32,13 @@ THREAD_CALLBACK(serverloop) {
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
-    running = true;
+    UA_atomic_store(&running, true);
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -325,6 +326,12 @@ START_TEST(srv_getConfig) {
     UA_ServerConfig *config = UA_Server_getConfig(server);
     ck_assert_ptr_ne(config, NULL);
     ck_assert_uint_gt(config->maxSecureChannels, 0);
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+    ck_assert_uint_eq(config->maxSubscriptions, 1024);
+    ck_assert_uint_eq(config->maxSubscriptionsPerSession, 64);
+    ck_assert_uint_eq(config->maxMonitoredItems, 1024 * 32);
+    ck_assert_uint_eq(config->maxMonitoredItemsPerSubscription, 1024 * 32);
+#endif
 } END_TEST
 
 START_TEST(srv_addNamespace) {

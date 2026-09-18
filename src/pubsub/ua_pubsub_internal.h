@@ -10,6 +10,7 @@
  * Copyright (c) 2022 Siemens AG (Author: Thomas Fischer)
  * Copyright (c) 2022 Fraunhofer IOSB (Author: Noel Graf)
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #ifndef UA_PUBSUB_INTERNAL_H_
@@ -256,6 +257,10 @@ typedef struct UA_PubSubConnection {
 UA_PubSubConnection *
 UA_PubSubConnection_find(UA_PubSubManager *psm, const UA_NodeId id);
 
+void
+UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
+                             const UA_ByteString msg);
+
 UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm,
                            const UA_PubSubConnectionConfig *connectionConfig,
@@ -292,6 +297,7 @@ typedef struct UA_DataSetWriter {
     UA_DataSetWriterSample *lastSamples;
 
     UA_UInt16 actualDataSetMessageSequenceCount;
+    UA_DateTime lastDataSetMessageTime;
     UA_Boolean configurationFrozen;
     UA_UInt64 pubSubStateTimerId;
 } UA_DataSetWriter;
@@ -311,6 +317,22 @@ UA_StatusCode
 UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
                                         UA_DataSetWriter *dsw,
                                         UA_DataSetMessage *dsm);
+
+UA_StatusCode
+UA_PubSubDataSetWriter_generateDeltaFrameMessage(UA_PubSubManager *psm,
+                                                 UA_DataSetMessage *dsm,
+                                                 UA_DataSetWriter *dsw);
+
+#ifdef UA_ENABLE_PUBSUB_SKS
+void
+updateSKSKeyStorage(void *application, void *context);
+
+UA_StatusCode
+UA_SecurityGroup_invalidateKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg);
+
+UA_StatusCode
+UA_SecurityGroup_rotateKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg);
+#endif
 
 UA_StatusCode
 UA_DataSetWriter_create(UA_PubSubManager *psm,
@@ -427,6 +449,21 @@ UA_PubSubDataSetField_sampleValue(UA_PubSubManager *psm,
 /*               DataSetReader                */
 /**********************************************/
 
+/* Retain the accepted counter and last receive time for one message stream.
+ * The entry owns its PublisherId; DataSet and NetworkMessage histories are
+ * separate. */
+typedef struct UA_ReaderSequence {
+    struct UA_ReaderSequence *next;
+    UA_PublisherId publisherId;
+    UA_Boolean publisherIdEnabled;
+    UA_Boolean writerGroupIdEnabled;
+    UA_UInt16 writerGroupId;
+    UA_UInt16 writerId;
+    UA_Boolean dataSet;
+    UA_UInt32 sequenceNumber;
+    UA_DateTime lastReceived;
+} UA_ReaderSequence;
+
 struct UA_DataSetReader {
     UA_PubSubComponentHead head;
     LIST_ENTRY(UA_DataSetReader) listEntry;
@@ -434,15 +471,33 @@ struct UA_DataSetReader {
     UA_DataSetReaderConfig config;
     UA_ReaderGroup *linkedReaderGroup;
 
+    UA_ReaderSequence *sequences;
+
     /* MessageReceiveTimeout handling */
     UA_UInt64 msgRcvTimeoutTimerId;
+    UA_Boolean receivedKeyFrame;
+    UA_UInt32 deltaFrameCounter;
+
+    /* Per-target retained values for OverrideValueHandling::LastUsableValue. */
+    UA_DataValue *lastUsableValues;
+    size_t lastUsableValuesSize;
 };
 
 UA_DataSetReader *
 UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id);
 
-/* Process Network Message using DataSetReader */
-void
+/* Check ordering and report whether messages are missing. A preliminary check
+ * refreshes receive time; update also commits the accepted counter. */
+UA_Boolean
+UA_DataSetReader_checkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
+                               const UA_NetworkMessage *nm, UA_UInt16 writerId,
+                               UA_Boolean dataSet, UA_UInt32 number, UA_Byte bits,
+                               UA_Boolean update, UA_Boolean *gap);
+
+/* Validate a DataSetMessage and apply its fields to the targets. Return true
+ * when the message is accepted, even if an individual target rejects its
+ * write. */
+UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm,
                          UA_DataSetReader *dataSetReader,
                          UA_DataSetMessage *dataSetMsg);
@@ -477,6 +532,17 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 /*                ReaderGroup                 */
 /**********************************************/
 
+#define UA_PUBSUB_REPLAY_HISTORY_SIZE 64
+
+typedef struct {
+    UA_Boolean inUse;
+    UA_Boolean publisherIdEnabled;
+    UA_PublisherId publisherId;
+    UA_UInt32 securityTokenId;
+    UA_UInt32 sequenceNumber;
+    UA_UInt64 useCounter;
+} UA_PubSubReplayHistoryEntry;
+
 struct UA_ReaderGroup {
     UA_PubSubComponentHead head;
     LIST_ENTRY(UA_ReaderGroup) listEntry;
@@ -496,6 +562,8 @@ struct UA_ReaderGroup {
     UA_Boolean deleteFlag;
 
     UA_UInt32 securityTokenId;
+    UA_UInt64 replayUseCounter;
+    UA_PubSubReplayHistoryEntry replayHistory[UA_PUBSUB_REPLAY_HISTORY_SIZE];
     UA_UInt32 nonceSequenceNumber; /* To be part of the MessageNonce */
     void *securityPolicyContext;
 #ifdef UA_ENABLE_PUBSUB_SKS
@@ -549,6 +617,9 @@ UA_StatusCode
 verifyAndDecryptNetworkMessage(const UA_Logger *logger, UA_ByteString buffer,
                                Ctx *ctx, UA_NetworkMessage *nm,
                                UA_ReaderGroup *rg);
+
+UA_StatusCode
+UA_ReaderGroup_checkReplay(UA_ReaderGroup *readerGroup, const UA_NetworkMessage *nm);
 
 UA_StatusCode
 UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
@@ -666,6 +737,15 @@ void
 UA_PubSubManager_setState(UA_PubSubManager *psm,
                           UA_LifecycleState state);
 
+UA_PubSubState
+UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
+
+UA_StatusCode
+UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, void *component,
+                                  UA_PubSubComponentType componentType,
+                                  UA_PubSubState targetState,
+                                  UA_StatusCode errorReason);
+
 UA_StatusCode
 UA_PubSubManager_reserveIds(UA_PubSubManager *psm, UA_NodeId sessionId,
                             UA_UInt16 numRegWriterGroupIds,
@@ -686,6 +766,10 @@ UA_PubSubManager_generateUniqueGuid(UA_PubSubManager *psm);
 
 UA_UInt32
 UA_PubSubConfigurationVersionTimeDifference(UA_DateTime now);
+
+UA_StatusCode
+UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
+                                 UA_MessageSecurityMode securityMode);
 
 /************************************/
 /* Information Model Representation */

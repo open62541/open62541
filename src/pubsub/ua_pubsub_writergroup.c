@@ -9,6 +9,8 @@
  * Copyright (c) 2020 Thomas Fischer, Siemens AG
  * Copyright (c) 2021 Fraunhofer IOSB (Author: Jan Hermes)
  * Copyright (c) 2022 Linutronix GmbH (Author: Muddasir Shakil)
+ * Copyright 2025-2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
  */
 
 #include "ua_pubsub_internal.h"
@@ -21,15 +23,52 @@
 #include "ua_pubsub_keystorage.h"
 #endif
 
+#define UA_DATASETMESSAGE_STACK_CAPACITY 16
+
+static UA_StatusCode
+allocDataSetMessageStore(size_t count, UA_UInt16 *stackWriterIds,
+                         UA_DataSetMessage *stackMessages,
+                         UA_UInt16 **writerIds, UA_DataSetMessage **messages) {
+    *writerIds = stackWriterIds;
+    *messages = stackMessages;
+    if(count <= UA_DATASETMESSAGE_STACK_CAPACITY)
+        return UA_STATUSCODE_GOOD;
+    if(count > SIZE_MAX / sizeof(UA_UInt16) ||
+       count > SIZE_MAX / sizeof(UA_DataSetMessage))
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    *writerIds = (UA_UInt16*)UA_calloc(count, sizeof(UA_UInt16));
+    if(!*writerIds)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    *messages = (UA_DataSetMessage*)UA_calloc(count, sizeof(UA_DataSetMessage));
+    if(!*messages) {
+        UA_free(*writerIds);
+        *writerIds = NULL;
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+freeDataSetMessageStore(UA_UInt16 *stackWriterIds,
+                        UA_DataSetMessage *stackMessages,
+                        UA_UInt16 *writerIds, UA_DataSetMessage *messages) {
+    if(messages != stackMessages)
+        UA_free(messages);
+    if(writerIds != stackWriterIds)
+        UA_free(writerIds);
+}
+
 static UA_StatusCode
 encryptAndSign(UA_WriterGroup *wg, const UA_NetworkMessage *nm,
                UA_Byte *signStart, UA_Byte *encryptStart,
                UA_Byte *msgEnd);
 
 static UA_StatusCode
-generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
+generateNetworkMessage(UA_PubSubManager *psm, UA_PubSubConnection *connection,
+                       UA_WriterGroup *wg,
                        UA_DataSetMessage *dsm, UA_UInt16 *writerIds, UA_Byte dsmCount,
-                       UA_ExtensionObject *messageSettings,
+                       UA_UInt16 networkMessageNumber, UA_ExtensionObject *messageSettings,
                         UA_ExtensionObject *transportSettings,
                          UA_NetworkMessage *networkMessage);
 
@@ -62,12 +101,18 @@ UA_WriterGroup_addPublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     if(wg->publishCallbackId != 0)
         return UA_STATUSCODE_GOOD;
 
+    const UA_DateTime *baseTime = (const UA_DateTime *)
+        UA_KeyValueMap_getScalar(&wg->config.groupProperties,
+                                 UA_QUALIFIEDNAME(0, "__publish-basetime"),
+                                 &UA_TYPES[UA_TYPES_DATETIME]);
+    UA_TimerPolicy timerPolicy = baseTime ?
+        UA_TIMERPOLICY_BASETIME : UA_TIMERPOLICY_CURRENTTIME;
+
     /* Use EventLoop for cyclic callbacks */
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
     return el->addTimer(el, UA_WriterGroup_publishCallback,
                         psm, wg, wg->config.publishingInterval,
-                        NULL /* TODO: use basetime */,
-                        UA_TIMERPOLICY_CURRENTTIME,
+                        baseTime, timerPolicy,
                         &wg->publishCallbackId);
 }
 
@@ -84,38 +129,12 @@ UA_WriterGroup_removePublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) 
 #ifdef UA_ENABLE_PUBSUB_SKS
 static UA_StatusCode
 writerGroupAttachSKSKeystorage(UA_PubSubManager *psm, UA_WriterGroup *wg) {
-    /* No SecurityGroup defined */
-    if(UA_String_isEmpty(&wg->config.securityGroupId) || !wg->config.securityPolicy)
-        return UA_STATUSCODE_GOOD;
-
     /* KeyStorage already connected */
     if(wg->keyStorage)
         return UA_STATUSCODE_GOOD;
-
-    /* Does the key storage already exist? */
-    wg->keyStorage = UA_PubSubKeyStorage_find(psm, wg->config.securityGroupId);
-    if(wg->keyStorage) {
-        wg->keyStorage->referenceCount++; /* Increase the ref count */
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Create a new key storage */
-    wg->keyStorage = (UA_PubSubKeyStorage *)UA_calloc(1, sizeof(UA_PubSubKeyStorage));
-    if(!wg->keyStorage)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-
-    /* Initialize the KeyStorage */
-    UA_StatusCode res =
-        UA_PubSubKeyStorage_init(psm, wg->keyStorage, &wg->config.securityGroupId,
-                                 wg->config.securityPolicy, 0, 0);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubKeyStorage_delete(psm, wg->keyStorage);
-        wg->keyStorage = NULL;
-        return res;
-    }
-
-    wg->keyStorage->referenceCount++; /* Increase the ref count */
-    return UA_STATUSCODE_GOOD;
+    return UA_PubSubKeyStorage_acquireForGroup(
+        psm, &wg->config.securityGroupId, wg->config.securityPolicy,
+        wg->config.securityMode, &wg->keyStorage);
 }
 #endif
 
@@ -134,6 +153,18 @@ validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead
                                   "of type JSONWriterGroupMessageDataType");
             return UA_STATUSCODE_BADTYPEMISMATCH;
         }
+
+        /* Require both JSON headers and reject fields the encoder cannot
+         * emit. The remaining mask bits select supported envelope layouts. */
+        const UA_JsonWriterGroupMessageDataType *settings =
+            (const UA_JsonWriterGroupMessageDataType*)ms->content.decoded.data;
+        UA_UInt32 mask = (UA_UInt32)settings->networkMessageContentMask;
+        UA_UInt32 required = UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+            UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER;
+        UA_UInt32 supported = required | UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE |
+            UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID | UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID;
+        if((mask & required) != required || (mask & ~supported) != 0)
+            return UA_STATUSCODE_BADNOTSUPPORTED;
     } else if(config->encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
         if(!UA_ExtensionObject_hasDecodedType(ms,
                 &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE])) {
@@ -167,6 +198,11 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
 
     /* Validate messageSettings type */
     UA_StatusCode res = validateWriterGroupConfig(psm, &c->head, config);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    res = UA_PubSubSecurityPolicy_validate(config->securityPolicy,
+                                            config->securityMode);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -269,9 +305,13 @@ UA_StatusCode
 UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    /* Check with the application if we can remove */
+    UA_PubSubConnection *connection = wg->linkedConnection;
+    UA_assert(connection);
+
+    /* Ask only once for the group. Remaining writers still need to be removed
+     * when a channel-close callback or an explicit retry resumes deletion. */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
+    if(!wg->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
         UA_StatusCode res = server->config.pubSubConfig.
             componentLifecycleCallback(server, wg->head.identifier,
                                        UA_PUBSUBCOMPONENT_WRITERGROUP, true);
@@ -279,18 +319,21 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
             return res;
     }
 
-    UA_PubSubConnection *connection = wg->linkedConnection;
-    UA_assert(connection);
-
     /* Disable (and disconnect) and set the deleteFlag. This prevents a
      * reconnect and triggers the deletion when the last open socket is
      * closed. */
     wg->deleteFlag = true;
-    UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
+    UA_StatusCode res = UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
+    /* A veto must leave the group linked so the writer remains reachable and
+     * can release its PublishedDataSet's configuration freeze on a later retry. */
     UA_DataSetWriter *dsw, *dsw_tmp;
     LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, dsw_tmp) {
-        UA_DataSetWriter_remove(psm, dsw);
+        res = UA_DataSetWriter_remove(psm, dsw);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
     if(wg->config.securityPolicy && wg->securityPolicyContext) {
@@ -333,13 +376,33 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
 UA_StatusCode
 UA_WriterGroupConfig_copy(const UA_WriterGroupConfig *src,
                           UA_WriterGroupConfig *dst) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     memcpy(dst, src, sizeof(UA_WriterGroupConfig));
+    dst->name = UA_STRING_NULL;
+    UA_ExtensionObject_init(&dst->transportSettings);
+    UA_ExtensionObject_init(&dst->messageSettings);
+    dst->groupProperties = UA_KEYVALUEMAP_NULL;
+    dst->securityGroupId = UA_STRING_NULL;
+    dst->securityKeyServices = NULL;
+    dst->localeIds = NULL;
+    dst->headerLayoutUri = UA_STRING_NULL;
+
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_String_copy(&src->name, &dst->name);
     res |= UA_ExtensionObject_copy(&src->transportSettings, &dst->transportSettings);
     res |= UA_ExtensionObject_copy(&src->messageSettings, &dst->messageSettings);
     res |= UA_KeyValueMap_copy(&src->groupProperties, &dst->groupProperties);
     res |= UA_String_copy(&src->securityGroupId, &dst->securityGroupId);
+    res |= UA_Array_copy(src->securityKeyServices,
+                         src->securityKeyServicesSize,
+                         (void**)&dst->securityKeyServices,
+                         &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    res |= UA_Array_copy(src->localeIds, src->localeIdsSize,
+                         (void**)&dst->localeIds, &UA_TYPES[UA_TYPES_STRING]);
+    res |= UA_String_copy(&src->headerLayoutUri, &dst->headerLayoutUri);
+    dst->securityKeyServicesSize =
+        dst->securityKeyServices ? src->securityKeyServicesSize : 0;
+    dst->localeIdsSize =
+        dst->localeIds ? src->localeIdsSize : 0;
     if(res != UA_STATUSCODE_GOOD)
         UA_WriterGroupConfig_clear(dst);
     return res;
@@ -407,6 +470,13 @@ UA_WriterGroupConfig_clear(UA_WriterGroupConfig *writerGroupConfig) {
     UA_ExtensionObject_clear(&writerGroupConfig->messageSettings);
     UA_KeyValueMap_clear(&writerGroupConfig->groupProperties);
     UA_String_clear(&writerGroupConfig->securityGroupId);
+    UA_Array_delete(writerGroupConfig->securityKeyServices,
+                    writerGroupConfig->securityKeyServicesSize,
+                    &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    UA_Array_delete(writerGroupConfig->localeIds,
+                    writerGroupConfig->localeIdsSize,
+                    &UA_TYPES[UA_TYPES_STRING]);
+    UA_String_clear(&writerGroupConfig->headerLayoutUri);
     memset(writerGroupConfig, 0, sizeof(UA_WriterGroupConfig));
 }
 
@@ -628,6 +698,36 @@ sendNetworkMessageBuffer(UA_PubSubManager *psm, UA_WriterGroup *wg,
     wg->sequenceNumber++;
 }
 
+static UA_StatusCode
+setDataSetClassId(UA_WriterGroup *wg, UA_NetworkMessage *nm,
+                  const UA_UInt16 *writerIds, size_t dsmCount) {
+    /* A class id describes every DataSetMessage in this NetworkMessage. */
+    if(nm->dataSetClassIdEnabled) {
+        for(size_t i = 0; i < dsmCount; i++) {
+            UA_DataSetWriter *dsw;
+            LIST_FOREACH(dsw, &wg->writers, listEntry) {
+                if(dsw->config.dataSetWriterId == writerIds[i])
+                    break;
+            }
+            if(!dsw)
+                return UA_STATUSCODE_BADINTERNALERROR;
+
+            /* Use the first writer's class for the envelope and require all
+             * other writers in this batch to share it. Heartbeats use the
+             * null class. */
+            UA_Guid classId = UA_GUID_NULL;
+            if(dsw->connectedDataSet)
+                classId = dsw->connectedDataSet->dataSetMetaData.dataSetClassId;
+            if(i == 0)
+                nm->dataSetClassId = classId;
+            else if(!UA_Guid_equal(&nm->dataSetClassId, &classId))
+                return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        }
+    }
+
+    return UA_STATUSCODE_GOOD;
+}
+
 #ifdef UA_ENABLE_JSON_ENCODING
 static UA_StatusCode
 sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, UA_WriterGroup *wg,
@@ -643,21 +743,55 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
     nm.publisherIdEnabled = true;
     nm.publisherId = connection->config.publisherId;
 
+    /* Apply explicit JSON header and layout choices. Without message
+     * settings, keep the default envelope with a PublisherId and Messages
+     * array. */
+    if(UA_ExtensionObject_hasDecodedType(&wg->config.messageSettings,
+           &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE])) {
+        const UA_JsonWriterGroupMessageDataType *settings =
+            (const UA_JsonWriterGroupMessageDataType*)wg->config.messageSettings.content.decoded.data;
+        UA_UInt32 mask = (UA_UInt32)settings->networkMessageContentMask;
+        nm.publisherIdEnabled = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID) != 0;
+        nm.dataSetClassIdEnabled = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
+        nm.jsonSingleDataSetMessage = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE) != 0;
+    }
+    UA_StatusCode classResult = setDataSetClassId(wg, &nm, writerIds, dsmCount);
+    UA_CHECK_STATUS(classResult, return classResult);
+
+    /* Use one globally unique identifier for this message, including both the
+     * size calculation and encoding passes. */
+    UA_Guid messageId = UA_Guid_random();
+    UA_Byte messageIdBuffer[36];
+    nm.messageId = UA_BYTESTRING_NULL;
+    nm.messageId.data = messageIdBuffer;
+    nm.messageId.length = sizeof(messageIdBuffer);
+    UA_StatusCode idResult = UA_Guid_print(&messageId, &nm.messageId);
+    UA_CHECK_STATUS(idResult, return idResult);
+
     for(size_t i = 0; i < dsmCount; i++)
         nm.dataSetWriterIds[i] = writerIds[i];
 
     PubSubEncodeJsonCtx ctx;
     memset(&ctx, 0, sizeof(PubSubEncodeJsonCtx));
 
-    /* Prepare the metadata to encode the DataSetMessages */
+    /* Collect field metadata for the DataSetMessages in this group. */
     size_t i = 0;
-    UA_STACKARRAY(UA_DataSetMessage_EncodingMetaData, emd, wg->writersCount);
-    memset(emd, 0, sizeof(UA_DataSetMessage_EncodingMetaData) * wg->writersCount);
+    UA_DataSetMessage_EncodingMetaData stackMetaData[UA_PUBSUB_METADATA_STACK_CAPACITY];
+    UA_DataSetMessage_EncodingMetaData *emd =
+        allocEncodingMetaData(wg->writersCount, stackMetaData);
+    if(!emd)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     ctx.eo.metaData = emd;
     ctx.eo.metaDataSize = wg->writersCount;
     UA_DataSetWriter *dsw;
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
         emd[i].dataSetWriterId = dsw->config.dataSetWriterId;
+        if(UA_ExtensionObject_hasDecodedType(&dsw->config.messageSettings,
+               &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE])) {
+            const UA_UadpDataSetWriterMessageDataType *settings =
+                (const UA_UadpDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+            emd[i].configuredSize = settings->configuredSize;
+        }
         UA_PublishedDataSet *pds = dsw->connectedDataSet;
         if(pds) {
             emd[i].fields = pds->dataSetMetaData.fields;
@@ -666,12 +800,25 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
         i++;
     }
 
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+
     /* Compute the message length */
     size_t msgSize = UA_NetworkMessage_calcSizeJson(&nm, &ctx.eo, NULL);
+    if(msgSize == 0) {
+        res = UA_STATUSCODE_BADENCODINGERROR;
+        goto cleanup;
+    }
+    if(wg->config.maxNetworkMessageSize > 0 &&
+       msgSize > wg->config.maxNetworkMessageSize) {
+        res = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        goto cleanup;
+    }
 
     UA_ConnectionManager *cm = connection->cm;
-    if(!cm)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!cm) {
+        res = UA_STATUSCODE_BADINTERNALERROR;
+        goto cleanup;
+    }
 
     /* Select the wg sendchannel if configured */
     uintptr_t sendChannel = connection->sendChannel;
@@ -679,13 +826,14 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
         sendChannel = wg->sendChannel;
     if(sendChannel == 0) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Cannot send, no open connection");
-        return UA_STATUSCODE_BADINTERNALERROR;
+        res = UA_STATUSCODE_BADINTERNALERROR;
+        goto cleanup;
     }
 
     /* Allocate the buffer */
     UA_ByteString buf;
-    UA_StatusCode res = cm->allocNetworkBuffer(cm, sendChannel, &buf, msgSize);
-    UA_CHECK_STATUS(res, return res);
+    res = cm->allocNetworkBuffer(cm, sendChannel, &buf, msgSize);
+    UA_CHECK_STATUS(res, goto cleanup);
 
     /* Encode the message */
     ctx.ctx.pos = buf.data;
@@ -693,22 +841,101 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
     res = UA_NetworkMessage_encodeJsonInternal(&ctx, &nm);
     if(res != UA_STATUSCODE_GOOD) {
         cm->freeNetworkBuffer(cm, sendChannel, &buf);
-        return res;
+        goto cleanup;
     }
     UA_assert(ctx.ctx.pos == ctx.ctx.end);
 
     /* Send the prepared messages */
     sendNetworkMessageBuffer(psm, wg, connection, sendChannel, &buf);
-    return UA_STATUSCODE_GOOD;
+ cleanup:
+    freeEncodingMetaData(emd, stackMetaData);
+    return res;
 }
 #endif
 
+static void
+clearPromotedFields(UA_NetworkMessage *nm) {
+    if(nm->promotedFields)
+        UA_Array_delete(nm->promotedFields, nm->promotedFieldsSize,
+                        &UA_TYPES[UA_TYPES_VARIANT]);
+    nm->promotedFields = NULL;
+    nm->promotedFieldsSize = 0;
+}
+
+/* Collect promoted fields only from the writers present in this
+ * NetworkMessage. */
 static UA_StatusCode
-generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
+UA_WriterGroup_collectPromotedFields(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                                      const UA_UInt16 *writerIds,
+                                      size_t writerIdsSize,
+                                      UA_NetworkMessage *nm) {
+    size_t promotedCount = 0;
+    for(size_t i = 0; i < writerIdsSize; i++) {
+        UA_DataSetWriter *dsw;
+        LIST_FOREACH(dsw, &wg->writers, listEntry) {
+            if(dsw->config.dataSetWriterId == writerIds[i])
+                break;
+        }
+        if(dsw && dsw->connectedDataSet)
+            promotedCount += dsw->connectedDataSet->promotedFieldsCount;
+    }
+    if(promotedCount == 0)
+        return UA_STATUSCODE_GOOD;
+    if(promotedCount > UA_UINT16_MAX)
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+
+    /* Allocate the promoted fields array */
+    nm->promotedFields = (UA_Variant*)
+        UA_calloc(promotedCount, sizeof(UA_Variant));
+    if(!nm->promotedFields)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    nm->promotedFieldsSize = 0;
+
+    /* Sample promoted field values from the included PDSs. */
+    for(size_t i = 0; i < writerIdsSize; i++) {
+        UA_DataSetWriter *dsw;
+        LIST_FOREACH(dsw, &wg->writers, listEntry) {
+            if(dsw->config.dataSetWriterId == writerIds[i])
+                break;
+        }
+        if(!dsw)
+            continue;
+        UA_PublishedDataSet *pds = dsw->connectedDataSet;
+        if(!pds || pds->promotedFieldsCount == 0)
+            continue;
+        UA_DataSetField *dsf;
+        TAILQ_FOREACH(dsf, &pds->fields, listEntry) {
+            if(!dsf->config.field.variable.promotedField)
+                continue;
+            UA_DataValue value;
+            UA_DataValue_init(&value);
+            UA_PubSubDataSetField_sampleValue(psm, dsf, &value);
+            /* Copy only the value (Variant), not the full DataValue */
+            UA_StatusCode rv = UA_Variant_copy(&value.value,
+                                               &nm->promotedFields[nm->promotedFieldsSize]);
+            UA_DataValue_clear(&value);
+            if(rv != UA_STATUSCODE_GOOD) {
+                clearPromotedFields(nm);
+                return rv;
+            }
+            nm->promotedFieldsSize++;
+        }
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+generateNetworkMessage(UA_PubSubManager *psm, UA_PubSubConnection *connection,
+                       UA_WriterGroup *wg,
                        UA_DataSetMessage *dsm, UA_UInt16 *writerIds, UA_Byte dsmCount,
-                       UA_ExtensionObject *messageSettings,
+                       UA_UInt16 networkMessageNumber, UA_ExtensionObject *messageSettings,
                        UA_ExtensionObject *transportSettings,
                        UA_NetworkMessage *nm) {
+    /* Defense-in-depth: the dataSetWriterIds array in UA_NetworkMessage is
+     * fixed at UA_NETWORKMESSAGE_MAXMESSAGECOUNT (32) entries. Reject callers
+     * that would overflow it. */
+    if(dsmCount > UA_NETWORKMESSAGE_MAXMESSAGECOUNT)
+        return UA_STATUSCODE_BADINTERNALERROR;
     UA_UadpWriterGroupMessageDataType tmpWgm;
     UA_UadpWriterGroupMessageDataType *wgm;
     if(UA_ExtensionObject_hasDecodedType(messageSettings,
@@ -744,7 +971,13 @@ generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
     nm->timestampEnabled =
         ((u64)wgm->networkMessageContentMask &
          (u64)UA_UADPNETWORKMESSAGECONTENTMASK_TIMESTAMP) != 0;
-    nm->picosecondsEnabled =
+    if(nm->timestampEnabled) {
+        UA_EventLoop *el = psm->drv.server->config.eventLoop;
+        nm->timestamp = el->dateTime_now(el);
+    }
+    /* The EventLoop clock has 100 ns resolution, so the remainder is zero. */
+    nm->picoseconds = 0;
+    nm->picosecondsEnabled = nm->timestampEnabled &&
         ((u64)wgm->networkMessageContentMask &
          (u64)UA_UADPNETWORKMESSAGECONTENTMASK_PICOSECONDS) != 0;
     nm->dataSetClassIdEnabled =
@@ -754,6 +987,9 @@ generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
         ((u64)wgm->networkMessageContentMask &
          (u64)UA_UADPNETWORKMESSAGECONTENTMASK_PROMOTEDFIELDS) != 0;
 
+    UA_StatusCode classResult = setDataSetClassId(wg, nm, writerIds, dsmCount);
+    UA_CHECK_STATUS(classResult, return classResult);
+
     /* Set the SecurityHeader */
     if(wg->config.securityMode > UA_MESSAGESECURITYMODE_NONE) {
         nm->securityEnabled = true;
@@ -761,18 +997,35 @@ generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
         if(wg->config.securityMode >= UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
             nm->securityHeader.networkMessageEncrypted = true;
         nm->securityHeader.securityTokenId = wg->securityTokenId;
+        /* A wrapped nonce sequence requires the receiver to reset its key
+         * nonce state before processing this message. */
+        nm->securityHeader.forceKeyReset = (wg->nonceSequenceNumber == 0);
 
-        /* Generate the MessageNonce. Four random bytes followed by a four-byte
-         * sequence number */
+        /* Generate the MessageNonce. Key-material length and per-message
+         * nonce length are distinct policy properties. The final four bytes
+         * carry the monotonically increasing sequence component. */
         UA_PubSubSecurityPolicy *sp = wg->config.securityPolicy;
-        UA_ByteString nonce = {4, nm->securityHeader.messageNonce};
+        if(!sp)
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+        size_t nonceLen = sp->messageNonceLength;
+        if(nonceLen < sizeof(UA_UInt32) ||
+           nonceLen > UA_NETWORKMESSAGE_MAX_NONCE_LENGTH)
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+        size_t randomLen = nonceLen - sizeof(UA_UInt32);
+        UA_ByteString nonce = {randomLen, nm->securityHeader.messageNonce};
         UA_StatusCode rv = sp->generateNonce(sp, wg->securityPolicyContext, &nonce);
         if(rv != UA_STATUSCODE_GOOD)
             return rv;
-        UA_Byte *pos = &nm->securityHeader.messageNonce[4];
-        const UA_Byte *end = &nm->securityHeader.messageNonce[8];
-        UA_UInt32_encodeBinary(&wg->nonceSequenceNumber, &pos, end);
-        nm->securityHeader.messageNonceSize = 8;
+        UA_Byte *pos = &nm->securityHeader.messageNonce[randomLen];
+        const UA_Byte *end = &nm->securityHeader.messageNonce[nonceLen];
+        rv = UA_UInt32_encodeBinary(&wg->nonceSequenceNumber, &pos, end);
+        if(rv != UA_STATUSCODE_GOOD)
+            return rv;
+        nm->securityHeader.messageNonceSize = (UA_Byte)nonceLen;
+        /* Spec 7.2.3: For a given security key a unique nonce shall be
+         * generated for every NetworkMessage. The sequence part
+         * must be incremented per message (the random bytes also change). */
+        wg->nonceSequenceNumber++;
     }
 
     nm->version = 1;
@@ -790,7 +1043,7 @@ generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
 
     nm->groupHeader.writerGroupId = wg->config.writerGroupId;
     /* number of the NetworkMessage inside a PublishingInterval */
-    nm->groupHeader.networkMessageNumber = 1;
+    nm->groupHeader.networkMessageNumber = networkMessageNumber;
     nm->payload.dataSetMessages = dsm;
     nm->messageCount = dsmCount;
 
@@ -803,30 +1056,49 @@ generateNetworkMessage(UA_PubSubConnection *connection, UA_WriterGroup *wg,
 static UA_StatusCode
 sendNetworkMessageBinary(UA_PubSubManager *psm, UA_PubSubConnection *connection,
                          UA_WriterGroup *wg, UA_DataSetMessage *dsm, UA_UInt16 *writerIds,
-                         UA_Byte dsmCount) {
+                         UA_Byte dsmCount, UA_UInt16 networkMessageNumber) {
     UA_NetworkMessage nm;
     memset(&nm, 0, sizeof(UA_NetworkMessage));
 
     /* Fill the message structure */
     UA_StatusCode rv =
-        generateNetworkMessage(connection, wg, dsm, writerIds, dsmCount,
-                               &wg->config.messageSettings,
+        generateNetworkMessage(psm, connection, wg, dsm, writerIds, dsmCount,
+                               networkMessageNumber, &wg->config.messageSettings,
                                &wg->config.transportSettings, &nm);
     UA_CHECK_STATUS(rv, return rv);
+
+    /* Copy promoted field values into the header when the content mask
+     * requests them. Collect only fields from writers in this message. */
+    if(nm.promotedFieldsEnabled) {
+        rv = UA_WriterGroup_collectPromotedFields(psm, wg, writerIds,
+                                                   dsmCount, &nm);
+        UA_CHECK_STATUS(rv, return rv);
+    }
 
     PubSubEncodeCtx ctx;
     memset(&ctx, 0, sizeof(PubSubEncodeCtx));
 
-    /* Prepare the metadata with information from the readers to decode the
-     * DataSetMessages */
+    /* Pass each writer's field metadata and configured size to the encoder.
+     * ConfiguredSize controls padding inside the NetworkMessage. */
     size_t i = 0;
-    UA_STACKARRAY(UA_DataSetMessage_EncodingMetaData, emd, wg->writersCount);
-    memset(emd, 0, sizeof(UA_DataSetMessage_EncodingMetaData) * wg->writersCount);
+    UA_DataSetMessage_EncodingMetaData stackMetaData[UA_PUBSUB_METADATA_STACK_CAPACITY];
+    UA_DataSetMessage_EncodingMetaData *emd =
+        allocEncodingMetaData(wg->writersCount, stackMetaData);
+    if(!emd) {
+        clearPromotedFields(&nm);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     ctx.eo.metaData = emd;
     ctx.eo.metaDataSize = wg->writersCount;
     UA_DataSetWriter *dsw;
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
         emd[i].dataSetWriterId = dsw->config.dataSetWriterId;
+        if(UA_ExtensionObject_hasDecodedType(&dsw->config.messageSettings,
+               &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE])) {
+            const UA_UadpDataSetWriterMessageDataType *settings =
+                (const UA_UadpDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+            emd[i].configuredSize = settings->configuredSize;
+        }
         UA_PublishedDataSet *pds = dsw->connectedDataSet;
         if(pds) {
             emd[i].fields = pds->dataSetMetaData.fields;
@@ -838,19 +1110,31 @@ sendNetworkMessageBinary(UA_PubSubManager *psm, UA_PubSubConnection *connection,
     /* Compute the message size. Add the overhead for the security signature.
      * There is no padding and the encryption incurs no size overhead. */
     size_t msgSize = UA_NetworkMessage_calcSizeBinaryInternal(&ctx, &nm);
-    if(msgSize == 0)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    if(msgSize == 0) {
+        rv = UA_STATUSCODE_BADINTERNALERROR;
+        goto cleanup;
+    }
 
     /* Add the overhead for the security signature.
-     * There is no padding and the encryption incurs no size overhead. */
+     * There is no padding and the encryption incurs no size overhead.
+     * Use the same context (wg->securityPolicyContext) that the actual
+     * sign call in signEncrypt uses at line 582. Using sp->policyContext
+     * here could report a different signature size and mis-size the buffer. */
     if(wg->config.securityMode > UA_MESSAGESECURITYMODE_NONE) {
         UA_PubSubSecurityPolicy *sp = wg->config.securityPolicy;
-        msgSize += sp->getSignatureSize(sp, sp->policyContext);
+        msgSize += sp->getSignatureSize(sp, wg->securityPolicyContext);
+    }
+    if(wg->config.maxNetworkMessageSize > 0 &&
+       msgSize > wg->config.maxNetworkMessageSize) {
+        rv = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        goto cleanup;
     }
 
     UA_ConnectionManager *cm = connection->cm;
-    if(!cm)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!cm) {
+        rv = UA_STATUSCODE_BADINTERNALERROR;
+        goto cleanup;
+    }
 
     /* Select the wg sendchannel if configured */
     uintptr_t sendChannel = connection->sendChannel;
@@ -858,13 +1142,14 @@ sendNetworkMessageBinary(UA_PubSubManager *psm, UA_PubSubConnection *connection,
         sendChannel = wg->sendChannel;
     if(sendChannel == 0) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Cannot send, no open connection");
-        return UA_STATUSCODE_BADINTERNALERROR;
+        rv = UA_STATUSCODE_BADINTERNALERROR;
+        goto cleanup;
     }
 
     /* Allocate the buffer. Allocate on the stack if the buffer is small. */
     UA_ByteString buf = UA_BYTESTRING_NULL;
     rv = cm->allocNetworkBuffer(cm, sendChannel, &buf, msgSize);
-    UA_CHECK_STATUS(rv, return rv);
+    UA_CHECK_STATUS(rv, goto cleanup);
 
     /* Encode and encrypt the message */
     ctx.ctx.pos = buf.data;
@@ -872,18 +1157,28 @@ sendNetworkMessageBinary(UA_PubSubManager *psm, UA_PubSubConnection *connection,
     rv = encodeNetworkMessage(wg, &ctx, &nm, &buf);
     if(rv != UA_STATUSCODE_GOOD) {
         cm->freeNetworkBuffer(cm, sendChannel, &buf);
-        return rv;
+        goto cleanup;
     }
 
     /* Send out the message */
     sendNetworkMessageBuffer(psm, wg, connection, sendChannel, &buf);
-    return UA_STATUSCODE_GOOD;
+ cleanup:
+    freeEncodingMetaData(emd, stackMetaData);
+    clearPromotedFields(&nm);
+    return rv;
 }
 
 static void
 sendNetworkMessage(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_PubSubConnection *connection,
-                   UA_DataSetMessage *dsm, UA_UInt16 *writerIds, UA_Byte dsmCount) {
-    if(dsmCount >= UA_NETWORKMESSAGE_MAXMESSAGECOUNT) {
+                   UA_DataSetMessage *dsm, UA_UInt16 *writerIds, UA_Byte dsmCount,
+                   UA_UInt32 networkMessageNumber) {
+    /* Stop publishing if the message number for this interval cannot fit in
+     * the UADP header, or the batch exceeds the supported payload count. */
+    if(networkMessageNumber > UA_UINT16_MAX) {
+        UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_ERROR);
+        return;
+    }
+    if(dsmCount > UA_NETWORKMESSAGE_MAXMESSAGECOUNT) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg,
                             "More DataSetMessages than allowed in "
                             "UA_NETWORKMESSAGE_MAXMESSAGECOUNT");
@@ -894,7 +1189,8 @@ sendNetworkMessage(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_PubSubConnectio
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     switch(wg->config.encodingMimeType) {
     case UA_PUBSUB_ENCODING_UADP:
-        res = sendNetworkMessageBinary(psm, connection, wg, dsm, writerIds, dsmCount);
+        res = sendNetworkMessageBinary(psm, connection, wg, dsm, writerIds, dsmCount,
+                                       (UA_UInt16)networkMessageNumber);
         break;
 #ifdef UA_ENABLE_JSON_ENCODING
     case UA_PUBSUB_ENCODING_JSON:
@@ -939,8 +1235,11 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
         return;
     }
 
-    /* Extract DataSetOrdering from messageSettings */
+    /* Read the ordering and layout settings that determine how writers can
+     * share a NetworkMessage. */
     UA_DataSetOrderingType dataSetOrdering = UA_DATASETORDERINGTYPE_UNDEFINED;
+    UA_Boolean includeClassId = false;
+    UA_Boolean singleJsonMessage = false;
     if(wg->config.messageSettings.encoding == UA_EXTENSIONOBJECT_DECODED ||
        wg->config.messageSettings.encoding == UA_EXTENSIONOBJECT_DECODED_NODELETE) {
         if(wg->config.messageSettings.content.decoded.type ==
@@ -948,6 +1247,16 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
             UA_UadpWriterGroupMessageDataType *wgm =
                 (UA_UadpWriterGroupMessageDataType *)wg->config.messageSettings.content.decoded.data;
             dataSetOrdering = wgm->dataSetOrdering;
+            includeClassId = (wgm->networkMessageContentMask &
+                             UA_UADPNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
+        } else if(wg->config.messageSettings.content.decoded.type ==
+                  &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]) {
+            const UA_JsonWriterGroupMessageDataType *settings =
+                (const UA_JsonWriterGroupMessageDataType*)wg->config.messageSettings.content.decoded.data;
+            includeClassId = (settings->networkMessageContentMask &
+                             UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
+            singleJsonMessage = (settings->networkMessageContentMask &
+                                 UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE) != 0;
         }
     }
 
@@ -958,12 +1267,32 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
     if(maxDSM == 0)
         maxDSM = 1; /* Send at least one dsm */
 
-    /* For AscendingWriterIdSingle, only one DataSetMessage per NetworkMessage */
-    if(dataSetOrdering == UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE)
+    /* Single-message layouts override the configured batch size. */
+    if(dataSetOrdering == UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE || singleJsonMessage)
         maxDSM = 1;
 
+    if(wg->writersCount == 0) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
+                              "Cannot publish -- No Writers are configured");
+        unlockServer(psm->drv.server);
+        return;
+    }
+
     /* Build array of enabled writers for ordering (DataSetOrdering, OPC UA Part 14 6.3.1.1.3) */
-    UA_STACKARRAY(UA_DataSetWriter*, writers, wg->writersCount);
+    UA_DataSetWriter *stackWriters[UA_DATASETMESSAGE_STACK_CAPACITY];
+    UA_DataSetWriter **writers = stackWriters;
+    size_t writersCount = wg->writersCount;
+    if(writersCount > UA_DATASETMESSAGE_STACK_CAPACITY) {
+        if(writersCount > SIZE_MAX / sizeof(*writers)) {
+            unlockServer(psm->drv.server);
+            return;
+        }
+        writers = (UA_DataSetWriter**)UA_calloc(writersCount, sizeof(*writers));
+        if(!writers) {
+            unlockServer(psm->drv.server);
+            return;
+        }
+    }
     size_t enabledWriters = 0;
     UA_DataSetWriter *dsw;
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
@@ -976,6 +1305,8 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
     if(enabledWriters == 0) {
         UA_LOG_WARNING_PUBSUB(psm->logging, wg,
                               "Cannot publish -- No Writers are enabled");
+        if(writers != stackWriters)
+            UA_free(writers);
         unlockServer(psm->drv.server);
         return;
     }
@@ -996,13 +1327,28 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
         }
     }
 
-    /* It is possible to put several DataSetMessages into one NetworkMessage.
-     * But only if they do not contain promoted fields. NM with promoted fields
-     * are sent out right away. The others are kept in a buffer for
-     * "batching". */
+    /* Send promoted fields immediately and retain other messages for
+     * batching. Number all NetworkMessages in this publishing interval
+     * consecutively, starting at one. */
     size_t dsmCount = 0;
-    UA_STACKARRAY(UA_UInt16, dsWriterIds, enabledWriters);
-    UA_STACKARRAY(UA_DataSetMessage, dsmStore, enabledWriters);
+    UA_UInt32 networkMessageNumber = 1;
+    UA_UInt16 stackWriterIds[UA_DATASETMESSAGE_STACK_CAPACITY];
+    UA_DataSetMessage stackMessages[UA_DATASETMESSAGE_STACK_CAPACITY];
+    UA_Guid stackClassIds[UA_DATASETMESSAGE_STACK_CAPACITY];
+    UA_UInt16 *dsWriterIds;
+    UA_DataSetMessage *dsmStore;
+    UA_Guid *classIds = stackClassIds;
+    UA_StatusCode res = allocDataSetMessageStore(
+        enabledWriters, stackWriterIds, stackMessages, &dsWriterIds, &dsmStore);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    if(enabledWriters > UA_DATASETMESSAGE_STACK_CAPACITY) {
+        if(enabledWriters > SIZE_MAX / sizeof(*classIds))
+            goto cleanup;
+        classIds = (UA_Guid*)UA_calloc(enabledWriters, sizeof(*classIds));
+        if(!classIds)
+            goto cleanup;
+    }
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
     for(size_t i = 0; i < enabledWriters; i++) {
@@ -1013,8 +1359,9 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
 
         /* Generate the DSM */
         dsWriterIds[dsmCount] = dsw->config.dataSetWriterId;
-        UA_StatusCode res =
-            UA_DataSetWriter_generateDataSetMessage(psm, dsw, &dsmStore[dsmCount]);
+        res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &dsmStore[dsmCount]);
+        if(res == UA_STATUSCODE_GOODNODATA)
+            continue;
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, dsw,
                                 "PubSub Publish: DataSetMessage creation failed");
@@ -1026,12 +1373,13 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
         if(pds && pds->promotedFieldsCount > 0) {
             wg->lastPublishTimeStamp = el->dateTime_nowMonotonic(el);
             sendNetworkMessage(psm, wg, connection, &dsmStore[dsmCount],
-                               &dsWriterIds[dsmCount], 1);
+                               &dsWriterIds[dsmCount], 1, networkMessageNumber++);
 
             UA_DataSetMessage_clear(&dsmStore[dsmCount]);
             continue; /* Don't increase the dsmCount, reuse the slot */
         }
 
+        classIds[dsmCount] = pds ? pds->dataSetMetaData.dataSetClassId : UA_GUID_NULL;
         dsmCount++;
     }
 
@@ -1040,17 +1388,31 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
     for(size_t i = 0; i < dsmCount; i += nmDsmCount) {
         /* How many dsm are batched in this iteration? */
         nmDsmCount = (i + maxDSM > dsmCount) ? (UA_Byte)(dsmCount - i) : maxDSM;
+        /* Preserve writer ordering while splitting different DataSet classes. */
+        if(includeClassId) {
+            for(UA_Byte j = 1; j < nmDsmCount; j++) {
+                if(!UA_Guid_equal(&classIds[i], &classIds[i + j])) {
+                    nmDsmCount = j;
+                    break;
+                }
+            }
+        }
         wg->lastPublishTimeStamp = el->dateTime_nowMonotonic(el);
         /* Send the batched messages */
         sendNetworkMessage(psm, wg, connection, &dsmStore[i],
-                           &dsWriterIds[i], nmDsmCount);
+                           &dsWriterIds[i], nmDsmCount, networkMessageNumber++);
     }
 
+ cleanup:
     /* Clean up DSM */
     for(size_t i = 0; i < dsmCount; i++) {
         UA_DataSetMessage_clear(&dsmStore[i]);
     }
-
+    freeDataSetMessageStore(stackWriterIds, stackMessages, dsWriterIds, dsmStore);
+    if(classIds != stackClassIds)
+        UA_free(classIds);
+    if(writers != stackWriters)
+        UA_free(writers);
     unlockServer(psm->drv.server);
 }
 
@@ -1110,6 +1472,9 @@ WriterGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
             /* PSC marked for deletion and the last EventLoop connection has closed */
             if(wg->deleteFlag) {
                 UA_WriterGroup_remove(psm, wg);
+                /* The last socket is closed even if a child veto kept the
+                 * group alive. Allow server shutdown to complete. */
+                UA_PubSubManager_setState(psm, psm->drv.state);
                 unlockServer(server);
                 return;
             }
@@ -1188,13 +1553,23 @@ UA_WriterGroup_connectUDPUnicast(UA_PubSubManager *psm, UA_WriterGroup *wg,
 
     /* Extract hostname and port */
     UA_String address;
-    UA_UInt16 port;
+    UA_UInt16 port = 0;
     UA_StatusCode res = UA_parseEndpointUrl(&addressUrl->url, &address, &port, NULL);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg,
                             "Could not parse the UDP network URL");
         return res;
     }
+    if(port == 0) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, wg,
+                            "UDP network URL requires a non-zero port");
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+
+    /* A fresh ConnectionManager cannot open even a validation-only
+     * connection. Defer the transport validation until server startup. */
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
 
     /* Set up the connection parameters */
     UA_Boolean listen = false;
@@ -1253,6 +1628,11 @@ UA_WriterGroup_connectMQTT(UA_PubSubManager *psm, UA_WriterGroup *wg,
         UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not parse the MQTT network URL");
         return res;
     }
+
+    /* See the UDP path above. A fresh ConnectionManager cannot perform the
+     * validation open, so defer it until server startup. */
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
 
     /* Set up the connection parameters.
      * TODO: Complete the MQTT parameters. */
@@ -1371,7 +1751,7 @@ UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId writerGroup) {
     UA_PubSubManager *psm = getPSM(server);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
     if(wg)
-        UA_WriterGroup_remove(psm, wg);
+        res = UA_WriterGroup_remove(psm, wg);
     else
         res = UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
@@ -1472,8 +1852,13 @@ UA_Server_triggerWriterGroupPublish(UA_Server *server,
         unlockServer(server);
         return UA_STATUSCODE_BADNOTFOUND;
     }
-    unlockServer(server);
+    /* Keep the lock held while calling the callback. The server mutex is
+     * recursive (PTHREAD_MUTEX_RECURSIVE / EnterCriticalSection), so the
+     * callback's own lockServer call is safe. This prevents a use-after-free
+     * where another thread could remove/free wg between unlock and the
+     * callback's re-lock. */
     UA_WriterGroup_publishCallback(psm, wg);
+    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1544,6 +1929,11 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     /* Store the old configuration */
     UA_WriterGroupConfig oldConfig = wg->config;
     memset(&wg->config, 0, sizeof(UA_WriterGroupConfig));
+#ifdef UA_ENABLE_PUBSUB_SKS
+    UA_PubSubKeyStorage *oldKeyStorage = wg->keyStorage;
+    UA_PubSubKeyStorage *replacementKeyStorage = oldKeyStorage;
+    UA_Boolean replacementAcquired = false;
+#endif
 
     /* Deep copy the new config */
     res = UA_WriterGroupConfig_copy(config, &wg->config);
@@ -1560,21 +1950,20 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
 
 #ifdef UA_ENABLE_PUBSUB_SKS
     if(!UA_String_equal(&wg->config.securityGroupId, &oldConfig.securityGroupId) ||
-       wg->config.securityMode != oldConfig.securityMode) {
-        /* Detach keystorage and reattach if needed */
-        if(wg->keyStorage) {
-            UA_PubSubKeyStorage_detachKeyStorage(psm, wg->keyStorage);
-            wg->keyStorage = NULL;
+       wg->config.securityMode != oldConfig.securityMode ||
+       wg->config.securityPolicy != oldConfig.securityPolicy) {
+        res = UA_PubSubKeyStorage_acquireForGroup(
+            psm, &wg->config.securityGroupId, wg->config.securityPolicy,
+            wg->config.securityMode, &replacementKeyStorage);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR_PUBSUB(psm->logging, wg,
+                                "Attaching the SKS KeyStorage failed");
+            goto errout;
         }
-        if(wg->config.securityMode == UA_MESSAGESECURITYMODE_SIGN ||
-           wg->config.securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
-            res = writerGroupAttachSKSKeystorage(psm, wg);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_LOG_ERROR_PUBSUB(psm->logging, wg,
-                                    "Attaching the SKS KeyStorage failed");
-                goto errout;
-            }
-        }
+        replacementAcquired = (replacementKeyStorage != NULL);
+        wg->keyStorage = replacementKeyStorage;
+        if(oldKeyStorage)
+            UA_PubSubKeyStorage_detachKeyStorage(psm, oldKeyStorage);
     }
 #endif
 
@@ -1584,6 +1973,11 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     return UA_STATUSCODE_GOOD;
 
  errout:
+#ifdef UA_ENABLE_PUBSUB_SKS
+    if(replacementAcquired)
+        UA_PubSubKeyStorage_detachKeyStorage(psm, replacementKeyStorage);
+    wg->keyStorage = oldKeyStorage;
+#endif
     UA_WriterGroupConfig_clear(&wg->config);
     wg->config = oldConfig; /* Restore the old config */
     unlockServer(server);
@@ -1613,19 +2007,31 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
     memset(&networkMessage, 0, sizeof(networkMessage));
     memset(ot, 0, sizeof(UA_PubSubOffsetTable));
 
+    /* An offset table describes one NetworkMessage. Reject oversized groups
+     * before allocating or generating DataSetMessages. */
+    if(wg->writersCount > UA_NETWORKMESSAGE_MAXMESSAGECOUNT) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+
     /* Prepare the metadata encode the DataSetMessages */
     PubSubEncodeCtx ctx;
     memset(&ctx, 0, sizeof(PubSubEncodeCtx));
     ctx.ot = ot;
 
     size_t i = 0;
-    UA_STACKARRAY(UA_DataSetMessage_EncodingMetaData, emd, wg->writersCount);
-    memset(emd, 0, sizeof(UA_DataSetMessage_EncodingMetaData) * wg->writersCount);
+    UA_DataSetMessage_EncodingMetaData emd[UA_NETWORKMESSAGE_MAXMESSAGECOUNT] = {0};
     ctx.eo.metaData = emd;
     ctx.eo.metaDataSize = wg->writersCount;
     UA_DataSetWriter *dsw;
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
         emd[i].dataSetWriterId = dsw->config.dataSetWriterId;
+        if(UA_ExtensionObject_hasDecodedType(&dsw->config.messageSettings,
+               &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE])) {
+            const UA_UadpDataSetWriterMessageDataType *settings =
+                (const UA_UadpDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+            emd[i].configuredSize = settings->configuredSize;
+        }
         UA_PublishedDataSet *pds = dsw->connectedDataSet;
         if(pds) {
             emd[i].fields = pds->dataSetMetaData.fields;
@@ -1638,9 +2044,8 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
     size_t msgSize;
     size_t dsmCount = 0;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_STACKARRAY(UA_UInt16, dsWriterIds, wg->writersCount);
-    UA_STACKARRAY(UA_DataSetMessage, dsmStore, wg->writersCount);
-    memset(dsmStore, 0, sizeof(UA_DataSetMessage) * wg->writersCount);
+    UA_UInt16 dsWriterIds[UA_NETWORKMESSAGE_MAXMESSAGECOUNT];
+    UA_DataSetMessage dsmStore[UA_NETWORKMESSAGE_MAXMESSAGECOUNT] = {0};
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
         dsWriterIds[dsmCount] = dsw->config.dataSetWriterId;
         res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &dsmStore[dsmCount]);
@@ -1650,8 +2055,8 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
     }
 
     /* Generate the NetworkMessage */
-    res = generateNetworkMessage(wg->linkedConnection, wg, dsmStore, dsWriterIds,
-                                 (UA_Byte) dsmCount, &wg->config.messageSettings,
+    res = generateNetworkMessage(psm, wg->linkedConnection, wg, dsmStore, dsWriterIds,
+                                 (UA_Byte) dsmCount, 1, &wg->config.messageSettings,
                                  &wg->config.transportSettings, &networkMessage);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
@@ -1692,10 +2097,17 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
             res |= UA_NodeId_copy(&dsw->head.identifier, &o->component);
             break;
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE:
-            UA_assert(dsw && dsw->connectedDataSet);
+            /* Guard against heartbeat writers with no connectedDataSet.
+             * Spec 7.2.4.5.5: heartbeat messages contain only header info,
+             * so DATASETFIELD offsets are not applicable. */
+            if(!dsw || !dsw->connectedDataSet) {
+                res |= UA_STATUSCODE_BADINTERNALERROR;
+                break;
+            }
             field = (field == NULL) ?
                 TAILQ_FIRST(&dsw->connectedDataSet->fields) : TAILQ_NEXT(field, listEntry);
-            res |= UA_NodeId_copy(&field->identifier, &o->component);
+            if(field)
+                res |= UA_NodeId_copy(&field->identifier, &o->component);
             break;
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_VARIANT:
             UA_assert(dsw && dsw->connectedDataSet);
