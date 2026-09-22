@@ -543,9 +543,19 @@ openSSLCheckRevoked(CertContext *ctx, X509 *cert) {
 
 #define UA_OPENSSL_MAX_CHAIN_LENGTH 10
 
+/* Upper bound on the number of issuer candidates tried while building the
+ * chain, shared across the entire recursive search via chainVerifyOps. The
+ * candidate stack can contain several certificates with the same
+ * subject/issuer name (e.g. during a CA rollover), in which case the search
+ * backtracks and tries each of them at every depth. Without a combined
+ * limit, a peer-supplied stack with many same-named candidates makes the
+ * number of signature verifications grow with the depth, not just the
+ * candidate count. */
+#define UA_OPENSSL_MAX_CHAIN_VERIFY_OPS 1000
+
 static UA_StatusCode
 openSSL_verifyChain(CertContext *ctx, STACK_OF(X509) *stack, X509 **old_issuers,
-                    X509 *cert, int depth) {
+                    X509 *cert, int depth, size_t *chainVerifyOps) {
     /* Maxiumum chain length */
     if(depth == UA_OPENSSL_MAX_CHAIN_LENGTH)
         return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
@@ -567,6 +577,12 @@ openSSL_verifyChain(CertContext *ctx, STACK_OF(X509) *stack, X509 **old_issuers,
         issuer = openSSLFindNextIssuer(ctx, stack, cert, issuer);
         if(!issuer)
             break;
+
+        /* Bound the total backtracking effort for the whole chain search. */
+        if(++(*chainVerifyOps) > UA_OPENSSL_MAX_CHAIN_VERIFY_OPS) {
+            ret = UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+            break;
+        }
 
         /* Verification Step: Certificate Usage
          * Can the issuer act as CA? Omit for self-signed leaf certificates. */
@@ -618,7 +634,7 @@ openSSL_verifyChain(CertContext *ctx, STACK_OF(X509) *stack, X509 **old_issuers,
 
         /* We have found the issuer certificate used for the signature. Recurse
          * to the next certificate in the chain (verify the current issuer). */
-        ret = openSSL_verifyChain(ctx, stack, old_issuers, issuer, depth + 1);
+        ret = openSSL_verifyChain(ctx, stack, old_issuers, issuer, depth + 1, chainVerifyOps);
     }
 
     /* Is the certificate in the trust list? If yes, then we are done. */
@@ -676,7 +692,8 @@ UA_CertificateVerification_Verify(void *verificationContext,
     /* Verification Step: Build Certificate Chain
      * We perform the checks for each certificate inside. */
     X509 *old_issuers[UA_OPENSSL_MAX_CHAIN_LENGTH];
-    ret = openSSL_verifyChain(ctx, stack, old_issuers, leaf, 0);
+    size_t chainVerifyOps = 0;
+    ret = openSSL_verifyChain(ctx, stack, old_issuers, leaf, 0, &chainVerifyOps);
     sk_X509_pop_free(stack, X509_free);
     return ret;
 }
