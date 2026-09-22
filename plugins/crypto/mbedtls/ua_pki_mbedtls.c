@@ -361,9 +361,19 @@ mbedtlsCheckSignature(const mbedtls_x509_crt *cert, mbedtls_x509_crt *issuer) {
                                   hash, hash_len, sig->p, sig->len) == 0);
 }
 
+/* Upper bound on the number of issuer candidates tried while building the
+ * chain, shared across the entire recursive search via chainVerifyOps. The
+ * candidate stack can contain several certificates with the same
+ * subject/issuer name (e.g. during a CA rollover), in which case the search
+ * backtracks and tries each of them at every depth. Without a combined
+ * limit, a peer-supplied stack with many same-named candidates makes the
+ * number of signature verifications grow with the depth, not just the
+ * candidate count. */
+#define UA_MBEDTLS_MAX_CHAIN_VERIFY_OPS 1000
+
 static UA_StatusCode
 mbedtlsVerifyChain(CertInfo *ci, mbedtls_x509_crt *stack, mbedtls_x509_crt **old_issuers,
-                   mbedtls_x509_crt *cert, int depth) {
+                   mbedtls_x509_crt *cert, int depth, size_t *chainVerifyOps) {
     /* Maxiumum chain length */
     if(depth == UA_MBEDTLS_MAX_CHAIN_LENGTH)
         return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
@@ -385,6 +395,12 @@ mbedtlsVerifyChain(CertInfo *ci, mbedtls_x509_crt *stack, mbedtls_x509_crt **old
         issuer = mbedtlsFindNextIssuer(ci, stack, cert, issuer);
         if(!issuer)
             break;
+
+        /* Bound the total backtracking effort for the whole chain search. */
+        if(++(*chainVerifyOps) > UA_MBEDTLS_MAX_CHAIN_VERIFY_OPS) {
+            ret = UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+            break;
+        }
 
         /* Verification Step: Certificate Usage
          * Can the issuer act as CA? Omit for self-signed leaf certificates. */
@@ -432,7 +448,7 @@ mbedtlsVerifyChain(CertInfo *ci, mbedtls_x509_crt *stack, mbedtls_x509_crt **old
 
         /* We have found the issuer certificate used for the signature. Recurse
          * to the next certificate in the chain (verify the current issuer). */
-        ret = mbedtlsVerifyChain(ci, stack, old_issuers, issuer, depth + 1);
+        ret = mbedtlsVerifyChain(ci, stack, old_issuers, issuer, depth + 1, chainVerifyOps);
     }
 
     /* The chain is complete, but we haven't yet identified a trusted
@@ -491,7 +507,8 @@ certificateVerification_verify(void *verificationContext,
     /* Verification Step: Build Certificate Chain
      * We perform the checks for each certificate inside. */
     mbedtls_x509_crt *old_issuers[UA_MBEDTLS_MAX_CHAIN_LENGTH];
-    ret = mbedtlsVerifyChain(ci, &cert, old_issuers, &cert, 0);
+    size_t chainVerifyOps = 0;
+    ret = mbedtlsVerifyChain(ci, &cert, old_issuers, &cert, 0, &chainVerifyOps);
     mbedtls_x509_crt_free(&cert);
     return ret;
 }
