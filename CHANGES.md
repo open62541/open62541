@@ -3,6 +3,12 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Application certificate types
+
+`UA_CertificateUtils_checkCertificateType` checks whether a certificate's
+public key matches an ApplicationCertificateType. It checks the key algorithm
+and, for ECC keys, the curve.
+
 ### Extended access flags in the nodestore
 
 `UA_VariableNode` now stores bits 8 through 31 of `AccessLevelEx` in
