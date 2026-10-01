@@ -11,6 +11,7 @@
 #include <open62541/plugin/certificategroup_default.h>
 
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL)
+#include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
@@ -1237,6 +1238,9 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
     X509 *cert2 = NULL;
     X509_REQ *csr1 = NULL;
     X509_REQ *csr2 = NULL;
+    /* Probing the encoding and object type can report errors even on a
+     * successful match. Keep them out of the caller's error queue. */
+    ERR_set_mark();
     /* Try to read the certificate as PEM first */
     cert1 = PEM_read_bio_X509(dataBio1, NULL, 0, NULL);
     if(!cert1) {
@@ -1253,12 +1257,14 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
             csr1 = d2i_X509_REQ_bio(dataBio1, NULL);
         }
     }
+    ERR_pop_to_mark();
     if(!cert1 && !csr1) {
         BIO_free(dataBio1);
         BIO_free(dataBio2);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    ERR_set_mark();
     cert2 = PEM_read_bio_X509(dataBio2, NULL, 0, NULL);
     if(!cert2) {
         /* If PEM read fails, reset BIO and try reading as DER */
@@ -1274,6 +1280,7 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
             csr2 = d2i_X509_REQ_bio(dataBio2, NULL);
         }
     }
+    ERR_pop_to_mark();
     if(!cert2 && !csr2) {
         X509_free(cert1);
         X509_REQ_free(csr1);

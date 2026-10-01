@@ -86,31 +86,13 @@ signCsr(const UA_ByteString *csr, UA_ByteString *certificate) {
     EVP_PKEY *subjectKey = X509_REQ_get_pubkey(req);
     ck_assert_ptr_nonnull(subjectKey);
     STACK_OF(X509_EXTENSION) *exts = X509_REQ_get_extensions(req);
-    issueCertificate(subjectKey, X509_REQ_get_subject_name(req), exts, certificate);
+    X509_NAME *subjectName = X509_NAME_dup(X509_REQ_get_subject_name(req));
+    ck_assert_ptr_nonnull(subjectName);
+    issueCertificate(subjectKey, subjectName, exts, certificate);
+    X509_NAME_free(subjectName);
     sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
     EVP_PKEY_free(subjectKey);
     X509_REQ_free(req);
-}
-
-/* Issue a new certificate for the public key, the subject and the
- * SubjectAltName of a certificate. No CSR is needed for the key of the
- * certificate. */
-static UA_INLINE void
-renewCertificate(const UA_ByteString *oldCertificate, UA_ByteString *certificate) {
-    const unsigned char *p = oldCertificate->data;
-    X509 *old = d2i_X509(NULL, &p, (long)oldCertificate->length);
-    ck_assert_ptr_nonnull(old);
-    EVP_PKEY *subjectKey = X509_get_pubkey(old);
-    ck_assert_ptr_nonnull(subjectKey);
-    STACK_OF(X509_EXTENSION) *exts = sk_X509_EXTENSION_new_null();
-    ck_assert_ptr_nonnull(exts);
-    int pos = X509_get_ext_by_NID(old, NID_subject_alt_name, -1);
-    if(pos >= 0)
-        ck_assert_int_gt(sk_X509_EXTENSION_push(exts, X509_get_ext(old, pos)), 0);
-    issueCertificate(subjectKey, X509_get_subject_name(old), exts, certificate);
-    sk_X509_EXTENSION_free(exts); /* The extension belongs to the certificate */
-    EVP_PKEY_free(subjectKey);
-    X509_free(old);
 }
 
 #else /* mbedTLS */
