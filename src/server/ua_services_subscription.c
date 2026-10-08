@@ -113,6 +113,12 @@ Service_CreateSubscription(UA_Server *server,
         return true;
     }
 
+    /* Free the capacity held by a detached Subscription if the server-wide limit
+     * is reached */
+    if(server->config.maxSubscriptions != 0 &&
+       server->subscriptionsSize >= server->config.maxSubscriptions)
+        UA_Server_deleteOldestDetachedSubscription(server);
+
     /* Check limits for the number of subscriptions */
     if(((server->config.maxSubscriptions != 0) &&
         (server->subscriptionsSize >= server->config.maxSubscriptions)) ||

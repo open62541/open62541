@@ -367,6 +367,9 @@ UA_Subscription * UA_Subscription_new(void);
 void
 UA_Subscription_delete(UA_Server *server, UA_Subscription *sub, UA_Boolean notify);
 
+UA_Boolean
+UA_Server_deleteOldestDetachedSubscription(UA_Server *server);
+
 UA_StatusCode
 Subscription_setState(UA_Server *server, UA_Subscription *sub,
                       UA_SubscriptionState state);
