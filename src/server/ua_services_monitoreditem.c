@@ -458,6 +458,12 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
                               UA_MonitoredItemCreateResult *result) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* Free the capacity held by detached Subscriptions if the server-wide limit
+     * is reached */
+    while(!cmc->localMon && server->config.maxMonitoredItems != 0 &&
+          server->monitoredItemsSize >= server->config.maxMonitoredItems &&
+          UA_Server_deleteOldestDetachedSubscription(server)) {}
+
     /* Check available capacity */
     if(!cmc->localMon &&
        (((server->config.maxMonitoredItems != 0) &&
