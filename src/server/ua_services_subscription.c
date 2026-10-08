@@ -105,6 +105,12 @@ Service_CreateSubscription(UA_Server *server, UA_Session *session,
                            UA_CreateSubscriptionResponse *response) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* Free the capacity held by a detached Subscription if the server-wide limit
+     * is reached */
+    if(server->config.maxSubscriptions != 0 &&
+       server->subscriptionsSize >= server->config.maxSubscriptions)
+        UA_Server_deleteOldestDetachedSubscription(server);
+
     /* Check limits for the number of subscriptions */
     if(((server->config.maxSubscriptions != 0) &&
         (server->subscriptionsSize >= server->config.maxSubscriptions)) ||
