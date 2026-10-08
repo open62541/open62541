@@ -787,6 +787,155 @@ START_TEST(Server_lifeTimeCount) {
 }
 END_TEST
 
+static UA_StatusCode
+createSubscriptionFor(UA_Session *s, UA_Double publishingInterval,
+                      UA_UInt32 lifetimeCount, UA_UInt32 *id) {
+    UA_CreateSubscriptionRequest request;
+    UA_CreateSubscriptionRequest_init(&request);
+    request.publishingEnabled = true;
+    request.requestedPublishingInterval = publishingInterval;
+    request.requestedLifetimeCount = lifetimeCount;
+    request.requestedMaxKeepAliveCount = 10;
+
+    UA_CreateSubscriptionResponse response;
+    UA_CreateSubscriptionResponse_init(&response);
+    UA_LOCK(&server->serviceMutex);
+    Service_CreateSubscription(server, s, &request, &response);
+    UA_UNLOCK(&server->serviceMutex);
+    UA_StatusCode res = response.responseHeader.serviceResult;
+    if(id)
+        *id = response.subscriptionId;
+    UA_CreateSubscriptionResponse_clear(&response);
+    return res;
+}
+
+static UA_StatusCode
+createMonitoredItemFor(UA_Session *s, UA_UInt32 subId) {
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_BROWSENAME;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_SERVER;
+    request.itemsToCreateSize = 1;
+    request.itemsToCreate = &item;
+
+    UA_CreateMonitoredItemsResponse response;
+    UA_CreateMonitoredItemsResponse_init(&response);
+    UA_LOCK(&server->serviceMutex);
+    Service_CreateMonitoredItems(server, s, &request, &response);
+    UA_UNLOCK(&server->serviceMutex);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    UA_StatusCode res = response.results[0].statusCode;
+    UA_CreateMonitoredItemsResponse_clear(&response);
+    return res;
+}
+
+/* Detach the Subscriptions from the Session as CloseSession does when the
+ * Subscriptions are not deleted */
+static void
+detachSubscriptions(UA_Session *s) {
+    UA_LOCK(&server->serviceMutex);
+    UA_Subscription *sub, *sub_tmp;
+    TAILQ_FOREACH_SAFE(sub, &s->subscriptions, sessionListEntry, sub_tmp) {
+        UA_Session_detachSubscription(server, s, sub, true);
+    }
+    UA_UNLOCK(&server->serviceMutex);
+}
+
+static UA_Boolean
+subscriptionExists(UA_UInt32 id) {
+    UA_LOCK(&server->serviceMutex);
+    UA_Subscription *sub = UA_Server_getSubscriptionById(server, id);
+    UA_UNLOCK(&server->serviceMutex);
+    return (sub != NULL);
+}
+
+/* A detached Subscription is not kept for the lifetime negotiated by the Client
+ * (here 15000 times one hour). It is removed after the maximum Session timeout. */
+START_TEST(Server_detachedSubscription_lifetimeBounded) {
+    UA_UInt32 id = 0;
+    UA_StatusCode res = createSubscriptionFor(session, 3600.0 * 1000.0, 15000, &id);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(createMonitoredItemFor(session, id), UA_STATUSCODE_GOOD);
+
+    detachSubscriptions(session);
+    ck_assert(subscriptionExists(id));
+
+    /* The maximum Session timeout is one hour. Allow some publishing cycles. */
+    for(size_t i = 0; i < 4 && subscriptionExists(id); i++) {
+        UA_fakeSleep(3600 * 1000 + 1);
+        UA_Server_run_iterate(server, false);
+    }
+    ck_assert(!subscriptionExists(id));
+} END_TEST
+
+/* A detached Subscription does not block the server-wide Subscription limit.
+ * Attached Subscriptions are not affected. */
+START_TEST(Server_detachedSubscription_freedAtSubscriptionLimit) {
+    UA_ServerConfig *cfg = UA_Server_getConfig(server);
+    cfg->maxSubscriptions = 1;
+
+    UA_Session *sessionA = session;
+    UA_UInt32 idA = 0;
+    ck_assert_uint_eq(createSubscriptionFor(sessionA, 100.0, 15000, &idA),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(createMonitoredItemFor(sessionA, idA), UA_STATUSCODE_GOOD);
+
+    createSession();
+    UA_Session *sessionB = session;
+    ck_assert_ptr_ne(sessionA, sessionB);
+
+    /* The Subscription of Session A is attached. The limit is enforced. */
+    UA_UInt32 idB = 0;
+    ck_assert_uint_eq(createSubscriptionFor(sessionB, 100.0, 15000, &idB),
+                      UA_STATUSCODE_BADTOOMANYSUBSCRIPTIONS);
+    ck_assert(subscriptionExists(idA));
+
+    /* The Subscription of Session A is detached. Its capacity is reused. */
+    detachSubscriptions(sessionA);
+    ck_assert(subscriptionExists(idA));
+    ck_assert_uint_eq(createSubscriptionFor(sessionB, 100.0, 15000, &idB),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!subscriptionExists(idA));
+    ck_assert(subscriptionExists(idB));
+} END_TEST
+
+/* A detached Subscription does not block the server-wide MonitoredItem limit */
+START_TEST(Server_detachedSubscription_freedAtMonitoredItemLimit) {
+    UA_ServerConfig *cfg = UA_Server_getConfig(server);
+    cfg->maxMonitoredItems = 1;
+
+    UA_Session *sessionA = session;
+    UA_UInt32 idA = 0;
+    ck_assert_uint_eq(createSubscriptionFor(sessionA, 100.0, 15000, &idA),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(createMonitoredItemFor(sessionA, idA), UA_STATUSCODE_GOOD);
+
+    createSession();
+    UA_Session *sessionB = session;
+    UA_UInt32 idB = 0;
+    ck_assert_uint_eq(createSubscriptionFor(sessionB, 100.0, 15000, &idB),
+                      UA_STATUSCODE_GOOD);
+
+    /* The MonitoredItem of Session A is attached. The limit is enforced. */
+    ck_assert_uint_eq(createMonitoredItemFor(sessionB, idB),
+                      UA_STATUSCODE_BADTOOMANYMONITOREDITEMS);
+    ck_assert(subscriptionExists(idA));
+
+    /* The Subscription of Session A is detached. Its capacity is reused. */
+    detachSubscriptions(sessionA);
+    ck_assert(subscriptionExists(idA));
+    ck_assert_uint_eq(createMonitoredItemFor(sessionB, idB), UA_STATUSCODE_GOOD);
+    ck_assert(!subscriptionExists(idA));
+    ck_assert(subscriptionExists(idB));
+} END_TEST
+
 START_TEST(Server_invalidPublishingInterval) {
     UA_Double savedPublishingIntervalLimitsMin = server->config.publishingIntervalLimits.min;
     server->config.publishingIntervalLimits.min = 1;
@@ -875,6 +1024,9 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_server, Server_publishCallback);
     tcase_add_test(tc_server, Server_lifeTimeCount);
     tcase_add_test(tc_server, Server_invalidPublishingInterval);
+    tcase_add_test(tc_server, Server_detachedSubscription_lifetimeBounded);
+    tcase_add_test(tc_server, Server_detachedSubscription_freedAtSubscriptionLimit);
+    tcase_add_test(tc_server, Server_detachedSubscription_freedAtMonitoredItemLimit);
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
     suite_add_tcase(s, tc_server);
 
