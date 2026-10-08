@@ -314,6 +314,9 @@ UA_StatusCode
 Subscription_setState(UA_Server *server, UA_Subscription *sub,
                       UA_SubscriptionState state);
 
+UA_Boolean
+UA_Server_deleteOldestDetachedSubscription(UA_Server *server);
+
 void
 Subscription_resetLifetime(UA_Subscription *sub);
 
