@@ -122,6 +122,35 @@ UA_Subscription_delete(UA_Server *server, UA_Subscription *sub) {
     UA_Timer_addTimerEntry(&server->timer, &sub->delayedFreePointers, NULL);
 }
 
+/* A Subscription without a Session can only be recovered with
+ * TransferSubscriptions. Keep it for at most the maximum Session timeout instead
+ * of the full lifetime requested by the Client. */
+static UA_UInt32
+Subscription_maxLifetimeCount(UA_Server *server, UA_Subscription *sub) {
+    if(sub->session || sub->publishingInterval <= 0.0)
+        return sub->lifeTimeCount;
+    UA_Double limit = server->config.maxSessionTimeout / sub->publishingInterval;
+    if(limit >= (UA_Double)sub->lifeTimeCount)
+        return sub->lifeTimeCount;
+    return (limit > 0.0) ? (UA_UInt32)limit : 0;
+}
+
+/* Delete the oldest Subscription that is not attached to a Session */
+UA_Boolean
+UA_Server_deleteOldestDetachedSubscription(UA_Server *server) {
+    UA_Subscription *sub, *oldest = NULL;
+    LIST_FOREACH(sub, &server->subscriptions, serverListEntry) {
+        if(!sub->session)
+            oldest = sub; /* New Subscriptions are inserted at the head */
+    }
+    if(!oldest)
+        return false;
+    UA_LOG_INFO_SUBSCRIPTION(&server->config.logger, oldest,
+                             "Removing the detached Subscription to free capacity");
+    UA_Subscription_delete(server, oldest);
+    return true;
+}
+
 UA_MonitoredItem *
 UA_Subscription_getMonitoredItem(UA_Subscription *sub, UA_UInt32 monitoredItemId) {
     UA_MonitoredItem *mon;
@@ -446,7 +475,7 @@ UA_Subscription_publishOnce(UA_Server *server, UA_Subscription *sub) {
         UA_LOG_DEBUG_SUBSCRIPTION(&server->config.logger, sub,
                                   "The publish queue is empty");
         ++sub->currentLifetimeCount;
-        if(sub->currentLifetimeCount > sub->lifeTimeCount) {
+        if(sub->currentLifetimeCount > Subscription_maxLifetimeCount(server, sub)) {
             UA_LOG_WARNING_SUBSCRIPTION(&server->config.logger, sub,
                                         "End of subscription lifetime");
             /* Set the StatusChange to delete the subscription. */
