@@ -378,6 +378,13 @@ now available with every `UA_ENABLE_ENCRYPTION` backend. They were limited to
 mbedTLS before. The PubSub security tests and the encrypted PubSub examples
 build with OpenSSL and LibreSSL as well.
 
+### Certificate identity helpers
+
+New `UA_CertificateUtils_getApplicationUri` (the only URI in the
+subjectAltName) and `UA_CertificateUtils_getNameAttributes` (the attributes of
+the subject or the issuer of a Certificate, as OID and UTF-8 value). Without
+encryption support, both return `Bad_NotSupported`.
+
 ### Async cancellation still requires completion
 
 Cancellation of an asynchronous Read, Write or Call now preserves operation
