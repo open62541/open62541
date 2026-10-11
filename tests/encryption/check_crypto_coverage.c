@@ -817,6 +817,9 @@ static const struct {
     const char *subject[5];
     NameAttribute attributes[5];
 } nameCases[] = {
+    /* UA_CreateCertificate encodes the subject as UTF-8 */
+    {{"C=DE", "O=M\xC3\xBCller GmbH", "CN=J\xC3\xB6rg Test"},
+     {{OID_C, "DE"}, {OID_O, "M\xC3\xBCller GmbH"}, {OID_CN, "J\xC3\xB6rg Test"}}},
     {{"CN=alice", "title=The \"Boss\"", "emailAddress=alice@example.com", "O=Acme"},
      {{OID_CN, "alice"}, {OID_TITLE, "The \"Boss\""},
       {OID_EMAIL, "alice@example.com"}, {OID_O, "Acme"}}},

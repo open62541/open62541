@@ -385,6 +385,12 @@ subjectAltName) and `UA_CertificateUtils_getNameAttributes` (the attributes of
 the subject or the issuer of a Certificate, as OID and UTF-8 value). Without
 encryption support, both return `Bad_NotSupported`.
 
+### UA_CreateCertificate takes the subject as UTF-8
+
+With OpenSSL, `UA_CreateCertificate` took the subject as Latin-1 and encoded
+non-ASCII characters twice. It now takes UTF-8, like the mbedTLS plugin and the
+OpenSSL CSR code, and fails for a subject that is not valid UTF-8.
+
 ### Async cancellation still requires completion
 
 Cancellation of an asynchronous Read, Write or Call now preserves operation
