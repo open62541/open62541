@@ -36,6 +36,14 @@ UA_CertificateUtils_verifyApplicationUri(const UA_ByteString *certificate,
 }
 
 UA_StatusCode
+UA_CertificateUtils_getApplicationUri(const UA_ByteString *certificate,
+                                      UA_String *applicationUri) {
+    if(applicationUri)
+        *applicationUri = UA_STRING_NULL;
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
 UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
                                       UA_DateTime *expiryDateTime){
     return UA_STATUSCODE_BADNOTSUPPORTED;
@@ -44,6 +52,18 @@ UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
 UA_StatusCode
 UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
                                    UA_String *subjectName){
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
+UA_CertificateUtils_getNameAttributes(const UA_ByteString *certificate,
+                                      UA_Boolean issuer,
+                                      size_t *attributesSize,
+                                      UA_KeyValuePair **attributes) {
+    if(attributesSize)
+        *attributesSize = 0;
+    if(attributes)
+        *attributes = NULL;
     return UA_STATUSCODE_BADNOTSUPPORTED;
 }
 
