@@ -695,6 +695,12 @@ browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
             UA_NODESTORE_RELEASE(bc->server, target);
             return NULL;
         }
+        /* Hide targets the Session may not browse, as TranslateBrowsePaths
+         * does. They do not count towards the page limit. */
+        if(!canBrowseNode(bc->server, target)) {
+            UA_NODESTORE_RELEASE(bc->server, target);
+            return NULL;
+        }
     } else if(!cp->nodeReferencesDone) {
         return NULL; /* Only the additional-reference hook supplies remote targets. */
     }
