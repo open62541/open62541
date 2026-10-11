@@ -1557,6 +1557,21 @@ addNode_raw(UA_Server *server, void *nodeContext,
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
+    /* The reference from the parent modifies the parent: require AddReference
+     * there. Only for the requested Node, not for instantiated children. */
+    if(!UA_NodeId_isNull(&item->parentNodeId.nodeId)) {
+        UA_AddReferencesItem parentRef;
+        UA_AddReferencesItem_init(&parentRef);
+        parentRef.sourceNodeId = item->parentNodeId.nodeId;
+        parentRef.referenceTypeId = item->referenceTypeId;
+        parentRef.isForward = true;
+        parentRef.targetNodeId.nodeId = item->requestedNewNodeId.nodeId;
+        parentRef.targetNodeClass = item->nodeClass;
+        CHECK_NODE_CHANGE(server, session, allowAddReference, &parentRef, allowed);
+        if(!allowed)
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
+    }
+
     /* Check the NamespaceIndex */
     if(item->requestedNewNodeId.nodeId.namespaceIndex >= server->namespacesSize) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
@@ -2547,9 +2562,11 @@ autoDeleteChildren(struct DeleteChildrenContext *ctx, const UA_NodeHead *head) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* Already authorized. The incoming references are removed regardless of the
+ * RemoveReference right, they would dangle otherwise. */
 static UA_StatusCode
-deleteNodeSet(UA_Server *server, UA_Session *session,
-              UA_Byte owner, UA_Boolean removeTargetRefs, RefTree *refTree) {
+deleteNodeSet(UA_Server *server, UA_Byte owner, UA_Boolean removeTargetRefs,
+              RefTree *refTree) {
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     /* Delete the nodes based on the RefTree entries */
     for(size_t i = refTree->size; i > 0; --i) {
@@ -2568,16 +2585,9 @@ deleteNodeSet(UA_Server *server, UA_Session *session,
         /* Everything that dereferences member must happen before the node is
          * released; remove by the RefTree's own NodeId copy afterwards. */
         if(removeTargetRefs)
-            removeIncomingReferences(server, session, &member->head);
+            removeIncomingReferences(server, &server->adminSession, &member->head);
         UA_NODESTORE_RELEASE(server, member);
         const UA_NodeId *id = &refTree->targets[i-1].nodeId;
-        /* The access hook for incoming references can transfer the node. */
-        if(removeTargetRefs && session != &server->adminSession &&
-           server->config.accessControl.allowDeleteReference) {
-            UA_Byte current;
-            if(getNodeOwnerIndex(server, id, &current) != UA_STATUSCODE_GOOD || current != owner)
-                continue;
-        }
         UA_Nodestore *ns = server->config.nodestore;
         UA_StatusCode ret = ns->removeNode(ns, id);
         if(ret == UA_STATUSCODE_GOOD)
@@ -2679,7 +2689,7 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
     res = buildDeleteNodeSet(&ctx, session, item, driver);
     if(res == UA_STATUSCODE_GOOD && mode != DELETE_CHECK && tree.size > 0) {
         deconstructNodeSet(server, session, ctx.owner, &tree);
-        res = deleteNodeSet(server, session, ctx.owner, item->deleteTargetReferences, &tree);
+        res = deleteNodeSet(server, ctx.owner, item->deleteTargetReferences, &tree);
     }
     releaseNodeOwner(server, ctx.owner);
     RefTree_clear(&tree);

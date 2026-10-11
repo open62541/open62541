@@ -2169,6 +2169,34 @@ UA_Server_updateRolePermissionConfig(UA_Server *server, UA_PermissionIndex index
 /* Effective Permission Queries     */
 /************************************/
 
+/* The permissions that the RolePermission entries grant the session's roles */
+static UA_PermissionType
+sessionRolePermissions(UA_Server *server, const UA_Session *session,
+                       const UA_RolePermission *entries, size_t entriesSize) {
+    /* If no permissions configured, check allPermissionsForAnonymous.
+     * When true (the default), un-configured nodes are fully permissive.
+     * When false, only explicitly configured nodes grant access. */
+    if(!entries || entriesSize == 0) {
+        if(server->config.allPermissionsForAnonymous)
+            return UA_PERMISSIONTYPE_ALL; /* All permissions granted */
+        return 0; /* Strict: deny unless explicitly configured */
+    }
+
+    /* Compute logical OR of permissions for all session roles */
+    UA_PermissionType effectivePerms = 0;
+
+    for(size_t i = 0; i < session->rolesSize; i++) {
+        for(size_t j = 0; j < entriesSize; j++) {
+            if(UA_NodeId_equal(&session->roles[i], &entries[j].roleId)) {
+                effectivePerms |= entries[j].permissions;
+                break;
+            }
+        }
+    }
+
+    return effectivePerms;
+}
+
 /* Compute effective permissions for a session on a node.
  * Falls back to namespace DefaultRolePermissions if none are set. */
 UA_PermissionType
@@ -2195,28 +2223,7 @@ computeEffectivePermissions(UA_Server *server, const UA_Node *node, const UA_Ses
         }
     }
 
-    /* If no permissions configured, check allPermissionsForAnonymous.
-     * When true (the default), un-configured nodes are fully permissive.
-     * When false, only explicitly configured nodes grant access. */
-    if(!entries || entriesSize == 0) {
-        if(server->config.allPermissionsForAnonymous)
-            return UA_PERMISSIONTYPE_ALL; /* All permissions granted */
-        return 0; /* Strict: deny unless explicitly configured */
-    }
-
-    /* Compute logical OR of permissions for all session roles */
-    UA_PermissionType effectivePerms = 0;
-
-    for(size_t i = 0; i < session->rolesSize; i++) {
-        for(size_t j = 0; j < entriesSize; j++) {
-            if(UA_NodeId_equal(&session->roles[i], &entries[j].roleId)) {
-                effectivePerms |= entries[j].permissions;
-                break;
-            }
-        }
-    }
-
-    return effectivePerms;
+    return sessionRolePermissions(server, session, entries, entriesSize);
 }
 
 /* Access-control callbacks normally query the caller already on the stack. */
@@ -2249,6 +2256,34 @@ UA_Server_getEffectivePermissions(UA_Server *server, const UA_NodeId *sessionId,
     const UA_Session *session = getSessionForPermissions(server, sessionId);
     *effectivePermissions = computeEffectivePermissions(server, node, session);
     UA_NODESTORE_RELEASE(server, node);
+
+    unlockServer(server);
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_getEffectiveNamespacePermissions(UA_Server *server,
+                                           const UA_NodeId *sessionId,
+                                           UA_UInt16 namespaceIndex,
+                                           UA_PermissionType *effectivePermissions) {
+    if(!server || !effectivePermissions)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    lockServer(server);
+    if(namespaceIndex >= server->namespacesSize) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINDEXRANGEINVALID;
+    }
+
+    const UA_Session *session = getSessionForPermissions(server, sessionId);
+    const UA_RolePermission *entries = NULL;
+    size_t entriesSize = 0;
+    if(server->namespaceMetadata && namespaceIndex < server->namespaceMetadataSize) {
+        entries = server->namespaceMetadata[namespaceIndex].entries;
+        entriesSize = server->namespaceMetadata[namespaceIndex].entriesSize;
+    }
+    *effectivePermissions = (session == &server->nullSession) ? 0 :
+        sessionRolePermissions(server, session, entries, entriesSize);
 
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
