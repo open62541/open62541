@@ -234,6 +234,9 @@ UA_LogObjectDriver_new(const UA_LogObjectBackend *backend, UA_Driver **outDriver
  *    (default: 32). Mirrored into the MaxLogObjectContinuationPoints
  *    Property of the ServerCapabilities. At the limit, a new continuation
  *    point replaces the oldest one of the Session.
+ * 0:overflow-event-interval [Duration]
+ *    Minimum time in milliseconds between two LogOverflowEventType Events of
+ *    a LogObject, greater than 0 and up to 2.3e14 (default: 60000). See below.
  *
  * ServerLog and GetRecords
  * ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -342,6 +345,17 @@ UA_EXPORT UA_THREADSAFE UA_StatusCode
 UA_LogObjectDriver_refresh(UA_Driver *driver);
 
 /**
+ * Overflow Events
+ * ~~~~~~~~~~~~~~~
+ * When a LogObject evicts records because MaxRecords is reached, a
+ * LogOverflowEventType Event is emitted with the LogObject as SourceNode and
+ * the SourceName "LogObject/Overflow" (Part 26, 6.4). A full ring evicts a
+ * record for every new one, so the Events of a LogObject are limited to one
+ * per overflow-event-interval. The Message of the Event states the number of
+ * records discarded since the previous Event. Log messages about the emission
+ * of an Event do not count. The Events require
+ * ``UA_ENABLE_SUBSCRIPTIONS_EVENTS``.
+ *
  * Settings
  * ~~~~~~~~
  * Clients can write the MinimumSeverity Property of the ServerLog created by

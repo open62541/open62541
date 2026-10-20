@@ -105,6 +105,8 @@ storeLogMessage(LogObjectDriver *lod, UA_LogLevel level, UA_LogCategory category
     UA_Boolean overflow = false;
     lod->backend.addRecord(lod->driver.server, lod->backend.context,
                            &lod->serverLog.nodeId, &record, record.time, &overflow);
+    if(overflow)
+        scheduleOverflowEvent(lod, &lod->serverLog);
 }
 
 /* The log callback of the wrapped logger. It runs on the thread of the caller,

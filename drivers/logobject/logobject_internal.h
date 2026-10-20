@@ -22,6 +22,10 @@ _UA_BEGIN_DECLS
  * Longer messages are truncated. */
 #define UA_LOGOBJECT_MAXMESSAGELENGTH 1024
 
+/* Upper bound of the overflow-event-interval in ms (more than 7000 years). The
+ * interval is added to the current time without an overflow of the Int64. */
+#define UA_LOGOBJECT_MAXEVENTINTERVAL ((UA_Double)(UA_INT64_MAX / 4) / UA_DATETIME_MSEC)
+
 /* Add to an atomic counter. Returns the value before the addition. */
 static UA_INLINE uintptr_t
 logObjectAtomicAdd(UA_atomic(uintptr_t) *value, uintptr_t delta) {
@@ -47,6 +51,14 @@ typedef struct LogObjectEntry {
                                        * ReleaseContinuationPoint Method */
     UA_NodeId minimumSeverityId;      /* MinimumSeverity Property with the value
                                        * source of the driver, or null */
+
+    /* LogOverflowEventType Events */
+    UA_atomic(uintptr_t) discarded;   /* Records evicted by an overflow since
+                                       * the last Event. From any thread. */
+    UA_atomic(uintptr_t) overflowPending; /* The callback or the timer that
+                                           * reports them is armed */
+    UA_Boolean overflowReported;      /* An overflow Event was emitted */
+    UA_DateTime lastOverflowEvent;    /* Monotonic time of the last Event */
 } LogObjectEntry;
 
 /* A continuation point of the GetRecords Method. It stores the filter of the
@@ -80,6 +92,17 @@ typedef struct {
     UA_NodeTypeLifecycle application;
 } LogObjectTypeLifecycle;
 
+struct LogObjectDriver;
+
+/* The delayed callback that emits the overflow Events. Delayed callbacks of the
+ * cycle that is being processed cannot be removed any more. So the callback is
+ * not part of the driver: it outlives the driver when it is still queued. */
+typedef struct {
+    UA_DelayedCallback callback; /* Must be the first member */
+    UA_EventLoop *eventLoop;
+    struct LogObjectDriver *lod; /* NULL when the driver has stopped */
+} LogObjectOverflowCallback;
+
 typedef struct LogObjectDriver {
     UA_Driver driver; /* Must be the first member */
     UA_LogObjectBackend backend;
@@ -91,6 +114,7 @@ typedef struct LogObjectDriver {
     UA_LogObjectSettings defaultSettings; /* For instances without Properties */
     UA_UInt32 maxRecordsPerCall;
     UA_UInt16 maxContinuationPoints;
+    UA_Double overflowEventInterval;
 
     /* The LogObjects. The ServerLog entry is part of the driver. */
     LIST_HEAD(, LogObjectEntry) logObjects;
@@ -134,6 +158,17 @@ typedef struct LogObjectDriver {
     UA_atomic(uintptr_t) capturing;
     UA_atomic(uintptr_t) captureInFlight;
     UA_atomic(uintptr_t) serverLogMinimumSeverity;
+
+    /* LogOverflowEventType Events are emitted from the EventLoop. The delayed
+     * callback is armed from any thread, also from the logging path. The
+     * one-shot timer emits the overflows that were coalesced because the
+     * LogObject reported an overflow less than overflowEventInterval ago. */
+    LogObjectOverflowCallback *overflowCallback; /* While the driver runs */
+    UA_atomic(uintptr_t) overflowCallbackQueued;
+    UA_atomic(uintptr_t) overflowEmitting;
+    UA_atomic(uintptr_t) overflowTimerArmed;
+    UA_UInt64 overflowTimerId;
+    UA_DateTime overflowTimerDue; /* Monotonic time the timer fires */
 } LogObjectDriver;
 
 /* Identify the driver before casting a generic UA_Driver */
@@ -238,6 +273,19 @@ logObjectReleaseContinuationPointMethod(UA_Server *server, const UA_NodeId *sess
                                         void *objectContext, size_t inputSize,
                                         const UA_Variant *input, size_t outputSize,
                                         UA_Variant *output);
+
+/* Prepare the delayed callback of the overflow Events */
+UA_StatusCode
+initOverflowEvents(LogObjectDriver *lod);
+
+/* A record of the LogObject was evicted by an overflow. Called from any
+ * thread. */
+void
+scheduleOverflowEvent(LogObjectDriver *lod, LogObjectEntry *entry);
+
+/* Disarm the delayed callback and the timer of the overflow Events */
+void
+cancelOverflowEvents(LogObjectDriver *lod);
 
 /* Change the MinimumSeverity of a LogObject. The driver lock must be held. */
 void

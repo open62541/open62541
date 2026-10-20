@@ -441,6 +441,13 @@ START_TEST(invalidParameters) {
     duration = 0.0;
     setParam("server-log-max-storage-duration", &duration, &UA_TYPES[UA_TYPES_DOUBLE]);
 
+    /* The interval is added to the current time and must not overflow */
+    duration = 5.0e14;
+    setParam("overflow-event-interval", &duration, &UA_TYPES[UA_TYPES_DOUBLE]);
+    ck_assert_uint_eq(driver->start(driver), UA_STATUSCODE_BADINVALIDARGUMENT);
+    duration = 1000.0;
+    setParam("overflow-event-interval", &duration, &UA_TYPES[UA_TYPES_DOUBLE]);
+
     /* Valid again */
     startDriver();
     ck_assert(nodeExists(UA_NS0ID(SERVERLOG)));
@@ -467,6 +474,7 @@ START_TEST(defaultParameters) {
     ck_assert_uint_eq(lod->defaultSettings.minimumSeverity, 1);
     ck_assert_uint_eq(lod->maxRecordsPerCall, 1000);
     ck_assert_uint_eq(lod->maxContinuationPoints, 32);
+    ck_assert(lod->overflowEventInterval == 60000.0);
 
     UA_NodeId id = addInstance("AppLog", UA_NS0ID(LOGOBJECTTYPE));
     addRecordTo(id, 1, "app trace");
@@ -490,6 +498,7 @@ START_TEST(durationParameters) {
     UA_Duration duration = 5000.0;
     setParam("server-log-max-storage-duration", &duration, &UA_TYPES[UA_TYPES_DURATION]);
     setParam("default-max-storage-duration", &duration, &UA_TYPES[UA_TYPES_DURATION]);
+    setParam("overflow-event-interval", &duration, &UA_TYPES[UA_TYPES_DURATION]);
     startDriver();
     UA_Variant v;
     ck_assert_uint_eq(UA_Server_readValue(server, UA_NS0ID(SERVERLOG_MAXSTORAGEDURATION), &v),
@@ -2828,6 +2837,451 @@ START_TEST(setSettingsWithoutUpdate) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+/* --- LogOverflowEventType (Part 26, 6.4) --- */
+
+static unsigned overflowEvents = 0;
+static UA_NodeId overflowSourceNode;
+static UA_UInt32 overflowEventTypeId = 0;
+static UA_Boolean overflowSourceNameOk = false;
+static UA_DateTime overflowTimes[2]; /* Time of the last two notifications */
+static char overflowMessage[128];
+
+static void
+overflowCallback(UA_Server *s, UA_UInt32 monitoredItemId, void *context,
+                 const UA_KeyValueMap eventFields) {
+    overflowEvents++;
+    if(eventFields.mapSize != 5)
+        return;
+    overflowTimes[0] = overflowTimes[1];
+    overflowTimes[1] = 0;
+    if(UA_Variant_hasScalarType(&eventFields.map[4].value, &UA_TYPES[UA_TYPES_DATETIME]))
+        overflowTimes[1] = *(UA_DateTime*)eventFields.map[4].value.data;
+    const UA_Variant *v = &eventFields.map[0].value;
+    if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_NODEID]))
+        overflowEventTypeId = ((UA_NodeId*)v->data)->identifier.numeric;
+    v = &eventFields.map[1].value;
+    UA_NodeId_clear(&overflowSourceNode);
+    if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_NODEID]))
+        UA_NodeId_copy((UA_NodeId*)v->data, &overflowSourceNode);
+    v = &eventFields.map[2].value;
+    if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_STRING]))
+        overflowSourceNameOk = stringEquals((UA_String*)v->data, "LogObject/Overflow");
+    v = &eventFields.map[3].value;
+    overflowMessage[0] = 0;
+    if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT])) {
+        const UA_String *t = &((UA_LocalizedText*)v->data)->text;
+        size_t len = t->length < sizeof(overflowMessage) - 1 ?
+            t->length : sizeof(overflowMessage) - 1;
+        memcpy(overflowMessage, t->data, len);
+        overflowMessage[len] = 0;
+    }
+}
+
+/* A clock that advances with every call */
+static UA_Boolean advanceClock = false;
+
+static UA_DateTime
+advancingNow(UA_EventLoop *el) {
+    if(advanceClock)
+        UA_fakeSleep(1);
+    return UA_DateTime_now_fake(el);
+}
+
+/* Subscribe to the Events of the Server Object, as a typical client does */
+static UA_UInt32
+monitorOverflowEvents(void) {
+    static const char *fields[5] = {"/EventType", "/SourceNode", "/SourceName",
+                                    "/Message", "/Time"};
+    UA_EventFilter ef;
+    UA_EventFilter_init(&ef);
+    ef.selectClauses = (UA_SimpleAttributeOperand*)
+        UA_Array_new(5, &UA_TYPES[UA_TYPES_SIMPLEATTRIBUTEOPERAND]);
+    ck_assert(ef.selectClauses != NULL);
+    ef.selectClausesSize = 5;
+    for(size_t i = 0; i < 5; i++)
+        ck_assert_uint_eq(UA_SimpleAttributeOperand_parse(&ef.selectClauses[i],
+                                                          UA_STRING((char*)(uintptr_t)fields[i])),
+                          UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateResult mon =
+        UA_Server_createEventMonitoredItem(server, UA_NS0ID(SERVER), ef, NULL,
+                                           overflowCallback);
+    ck_assert_uint_eq(mon.statusCode, UA_STATUSCODE_GOOD);
+    UA_EventFilter_clear(&ef);
+    overflowEvents = 0;
+    overflowMessage[0] = 0;
+    return mon.monitoredItemId;
+}
+
+/* Run the EventLoop so that delayed callbacks, timers and local notifications
+ * are processed */
+static void
+pump(void) {
+    for(int i = 0; i < 10; i++) {
+        UA_fakeSleep(100);
+        UA_Server_run_iterate(server, false);
+    }
+}
+
+/* A server with the driver, started without a thread on a port that the
+ * other tests do not use */
+static void
+newOverflowServer(UA_UInt32 maxRecords, UA_UInt16 minimumSeverity, UA_Double interval) {
+    DriverOptions o = defaultOptions();
+    o.serverLogSettings.maxRecords = maxRecords;
+    o.serverLogSettings.minimumSeverity = minimumSeverity;
+    o.port = 4842;
+    newLogObjectServer(&o);
+    setParam("overflow-event-interval", &interval, &UA_TYPES[UA_TYPES_DOUBLE]);
+    UA_Server_getConfig(server)->eventLoop->dateTime_now = advancingNow;
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+}
+
+START_TEST(overflowEvent) {
+    newOverflowServer(3, 300, 1000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+
+    /* Filling the ring does not overflow */
+    addRecord(300, "one");
+    addRecord(300, "two");
+    addRecord(300, "three");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 0);
+
+    /* Two overflows in the same cycle are reported as one Event with the
+     * fields required by Part 26, 6.4 */
+    addRecord(300, "four");
+    addRecord(300, "five");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 1);
+    ck_assert_uint_eq(overflowEventTypeId, UA_NS0ID_LOGOVERFLOWEVENTTYPE);
+    UA_NodeId serverLog = UA_NS0ID(SERVERLOG);
+    ck_assert(UA_NodeId_equal(&overflowSourceNode, &serverLog));
+    ck_assert(overflowSourceNameOk);
+    ck_assert_str_eq(overflowMessage,
+                     "LogObject discarded 2 records (MaxRecords reached)");
+
+    /* The next overflow is reported once the interval has elapsed */
+    addRecord(300, "six");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 2);
+    ck_assert_str_eq(overflowMessage,
+                     "LogObject discarded 1 records (MaxRecords reached)");
+
+    /* Overflow caused by the captured logger (FATAL maps to Severity 500) */
+    UA_fakeSleep(1000);
+    UA_LOG_FATAL(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_SERVER,
+                 "fatal marker");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 3);
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+} END_TEST
+
+/* Overflows within the interval are coalesced into one Event that reports
+ * the number of discarded records */
+START_TEST(overflowEventCoalesced) {
+    newOverflowServer(3, 300, 10000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+    addRecord(300, "one");
+    addRecord(300, "two");
+    addRecord(300, "three");
+    addRecord(300, "four");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 1);
+
+    /* Five more overflows, spread over several cycles within the interval */
+    for(int i = 0; i < 5; i++) {
+        addRecord(300, "more");
+        pump();
+    }
+    ck_assert_uint_eq(overflowEvents, 1);
+
+    /* The timer reports them together when the interval has elapsed */
+    for(int i = 0; i < 6; i++)
+        pump();
+    ck_assert_uint_eq(overflowEvents, 2);
+    ck_assert_str_eq(overflowMessage,
+                     "LogObject discarded 5 records (MaxRecords reached)");
+
+    /* No further overflow, no further Event */
+    for(int i = 0; i < 20; i++)
+        pump();
+    ck_assert_uint_eq(overflowEvents, 2);
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+} END_TEST
+
+/* The emission of an Event logs at DEBUG level. When the ServerLog captures
+ * DEBUG messages and the ring is full, these messages discard records again.
+ * This must not trigger the next Event: neither in every EventLoop cycle nor
+ * once per interval. */
+START_TEST(overflowEventNoFeedback) {
+    newOverflowServer(10, 40, 1000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+    for(int i = 0; i < 20; i++)
+        addRecord(300, "fill");
+    for(int i = 0; i < 1000; i++) {
+        UA_fakeSleep(10);
+        UA_Server_run_iterate(server, false);
+    }
+    ck_assert_uint_eq(overflowEvents, 1);
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+} END_TEST
+
+/* With TRACE messages the EventLoop itself fills the ring all the time */
+START_TEST(overflowEventRateLimit) {
+    newOverflowServer(10, 1, 1000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+    for(int i = 0; i < 20; i++)
+        addRecord(300, "fill");
+
+    /* 10s on the fake clock in 1000 EventLoop cycles: at most one Event per
+     * interval, not one per cycle */
+    for(int i = 0; i < 1000; i++) {
+        UA_fakeSleep(10);
+        UA_Server_run_iterate(server, false);
+    }
+    ck_assert_uint_ge(overflowEvents, 1);
+    ck_assert_uint_le(overflowEvents, 11);
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+} END_TEST
+
+/* All MonitoredItems see the same Time of an Event */
+START_TEST(overflowEventTime) {
+    newOverflowServer(1, 300, 1000.0);
+    UA_UInt32 first = monitorOverflowEvents();
+    UA_UInt32 second = monitorOverflowEvents();
+    addRecord(300, "one");
+    addRecord(300, "two");
+    UA_DateTime before = UA_DateTime_now_fake(NULL);
+    advanceClock = true;
+    for(int i = 0; i < 10; i++)
+        UA_Server_run_iterate(server, false);
+    advanceClock = false;
+    ck_assert_uint_eq(overflowEvents, 2);
+    ck_assert_int_ge(overflowTimes[0], before);
+    ck_assert_int_eq(overflowTimes[0], overflowTimes[1]);
+    UA_Server_deleteMonitoredItem(server, first);
+    UA_Server_deleteMonitoredItem(server, second);
+    UA_NodeId_clear(&overflowSourceNode);
+} END_TEST
+
+/* Stopping and freeing the driver disarms the timer of the coalesced Events */
+START_TEST(stopWithArmedTimer) {
+    newOverflowServer(1, 300, 1000.0);
+    LogObjectDriver *lod = (LogObjectDriver*)driver;
+    for(int i = 0; i < 2; i++) {
+        addRecord(300, "one");
+        addRecord(300, "two");
+        UA_Server_run_iterate(server, false);
+    }
+    ck_assert(UA_atomic_load(&lod->overflowTimerArmed) != 0);
+    driver->stop(driver);
+    ck_assert_uint_eq(UA_Server_removeDriver(server, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
+    driver = NULL;
+    for(int i = 0; i < 5; i++)
+        pump();
+} END_TEST
+
+static UA_Boolean restartDriver = false;
+
+static void
+stopDriverCallback(void *application, void *context) {
+    driver->stop(driver);
+    ck_assert_uint_eq(driver->state, UA_LIFECYCLESTATE_STOPPED);
+    if(restartDriver) {
+        startDriver();
+        addRecord(300, "three"); /* Overflow, arms the callback again */
+        return;
+    }
+    ck_assert_uint_eq(UA_Server_removeDriver(server, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
+    driver = NULL;
+}
+
+/* The driver is stopped by a delayed callback while its own delayed callback
+ * follows in the same cycle */
+static void
+checkStopFromDelayedCallback(UA_Boolean restart) {
+    newOverflowServer(1, 300, 1000.0);
+    restartDriver = restart;
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
+    UA_DelayedCallback stop, last;
+    memset(&stop, 0, sizeof(UA_DelayedCallback));
+    memset(&last, 0, sizeof(UA_DelayedCallback)); /* No callback */
+    stop.callback = stopDriverCallback;
+    el->addDelayedCallback(el, &stop);
+    addRecord(300, "one");
+    addRecord(300, "two");
+    el->addDelayedCallback(el, &last);
+    ck_assert(UA_atomic_load(&((LogObjectDriver*)driver)->overflowCallbackQueued) != 0);
+    pump();
+}
+
+START_TEST(freeFromDelayedCallback) {
+    checkStopFromDelayedCallback(false);
+    ck_assert(driver == NULL);
+} END_TEST
+
+START_TEST(restartFromDelayedCallback) {
+    checkStopFromDelayedCallback(true);
+    ck_assert_uint_eq(driver->state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "three"), 1);
+} END_TEST
+
+static UA_StatusCode (*originalAddTimer)(UA_EventLoop *el, UA_Callback cb,
+                                         void *application, void *data,
+                                         UA_Double interval_ms, const UA_DateTime *baseTime,
+                                         UA_TimerPolicy timerPolicy, UA_UInt64 *timerId);
+
+static UA_StatusCode
+failingAddTimer(UA_EventLoop *el, UA_Callback cb, void *application, void *data,
+                UA_Double interval_ms, const UA_DateTime *baseTime,
+                UA_TimerPolicy timerPolicy, UA_UInt64 *timerId) {
+    return UA_STATUSCODE_BADOUTOFMEMORY;
+}
+
+/* A timer that could not be added does not disable the Events */
+START_TEST(overflowEventAfterFailedTimer) {
+    newOverflowServer(1, 300, 1000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+    addRecord(300, "one");
+    addRecord(300, "two");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 1);
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
+    originalAddTimer = el->addTimer;
+    el->addTimer = failingAddTimer;
+    addRecord(300, "three");
+    UA_Server_run_iterate(server, false);
+    el->addTimer = originalAddTimer;
+    ck_assert(UA_atomic_load(&((LogObjectDriver*)driver)->overflowTimerArmed) == 0);
+    addRecord(300, "four");
+    for(int i = 0; i < 2; i++)
+        pump();
+    ck_assert_uint_eq(overflowEvents, 2);
+    ck_assert_str_eq(overflowMessage,
+                     "LogObject discarded 2 records (MaxRecords reached)");
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+} END_TEST
+
+#ifdef UA_ENABLE_HISTORIZING
+static void
+deletingSetEvent(UA_Server *s, void *hdbContext, const UA_NodeId *originId,
+                 const UA_NodeId *emitterId, const UA_EventFilter *historicalEventFilter,
+                 UA_EventFieldList *fieldList) {
+    UA_Server_deleteNode(s, logObjectToDelete, true);
+}
+
+/* The history database of the application deletes the LogObject while its Event
+ * is emitted */
+START_TEST(deletedDuringEvent) {
+    newOverflowServer(1000, 300, 1000.0);
+    UA_NodeId other = addInstance("OtherLog", UA_NS0ID(LOGOBJECTTYPE));
+    logObjectToDelete = addInstance("DeletedLog", UA_NS0ID(LOGOBJECTTYPE));
+    UA_LogObjectSettings one = {1, 0.0, 300};
+    ck_assert_uint_eq(UA_LogObjectDriver_setSettings(driver, other, &one),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_LogObjectDriver_setSettings(driver, logObjectToDelete, &one),
+                      UA_STATUSCODE_GOOD);
+
+    /* The Server Object stores its Events */
+    UA_NodeId server_ = UA_NS0ID(SERVER);
+    UA_EventFilter ef;
+    UA_EventFilter_init(&ef);
+    UA_SimpleAttributeOperand sao;
+    ck_assert_uint_eq(UA_SimpleAttributeOperand_parse(&sao, UA_STRING("/Message")),
+                      UA_STATUSCODE_GOOD);
+    ef.selectClauses = &sao;
+    ef.selectClausesSize = 1;
+    addProperty(server_, "HistoricalEventFilter", &ef, &UA_TYPES[UA_TYPES_EVENTFILTER]);
+    UA_SimpleAttributeOperand_clear(&sao);
+    ck_assert_uint_eq(UA_Server_writeEventNotifier(server, server_,
+                                                   UA_EVENTNOTIFIER_SUBSCRIBE_TO_EVENT |
+                                                   UA_EVENTNOTIFIER_HISTORY_READ |
+                                                   UA_EVENTNOTIFIER_HISTORY_WRITE),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->historyDatabase.setEvent = deletingSetEvent;
+    for(int i = 0; i < 2; i++) {
+        addRecordTo(other, 300, "record");
+        addRecordTo(logObjectToDelete, 300, "record");
+    }
+    pump();
+    ck_assert(!nodeExists(logObjectToDelete));
+    ck_assert_uint_eq(getRecordsStatus(other), UA_STATUSCODE_GOOD);
+    ck_assert(LIST_EMPTY(&((LogObjectDriver*)driver)->removedLogObjects));
+    UA_Server_getConfig(server)->historyDatabase.setEvent = NULL;
+    UA_NodeId_clear(&other);
+    UA_NodeId_clear(&logObjectToDelete);
+} END_TEST
+#endif
+
+/* The first overflow of a LogObject is reported at once, also while the
+ * timer of the coalesced overflows of another LogObject is armed */
+START_TEST(overflowEventNotDelayedByOtherLogObject) {
+    newOverflowServer(3, 300, 10000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+    UA_NodeId id = addInstance("OtherLog", UA_NS0ID(LOGOBJECTTYPE));
+    UA_LogObjectSettings s = {2, 0.0, 300};
+    ck_assert_uint_eq(UA_LogObjectDriver_setSettings(driver, id, &s), UA_STATUSCODE_GOOD);
+
+    /* The ServerLog overflows twice. The second overflow is coalesced and
+     * arms the timer. */
+    for(int i = 0; i < 4; i++)
+        addRecord(300, "fill");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 1);
+    addRecord(300, "coalesced");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 1);
+    ck_assert(UA_atomic_load(&((LogObjectDriver*)driver)->overflowTimerArmed) != 0);
+
+    /* The application LogObject overflows. Its records are also added to the
+     * full ServerLog, whose overflow stays coalesced. */
+    addRecordTo(id, 300, "one");
+    addRecordTo(id, 300, "two");
+    addRecordTo(id, 300, "three");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 2);
+    ck_assert(UA_NodeId_equal(&overflowSourceNode, &id));
+
+    /* The coalesced overflows of the ServerLog follow after the interval */
+    for(int i = 0; i < 10; i++)
+        pump();
+    ck_assert_uint_eq(overflowEvents, 3);
+    UA_NodeId serverLog = UA_NS0ID(SERVERLOG);
+    ck_assert(UA_NodeId_equal(&overflowSourceNode, &serverLog));
+    ck_assert_str_eq(overflowMessage,
+                     "LogObject discarded 4 records (MaxRecords reached)");
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+    UA_NodeId_clear(&id);
+} END_TEST
+
+/* An application LogObject reports its own overflow */
+START_TEST(overflowEventOfInstance) {
+    newOverflowServer(1000, 300, 1000.0);
+    UA_UInt32 monId = monitorOverflowEvents();
+    UA_NodeId id = addInstance("SmallLog", UA_NS0ID(LOGOBJECTTYPE));
+    UA_LogObjectSettings s = {2, 0.0, 300};
+    ck_assert_uint_eq(UA_LogObjectDriver_setSettings(driver, id, &s), UA_STATUSCODE_GOOD);
+    addRecordTo(id, 300, "one");
+    addRecordTo(id, 300, "two");
+    addRecordTo(id, 300, "three");
+    pump();
+    ck_assert_uint_eq(overflowEvents, 1);
+    ck_assert(UA_NodeId_equal(&overflowSourceNode, &id));
+    UA_Server_deleteMonitoredItem(server, monId);
+    UA_NodeId_clear(&overflowSourceNode);
+    UA_NodeId_clear(&id);
+} END_TEST
+#endif /* UA_ENABLE_SUBSCRIPTIONS_EVENTS */
+
 /* --- Contract of the storage backend --- */
 
 /* A backend that always returns every optional field. The driver has to
@@ -3514,6 +3968,26 @@ int main(void) {
     tcase_add_test(tc_settings, setMaxStorageDuration);
     tcase_add_test(tc_settings, invalidMaxStorageDuration);
     suite_add_tcase(s, tc_settings);
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    TCase *tc_overflow = tcase_create("Overflow");
+    tcase_add_checked_fixture(tc_overflow, setup, teardown);
+    tcase_add_test(tc_overflow, overflowEvent);
+    tcase_add_test(tc_overflow, overflowEventCoalesced);
+    tcase_add_test(tc_overflow, overflowEventNoFeedback);
+    tcase_add_test(tc_overflow, overflowEventRateLimit);
+    tcase_add_test(tc_overflow, overflowEventTime);
+    tcase_add_test(tc_overflow, overflowEventAfterFailedTimer);
+    tcase_add_test(tc_overflow, stopWithArmedTimer);
+    tcase_add_test(tc_overflow, freeFromDelayedCallback);
+    tcase_add_test(tc_overflow, restartFromDelayedCallback);
+#ifdef UA_ENABLE_HISTORIZING
+    tcase_add_test(tc_overflow, deletedDuringEvent);
+#endif
+    tcase_add_test(tc_overflow, overflowEventOfInstance);
+    tcase_add_test(tc_overflow, overflowEventNotDelayedByOtherLogObject);
+    suite_add_tcase(s, tc_overflow);
+#endif
 
     TCase *tc_net = tcase_create("Sessions");
     tcase_add_checked_fixture(tc_net, setup, teardown);
