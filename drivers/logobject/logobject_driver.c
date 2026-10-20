@@ -50,6 +50,36 @@ findLogObjectEntry(LogObjectDriver *lod, const UA_NodeId *logObjectId) {
     return NULL;
 }
 
+void
+useLogObjectEntries(LogObjectDriver *lod) {
+    lod->entryUsers++;
+}
+
+void
+releaseLogObjectEntries(LogObjectDriver *lod) {
+    if(--lod->entryUsers > 0)
+        return;
+    LogObjectEntry *entry, *tmp;
+    LIST_FOREACH_SAFE(entry, &lod->removedLogObjects, pointers, tmp) {
+        LIST_REMOVE(entry, pointers);
+        UA_NodeId_clear(&entry->nodeId);
+        UA_free(entry);
+    }
+}
+
+void
+freeLogObjectEntry(LogObjectDriver *lod, LogObjectEntry *entry) {
+    entry->removed = true;
+    if(entry->isServerLog)
+        return; /* Part of the driver */
+    if(lod->entryUsers > 0) {
+        LIST_INSERT_HEAD(&lod->removedLogObjects, entry, pointers);
+        return;
+    }
+    UA_NodeId_clear(&entry->nodeId);
+    UA_free(entry);
+}
+
 /***********/
 /* Records */
 /***********/
@@ -219,6 +249,11 @@ configureDriver(LogObjectDriver *lod) {
     if(capture)
         lod->captureMinimumSeverity = *capture;
 
+    /* The LogObjects in the information model without the Properties */
+    UA_LogObjectSettings defaultInstance = {1000, 0.0, 1};
+    lod->defaultSettings = defaultInstance;
+    readSettingsParams(lod, "default", &lod->defaultSettings, &res);
+
     lod->maxRecordsPerCall = 1000;
     const UA_UInt32 *perCall = (const UA_UInt32*)
         driverParam(lod, "max-records-per-call", &UA_TYPES[UA_TYPES_UINT32], &res);
@@ -233,11 +268,11 @@ configureDriver(LogObjectDriver *lod) {
 
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    if(!validSettings(&lod->serverLogSettings) ||
+    if(!validSettings(&lod->serverLogSettings) || !validSettings(&lod->defaultSettings) ||
        lod->captureMinimumSeverity < 1 || lod->captureMinimumSeverity > 1000) {
         UA_LOG_ERROR(UA_Server_getConfig(lod->driver.server)->logging,
                      UA_LOGCATEGORY_SERVER,
-                     "LogObject: Invalid settings of the ServerLog");
+                     "LogObject: Invalid settings of the ServerLog or the defaults");
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
     return UA_STATUSCODE_GOOD;
@@ -246,6 +281,52 @@ configureDriver(LogObjectDriver *lod) {
 /*************/
 /* Lifecycle */
 /*************/
+
+/* Remember the closed LogObjects to find the orphaned records at the next
+ * start */
+void
+rememberClosedLogObject(LogObjectDriver *lod, const UA_NodeId *id) {
+    for(size_t i = 0; i < lod->closedIdsSize; i++) {
+        if(UA_NodeId_equal(&lod->closedIds[i], id))
+            return;
+    }
+    UA_NodeId *ids = (UA_NodeId*)
+        UA_realloc(lod->closedIds, (lod->closedIdsSize + 1) * sizeof(UA_NodeId));
+    if(!ids)
+        return;
+    lod->closedIds = ids;
+    if(UA_NodeId_copy(id, &lod->closedIds[lod->closedIdsSize]) == UA_STATUSCODE_GOOD)
+        lod->closedIdsSize++;
+}
+
+/* Delete the records of LogObjects that were deleted while the driver was
+ * stopped. Their destructor did not run. A LogObject that exists but could not
+ * be registered this time keeps its records. */
+static void
+deleteOrphanedRecords(LogObjectDriver *lod) {
+    size_t kept = 0;
+    for(size_t i = 0; i < lod->closedIdsSize; i++) {
+        UA_NodeId *id = &lod->closedIds[i];
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        UA_Boolean served = (findLogObjectEntry(lod, id) != NULL);
+        UA_Boolean deleted =
+            (UA_Server_readNodeClass(lod->driver.server, *id, &nc) ==
+             UA_STATUSCODE_BADNODEIDUNKNOWN);
+        if(!served && !deleted) {
+            lod->closedIds[kept++] = *id;
+            continue;
+        }
+        if(deleted)
+            lod->backend.unregisterLogObject(lod->driver.server, lod->backend.context,
+                                             id, true);
+        UA_NodeId_clear(id);
+    }
+    lod->closedIdsSize = kept;
+    if(kept == 0) {
+        UA_free(lod->closedIds);
+        lod->closedIds = NULL;
+    }
+}
 
 /* Release the Methods of the type and delete the nodes of the driver */
 static UA_StatusCode
@@ -257,18 +338,19 @@ releaseServerLogNodes(LogObjectDriver *lod) {
     return res;
 }
 
-/* Undo everything start did. Idempotent, also for a partial start. */
+/* Undo everything start did. Idempotent, also for a partial start. The type
+ * lifecycles are restored before the ServerLog is deleted, so that the
+ * deletion does not drop its records. */
 static void
 stopDriver(LogObjectDriver *lod) {
     removeLogCapture(lod);
+    restoreLogObjectTypeLifecycles(lod);
     unbindLogObjectMethods(lod);
     LogObjectEntry *entry, *tmp;
     LIST_FOREACH_SAFE(entry, &lod->logObjects, pointers, tmp) {
         unregisterLogObjectNode(lod, entry, false);
-        if(entry != &lod->serverLog) {
-            UA_NodeId_clear(&entry->nodeId);
-            UA_free(entry);
-        }
+        rememberClosedLogObject(lod, &entry->nodeId);
+        freeLogObjectEntry(lod, entry);
     }
     lod->serverLogRegistered = false;
     releaseContinuationPoints(lod, NULL, NULL);
@@ -287,17 +369,42 @@ startDriver(LogObjectDriver *lod) {
     UA_DRIVER_WITH_OWNER(lod->driver.server, &lod->driver, res, createServerLogNodes(lod));
     if(res == UA_STATUSCODE_GOOD)
         res = setLogObjectTypeMethods(lod, true);
-    if(res != UA_STATUSCODE_GOOD || !lod->serverLogEnabled)
-        return res;
-
-    res = registerServerLog(lod);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
+    if(lod->serverLogEnabled) {
+        res = registerServerLog(lod);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
+    /* Serve all other LogObjects of the information model */
+    res = serveLogObjectInstances(lod);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    deleteOrphanedRecords(lod);
+
     /* Capture the server logger. This is done last so that no record is
      * generated before the ServerLog is ready. */
-    installLogCapture(lod);
+    if(lod->serverLogRegistered)
+        installLogCapture(lod);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_LogObjectDriver_refresh(UA_Driver *driver) {
+    if(!isLogObjectDriver(driver))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(!driver->server)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    UA_StatusCode res = UA_Server_pushAdminSession(driver->server);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_STATUSCODE_BADINVALIDSTATE;
+    if(driver->state == UA_LIFECYCLESTATE_STARTED)
+        res = serveLogObjectInstances((LogObjectDriver*)driver);
+    UA_Server_popSession(driver->server);
+    return res;
 }
 
 static UA_StatusCode
@@ -307,6 +414,8 @@ LogObjectDriver_start(UA_Driver *drv) {
     if(!drv->server)
         return UA_STATUSCODE_BADINTERNALERROR;
     LogObjectDriver *lod = (LogObjectDriver*)drv;
+    if(lod->entryUsers > 0)
+        return UA_STATUSCODE_BADINVALIDSTATE; /* Called from within the driver */
     UA_StatusCode res = UA_Server_pushAdminSession(drv->server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -344,14 +453,15 @@ LogObjectDriver_stop(UA_Driver *drv) {
  * behind. */
 static UA_StatusCode
 LogObjectDriver_free(UA_Driver *drv) {
-    if(drv->state != UA_LIFECYCLESTATE_STOPPED)
-        return UA_STATUSCODE_BADINVALIDSTATE;
     LogObjectDriver *lod = (LogObjectDriver*)drv;
+    if(drv->state != UA_LIFECYCLESTATE_STOPPED || lod->entryUsers > 0)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     if(lod->cleanupPending) {
         UA_StatusCode res = releaseServerLogNodes(lod);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
+    UA_Array_delete(lod->closedIds, lod->closedIdsSize, &UA_TYPES[UA_TYPES_NODEID]);
     if(lod->backend.clear)
         lod->backend.clear(&lod->backend);
     UA_KeyValueMap_clear(&drv->params);
@@ -390,6 +500,7 @@ UA_LogObjectDriver_new(const UA_LogObjectBackend *backend, UA_Driver **outDriver
         }
     }
     LIST_INIT(&lod->logObjects);
+    LIST_INIT(&lod->removedLogObjects);
     LIST_INIT(&lod->continuationPoints);
 
     UA_Driver *base = &lod->driver;

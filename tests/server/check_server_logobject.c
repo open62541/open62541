@@ -9,6 +9,7 @@
 #include <open62541/driver/logobject.h>
 
 #include "test_helpers.h"
+#include "../common.h"
 #include "testing_clock.h"
 #include "thread_wrapper.h"
 #include "../../drivers/logobject/logobject_internal.h"
@@ -22,7 +23,7 @@
 
 static UA_Server *server = NULL;
 static UA_Driver *driver = NULL;
-static UA_Boolean running = false;
+static UA_atomic(uintptr_t) running;
 THREAD_HANDLE server_thread;
 
 /* A second thread of a test. It is joined in the teardown when the test
@@ -38,7 +39,7 @@ THREAD_HANDLE worker_thread;
     } while(0)
 
 THREAD_CALLBACK(serverloop) {
-    while(running)
+    while(UA_atomic_load(&running))
         UA_Server_run_iterate(server, true);
     return 0;
 }
@@ -55,8 +56,8 @@ setup(void) {
 static void
 teardown(void) {
     JOIN_WORKER();
-    if(running) {
-        running = false;
+    if(UA_atomic_load(&running)) {
+        UA_atomic_store(&running, false);
         THREAD_JOIN(server_thread);
     }
     if(!server)
@@ -424,12 +425,50 @@ START_TEST(invalidParameters) {
     ck_assert(nodeExists(UA_NS0ID(SERVERLOG)));
 } END_TEST
 
+static UA_NodeId addInstance(const char *name, const UA_NodeId typeId);
+static void addRecordTo(const UA_NodeId logObjectId, UA_UInt16 severity, const char *msg);
+
+/* The documented defaults. The ServerLog includes the records of all other
+ * LogObjects (Part 26, 7.2) and the messages of the server logger from
+ * Information. */
+START_TEST(defaultParameters) {
+    DriverOptions o = defaultOptions();
+    newLogObjectServer(&o);
+    UA_KeyValueMap_clear(&driver->params);
+    startDriver();
+    LogObjectDriver *lod = (LogObjectDriver*)driver;
+    ck_assert_uint_eq(lod->serverLogSettings.maxRecords, 1000);
+    ck_assert(lod->serverLogSettings.maxStorageDuration == 0.0);
+    ck_assert_uint_eq(lod->serverLogSettings.minimumSeverity, 1);
+    ck_assert_uint_eq(lod->captureMinimumSeverity, 51);
+    ck_assert_uint_eq(lod->defaultSettings.maxRecords, 1000);
+    ck_assert(lod->defaultSettings.maxStorageDuration == 0.0);
+    ck_assert_uint_eq(lod->defaultSettings.minimumSeverity, 1);
+    ck_assert_uint_eq(lod->maxRecordsPerCall, 1000);
+    ck_assert_uint_eq(lod->maxContinuationPoints, 32);
+
+    UA_NodeId id = addInstance("AppLog", UA_NS0ID(LOGOBJECTTYPE));
+    addRecordTo(id, 1, "app trace");
+    addRecordTo(id, 40, "app debug");
+    ck_assert_uint_eq(countRecords(id, "app trace"), 1);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "app trace"), 1);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "app debug"), 1);
+
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_LOG_DEBUG(config->logging, UA_LOGCATEGORY_SERVER, "server debug");
+    UA_LOG_INFO(config->logging, UA_LOGCATEGORY_SERVER, "server info");
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "server debug"), 0);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "server info"), 1);
+    UA_NodeId_clear(&id);
+} END_TEST
+
 /* The durations can be given as Duration, the OPC UA type of the settings */
 START_TEST(durationParameters) {
     DriverOptions o = defaultOptions();
     newLogObjectServer(&o);
     UA_Duration duration = 5000.0;
     setParam("server-log-max-storage-duration", &duration, &UA_TYPES[UA_TYPES_DURATION]);
+    setParam("default-max-storage-duration", &duration, &UA_TYPES[UA_TYPES_DURATION]);
     startDriver();
     UA_Variant v;
     ck_assert_uint_eq(UA_Server_readValue(server, UA_NS0ID(SERVERLOG_MAXSTORAGEDURATION), &v),
@@ -565,6 +604,42 @@ START_TEST(applicationServerLog) {
     ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "app"), 1);
     driver->stop(driver);
     ck_assert(nodeExists(UA_NS0ID(SERVERLOG)));
+} END_TEST
+
+/* A ServerLog that is deleted and created again while the driver runs is served
+ * like the first one */
+START_TEST(serverLogCreatedAgain) {
+    DriverOptions o = defaultOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_NodeId id = addInstance("AppLog", UA_NS0ID(LOGOBJECTTYPE));
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    LogObjectDriver *lod = (LogObjectDriver*)driver;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_DRIVER_WITH_OWNER(server, driver, res,
+                         UA_Server_deleteNode(server, UA_NS0ID(SERVERLOG), true));
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    /* No ServerLog, nothing is captured. The other LogObject still works. */
+    ck_assert(lod->capturedLogger == NULL);
+    ck_assert(!lod->serverLogRegistered);
+    UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER, "without ServerLog");
+    addRecordTo(id, 300, "first");
+    ck_assert_uint_eq(countRecords(id, "first"), 1);
+
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", "ServerLog");
+    res = UA_Server_addObjectNode(server, UA_NS0ID(SERVERLOG), UA_NS0ID(SERVER),
+                                  UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(0, "ServerLog"),
+                                  UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SERVER, "server message");
+    addRecordTo(id, 300, "second");
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "without ServerLog"), 0);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "first"), 0);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "server message"), 1);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "second"), 1);
+    UA_NodeId_clear(&id);
 } END_TEST
 
 /* --- UA_LogObjectDriver_addRecord --- */
@@ -1354,13 +1429,13 @@ clientGetRecords(UA_Client *client, size_t *cpLength) {
 static void
 runServer(void) {
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
-    running = true;
+    UA_atomic_store(&running, true);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void
 stopServer(void) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
 }
 
@@ -1520,7 +1595,7 @@ START_TEST(continuationPointsReleasedWithSession) {
     UA_Client_delete(client);
     stopServer();
     ck_assert(LIST_EMPTY(&((LogObjectDriver*)driver)->continuationPoints));
-    running = true;
+    UA_atomic_store(&running, true);
     THREAD_CREATE(server_thread, serverloop);
 
     client = UA_Client_newForUnitTest();
@@ -1532,6 +1607,944 @@ START_TEST(continuationPointsReleasedWithSession) {
     UA_Client_disconnect(client);
     UA_Client_delete(client);
     stopServer();
+} END_TEST
+
+/* --- LogObjects in the information model (Part 26, 5.2, 7.3) --- */
+
+static UA_NodeId
+addInstance(const char *name, const UA_NodeId typeId) {
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)name);
+    UA_NodeId id;
+    UA_StatusCode res =
+        UA_Server_addObjectNode(server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+                                UA_NS0ID(ORGANIZES),
+                                UA_QUALIFIEDNAME(1, (char*)(uintptr_t)name),
+                                typeId, oa, NULL, &id);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    return id;
+}
+
+static void
+addRecordTo(const UA_NodeId logObjectId, UA_UInt16 severity, const char *msg) {
+    UA_LogRecord r;
+    UA_LogRecord_init(&r);
+    r.severity = severity;
+    r.message = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)msg);
+    ck_assert_uint_eq(UA_LogObjectDriver_addRecord(driver, logObjectId, &r),
+                      UA_STATUSCODE_GOOD);
+}
+
+static UA_StatusCode
+getRecordsStatus(const UA_NodeId logObjectId) {
+    UA_LogRecordsDataType results;
+    UA_ByteString cp;
+    UA_StatusCode res = callGetRecords(logObjectId, 0, 0, 0, 1, 0x1F, NULL, &results, &cp);
+    UA_LogRecordsDataType_clear(&results);
+    UA_ByteString_clear(&cp);
+    return res;
+}
+
+static UA_NodeId
+addLogObjectSubtype(UA_UInt32 id, const char *name) {
+    UA_ObjectTypeAttributes ota = UA_ObjectTypeAttributes_default;
+    ota.displayName = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)name);
+    UA_NodeId typeId = UA_NODEID_NUMERIC(1, id);
+    UA_StatusCode res =
+        UA_Server_addObjectTypeNode(server, typeId, UA_NS0ID(LOGOBJECTTYPE),
+                                    UA_NS0ID(HASSUBTYPE),
+                                    UA_QUALIFIEDNAME(1, (char*)(uintptr_t)name),
+                                    ota, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    return typeId;
+}
+
+static void
+addProperty(const UA_NodeId parent, char *name, void *value, const UA_DataType *type) {
+    UA_VariableAttributes va = UA_VariableAttributes_default;
+    va.displayName = UA_LOCALIZEDTEXT("", name);
+    va.dataType = type->typeId;
+    va.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&va.value, value, type);
+    UA_StatusCode res =
+        UA_Server_addVariableNode(server, UA_NODEID_NULL, parent, UA_NS0ID(HASPROPERTY),
+                                  UA_QUALIFIEDNAME(0, name), UA_NS0ID(PROPERTYTYPE),
+                                  va, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+}
+
+static UA_NodeId
+childOf(const UA_NodeId parent, UA_UInt16 ns, char *name) {
+    UA_QualifiedName qn = UA_QUALIFIEDNAME(ns, name);
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(server, parent, 1, &qn);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    UA_NodeId id;
+    UA_NodeId_copy(&bpr.targets[0].targetId.nodeId, &id);
+    UA_BrowsePathResult_clear(&bpr);
+    return id;
+}
+
+/* An Object added with UA_Server_addObjectNode is a LogObject */
+START_TEST(plainInstance) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_NodeId id = addInstance("AppLog", UA_NS0ID(LOGOBJECTTYPE));
+    ck_assert(hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    ck_assert(hasReferenceTo(id, UA_NS0ID(HASCOMPONENT),
+                             UA_NS0ID(LOGOBJECTTYPE_RELEASECONTINUATIONPOINT)));
+
+    /* The records are also added to the ServerLog */
+    addRecordTo(id, 300, "app record");
+    ck_assert_uint_eq(countRecords(id, "app record"), 1);
+    ck_assert_uint_eq(countRecords(UA_NS0ID(SERVERLOG), "app record"), 1);
+
+    /* Deleting the Object deletes the LogObject */
+    ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+    UA_LogRecord r;
+    UA_LogRecord_init(&r);
+    r.severity = 300;
+    ck_assert_uint_eq(UA_LogObjectDriver_addRecord(driver, id, &r),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    UA_NodeId_clear(&id);
+} END_TEST
+
+/* Instances that exist when the driver starts are served as well */
+START_TEST(instanceBeforeStart) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId id = addInstance("EarlyLog", UA_NS0ID(LOGOBJECTTYPE));
+    startDriver();
+    ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_GOOD);
+    addRecordTo(id, 300, "early record");
+
+    /* Not served while stopped, served again with the records after a
+     * restart. The references of the driver are removed. */
+    driver->stop(driver);
+    ck_assert(getRecordsStatus(id) != UA_STATUSCODE_GOOD);
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    ck_assert(!hasReferenceTo(id, UA_NS0ID(HASCOMPONENT),
+                              UA_NS0ID(LOGOBJECTTYPE_RELEASECONTINUATIONPOINT)));
+    startDriver();
+    ck_assert_uint_eq(countRecords(id, "early record"), 1);
+    UA_NodeId_clear(&id);
+} END_TEST
+
+/* The InstanceDeclaration of a type is not a LogObject. The instances of the
+ * type get their own LogObject. */
+START_TEST(instanceDeclarationNotServed) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_ObjectTypeAttributes ota = UA_ObjectTypeAttributes_default;
+    ota.displayName = UA_LOCALIZEDTEXT("", "DeviceType");
+    UA_NodeId deviceType = UA_NODEID_NUMERIC(1, 5000);
+    ck_assert_uint_eq(UA_Server_addObjectTypeNode(server, deviceType,
+                                                  UA_NS0ID(BASEOBJECTTYPE),
+                                                  UA_NS0ID(HASSUBTYPE),
+                                                  UA_QUALIFIEDNAME(1, "DeviceType"),
+                                                  ota, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", "Log");
+    UA_NodeId declaration = UA_NODEID_NUMERIC(1, 5001);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, declaration, deviceType,
+                                              UA_NS0ID(HASCOMPONENT),
+                                              UA_QUALIFIEDNAME(1, "Log"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server, declaration,
+                                             UA_NS0ID(HASMODELLINGRULE),
+                                             UA_EXPANDEDNODEID_NODEID(
+                                                 UA_NS0ID(MODELLINGRULE_MANDATORY)),
+                                             true),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(getRecordsStatus(declaration), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), declaration));
+
+    /* The log of a device */
+    UA_NodeId device = addInstance("Device", deviceType);
+    UA_NodeId deviceLog = childOf(device, 1, "Log");
+    ck_assert(!UA_NodeId_equal(&deviceLog, &declaration));
+    ck_assert_uint_eq(getRecordsStatus(deviceLog), UA_STATUSCODE_GOOD);
+    ck_assert(hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), deviceLog));
+
+    /* The Logs Folder references every LogObject (Part 26, 7.3). It has
+     * another owner and does not keep the log of a deleted device alive. */
+    ck_assert_uint_eq(UA_Server_deleteNode(server, device, true), UA_STATUSCODE_GOOD);
+    ck_assert(!nodeExists(deviceLog));
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), deviceLog));
+    ck_assert(findLogObjectEntry((LogObjectDriver*)driver, &deviceLog) == NULL);
+    UA_NodeId_clear(&device);
+    UA_NodeId_clear(&deviceLog);
+} END_TEST
+
+/* An InstanceDeclaration can also be nested below another one */
+START_TEST(nestedDeclarationNotServed) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_ObjectTypeAttributes ota = UA_ObjectTypeAttributes_default;
+    UA_NodeId machineType = UA_NODEID_NUMERIC(1, 5100);
+    ck_assert_uint_eq(UA_Server_addObjectTypeNode(server, machineType,
+                                                  UA_NS0ID(BASEOBJECTTYPE),
+                                                  UA_NS0ID(HASSUBTYPE),
+                                                  UA_QUALIFIEDNAME(1, "MachineType"),
+                                                  ota, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    UA_NodeId diagnostics = UA_NODEID_NUMERIC(1, 5101);
+    UA_NodeId declaration = UA_NODEID_NUMERIC(1, 5102);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, diagnostics, machineType,
+                                              UA_NS0ID(HASCOMPONENT),
+                                              UA_QUALIFIEDNAME(1, "Diagnostics"),
+                                              UA_NS0ID(BASEOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, declaration, diagnostics,
+                                              UA_NS0ID(HASCOMPONENT),
+                                              UA_QUALIFIEDNAME(1, "Log"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(getRecordsStatus(declaration), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), declaration));
+} END_TEST
+
+/* Subtypes have their own lifecycle. A subtype added after the start is
+ * served after a refresh. */
+START_TEST(subtypeInstances) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId knownType = addLogObjectSubtype(6000, "KnownLogType");
+    startDriver();
+    UA_NodeId a = addInstance("KnownTyped", knownType);
+    ck_assert_uint_eq(getRecordsStatus(a), UA_STATUSCODE_GOOD);
+
+    UA_NodeId laterType = addLogObjectSubtype(6001, "LaterLogType");
+    UA_NodeId b = addInstance("LaterTyped", laterType);
+    ck_assert_uint_eq(getRecordsStatus(b), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(UA_LogObjectDriver_refresh(driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(getRecordsStatus(b), UA_STATUSCODE_GOOD);
+
+    /* A new instance of the later subtype is registered by its lifecycle */
+    UA_NodeId c = addInstance("LaterTyped2", laterType);
+    ck_assert_uint_eq(getRecordsStatus(c), UA_STATUSCODE_GOOD);
+
+    driver->stop(driver);
+    ck_assert_uint_eq(UA_LogObjectDriver_refresh(driver), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_LogObjectDriver_refresh(NULL), UA_STATUSCODE_BADINVALIDARGUMENT);
+    UA_NodeId_clear(&a);
+    UA_NodeId_clear(&b);
+    UA_NodeId_clear(&c);
+
+    /* A driver without a server */
+    UA_Driver *drv = NULL;
+    ck_assert_uint_eq(UA_LogObjectDriver_new(NULL, &drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_LogObjectDriver_refresh(drv), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(drv->free(drv), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A subtype that is deleted and created again with the same NodeId is served
+ * after a refresh. Its instances are removed with their records. */
+START_TEST(subtypeCreatedAgain) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId typeId = addLogObjectSubtype(6100, "ReloadedLogType");
+    UA_NodeId otherType = addLogObjectSubtype(6101, "DeletedLogType");
+    startDriver();
+    LogObjectDriver *lod = (LogObjectDriver*)driver;
+    ck_assert_uint_eq(lod->typesSize, 3);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, typeId, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, otherType, true), UA_STATUSCODE_GOOD);
+    typeId = addLogObjectSubtype(6100, "ReloadedLogType");
+    ck_assert_uint_eq(UA_LogObjectDriver_refresh(driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(lod->typesSize, 2);
+
+    for(int i = 0; i < 2; i++) {
+        UA_NodeId id = addInstance("Reloaded", typeId);
+        ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+        ck_assert(findLogObjectEntry(lod, &id) == NULL);
+        UA_NodeId_clear(&id);
+    }
+} END_TEST
+
+/* The settings come from the Properties of the instance */
+START_TEST(settingsFromProperties) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId configured = addInstance("Configured", UA_NS0ID(LOGOBJECTTYPE));
+    UA_UInt32 maxRecords = 3;
+    addProperty(configured, "MaxRecords", &maxRecords, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_UInt16 severity = 200;
+    addProperty(configured, "MinimumSeverity", &severity, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_NodeId invalid = addInstance("Invalid", UA_NS0ID(LOGOBJECTTYPE));
+    UA_UInt32 zero = 0;
+    addProperty(invalid, "MaxRecords", &zero, &UA_TYPES[UA_TYPES_UINT32]);
+    startDriver();
+
+    for(int i = 0; i < 5; i++)
+        addRecordTo(configured, 300, "record");
+    addRecordTo(configured, 199, "below");
+    addRecordTo(configured, 200, "at the limit");
+    ck_assert_uint_eq(countRecords(configured, "at the limit"), 1);
+    ck_assert_uint_eq(countRecords(configured, "record"), 2);
+    for(int i = 0; i < 5; i++)
+        addRecordTo(configured, 300, "record");
+    ck_assert_uint_eq(countRecords(configured, "record"), 3);
+    ck_assert_uint_eq(countRecords(configured, "below"), 0);
+
+    /* An invalid value is replaced by the default and written back */
+    UA_Variant v;
+    ck_assert_uint_eq(UA_Server_readObjectProperty(server, invalid,
+                                                   UA_QUALIFIEDNAME(0, "MaxRecords"), &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT32]));
+    ck_assert_uint_eq(*(UA_UInt32*)v.data, 1000);
+    UA_Variant_clear(&v);
+    UA_NodeId_clear(&configured);
+    UA_NodeId_clear(&invalid);
+} END_TEST
+
+#ifdef UA_ENABLE_XML_ENCODING
+static void
+loadCompanionNodeset(void) {
+    UA_ByteString xml = loadFile(LOGOBJECT_COMPANION_XML);
+    ck_assert(xml.length > 0);
+    ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&xml);
+}
+
+static UA_UInt16
+companionNamespace(void) {
+    UA_UInt16 ns = 0;
+    ck_assert_uint_eq(UA_Server_getNamespaceByName(
+                          server, UA_STRING("http://example.org/LogObjectCompanion/"), &ns),
+                      UA_STATUSCODE_GOOD);
+    return ns;
+}
+
+/* The LogObject of a companion nodeset owns its GetRecords Method and is
+ * configured by its Properties (MaxRecords 10, MinimumSeverity 200) */
+static void
+checkCompanionLogObject(void) {
+    UA_UInt16 ns = companionNamespace();
+    UA_NodeId logId = UA_NODEID_NUMERIC(ns, 1);
+    UA_NodeId methodId = UA_NODEID_NUMERIC(ns, 2);
+    UA_MethodCallback cb = NULL;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId, &cb),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(cb == logObjectGetRecordsMethod);
+    methodId.identifier.numeric = 7;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId, &cb),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(cb == logObjectReleaseContinuationPointMethod);
+    ck_assert_uint_eq(getRecordsStatus(logId), UA_STATUSCODE_GOOD);
+    ck_assert(hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), logId));
+    for(int i = 0; i < 12; i++)
+        addRecordTo(logId, 300, "companion");
+    addRecordTo(logId, 100, "below");
+    ck_assert_uint_eq(countRecords(logId, "companion"), 10);
+    ck_assert_uint_eq(countRecords(logId, "below"), 0);
+}
+
+START_TEST(companionNodesetBeforeStart) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    loadCompanionNodeset();
+    startDriver();
+    checkCompanionLogObject();
+
+    /* The callback of the own Method is released when the driver stops */
+    driver->stop(driver);
+    UA_MethodCallback cb = (UA_MethodCallback)(uintptr_t)1;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(
+                          server, UA_NODEID_NUMERIC(companionNamespace(), 2), &cb),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(cb == NULL);
+} END_TEST
+
+START_TEST(companionNodesetAtRuntime) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    loadCompanionNodeset();
+    checkCompanionLogObject();
+} END_TEST
+#endif
+
+/* The lifecycle of the application on a subtype is chained and restored */
+static unsigned appConstructed = 0;
+static unsigned appDestructed = 0;
+
+static UA_StatusCode
+appConstructor(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+               const UA_NodeId *typeNodeId, void *typeNodeContext,
+               const UA_NodeId *nodeId, void **nodeContext) {
+    appConstructed++;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+appDestructor(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+              const UA_NodeId *typeNodeId, void *typeNodeContext,
+              const UA_NodeId *nodeId, void **nodeContext) {
+    appDestructed++;
+}
+
+START_TEST(applicationLifecycleChained) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId appType = addLogObjectSubtype(7000, "AppLogType");
+    UA_NodeTypeLifecycle app;
+    memset(&app, 0, sizeof(UA_NodeTypeLifecycle));
+    app.constructor = appConstructor;
+    app.destructor = appDestructor;
+    ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, appType, app),
+                      UA_STATUSCODE_GOOD);
+    appConstructed = 0;
+    appDestructed = 0;
+    startDriver();
+
+    UA_NodeId id = addInstance("AppTyped", appType);
+    ck_assert_uint_eq(appConstructed, 1);
+    ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(appDestructed, 1);
+
+    driver->stop(driver);
+    UA_NodeTypeLifecycle restored;
+    ck_assert_uint_eq(UA_Server_getNodeTypeLifecycle(server, appType, &restored),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(restored.constructor == appConstructor);
+    ck_assert(restored.destructor == appDestructor);
+    UA_NodeId_clear(&id);
+} END_TEST
+
+static UA_StatusCode
+failingConstructor(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                   const UA_NodeId *typeNodeId, void *typeNodeContext,
+                   const UA_NodeId *nodeId, void **nodeContext) {
+    return UA_STATUSCODE_BADUSERACCESSDENIED;
+}
+
+/* The constructor of the application can refuse a LogObject */
+START_TEST(applicationConstructorFails) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId appType = addLogObjectSubtype(7050, "RefusingLogType");
+    UA_NodeTypeLifecycle app;
+    memset(&app, 0, sizeof(UA_NodeTypeLifecycle));
+    app.constructor = failingConstructor;
+    ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, appType, app),
+                      UA_STATUSCODE_GOOD);
+    startDriver();
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 7051);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, id, UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "Refused"),
+                                              appType, oa, NULL, NULL),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert(!nodeExists(id));
+    ck_assert(findLogObjectEntry((LogObjectDriver*)driver, &id) == NULL);
+} END_TEST
+
+/* Instances with copies of the Methods get the copies served */
+START_TEST(copiedMethods) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_Server_getConfig(server)->copyMethodsOnInstances = true;
+    startDriver();
+    UA_NodeId id = addInstance("CopiedLog", UA_NS0ID(LOGOBJECTTYPE));
+    UA_NodeId getRecords = childOf(id, 0, "GetRecords");
+    UA_NodeId typeMethod = UA_NS0ID(LOGOBJECTTYPE_GETRECORDS);
+    ck_assert(!UA_NodeId_equal(&getRecords, &typeMethod));
+    UA_MethodCallback cb = NULL;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, getRecords, &cb),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(cb == logObjectGetRecordsMethod);
+    ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_GOOD);
+    driver->stop(driver);
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, getRecords, &cb),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(cb == NULL);
+    UA_NodeId_clear(&id);
+    UA_NodeId_clear(&getRecords);
+} END_TEST
+
+/* A LogObject with an own GetRecords Method with a fixed NodeId. The Method
+ * gets the Arguments of the type. */
+static void
+addLogObjectWithMethod(const UA_NodeId id, const UA_NodeId methodId) {
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", "OwnMethodLog");
+    ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, id,
+                                              UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "OwnMethodLog"),
+                                              UA_NS0ID(LOGOBJECTTYPE), &oa,
+                                              &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                                              NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant in, out;
+    ck_assert_uint_eq(UA_Server_readValue(server,
+                          UA_NS0ID(LOGOBJECTTYPE_GETRECORDS_INPUTARGUMENTS), &in),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readValue(server,
+                          UA_NS0ID(LOGOBJECTTYPE_GETRECORDS_OUTPUTARGUMENTS), &out),
+                      UA_STATUSCODE_GOOD);
+    UA_MethodAttributes ma = UA_MethodAttributes_default;
+    ma.displayName = UA_LOCALIZEDTEXT("", "GetRecords");
+    ma.executable = true;
+    ma.userExecutable = true;
+    ck_assert_uint_eq(UA_Server_addMethodNode(server, methodId, id, UA_NS0ID(HASCOMPONENT),
+                                              UA_QUALIFIEDNAME(0, "GetRecords"), ma, NULL,
+                                              in.arrayLength, (const UA_Argument*)in.data,
+                                              out.arrayLength, (const UA_Argument*)out.data,
+                                              NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&in);
+    UA_Variant_clear(&out);
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, id), UA_STATUSCODE_GOOD);
+}
+
+/* A Method that is deleted with its LogObject and created again with the same
+ * NodeId is served again. The deleted Methods are forgotten. */
+START_TEST(ownMethodCreatedAgain) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    LogObjectDriver *lod = (LogObjectDriver*)driver;
+    size_t boundMethods = lod->boundMethodsSize;
+    for(UA_UInt32 i = 0; i < 6; i++) {
+        UA_NodeId id = UA_NODEID_NUMERIC(1, 8100);
+        UA_NodeId methodId = UA_NODEID_NUMERIC(1, 8101);
+        if(i >= 3) /* Always another Method */
+            methodId = UA_NODEID_NUMERIC(1, 8101 + i);
+        addLogObjectWithMethod(id, methodId);
+        UA_MethodCallback cb = NULL;
+        ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId, &cb),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(cb == logObjectGetRecordsMethod);
+        ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_le(lod->boundMethodsSize, boundMethods + 1);
+        ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+        ck_assert(!nodeExists(methodId));
+    }
+} END_TEST
+
+static UA_NodeLockMask
+locksOf(const UA_NodeId id) {
+    UA_NodeLockMask locks = 0;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, id, &locks), UA_STATUSCODE_GOOD);
+    return locks;
+}
+
+static const void *
+ownerOf(const UA_NodeId id) {
+    const void *owner = NULL;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, id, &owner), UA_STATUSCODE_GOOD);
+    return owner;
+}
+
+/* The driver owns the nodes it creates. It locks the callbacks it installs and
+ * releases them when it stops. */
+START_TEST(nodesOwnedAndLocked) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId appType = addLogObjectSubtype(7100, "LockedLogType");
+    UA_NodeTypeLifecycle app;
+    memset(&app, 0, sizeof(UA_NodeTypeLifecycle));
+    app.constructor = appConstructor;
+    app.destructor = appDestructor;
+    ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, appType, app),
+                      UA_STATUSCODE_GOOD);
+    addLogObjectWithMethod(UA_NODEID_NUMERIC(1, 8100), UA_NODEID_NUMERIC(1, 8101));
+    startDriver();
+
+    /* Nodes of the driver */
+    UA_NodeId maxCps = UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXLOGOBJECTCONTINUATIONPOINTS);
+    ck_assert_ptr_eq(ownerOf(UA_NS0ID(SERVERLOG)), driver);
+    ck_assert_ptr_eq(ownerOf(UA_NS0ID(SERVERLOG_GETRECORDS)), driver);
+    ck_assert_ptr_eq(ownerOf(UA_NS0ID(SERVERLOG_MAXRECORDS)), driver);
+    ck_assert_ptr_eq(ownerOf(maxCps), driver);
+
+    /* The callbacks are locked, the owners of the other nodes do not change */
+    const UA_NodeId locked[6] = {
+        UA_NS0ID(LOGOBJECTTYPE), appType, UA_NS0ID(LOGOBJECTTYPE_GETRECORDS),
+        UA_NS0ID(LOGOBJECTTYPE_RELEASECONTINUATIONPOINT), UA_NS0ID(SERVERLOG_GETRECORDS),
+        UA_NODEID_NUMERIC(1, 8101)};
+    for(size_t i = 0; i < 6; i++)
+        ck_assert_uint_eq(locksOf(locked[i]), UA_NODELOCK_CALLBACKS);
+    ck_assert_ptr_eq(ownerOf(UA_NS0ID(LOGOBJECTTYPE)), server);
+    ck_assert_ptr_null(ownerOf(appType));
+    ck_assert_ptr_null(ownerOf(UA_NODEID_NUMERIC(1, 8101)));
+    ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, appType, app),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, UA_NODEID_NUMERIC(1, 8101), NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+
+    driver->stop(driver);
+    ck_assert(!nodeExists(UA_NS0ID(SERVERLOG)));
+    ck_assert(!nodeExists(maxCps));
+    for(size_t i = 0; i < 6; i++) {
+        if(i != 4) /* Deleted with the ServerLog */
+            ck_assert_uint_eq(locksOf(locked[i]), 0);
+    }
+    ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, appType, app),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A callback that is locked by somebody else is not replaced */
+START_TEST(foreignLockFailsStart) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    UA_NodeId appType = addLogObjectSubtype(7200, "ForeignLogType");
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, appType, UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(driver->start(driver), UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert(!nodeExists(UA_NS0ID(SERVERLOG)));
+    ck_assert_uint_eq(locksOf(UA_NS0ID(LOGOBJECTTYPE)), 0);
+    ck_assert_uint_eq(locksOf(appType), UA_NODELOCK_CALLBACKS);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, appType, 0), UA_STATUSCODE_GOOD);
+    startDriver();
+} END_TEST
+
+/* A user that may add and delete nodes, but neither edit Namespace Zero nor
+ * write Attributes */
+static UA_Boolean
+denyNs0References(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                  void *sessionContext, const UA_AddReferencesItem *item) {
+    return item->sourceNodeId.namespaceIndex != 0 ||
+        item->sourceNodeId.identifier.numeric == UA_NS0ID_OBJECTSFOLDER;
+}
+
+static UA_Boolean
+denyNs0DeleteReferences(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                        void *sessionContext, const UA_DeleteReferencesItem *item) {
+    return item->sourceNodeId.namespaceIndex != 0;
+}
+
+static UA_UInt32
+denyWriteMask(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+              void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    return 0;
+}
+
+/* The access rights of the client that creates or deletes a LogObject do not
+ * apply to the changes the driver makes */
+START_TEST(instanceOfRestrictedClient) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
+    ac->allowAddReference = denyNs0References;
+    ac->allowDeleteReference = denyNs0DeleteReferences;
+    ac->getUserRightsMask = denyWriteMask;
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
+
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 8200);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", "ClientLog");
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, id,
+                                              UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "ClientLog"),
+                                              UA_NS0ID(LOGOBJECTTYPE), &oa,
+                                              &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                                              NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, id), UA_STATUSCODE_GOOD);
+    UA_NodeId current;
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &current), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&current, &session));
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_GOOD);
+    ck_assert(hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert(findLogObjectEntry((LogObjectDriver*)driver, &id) == NULL);
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    UA_NodeId_clear(&session);
+} END_TEST
+
+static UA_LogObjectBackend memoryBackend;
+
+static UA_StatusCode
+registerSmallOnly(UA_Server *s, void *context, const UA_NodeId *logObjectId,
+                  const UA_LogObjectSettings *settings) {
+    if(settings->maxRecords == UA_UINT32_MAX)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    return memoryBackend.registerLogObject(s, context, logObjectId, settings);
+}
+
+/* A LogObject that the backend rejects is not served. The driver starts and
+ * serves all others. */
+START_TEST(rejectedInstanceNotServed) {
+    ck_assert_uint_eq(UA_LogObjectBackend_memory(&memoryBackend), UA_STATUSCODE_GOOD);
+    UA_LogObjectBackend backend = memoryBackend;
+    backend.registerLogObject = registerSmallOnly;
+    DriverOptions o = apiOnlyOptions();
+    o.backend = &backend;
+    newLogObjectServer(&o);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 8300);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", "HugeLog");
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, id, UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "HugeLog"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_UInt32 maxRecords = UA_UINT32_MAX;
+    addProperty(id, "MaxRecords", &maxRecords, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_NodeId other = addInstance("OtherLog", UA_NS0ID(LOGOBJECTTYPE));
+    startDriver();
+    ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(getRecordsStatus(other), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&other);
+
+    /* The same while the driver runs: the Object is created, but not served */
+    UA_NodeId later = UA_NODEID_NUMERIC(1, 8301);
+    ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, later,
+                                              UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "LaterHugeLog"),
+                                              UA_NS0ID(LOGOBJECTTYPE), &oa,
+                                              &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                                              NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    addProperty(later, "MaxRecords", &maxRecords, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, later), UA_STATUSCODE_GOOD);
+    ck_assert(nodeExists(later));
+    ck_assert_uint_eq(getRecordsStatus(later), UA_STATUSCODE_BADNOTSUPPORTED);
+} END_TEST
+
+/* Does the backend have records of the LogObject ns=1;i=8400? */
+static UA_Boolean storeExists = false;
+
+static UA_StatusCode
+trackingRegister(UA_Server *s, void *context, const UA_NodeId *logObjectId,
+                 const UA_LogObjectSettings *settings) {
+    UA_StatusCode res = memoryBackend.registerLogObject(s, context, logObjectId, settings);
+    if(res == UA_STATUSCODE_GOOD && logObjectId->identifier.numeric == 8400)
+        storeExists = true;
+    return res;
+}
+
+static void
+trackingUnregister(UA_Server *s, void *context, const UA_NodeId *logObjectId,
+                   UA_Boolean deleteRecords) {
+    memoryBackend.unregisterLogObject(s, context, logObjectId, deleteRecords);
+    if(deleteRecords && logObjectId->identifier.numeric == 8400)
+        storeExists = false;
+}
+
+/* A LogObject with a locked Method of its own is not served. It keeps its
+ * records until it is deleted. */
+START_TEST(lockedMethodNotServed) {
+    ck_assert_uint_eq(UA_LogObjectBackend_memory(&memoryBackend), UA_STATUSCODE_GOOD);
+    UA_LogObjectBackend backend = memoryBackend;
+    backend.registerLogObject = trackingRegister;
+    backend.unregisterLogObject = trackingUnregister;
+    DriverOptions o = apiOnlyOptions();
+    o.backend = &backend;
+    newLogObjectServer(&o);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 8400);
+    UA_NodeId methodId = UA_NODEID_NUMERIC(1, 8401);
+    addLogObjectWithMethod(id, methodId);
+    startDriver();
+    addRecordTo(id, 300, "record");
+    driver->stop(driver);
+
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, methodId, UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    startDriver();
+    ck_assert(findLogObjectEntry((LogObjectDriver*)driver, &id) == NULL);
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    ck_assert(storeExists);
+    driver->stop(driver);
+
+    /* Served again without the lock */
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, methodId, 0), UA_STATUSCODE_GOOD);
+    startDriver();
+    ck_assert_uint_eq(countRecords(id, "record"), 1);
+    driver->stop(driver);
+
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, methodId, UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    startDriver();
+    ck_assert(storeExists);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+    ck_assert(!storeExists);
+} END_TEST
+
+static UA_Boolean registrationFails = false;
+
+static UA_StatusCode
+busyRegister(UA_Server *s, void *context, const UA_NodeId *logObjectId,
+             const UA_LogObjectSettings *settings) {
+    if(registrationFails && logObjectId->namespaceIndex == 1)
+        return UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+    return memoryBackend.registerLogObject(s, context, logObjectId, settings);
+}
+
+/* A LogObject that cannot be registered at a start keeps its records */
+START_TEST(recordsKeptAfterFailedRegistration) {
+    ck_assert_uint_eq(UA_LogObjectBackend_memory(&memoryBackend), UA_STATUSCODE_GOOD);
+    UA_LogObjectBackend backend = memoryBackend;
+    backend.registerLogObject = busyRegister;
+    registrationFails = false;
+    DriverOptions o = apiOnlyOptions();
+    o.backend = &backend;
+    newLogObjectServer(&o);
+    startDriver();
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 8450);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, id, UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "BusyLog"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    addRecordTo(id, 300, "record");
+    for(int i = 0; i < 2; i++) {
+        driver->stop(driver);
+        registrationFails = true;
+        startDriver();
+        ck_assert_uint_eq(getRecordsStatus(id), UA_STATUSCODE_BADNOTSUPPORTED);
+    }
+    ck_assert_uint_eq(((LogObjectDriver*)driver)->closedIdsSize, 1);
+    driver->stop(driver);
+    registrationFails = false;
+    startDriver();
+    ck_assert_uint_eq(countRecords(id, "record"), 1);
+    ck_assert_uint_eq(((LogObjectDriver*)driver)->closedIdsSize, 0);
+} END_TEST
+
+/* A continuation point can only be used with its LogObject and is released
+ * when the LogObject is deleted */
+START_TEST(continuationPointOfOtherLogObject) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_NodeId a = UA_NODEID_NUMERIC(1, 8600);
+    UA_NodeId b = addInstance("B", UA_NS0ID(LOGOBJECTTYPE));
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    UA_LogRecordsDataType results;
+    UA_ByteString cp = UA_BYTESTRING_NULL, none;
+    for(int round = 0; round < 2; round++) {
+        ck_assert_uint_eq(UA_Server_addObjectNode(server, a, UA_NS0ID(OBJECTSFOLDER),
+                                                  UA_NS0ID(ORGANIZES),
+                                                  UA_QUALIFIEDNAME(1, "A"),
+                                                  UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        for(int i = 0; i < 6; i++) {
+            addRecordTo(a, 300, "a");
+            addRecordTo(b, 300, "b");
+        }
+        if(round == 1)
+            break;
+        ck_assert_uint_eq(callGetRecords(a, 0, 0, 2, 1, 0, NULL, &results, &cp),
+                          UA_STATUSCODE_GOOD);
+        UA_LogRecordsDataType_clear(&results);
+        ck_assert_uint_eq(callGetRecords(b, 0, 0, 0, 0, 0, &cp, &results, &none),
+                          UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+        ck_assert_uint_eq(callReleaseContinuationPoint(b, &cp),
+                          UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+        ck_assert_uint_eq(UA_Server_deleteNode(server, a, true), UA_STATUSCODE_GOOD);
+        ck_assert(LIST_EMPTY(&((LogObjectDriver*)driver)->continuationPoints));
+    }
+    ck_assert_uint_eq(callGetRecords(a, 0, 0, 0, 0, 0, &cp, &results, &none),
+                      UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+    ck_assert_uint_eq(callReleaseContinuationPoint(a, &cp),
+                      UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+    UA_ByteString_clear(&cp);
+    UA_NodeId_clear(&b);
+} END_TEST
+
+static UA_NodeId logObjectToDelete;
+
+static void
+deleteOnWrite(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+              const UA_NodeId *nodeId, void *nodeContext, const UA_NumericRange *range,
+              const UA_DataValue *data) {
+    UA_Server_deleteNode(s, logObjectToDelete, true);
+}
+
+/* A callback of the application deletes the LogObject while the driver
+ * registers it */
+START_TEST(deletedDuringRegistration) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 8700);
+    logObjectToDelete = id;
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, id,
+                                              UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "ShortLivedLog"),
+                                              UA_NS0ID(LOGOBJECTTYPE), &oa,
+                                              &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                                              NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_UInt32 maxRecords = 10;
+    addProperty(id, "MaxRecords", &maxRecords, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_UInt16 severity = 200;
+    addProperty(id, "MinimumSeverity", &severity, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_NodeId property = childOf(id, 0, "MaxRecords");
+    UA_ValueSourceNotifications notifications;
+    memset(&notifications, 0, sizeof(UA_ValueSourceNotifications));
+    notifications.onWrite = deleteOnWrite;
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, property, NULL,
+                                                                   &notifications),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_addNode_finish(server, id);
+    LogObjectDriver *lod = (LogObjectDriver*)driver;
+    ck_assert(!nodeExists(id));
+    ck_assert(findLogObjectEntry(lod, &id) == NULL);
+    ck_assert_uint_eq(lod->entryUsers, 0);
+    ck_assert(LIST_EMPTY(&lod->removedLogObjects));
+    ck_assert(!hasReferenceTo(UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), id));
+    UA_NodeId_clear(&property);
+} END_TEST
+
+/* The records of a LogObject that was deleted while the driver was stopped
+ * are deleted when the driver starts again. A new LogObject with the same
+ * NodeId starts empty. The same holds for a LogObject that is deleted while the
+ * driver runs. */
+START_TEST(orphanedRecordsDeleted) {
+    DriverOptions o = apiOnlyOptions();
+    newLogObjectServer(&o);
+    startDriver();
+    UA_NodeId fixed = UA_NODEID_NUMERIC(1, 8000);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    oa.displayName = UA_LOCALIZEDTEXT("", "Fixed");
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, fixed, UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "Fixed"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    addRecordTo(fixed, 300, "old");
+    driver->stop(driver);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, fixed, true), UA_STATUSCODE_GOOD);
+    startDriver();
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, fixed, UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "Fixed"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countRecords(fixed, "old"), 0);
+
+    addRecordTo(fixed, 300, "old");
+    ck_assert_uint_eq(UA_Server_deleteNode(server, fixed, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, fixed, UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "Fixed"),
+                                              UA_NS0ID(LOGOBJECTTYPE), oa, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countRecords(fixed, "old"), 0);
 } END_TEST
 
 /* --- Contract of the storage backend --- */
@@ -2115,6 +3128,7 @@ int main(void) {
     tcase_add_test(tc_life, backendOwnership);
     tcase_add_test(tc_life, invalidParameters);
     tcase_add_test(tc_life, durationParameters);
+    tcase_add_test(tc_life, defaultParameters);
     suite_add_tcase(s, tc_life);
 
     TCase *tc_serverLog = tcase_create("ServerLog");
@@ -2123,6 +3137,7 @@ int main(void) {
     tcase_add_test(tc_serverLog, noMaxStorageDurationProperty);
     tcase_add_test(tc_serverLog, serverLogDisabled);
     tcase_add_test(tc_serverLog, applicationServerLog);
+    tcase_add_test(tc_serverLog, serverLogCreatedAgain);
     tcase_add_test(tc_serverLog, addRecordApi);
     tcase_add_test(tc_serverLog, recordsSurviveRestart);
     suite_add_tcase(s, tc_serverLog);
@@ -2167,6 +3182,34 @@ int main(void) {
     tcase_add_test(tc_capture, logWhileGetRecordsMultithreaded);
 #endif
     suite_add_tcase(s, tc_capture);
+
+    TCase *tc_inst = tcase_create("Instances");
+    tcase_add_checked_fixture(tc_inst, setup, teardown);
+    tcase_add_test(tc_inst, plainInstance);
+    tcase_add_test(tc_inst, instanceBeforeStart);
+    tcase_add_test(tc_inst, instanceDeclarationNotServed);
+    tcase_add_test(tc_inst, nestedDeclarationNotServed);
+    tcase_add_test(tc_inst, subtypeInstances);
+    tcase_add_test(tc_inst, subtypeCreatedAgain);
+    tcase_add_test(tc_inst, settingsFromProperties);
+#ifdef UA_ENABLE_XML_ENCODING
+    tcase_add_test(tc_inst, companionNodesetBeforeStart);
+    tcase_add_test(tc_inst, companionNodesetAtRuntime);
+#endif
+    tcase_add_test(tc_inst, applicationLifecycleChained);
+    tcase_add_test(tc_inst, applicationConstructorFails);
+    tcase_add_test(tc_inst, copiedMethods);
+    tcase_add_test(tc_inst, ownMethodCreatedAgain);
+    tcase_add_test(tc_inst, nodesOwnedAndLocked);
+    tcase_add_test(tc_inst, foreignLockFailsStart);
+    tcase_add_test(tc_inst, instanceOfRestrictedClient);
+    tcase_add_test(tc_inst, rejectedInstanceNotServed);
+    tcase_add_test(tc_inst, lockedMethodNotServed);
+    tcase_add_test(tc_inst, recordsKeptAfterFailedRegistration);
+    tcase_add_test(tc_inst, continuationPointOfOtherLogObject);
+    tcase_add_test(tc_inst, deletedDuringRegistration);
+    tcase_add_test(tc_inst, orphanedRecordsDeleted);
+    suite_add_tcase(s, tc_inst);
 
     TCase *tc_net = tcase_create("Sessions");
     tcase_add_checked_fixture(tc_net, setup, teardown);

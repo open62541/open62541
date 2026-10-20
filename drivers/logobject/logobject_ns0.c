@@ -183,38 +183,78 @@ isTypeMethod(const UA_NodeId *methodId) {
     return false;
 }
 
+/* Forget the Methods that were deleted together with their LogObject */
+static void
+pruneBoundMethods(LogObjectDriver *lod) {
+    UA_Server *server = lod->driver.server;
+    size_t i = 0;
+    while(i < lod->boundMethodsSize) {
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        if(UA_Server_readNodeClass(server, lod->boundMethods[i].methodId, &nc) !=
+           UA_STATUSCODE_BADNODEIDUNKNOWN) {
+            i++;
+            continue;
+        }
+        UA_NodeId_clear(&lod->boundMethods[i].methodId);
+        lod->boundMethods[i] = lod->boundMethods[lod->boundMethodsSize - 1];
+        lod->boundMethodsSize--;
+    }
+}
+
 /* Set and lock the callback of an own Method of an instance or a subtype */
 static UA_StatusCode
 bindMethod(LogObjectDriver *lod, const UA_NodeId *methodId, UA_MethodCallback callback) {
     if(isTypeMethod(methodId))
         return UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < lod->boundMethodsSize; i++) {
-        if(UA_NodeId_equal(&lod->boundMethods[i].methodId, methodId))
-            return UA_STATUSCODE_GOOD;
-    }
     UA_Server *server = lod->driver.server;
     UA_MethodCallback previous = NULL;
     UA_StatusCode res = UA_Server_getMethodNodeCallback(server, *methodId, &previous);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    LogObjectBoundMethod *bm = (LogObjectBoundMethod*)
-        UA_realloc(lod->boundMethods,
-                   (lod->boundMethodsSize + 1) * sizeof(LogObjectBoundMethod));
-    if(!bm)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    lod->boundMethods = bm;
-    bm = &lod->boundMethods[lod->boundMethodsSize];
-    res = UA_NodeId_copy(methodId, &bm->methodId);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    res = UA_Server_setMethodNodeCallback(server, *methodId, callback);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_NodeId_clear(&bm->methodId);
-        return res;
+
+    /* A Method that was deleted and created again with the same NodeId is
+     * bound anew */
+    size_t pos = 0;
+    while(pos < lod->boundMethodsSize &&
+          !UA_NodeId_equal(&lod->boundMethods[pos].methodId, methodId))
+        pos++;
+    UA_Boolean known = (pos < lod->boundMethodsSize);
+    if(known && previous == lod->boundMethods[pos].callback)
+        return UA_STATUSCODE_GOOD;
+
+    /* A copy of the Method of the type (copyMethodsOnInstances) inherits the
+     * callback of the driver. That is not restored when the driver stops. */
+    if(previous == logObjectGetRecordsMethod ||
+       previous == logObjectReleaseContinuationPointMethod)
+        previous = NULL;
+
+    LogObjectBoundMethod *bm;
+    if(!known) {
+        pruneBoundMethods(lod);
+        bm = (LogObjectBoundMethod*)
+            UA_realloc(lod->boundMethods,
+                       (lod->boundMethodsSize + 1) * sizeof(LogObjectBoundMethod));
+        if(!bm)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        lod->boundMethods = bm;
+        bm = &lod->boundMethods[lod->boundMethodsSize];
+        res = UA_NodeId_copy(methodId, &bm->methodId);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        res = UA_Server_setMethodNodeCallback(server, *methodId, callback);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_NodeId_clear(&bm->methodId);
+            return res;
+        }
+        lod->boundMethodsSize++;
+    } else {
+        bm = &lod->boundMethods[pos];
+        res = UA_Server_setMethodNodeCallback(server, *methodId, callback);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
     bm->callback = callback;
     bm->previous = previous;
-    lod->boundMethodsSize++;
     return lockCallbacks(server, methodId, true);
 }
 
@@ -271,6 +311,25 @@ bindLogObjectMethods(LogObjectDriver *lod, const UA_NodeId *logObjectId) {
 /* Registration */
 /****************/
 
+/* Read the MaxStorageDuration Property. Returns false if the LogObject does not
+ * have it. The duration is zero if the value is not valid. */
+static UA_Boolean
+readMaxStorageDuration(UA_Server *server, const UA_NodeId *logObjectId,
+                       UA_Double *duration) {
+    *duration = 0.0;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode res =
+        UA_Server_readObjectProperty(server, *logObjectId,
+                                     UA_QUALIFIEDNAME(0, "MaxStorageDuration"), &v);
+    if(res == UA_STATUSCODE_GOOD && v.data && UA_Variant_isScalar(&v) &&
+       v.type->typeKind == UA_DATATYPEKIND_DOUBLE &&
+       logObjectValidDuration(*(UA_Double*)v.data))
+        *duration = *(UA_Double*)v.data;
+    UA_Variant_clear(&v);
+    return (res == UA_STATUSCODE_GOOD);
+}
+
 static UA_Boolean
 hasChild(UA_Server *server, const UA_NodeId *nodeId, char *name) {
     UA_QualifiedName qn = UA_QUALIFIEDNAME(0, name);
@@ -311,7 +370,9 @@ registerLogObjectNode(LogObjectDriver *lod, LogObjectEntry *entry) {
             entry->releaseReferenceAdded = true;
     }
 
-    /* The Properties mirror the settings */
+    /* The Properties mirror the settings. Writing them can run application code
+     * that deletes the LogObject again. Then there is nothing left to do. */
+    useLogObjectEntries(lod);
     if(res == UA_STATUSCODE_GOOD) {
         UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
                                              UA_QUALIFIEDNAME(0, "MaxRecords"),
@@ -326,11 +387,22 @@ registerLogObjectNode(LogObjectDriver *lod, LogObjectEntry *entry) {
                                                  UA_QUALIFIEDNAME(0, "MaxStorageDuration"),
                                                  &entry->settings.maxStorageDuration,
                                                  &UA_TYPES[UA_TYPES_DURATION]);
+    }
+    if(entry->removed) {
+        releaseLogObjectEntries(lod);
+        return UA_STATUSCODE_GOOD;
+    }
+    if(res == UA_STATUSCODE_GOOD) {
         res = bindLogObjectMethods(lod, &entry->nodeId);
     }
 
-    if(res != UA_STATUSCODE_GOOD)
+    /* The LogObject may have records from before. They are deleted together with
+     * the node. */
+    if(res != UA_STATUSCODE_GOOD) {
         unregisterLogObjectNode(lod, entry, false);
+        rememberClosedLogObject(lod, &entry->nodeId);
+    }
+    releaseLogObjectEntries(lod);
     return res;
 }
 
@@ -342,7 +414,7 @@ registerServerLog(LogObjectDriver *lod) {
     entry->settings = lod->serverLogSettings;
     entry->isServerLog = true;
     UA_StatusCode res = registerLogObjectNode(lod, entry);
-    lod->serverLogRegistered = (res == UA_STATUSCODE_GOOD);
+    lod->serverLogRegistered = (res == UA_STATUSCODE_GOOD && !entry->removed);
     return res;
 }
 
@@ -362,6 +434,299 @@ unregisterLogObjectNode(LogObjectDriver *lod, LogObjectEntry *entry,
     lod->backend.unregisterLogObject(server, lod->backend.context, &entry->nodeId,
                                      deleteRecords);
     LIST_REMOVE(entry, pointers);
+}
+
+/*************/
+/* Instances */
+/*************/
+
+/* Every instance of the LogObjectType and its subtypes is a LogObject: also
+ * the instances of companion specifications loaded from a nodeset. The driver
+ * installs the lifecycle of the types to register new instances and scans for
+ * the existing ones when it starts. */
+
+/* An InstanceDeclaration below an ObjectType or VariableType describes the
+ * instances of that type and is not a LogObject itself */
+static UA_Boolean
+isInstanceDeclaration(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *nodeId;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE;
+    size_t resultsSize = 0;
+    UA_ExpandedNodeId *results = NULL;
+    UA_StatusCode res = UA_Server_browseRecursive(server, &bd, &resultsSize, &results);
+    UA_Array_delete(results, resultsSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    return res == UA_STATUSCODE_GOOD && resultsSize > 0;
+}
+
+/* The settings of an instance come from its Properties if they are present
+ * and valid. Otherwise the defaults of the driver apply. */
+static UA_LogObjectSettings
+readInstanceSettings(LogObjectDriver *lod, const UA_NodeId *nodeId) {
+    UA_Server *server = lod->driver.server;
+    UA_LogObjectSettings s = lod->defaultSettings;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    if(UA_Server_readObjectProperty(server, *nodeId, UA_QUALIFIEDNAME(0, "MaxRecords"),
+                                    &v) == UA_STATUSCODE_GOOD &&
+       UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT32]) &&
+       *(UA_UInt32*)v.data > 0)
+        s.maxRecords = *(UA_UInt32*)v.data;
+    UA_Variant_clear(&v);
+    /* Zero is invalid (Part 26, 5.2). It is also the initial value of a Property
+     * without a value. Only a limit from the default can replace it. */
+    UA_Double duration;
+    if(readMaxStorageDuration(server, nodeId, &duration)) {
+        if(duration > 0.0)
+            s.maxStorageDuration = duration;
+        else if(s.maxStorageDuration == 0.0)
+            UA_LOG_WARNING(UA_Server_getConfig(server)->logging, UA_LOGCATEGORY_SERVER,
+                           "LogObject: The MaxStorageDuration of %N is not valid. "
+                           "The LogObject has no time limit.", *nodeId);
+    }
+    if(UA_Server_readObjectProperty(server, *nodeId,
+                                    UA_QUALIFIEDNAME(0, "MinimumSeverity"),
+                                    &v) == UA_STATUSCODE_GOOD &&
+       UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT16])) {
+        UA_UInt16 severity = *(UA_UInt16*)v.data;
+        if(severity >= 1 && severity <= 1000)
+            s.minimumSeverity = severity;
+    }
+    UA_Variant_clear(&v);
+    return s;
+}
+
+static UA_StatusCode
+registerInstance(LogObjectDriver *lod, const UA_NodeId *nodeId) {
+    UA_Server *server = lod->driver.server;
+    if(findLogObjectEntry(lod, nodeId) || isInstanceDeclaration(server, nodeId))
+        return UA_STATUSCODE_GOOD;
+
+    /* A ServerLog that was deleted and created again while the driver runs */
+    const UA_NodeId serverLogId = UA_NS0ID(SERVERLOG);
+    if(lod->serverLogEnabled && UA_NodeId_equal(nodeId, &serverLogId)) {
+        UA_StatusCode slRes = registerServerLog(lod);
+        if(lod->serverLogRegistered)
+            installLogCapture(lod);
+        return slRes;
+    }
+
+    LogObjectEntry *entry = (LogObjectEntry*)UA_calloc(1, sizeof(LogObjectEntry));
+    if(!entry)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode res = UA_NodeId_copy(nodeId, &entry->nodeId);
+    if(res == UA_STATUSCODE_GOOD) {
+        entry->settings = readInstanceSettings(lod, nodeId);
+        res = registerLogObjectNode(lod, entry);
+    }
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_NodeId_clear(&entry->nodeId);
+        UA_free(entry);
+    }
+    return res;
+}
+
+static LogObjectTypeLifecycle *
+findTypeLifecycle(LogObjectDriver *lod, const UA_NodeId *typeId) {
+    for(size_t i = 0; i < lod->typesSize; i++) {
+        if(UA_NodeId_equal(&lod->types[i].typeId, typeId))
+            return &lod->types[i];
+    }
+    return NULL;
+}
+
+/* A LogObject that cannot be registered stays in place, unserved */
+static UA_StatusCode
+serveInstance(LogObjectDriver *lod, const UA_NodeId *nodeId) {
+    UA_StatusCode res = registerInstance(lod, nodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Server_getConfig(lod->driver.server)->logging, UA_LOGCATEGORY_SERVER,
+                       "LogObject: Could not serve the LogObject %N (%s)",
+                       *nodeId, UA_StatusCode_name(res));
+    return res;
+}
+
+/* The lifecycle callbacks run in the session that adds or deletes the node.
+ * The constructor of the application runs first, it may replace the context.
+ * The driver then continues in the admin session: the access rights of a client
+ * do not apply to the changes the driver makes. */
+static UA_StatusCode
+logObjectConstructor(UA_Server *server, const UA_NodeId *sessionId,
+                     void *sessionContext, const UA_NodeId *typeNodeId,
+                     void *typeNodeContext, const UA_NodeId *nodeId,
+                     void **nodeContext) {
+    LogObjectDriver *lod = findLogObjectDriver(server);
+    if(!lod)
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    LogObjectTypeLifecycle *tl = findTypeLifecycle(lod, typeNodeId);
+    if(tl && tl->application.constructor)
+        res = tl->application.constructor(server, sessionId, sessionContext, typeNodeId,
+                                          typeNodeContext, nodeId, nodeContext);
+    if(res != UA_STATUSCODE_GOOD || lod->driver.state != UA_LIFECYCLESTATE_STARTED)
+        return res;
+    res = UA_Server_pushAdminSession(server);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    serveInstance(lod, nodeId);
+    UA_Server_popSession(server);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* A deleted LogObject loses its records. The destructor of the application
+ * runs last. */
+static void
+logObjectDestructor(UA_Server *server, const UA_NodeId *sessionId,
+                    void *sessionContext, const UA_NodeId *typeNodeId,
+                    void *typeNodeContext, const UA_NodeId *nodeId,
+                    void **nodeContext) {
+    LogObjectDriver *lod = findLogObjectDriver(server);
+    if(!lod)
+        return;
+    LogObjectEntry *entry = findLogObjectEntry(lod, nodeId);
+    if(entry) {
+        if(entry->isServerLog) {
+            removeLogCapture(lod);
+            lod->serverLogRegistered = false;
+        }
+        UA_Boolean admin = (UA_Server_pushAdminSession(server) == UA_STATUSCODE_GOOD);
+        unregisterLogObjectNode(lod, entry, true);
+        if(admin)
+            UA_Server_popSession(server);
+        freeLogObjectEntry(lod, entry);
+    } else {
+        /* The LogObject was not served. It may have records from before. */
+        lod->backend.unregisterLogObject(server, lod->backend.context, nodeId, true);
+    }
+    LogObjectTypeLifecycle *tl = findTypeLifecycle(lod, typeNodeId);
+    if(tl && tl->application.destructor)
+        tl->application.destructor(server, sessionId, sessionContext, typeNodeId,
+                                   typeNodeContext, nodeId, nodeContext);
+}
+
+/* Forget the types that were deleted */
+static void
+pruneTypeLifecycles(LogObjectDriver *lod) {
+    size_t i = 0;
+    while(i < lod->typesSize) {
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        if(UA_Server_readNodeClass(lod->driver.server, lod->types[i].typeId, &nc) !=
+           UA_STATUSCODE_BADNODEIDUNKNOWN) {
+            i++;
+            continue;
+        }
+        UA_NodeId_clear(&lod->types[i].typeId);
+        lod->types[i] = lod->types[--lod->typesSize];
+    }
+}
+
+/* Install and lock the lifecycle on a type that is not served yet. A type that
+ * was deleted and created again with the same NodeId is served anew. */
+static UA_StatusCode
+installTypeLifecycle(LogObjectDriver *lod, const UA_NodeId *typeId) {
+    UA_Server *server = lod->driver.server;
+    UA_NodeTypeLifecycle application;
+    UA_StatusCode res = UA_Server_getNodeTypeLifecycle(server, *typeId, &application);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    LogObjectTypeLifecycle *tl = findTypeLifecycle(lod, typeId);
+    if(tl && application.constructor == logObjectConstructor)
+        return UA_STATUSCODE_GOOD;
+    if(!tl) {
+        LogObjectTypeLifecycle *types = (LogObjectTypeLifecycle*)
+            UA_realloc(lod->types, (lod->typesSize + 1) * sizeof(LogObjectTypeLifecycle));
+        if(!types)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        lod->types = types;
+        tl = &lod->types[lod->typesSize];
+        res = UA_NodeId_copy(typeId, &tl->typeId);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        lod->typesSize++;
+    }
+    tl->application = application;
+    UA_NodeTypeLifecycle lifecycle = application;
+    lifecycle.constructor = logObjectConstructor;
+    lifecycle.destructor = logObjectDestructor;
+    res = UA_Server_setNodeTypeLifecycle(server, *typeId, lifecycle);
+    if(res != UA_STATUSCODE_GOOD)
+        return res; /* Not restored later, the constructor is not the driver's */
+    return lockCallbacks(server, typeId, true);
+}
+
+/* Restore the previous lifecycles where the driver's lifecycle is still set */
+void
+restoreLogObjectTypeLifecycles(LogObjectDriver *lod) {
+    UA_Server *server = lod->driver.server;
+    for(size_t i = 0; i < lod->typesSize; i++) {
+        LogObjectTypeLifecycle *tl = &lod->types[i];
+        UA_NodeTypeLifecycle current;
+        if(UA_Server_getNodeTypeLifecycle(server, tl->typeId, &current) ==
+           UA_STATUSCODE_GOOD && current.constructor == logObjectConstructor) {
+            lockCallbacks(server, &tl->typeId, false);
+            UA_Server_setNodeTypeLifecycle(server, tl->typeId, tl->application);
+        }
+        UA_NodeId_clear(&tl->typeId);
+    }
+    UA_free(lod->types);
+    lod->types = NULL;
+    lod->typesSize = 0;
+}
+
+static UA_StatusCode
+browseAll(UA_Server *server, const UA_NodeId *start, UA_BrowseDirection direction,
+          const UA_NodeId referenceType, UA_UInt32 nodeClassMask,
+          size_t *resultsSize, UA_ExpandedNodeId **results) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *start;
+    bd.browseDirection = direction;
+    bd.referenceTypeId = referenceType;
+    bd.includeSubtypes = false;
+    bd.nodeClassMask = nodeClassMask;
+    return UA_Server_browseRecursive(server, &bd, resultsSize, results);
+}
+
+UA_StatusCode
+serveLogObjectInstances(LogObjectDriver *lod) {
+    UA_Server *server = lod->driver.server;
+    pruneTypeLifecycles(lod);
+
+    /* The LogObjectType and its subtypes. Lifecycles are not inherited, every
+     * type gets its own. */
+    size_t subtypesSize = 0;
+    UA_ExpandedNodeId *subtypes = NULL;
+    UA_NodeId logObjectType = UA_NS0ID(LOGOBJECTTYPE);
+    UA_StatusCode res = browseAll(server, &logObjectType, UA_BROWSEDIRECTION_FORWARD,
+                                  UA_NS0ID(HASSUBTYPE), UA_NODECLASS_OBJECTTYPE,
+                                  &subtypesSize, &subtypes);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = installTypeLifecycle(lod, &logObjectType);
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < subtypesSize; i++) {
+        if(UA_ExpandedNodeId_isLocal(&subtypes[i]))
+            res = installTypeLifecycle(lod, &subtypes[i].nodeId);
+    }
+    UA_Array_delete(subtypes, subtypesSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+
+    /* Register the existing instances of every type */
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < lod->typesSize; i++) {
+        size_t instancesSize = 0;
+        UA_ExpandedNodeId *instances = NULL;
+        res = browseAll(server, &lod->types[i].typeId, UA_BROWSEDIRECTION_INVERSE,
+                        UA_NS0ID(HASTYPEDEFINITION), UA_NODECLASS_OBJECT,
+                        &instancesSize, &instances);
+        for(size_t j = 0; res == UA_STATUSCODE_GOOD && j < instancesSize; j++) {
+            if(UA_ExpandedNodeId_isLocal(&instances[j]))
+                serveInstance(lod, &instances[j].nodeId);
+        }
+        UA_Array_delete(instances, instancesSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    }
+    return res;
 }
 
 #endif /* UA_ENABLE_DRIVER_LOGOBJECT */

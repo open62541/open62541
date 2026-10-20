@@ -207,10 +207,24 @@ UA_LogObjectDriver_new(const UA_LogObjectBackend *backend, UA_Driver **outDriver
  *    MaxStorageDuration of the ServerLog in milliseconds. 0 disables the
  *    time-based expiry and the Property is not exposed (default: 0).
  * 0:server-log-minimum-severity [UInt16]
- *    MinimumSeverity of the ServerLog, 1..1000 (default: 1).
+ *    MinimumSeverity of the ServerLog, 1..1000 (default: 1). It applies to all
+ *    records of the ServerLog, also to those of the other LogObjects. A value
+ *    above their MinimumSeverity deviates from Part 26, 7.2.
  * 0:server-log-capture-minimum-severity [UInt16]
  *    Minimum Severity of the messages captured from the server logger, 1..1000
  *    (default: 51, Information and above, Part 26 Table 9).
+ * 0:default-max-records [UInt32]
+ *    MaxRecords of the LogObjects in the information model without a valid
+ *    MaxRecords Property, at least 1 (default: 1000).
+ * 0:default-max-storage-duration [Duration]
+ *    MaxStorageDuration in milliseconds of the LogObjects without a valid
+ *    MaxStorageDuration Property. 0 disables the time-based expiry (default:
+ *    0).
+ * 0:default-minimum-severity [UInt16]
+ *    MinimumSeverity of the LogObjects without a valid MinimumSeverity
+ *    Property, 1..1000 (default: 1). A LogObject without the Property should
+ *    have no restriction (Part 26, 5.2): clients cannot see this limit, and
+ *    neither the one of default-max-storage-duration.
  * 0:max-records-per-call [UInt32]
  *    Server-imposed limit for the LogRecords returned by one GetRecords call.
  *    0 = only the MaxReturnRecords argument of the client applies (default:
@@ -281,6 +295,53 @@ UA_LogObjectDriver_new(const UA_LogObjectBackend *backend, UA_Driver **outDriver
  * this logger, also those of other servers and clients that share it, have to
  * be finished before the server is shut down.
  *
+ * LogObjects in the Information Model
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * Every Object of the LogObjectType or one of its subtypes is a LogObject of
+ * the driver: Objects added with ``UA_Server_addObjectNode``, created by the
+ * instantiation of an ObjectType (e.g. the log of a device) or loaded from the
+ * nodeset of a companion specification. The InstanceDeclarations below
+ * ObjectTypes are not LogObjects. The driver registers the existing instances
+ * when it starts and new instances with the node lifecycle of the
+ * LogObjectType and its subtypes. Events are not collected: an Event with the
+ * LogEntryConditionClassType does not add a LogRecord (Part 26, 6.1).
+ *
+ * Objects of the application keep their owner. The driver locks the callbacks
+ * it installs on them until it stops: the lifecycles of the types, the
+ * GetRecords and ReleaseContinuationPoint Methods and the value source of the
+ * MinimumSeverity Property. A lifecycle that the application sets for such a
+ * type before the driver starts is called in addition and restored when the
+ * driver stops. The driver does not start if a lifecycle or a Method of the
+ * LogObjectType is already locked (``Bad_NotWritable``). A LogObject with a
+ * locked Method of its own is not served. For a LogObject that is not served,
+ * the GetRecords Method returns ``Bad_NotSupported`` and the functions below
+ * return ``Bad_NodeIdUnknown``.
+ *
+ * The settings of a LogObject come from its MaxRecords, MaxStorageDuration and
+ * MinimumSeverity Properties if they are present and valid, otherwise from
+ * the default parameters. The Properties are read when the LogObject is
+ * registered: when the driver starts or when the Object is finished. Add them
+ * between ``UA_Server_addNode_begin`` and ``UA_Server_addNode_finish`` or
+ * change the settings later with ``UA_LogObjectDriver_setSettings``. The
+ * effective settings are written back into the Properties. An invalid
+ * MaxStorageDuration, e.g. a Property without a value, is no time limit and
+ * stays in place. A LogObject that the storage backend rejects, e.g. because
+ * its MaxRecords do not fit into the memory, is not served and a warning is
+ * logged. Deleting the Object deletes its records.
+ *
+ * The records of every LogObject are also added to the ServerLog (Part 26,
+ * 7.2). They count towards its MaxRecords, so the ServerLog can discard a
+ * record that its LogObject still has. If the parameter server-log is false, a
+ * ServerLog of the application is a LogObject like any other.
+ *
+ * Subtypes of the LogObjectType that are added after the driver started, e.g.
+ * by a nodeset that is loaded at runtime, are served after a refresh. The
+ * refresh does not read the Properties of the known LogObjects again. Returns
+ * ``Bad_InvalidState`` if the driver is not started. */
+UA_EXPORT UA_THREADSAFE UA_StatusCode
+UA_LogObjectDriver_refresh(UA_Driver *driver);
+
+/**
  * Application Records
  * ~~~~~~~~~~~~~~~~~~~
  * Add a record to a LogObject of the started driver. The record is copied by
