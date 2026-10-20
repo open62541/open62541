@@ -208,6 +208,9 @@ UA_LogObjectDriver_new(const UA_LogObjectBackend *backend, UA_Driver **outDriver
  *    time-based expiry and the Property is not exposed (default: 0).
  * 0:server-log-minimum-severity [UInt16]
  *    MinimumSeverity of the ServerLog, 1..1000 (default: 1).
+ * 0:server-log-capture-minimum-severity [UInt16]
+ *    Minimum Severity of the messages captured from the server logger, 1..1000
+ *    (default: 51, Information and above, Part 26 Table 9).
  * 0:max-records-per-call [UInt32]
  *    Server-imposed limit for the LogRecords returned by one GetRecords call.
  *    0 = only the MaxReturnRecords argument of the client applies (default:
@@ -245,6 +248,38 @@ UA_LogObjectDriver_new(const UA_LogObjectBackend *backend, UA_Driver **outDriver
  * (``getUserExecutableOnObject``, ``getUserAccessLevel``) or by role
  * permissions. The default AccessControl allows all users. The records are
  * not filtered per user.
+ *
+ * Capture of the Server Logger
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * While it runs, the driver captures every message written to the server
+ * logger (``config->logging``) into the ServerLog as a LogRecord:
+ *
+ * - Time: the current time of the EventLoop clock
+ * - Severity: mapped from the log level (TRACE 10, DEBUG 40, INFO 80,
+ *   WARNING 180, ERROR 230, FATAL 500; see Part 26, Table 9)
+ * - Message: the formatted log message, without a locale. It is cut after 1023
+ *   bytes. Control characters and invalid UTF-8, e.g. from a string of a
+ *   client, are replaced by a question mark.
+ * - SourceName: the log category (Network, SecureChannel, Session, Server,
+ *   Client, Application, Security, EventLoop, PubSub, Discovery)
+ * - SourceNode: a null NodeId, the message is not related to a Node
+ *
+ * Messages below the server-log-capture-minimum-severity or the
+ * MinimumSeverity of the ServerLog are not stored.
+ * Messages that are removed at compile time by ``UA_LOGLEVEL`` never reach the
+ * logger. The capture is installed when the driver starts and removed when it
+ * stops, so messages written before ``UA_Server_run_startup`` are not captured.
+ *
+ * The capture rewrites the ``UA_Logger`` structure that ``config->logging``
+ * points to in place (the original log callback is still called). The
+ * structure must be writable: the constant ``UA_Log_Stdout`` is not captured.
+ * Several servers can share one logger: each of their drivers captures the
+ * messages and they can be stopped in any order. Starting and stopping the
+ * driver must not run concurrently with log calls through the same logger
+ * from other threads. The driver is started by ``UA_Server_run_startup`` and
+ * stopped by ``UA_Server_run_shutdown``. So all other threads that log through
+ * this logger, also those of other servers and clients that share it, have to
+ * be finished before the server is shut down.
  *
  * Application Records
  * ~~~~~~~~~~~~~~~~~~~
