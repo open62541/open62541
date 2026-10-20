@@ -215,6 +215,14 @@ logObjectConfigure(LogObjectDriver *lod) {
     lod->serverLogSettings = defaultServerLog;
     readSettingsParams(lod, "server-log", &lod->serverLogSettings, &res);
 
+    /* Information and above (Part 26, Table 9) */
+    lod->captureMinimumSeverity = 51;
+    const UA_UInt16 *capture = (const UA_UInt16*)
+        logObjectParam(lod, "server-log-capture-minimum-severity",
+                       &UA_TYPES[UA_TYPES_UINT16], &res);
+    if(capture)
+        lod->captureMinimumSeverity = *capture;
+
     lod->maxRecordsPerCall = 1000;
     const UA_UInt32 *perCall = (const UA_UInt32*)
         logObjectParam(lod, "max-records-per-call", &UA_TYPES[UA_TYPES_UINT32], &res);
@@ -229,7 +237,8 @@ logObjectConfigure(LogObjectDriver *lod) {
 
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    if(!validSettings(&lod->serverLogSettings)) {
+    if(!validSettings(&lod->serverLogSettings) ||
+       lod->captureMinimumSeverity < 1 || lod->captureMinimumSeverity > 1000) {
         UA_LOG_ERROR(UA_Server_getConfig(lod->driver.server)->logging,
                      UA_LOGCATEGORY_SERVER,
                      "LogObject: Invalid settings of the ServerLog");
@@ -255,6 +264,7 @@ releaseServerLogNodes(LogObjectDriver *lod) {
 /* Undo everything start did. Idempotent, also for a partial start. */
 static void
 logObjectStop(LogObjectDriver *lod) {
+    removeLogCapture(lod);
     unbindLogObjectMethods(lod);
     LogObjectEntry *entry, *tmp;
     LIST_FOREACH_SAFE(entry, &lod->logObjects, pointers, tmp) {
@@ -284,7 +294,14 @@ logObjectStart(LogObjectDriver *lod) {
     if(res != UA_STATUSCODE_GOOD || !lod->serverLogEnabled)
         return res;
 
-    return registerServerLog(lod);
+    res = registerServerLog(lod);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    /* Capture the server logger. This is done last so that no record is
+     * generated before the ServerLog is ready. */
+    installLogCapture(lod);
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
