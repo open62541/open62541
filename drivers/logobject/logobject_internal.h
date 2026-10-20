@@ -38,6 +38,7 @@ logObjectAtomicAdd(UA_atomic(uintptr_t) *value, uintptr_t delta) {
 /* A LogObject served by the driver */
 typedef struct LogObjectEntry {
     LIST_ENTRY(LogObjectEntry) pointers;
+    UA_Boolean removed; /* Unregistered while the driver still used the entry */
     UA_NodeId nodeId;
     UA_LogObjectSettings settings;
     UA_Boolean isServerLog;
@@ -70,6 +71,14 @@ typedef struct {
     UA_MethodCallback previous;
 } LogObjectBoundMethod;
 
+/* The lifecycle of the LogObjectType or a subtype. The driver chains to the
+ * lifecycle the application had set and restores it when it stops. In between
+ * the lifecycle is locked. */
+typedef struct {
+    UA_NodeId typeId;
+    UA_NodeTypeLifecycle application;
+} LogObjectTypeLifecycle;
+
 typedef struct LogObjectDriver {
     UA_Driver driver; /* Must be the first member */
     UA_LogObjectBackend backend;
@@ -78,6 +87,7 @@ typedef struct LogObjectDriver {
     UA_Boolean serverLogEnabled;
     UA_LogObjectSettings serverLogSettings;
     UA_UInt16 captureMinimumSeverity;
+    UA_LogObjectSettings defaultSettings; /* For instances without Properties */
     UA_UInt32 maxRecordsPerCall;
     UA_UInt16 maxContinuationPoints;
 
@@ -86,16 +96,31 @@ typedef struct LogObjectDriver {
     LogObjectEntry serverLog;
     UA_Boolean serverLogRegistered;
 
+    /* Application code that runs within a call of the driver can delete a
+     * LogObject or stop the driver. The entries in use are freed later. */
+    size_t entryUsers;
+    LIST_HEAD(, LogObjectEntry) removedLogObjects;
+
     /* The Methods of the LogObjectType and the own Methods of the instances */
     UA_SavedMethod savedTypeMethods[2];
     size_t installedTypeMethods;
     LogObjectBoundMethod *boundMethods;
     size_t boundMethodsSize;
+    size_t boundMethodsCapacity;
     UA_Boolean cleanupPending; /* Stop could not release all nodes */
 
     /* Value of a MaxLogObjectContinuationPoints Property that the application
      * had added. Restored when the driver stops. */
     UA_Variant previousMaxContinuationPoints;
+
+    /* Lifecycles of the LogObjectType and its subtypes */
+    LogObjectTypeLifecycle *types;
+    size_t typesSize;
+
+    /* LogObjects closed when the driver stopped. Their records are deleted at
+     * the next start if the LogObject no longer exists. */
+    UA_NodeId *closedIds;
+    size_t closedIdsSize;
 
     LIST_HEAD(, LogObjectContinuationPoint) continuationPoints; /* Newest first */
 
@@ -135,6 +160,21 @@ logObjectValidDuration(UA_Double ms);
 LogObjectEntry *
 findLogObjectEntry(LogObjectDriver *lod, const UA_NodeId *logObjectId);
 
+/* Keep the entries that are removed in the meantime allocated */
+void
+useLogObjectEntries(LogObjectDriver *lod);
+
+void
+releaseLogObjectEntries(LogObjectDriver *lod);
+
+/* Free an entry that was unregistered, now or when it is no longer used */
+void
+freeLogObjectEntry(LogObjectDriver *lod, LogObjectEntry *entry);
+
+/* Find the records of an unregistered LogObject at the next start */
+void
+rememberClosedLogObject(LogObjectDriver *lod, const UA_NodeId *id);
+
 /* Append a record to a LogObject and, per Part 26 7.2, also to the ServerLog.
  * Returns the result of the LogObject. The driver lock must be held. */
 UA_StatusCode
@@ -167,6 +207,14 @@ setLogObjectTypeMethods(LogObjectDriver *lod, UA_Boolean install);
 
 void
 unbindLogObjectMethods(LogObjectDriver *lod);
+
+/* Serve every instance of the LogObjectType and its subtypes: install the
+ * lifecycles of the types and register the existing instances */
+UA_StatusCode
+serveLogObjectInstances(LogObjectDriver *lod);
+
+void
+restoreLogObjectTypeLifecycles(LogObjectDriver *lod);
 
 /* Capture the server logger into the ServerLog. The capture is installed last
  * when the driver starts and removed first when it stops. It is only active
