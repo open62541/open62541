@@ -342,6 +342,43 @@ UA_EXPORT UA_THREADSAFE UA_StatusCode
 UA_LogObjectDriver_refresh(UA_Driver *driver);
 
 /**
+ * Settings
+ * ~~~~~~~~
+ * Clients can write the MinimumSeverity Property of the ServerLog created by
+ * the driver (Part 26, 5.2). A high value suppresses the records for all users.
+ * The Property of another LogObject keeps the AccessLevel set by the
+ * application. The value must be in 1..1000 (``Bad_OutOfRange`` otherwise). The
+ * change does not affect the records that are already stored. While the
+ * driver runs, the Property is a callback value source of the driver. When it
+ * stops, the Property gets an internal value with the current setting: a
+ * value source or notifications that the application had set are not
+ * restored. The driver does not touch the value source of a Property whose
+ * callbacks are already locked.
+ *
+ * The application reads and changes all settings of a LogObject of the started
+ * driver with the functions below. A smaller MaxRecords keeps the newest
+ * records. Changing MaxRecords or MaxStorageDuration requires the
+ * ``updateLogObject`` callback of the backend (``Bad_NotSupported`` without
+ * it). The Properties are updated. Zero is not a valid value of the
+ * MaxStorageDuration Property (Part 26, 5.2): a LogObject whose Property has
+ * a valid value keeps a time limit (``Bad_InvalidArgument`` for zero). The
+ * settings of the ServerLog are taken from the parameters again when the driver
+ * restarts, those of the other LogObjects from their Properties. A setting
+ * without a Property is not visible to clients and lost with the restart. Then
+ * the default parameter applies and a smaller MaxRecords discards records.
+ *
+ * The functions return ``Bad_InvalidState`` if the driver is not started,
+ * ``Bad_NodeIdUnknown`` for a LogObject that is not served and
+ * ``Bad_InvalidArgument`` for settings outside of their range. */
+UA_EXPORT UA_THREADSAFE UA_StatusCode
+UA_LogObjectDriver_getSettings(UA_Driver *driver, const UA_NodeId logObjectId,
+                               UA_LogObjectSettings *settings);
+
+UA_EXPORT UA_THREADSAFE UA_StatusCode
+UA_LogObjectDriver_setSettings(UA_Driver *driver, const UA_NodeId logObjectId,
+                               const UA_LogObjectSettings *settings);
+
+/**
  * Application Records
  * ~~~~~~~~~~~~~~~~~~~
  * Add a record to a LogObject of the started driver. The record is copied by

@@ -41,12 +41,12 @@ lockCallbacks(UA_Server *server, const UA_NodeId *nodeId, UA_Boolean lock) {
 
 static UA_StatusCode
 addProperty(UA_Server *server, const UA_NodeId propertyId, const UA_NodeId parentId,
-            char *name, void *value, const UA_DataType *type) {
+            char *name, void *value, const UA_DataType *type, UA_Byte accessLevel) {
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     attr.displayName = UA_LOCALIZEDTEXT("", name);
     attr.dataType = type->typeId;
     attr.valueRank = UA_VALUERANK_SCALAR;
-    attr.accessLevel = UA_ACCESSLEVELMASK_READ;
+    attr.accessLevel = accessLevel;
     UA_Variant_setScalar(&attr.value, value, type);
     return UA_Server_addVariableNode(server, propertyId, parentId,
                                      UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, name),
@@ -62,7 +62,8 @@ createMaxContinuationPoints(LogObjectDriver *lod) {
     UA_NodeId propertyId = UA_NS0ID(SERVER_SERVERCAPABILITIES_MAXLOGOBJECTCONTINUATIONPOINTS);
     UA_StatusCode res =
         addProperty(server, propertyId, UA_NS0ID(SERVER_SERVERCAPABILITIES),
-                    "MaxLogObjectContinuationPoints", &max, &UA_TYPES[UA_TYPES_UINT16]);
+                    "MaxLogObjectContinuationPoints", &max, &UA_TYPES[UA_TYPES_UINT16],
+                    UA_ACCESSLEVELMASK_READ);
     if(res != UA_STATUSCODE_BADNODEIDEXISTS)
         return res;
     UA_Variant v;
@@ -119,14 +120,16 @@ createServerLog(LogObjectDriver *lod) {
      * Without a time-based limit the optional Property is not exposed. */
     if(res == UA_STATUSCODE_GOOD)
         res = addProperty(server, UA_NS0ID(SERVERLOG_MAXRECORDS), UA_NS0ID(SERVERLOG),
-                          "MaxRecords", &s->maxRecords, &UA_TYPES[UA_TYPES_UINT32]);
+                          "MaxRecords", &s->maxRecords, &UA_TYPES[UA_TYPES_UINT32],
+                          UA_ACCESSLEVELMASK_READ);
     if(res == UA_STATUSCODE_GOOD && s->maxStorageDuration > 0.0)
         res = addProperty(server, UA_NS0ID(SERVERLOG_MAXSTORAGEDURATION), UA_NS0ID(SERVERLOG),
                           "MaxStorageDuration", &s->maxStorageDuration,
-                          &UA_TYPES[UA_TYPES_DURATION]);
+                          &UA_TYPES[UA_TYPES_DURATION], UA_ACCESSLEVELMASK_READ);
     if(res == UA_STATUSCODE_GOOD)
         res = addProperty(server, UA_NS0ID(SERVERLOG_MINIMUMSEVERITY), UA_NS0ID(SERVERLOG),
-                          "MinimumSeverity", &s->minimumSeverity, &UA_TYPES[UA_TYPES_UINT16]);
+                          "MinimumSeverity", &s->minimumSeverity, &UA_TYPES[UA_TYPES_UINT16],
+                          UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
     if(res == UA_STATUSCODE_GOOD)
         res = UA_Server_addNode_finish(server, UA_NS0ID(SERVERLOG));
     return res;
@@ -339,6 +342,171 @@ hasChild(UA_Server *server, const UA_NodeId *nodeId, char *name) {
     return found;
 }
 
+/* The ServerLog was created by the driver and not by the application */
+static UA_Boolean
+ownsServerLog(LogObjectDriver *lod) {
+    const void *owner = NULL;
+    return UA_Server_getNodeOwner(lod->driver.server, UA_NS0ID(SERVERLOG), &owner) ==
+        UA_STATUSCODE_GOOD && owner == &lod->driver;
+}
+
+/* The ServerLog created by the driver exposes the optional MaxStorageDuration
+ * Property only with a time limit */
+static void
+mirrorServerLogMaxStorageDuration(LogObjectDriver *lod, LogObjectEntry *entry) {
+    UA_Server *server = lod->driver.server;
+    UA_NodeId propertyId = UA_NS0ID(SERVERLOG_MAXSTORAGEDURATION);
+    if(entry->settings.maxStorageDuration == 0.0) {
+        UA_Server_deleteNode(server, propertyId, true);
+        return;
+    }
+    UA_Variant v;
+    UA_Variant_setScalar(&v, &entry->settings.maxStorageDuration,
+                         &UA_TYPES[UA_TYPES_DURATION]);
+    UA_StatusCode res = UA_Server_writeValue(server, propertyId, v);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_DRIVER_WITH_OWNER(server, &lod->driver, res,
+            addProperty(server, propertyId, UA_NS0ID(SERVERLOG), "MaxStorageDuration",
+                        &entry->settings.maxStorageDuration, &UA_TYPES[UA_TYPES_DURATION],
+                        UA_ACCESSLEVELMASK_READ));
+}
+
+void
+mirrorLogObjectProperties(LogObjectDriver *lod, LogObjectEntry *entry) {
+    UA_Server *server = lod->driver.server;
+    UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
+                                         UA_QUALIFIEDNAME(0, "MaxRecords"),
+                                         &entry->settings.maxRecords,
+                                         &UA_TYPES[UA_TYPES_UINT32]);
+    if(UA_NodeId_isNull(&entry->minimumSeverityId))
+        UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
+                                             UA_QUALIFIEDNAME(0, "MinimumSeverity"),
+                                             &entry->settings.minimumSeverity,
+                                             &UA_TYPES[UA_TYPES_UINT16]);
+    if(entry->isServerLog && ownsServerLog(lod))
+        mirrorServerLogMaxStorageDuration(lod, entry);
+    else if(entry->settings.maxStorageDuration > 0.0)
+        UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
+                                             UA_QUALIFIEDNAME(0, "MaxStorageDuration"),
+                                             &entry->settings.maxStorageDuration,
+                                             &UA_TYPES[UA_TYPES_DURATION]);
+}
+
+UA_Boolean
+hasMaxStorageDurationValue(LogObjectDriver *lod, LogObjectEntry *entry) {
+    if(entry->isServerLog && ownsServerLog(lod))
+        return false;
+    UA_Double duration;
+    readMaxStorageDuration(lod->driver.server, &entry->nodeId, &duration);
+    return duration > 0.0;
+}
+
+/****************************/
+/* Writable MinimumSeverity */
+/****************************/
+
+/* The server may allow clients to change the MinimumSeverity (Part 26, 5.2). The
+ * Property becomes a locked callback value source while the driver serves the
+ * LogObject. Its AccessLevel is left to the owner of the node. */
+
+static LogObjectEntry *
+findEntryOfMinimumSeverity(LogObjectDriver *lod, const UA_NodeId *propertyId) {
+    LogObjectEntry *entry;
+    LIST_FOREACH(entry, &lod->logObjects, pointers) {
+        if(UA_NodeId_equal(&entry->minimumSeverityId, propertyId))
+            return entry;
+    }
+    return NULL;
+}
+
+static UA_StatusCode
+readMinimumSeverity(UA_Server *server, const UA_NodeId *sessionId,
+                    void *sessionContext, const UA_NodeId *nodeId, void *nodeContext,
+                    UA_Boolean includeSourceTimeStamp, const UA_NumericRange *range,
+                    UA_DataValue *value) {
+    LogObjectDriver *lod = findLogObjectDriver(server);
+    LogObjectEntry *entry = (lod) ? findEntryOfMinimumSeverity(lod, nodeId) : NULL;
+    if(!entry) {
+        value->hasStatus = true;
+        value->status = UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_GOOD;
+    }
+    if(range) {
+        value->hasStatus = true;
+        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
+        return UA_STATUSCODE_GOOD;
+    }
+    UA_StatusCode res = UA_Variant_setScalarCopy(&value->value,
+                                                 &entry->settings.minimumSeverity,
+                                                 &UA_TYPES[UA_TYPES_UINT16]);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    value->hasValue = true;
+    if(includeSourceTimeStamp) {
+        value->hasSourceTimestamp = true;
+        value->sourceTimestamp = logObjectNow(lod);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+writeMinimumSeverity(UA_Server *server, const UA_NodeId *sessionId,
+                     void *sessionContext, const UA_NodeId *nodeId, void *nodeContext,
+                     const UA_NumericRange *range, const UA_DataValue *value) {
+    LogObjectDriver *lod = findLogObjectDriver(server);
+    LogObjectEntry *entry = (lod) ? findEntryOfMinimumSeverity(lod, nodeId) : NULL;
+    if(!entry)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(range)
+        return UA_STATUSCODE_BADINDEXRANGEINVALID;
+    if(!value->hasValue || !UA_Variant_hasScalarType(&value->value, &UA_TYPES[UA_TYPES_UINT16]))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+    UA_UInt16 severity = *(UA_UInt16*)value->value.data;
+    if(severity < 1 || severity > 1000)
+        return UA_STATUSCODE_BADOUTOFRANGE;
+    setMinimumSeverity(lod, entry, severity);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Back to an internal value with the current setting */
+static void
+unbindMinimumSeverity(LogObjectDriver *lod, LogObjectEntry *entry) {
+    if(UA_NodeId_isNull(&entry->minimumSeverityId))
+        return;
+    UA_Server *server = lod->driver.server;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_Variant_setScalar(&dv.value, &entry->settings.minimumSeverity,
+                         &UA_TYPES[UA_TYPES_UINT16]);
+    dv.hasValue = true;
+    lockCallbacks(server, &entry->minimumSeverityId, false);
+    UA_Server_setVariableNode_internalValueSource(server, entry->minimumSeverityId, &dv, NULL);
+    UA_NodeId_clear(&entry->minimumSeverityId);
+}
+
+static void
+bindMinimumSeverity(LogObjectDriver *lod, LogObjectEntry *entry) {
+    UA_Server *server = lod->driver.server;
+    UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "MinimumSeverity");
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(server, entry->nodeId, 1, &qn);
+    if(bpr.statusCode != UA_STATUSCODE_GOOD || bpr.targetsSize == 0) {
+        UA_BrowsePathResult_clear(&bpr);
+        return;
+    }
+    UA_NodeId propertyId = bpr.targets[0].targetId.nodeId;
+    UA_CallbackValueSource source = {readMinimumSeverity, writeMinimumSeverity};
+    UA_StatusCode res = UA_NodeId_copy(&propertyId, &entry->minimumSeverityId);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setVariableNode_callbackValueSource(server, propertyId, source);
+    if(res == UA_STATUSCODE_GOOD) {
+        if(lockCallbacks(server, &propertyId, true) != UA_STATUSCODE_GOOD)
+            unbindMinimumSeverity(lod, entry);
+    } else {
+        UA_NodeId_clear(&entry->minimumSeverityId);
+    }
+    UA_BrowsePathResult_clear(&bpr);
+}
+
 UA_StatusCode
 registerLogObjectNode(LogObjectDriver *lod, LogObjectEntry *entry) {
     UA_Server *server = lod->driver.server;
@@ -373,26 +541,14 @@ registerLogObjectNode(LogObjectDriver *lod, LogObjectEntry *entry) {
     /* The Properties mirror the settings. Writing them can run application code
      * that deletes the LogObject again. Then there is nothing left to do. */
     useLogObjectEntries(lod);
-    if(res == UA_STATUSCODE_GOOD) {
-        UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
-                                             UA_QUALIFIEDNAME(0, "MaxRecords"),
-                                             &entry->settings.maxRecords,
-                                             &UA_TYPES[UA_TYPES_UINT32]);
-        UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
-                                             UA_QUALIFIEDNAME(0, "MinimumSeverity"),
-                                             &entry->settings.minimumSeverity,
-                                             &UA_TYPES[UA_TYPES_UINT16]);
-        if(entry->settings.maxStorageDuration > 0.0)
-            UA_Server_writeObjectProperty_scalar(server, entry->nodeId,
-                                                 UA_QUALIFIEDNAME(0, "MaxStorageDuration"),
-                                                 &entry->settings.maxStorageDuration,
-                                                 &UA_TYPES[UA_TYPES_DURATION]);
-    }
+    if(res == UA_STATUSCODE_GOOD)
+        mirrorLogObjectProperties(lod, entry);
     if(entry->removed) {
         releaseLogObjectEntries(lod);
         return UA_STATUSCODE_GOOD;
     }
     if(res == UA_STATUSCODE_GOOD) {
+        bindMinimumSeverity(lod, entry);
         res = bindLogObjectMethods(lod, &entry->nodeId);
     }
 
@@ -423,6 +579,7 @@ unregisterLogObjectNode(LogObjectDriver *lod, LogObjectEntry *entry,
                         UA_Boolean deleteRecords) {
     UA_Server *server = lod->driver.server;
     releaseContinuationPoints(lod, NULL, &entry->nodeId);
+    unbindMinimumSeverity(lod, entry);
     if(entry->logsReferenceAdded)
         UA_Server_deleteReference(server, UA_NS0ID(LOGS), UA_NS0ID(ORGANIZES), true,
                                   UA_EXPANDEDNODEID_NODEID(entry->nodeId), true);
