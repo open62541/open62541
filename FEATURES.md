@@ -93,6 +93,18 @@ OPC UA Server
 | TemporaryFileTransferType (synchronous) | :heavy_check_mark: |
 | FileTransferStateMachineType (async)    |     :new_moon:     |
 
+| **LogObjects (Part 26, experimental)**  |                    |
+| --------------------------------------- |:------------------:|
+| ServerLog with the server logger output | :heavy_check_mark: |
+| GetRecords, ReleaseContinuationPoint    | :heavy_check_mark: |
+| LogObjects of companion specifications  | :heavy_check_mark: |
+| MinimumSeverity writable by clients     | :heavy_check_mark: |
+| LogOverflowEventType Events             | :heavy_check_mark: |
+| Pluggable storage backends              | :heavy_check_mark: |
+| Persistent storage                      |     :new_moon:     |
+| Collecting Events as LogRecords         |     :new_moon:     |
+| SpanContext from the request header     |     :new_moon:     |
+
 OPC UA Client
 -------------
 
