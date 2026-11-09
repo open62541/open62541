@@ -721,6 +721,187 @@ START_TEST(Test_add_remove) {
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_add_remove\n\n");
 } END_TEST
 
+static void
+runReceiveTimers(UA_UInt32 delay) {
+    unlockServer(server);
+    UA_fakeSleep(delay);
+    UA_Server_run_iterate(server, false);
+    lockServer(server);
+}
+
+static const UA_OverrideValueHandling fallbackModes[] = {
+    UA_OVERRIDEVALUEHANDLING_DISABLED,
+    UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE,
+    UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE
+};
+
+static void
+assertTargetArray(UA_NodeId target, const UA_Int32 *expected, UA_StatusCode status) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = target;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue value = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(value.hasValue);
+    ck_assert_uint_eq(value.hasStatus ? value.status : UA_STATUSCODE_GOOD, status);
+    ck_assert_ptr_eq(value.value.type, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(value.value.arrayLength, 4);
+    ck_assert_mem_eq(value.value.data, expected, 4 * sizeof(UA_Int32));
+    UA_DataValue_clear(&value);
+}
+
+static UA_StatusCode
+writeRangeTarget(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext,
+                  const UA_NumericRange *range, const UA_DataValue *value) {
+    size_t *writes = (size_t*)nodeContext;
+    ck_assert_ptr_ne(range, NULL);
+    ck_assert_uint_eq(range->dimensionsSize, 1);
+    ck_assert_uint_eq(range->dimensions[0].min, 1);
+    ck_assert_uint_eq(range->dimensions[0].max, 2);
+    ck_assert(value->hasValue);
+    ck_assert_uint_eq(value->value.arrayLength, 2);
+    (*writes)++;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(Test_timeout_range_recovery) {
+    UA_NodeId connection, group, readerId, unusedTarget, target;
+    AddConnection("RangeRecovery", 1, &connection);
+    AddReaderGroup(&connection, "RangeRecovery", &group);
+    AddDataSetReader(&group, "RangeRecovery", 1, 1, 1, 200,
+                     &unusedTarget, &readerId);
+
+    UA_Int32 initial[] = {10, 20, 30, 40};
+    UA_UInt32 dimensions = 4;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    attr.arrayDimensionsSize = 1;
+    attr.arrayDimensions = &dimensions;
+    UA_Variant_setArray(&attr.value, initial, 4, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "Array"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &target), UA_STATUSCODE_GOOD);
+
+    UA_Int32 override[] = {90, 91};
+    UA_FieldTargetDataType tv;
+    UA_FieldTargetDataType_init(&tv);
+    tv.targetNodeId = target;
+    tv.attributeId = UA_ATTRIBUTEID_VALUE;
+    tv.receiverIndexRange = UA_STRING("1:2");
+    tv.writeIndexRange = UA_STRING("1:2");
+    tv.overrideValueHandling = fallbackModes[_i];
+    UA_Variant_setArray(&tv.overrideValue, override, 2, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 1, &tv),
+                      UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_DataSetReader *reader = UA_DataSetReader_find(psm, readerId);
+    ck_assert_ptr_ne(reader, NULL);
+    UA_Int32 input[] = {500, 60, 70, 800};
+    UA_DataValue field;
+    UA_DataValue_init(&field);
+    field.hasValue = true;
+    UA_Variant_setArray(&field.value, input, 4, &UA_TYPES[UA_TYPES_INT32]);
+    UA_DataSetMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    msg.fieldCount = 1;
+    msg.data.keyFrameFields = &field;
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.groupHeaderEnabled = true;
+    nm.groupHeader.writerGroupIdEnabled = true;
+    nm.groupHeader.writerGroupId = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 1;
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &msg;
+
+    lockServer(server);
+    reader->config.dataSetMetaData.fields[0].valueRank = UA_VALUERANK_ONE_DIMENSION;
+    reader->linkedReaderGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader,
+        UA_PUBSUBSTATE_OPERATIONAL, UA_STATUSCODE_GOOD), UA_STATUSCODE_GOOD);
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    UA_Int32 expected[] = {10, 60, 70, 40};
+    assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
+
+    runReceiveTimers(201);
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    UA_StatusCode status = UA_STATUSCODE_BADNOCOMMUNICATION;
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE)
+        status = UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE;
+    else if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE) {
+        status = UA_STATUSCODE_GOODLOCALOVERRIDE;
+        expected[1] = 90;
+        expected[2] = 91;
+    }
+    assertTargetArray(target, expected, status);
+
+    UA_FieldTargetDataType *storedTarget =
+        &reader->config.subscribedDataSet.target.targetVariables[0];
+    UA_String savedRange = storedTarget->writeIndexRange;
+    storedTarget->writeIndexRange = UA_STRING("10:11");
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    assertTargetArray(target, expected, status);
+    storedTarget->writeIndexRange = savedRange;
+
+    input[1] = 110;
+    input[2] = 120;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert(reader->msgRcvTimeoutTimerId != 0);
+    expected[1] = 110;
+    expected[2] = 120;
+    assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
+
+    /* A received Bad status uses the same fallback without a state change */
+    input[1] = 999;
+    field.hasStatus = true;
+    field.status = UA_STATUSCODE_BADTIMEOUT;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE) {
+        expected[1] = 90;
+        expected[2] = 91;
+    }
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_DISABLED)
+        status = UA_STATUSCODE_BADTIMEOUT;
+    assertTargetArray(target, expected, status);
+
+    field.hasStatus = false;
+    input[1] = 130;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    expected[1] = 130;
+    expected[2] = 120;
+    assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
+
+    /* Successful ranged writes must not require a readable callback backend. */
+    size_t writes = 0;
+    UA_CallbackValueSource callbacks = {NULL, writeRangeTarget};
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, target, &writes),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setVariableNode_callbackValueSource(server, target,
+        callbacks), UA_STATUSCODE_GOOD);
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert_uint_eq(writes, 1);
+    UA_DataValue restored;
+    UA_DataValue_init(&restored);
+    restored.hasValue = true;
+    UA_Variant_setArray(&restored.value, expected, 4, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, target,
+        &restored, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, target, NULL), UA_STATUSCODE_GOOD);
+    unlockServer(server);
+} END_TEST
+
 int main(void) {
     TCase *tc_basic = tcase_create("Message Receive Timeout");
     tcase_add_checked_fixture(tc_basic, setup, teardown);
@@ -756,6 +937,7 @@ int main(void) {
         - add and remove a reader without any operation -> check for memory leaks
     */
     tcase_add_test(tc_basic, Test_add_remove);
+    tcase_add_loop_test(tc_basic, Test_timeout_range_recovery, 0, 3);
 
     Suite *s = suite_create("PubSub timeout test suite: message receive timeout");
     suite_add_tcase(s, tc_basic);

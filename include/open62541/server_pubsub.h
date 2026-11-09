@@ -845,8 +845,9 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
  * ``PreOperational``, each target variable is updated once according to its
  * ``overrideValueHandling``: it keeps the last usable value with an uncertain
  * status, takes the configured override value, or has no value and a bad
- * status. The reader also forgets all senders and needs a new key frame to
- * become ``Operational`` again.
+ * status. A target with a ``writeIndexRange`` keeps its value in the last case,
+ * as the bad status applies to the complete variable. The reader also forgets
+ * all senders and needs a new key frame to become ``Operational`` again.
  *
  * Senders and Sequence Numbers
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
