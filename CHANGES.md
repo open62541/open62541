@@ -54,7 +54,8 @@ reader Operational. Enabling a reader after an error discards all sequence
 numbers.
 
 A DataSetReader with a custom state machine receives data only once that
-state machine sets Operational. It also has to monitor receive timeouts.
+state machine sets Operational. It also has to monitor receive timeouts. Use
+`UA_Server_updateDataSetReaderTargetValues` to write the fallback values.
 
 ### Application certificate types
 
