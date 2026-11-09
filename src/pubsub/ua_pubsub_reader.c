@@ -872,12 +872,8 @@ writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteV
 }
 
 static UA_StatusCode
-updateTargetsForState(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    /* Translate the inactive reader state into target quality: out of service
-     * for Disabled or Paused, otherwise a communication failure. */
-    UA_StatusCode badStatus = (dsr->head.state == UA_PUBSUBSTATE_DISABLED ||
-                               dsr->head.state == UA_PUBSUBSTATE_PAUSED) ?
-        UA_STATUSCODE_BADOUTOFSERVICE : UA_STATUSCODE_BADNOCOMMUNICATION;
+updateTargetValues(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                   UA_StatusCode badStatus) {
     UA_TargetVariablesDataType *tvs = &dsr->config.subscribedDataSet.target;
     UA_StatusCode result = UA_STATUSCODE_GOOD;
 
@@ -1029,7 +1025,12 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     if(dsr->head.state != oldState && dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
        (dsr->head.state != UA_PUBSUBSTATE_PREOPERATIONAL ||
         oldState == UA_PUBSUBSTATE_OPERATIONAL)) {
-        UA_StatusCode targetResult = updateTargetsForState(psm, dsr);
+        /* Translate the inactive reader state into target quality: out of
+         * service for Disabled or Paused, otherwise a communication failure. */
+        UA_StatusCode badStatus = (dsr->head.state == UA_PUBSUBSTATE_DISABLED ||
+                                   dsr->head.state == UA_PUBSUBSTATE_PAUSED) ?
+            UA_STATUSCODE_BADOUTOFSERVICE : UA_STATUSCODE_BADNOCOMMUNICATION;
+        UA_StatusCode targetResult = updateTargetValues(psm, dsr, badStatus);
         if(targetResult != UA_STATUSCODE_GOOD)
             res = targetResult;
     }
@@ -1527,6 +1528,24 @@ UA_Server_setDataSetReaderTargetVariables(UA_Server *server, const UA_NodeId dsr
     UA_StatusCode res = (dsr) ?
         DataSetReader_createTargetVariables(psm, dsr, targetVariablesSize,
                                             targetVariables) : UA_STATUSCODE_BADNOTFOUND;
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsrId,
+                                          UA_StatusCode badStatus) {
+    if(!server || !UA_StatusCode_isBad(badStatus))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
+    UA_StatusCode res = (dsr) ?
+        UA_PubSubComponent_pushSession(server, &dsr->head) : UA_STATUSCODE_BADNOTFOUND;
+    if(res == UA_STATUSCODE_GOOD) {
+        res = updateTargetValues(psm, dsr, badStatus);
+        popSession(server);
+    }
     unlockServer(server);
     return res;
 }

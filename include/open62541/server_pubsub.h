@@ -937,6 +937,18 @@ UA_Server_setDataSetReaderTargetVariables(
     size_t targetVariablesSize,
     const UA_FieldTargetDataType *targetVariables);
 
+/* Update all target variables according to their overrideValueHandling, in the
+ * execution session of the reader. The status has to be Bad. It applies to
+ * targets that have neither an override value nor keep the last usable value.
+ * All targets are attempted. Returns an error if one of them failed.
+ *
+ * The built-in state machine does this on its own. A custom state machine can
+ * call this function from its callback. It does not change the state of the
+ * reader. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsrId,
+                                          UA_StatusCode badStatus);
+
 /* Legacy API */
 #define UA_Server_DataSetReader_getConfig(server, dsrId, config) \
     UA_Server_getDataSetReaderConfig(server, dsrId, config)
