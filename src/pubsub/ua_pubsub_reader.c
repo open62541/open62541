@@ -794,6 +794,65 @@ getTargetFallback(UA_PubSubManager *psm, UA_DataSetReader *dsr, size_t index,
     return res;
 }
 
+/* A range can only be written while the status of the target stays the same.
+ * When the status changes, merge the range into the stored value and write it
+ * completely. The other elements are preserved. Without a value to write, the
+ * stored value is kept and only its status changes. */
+static UA_StatusCode
+writeTargetValue(UA_Server *server, const UA_WriteValue *wv, UA_WriteOrigin origin) {
+    UA_StatusCode res = writeNoAsync(server, wv, origin);
+    if(res != UA_STATUSCODE_BADINDEXRANGEINVALID ||
+       wv->attributeId != UA_ATTRIBUTEID_VALUE || wv->indexRange.length == 0)
+        return res;
+
+    /* Callback value sources manage ranges and status on their own. Do not
+     * retry their rejected writes. */
+    const UA_Node *node = UA_NODESTORE_GET(server, &wv->nodeId);
+    if(!node)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    const UA_DataValue *stored = NULL;
+    if(node->head.nodeClass == UA_NODECLASS_VARIABLE ||
+       node->head.nodeClass == UA_NODECLASS_VARIABLETYPE) {
+        const UA_VariableNode *vn = &node->variableNode;
+        if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL)
+            stored = &vn->valueSource.internal.value;
+        else if(vn->valueSourceType == UA_VALUESOURCETYPE_EXTERNAL)
+            stored = (const UA_DataValue*)UA_atomic_load(vn->valueSource.external.value);
+    }
+    UA_Boolean merge = stored && (!wv->value.hasValue ||
+        (stored->hasValue && stored->status != wv->value.status));
+    UA_DataValue current;
+    UA_DataValue_init(&current);
+    if(merge)
+        res = UA_DataValue_copy(stored, &current);
+    UA_NODESTORE_RELEASE(server, node);
+    if(!merge || res != UA_STATUSCODE_GOOD)
+        return res;
+
+    if(wv->value.hasValue) {
+        const UA_Variant *v = &wv->value.value;
+        UA_NumericRange range = {0, NULL};
+        if(!current.value.type || !v->type ||
+           !UA_NodeId_equal(&current.value.type->typeId, &v->type->typeId))
+            res = UA_STATUSCODE_BADTYPEMISMATCH;
+        else
+            res = UA_NumericRange_parse(&range, wv->indexRange);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_Variant_setRangeCopy(&current.value, v->data,
+                                          UA_Variant_isScalar(v) ? 1 : v->arrayLength, range);
+        UA_free(range.dimensions);
+    }
+    if(res == UA_STATUSCODE_GOOD) {
+        UA_WriteValue complete = *wv;
+        complete.indexRange = UA_STRING_NULL;
+        complete.value.value = current.value;
+        complete.value.hasValue = current.hasValue;
+        res = writeNoAsync(server, &complete, origin);
+    }
+    UA_DataValue_clear(&current);
+    return res;
+}
+
 static UA_StatusCode
 writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteValue *wv) {
     wv->nodeId = target->targetNodeId;
@@ -801,7 +860,7 @@ writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteV
     wv->indexRange = target->writeIndexRange;
     if(target->attributeId != UA_ATTRIBUTEID_VALUE ||
        target->overrideValueHandling != UA_OVERRIDEVALUEHANDLING_DISABLED)
-        return writeNoAsync(server, wv, UA_WRITE_SERVICE);
+        return writeTargetValue(server, wv, UA_WRITE_SERVICE);
 
     /* The reader supplies the status, so the caller only needs permission
      * to write the target value. Keep callbacks in the calling session. */
@@ -809,7 +868,7 @@ writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteV
     UA_StatusCode res = checkTargetVariables(server, &mapping);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return writeNoAsync(server, wv, UA_WRITE_SERVER_PROPERTY);
+    return writeTargetValue(server, wv, UA_WRITE_SERVER_PROPERTY);
 }
 
 static UA_StatusCode
@@ -1231,7 +1290,7 @@ writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
         wv.value.value = owned.value;
     }
 
-    res = writeNoAsync(psm->drv.server, &wv, UA_WRITE_SERVICE);
+    res = writeTargetValue(psm->drv.server, &wv, UA_WRITE_SERVICE);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_INFO_PUBSUB(psm->logging, reader, "Error writing field %u: %s",
                            (unsigned)index, UA_StatusCode_name(res));
