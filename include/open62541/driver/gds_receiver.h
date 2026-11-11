@@ -70,11 +70,11 @@ UA_GDSReceiver_new(void);
 /* Update the application certificate used by the server endpoints. The GDS
  * Receiver driver must be attached and started. If certificateGroupId is
  * null, the DefaultApplicationGroup is used. Returns BadInvalidArgument for a
- * null receiver or empty certificate and BadInvalidState if the receiver is
- * not attached and started. Returns BadNotSupported if the privateKey does not
- * decode, is encrypted or its components do not form a key pair, and
- * BadCertificateInvalid if a valid privateKey does not match the certificate.
- * This function is thread-safe. */
+ * null receiver, an empty certificate or a certificateTypeId that no endpoint
+ * uses and BadInvalidState if the receiver is not attached and started.
+ * Returns BadNotSupported if the privateKey does not decode, is encrypted or
+ * its components do not form a key pair, and BadCertificateInvalid if a valid
+ * privateKey does not match the certificate. This function is thread-safe. */
 UA_EXPORT UA_StatusCode
 UA_GDSReceiver_updateCertificate(UA_GDSReceiver *receiver,
                                 const UA_NodeId certificateGroupId,
@@ -85,9 +85,10 @@ UA_GDSReceiver_updateCertificate(UA_GDSReceiver *receiver,
 /* Create a PKCS #10 DER-encoded certificate signing request. The GDS Receiver
  * driver must be attached and started. If certificateGroupId is null,
  * the DefaultApplicationGroup is used. Returns BadInvalidArgument for a null
- * receiver or output pointer, BadInvalidState if the receiver is not
- * attached and started and BadTransactionPending while a push management
- * transaction is active. This function is thread-safe. */
+ * receiver or output pointer or a certificateTypeId that no endpoint uses,
+ * BadInvalidState if the receiver is not attached and started and
+ * BadTransactionPending while a push management transaction is active. This
+ * function is thread-safe. */
 UA_EXPORT UA_StatusCode
 UA_GDSReceiver_createSigningRequest(UA_GDSReceiver *receiver,
                                    const UA_NodeId certificateGroupId,
