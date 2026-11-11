@@ -5,6 +5,13 @@ refactorings and bug fixes are not reported here.
 
 ### Application certificate types
 
+The GDS Receiver advertises the certificate types used by endpoints in the
+DefaultApplicationGroup, including ECC types. Both
+`UA_GDSReceiver_updateCertificate` and `UA_GDSReceiver_createSigningRequest`
+accept every advertised type and return `Bad_InvalidArgument` for other
+types. A certificate with a key that does not match the requested type is
+rejected with `Bad_CertificateInvalid`.
+
 `UA_CertificateUtils_checkCertificateType` checks whether a certificate's
 public key matches an ApplicationCertificateType. It checks the key algorithm
 and, for ECC keys, the curve.

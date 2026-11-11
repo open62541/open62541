@@ -15,8 +15,10 @@
 #include <open62541/driver/file_transfer.h>
 
 #define UA_SHA1_LENGTH 20
-#define GDS_RECEIVER_MAX_ENDPOINTS 32
 #define STATIC_NS0ID(ID) {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_##ID}}
+
+static const UA_NodeId defaultApplicationGroup =
+    STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 
 typedef enum UA_GDSTransactionChanges {
     UA_GDSTRANSACTIONCHANGES_NOTHING = 0,
@@ -503,6 +505,25 @@ verifyIssuedCertificate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
     return res;
 }
 
+/* The certificate must decode and its key must fit the certificate type (Part
+ * 12, 7.8.4). Otherwise every handshake of the SecurityPolicies with that type
+ * fails after the update. If the crypto backend cannot check the type, the
+ * certificate is only decoded. */
+static UA_StatusCode
+checkCertificateType(const UA_NodeId *certificateTypeId,
+                     UA_ByteString *certificate) {
+    UA_StatusCode res =
+        UA_CertificateUtils_checkCertificateType(certificate, certificateTypeId);
+    if(res == UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD;
+    if(res != UA_STATUSCODE_BADNOTSUPPORTED)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    size_t keySize = 0;
+    if(UA_CertificateUtils_getKeySize(certificate, &keySize) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_GDSPendingCsr *
 findPendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId) {
     UA_GDSPendingCsr *pc;
@@ -558,6 +579,25 @@ setPendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId,
     return UA_STATUSCODE_GOOD;
 }
 
+static UA_SecurityPolicy *
+getSecPolicyByUri(UA_ServerConfig *sc, const UA_String *securityPolicyUri) {
+    for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
+        UA_SecurityPolicy *sp = &sc->securityPolicies[i];
+        if(UA_String_equal(securityPolicyUri, &sp->policyUri))
+            return sp;
+    }
+    return NULL;
+}
+
+/* Only endpoint policies in the DefaultApplicationGroup participate in
+ * certificate updates and signing requests. */
+static UA_Boolean
+policyUsesCertificate(const UA_SecurityPolicy *sp, const UA_NodeId *typeId) {
+    return sp->policyType != UA_SECURITYPOLICYTYPE_NONE &&
+        UA_NodeId_equal(&sp->certificateGroupId, &defaultApplicationGroup) &&
+        UA_NodeId_equal(&sp->certificateTypeId, typeId);
+}
+
 /* A certificate without a PrivateKey is used with the current private key of
  * the SecurityPolicies or with the private key of the last CSR for the
  * certificate type. A certificate for another key, for example for the key of
@@ -573,8 +613,7 @@ checkKeylessCertificate(UA_GDSReceiverContext *ctx, UA_ServerConfig *sc,
         return UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
         UA_SecurityPolicy *sp = &sc->securityPolicies[i];
-        if(sp->policyType == UA_SECURITYPOLICYTYPE_NONE ||
-           !UA_NodeId_equal(&sp->certificateTypeId, certificateTypeId))
+        if(!policyUsesCertificate(sp, certificateTypeId))
             continue;
         if(UA_CertificateUtils_comparePublicKeys(certificate, &sp->localCertificate) ==
            UA_STATUSCODE_GOOD)
@@ -792,8 +831,6 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
                                 const UA_ByteString *privateKey) {
     /* The server currently only supports the DefaultApplicationGroup. A null
      * CertificateGroupId selects it (Part 12, 7.10.5). */
-    static UA_NodeId defaultApplicationGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     if(UA_NodeId_isNull(certificateGroupId))
         certificateGroupId = &defaultApplicationGroup;
     if(!UA_NodeId_equal(certificateGroupId, &defaultApplicationGroup))
@@ -811,12 +848,12 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
     if(leafCertificate.length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* A certificate that does not parse is invalid. Reject it before the state
-     * of the transaction is checked. */
-    size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
-       UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A certificate that does not parse or whose key does not fit the
+     * certificate type is invalid. Reject it before the state of the
+     * transaction is checked. */
+    UA_StatusCode retval = checkCertificateType(certificateTypeId, &leafCertificate);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* The PrivateKey must be in a supported format. Without supported formats,
      * a PrivateKey cannot be pushed (Part 12, 7.10.3). */
@@ -851,8 +888,8 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
                            certificateGroupId))
             certGroup = &transaction->certGroups[i];
     }
-    UA_StatusCode retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                   "UpdateCertificate");
+    retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
+                                     "UpdateCertificate");
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     retval = checkCertificateKey(ctx, sc, certificateTypeId, &leafCertificate,
@@ -1204,36 +1241,16 @@ secureChannel_delayedClose(void *application, void *context) {
         ctx->drv.state = UA_LIFECYCLESTATE_STOPPED;
 }
 
-static UA_SecurityPolicy *
-getSecPolicyByUri(UA_ServerConfig *sc, const UA_String *securityPolicyUri) {
-    for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
-        UA_SecurityPolicy *sp = &sc->securityPolicies[i];
-        if(UA_String_equal(securityPolicyUri, &sp->policyUri))
-            return sp;
-    }
-    return NULL;
-}
-
-/* The receiver updates the RSA application certificates of the
- * DefaultApplicationGroup. A certificate type is supported only if an endpoint
- * uses a SecurityPolicy with that type, so that an update takes effect. The
- * supported types are the CertificateTypes of the group (Part 12 §7.10.5). */
 UA_Boolean
 UA_GDSReceiver_certificateTypeSupported(UA_ServerConfig *sc,
                                         const UA_NodeId *certificateTypeId) {
-    static UA_NodeId defaultApplicationGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    static UA_NodeId certTypRsaMin = STATIC_NS0ID(RSAMINAPPLICATIONCERTIFICATETYPE);
-    static UA_NodeId certTypRsaSha256 = STATIC_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_equal(certificateTypeId, &certTypRsaSha256) &&
-       !UA_NodeId_equal(certificateTypeId, &certTypRsaMin))
+    if(UA_NodeId_isNull(certificateTypeId))
         return false;
 
     for(size_t i = 0; i < sc->endpointsSize; i++) {
         UA_SecurityPolicy *sp =
             getSecPolicyByUri(sc, &sc->endpoints[i].securityPolicyUri);
-        if(sp && UA_NodeId_equal(&sp->certificateTypeId, certificateTypeId) &&
-           UA_NodeId_equal(&sp->certificateGroupId, &defaultApplicationGroup))
+        if(sp && policyUsesCertificate(sp, certificateTypeId))
             return true;
     }
     return false;
@@ -1254,19 +1271,24 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
                            const UA_NodeId *certificateTypeId,
                            const UA_ByteString certificate,
                            const UA_ByteString privateKey) {
-    if(sc->endpointsSize > GDS_RECEIVER_MAX_ENDPOINTS) {
-        UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SECURITYPOLICY,
-                     "Cannot update the certificate for more than %u endpoints",
-                     (unsigned)GDS_RECEIVER_MAX_ENDPOINTS);
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
+    /* No endpoint uses the certificate type */
+    if(sc->endpointsSize == 0)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_SecurityPolicy *policies[GDS_RECEIVER_MAX_ENDPOINTS];
     size_t policiesSize = 0;
-    UA_ByteString endpointCertificates[GDS_RECEIVER_MAX_ENDPOINTS] = {0};
-    UA_Boolean updateEndpoint[GDS_RECEIVER_MAX_ENDPOINTS] = {0};
+    UA_SecurityPolicy **policies = (UA_SecurityPolicy**)
+        UA_calloc(sc->endpointsSize, sizeof(UA_SecurityPolicy*));
+    UA_ByteString *endpointCertificates = (UA_ByteString*)
+        UA_calloc(sc->endpointsSize, sizeof(UA_ByteString));
+    UA_Boolean *updateEndpoint = (UA_Boolean*)
+        UA_calloc(sc->endpointsSize, sizeof(UA_Boolean));
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(!policies || !endpointCertificates || !updateEndpoint) {
+        res = UA_STATUSCODE_BADOUTOFMEMORY;
+        goto cleanup;
+    }
+
     for(size_t i = 0; i < sc->endpointsSize; i++) {
         UA_EndpointDescription *ed = &sc->endpoints[i];
         UA_SecurityPolicy *sp = getSecPolicyByUri(sc, &ed->securityPolicyUri);
@@ -1274,7 +1296,7 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
             res = UA_STATUSCODE_BADINTERNALERROR;
             goto cleanup;
         }
-        if(!UA_NodeId_equal(&sp->certificateTypeId, certificateTypeId))
+        if(!policyUsesCertificate(sp, certificateTypeId))
             continue;
 
         res = UA_ByteString_copy(&certificate, &endpointCertificates[i]);
@@ -1293,8 +1315,10 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
 
     /* No endpoint uses the certificate type. The update would have no
      * effect. */
-    if(policiesSize == 0)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(policiesSize == 0) {
+        res = UA_STATUSCODE_BADINVALIDARGUMENT;
+        goto cleanup;
+    }
 
     /* A SecurityPolicy#None endpoint presents the certificate of the None
      * SecurityPolicy, which is usually the replaced certificate. Update it as
@@ -1305,6 +1329,8 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
         UA_SecurityPolicy *sp =
             getSecPolicyByUri(sc, &sc->endpoints[i].securityPolicyUri);
         if(!sp || sp->policyType != UA_SECURITYPOLICYTYPE_NONE ||
+           (!UA_NodeId_isNull(&sp->certificateGroupId) &&
+            !UA_NodeId_equal(&sp->certificateGroupId, &defaultApplicationGroup)) ||
            sp->localCertificate.length == 0)
             continue;
 
@@ -1351,8 +1377,13 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
     }
 
 cleanup:
-    for(size_t i = 0; i < sc->endpointsSize; i++)
-        UA_ByteString_clear(&endpointCertificates[i]);
+    if(endpointCertificates) {
+        for(size_t i = 0; i < sc->endpointsSize; i++)
+            UA_ByteString_clear(&endpointCertificates[i]);
+    }
+    UA_free(endpointCertificates);
+    UA_free(updateEndpoint);
+    UA_free(policies);
     return res;
 }
 
@@ -1394,17 +1425,15 @@ updateCertificateLocked(UA_GDSReceiver *receiver,
     if(ctx->transaction.state == UA_GDSTRANSACTIONSTATE_PENDING)
         return UA_STATUSCODE_BADTRANSACTIONPENDING;
 
-    static UA_NodeId defaultApplicationGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     UA_NodeId certGroupId = certificateGroupId;
     if(UA_NodeId_isNull(&certGroupId))
         certGroupId = defaultApplicationGroup;
     if(!UA_NodeId_equal(&certGroupId, &defaultApplicationGroup))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    static UA_NodeId certTypRsaSha256 =
-        STATIC_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_equal(&certificateTypeId, &certTypRsaSha256))
+    UA_Server *server = receiver->drv.server;
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    if(!UA_GDSReceiver_certificateTypeSupported(sc, &certificateTypeId))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     /* The Server uses the leaf only. Issuers appended to the certificate are
@@ -1413,19 +1442,17 @@ updateCertificateLocked(UA_GDSReceiver *receiver,
     if(leafCertificate.length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* A certificate that does not parse is invalid */
-    size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
-       UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A certificate that does not parse or whose key does not fit the
+     * certificate type is invalid */
+    UA_StatusCode res = checkCertificateType(&certificateTypeId, &leafCertificate);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    UA_Server *server = receiver->drv.server;
-    UA_ServerConfig *sc = UA_Server_getConfig(server);
     UA_CertificateGroup *certGroup = getCertGroup(server, &certGroupId);
     if(!certGroup)
         return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                "UpdateCertificate");
+    res = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
+                                  "UpdateCertificate");
     if(res != UA_STATUSCODE_GOOD)
         return res;
     res = checkCertificateKey(ctx, sc, &certificateTypeId, &leafCertificate,
@@ -1494,8 +1521,6 @@ createSigningRequestLocked(UA_GDSReceiver *receiver,
     if(ctx->drv.state != UA_LIFECYCLESTATE_STARTED)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
-    static UA_NodeId defaultApplicationGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     UA_NodeId certGroupId = certificateGroupId;
     if(UA_NodeId_isNull(&certGroupId))
         certGroupId = defaultApplicationGroup;
@@ -1535,10 +1560,7 @@ createSigningRequestLocked(UA_GDSReceiver *receiver,
             retval = UA_STATUSCODE_BADINTERNALERROR;
             goto cleanup;
         }
-        if(sp->policyType == UA_SECURITYPOLICYTYPE_NONE)
-            continue;
-        if(!UA_NodeId_equal(&certificateTypeId, &sp->certificateTypeId) ||
-           !UA_NodeId_equal(&certGroupId, &sp->certificateGroupId))
+        if(!policyUsesCertificate(sp, &certificateTypeId))
             continue;
 
         retval = sp->createSigningRequest(sp, subjectName, nonce,
