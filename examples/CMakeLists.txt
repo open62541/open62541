@@ -73,6 +73,8 @@ endif()
 if(UA_ENABLE_DRIVER_FILE_TRANSFER AND UA_GENERATED_NAMESPACE_ZERO)
     add_example(tutorial_server_filetransfer tutorial_server_filetransfer.c)
     add_example(server_filetransfer_custom_backend filetransfer/server_filetransfer_custom_backend.c)
+    add_example(server_filetransfer_temporary filetransfer/server_filetransfer_temporary.c)
+    add_example(client_filetransfer_temporary filetransfer/client_filetransfer_temporary.c)
 endif()
 
 add_example(tutorial_client_firststeps tutorial_client_firststeps.c)
@@ -202,6 +204,9 @@ if(UA_ENABLE_PUBSUB)
         if(NOT CMAKE_SYSTEM_NAME STREQUAL "QNX")
             target_link_libraries(server_pubsub_publish_rt_state_machine "rt")
             target_link_libraries(server_pubsub_subscribe_rt_state_machine "rt")
+        else()
+            ## The subscriber calls the socket API, which is in libsocket on QNX
+            target_link_libraries(server_pubsub_subscribe_rt_state_machine socket)
         endif()
     endif()
 

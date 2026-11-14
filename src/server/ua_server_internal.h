@@ -553,7 +553,7 @@ UA_Node_hasSubTypeOrInstances(const UA_NodeHead *head);
  * caller. */
 UA_StatusCode
 getNodeVersionProperty(UA_Server *server, const UA_NodeHead *head,
-                       UA_NodeId *outPropertyId);
+                       const UA_ReferenceTypeSet *propertyRefs, UA_NodeId *outPropertyId);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 
@@ -1118,11 +1118,9 @@ struct BrowseOpts {
     UA_Boolean recursive;
 };
 
-void
-Operation_Browse(UA_Server *server, UA_Session *session,
-                 const void *context /* UA_UInt32 */,
-                 const void *request /* UA_BrowseDescription */,
-                 void *response /* UA_BrowseResult */);
+/* Return all matching references without creating a continuation point. */
+UA_BrowseResult
+browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd);
 
 /* Browse a node already borrowed from the nodestore. The caller must hold the
  * service mutex and keep the node alive for the duration of the operation. */
@@ -1221,6 +1219,9 @@ UA_StatusCode writeNs0ServerProfileArray(UA_Server *server, UA_Boolean startup);
 
 /* Write the ServerCapabilities derived during startup */
 UA_StatusCode writeNs0ServerCapabilities(UA_Server *server);
+
+/* Write the MaxTrustListSize of the server config */
+UA_StatusCode writeNs0MaxTrustListSize(UA_Server *server);
 
 #ifdef UA_ENABLE_DIAGNOSTICS
 void createSessionObject(UA_Server *server, UA_Session *session);

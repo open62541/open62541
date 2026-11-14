@@ -63,7 +63,9 @@ connectionStateName(HTTPAcceptedConnectionState state) {
     }
 }
 
-static UA_Boolean
+/* Only used in UA_assert. Inline, so that builds without assertions do not
+ * warn about an unused function. */
+static UA_INLINE UA_Boolean
 connectionTransitionAllowed(HTTPAcceptedConnectionState from,
                             HTTPAcceptedConnectionState to) {
     if(from == to)
@@ -613,6 +615,9 @@ UA_HTTP_closeAcceptedConnections(HTTPListenConnection *listener) {
 static int
 callbackHttpServer(struct lws *wsi, enum lws_callback_reasons reason,
                    void *user, void *in, size_t len) {
+    int tlsResult = UA_LWS_tlsCallback(wsi, reason, user, in, len);
+    if(tlsResult != -2)
+        return tlsResult;
     (void)user;
     HTTPAcceptedConnection *connection =
         (HTTPAcceptedConnection*)lws_get_opaque_user_data(wsi);

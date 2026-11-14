@@ -150,6 +150,37 @@ isFullyConnected(UA_Client *client) {
     return true;
 }
 
+/* Verify the server certificate of the selected endpoint with the certificate
+ * store and the EKU rule of the SecurityPolicy that uses it. The client uses
+ * the certificate when it secures the SecureChannel or encrypts the
+ * UserIdentityToken. Otherwise the client ignores it (OPC UA Part 4, 5.7.2.2:
+ * "If the securityPolicyUri is None and none of the UserTokenPolicies requires
+ * encryption, the Client shall ignore the ApplicationInstanceCertificate"). */
+static UA_StatusCode
+verifyEndpointServerCertificate(UA_Client *client, const UA_SecurityPolicy *sp) {
+    if(client->endpoint.serverCertificate.length == 0)
+        return UA_STATUSCODE_GOOD;
+
+    /* A CertificateGroup without verification accepts all certificates */
+    UA_CertificateGroup *cv = &client->config.certificateVerification;
+    if(cv->verifyCertificate) {
+        UA_StatusCode res = cv->verifyCertificate(cv, &client->endpoint.serverCertificate);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "Cannot validate the server certificate "
+                         "defined for the selected endpoint");
+            return res;
+        }
+    } else {
+        UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                       "No certificate store configured. "
+                       "Accepting the server certificate.");
+    }
+
+    return verifyServerCertificateEku(&client->config, sp,
+                                      &client->endpoint.serverCertificate);
+}
+
 static UA_StatusCode
 initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
                     char *logPrefix) {
@@ -209,11 +240,23 @@ initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
         return UA_STATUSCODE_GOOD;
     }
 
+    /* A UserName or Issued token is encrypted with the server certificate. If
+     * the SecureChannel is not secured with it, the certificate has not been
+     * verified so far. */
+    UA_StatusCode res;
+    if((utp->tokenType == UA_USERTOKENTYPE_USERNAME ||
+        utp->tokenType == UA_USERTOKENTYPE_ISSUEDTOKEN) &&
+       utsp->policyType != UA_SECURITYPOLICYTYPE_NONE &&
+       !UA_SecureChannel_hasApplicationSecurity(&client->channel)) {
+        res = verifyEndpointServerCertificate(client, utsp);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
     /* Create an instance of the SecurityPolicy using the server certificate
      * from the endpoint */
-    UA_StatusCode res =
-        utsp->newChannelContext(utsp, &client->endpoint.serverCertificate,
-                                &client->utpSpContext);
+    res = utsp->newChannelContext(utsp, &client->endpoint.serverCertificate,
+                                  &client->utpSpContext);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                      "%s: UserTokenPolicy %S could not be instantiated with the "
@@ -264,7 +307,7 @@ signClientSignature(UA_Client *client, UA_ActivateSessionRequest *request) {
      * SignatureData shall be NULL or empty and receivers shall
      * ignore the value. */
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    if(!UA_SecurityPolicy_isEnhancedSecurity(sp))
+    if(!sp->secureChannelEnhancements)
         retval = UA_String_copy(&signAlg->uri, &sd->algorithm);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
@@ -275,7 +318,7 @@ signClientSignature(UA_Client *client, UA_ActivateSessionRequest *request) {
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    if(UA_SecurityPolicy_isEnhancedSecurity(sp)) {
+    if(sp->secureChannelEnhancements) {
         /* Channel-bound v1.05.07 ClientSignature (see the cert-role table at
          * UA_SecureChannel_buildActivateSessionSignatureData). */
         UA_ByteString signData = UA_BYTESTRING_NULL;
@@ -328,8 +371,8 @@ signUserTokenSignature(UA_Client *client,
      * private key (utpSp context). Used only when BOTH the SecureChannel AND the
      * user-token SecurityPolicy are enhanced; a legacy RSA / old-ECC user token
      * uses the legacy layout even over an enhanced (AesGcm) SecureChannel. */
-    if(UA_SecurityPolicy_isEnhancedSecurity(channel->securityPolicy) &&
-       UA_SecurityPolicy_isEnhancedSecurity(utpSp)) {
+    if(channel->securityPolicy->secureChannelEnhancements &&
+       utpSp->secureChannelEnhancements) {
         const UA_ByteString *clientCert = &channel->securityPolicy->localCertificate;
         UA_ByteString signData = UA_BYTESTRING_NULL;
         retval = UA_SecureChannel_buildUserTokenSignatureData(
@@ -429,7 +472,7 @@ checkCreateSessionSignature(UA_Client *client, const UA_SecureChannel *channel,
 
     UA_ByteString dataToVerify = UA_BYTESTRING_NULL;
     UA_StatusCode retval;
-    if(UA_SecurityPolicy_isEnhancedSecurity(sp)) {
+    if(sp->secureChannelEnhancements) {
         /* Channel-bound v1.05.07 CreateSession ServerSignature (see the
          * cert-role table at UA_SecureChannel_buildCreateSessionSignatureData). */
         retval = UA_SecureChannel_buildCreateSessionSignatureData(
@@ -854,7 +897,11 @@ responseReadNamespacesArray(UA_Client *client, void *userdata,
                      "Read NamespaceArray returned too few entries");
         return;
     }
-    UA_String_copy(&ns[1], &client->namespaces[1]);
+    /* The decoded response owns the new URI. Move it over the one retained
+     * from the previous connection. */
+    UA_String_clear(&client->namespaces[1]);
+    client->namespaces[1] = ns[1];
+    UA_String_init(&ns[1]);
     for(size_t i = 2; i < nsSize; ++i) {
         UA_UInt16 nsIndex = 0;
         UA_Client_addNamespace(client, ns[i], &nsIndex);
@@ -2022,9 +2069,6 @@ createSessionAsync(UA_Client *client) {
             if(res != UA_STATUSCODE_GOOD)
                 return res;
         }
-        /* Ensure data[0] is not the 'e' of the "eph" ECC ephemeral-key
-         * trigger, so generateNonce produces plain random data. */
-        client->clientSessionNonce.data[0] = 0;
         res = sp->generateNonce(sp, client->channel.channelContext,
                                 &client->clientSessionNonce);
         if(res != UA_STATUSCODE_GOOD) {
@@ -2123,21 +2167,12 @@ initSecurityPolicy(UA_Client *client, const UA_ClientTransport *transport) {
         return (client->channel.securityPolicy == sp) ?
             UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
 
-    /* Verify the remote server certificate */
+    /* Verify the remote server certificate. A SecureChannel with
+     * SecurityPolicy None does not use it; an encrypted UserIdentityToken
+     * verifies it in initUserTokenPolicy. */
     UA_StatusCode res;
-    if(client->endpoint.serverCertificate.length > 0) {
-        res = client->config.certificateVerification.
-            verifyCertificate(&client->config.certificateVerification,
-                              &client->endpoint.serverCertificate);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                         "Cannot validate the server certificate "
-                         "defined for the selected endpoint");
-            return res;
-        }
-
-        res = verifyServerCertificateEku(&client->config, sp,
-                                         &client->endpoint.serverCertificate);
+    if(sp->policyType != UA_SECURITYPOLICYTYPE_NONE) {
+        res = verifyEndpointServerCertificate(client, sp);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -2556,6 +2591,19 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
             setConnectStatus(client, res);
         }
 
+        /* Fail the initial handshake if the peer closes without an ERR.
+         * Recovery of a previously established connection uses backoff. */
+        if((oldState == UA_SECURECHANNELSTATE_CONNECTED ||
+            oldState == UA_SECURECHANNELSTATE_HEL_SENT ||
+            oldState == UA_SECURECHANNELSTATE_ACK_RECEIVED ||
+            oldState == UA_SECURECHANNELSTATE_OPN_SENT) &&
+           !client->reconnectWasConnected && client->connectStatus == UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                           "The connection was closed before the SecureChannel "
+                           "opened. No automatic reconnect.");
+            setConnectStatus(client, UA_STATUSCODE_BADCONNECTIONCLOSED);
+        }
+
         /* Try to reconnect. Duplicate the code instead of continue_connect to
          * pacify compiler warnings. */
         /* goto continue_connect; */
@@ -2796,19 +2844,10 @@ initConnect(UA_Client *client) {
             params[paramsSize].key = UA_QUALIFIEDNAME(0, "binary-only");
             UA_Variant_setScalar(&params[paramsSize++].value, &binaryOnly,
                                  &UA_TYPES[UA_TYPES_BOOLEAN]);
-            params[paramsSize].key = UA_QUALIFIEDNAME(0, "useSSL");
+            params[paramsSize].key = UA_QUALIFIEDNAME(0, "tls");
             UA_Variant_setScalar(&params[paramsSize++].value, &useSSL,
                                  &UA_TYPES[UA_TYPES_BOOLEAN]);
-#ifdef UA_ENABLE_LWS
-            if(client->config.webSocketCaCertificate.length > 0) {
-                params[paramsSize].key =
-                    UA_QUALIFIEDNAME(0, "ca-certificate");
-                UA_Variant_setScalar(
-                    &params[paramsSize++].value,
-                    &client->config.webSocketCaCertificate,
-                    &UA_TYPES[UA_TYPES_BYTESTRING]);
-            }
-#endif
+
             params[paramsSize].key =
                 UA_QUALIFIEDNAME(0, "recv-max-message-size");
             UA_Variant_setScalar(
@@ -2935,6 +2974,18 @@ connectInternal(UA_Client *client, UA_Boolean async) {
      * recover from a bad connectStatus. */
     client->connectStatus = UA_STATUSCODE_GOOD;
     resetReconnect(client);
+
+    UA_DateTime deadline = 0;
+    UA_EventLoop *el = client->config.eventLoop;
+    if(async && el && client->config.timeout > 0 &&
+       client->channel.state != UA_SECURECHANNELSTATE_REVERSE_LISTENING)
+        deadline = el->dateTime_nowMonotonic(el) +
+            ((UA_DateTime)client->config.timeout * UA_DATETIME_MSEC);
+    UA_StatusCode res = setConnectDeadline(client, deadline);
+    if(res != UA_STATUSCODE_GOOD) {
+        setConnectStatus(client, res);
+        return res;
+    }
 
     if(async)
         initConnect(client);
@@ -3221,6 +3272,7 @@ UA_Client_startListeningForReverseConnect(UA_Client *client,
     UA_StatusCode res = UA_STATUSCODE_BADINTERNALERROR;
 
     client->connectStatus = UA_STATUSCODE_GOOD;
+    setConnectDeadline(client, 0); /* No deadline for a reverse connect */
     client->channel.renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
 
     UA_SecureChannel_init(&client->channel);
@@ -3399,6 +3451,9 @@ disconnectSecureChannel(UA_Client *client, UA_Boolean sync) {
      * explicitly closed */
     UA_String_clear(&client->discoveryUrl);
     UA_EndpointDescription_clear(&client->endpoint);
+
+    /* An ongoing async connect is cancelled */
+    setConnectDeadline(client, 0);
 
     /* Manually set the status to closed to prevent an automatic reconnection.
      * Do this before closing because some ConnectionManagers report the close

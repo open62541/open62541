@@ -794,18 +794,18 @@ UA_SecurityPolicy_initByUri(UA_SecurityPolicy *policy,
 
 #ifdef UA_ENABLE_ENCRYPTION
     static const UA_String basic128Rsa15Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic128Rsa15");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC128RSA15);
     static const UA_String basic256Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic256");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC256);
     static const UA_String basic256Sha256Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_BASIC256SHA256);
     static const UA_String aes128Sha256RsaOaepUri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Aes128_Sha256_RsaOaep");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_AES128_SHA256_RSAOAEP);
     static const UA_String aes256Sha256RsaPssUri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_AES256_SHA256_RSAPSS);
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL)
     static const UA_String eccNistP256Uri =
-        UA_STRING_STATIC("http://opcfoundation.org/UA/SecurityPolicy#EccNistP256");
+        UA_STRING_STATIC(UA_SECURITYPOLICY_URI_ECC_NISTP256);
 #endif
 
     if(UA_String_equal(policyUri, &basic128Rsa15Uri))
@@ -875,18 +875,6 @@ PARSE_JSON(WebSocketConfigurationField) {
             retval = UInt32Field_parseJson(ctx, &config->webSocketMaxChunks, NULL);
         } else if(strcmp(field, "webSocketMaxQueueSize") == 0) {
             retval = UInt32Field_parseJson(ctx, &config->webSocketMaxQueueSize, NULL);
-        } else if(strcmp(field, "certificate") == 0) {
-            UA_ByteString_clear(&config->webSocketCertificate);
-            retval = CertificateFileField_parseJson(
-                ctx, &config->webSocketCertificate, NULL);
-        } else if(strcmp(field, "privateKey") == 0) {
-            UA_ByteString_clear(&config->webSocketPrivateKey);
-            retval = CertificateFileField_parseJson(
-                ctx, &config->webSocketPrivateKey, NULL);
-        } else if(strcmp(field, "privateKeyPassword") == 0) {
-            UA_String_clear(&config->webSocketPrivateKeyPassword);
-            retval = StringField_parseJson(
-                ctx, &config->webSocketPrivateKeyPassword, NULL);
         } else {
             LOG_UNKNOWN_FIELD(ctx, field);
         }
@@ -923,18 +911,6 @@ PARSE_JSON(HttpConfigurationField) {
             UA_String_clear(&config->httpListenAddress);
             retval = StringField_parseJson(
                 ctx, &config->httpListenAddress, NULL);
-        } else if(strcmp(field, "certificate") == 0) {
-            UA_ByteString_clear(&config->httpCertificate);
-            retval = CertificateFileField_parseJson(
-                ctx, &config->httpCertificate, NULL);
-        } else if(strcmp(field, "privateKey") == 0) {
-            UA_ByteString_clear(&config->httpPrivateKey);
-            retval = CertificateFileField_parseJson(
-                ctx, &config->httpPrivateKey, NULL);
-        } else if(strcmp(field, "privateKeyPassword") == 0) {
-            UA_String_clear(&config->httpPrivateKeyPassword);
-            retval = StringField_parseJson(
-                ctx, &config->httpPrivateKeyPassword, NULL);
         } else {
             LOG_UNKNOWN_FIELD(ctx, field);
         }
@@ -1752,35 +1728,10 @@ parseJSONClientConfig(UA_ClientConfig *config, UA_ByteString json_config) {
                 else if(strcmp(field, "webSocketMaxQueueSize") == 0)
                     retval = UInt32Field_parseJson(
                         &ctx, &config->webSocketMaxQueueSize, NULL);
-                else if(strcmp(field, "webSocketCaCertificate") == 0) {
-                    UA_ByteString_clear(&config->webSocketCaCertificate);
-                    retval = CertificateFileField_parseJson(
-                        &ctx, &config->webSocketCaCertificate, NULL);
-                }
 #endif
                 else if(strcmp(field, "httpAllowUnencrypted") == 0)
                     retval = BooleanField_parseJson(
                         &ctx, &config->httpAllowUnencrypted, NULL);
-                else if(strcmp(field, "httpCaCertificate") == 0) {
-                    UA_ByteString_clear(&config->httpCaCertificate);
-                    retval = CertificateFileField_parseJson(
-                        &ctx, &config->httpCaCertificate, NULL);
-                }
-                else if(strcmp(field, "httpClientCertificate") == 0) {
-                    UA_ByteString_clear(&config->httpClientCertificate);
-                    retval = CertificateFileField_parseJson(
-                        &ctx, &config->httpClientCertificate, NULL);
-                }
-                else if(strcmp(field, "httpClientPrivateKey") == 0) {
-                    UA_ByteString_clear(&config->httpClientPrivateKey);
-                    retval = CertificateFileField_parseJson(
-                        &ctx, &config->httpClientPrivateKey, NULL);
-                }
-                else if(strcmp(field, "httpClientPrivateKeyPassword") == 0) {
-                    UA_String_clear(&config->httpClientPrivateKeyPassword);
-                    retval = StringField_parseJson(
-                        &ctx, &config->httpClientPrivateKeyPassword, NULL);
-                }
                 else if(strcmp(field, "httpTimeout") == 0)
                     retval = UInt16Field_parseJson(&ctx, &config->httpTimeout, NULL);
                 else if(strcmp(field, "httpMaxMsgSize") == 0)

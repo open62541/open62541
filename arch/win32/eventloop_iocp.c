@@ -9,6 +9,37 @@
 
 #include <limits.h>
 
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        getnameinfo(address, (int)addressLength, host, sizeof(host),
+                    port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        char description[256] = "Socket error";
+        FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       NULL, (DWORD)error, 0, description, sizeof(description), NULL);
+        description[strcspn(description, "\r\n")] = 0;
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
+
 /*********************/
 /* Atomic bit helpers */
 /*********************/
@@ -167,7 +198,7 @@ UA_EventLoopWIN32_processDelayed(UA_EventLoopWIN32 *el) {
 /*****************/
 
 enum ZIP_CMP
-UA_IOCP_compareSocket(const SOCKET *a, const SOCKET *b) {
+UA_IOCP_compareSocket(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
@@ -456,6 +487,9 @@ eventLoopRun(UA_EventLoop *public_el, UA_UInt32 timeoutMs) {
                        (unsigned long)waitError);
         result = UA_STATUSCODE_BADINTERNALERROR;
     }
+
+    if(!ok || entryCount > UA_IOCP_COMPLETION_BATCH)
+        entryCount = 0;
 
     for(ULONG i = 0; i < entryCount; i++)
         dispatchCompletion(el, &entries[i]);
@@ -851,9 +885,8 @@ UA_IOCP_freeNetworkBuffer(UA_ConnectionManager *cm,
 UA_RegisteredSocketIOCP *
 UA_IOCP_findSocket(UA_ConnectionManagerIOCP *manager,
                    uintptr_t connectionId) {
-    SOCKET socket = (SOCKET)connectionId;
     UA_RegisteredSocketIOCP *registeredSocket =
-        ZIP_FIND(UA_IOCPSocketTree, &manager->sockets, &socket);
+        ZIP_FIND(UA_IOCPSocketTree, &manager->sockets, &connectionId);
     if(registeredSocket &&
        registeredSocket->state != UA_IOCP_SOCKET_CLOSING)
         return registeredSocket;
@@ -870,6 +903,15 @@ UA_IOCP_insertSocket(UA_ConnectionManagerIOCP *manager,
     registeredSocket->source.owner = registeredSocket;
     registeredSocket->manager = manager;
     registeredSocket->socket = socket;
+    if(state == UA_IOCP_SOCKET_UDP_READY) {
+        registeredSocket->connectionId = (uintptr_t)socket;
+    } else {
+        do {
+            registeredSocket->connectionId = ++manager->connectionIdCounter;
+        } while(!registeredSocket->connectionId ||
+                ZIP_FIND(UA_IOCPSocketTree, &manager->sockets,
+                         &registeredSocket->connectionId));
+    }
     registeredSocket->state = state;
     registeredSocket->callback = callback;
     registeredSocket->application = application;

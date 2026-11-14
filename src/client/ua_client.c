@@ -61,28 +61,8 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
         goto cleanup;
 
 #ifdef UA_ENABLE_LWS
-    retval = UA_ByteString_copy(&src->webSocketCaCertificate,
-                                &dst->webSocketCaCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
     dst->webSocketMaxQueueSize = src->webSocketMaxQueueSize;
 #endif
-    retval = UA_ByteString_copy(&src->httpCaCertificate,
-                                &dst->httpCaCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = UA_ByteString_copy(&src->httpClientCertificate,
-                                &dst->httpClientCertificate);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = UA_ByteString_copy(&src->httpClientPrivateKey,
-                                &dst->httpClientPrivateKey);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = UA_String_copy(&src->httpClientPrivateKeyPassword,
-                            &dst->httpClientPrivateKeyPassword);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
     dst->httpAllowUnencrypted = src->httpAllowUnencrypted;
     dst->httpTimeout = src->httpTimeout;
     dst->httpMaxMsgSize = src->httpMaxMsgSize;
@@ -218,6 +198,21 @@ error:
 
 void
 UA_ClientConfig_clear(UA_ClientConfig *config) {
+    /* Stop and delete owned managers before their borrowed verification group
+     * and other configuration resources are cleared. */
+    UA_EventLoop *el = config->eventLoop;
+    if(el && !config->externalEventLoop) {
+        if(el->state != UA_EVENTLOOPSTATE_FRESH &&
+           el->state != UA_EVENTLOOPSTATE_STOPPED) {
+            el->stop(el);
+            while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
+                el->run(el, 100);
+            }
+        }
+        el->free(el);
+        config->eventLoop = NULL;
+    }
+
     UA_ApplicationDescription_clear(&config->clientDescription);
     UA_String_clear(&config->endpointUrl);
     UA_ExtensionObject_clear(&config->userIdentityToken);
@@ -236,13 +231,6 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
     UA_UserTokenPolicy_clear(&config->userTokenPolicy);
 
     UA_String_clear(&config->applicationUri);
-#ifdef UA_ENABLE_LWS
-    UA_ByteString_clear(&config->webSocketCaCertificate);
-#endif
-    UA_ByteString_clear(&config->httpCaCertificate);
-    UA_ByteString_clear(&config->httpClientCertificate);
-    UA_ByteString_clear(&config->httpClientPrivateKey);
-    UA_String_clear(&config->httpClientPrivateKeyPassword);
 
     if(config->certificateVerification.clear)
         config->certificateVerification.clear(&config->certificateVerification);
@@ -262,20 +250,6 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
             previous->policies[i].clear(&previous->policies[i]);
         UA_free(previous->policies);
         UA_free(previous);
-    }
-
-    /* Stop and delete the EventLoop */
-    UA_EventLoop *el = config->eventLoop;
-    if(el && !config->externalEventLoop) {
-        if(el->state != UA_EVENTLOOPSTATE_FRESH &&
-           el->state != UA_EVENTLOOPSTATE_STOPPED) {
-            el->stop(el);
-            while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
-                el->run(el, 100);
-            }
-        }
-        el->free(el);
-        config->eventLoop = NULL;
     }
 
     /* Logging */
@@ -409,16 +383,68 @@ void
 setConnectStatus(UA_Client *client, UA_StatusCode status) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
-    client->connectStatus = status;
-    if(status != UA_STATUSCODE_GOOD)
+    /* Closing a timed-out channel cancels outstanding handshake requests.
+     * Keep the timeout as the cause until a new connect resets the status. */
+    if(client->connectStatus != UA_STATUSCODE_BADTIMEOUT)
+        client->connectStatus = status;
+    if(client->connectStatus != UA_STATUSCODE_GOOD)
         closeSecureChannel(client);
 
     notifyClientState(client);
 }
 
+/* Keep the one-second housekeeping interval. During an async connect, align
+ * its ticks with the deadline so the EventLoop wakes up even on a silent link. */
+static UA_StatusCode
+scheduleHouseKeeping(UA_Client *client) {
+    UA_EventLoop *el = client->config.eventLoop;
+    const UA_DateTime *baseTime = client->connectDeadline ? &client->connectDeadline : NULL;
+    UA_TimerPolicy policy = baseTime ? UA_TIMERPOLICY_BASETIME : UA_TIMERPOLICY_CURRENTTIME;
+    UA_StatusCode res;
+    if(client->houseKeepingCallbackId)
+        res = el->modifyTimer(el, client->houseKeepingCallbackId, 1000.0, baseTime, policy);
+    else
+        res = el->addTimer(el, clientHouseKeeping, client, NULL, 1000.0, baseTime,
+                           policy, &client->houseKeepingCallbackId);
+
+    /* An external loop may already be waiting with the old poll timeout. */
+    if(res == UA_STATUSCODE_GOOD && baseTime && el->state == UA_EVENTLOOPSTATE_STARTED &&
+       el->cancel)
+        el->cancel(el);
+    return res;
+}
+
+UA_StatusCode
+setConnectDeadline(UA_Client *client, UA_DateTime deadline) {
+    if(client->connectDeadline == deadline)
+        return UA_STATUSCODE_GOOD;
+    client->connectDeadline = deadline;
+    /* Startup installs the timer if this is the first connect. */
+    if(!client->houseKeepingCallbackId)
+        return UA_STATUSCODE_GOOD;
+    return scheduleHouseKeeping(client);
+}
+
 void
 notifyClientState(UA_Client *client) {
     UA_LOCK_ASSERT(&client->clientMutex);
+
+    /* Network callbacks can run before the next timer dispatch. Check the
+     * deadline before reporting a successful handshake. */
+    if(client->connectDeadline) {
+        UA_EventLoop *el = client->config.eventLoop;
+        if(client->connectStatus != UA_STATUSCODE_GOOD) {
+            setConnectDeadline(client, 0);
+        } else if(el->dateTime_nowMonotonic(el) >= client->connectDeadline) {
+            setConnectDeadline(client, 0);
+            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "The connection has timed out before it could be fully opened");
+            setConnectStatus(client, UA_STATUSCODE_BADTIMEOUT);
+            return;
+        } else if(isFullyConnected(client)) {
+            setConnectDeadline(client, 0);
+        }
+    }
 
     if(client->connectStatus == client->oldConnectStatus &&
        client->channel.state == client->oldChannelState &&
@@ -1415,6 +1441,10 @@ clientHouseKeeping(void *client_, void *_) {
                  "Internally check the the client state and "
                  "required activities");
 
+    /* Abort an async connect that takes too long */
+    if(client->connectDeadline)
+        notifyClientState(client);
+
     /* Renew Secure Channel */
     __Client_renewSecureChannel(client);
 
@@ -1454,10 +1484,7 @@ __UA_Client_startup(UA_Client *client) {
      * mutex again */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
     if(!client->houseKeepingCallbackId) {
-        rv = el->addTimer(el, clientHouseKeeping,
-                          client, NULL, 1000.0, NULL,
-                          UA_TIMERPOLICY_CURRENTTIME,
-                          &client->houseKeepingCallbackId);
+        rv = scheduleHouseKeeping(client);
         UA_CHECK_STATUS(rv, return rv);
     }
 

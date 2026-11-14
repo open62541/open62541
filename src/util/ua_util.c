@@ -16,6 +16,7 @@
 #include <open62541/server.h>
 #include <open62541/util.h>
 #include <open62541/common.h>
+#include <open62541/plugin/eventloop.h>
 // Not used in this translation unit, but exposes symbols that are used in other translation units
 #include <open62541/server_config_default.h>
 #include <open62541/transport_generated.h>
@@ -660,6 +661,77 @@ UA_KeyValueMap_merge(UA_KeyValueMap *lhs, const UA_KeyValueMap *rhs) {
     return UA_STATUSCODE_GOOD;
 }
 
+static void
+logParameterError(const UA_Logger *logger, UA_LogCategory category,
+                  const char *logprefix, const UA_QualifiedName *name,
+                  const char *msg) {
+    UA_LOG_WARNING(logger, category, "%s\t| Parameter %S %s",
+                   logprefix ? logprefix : "", name->name, msg);
+}
+
+UA_StatusCode
+UA_KeyValueMap_validate(const UA_KeyValueMap *map,
+                        const UA_KeyValueRestriction *restrictions,
+                        size_t restrictionsSize, UA_Boolean rejectUnknown,
+                        const UA_Logger *logger, UA_LogCategory category,
+                        const char *logprefix) {
+    for(size_t i = 0; i < restrictionsSize; i++) {
+        const UA_KeyValueRestriction *r = &restrictions[i];
+        const UA_Variant *val = UA_KeyValueMap_get(map, r->name);
+
+        /* Value not present but required? */
+        if(!val) {
+            if(r->required) {
+                logParameterError(logger, category, logprefix, &r->name,
+                                  "required but not defined");
+                return UA_STATUSCODE_BADINTERNALERROR;
+            }
+            continue;
+        }
+
+        /* A NULL restriction type accepts an opaque Variant of any type. */
+        if(r->type && val->type != r->type) {
+            logParameterError(logger, category, logprefix, &r->name,
+                              "has the wrong type");
+            return UA_STATUSCODE_BADINTERNALERROR;
+        }
+
+        /* Scalar / array is allowed */
+        UA_Boolean scalar = UA_Variant_isScalar(val);
+        if(scalar && !r->scalar) {
+            logParameterError(logger, category, logprefix, &r->name,
+                              "must not be scalar");
+            return UA_STATUSCODE_BADINTERNALERROR;
+        }
+        if(!scalar && !r->array) {
+            logParameterError(logger, category, logprefix, &r->name,
+                              "must not be an array");
+            return UA_STATUSCODE_BADCONNECTIONREJECTED;
+        }
+    }
+
+    /* Namespace zero is reserved. Other namespaces belong to the application. */
+    if(!rejectUnknown || !map)
+        return UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < map->mapSize; i++) {
+        const UA_QualifiedName *key = &map->map[i].key;
+        if(key->namespaceIndex != 0)
+            continue;
+        UA_Boolean known = false;
+        for(size_t j = 0; j < restrictionsSize; j++) {
+            if(UA_QualifiedName_equal(key, &restrictions[j].name)) {
+                known = true;
+                break;
+            }
+        }
+        if(!known) {
+            logParameterError(logger, category, logprefix, key, "is unknown");
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        }
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 /***************************/
 /* Random Number Generator */
 /***************************/
@@ -828,20 +900,31 @@ lookupRefType(UA_Server *server, UA_QualifiedName *qn, UA_NodeId *outRefTypeId) 
             UA_Server_browseRecursive(server, &bd, &resultsSize, &results);
         if(res != UA_STATUSCODE_GOOD)
             return res;
+        res = UA_STATUSCODE_BADNOTFOUND;
         for(size_t i = 0; i < resultsSize; i++) {
+            if(!UA_ExpandedNodeId_isLocal(&results[i]))
+                continue;
             UA_QualifiedName bn;
-            UA_Server_readBrowseName(server, results[i].nodeId, &bn);
-            if(UA_QualifiedName_equal(qn, &bn)) {
-                UA_QualifiedName_clear(&bn);
-                *outRefTypeId = results[i].nodeId;
-                UA_NodeId_clear(&results[i].nodeId);
-                UA_Array_delete(results, resultsSize, &UA_TYPES[UA_TYPES_NODEID]);
-                return UA_STATUSCODE_GOOD;
+            UA_StatusCode readStatus = UA_Server_readBrowseName(server, results[i].nodeId, &bn);
+            if(readStatus == UA_STATUSCODE_BADNODEIDUNKNOWN)
+                continue; /* Removed since the browse */
+            if(readStatus != UA_STATUSCODE_GOOD) {
+                res = readStatus;
+                break;
             }
+            UA_Boolean matches = UA_QualifiedName_equal(qn, &bn);
             UA_QualifiedName_clear(&bn);
+            if(matches) {
+                *outRefTypeId = results[i].nodeId;
+                UA_NodeId_init(&results[i].nodeId); /* Transfer ownership */
+                res = UA_STATUSCODE_GOOD;
+                break;
+            }
         }
 
-        UA_Array_delete(results, resultsSize, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Array_delete(results, resultsSize,
+                        &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+        return res;
     }
 
     return UA_STATUSCODE_BADNOTFOUND;
@@ -1625,4 +1708,17 @@ UA_TrustListDataType_getSize(const UA_TrustListDataType *trustList) {
         size += (UA_UInt32)trustList->issuerCrls[i].length;
     }
     return size;
+}
+
+void
+UA_TlsConfig_clear(UA_TlsConfig *config) {
+    if(!config)
+        return;
+    UA_ByteString_clear(&config->certificateChain);
+    UA_ByteString_memZero(&config->privateKey);
+    UA_ByteString_clear(&config->privateKey);
+    if(config->verification.mode == UA_TLSVERIFY_OWNED &&
+       config->verification.group.owned.clear)
+        config->verification.group.owned.clear(&config->verification.group.owned);
+    memset(config, 0, sizeof(*config));
 }
