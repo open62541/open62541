@@ -849,22 +849,27 @@ START_TEST(UA_Double_pluszero_json_encode) {
 }
 END_TEST
 
+static void
+checkMinusZeroJson(const void *src, void *decoded, const UA_DataType *type) {
+    UA_ByteString expected = UA_BYTESTRING("-0.0");
+    UA_ByteString json = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_calcSizeJson(src, type, NULL), expected.length);
+    ck_assert_uint_eq(UA_encodeJson(src, type, &json, NULL), UA_STATUSCODE_GOOD);
+    ck_assert(UA_ByteString_equal(&json, &expected));
+    ck_assert_uint_eq(UA_decodeJson(&json, decoded, type, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(memcmp(src, decoded, type->memSize), 0);
+    UA_ByteString_clear(&json);
+}
+
 START_TEST(UA_Double_minuszero_json_encode) {
-    UA_Double src = -0;
-    const UA_DataType *type = &UA_TYPES[UA_TYPES_DOUBLE];
-    size_t size = UA_calcSizeJson((void *) &src, type, NULL);
+    UA_Double src = -0.0, decoded = 0.0;
+    checkMinusZeroJson(&src, &decoded, &UA_TYPES[UA_TYPES_DOUBLE]);
+}
+END_TEST
 
-    UA_ByteString buf;
-    UA_ByteString_allocBuffer(&buf, size+1);
-
-    status s = UA_encodeJson(&src, type, &buf, NULL);
-    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
-
-    // then
-    char* result = "0.0";
-    buf.data[size] = 0; /* zero terminate */
-    ck_assert_str_eq(result, (char*)buf.data);
-    UA_ByteString_clear(&buf);
+START_TEST(UA_Float_minuszero_json_encode) {
+    UA_Float src = -0.0f, decoded = 0.0f;
+    checkMinusZeroJson(&src, &decoded, &UA_TYPES[UA_TYPES_FLOAT]);
 }
 END_TEST
 
@@ -960,6 +965,34 @@ START_TEST(UA_Float_json_encode) {
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
+}
+END_TEST
+
+START_TEST(UA_Float_short_json_encode) {
+    const UA_Float values[] = {0.1f, -0.1f, 1.2f, -1.2f};
+    const char *expectedText[] = {"0.1", "-0.1", "1.2", "-1.2"};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_FLOAT];
+    for(size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        UA_String expected = UA_STRING((char*)(uintptr_t)expectedText[i]);
+        size_t size = UA_calcSizeJson(&values[i], type, NULL);
+        ck_assert_uint_eq(size, expected.length);
+
+        /* An exactly-sized caller buffer must suffice. */
+        UA_ByteString json = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(UA_ByteString_allocBuffer(&json, size), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL), UA_STATUSCODE_GOOD);
+        ck_assert(UA_ByteString_equal(&json, &expected));
+        UA_Float decoded = 0.0f;
+        ck_assert_uint_eq(UA_decodeJson(&json, &decoded, type, NULL), UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(memcmp(&values[i], &decoded, sizeof(decoded)), 0);
+        UA_ByteString_clear(&json);
+
+        UA_Byte tooSmall[2];
+        json.length = sizeof(tooSmall);
+        json.data = tooSmall;
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL),
+                          UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    }
 }
 END_TEST
 
@@ -4577,6 +4610,45 @@ START_TEST(UA_ExpandedNodeId_String_Namespace_json_decode) {
 }
 END_TEST
 
+START_TEST(UA_ExpandedNodeId_EscapedUris_json_roundtrip) {
+    UA_String serverUris[2] = {UA_STRING("urn:s0"), UA_STRING("urn:s v")};
+
+    UA_ExpandedNodeId src;
+    UA_ExpandedNodeId_init(&src);
+    src.nodeId = UA_NODEID_NUMERIC(0, 1);
+    src.namespaceUri = UA_STRING_ALLOC("urn:a b\n");
+    src.serverIndex = 1;
+
+    UA_EncodeJsonOptions encOptions;
+    memset(&encOptions, 0, sizeof(UA_EncodeJsonOptions));
+    encOptions.serverUris = serverUris;
+    encOptions.serverUrisSize = 2;
+
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        UA_encodeJson(&src, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &buf, &encOptions);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_DecodeJsonOptions decOptions;
+    memset(&decOptions, 0, sizeof(UA_DecodeJsonOptions));
+    decOptions.serverUris = serverUris;
+    decOptions.serverUrisSize = 2;
+
+    UA_ExpandedNodeId out;
+    UA_ExpandedNodeId_init(&out);
+    retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &decOptions);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&out.namespaceUri, &src.namespaceUri));
+    ck_assert_uint_eq(out.serverIndex, 1);
+    ck_assert_int_eq(out.nodeId.identifierType, UA_NODEIDTYPE_NUMERIC);
+    ck_assert_uint_eq(out.nodeId.identifier.numeric, 1);
+
+    UA_ExpandedNodeId_clear(&out);
+    UA_ByteString_clear(&buf);
+    UA_ExpandedNodeId_clear(&src);
+}
+END_TEST
+
 START_TEST(UA_ExpandedNodeId_String_NamespaceAsIndex_json_decode) {
     // given
     UA_ExpandedNodeId out;
@@ -5124,6 +5196,45 @@ START_TEST(UA_Variant_ExtensionObjectArray_json_decode) {
 }
 END_TEST
 
+/* The UaTypeId token of the ExtensionObject array is at a token index above
+ * UINT16_MAX. The truncated index would point into the filler strings. */
+START_TEST(UA_Variant_ExtensionObjectArray_largeTokenIndex_json_decode) {
+    const char *head = "{\"UaType\":24,\"Value\":["
+        "{\"UaType\":12,\"Value\":[";
+    const char *filler = "\"i=1\",";
+    const char *tail = "\"i=1\"]},"
+        "{\"UaType\":22,\"Value\":[{\"UaTypeId\":\"i=511\","
+        "\"ViewId\":\"i=99999\",\"ViewVersion\":1236}]}]}";
+    size_t fillerCount = 65535;
+    size_t len = strlen(head) + fillerCount * strlen(filler) + strlen(tail);
+    UA_ByteString buf;
+    ck_assert_uint_eq(UA_ByteString_allocBuffer(&buf, len), UA_STATUSCODE_GOOD);
+    char *pos = (char*)buf.data;
+    memcpy(pos, head, strlen(head));
+    pos += strlen(head);
+    for(size_t i = 0; i < fillerCount; i++) {
+        memcpy(pos, filler, strlen(filler));
+        pos += strlen(filler);
+    }
+    memcpy(pos, tail, strlen(tail));
+
+    UA_Variant out;
+    UA_Variant_init(&out);
+    UA_StatusCode retval =
+        UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    UA_ByteString_clear(&buf);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(out.arrayLength, 2);
+    UA_Variant *members = (UA_Variant*)out.data;
+    ck_assert(members[1].type == &UA_TYPES[UA_TYPES_VIEWDESCRIPTION]);
+    ck_assert_uint_eq(members[1].arrayLength, 1);
+    UA_ViewDescription *view = (UA_ViewDescription*)members[1].data;
+    ck_assert_uint_eq(view->viewId.identifier.numeric, 99999);
+    ck_assert_uint_eq(view->viewVersion, 1236);
+    UA_Variant_clear(&out);
+}
+END_TEST
+
 START_TEST(UA_Variant_MixedExtensionObjectArray_json_decode) {
     // given
     UA_Variant out;
@@ -5451,10 +5562,12 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_encode, UA_Double_onesmallest_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_pluszero_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_minuszero_json_encode);
+    tcase_add_test(tc_json_encode, UA_Float_minuszero_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_plusInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_minusInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_nan_json_encode);
     tcase_add_test(tc_json_encode, UA_Float_json_encode);
+    tcase_add_test(tc_json_encode, UA_Float_short_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_Float_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleNan_json_encode);
@@ -5688,6 +5801,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_Nummeric_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_Namespace_json_decode);
+    tcase_add_test(tc_json_decode, UA_ExpandedNodeId_EscapedUris_json_roundtrip);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_NamespaceAsIndex_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_Namespace_ServerUri_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_ByteString_json_decode);
@@ -5708,6 +5822,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_VariantStringArray_WithoutDimension_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_BooleanArray_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_ExtensionObjectArray_json_decode);
+    tcase_add_test(tc_json_decode, UA_Variant_ExtensionObjectArray_largeTokenIndex_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_MixedExtensionObjectArray_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_bad1_json_decode);
     tcase_add_test(tc_json_decode, UA_Variant_ExtensionObjectWrap_json_decode);

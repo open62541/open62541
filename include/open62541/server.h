@@ -1658,6 +1658,27 @@ UA_Server_setAsyncWriteResult(UA_Server *server, const UA_DataValue *value,
                               UA_StatusCode result);
 
 /**
+ * Cancelling an individual operation
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * Use the original pointer from the Read, Write or Call handler while its result
+ * setter is outstanding. Synchronize use of the pointer with the result handoff.
+ * Returns true if the operation was pending and reason is a Bad StatusCode. The
+ * requester receives reason as the operation status. After result delivery,
+ * asyncOperationCancelCallback receives the pointer if configured and the result
+ * setter is still outstanding. Call the matching result setter exactly once. */
+UA_Boolean UA_EXPORT UA_THREADSAFE
+UA_Server_cancelAsyncRead(UA_Server *server, UA_DataValue *result,
+                          UA_StatusCode reason);
+
+UA_Boolean UA_EXPORT UA_THREADSAFE
+UA_Server_cancelAsyncWrite(UA_Server *server, const UA_DataValue *value,
+                           UA_StatusCode reason);
+
+UA_Boolean UA_EXPORT UA_THREADSAFE
+UA_Server_cancelAsyncCall(UA_Server *server, UA_Variant *output,
+                          UA_StatusCode reason);
+
+/**
  * Submitting local async requests
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  * Call ``UA_Server_read_async``, ``UA_Server_write_async`` or
@@ -2454,9 +2475,6 @@ struct UA_ServerConfig {
                                     * (default: 0 -> unbounded) */
     UA_UInt32 webSocketMaxQueueSize; /* Max bytes queued for a slow WebSocket
                                       * peer (default: 16 * webSocketBufSize) */
-    UA_ByteString webSocketCertificate; /* TLS certificate, DER or PEM */
-    UA_ByteString webSocketPrivateKey;  /* TLS private key, DER or PEM */
-    UA_String webSocketPrivateKeyPassword;
 
     UA_Boolean httpEnabled; /* Default: false */
     /* Allow the non-standard, unencrypted opc.http scheme. This removes
@@ -2476,9 +2494,6 @@ struct UA_ServerConfig {
      * the corresponding ServerUrl. An explicitly set empty String
      * listens on all interfaces without changing the advertised hostname. */
     UA_String httpListenAddress;
-    UA_ByteString httpCertificate;  /* TLS certificate, DER or PEM */
-    UA_ByteString httpPrivateKey;   /* TLS private key, DER or PEM */
-    UA_String httpPrivateKeyPassword;
 
     /* Security and Encryption
      * ~~~~~~~~~~~~~~~~~~~~~~~ */
@@ -2768,7 +2783,9 @@ UA_ServerConfig_clean(UA_ServerConfig *config) {
  *        trusted list or the issuer list
  * @param appendCertificates Indicates whether the certificates should be added
  *        to the list or replace the existing list
- * @return ``UA_STATUSCODE_GOOD`` on success */
+ * @return ``UA_STATUSCODE_GOOD`` on success, ``UA_STATUSCODE_BADNOTSUPPORTED``
+ *         if the certificate group has no TrustList (e.g.
+ *         UA_CertificateGroup_AcceptAll) */
 UA_StatusCode UA_EXPORT
 UA_Server_addCertificates(UA_Server *server,
                           const UA_NodeId certificateGroupId,
@@ -2789,7 +2806,9 @@ UA_Server_addCertificates(UA_Server *server,
  * @param certificatesSize The number of certificates
  * @param isTrusted Indicates whether the certificates are being removed from
  *        the trusted list or the issuer list
- * @return ``UA_STATUSCODE_GOOD`` on success */
+ * @return ``UA_STATUSCODE_GOOD`` on success, ``UA_STATUSCODE_BADNOTSUPPORTED``
+ *         if the certificate group has no TrustList (e.g.
+ *         UA_CertificateGroup_AcceptAll) */
 UA_StatusCode UA_EXPORT
 UA_Server_removeCertificates(UA_Server *server,
                              const UA_NodeId certificateGroupId,

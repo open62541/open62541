@@ -212,8 +212,7 @@ ETH_allocNetworkBuffer(UA_ConnectionManager *cm, uintptr_t connectionId,
                        UA_ByteString *buf, size_t bufSize) {
     /* Get the ETH_FD */
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
-    UA_FD fd = (UA_FD)connectionId;
-    ETH_FD *erfd = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    ETH_FD *erfd = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!erfd)
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
 
@@ -650,8 +649,8 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 
     /* Validate the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "ETH", ethConnectionParams,
-                                        ethParamRestrictions, params);
+        UA_KeyValueMap_validate(params, ethConnectionParams, ethParamRestrictions, false,
+                                el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "ETH");
     if(res != UA_STATUSCODE_GOOD) {
         UA_UNLOCK(&el->elMutex);
         return res;
@@ -769,6 +768,7 @@ ETH_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
         goto cleanup;
 
     /* Register locally */
+    conn->rfd.connectionId = (uintptr_t)conn->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
     pcm->fdsSize++;
 
@@ -820,8 +820,7 @@ ETH_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_LOCK(&el->elMutex);
 
     /* Get the ETH_FD */
-    UA_FD fd = (UA_FD)connectionId;
-    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!rfd) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "ETH\t| Cannot close Ethernet connection %u - not found",
@@ -912,8 +911,7 @@ ETH_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOCK(&el->elMutex);
 
     /* Get the ETH_FD */
-    UA_FD fd = (UA_FD)connectionId;
-    ETH_FD *conn = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    ETH_FD *conn = (ETH_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_UNLOCK(&el->elMutex);
         /* The fixed allocation prefix can be recovered without the vanished
@@ -1035,9 +1033,8 @@ ETH_eventSourceStart(UA_EventSource *es) {
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "ETH",
-                                        ethManagerParams, ETH_MANAGERPARAMS,
-                                        &cm->eventSource.params);
+        UA_KeyValueMap_validate(&cm->eventSource.params, ethManagerParams, ETH_MANAGERPARAMS,
+                                false, el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "ETH");
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
 

@@ -101,11 +101,6 @@ START_TEST(ClientConfig_Copy){
     srcConfig.eventLoop->dateTime_now = UA_DateTime_now_fake;
     srcConfig.eventLoop->dateTime_nowMonotonic = UA_DateTime_now_fake;
     srcConfig.httpAllowUnencrypted = true;
-    srcConfig.httpCaCertificate = UA_BYTESTRING_ALLOC("independent HTTP CA");
-    ck_assert_ptr_nonnull(srcConfig.httpCaCertificate.data);
-    srcConfig.httpClientCertificate = UA_BYTESTRING_ALLOC("HTTP client cert");
-    srcConfig.httpClientPrivateKey = UA_BYTESTRING_ALLOC("HTTP client key");
-    srcConfig.httpClientPrivateKeyPassword = UA_STRING_ALLOC("HTTP key password");
     srcConfig.httpTimeout = 17;
     srcConfig.httpMaxMsgSize = 123456;
     srcConfig.httpMaxDecompressedMsgSize = 654321;
@@ -116,29 +111,9 @@ START_TEST(ClientConfig_Copy){
     UA_StatusCode retval = UA_ClientConfig_copy(&srcConfig, &dstConfig);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert(dstConfig.httpAllowUnencrypted);
-    ck_assert(UA_ByteString_equal(&dstConfig.httpCaCertificate,
-                                  &srcConfig.httpCaCertificate));
-    ck_assert_ptr_ne(dstConfig.httpCaCertificate.data,
-                     srcConfig.httpCaCertificate.data);
-    ck_assert(UA_ByteString_equal(&dstConfig.httpClientCertificate,
-                                  &srcConfig.httpClientCertificate));
-    ck_assert(UA_ByteString_equal(&dstConfig.httpClientPrivateKey,
-                                  &srcConfig.httpClientPrivateKey));
-    ck_assert_ptr_ne(dstConfig.httpClientCertificate.data,
-                     srcConfig.httpClientCertificate.data);
-    ck_assert_ptr_ne(dstConfig.httpClientPrivateKey.data,
-                     srcConfig.httpClientPrivateKey.data);
-    ck_assert(UA_String_equal(&dstConfig.httpClientPrivateKeyPassword,
-                              &srcConfig.httpClientPrivateKeyPassword));
-    ck_assert_ptr_ne(dstConfig.httpClientPrivateKeyPassword.data,
-                     srcConfig.httpClientPrivateKeyPassword.data);
     ck_assert_uint_eq(dstConfig.httpTimeout, 17);
     ck_assert_uint_eq(dstConfig.httpMaxMsgSize, 123456);
     ck_assert_uint_eq(dstConfig.httpMaxDecompressedMsgSize, 654321);
-    UA_ByteString_clear(&srcConfig.httpCaCertificate);
-    UA_ByteString_clear(&srcConfig.httpClientCertificate);
-    UA_ByteString_clear(&srcConfig.httpClientPrivateKey);
-    UA_String_clear(&srcConfig.httpClientPrivateKeyPassword);
 
     UA_Client *dstConfigClient = UA_Client_newWithConfig(&dstConfig);
     ck_assert_ptr_ne(dstConfigClient, NULL);
@@ -569,23 +544,26 @@ START_TEST(Client_reconnectBacksOff) {
     UA_StatusCode retval = UA_Client_connect(holder, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    /* Manually control the server thread */
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
-    UA_Server_getConfig(server)->maxSecureChannels = 1;
-
-    dialAttempts = 0;
-    lastChannelState = UA_SECURECHANNELSTATE_CLOSED;
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *cc = UA_Client_getConfig(client);
     cc->stateCallback = countDials;
     cc->timeout = 60 * 1000; /* No timeout within the test */
     cc->reconnectInterval = 0; /* Means 250ms, not no delay */
-    retval = UA_Client_connectAsync(client, "opc.tcp://localhost:4840");
+    retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    /* Five seconds. With 250ms doubling up to 10s, the dials are at 0, 0 (the
-     * first re-dial), 0.25, 0.75, 1.75 and 3.75 seconds. */
+    /* Drop the established channel; the holder occupies the remaining slot. */
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
+    UA_Server_getConfig(server)->maxSecureChannels = 1;
+    dialAttempts = 0;
+    lastChannelState = UA_SECURECHANNELSTATE_OPEN;
+    retval = UA_Server_closeSecureChannel(server, client->channel.securityToken.channelId,
+                                          UA_SHUTDOWNREASON_CLOSE);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* With 250ms doubling up to 10s, the client re-dials at 0, 0.25, 0.75,
+     * 1.75 and 3.75 seconds. */
     for(size_t i = 0; i < 500; i++) {
         UA_fakeSleep(10);
         UA_Server_run_iterate(server, false);

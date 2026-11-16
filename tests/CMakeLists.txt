@@ -321,10 +321,23 @@ ua_add_test(check_securechannel_unit.c)
 ua_add_test(check_timer.c)
 ua_add_test(check_eventloop.c)
 ua_add_test(check_eventloop_tcp.c)
+if(NOT UA_ARCHITECTURE_LWIP)
+    ua_add_test(check_eventloop_tcp_dns.c)
+endif()
 ua_add_test(check_eventloop_udp.c)
+if(UA_ARCHITECTURE_POSIX)
+    ua_add_test(check_eventloop_udp_dns.c)
+    if(NOT UA_ARCHITECTURE_LWIP)
+        ua_add_test(check_eventloop_tcp_candidates.c)
+    endif()
+endif()
 
 if(UA_ARCHITECTURE_LWIP AND UA_ARCHITECTURE_POSIX)
     ua_add_test(check_eventloop_lwip.c)
+    ua_add_test(check_eventloop_lwip_dns.c)
+    target_link_options(check_eventloop_lwip_dns PRIVATE
+        -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo
+        -Wl,--wrap=lwip_getaddrinfo -Wl,--wrap=lwip_freeaddrinfo)
     set_tests_properties(check_eventloop_lwip PROPERTIES TIMEOUT 120)
 endif()
 
@@ -370,6 +383,9 @@ configure_file(${CMAKE_SOURCE_DIR}/tests/client/client_json/client_key.der
                ${CMAKE_BINARY_DIR}/tests/client_key.der COPYONLY)
 
 if(UA_ENABLE_LWS)
+    if(UA_LWS_USES_OPENSSL AND UA_ENABLE_ENCRYPTION)
+        ua_add_test(check_eventloop_tls.c)
+    endif()
     ua_add_test(check_eventloop_http.c WRAPPER ${Python3_EXECUTABLE}
                 ${PROJECT_SOURCE_DIR}/tools/lws/httpServer.py --run-test)
     target_include_directories(check_eventloop_http PRIVATE
@@ -532,6 +548,12 @@ if(UA_ENABLE_PUBSUB)
     if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
         ua_add_test(pubsub/check_pubsub_connection_ethernet.c)
         ua_add_test(pubsub/check_pubsub_publish_ethernet.c)
+        set_tests_properties(check_pubsub_publish_ethernet PROPERTIES
+                             SKIP_RETURN_CODE 77 TIMEOUT 30)
+        if(UA_ENABLE_UNIT_TESTS_MEMCHECK)
+            # Include Valgrind startup and its final leak check in the deadline.
+            set_tests_properties(check_pubsub_publish_ethernet PROPERTIES TIMEOUT 120)
+        endif()
         #ua_add_test(pubsub/check_pubsub_connection_ethernet_etf.c)
         #ua_add_test(pubsub/check_pubsub_publish_ethernet_etf.c)
         #ua_add_test(pubsub/check_pubsub_connection_xdp.c)
@@ -713,6 +735,7 @@ if(UA_ENABLE_ENCRYPTION_OPENSSL)
                                ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
     ua_add_test(encryption/check_encryption_eccnistp256_aesgcm.c)
     ua_add_test(encryption/check_encryption_eccnistp256_chachapoly.c)
+    ua_add_test(encryption/check_encryption_ecc_aead.c)
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR
