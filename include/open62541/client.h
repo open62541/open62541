@@ -160,12 +160,15 @@ UA_Client_connectSecureChannel(UA_Client *client, const char *endpointUrl);
  * call UA_Client_run_iterate repeatedly until the connection is fully
  * established. You can set a callback to client->config.stateCallback to be
  * notified when the connection status changes. Or use UA_Client_getState to get
- * the state manually. */
+ * the state manually. If the connection is not fully established within the
+ * timeout from the client configuration, it is closed with the connectStatus
+ * UA_STATUSCODE_BADTIMEOUT. A timeout of zero disables this async connect
+ * deadline. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_connectAsync(UA_Client *client, const char *endpointUrl);
 
 /* Connect async to the server with a SecureChannel, but without creating a
- * Session */
+ * Session. The same timeout applies as for UA_Client_connectAsync. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_connectSecureChannelAsync(UA_Client *client, const char *endpointUrl);
 
@@ -468,8 +471,11 @@ UA_Client_addNamespace(UA_Client *client, const UA_String nsUri,
  *   to the UA_DataTypeArray array.
  * - If the dataTypesNodeSize is zero, then the type hierarchy in the server is
  *   browsed to find any unknown DataTypes.
- * - The "cleanup"-flag in the UA_DataTypeArray is set to true, so it is cleaned
- *   up together with the client configuration -- if it is added there. */
+ * - customTypes is set to NULL if the call fails or if no unknown DataTypes
+ *   are found.
+ * - The UA_DataTypeArray has cleanup = true and borrowed = false, so the
+ *   entry and its datatypes are cleaned up with the client configuration
+ *   if the entry is added there. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Client_getRemoteDataTypes(UA_Client *client,
                              size_t dataTypesNodesSize,
@@ -610,7 +616,9 @@ struct UA_ClientConfig {
     /* Response timeout in ms (0 -> no timeout). If the server does not answer a
      * request within this time a StatusCode UA_STATUSCODE_BADTIMEOUT is
      * returned. This timeout can be overridden for individual requests by
-     * setting a non-null "timeoutHint" in the request header. */
+     * setting a non-null "timeoutHint" in the request header. The timeout
+     * also limits connection establishment. At zero, an asynchronous connect
+     * has no deadline and a synchronous connect has no time to wait. */
     UA_UInt32 timeout;
 
     /* Self-description of the client.
@@ -637,10 +645,36 @@ struct UA_ClientConfig {
     UA_LocaleId *sessionLocaleIds; /* Preferred locales of the client */
     size_t sessionLocaleIdsSize;
 
-    /* Basic connection behavior */
+    /* Basic connection behavior
+     *
+     * While the connectStatus is Good, the client re-dials a lost connection on
+     * its own. Any other status is final: the connection is closed and nothing
+     * is retried until UA_Client_connect* or a synchronous service call
+     * connects again. The status becomes final when the handshake, discovery
+     * or Session setup fails, the transport connection is refused or the peer
+     * closes it before the initial SecureChannel opens,
+     * a synchronous connect times out (BadTimeout), or the connection is lost
+     * with noReconnect set.
+     *
+     * The first re-dial starts right away. If it fails, the next one waits
+     * reconnectInterval, then twice as long, up to reconnectIntervalMax. If the
+     * re-dial after the longest wait fails too, the client gives up with
+     * BadConnectionRejected or BadConnectionClosed. With the defaults, this
+     * takes about 26 seconds. Synchronous calls don't wait for a pending
+     * re-dial, they connect right away.
+     *
+     * UA_Client_connect* re-activates the previous Session if the server still
+     * has it. Call UA_Client_disconnect first to get a new Session. Until the
+     * Session is activated, asynchronous requests that need a Session fail
+     * with BadSessionNotActivated. */
     UA_Boolean noSession;    /* Only open a SecureChannel, but no Session */
     UA_Boolean noReconnect;  /* Don't reconnect SecureChannel when the connection
                               * is lost without explicitly closing. */
+    UA_UInt32 reconnectInterval;    /* Wait in ms after the first failed
+                                     * re-dial, doubled for every further one
+                                     * (default: 250) */
+    UA_UInt32 reconnectIntervalMax; /* Longest wait between re-dials in ms
+                                     * (default: 10000) */
     UA_Boolean noNewSession; /* Don't automatically create a new Session when
                               * the initial one is lost. Instead abort the
                               * connection when the Session is lost. */
@@ -654,17 +688,10 @@ struct UA_ClientConfig {
                                           * 0 -> background task disabled */
     UA_Boolean tcpReuseAddr; /* Specific to OPC UA with TCP transport. */
 #ifdef UA_ENABLE_LWS
-    UA_ByteString webSocketCaCertificate; /* DER or PEM encoded CA certificate
-                                           * for WebSocket TLS. The system trust
-                                           * store is used when empty. */
     UA_UInt32 webSocketMaxQueueSize; /* Max bytes queued for a slow WebSocket
                                       * peer (default: 16 * sendBufferSize) */
 #endif
     UA_Boolean httpAllowUnencrypted; /* Allow the non-standard opc.http scheme */
-    UA_ByteString httpCaCertificate; /* DER or PEM CA; empty uses system trust */
-    UA_ByteString httpClientCertificate; /* DER or PEM TLS client certificate */
-    UA_ByteString httpClientPrivateKey;  /* DER or PEM TLS client private key */
-    UA_String httpClientPrivateKeyPassword; /* Password for encrypted TLS key */
     UA_UInt16 httpTimeout;           /* HTTP binding/request timeout in seconds */
     UA_UInt32 httpMaxMsgSize;        /* Maximum encoded HTTP message size */
     UA_UInt32 httpMaxDecompressedMsgSize; /* Maximum expanded HTTP response */

@@ -12,10 +12,38 @@
 
 #include "open62541/plugin/eventloop.h"
 
-#if defined(UA_ARCHITECTURE_POSIX)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_LWIP_MANAGED_EXTERNALLY)
 #include <netif/tapif.h>
 #include <pthread.h>
 #endif
+
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        UA_getnameinfo(address, (socklen_t)addressLength, host, sizeof(host),
+                       port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        const char *description = strerror(error);
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
 
 /* Defaults for the first initialization of the POSIX TAP interface. */
 #define LWIP_PORT_INIT_IPADDR(addr)   IP4_ADDR(&addr, 192, 168, 0, 200);
@@ -56,7 +84,7 @@ UA_EventLoopLWIP_addTimer(UA_EventLoop *public_el,
                                     UA_Callback cb,
                                     void *application, void *data,
                                     UA_Double interval_ms,
-                                    UA_DateTime *baseTime,
+                                    const UA_DateTime *baseTime,
                                     UA_TimerPolicy timerPolicy,
                                     UA_UInt64 *callbackId) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
@@ -69,7 +97,7 @@ static UA_StatusCode
 UA_EventLoopLWIP_modifyTimer(UA_EventLoop *public_el,
                               UA_UInt64 callbackId,
                               UA_Double interval_ms,
-                              UA_DateTime *baseTime,
+                              const UA_DateTime *baseTime,
                               UA_TimerPolicy timerPolicy) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)public_el;
     return UA_Timer_modify(&el->timer, callbackId, interval_ms,
@@ -573,7 +601,7 @@ UA_EventLoopLWIP_free(UA_EventLoop *public_el) {
     return UA_STATUSCODE_GOOD;
 }
 
-#if defined(UA_ARCHITECTURE_POSIX)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_LWIP_MANAGED_EXTERNALLY)
 
 /* The Unix TAP worker and lwIP stack run for the lifetime of the process.
  * They retain the interface pointer, so its storage must outlive every loop. */
@@ -705,7 +733,7 @@ UA_EventLoop_new_LWIP(const UA_Logger *logger, UA_EventLoopConfiguration *config
     UA_LOCK_INIT(&el->elMutex);
     UA_Timer_init(&el->timer);
 
-#if defined(UA_ARCHITECTURE_POSIX)
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_LWIP_MANAGED_EXTERNALLY)
     el->netifInit = defaultNetifInit;
     el->netifPoll = defaultNetifPoll;
     el->netifShutdown = defaultNetifShutdown;
@@ -810,7 +838,7 @@ UA_EventLoopLWIP_allocateStaticBuffers(UA_LWIPConnectionManager *pcm) {
 /******************/
 
 enum ZIP_CMP
-cmpFD(const UA_FD *a, const UA_FD *b) {
+cmpConnectionId(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;

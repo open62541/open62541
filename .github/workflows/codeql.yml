@@ -35,7 +35,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y -qq python3-sphinx check
-          sudo apt-get install -y -qq tcc clang-14 clang-tools-14 valgrind
           sudo apt-get install -y -qq openssl libpcap-dev
 
       - name: Initialize CodeQL
@@ -46,7 +45,7 @@ jobs:
       - name: Debug Build
         run: source tools/ci/linux/ci.sh && unit_tests
         env:
-          ETHERNET_INTERFACE: eth0
+          ETHERNET_INTERFACE: lo
       
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

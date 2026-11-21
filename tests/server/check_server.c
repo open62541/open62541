@@ -17,7 +17,7 @@
 #include "server/ua_server_internal.h"
 #include "server/ua_services.h"
 #include "test_helpers.h"
-#include "ua_types_encoding_binary.h"
+#include "testing_clock.h"
 #include "testing_networklayers.h"
 
 #include <stdio.h>
@@ -152,6 +152,43 @@ START_TEST(checkGetNamespaceById) {
     ck_assert_uint_eq(found, UA_STATUSCODE_GOOD);
     UA_String_clear(&searchResultNamespace);
 } END_TEST
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+static void
+checkShutdownCountdown(UA_NodeId secondsNode, UA_UInt32 expected) {
+    UA_Variant value;
+    UA_StatusCode ret = UA_Server_readValue(server, secondsNode, &value);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_UINT32]));
+    UA_UInt32 seconds = *(UA_UInt32*)value.data;
+    UA_Variant_clear(&value);
+
+    UA_NodeId statusNode = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS);
+    ret = UA_Server_readValue(server, statusNode, &value);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_SERVERSTATUSDATATYPE]));
+    UA_ServerStatusDataType *status = (UA_ServerStatusDataType*)value.data;
+    ck_assert_int_eq(status->state, UA_SERVERSTATE_SHUTDOWN);
+    ck_assert_uint_eq(status->secondsTillShutdown, expected);
+    ck_assert_uint_eq(seconds, expected);
+    UA_Variant_clear(&value);
+}
+
+START_TEST(shutdownCountdown) {
+    UA_NodeId secondsNode = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    UA_UInt32 seconds = 2;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &seconds, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, secondsNode, value), UA_STATUSCODE_GOOD);
+
+    UA_fakeSleep(1000);
+    checkShutdownCountdown(secondsNode, 1);
+    UA_fakeSleep(1000);
+    checkShutdownCountdown(secondsNode, 0);
+    UA_fakeSleep(2000);
+    checkShutdownCountdown(secondsNode, 0);
+} END_TEST
+#endif
 
 static void timedCallbackHandler(UA_Server *s, void *data) {
     *((UA_Boolean*)data) = false;  // stop the server via a timedCallback
@@ -1101,6 +1138,55 @@ START_TEST(checkServerAddDataTypeNode) {
     ck_assert_int_eq(nc, UA_NODECLASS_DATATYPE);
 } END_TEST
 
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+/* Structure types in config->customDataTypes without a DataTypeNode get one
+ * added during UA_Server_newWithConfig. Its BrowseName must be the full
+ * typeName, independent of the name length. */
+static UA_DataTypeMember customStructMember = {
+    .memberName = "value",
+    .memberType = &UA_TYPES[UA_TYPES_INT32]
+};
+
+static void
+checkCustomDataTypeBrowseName(const char *typeName) {
+    UA_DataType type = {
+        .typeName    = typeName,
+        .typeId      = {1, UA_NODEIDTYPE_NUMERIC, {4242}},
+        .memSize     = sizeof(UA_Int32),
+        .typeKind    = UA_DATATYPEKIND_STRUCTURE,
+        .pointerFree = true,
+        .membersSize = 1,
+        .members     = &customStructMember
+    };
+    UA_DataTypeArray customTypes = {NULL, 1, &type, false, false};
+
+    UA_ServerConfig sc;
+    memset(&sc, 0, sizeof(UA_ServerConfig));
+    UA_ServerConfig_setMinimal(&sc, 4840, NULL);
+    sc.customDataTypes = &customTypes;
+    UA_Server *s = UA_Server_newWithConfig(&sc);
+    ck_assert_ptr_ne(s, NULL);
+
+    UA_QualifiedName browseName;
+    UA_StatusCode res = UA_Server_readBrowseName(s, type.typeId, &browseName);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(browseName.namespaceIndex, 1);
+    ck_assert_uint_eq(browseName.name.length, strlen(typeName));
+    ck_assert(memcmp(browseName.name.data, typeName, strlen(typeName)) == 0);
+    UA_QualifiedName_clear(&browseName);
+
+    UA_Server_delete(s);
+}
+
+START_TEST(checkCustomDataTypeBrowseNameLong) {
+    checkCustomDataTypeBrowseName("CustomStructureWithLongName");
+} END_TEST
+
+START_TEST(checkCustomDataTypeBrowseNameShort) {
+    checkCustomDataTypeBrowseName("Pt");
+} END_TEST
+#endif
+
 START_TEST(checkServerAddReferenceTypeNode) {
     UA_ReferenceTypeAttributes rtAttr = UA_ReferenceTypeAttributes_default;
     rtAttr.displayName = UA_LOCALIZEDTEXT("en-US", "TestRefType");
@@ -1421,6 +1507,9 @@ int main(void) {
     tcase_add_loop_test(tc_call, checkShutdownTcp, 0, 6);
     tcase_add_loop_test(tc_call, checkShutdownDelayedDriver, 0, 6);
     tcase_add_loop_test(tc_call, checkShutdownAsyncToSync, 0, 2);
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+    tcase_add_test(tc_call, shutdownCountdown);
+#endif
     tcase_add_test(tc_call, helloEndpointUrlLimit);
     tcase_add_test(tc_call, helloTrailingData);
     tcase_add_test(tc_call, checkNoneEndpointUserTokens);
@@ -1470,6 +1559,13 @@ int main(void) {
     tcase_add_test(tc_ext, checkServerAddObjectTypeNode);
     tcase_add_test(tc_ext, checkServerConfig_returnsLivePointer);
     suite_add_tcase(s, tc_ext);
+
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    TCase *tc_customtypes = tcase_create("server - custom datatypes");
+    tcase_add_test(tc_customtypes, checkCustomDataTypeBrowseNameLong);
+    tcase_add_test(tc_customtypes, checkCustomDataTypeBrowseNameShort);
+    suite_add_tcase(s, tc_customtypes);
+#endif
 
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);

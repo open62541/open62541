@@ -302,7 +302,7 @@ getHostAndPortFromParams(const UA_KeyValueMap *params, char *hostname,
     return 1;
 }
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
 static int
 getConnectionInfoFromParams(const UA_KeyValueMap *params,
                             char *hostname, char *portStr,
@@ -395,6 +395,11 @@ setTimeToLive(UA_SOCKET sockfd, UA_UInt32 messageTTL,
 static UA_StatusCode
 setSocketPriority(UA_SOCKET sockfd, UA_UInt32 socketPriority,
                   const UA_Logger *logger) {
+#ifndef SO_PRIORITY
+    (void)sockfd;
+    (void)logger;
+    return socketPriority == 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTSUPPORTED;
+#else
     int prio = (int)socketPriority;
     if(UA_setsockopt(sockfd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(int)) < 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
@@ -405,6 +410,7 @@ setSocketPriority(UA_SOCKET sockfd, UA_UInt32 socketPriority,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
     return UA_STATUSCODE_GOOD;
+#endif
 }
 #endif
 
@@ -817,6 +823,7 @@ UDP_registerListenSocket(UA_LWIPConnectionManager *pcm, UA_UInt16 port,
     }
 
     /* Register internally in the EventSource */
+    newudpfd->rfd.connectionId = (uintptr_t)newudpfd->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newudpfd->rfd);
     pcm->fdsSize++;
 
@@ -838,7 +845,7 @@ UDP_registerListenSockets(UA_LWIPConnectionManager *pcm, const char *hostname,
                           UA_Boolean validate) {
     UA_LOCK_ASSERT(&((UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop)->elMutex);
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     /* Get all the interface and IPv4/6 combinations for the configured hostname */
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
@@ -940,10 +947,9 @@ static UA_StatusCode
 UDP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP *)cm->eventSource.eventLoop;
-    UA_FD fd = (UA_FD)connectionId;
 
     UA_LOCK(&el->elMutex);
-    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!rfd) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Cannot close UDP connection %u - not found",
@@ -966,8 +972,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOCK(&el->elMutex);
 
     /* Look up the registered UDP socket */
-    UA_FD fd = (UA_FD)connectionId;
-    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_UNLOCK(&el->elMutex);
         UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
@@ -1038,7 +1043,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 static UA_StatusCode
 registerSocketAndDestinationForSend(const UA_KeyValueMap *params,
                                     const char *hostname, struct addrinfo *info,
-                                    int error, UDP_FD *ufd, UA_FD *sock,
+                                    UDP_FD *ufd, UA_FD *sock,
                                     const UA_Logger *logger) {
     UA_FD newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
     *sock = newSock;
@@ -1083,7 +1088,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     char portStr[UA_MAXPORTSTR_LENGTH];
     struct addrinfo *info = NULL;
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     int error = getConnectionInfoFromParams(params, hostname,
                                             portStr, &info, el->eventLoop.logger);
     if(error < 0 || info == NULL) {
@@ -1107,12 +1112,10 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
              "UDP\t| Open a connection to \"%s\" on port %s", hostname, portStr);
 
-    info = (struct addrinfo*)UA_calloc(1, sizeof(struct addrinfo));
-#if UA_IPV6
-    info->ai_family = AF_UNSPEC; /* Allow IPv4 and IPv6 */
-#else
-    info->ai_family = AF_INET;   /* IPv4 only */
-#endif
+    /* Literal IPv4 needs no resolver allocation. Keep its description local. */
+    struct addrinfo literal = {0};
+    info = &literal;
+    info->ai_family = AF_INET;
     info->ai_socktype = SOCK_DGRAM;
     info->ai_protocol = IPPROTO_UDP;
 
@@ -1140,19 +1143,26 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Error allocating memory for the socket, closing");
+#if UA_HAS_GETADDRINFO
+        UA_freeaddrinfo(info);
+#endif
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
     /* Create a socket and register the destination address from the provided parameters */
     UA_FD newSock = UA_INVALID_FD;
-    UA_StatusCode res =
-        registerSocketAndDestinationForSend(params, hostname, info,
-                                            error, conn, &newSock,
-                                            el->eventLoop.logger);
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+    UA_StatusCode res = UA_STATUSCODE_BADCONNECTIONREJECTED;
+    /* Only local setup failures select another destination. Sending a datagram
+     * never retries on another address because delivery cannot be inferred. */
+    for(struct addrinfo *ai = info; ai; ai = ai->ai_next) {
+        res = registerSocketAndDestinationForSend(params, hostname, ai,
+                                                  conn, &newSock,
+                                                  el->eventLoop.logger);
+        if(res == UA_STATUSCODE_GOOD)
+            break;
+    }
+#if UA_HAS_GETADDRINFO
     UA_freeaddrinfo(info);
-#else
-    UA_free(info);
 #endif
     if(validate && res == UA_STATUSCODE_GOOD) {
         UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
@@ -1186,6 +1196,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     }
 
     /* Register internally in the EventSource */
+    conn->rfd.connectionId = (uintptr_t)conn->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
     pcm->fdsSize++;
 
@@ -1274,9 +1285,8 @@ UDP_openConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "UDP",
-                                        &UDPConfigParameters[1],
-                                        UDP_PARAMETERSSIZE-1, params);
+        UA_KeyValueMap_validate(params, &UDPConfigParameters[1], UDP_PARAMETERSSIZE-1, false,
+                                el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "UDP");
     if(res != UA_STATUSCODE_GOOD) {
         UA_UNLOCK(&el->elMutex);
         return res;
@@ -1328,9 +1338,8 @@ UDP_eventSourceStart(UA_EventSource *es) {
 
     /* Check the parameters */
     UA_StatusCode res =
-        UA_KeyValueRestriction_validate(el->eventLoop.logger, "UDP",
-                                        udpManagerParams, UDP_MANAGERPARAMS,
-                                        &cm->eventSource.params);
+        UA_KeyValueMap_validate(&cm->eventSource.params, udpManagerParams, UDP_MANAGERPARAMS,
+                                false, el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "UDP");
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
 

@@ -46,7 +46,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=${{ runner.temp }}/mbedtls \
             -DENABLE_PROGRAMS=OFF \
             -DENABLE_TESTING=OFF
-          cmake --build mbedtls-build --parallel
+          cmake --build mbedtls-build --parallel "$(nproc)"
           cmake --install mbedtls-build
       - name: Build and test open62541
         run: |
@@ -63,7 +63,7 @@ jobs:
             -DUA_ENABLE_PUBSUB=ON \
             -DUA_FORCE_WERROR=ON \
             -DUA_NAMESPACE_ZERO=FULL
-          cmake --build build-mbedtls --parallel
+          cmake --build build-mbedtls --parallel "$(nproc)"
           ctest --test-dir build-mbedtls --output-on-failure \
             -R "(encrypt|decrypt|cert|crypto|ecc|auth|json_config|http)"
       - name: Check mbedTLS 4 ownership with Valgrind
@@ -138,7 +138,7 @@ jobs:
           - name: "Encryption (LibreSSL) Build & Unit Tests (gcc)"
             cmd_deps: |
               sudo apt-get install -y -qq curl
-              curl https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.1.0.tar.gz --output libressl.tar.gz
+              curl https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.1.0.tar.gz --output libressl.tar.gz
               tar -xvz -f libressl.tar.gz
               cd libressl-4.1.0
               ./configure
@@ -147,7 +147,10 @@ jobs:
 
           - name: "Encryption (OpenSSL 4) Build & Unit Tests (gcc)"
             cmd_deps: |
-              curl -L https://github.com/openssl/openssl/releases/download/openssl-4.0.2/openssl-4.0.2.tar.gz --output openssl.tar.gz
+              curl --fail --location --retry 3 --retry-delay 2 \
+                --connect-timeout 30 --max-time 120 \
+                https://github.com/openssl/openssl/releases/download/openssl-4.0.2/openssl-4.0.2.tar.gz \
+                --output openssl.tar.gz
               tar -xz -f openssl.tar.gz
               cd openssl-4.0.2
               ./Configure --prefix=/usr/local --libdir=lib no-docs no-tests
@@ -232,7 +235,7 @@ jobs:
           - os: ubuntu-24.04
             build:
               name: "HTTP server lifecycle with libwebsockets (ThreadSanitizer)"
-              cmd_deps: sudo apt-get install -y -qq build-essential cmake curl gcc iproute2 libpcap-dev libssl-dev libwebsockets-dev zlib1g-dev
+              cmd_deps: sudo apt-get install -y -qq build-essential cmake curl gcc iproute2 libpcap-dev libssl-dev libwebsockets-dev zlib1g-dev && sudo sysctl -w vm.mmap_rnd_bits=28
               cmd_action: unit_tests_libwebsockets_tsan
 
           - os: ubuntu-24.04
@@ -275,7 +278,14 @@ jobs:
                 cmake ..
                 make -j$(nproc)
                 sudo make install
-  
+
+                # Also exercise lwIP's own resolver, rather than only the host
+                # getaddrinfo fallback. Keep separate installed headers/libs.
+                sed -i 's/#define LWIP_DNS 0/#define LWIP_DNS 1\n#define LWIP_SOCKET_HAVE_SA_LEN 0/' ${HOME}/lwip/contrib/ports/unix/posixlib/lwipopts.h
+                cmake -S .. -B ../build-dns -DCMAKE_INSTALL_PREFIX=/opt/lwip-dns
+                cmake --build ../build-dns -j$(nproc)
+                sudo cmake --install ../build-dns
+
                 cd ${HOME}
   
                 sudo ip tuntap add dev tap0 mode tap
@@ -285,7 +295,7 @@ jobs:
   
                 export PRECONFIGURED_TAPIF=tap0
                 echo 'export PRECONFIGURED_TAPIF=tap0' >> ~/.bashrc
-              cmd_action: unit_tests_lwip_sanitizer && unit_tests_lwip
+              cmd_action: unit_tests_lwip_dns && unit_tests_lwip_sanitizer && unit_tests_lwip
 
           # mDNSD unit tests for a specific Ubuntu version
           - os: ubuntu-24.04

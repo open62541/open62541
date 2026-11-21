@@ -175,6 +175,7 @@ static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->tcpEnabled = false; /* Service calls use the local session. */
     config->subscriptionNotificationCallback = subscriptionNotificationCallback;
     config->globalNotificationCallback = monitoredItemNotificationCallback;
     UA_Server_run_startup(server);
@@ -1213,6 +1214,59 @@ START_TEST(Server_transferSubscriptionDiagnostics) {
 END_TEST
 
 #ifdef UA_ENABLE_DIAGNOSTICS
+static UA_NodeId deniedTarget;
+static UA_StatusCode (*removeNode)(UA_Nodestore *, const UA_NodeId *);
+
+static UA_Boolean
+denyDiagnosticsReference(UA_Server *s, UA_AccessControl *ac,
+                         const UA_NodeId *sessionId, void *sessionContext,
+                         const UA_AddReferencesItem *item) {
+    UA_NodeId arrayId = UA_NS0ID(SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY);
+    if(!UA_NodeId_equal(&item->sourceNodeId, &arrayId))
+        return true;
+    ck_assert_uint_eq(UA_NodeId_copy(&item->targetNodeId.nodeId, &deniedTarget),
+                      UA_STATUSCODE_GOOD);
+    return false;
+}
+
+static UA_StatusCode
+failDiagnosticsRemoval(UA_Nodestore *ns, const UA_NodeId *id) {
+    if(UA_NodeId_equal(id, &deniedTarget))
+        return UA_STATUSCODE_BADINTERNALERROR;
+    return removeNode(ns, id);
+}
+
+START_TEST(Server_rollBackSubscriptionDiagnostics) {
+    lockServer(server);
+    createSessionObject(server, session);
+    unlockServer(server);
+    UA_Nodestore *ns = server->config.nodestore;
+    removeNode = ns->removeNode;
+    if(_i)
+        ns->removeNode = failDiagnosticsRemoval;
+    server->config.accessControl.allowAddReference = denyDiagnosticsReference;
+    createSubscription();
+    ns->removeNode = removeNode;
+
+    ck_assert(!UA_NodeId_isNull(&deniedTarget));
+    UA_Subscription *sub = TAILQ_FIRST(&session->subscriptions);
+    ck_assert_ptr_nonnull(sub);
+    UA_NodeClass nc;
+    if(_i) {
+        ck_assert(UA_NodeId_equal(&sub->ns0Id, &deniedTarget));
+        ck_assert_uint_eq(UA_Server_readNodeClass(server, deniedTarget, &nc),
+                          UA_STATUSCODE_GOOD);
+        lockServer(server);
+        UA_Subscription_delete(server, sub, true);
+        unlockServer(server);
+    } else {
+        ck_assert(UA_NodeId_isNull(&sub->ns0Id));
+    }
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, deniedTarget, &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    UA_NodeId_clear(&deniedTarget);
+} END_TEST
+
 static UA_StatusCode
 setBrowseName(UA_Server *server, UA_Session *adminSession,
               UA_Node *node, void *data) {
@@ -2946,6 +3000,7 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_server, Server_invalidPublishingInterval);
     tcase_add_test(tc_server, Server_transferSubscriptionDiagnostics);
 #ifdef UA_ENABLE_DIAGNOSTICS
+    tcase_add_loop_test(tc_server, Server_rollBackSubscriptionDiagnostics, 0, 2);
     tcase_add_test(tc_server,
                    Server_diagnosticsRejectLongBrowseNames);
 #endif
