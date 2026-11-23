@@ -45,6 +45,14 @@ typedef struct {
     UA_UserTokenType  userTokenType; /* Type of the activated user identity */
     UA_String         clientUserId;  /* Identifies the activated user. Empty for
                                       * anonymous and issued tokens. */
+
+    /* Security of the SecureChannel that created the Session. ActivateSession
+     * compares it when the Session is moved to a different SecureChannel. The
+     * certificate thumbprint is zeroed out for SecurityPolicy#None. */
+    const UA_SecurityPolicy *channelSp;
+    UA_MessageSecurityMode channelSecurityMode;
+    UA_Byte           channelCertificateThumbprint[20];
+
     UA_UInt32         maxRequestMessageSize;
     UA_UInt32         maxResponseMessageSize;
     UA_Double         timeout; /* in ms */
