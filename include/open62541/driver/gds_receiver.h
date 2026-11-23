@@ -73,8 +73,9 @@ UA_GDSReceiver_new(void);
  * null receiver, an empty certificate or a certificateTypeId that no endpoint
  * uses and BadInvalidState if the receiver is not attached and started.
  * Returns BadNotSupported if the privateKey does not decode, is encrypted or
- * its components do not form a key pair, and BadCertificateInvalid if a valid
- * privateKey does not match the certificate. This function is thread-safe. */
+ * its components do not form a key pair, and BadCertificateInvalid if the key
+ * of the certificate does not fit the certificateTypeId or a valid privateKey
+ * does not match the certificate. This function is thread-safe. */
 UA_EXPORT UA_StatusCode
 UA_GDSReceiver_updateCertificate(UA_GDSReceiver *receiver,
                                 const UA_NodeId certificateGroupId,

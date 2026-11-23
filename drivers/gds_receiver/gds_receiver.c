@@ -503,6 +503,25 @@ verifyIssuedCertificate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
     return res;
 }
 
+/* The certificate must decode and its key must fit the certificate type (Part
+ * 12, 7.8.4). Otherwise every handshake of the SecurityPolicies with that type
+ * fails after the update. If the crypto backend cannot check the type, the
+ * certificate is only decoded. */
+static UA_StatusCode
+checkCertificateType(const UA_NodeId *certificateTypeId,
+                     UA_ByteString *certificate) {
+    UA_StatusCode res =
+        UA_CertificateUtils_checkCertificateType(certificate, certificateTypeId);
+    if(res == UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD;
+    if(res != UA_STATUSCODE_BADNOTSUPPORTED)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    size_t keySize = 0;
+    if(UA_CertificateUtils_getKeySize(certificate, &keySize) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_GDSPendingCsr *
 findPendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId) {
     UA_GDSPendingCsr *pc;
@@ -724,12 +743,12 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
     if(leafCertificate.length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* A certificate that does not parse is invalid. Reject it before the state
-     * of the transaction is checked. */
-    size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
-       UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A certificate that does not parse or whose key does not fit the
+     * certificate type is invalid. Reject it before the state of the
+     * transaction is checked. */
+    UA_StatusCode retval = checkCertificateType(certificateTypeId, &leafCertificate);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* The PrivateKey must be in a supported format */
     const UA_Boolean hasPrivateKey = (privateKey && privateKey->length > 0);
@@ -762,8 +781,8 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
                            certificateGroupId))
             certGroup = &transaction->certGroups[i];
     }
-    UA_StatusCode retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                   "UpdateCertificate");
+    retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
+                                     "UpdateCertificate");
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     retval = checkCertificateKey(ctx, sc, certificateTypeId, &leafCertificate,
@@ -1319,17 +1338,17 @@ updateCertificateLocked(UA_GDSReceiver *receiver,
     if(leafCertificate.length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* A certificate that does not parse is invalid */
-    size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
-       UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A certificate that does not parse or whose key does not fit the
+     * certificate type is invalid */
+    UA_StatusCode res = checkCertificateType(&certificateTypeId, &leafCertificate);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     UA_CertificateGroup *certGroup = getCertGroup(server, &certGroupId);
     if(!certGroup)
         return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                "UpdateCertificate");
+    res = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
+                                  "UpdateCertificate");
     if(res != UA_STATUSCODE_GOOD)
         return res;
     res = checkCertificateKey(ctx, sc, &certificateTypeId, &leafCertificate,
