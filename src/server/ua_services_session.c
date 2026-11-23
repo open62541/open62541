@@ -356,6 +356,14 @@ Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
         return;
     }
 
+    /* Retain the security of the SecureChannel for ActivateSession on a
+     * different SecureChannel */
+    newSession->channelSp = channel->securityPolicy;
+    newSession->channelSecurityMode = channel->securityMode;
+    memcpy(newSession->channelCertificateThumbprint,
+           channel->remoteCertificateThumbprint,
+           sizeof(newSession->channelCertificateThumbprint));
+
     /* If the session name is empty, use the generated SessionId */
     response->responseHeader.serviceResult |=
         UA_String_copy(&request->sessionName, &newSession->sessionName);
@@ -753,13 +761,30 @@ getClientUserId(UA_Server *server, const UA_ExtensionObject *userIdentityToken,
     return UA_STATUSCODE_GOOD;
 }
 
-/* TODO: Check all of the following: The Server shall verify that the
- * Certificate the Client used to create the new SecureChannel is the same as
- * the Certificate used to create the original SecureChannel. In addition, the
- * Server shall verify that the Client supplied a UserIdentityToken that is
- * identical to the token currently associated with the Session. Once the Server
- * accepts the new SecureChannel it shall reject requests sent via the old
- * SecureChannel. */
+/* Part 4, 5.7.3.1: When a Session is moved to a different SecureChannel, the
+ * Certificate, SecurityPolicy and SecurityMode have to be the same as for the
+ * original SecureChannel. */
+static UA_StatusCode
+checkNewSecureChannel(const UA_Session *session, const UA_SecureChannel *channel) {
+    if(channel->securityPolicy != session->channelSp ||
+       channel->securityMode != session->channelSecurityMode)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    if(memcmp(session->channelCertificateThumbprint,
+              channel->remoteCertificateThumbprint,
+              sizeof(session->channelCertificateThumbprint)) != 0)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Part 4, 5.7.3.1: The Server shall verify that the Client supplied a
+ * UserIdentityToken that is identical to the token currently associated with
+ * the Session. The type and the user (name or certificate) of the token are
+ * compared. The password of a UserName token is not kept in the Session. The
+ * AccessControl plugin verifies the token each time the Session is activated.
+ *
+ * Once the Server accepts the new SecureChannel it rejects requests sent via
+ * the old SecureChannel. The Session is only found in the list of Sessions of
+ * the SecureChannel it is attached to. */
 
 void
 Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
@@ -793,6 +818,18 @@ Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
                                "on the SecureChannel that created it");
         resp->responseHeader.serviceResult = UA_STATUSCODE_BADSESSIONIDINVALID;
         goto rejected;
+    }
+
+    /* Is the Session moved to a SecureChannel with different security? */
+    if(session->header.channel != channel) {
+        resp->responseHeader.serviceResult = checkNewSecureChannel(session, channel);
+        if(resp->responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING_CHANNEL(server->config.logging, channel,
+                                   "ActivateSession: The Session was created on a "
+                                   "SecureChannel with a different Certificate, "
+                                   "SecurityPolicy or SecurityMode");
+            goto securityRejected;
+        }
     }
 
     /* Has the session timed out? */
