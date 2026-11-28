@@ -101,7 +101,6 @@ static void setup(void) {
         exit(1);
     }
 
-    THREAD_CREATE(server_thread, serverloop);
     /* Define the attribute of the uint32 variable node */
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     UA_UInt32 myUint32 = 40;
@@ -130,6 +129,7 @@ static void setup(void) {
         exit(1);
     }
 
+    THREAD_CREATE(server_thread, serverloop);
     client = UA_Client_newForUnitTest();
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     if (retval != UA_STATUSCODE_GOOD) {
@@ -970,42 +970,59 @@ START_TEST(Server_HistorizingReadIndexRange) {
 }
 END_TEST
 
+static UA_StatusCode
+pollHistory(UA_HistorizingNodeIdSettings setting) {
+    UA_StatusCode retval =
+        gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+    retval = gathering->startPoll(server, gathering->context, &outNodeId);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    dv.hasValue = true;
+    dv.hasSourceTimestamp = true;
+    for(UA_UInt32 k = 0; k < 10; ++k) {
+        UA_fakeSleep(setting.pollingInterval);
+        UA_Server_run_iterate(server, false);
+        if(k == 5) {
+            retval = gathering->stopPoll(server, gathering->context, &outNodeId);
+            if(retval != UA_STATUSCODE_GOOD)
+                return retval;
+        }
+        dv.sourceTimestamp = el->dateTime_now(el);
+        UA_Variant_setScalar(&dv.value, &k, &UA_TYPES[UA_TYPES_UINT32]);
+        retval = UA_Server_writeDataValue(server, outNodeId, dv);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 START_TEST(Server_HistorizingStrategyPoll) {
     UA_EventLoop *el = UA_Client_getConfig(client)->eventLoop;
     UA_DateTime start = el->dateTime_now(el);
 
-    // init to a defined value
     UA_StatusCode retval = setUInt32(client, outNodeId, 43);
-    ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    // set a data backend
     UA_HistorizingNodeIdSettings setting;
     setting.historizingBackend = UA_HistoryDataBackend_Memory(3, 100);
     setting.maxHistoryDataResponseSize = 100;
     setting.pollingInterval = 100;
     setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_POLL;
-    retval = gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
-    ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 
-    // fill the data
-    retval = gathering->startPoll(server, gathering->context, &outNodeId);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-
-    for(size_t k = 0; k < 10; ++k) {
-        UA_atomic_store(&running, false);
-        THREAD_JOIN(server_thread);
-        UA_fakeSleep(setting.pollingInterval);
-        UA_Server_run_iterate(server, false);
-        UA_atomic_store(&running, true);
-        THREAD_CREATE(server_thread, serverloop);
-        if(k == 5) {
-            gathering->stopPoll(server, gathering->context, &outNodeId);
-        }
-        setUInt32(client, outNodeId, (unsigned int)k);
-    }
-
-    ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
+    /* Drive the sampling timer and the writes on the same thread. */
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
+    retval = pollHistory(setting);
     UA_DateTime end = el->dateTime_now(el);
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     // request
     UA_HistoryReadResponse response;
@@ -1023,20 +1040,16 @@ START_TEST(Server_HistorizingStrategyPoll) {
                          &UA_TYPES[UA_TYPES_HISTORYDATA]);
         UA_HistoryData *data = (UA_HistoryData *)
             response.results[i].historyData.content.decoded.data;
-        ck_assert(data->dataValuesSize > 1);
+        /* The initial 43 and the five writes sampled before stopPoll. */
+        ck_assert_uint_eq(data->dataValuesSize, 6);
         for(size_t j = 0; j < data->dataValuesSize; ++j) {
             ck_assert_uint_eq(data->dataValues[j].hasSourceTimestamp, true);
             ck_assert(data->dataValues[j].sourceTimestamp >= start);
             ck_assert(data->dataValues[j].sourceTimestamp < end);
             ck_assert_uint_eq(data->dataValues[j].hasValue, true);
             ck_assert(data->dataValues[j].value.type == &UA_TYPES[UA_TYPES_UINT32]);
-            UA_UInt32 * value = (UA_UInt32 *)data->dataValues[j].value.data;
-            // first need to be 43
-            if(j == 0) {
-                ck_assert_uint_eq(*value, 43);
-            } else {
-                ck_assert(*value < 5);
-            }
+            UA_UInt32 value = *(UA_UInt32*)data->dataValues[j].value.data;
+            ck_assert_uint_eq(value, j == 0 ? 43 : j - 1);
         }
     }
     UA_HistoryReadResponse_clear(&response);
