@@ -152,7 +152,7 @@ static void normalize(Fp* fp) {
     fp->exp -= shift;
 }
 
-static void get_normalized_boundaries(Fp* fp, Fp* lower, Fp* upper) {
+static void get_normalized_boundaries(Fp* fp, Fp* lower, Fp* upper, bool closer_lower) {
     upper->frac = (fp->frac << 1) + 1;
     upper->exp  = fp->exp - 1;
     while ((upper->frac & (hiddenbit << 1)) == 0) {
@@ -164,7 +164,7 @@ static void get_normalized_boundaries(Fp* fp, Fp* lower, Fp* upper) {
     upper->frac <<= u_shift;
     upper->exp = upper->exp - u_shift;
 
-    int l_shift = fp->frac == hiddenbit ? 2 : 1;
+    int l_shift = closer_lower ? 2 : 1;
     lower->frac = (fp->frac << l_shift) - 1;
     lower->exp = fp->exp - l_shift;
     lower->frac <<= lower->exp - upper->exp;
@@ -252,10 +252,9 @@ static unsigned generate_digits(Fp* fp, Fp* upper, Fp* lower, char* digits, int*
     return idx;
 }
 
-static unsigned grisu2(uint64_t bits, char* digits, int* K) {
-    Fp w = build_fp(bits);
+static unsigned grisu2(Fp w, bool closer_lower, char* digits, int* K) {
     Fp lower, upper;
-    get_normalized_boundaries(&w, &lower, &upper);
+    get_normalized_boundaries(&w, &lower, &upper, closer_lower);
     normalize(&w);
     int k;
     Fp cp = find_cachedpow10(upper.exp, &k);
@@ -367,6 +366,36 @@ unsigned dtoa(double d, char* buffer) {
     int K = 0;
     char digits[18];
     memset(digits, 0, 18);
-    unsigned ndigits = grisu2(bits, digits, &K);
+    Fp w = build_fp(bits);
+    unsigned ndigits = grisu2(w, w.frac == hiddenbit, digits, &K);
     return pos + emit_digits(digits, ndigits, &buffer[pos], K, sign);
+}
+
+/* Use binary32 rounding boundaries, rather than those of a promoted double. */
+unsigned ftoa(float f, char* buffer) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t fraction = bits & 0x7fffffu;
+    uint32_t exponent = (bits >> 23) & 0xffu;
+    bool negative = (bits >> 31) != 0;
+    if(bits == 0x80000000u) {
+        memcpy(buffer, "-0.0", 4);
+        return 4;
+    }
+    if(exponent == 0xffu || bits == 0)
+        return dtoa((double)f, buffer);
+    /* A binary32 subnormal has no implicit leading bit and exponent -149.
+     * Normal values have 24 significant bits and exponent bias 127. */
+    Fp w = {fraction, -149};
+    if(exponent) {
+        w.frac |= 0x800000u;
+        w.exp = (int)exponent - 150;
+    }
+    unsigned pos = negative ? 1 : 0;
+    if(negative) buffer[0] = '-';
+    int K = 0;
+    char digits[18];
+    /* Only normal powers of two above FLT_MIN have a closer lower boundary. */
+    unsigned ndigits = grisu2(w, fraction == 0 && exponent > 1, digits, &K);
+    return pos + emit_digits(digits, ndigits, buffer + pos, K, negative);
 }

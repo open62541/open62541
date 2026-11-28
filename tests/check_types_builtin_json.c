@@ -968,6 +968,34 @@ START_TEST(UA_Float_json_encode) {
 }
 END_TEST
 
+START_TEST(UA_Float_short_json_encode) {
+    const UA_Float values[] = {0.1f, -0.1f, 1.2f, -1.2f};
+    const char *expectedText[] = {"0.1", "-0.1", "1.2", "-1.2"};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_FLOAT];
+    for(size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        UA_String expected = UA_STRING((char*)(uintptr_t)expectedText[i]);
+        size_t size = UA_calcSizeJson(&values[i], type, NULL);
+        ck_assert_uint_eq(size, expected.length);
+
+        /* An exactly-sized caller buffer must suffice. */
+        UA_ByteString json = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(UA_ByteString_allocBuffer(&json, size), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL), UA_STATUSCODE_GOOD);
+        ck_assert(UA_ByteString_equal(&json, &expected));
+        UA_Float decoded = 0.0f;
+        ck_assert_uint_eq(UA_decodeJson(&json, &decoded, type, NULL), UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(memcmp(&values[i], &decoded, sizeof(decoded)), 0);
+        UA_ByteString_clear(&json);
+
+        UA_Byte tooSmall[2];
+        json.length = sizeof(tooSmall);
+        json.data = tooSmall;
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL),
+                          UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    }
+}
+END_TEST
+
 /* -------------------------LocalizedText------------------------- */
 START_TEST(UA_LocText_json_encode) {
     UA_LocalizedText *src = UA_LocalizedText_new();
@@ -5500,6 +5528,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_encode, UA_Double_minusInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_nan_json_encode);
     tcase_add_test(tc_json_encode, UA_Float_json_encode);
+    tcase_add_test(tc_json_encode, UA_Float_short_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_Float_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleNan_json_encode);
