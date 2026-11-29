@@ -642,6 +642,44 @@ START_TEST(getSecuritykeysAnonymousSessionDenied) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_RBAC
+static void
+setSecurityGroupPermissions(UA_PermissionType permissions) {
+    UA_RolePermission rp;
+    rp.roleId = UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER);
+    rp.permissions = permissions;
+    ck_assert_uint_eq(UA_Server_setNodeRolePermissions(sksServer, sgNodeId, 1, &rp,
+                                                       false, NULL),
+                      UA_STATUSCODE_GOOD);
+}
+
+/* The RolePermissions of the SecurityGroup apply before the AccessControl
+ * plugin, which allows user1. user1 is an AuthenticatedUser. */
+START_TEST(getSecuritykeysRolePermissions) {
+    UA_fakeSleep(1000);
+    setSecurityGroupPermissions(UA_PERMISSIONTYPE_BROWSE);
+    UA_Client *sksClient = UA_Client_newForUnitTest();
+    encyrptedclientconnect(sksClient);
+    UA_StatusCode retval = UA_Client_connectUsername(sksClient, "opc.tcp://localhost:4840",
+                                                     "user1", "password");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CallResponse response = callGetSecurityKeys(sksClient, securityGroupId, 1, 1);
+    ck_assert(response.results != NULL);
+    ck_assert_uint_eq(response.results->statusCode, UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_CallResponse_clear(&response);
+
+    setSecurityGroupPermissions(UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_CALL);
+    response = callGetSecurityKeys(sksClient, securityGroupId, 1, 1);
+    ck_assert(response.results != NULL);
+    ck_assert_uint_eq(response.results->statusCode, UA_STATUSCODE_GOOD);
+    UA_CallResponse_clear(&response);
+    cleanupSessionContext();
+    UA_Client_delete(sksClient);
+}
+END_TEST
+#endif
+
 int
 main(void) {
     int number_failed = 0;
@@ -651,6 +689,9 @@ main(void) {
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysBadNotFound);
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysBadUserAccessDenied);
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysAnonymousSessionDenied);
+#ifdef UA_ENABLE_RBAC
+    tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysRolePermissions);
+#endif
     tcase_add_test(tc_pubsub_sks_pull, getSecuritykeysGoodAndValidOutput);
     tcase_add_test(tc_pubsub_sks_pull, requestCurrentKeyWithFutureKeys);
     tcase_add_test(tc_pubsub_sks_pull, requestCurrentKeyOnly);
