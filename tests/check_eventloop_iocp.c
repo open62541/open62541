@@ -2,6 +2,7 @@
  * License, v. 2.0. */
 
 #include <winsock2.h>
+#include "../arch/win32/eventloop_iocp.h"
 
 #include <open62541/plugin/eventloop.h>
 #include <open62541/types.h>
@@ -269,7 +270,7 @@ START_TEST(tcpImmediateSendFailure) {
 
     /* Test-only handle invalidation forces WSASend to fail immediately while
      * the connection still owns a pending WSARecv. */
-    ck_assert_int_eq(closesocket((SOCKET)clientId), 0);
+    ck_assert_int_eq(closesocket(UA_IOCP_findSocket((UA_ConnectionManagerIOCP*)cm, clientId)->socket), 0);
     UA_ByteString message = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(
         cm->allocNetworkBuffer(cm, clientId, &message, 32),
