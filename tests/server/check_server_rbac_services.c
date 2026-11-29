@@ -12,6 +12,12 @@
 #include <open62541/server_config_default.h>
 #include <open62541/nodeids.h>
 
+#ifdef UA_ENABLE_HISTORIZING
+#include <open62541/plugin/historydata/history_data_backend_memory.h>
+#include <open62541/plugin/historydata/history_data_gathering_default.h>
+#include <open62541/plugin/historydata/history_database_default.h>
+#endif
+
 #include "test_helpers.h"
 #include "test_helpers_rbac.h"
 
@@ -546,6 +552,446 @@ START_TEST(detachedSubscription_samplesNoRolePermissions) {
 } END_TEST
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
 
+/* An AccessControl plugin of the application that allows everything. The
+ * server still enforces the RolePermissions. */
+static UA_NodeId restrictedBrowseNode;
+
+static UA_Boolean
+allowAllNodes(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+              void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    return true;
+}
+
+static UA_Boolean
+denyRestrictedBrowse(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                     void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    return !UA_NodeId_equal(nodeId, &restrictedBrowseNode);
+}
+
+static UA_UInt32
+allowAllWrites(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+               void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    return 0xFFFFFFFF;
+}
+
+static UA_Byte
+allowAllAccess(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+               void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    return 0xFF;
+}
+
+static UA_Boolean
+allowAllCalls(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+              void *sessionContext, const UA_NodeId *methodId, void *methodContext,
+              const UA_NodeId *objectId, void *objectContext) {
+    return true;
+}
+
+static UA_Boolean
+allowAllAddNodes(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                 void *sessionContext, const UA_AddNodesItem *item) {
+    return true;
+}
+
+static UA_Boolean
+allowAllAddReferences(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                      void *sessionContext, const UA_AddReferencesItem *item) {
+    return true;
+}
+
+static UA_Boolean
+allowAllDeleteNodes(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                    void *sessionContext, const UA_DeleteNodesItem *item) {
+    return true;
+}
+
+static UA_Boolean
+allowAllDeleteReferences(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                         void *sessionContext, const UA_DeleteReferencesItem *item) {
+    return true;
+}
+
+static void
+useCustomAccessControl(void) {
+    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
+    ac->allowBrowseNode = allowAllNodes;
+    ac->getUserRightsMask = allowAllWrites;
+    ac->getUserAccessLevel = allowAllAccess;
+    ac->getUserExecutable = allowAllNodes;
+    ac->getUserExecutableOnObject = allowAllCalls;
+    ac->allowAddNode = allowAllAddNodes;
+    ac->allowAddReference = allowAllAddReferences;
+    ac->allowDeleteNode = allowAllDeleteNodes;
+    ac->allowDeleteReference = allowAllDeleteReferences;
+}
+
+static UA_StatusCode
+noopMethod(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+           const UA_NodeId *methodId, void *methodContext,
+           const UA_NodeId *objectId, void *objectContext,
+           size_t inputSize, const UA_Variant *input,
+           size_t outputSize, UA_Variant *output) {
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+browseAs(UA_Session *session, const UA_NodeId nodeId) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = nodeId;
+    bd.browseDirection = UA_BROWSEDIRECTION_BOTH;
+    bd.resultMask = UA_BROWSERESULTMASK_ALL;
+    UA_BrowseRequest request;
+    UA_BrowseRequest_init(&request);
+    request.nodesToBrowseSize = 1;
+    request.nodesToBrowse = &bd;
+    UA_BrowseResponse response;
+    UA_BrowseResponse_init(&response);
+    rbacService(server, session, Service_Browse, &request, &response);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    UA_StatusCode res = response.results[0].statusCode;
+    UA_BrowseResponse_clear(&response);
+    return res;
+}
+
+static UA_StatusCode
+referenceAs(UA_Session *session, const UA_NodeId source, const UA_NodeId target,
+            UA_Boolean add) {
+    UA_StatusCode res;
+    if(add) {
+        UA_AddReferencesItem item;
+        UA_AddReferencesItem_init(&item);
+        item.sourceNodeId = source;
+        item.referenceTypeId = UA_NS0ID(ORGANIZES);
+        item.isForward = true;
+        item.targetNodeId.nodeId = target;
+        item.targetNodeClass = UA_NODECLASS_VARIABLE;
+        UA_AddReferencesRequest request;
+        UA_AddReferencesRequest_init(&request);
+        request.referencesToAddSize = 1;
+        request.referencesToAdd = &item;
+        UA_AddReferencesResponse response;
+        UA_AddReferencesResponse_init(&response);
+        rbacService(server, session, Service_AddReferences, &request, &response);
+        ck_assert_uint_eq(response.resultsSize, 1);
+        res = response.results[0];
+        UA_AddReferencesResponse_clear(&response);
+        return res;
+    }
+    UA_DeleteReferencesItem item;
+    UA_DeleteReferencesItem_init(&item);
+    item.sourceNodeId = source;
+    item.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    item.isForward = true;
+    item.targetNodeId.nodeId = target;
+    item.deleteBidirectional = true;
+    UA_DeleteReferencesRequest request;
+    UA_DeleteReferencesRequest_init(&request);
+    request.referencesToDeleteSize = 1;
+    request.referencesToDelete = &item;
+    UA_DeleteReferencesResponse response;
+    UA_DeleteReferencesResponse_init(&response);
+    rbacService(server, session, Service_DeleteReferences, &request, &response);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    res = response.results[0];
+    UA_DeleteReferencesResponse_clear(&response);
+    return res;
+}
+
+/* The Observer has no permissions on these Nodes. A plugin that allows
+ * everything does not change that. */
+START_TEST(customAccessControl_doesNotBypassRolePermissions) {
+    useCustomAccessControl();
+    UA_NodeId object = addObject("Device", UA_NS0ID(OBJECTSFOLDER),
+                                 UA_NS0ID(ORGANIZES), 0);
+    UA_VariableAttributes vattr = UA_VariableAttributes_default;
+    vattr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    vattr.writeMask = 0xFFFFFFFF;
+    UA_Int32 value = 1;
+    UA_Variant_setScalar(&vattr.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId variable = UA_NODEID_STRING(1, "Value");
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, variable, object,
+                          UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Value"),
+                          UA_NS0ID(BASEDATAVARIABLETYPE), vattr, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_MethodAttributes mattr = UA_MethodAttributes_default;
+    mattr.executable = true;
+    UA_NodeId method = UA_NODEID_STRING(1, "Reset");
+    ck_assert_uint_eq(UA_Server_addMethodNode(server, method, object,
+                          UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Reset"),
+                          mattr, noopMethod, 0, NULL, 0, NULL, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    setPermissions(object, UA_PERMISSIONTYPE_ALL);
+    setPermissions(variable, UA_PERMISSIONTYPE_ALL);
+    setPermissions(method, UA_PERMISSIONTYPE_ALL);
+    UA_Session *session = rbacSession(server, NULL, OBSERVER);
+
+    ck_assert_uint_eq(browseAs(session, object), UA_STATUSCODE_BADUSERACCESSDENIED);
+
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = variable;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    lockServer(server);
+    readNoAsync(server, session, NULL, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &dv);
+    unlockServer(server);
+    ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_DataValue_clear(&dv);
+
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    wv.nodeId = variable;
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_Variant_setScalar(&wv.value.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    wv.value.hasValue = true;
+    lockServer(server);
+    UA_StatusCode res = writeNoAsync(server, session, &wv);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADUSERACCESSDENIED);
+
+    UA_CallMethodRequest call;
+    UA_CallMethodRequest_init(&call);
+    call.objectId = object;
+    call.methodId = method;
+    UA_CallMethodResult result;
+    UA_CallMethodResult_init(&result);
+    lockServer(server);
+    callNoAsync(server, session, &call, &result);
+    unlockServer(server);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_CallMethodResult_clear(&result);
+
+    ck_assert_uint_eq(addObjectAs(session, "Child", object, UA_NS0ID(BASEOBJECTTYPE), NULL),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(referenceAs(session, object, variable, true),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(referenceAs(session, object, variable, false),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(deleteNodeAs(session, variable), UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert(nodeExists(variable));
+} END_TEST
+
+/* The plugin of the application can still deny what the RolePermissions grant */
+START_TEST(customAccessControl_restrictsFurther) {
+    useCustomAccessControl();
+    UA_NodeId object = addObject("Device", UA_NS0ID(OBJECTSFOLDER),
+                                 UA_NS0ID(ORGANIZES), 0);
+    setPermissions(object, UA_PERMISSIONTYPE_BROWSE);
+    UA_Session *session = rbacSession(server, NULL, CONFIGUREADMIN);
+    ck_assert_uint_eq(browseAs(session, object), UA_STATUSCODE_GOOD);
+
+    restrictedBrowseNode = object;
+    UA_Server_getConfig(server)->accessControl.allowBrowseNode = denyRestrictedBrowse;
+    ck_assert_uint_eq(browseAs(session, object), UA_STATUSCODE_BADUSERACCESSDENIED);
+} END_TEST
+
+#ifdef UA_ENABLE_HISTORIZING
+/***********/
+/* History */
+/***********/
+
+static UA_HistoryDataGathering gathering;
+static UA_HistoryDataBackend historyBackend;
+
+static void setupHistory(void) {
+    server = UA_Server_newForUnitTest();
+    ck_assert(server != NULL);
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->tcpEnabled = false;
+    gathering = UA_HistoryDataGathering_Default(1);
+    config->historyDatabase = UA_HistoryDatabase_default(gathering);
+    historyBackend = UA_HistoryDataBackend_Memory(1, 10);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+}
+
+static void teardownHistory(void) {
+    teardown();
+    UA_HistoryDataBackend_Memory_clear(&historyBackend);
+}
+
+/* A historizing Variable with one value in the history */
+static UA_NodeId
+addHistoryVariable(const char *name) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
+        UA_ACCESSLEVELMASK_HISTORYREAD | UA_ACCESSLEVELMASK_HISTORYWRITE;
+    attr.historizing = true;
+    UA_Int32 value = 1;
+    UA_Variant_setScalar(&attr.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId nodeId = UA_NODEID_STRING(1, (char*)(uintptr_t)name);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, nodeId, UA_NS0ID(OBJECTSFOLDER),
+                          UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, (char*)(uintptr_t)name),
+                          UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_HistorizingNodeIdSettings setting;
+    memset(&setting, 0, sizeof(setting));
+    setting.historizingBackend = historyBackend;
+    setting.maxHistoryDataResponseSize = 100;
+    setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_VALUESET;
+    ck_assert_uint_eq(gathering.registerNodeId(server, gathering.context, &nodeId, setting),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant v;
+    UA_Variant_setScalar(&v, &value, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, nodeId, v), UA_STATUSCODE_GOOD);
+    return nodeId;
+}
+
+/* HistoryRead of the raw values. Returns the StatusCode and the number of
+ * values per Node. */
+static void
+historyReadAs(UA_Session *session, size_t nodesSize, const UA_NodeId *nodes,
+              UA_StatusCode *status, size_t *valuesSize) {
+    UA_ReadRawModifiedDetails details;
+    UA_ReadRawModifiedDetails_init(&details);
+    details.startTime = 1;
+    details.endTime = UA_INT64_MAX;
+    UA_HistoryReadValueId ids[2];
+    ck_assert_uint_le(nodesSize, 2);
+    for(size_t i = 0; i < nodesSize; i++) {
+        UA_HistoryReadValueId_init(&ids[i]);
+        ids[i].nodeId = nodes[i];
+    }
+    UA_HistoryReadRequest request;
+    UA_HistoryReadRequest_init(&request);
+    request.historyReadDetails.encoding = UA_EXTENSIONOBJECT_DECODED;
+    request.historyReadDetails.content.decoded.type =
+        &UA_TYPES[UA_TYPES_READRAWMODIFIEDDETAILS];
+    request.historyReadDetails.content.decoded.data = &details;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.nodesToReadSize = nodesSize;
+    request.nodesToRead = ids;
+    UA_HistoryReadResponse response;
+    UA_HistoryReadResponse_init(&response);
+    rbacService(server, session, Service_HistoryRead, &request, &response);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, nodesSize);
+    for(size_t i = 0; i < nodesSize; i++) {
+        status[i] = response.results[i].statusCode;
+        const UA_HistoryData *data = (const UA_HistoryData*)
+            response.results[i].historyData.content.decoded.data;
+        valuesSize[i] = data ? data->dataValuesSize : 0;
+    }
+    UA_HistoryReadResponse_clear(&response);
+}
+
+/* HistoryUpdate of one value, or DeleteRawModified of all values. Returns the
+ * StatusCode of the Node. */
+static UA_StatusCode
+historyUpdateAs(UA_Session *session, const UA_NodeId nodeId,
+                UA_PerformUpdateType performInsertReplace, UA_Boolean remove) {
+    UA_Int32 value = 2;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_Variant_setScalar(&dv.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    dv.hasValue = true;
+    dv.sourceTimestamp = UA_DATETIME_SEC;
+    dv.hasSourceTimestamp = true;
+    UA_UpdateDataDetails update;
+    UA_UpdateDataDetails_init(&update);
+    update.nodeId = nodeId;
+    update.performInsertReplace = performInsertReplace;
+    update.updateValuesSize = 1;
+    update.updateValues = &dv;
+    UA_DeleteRawModifiedDetails del;
+    UA_DeleteRawModifiedDetails_init(&del);
+    del.nodeId = nodeId;
+    del.startTime = 1;
+    del.endTime = UA_INT64_MAX;
+
+    UA_ExtensionObject details;
+    UA_ExtensionObject_init(&details);
+    details.encoding = UA_EXTENSIONOBJECT_DECODED;
+    if(remove) {
+        details.content.decoded.type = &UA_TYPES[UA_TYPES_DELETERAWMODIFIEDDETAILS];
+        details.content.decoded.data = &del;
+    } else {
+        details.content.decoded.type = &UA_TYPES[UA_TYPES_UPDATEDATADETAILS];
+        details.content.decoded.data = &update;
+    }
+    UA_HistoryUpdateRequest request;
+    UA_HistoryUpdateRequest_init(&request);
+    request.historyUpdateDetailsSize = 1;
+    request.historyUpdateDetails = &details;
+    UA_HistoryUpdateResponse response;
+    UA_HistoryUpdateResponse_init(&response);
+    rbacService(server, session, Service_HistoryUpdate, &request, &response);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    UA_StatusCode res = response.results[0].statusCode;
+    UA_HistoryUpdateResponse_clear(&response);
+    return res;
+}
+
+/* The Session reads the history of a Node only with ReadHistory. The other
+ * Nodes of the request are still read. */
+START_TEST(historyRead_needsReadHistory) {
+    UA_NodeId denied = addHistoryVariable("Denied");
+    UA_NodeId allowed = addHistoryVariable("Allowed");
+    setPermissions(denied, UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ);
+    setPermissions(allowed, UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ |
+                   UA_PERMISSIONTYPE_READHISTORY);
+    UA_Session *session = rbacSession(server, NULL, CONFIGUREADMIN);
+
+    UA_NodeId nodes[2] = {denied, allowed};
+    UA_StatusCode status[2];
+    size_t valuesSize[2];
+    historyReadAs(session, 2, nodes, status, valuesSize);
+    ck_assert_uint_eq(status[0], UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(valuesSize[0], 0);
+    ck_assert_uint_eq(status[1], UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(valuesSize[1], 0);
+
+    historyReadAs(session, 1, &allowed, status, valuesSize);
+    ck_assert_uint_eq(status[0], UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(valuesSize[0], 0);
+} END_TEST
+
+/* InsertHistory, ModifyHistory and DeleteHistory each permit their update.
+ * Without the permission the Node is denied as a whole. */
+START_TEST(historyUpdate_needsHistoryPermissions) {
+    UA_NodeId variable = addHistoryVariable("Value");
+    setPermissions(variable, UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READHISTORY);
+    UA_Session *session = rbacSession(server, NULL, CONFIGUREADMIN);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_INSERT, false),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_INSERT, true),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+
+    setPermissions(variable, UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READHISTORY |
+                   UA_PERMISSIONTYPE_INSERTHISTORY);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_INSERT, false),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_REPLACE, false),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+
+    setPermissions(variable, UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READHISTORY |
+                   UA_PERMISSIONTYPE_MODIFYHISTORY | UA_PERMISSIONTYPE_DELETEHISTORY);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_REPLACE, false),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_INSERT, true),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A plugin that allows everything does not bypass the history permissions */
+START_TEST(customAccessControl_historyNeedsPermissions) {
+    useCustomAccessControl();
+    UA_NodeId variable = addHistoryVariable("Value");
+    setPermissions(variable, UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ);
+    UA_Session *session = rbacSession(server, NULL, CONFIGUREADMIN);
+
+    UA_StatusCode status;
+    size_t valuesSize;
+    historyReadAs(session, 1, &variable, &status, &valuesSize);
+    ck_assert_uint_eq(status, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_INSERT, false),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(historyUpdateAs(session, variable, UA_PERFORMUPDATETYPE_INSERT, true),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+} END_TEST
+#endif /* UA_ENABLE_HISTORIZING */
+
 static Suite *testSuite_rbacServices(void) {
     Suite *s = suite_create("RBAC Services");
 
@@ -589,6 +1035,21 @@ static Suite *testSuite_rbacServices(void) {
     tcase_add_test(tc_rp, detachedSubscription_samplesNoRolePermissions);
 #endif
     suite_add_tcase(s, tc_rp);
+
+    TCase *tc_custom = tcase_create("Custom AccessControl plugin");
+    tcase_add_checked_fixture(tc_custom, setup, teardown);
+    tcase_add_test(tc_custom, customAccessControl_doesNotBypassRolePermissions);
+    tcase_add_test(tc_custom, customAccessControl_restrictsFurther);
+    suite_add_tcase(s, tc_custom);
+
+#ifdef UA_ENABLE_HISTORIZING
+    TCase *tc_hist = tcase_create("History");
+    tcase_add_checked_fixture(tc_hist, setupHistory, teardownHistory);
+    tcase_add_test(tc_hist, historyRead_needsReadHistory);
+    tcase_add_test(tc_hist, historyUpdate_needsHistoryPermissions);
+    tcase_add_test(tc_hist, customAccessControl_historyNeedsPermissions);
+    suite_add_tcase(s, tc_hist);
+#endif
 
     return s;
 }
