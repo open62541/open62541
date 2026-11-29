@@ -53,4 +53,44 @@ _UA_END_DECLS
 # endif
 #endif
 
+#if UA_MULTITHREADING >= 100
+#include <zephyr/kernel.h>
+
+/* Kernel mutexes are recursive and require no separately allocated handle. */
+typedef struct k_mutex UA_Lock;
+
+static UA_INLINE void
+UA_LOCK_INIT(UA_Lock *lock) {
+    int ret = k_mutex_init(lock);
+    UA_assert(ret == 0);
+    (void)ret;
+}
+
+static UA_INLINE void
+UA_LOCK_DESTROY(UA_Lock *lock) {
+    UA_assert(lock->lock_count == 0);
+    (void)lock;
+}
+
+static UA_INLINE void
+UA_LOCK(UA_Lock *lock) {
+    int ret = k_mutex_lock(lock, K_FOREVER);
+    UA_assert(ret == 0);
+    (void)ret;
+}
+
+static UA_INLINE void
+UA_UNLOCK(UA_Lock *lock) {
+    int ret = k_mutex_unlock(lock);
+    UA_assert(ret == 0);
+    (void)ret;
+}
+
+static UA_INLINE void
+UA_LOCK_ASSERT(UA_Lock *lock) {
+    UA_assert(lock->lock_count > 0 && lock->owner == k_current_get());
+    (void)lock;
+}
+#endif
+
 #endif /* UA_ZEPHYR_H_ */

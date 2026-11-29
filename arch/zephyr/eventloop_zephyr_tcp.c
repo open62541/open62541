@@ -11,6 +11,7 @@
 #include "eventloop_zephyr.h"
 
 #if defined(UA_ARCHITECTURE_ZEPHYR)
+
 /* Configuration parameters */
 #define TCP_MANAGERPARAMS 2
 
@@ -36,6 +37,8 @@ static UA_KeyValueRestriction tcpConnectionParams[TCP_PARAMETERSSIZE] = {
 
 typedef struct {
     UA_RegisteredFD rfd;
+    UA_addrinfo *addresses;
+    UA_addrinfo *currentAddress; /* Retained until this attempt completes. */
 
     UA_ConnectionManager_connectionCallback applicationCB;
     void *application;
@@ -55,14 +58,123 @@ TCP_setNoNagle(UA_fd sockfd) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* Candidate ownership belongs to the logical connection, not a socket. */
+static void
+TCP_clearCandidates(TCP_FD *conn) {
+    if(conn->addresses)
+        UA_freeaddrinfo(conn->addresses);
+    conn->addresses = conn->currentAddress = NULL;
+}
+
+static void
+TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error) {
+    UA_addrinfo *ai = conn->currentAddress;
+    UA_assert(ai);
+    UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                      level, action, ai->ai_addr, ai->ai_addrlen,
+                      (uintptr_t)conn->rfd.fd, error);
+}
+
+static UA_fd
+TCP_tryNextAddress(TCP_FD *conn, UA_Boolean validate) {
+    UA_EventLoop *el = conn->rfd.es->eventLoop;
+    /* A retained candidate is the previous attempt; NULL starts the list. */
+    for(conn->currentAddress = conn->currentAddress ?
+            conn->currentAddress->ai_next : conn->addresses;
+        conn->currentAddress; conn->currentAddress = conn->currentAddress->ai_next) {
+        UA_addrinfo *ai = conn->currentAddress;
+        UA_fd fd = UA_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if(fd == UA_INVALID_FD) {
+            int error = UA_ERRNO;
+            UA_TCP_logAddress(el->logger, conn->rfd.connectionId,
+                              UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen, 0, error);
+            continue;
+        }
+        UA_StatusCode res = UA_EventLoopZephyr_setNonBlocking(fd);
+        res |= UA_EventLoopZephyr_setNoSigPipe(fd);
+        res |= TCP_setNoNagle(fd);
+        if(res == UA_STATUSCODE_GOOD) {
+            if(validate)
+                return fd;
+            UA_TCP_logAddress(el->logger, conn->rfd.connectionId,
+                              UA_LOGLEVEL_DEBUG, "Trying", ai->ai_addr, ai->ai_addrlen,
+                              (uintptr_t)fd, 0);
+            int error = UA_connect(fd, ai->ai_addr, (int)ai->ai_addrlen);
+            if(error == 0 || UA_ERRNO == UA_INPROGRESS || UA_ERRNO == UA_WOULDBLOCK)
+                return fd;
+        }
+        int error = UA_ERRNO;
+        UA_TCP_logAddress(el->logger, conn->rfd.connectionId,
+                          UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen,
+                          (uintptr_t)fd, error);
+        UA_close(fd);
+    }
+    if(!validate)
+        UA_LOG_WARNING(el->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: all resolved addresses failed",
+                       conn->rfd.connectionId);
+    TCP_clearCandidates(conn);
+    return UA_INVALID_FD;
+}
+
+/* Deferred so events already collected for the old socket cannot be mistaken
+ * for activity on its replacement. The application sees the same connection ID. */
+static void
+TCP_retry(void *application, void *context) {
+    UA_ZephyrConnectionManager *pcm = (UA_ZephyrConnectionManager*)application;
+    UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)pcm->cm.eventSource.eventLoop;
+    TCP_FD *conn = (TCP_FD*)context;
+    UA_LOCK(&el->elMutex);
+    conn->rfd.dc.callback = NULL;
+    UA_fd fd = TCP_tryNextAddress(conn, false);
+    if(fd != UA_INVALID_FD) {
+        UA_EventLoopZephyr_deregisterFD(el, &conn->rfd);
+        UA_close(conn->rfd.fd);
+        conn->rfd.fd = fd;
+        if(UA_EventLoopZephyr_registerFD(el, &conn->rfd) == UA_STATUSCODE_GOOD) {
+            UA_UNLOCK(&el->elMutex);
+            return;
+        }
+        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: socket registration failed",
+                       conn->rfd.connectionId);
+    }
+    TCP_shutdown(&pcm->cm, conn);
+    UA_UNLOCK(&el->elMutex);
+}
+
+static void
+TCP_connectionError(UA_ConnectionManager *cm, TCP_FD *conn, int error) {
+    UA_EventLoop *el = cm->eventSource.eventLoop;
+    if(conn->rfd.listenEvents & UA_FDEVENT_OUT) {
+        TCP_logCandidate(conn, UA_LOGLEVEL_DEBUG, "", error);
+        if(conn->currentAddress->ai_next) {
+            conn->rfd.dc.callback = TCP_retry;
+            conn->rfd.dc.application = cm;
+            conn->rfd.dc.context = conn;
+            el->addDelayedCallback(el, &conn->rfd.dc);
+            return;
+        }
+        UA_LOG_WARNING(el->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: all resolved addresses failed",
+                       conn->rfd.connectionId);
+    } else {
+        UA_LOG_WARNING(el->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Connection lost: %s (%d)",
+                       conn->rfd.connectionId, strerror(error), error);
+    }
+    TCP_shutdown(cm, conn);
+}
+
 /* Test if the ConnectionManager can be stopped */
 static void
 TCP_checkStopped(UA_ZephyrConnectionManager *pcm) {
-    UA_LOCK_ASSERT(&((UA_EventLoopZephyr*)pcm->cm.eventSource.eventLoop)->elMutex);
+    UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)pcm->cm.eventSource.eventLoop;
+    UA_LOCK_ASSERT(&el->elMutex);
 
     if(pcm->fdsSize == 0 &&
        pcm->cm.eventSource.state == UA_EVENTSOURCESTATE_STOPPING) {
-        UA_LOG_DEBUG(pcm->cm.eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                      "TCP\t| All sockets closed, the EventLoop has stopped");
         pcm->cm.eventSource.state = UA_EVENTSOURCESTATE_STOPPED;
     }
@@ -78,8 +190,8 @@ TCP_delayedClose(void *application, void *context) {
     UA_LOCK(&el->elMutex);
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
-                 "TCP %u\t| Delayed closing of the connection",
-                 (unsigned)conn->rfd.fd);
+                 "TCP %" PRIuPTR " | Delayed closing of the connection",
+                 conn->rfd.connectionId);
 
     /* Ensure reuse is possible right away. Port-stealing is no longer an issue
      * as the socket gets closed anyway. And we do not want to wait for the
@@ -96,7 +208,7 @@ TCP_delayedClose(void *application, void *context) {
 
     /* Signal closing to the application */
     UA_UNLOCK(&el->elMutex);
-    conn->applicationCB(cm, (uintptr_t)conn->rfd.fd,
+    conn->applicationCB(cm, conn->rfd.connectionId,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_CLOSING,
                         &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -106,12 +218,12 @@ TCP_delayedClose(void *application, void *context) {
     int ret = UA_close(conn->rfd.fd);
     if(ret == 0) {
         UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Socket closed", (unsigned)conn->rfd.fd);
+                    "TCP %" PRIuPTR " | Connection closed", conn->rfd.connectionId);
     } else {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Could not close the socket (%s)",
-                          (unsigned)conn->rfd.fd, errno_str));
+                          "TCP %" PRIuPTR " | Could not close the socket (%s)",
+                          conn->rfd.connectionId, errno_str));
     }
 
     UA_free(conn);
@@ -127,7 +239,7 @@ getSockError(TCP_FD *conn) {
     int error = 0;
     socklen_t errlen = sizeof(int);
     int err = UA_getsockopt(conn->rfd.fd, SOL_SOCKET, SO_ERROR, &error, &errlen);
-    return (err == 0) ? error : err;
+    return (err == 0) ? error : UA_ERRNO;
 }
 
 /* Gets called when a connection socket opens, receives data or closes */
@@ -136,17 +248,16 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
                              short event) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)cm->eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
+    if(conn->rfd.dc.callback)
+        return;
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Activity on the socket",
-                 (unsigned)conn->rfd.fd);
+    UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Activity on the socket",
+                 conn->rfd.connectionId);
 
     /* Error. The connection has closed. */
     if(event == UA_FDEVENT_ERR) {
-        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| The connection closes with error %i",
-                    (unsigned)conn->rfd.fd, getSockError(conn));
-        TCP_shutdown(cm, conn);
+        TCP_connectionError(cm, conn, getSockError(conn));
         return;
     }
 
@@ -157,16 +268,13 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
     if(event == UA_FDEVENT_OUT) {
         int error = getSockError(conn);
         if(error != 0) {
-            UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                        "TCP %u\t| The connection closes with error %i",
-                        (unsigned)conn->rfd.fd, error);
-            TCP_shutdown(cm, conn);
+            TCP_connectionError(cm, conn, error);
             return;
         }
 
-        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP %u\t| Opening a new connection",
-                     (unsigned)conn->rfd.fd);
+        TCP_logCandidate(conn, UA_LOGLEVEL_INFO, "Connected to", 0);
+
+        TCP_clearCandidates(conn);
 
         /* Now we are interested in read-events. */
         conn->rfd.listenEvents = UA_FDEVENT_IN;
@@ -174,7 +282,7 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
 
         /* A new socket has opened. Signal it to the application. */
         UA_UNLOCK(&el->elMutex);
-        conn->applicationCB(cm, (uintptr_t)conn->rfd.fd,
+        conn->applicationCB(cm, conn->rfd.connectionId,
                             conn->application, &conn->context,
                             UA_CONNECTIONSTATE_ESTABLISHED,
                             &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -182,9 +290,9 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
         return;
     }
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Allocate receive buffer",
-                 (unsigned)conn->rfd.fd);
+    UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Allocate receive buffer",
+                 conn->rfd.connectionId);
 
     /* Use the already allocated receive-buffer */
     UA_ZephyrConnectionManager *pcm = (UA_ZephyrConnectionManager*)cm;
@@ -201,23 +309,22 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
            UA_ERRNO == UA_AGAIN)
             return; /* Temporary error on an non-blocking socket */
 
-        /* Orderly shutdown of the socket */
-        UA_LOG_SOCKET_ERRNO_WRAP(
-           UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                        "TCP %u\t| recv signaled the socket was shutdown (%s)",
-                        (unsigned)conn->rfd.fd, errno_str));
+        if(ret < 0)
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "TCP %" PRIuPTR " | Receive failed: %s (%d)",
+                           conn->rfd.connectionId, strerror(UA_ERRNO), UA_ERRNO);
         TCP_shutdown(cm, conn);
         return;
     }
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Received message of size %u",
-                 (unsigned)conn->rfd.fd, (unsigned)ret);
+    UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Received message of size %u",
+                 conn->rfd.connectionId, (unsigned)ret);
 
     /* Callback to the application layer */
     response.length = (size_t)ret; /* Set the length of the received buffer */
     UA_UNLOCK(&el->elMutex);
-    conn->applicationCB(cm, (uintptr_t)conn->rfd.fd,
+    conn->applicationCB(cm, conn->rfd.connectionId,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_ESTABLISHED,
                         &UA_KEYVALUEMAP_NULL, response);
@@ -232,8 +339,8 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
     UA_LOCK_ASSERT(&el->elMutex);
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Callback on server socket",
-                 (unsigned)conn->rfd.fd);
+                 "TCP %" PRIuPTR " | Callback on server socket",
+                 conn->rfd.connectionId);
 
     /* Try to accept a new connection */
     struct sockaddr_storage remote;
@@ -248,8 +355,8 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
         if(cm->eventSource.state != UA_EVENTSOURCESTATE_STOPPING) {
             UA_LOG_SOCKET_ERRNO_WRAP(
                 UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                               "TCP %u\t| Error %s, closing the server socket",
-                               (unsigned)conn->rfd.fd, errno_str));
+                               "TCP %" PRIuPTR " | Error %s, closing the server socket",
+                               conn->rfd.connectionId, errno_str));
         }
 
         TCP_shutdown(cm, conn);
@@ -263,13 +370,10 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
                                  NULL, 0, NI_NUMERICHOST);
     if(get_res != 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
-           UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| getnameinfo(...) could not resolve the "
-                          "hostname (%s)", (unsigned)conn->rfd.fd, errno_str));
+           UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                          "TCP %" PRIuPTR " | getnameinfo(...) could not resolve the "
+                          "hostname (%s)", conn->rfd.connectionId, errno_str));
     }
-    UA_LOG_INFO(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                "TCP %u\t| Connection opened from \"%s\" via the server socket %u",
-                (unsigned)newsockfd, hoststr, (unsigned)conn->rfd.fd);
 
     /* Configure the new socket */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
@@ -278,9 +382,8 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
     res |= TCP_setNoNagle(newsockfd);     /* Disable Nagle's algorithm */
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP %u\t| Error setting the TCP options (%s)",
-                           (unsigned)newsockfd, errno_str));
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "TCP | Error setting the TCP options (%s)", errno_str));
         /* Close the new socket */
         UA_close(newsockfd);
         return;
@@ -290,8 +393,7 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
     TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
     if(!newConn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error allocating memory for the socket",
-                       (unsigned)newsockfd);
+                       "TCP | Error allocating memory for the socket");
         UA_close(newsockfd);
         return;
     }
@@ -308,16 +410,23 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
     res = UA_EventLoopZephyr_registerFD(el, &newConn->rfd);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error registering the socket",
-                       (unsigned)newsockfd);
+                       "TCP | Error registering the socket");
         UA_free(newConn);
         UA_close(newsockfd);
         return;
     }
 
     /* Register internally in the EventSource */
+    /* Zero is reserved; skip live IDs if the counter wraps. */
+    do {
+        newConn->rfd.connectionId = ++pcm->connectionIdCounter;
+    } while(!newConn->rfd.connectionId ||
+            ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
+    UA_TCP_logAddress(el->eventLoop.logger, newConn->rfd.connectionId,
+                      UA_LOGLEVEL_INFO, "Accepted connection from",
+                      (struct sockaddr*)&remote, sizeof(remote), (uintptr_t)newsockfd, 0);
 
     /* Forward the remote hostname to the application */
     UA_KeyValuePair kvp;
@@ -331,7 +440,7 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
 
     /* The socket has opened. Signal it to the application. */
     UA_UNLOCK(&el->elMutex);
-    newConn->applicationCB(cm, (uintptr_t)newsockfd,
+    newConn->applicationCB(cm, newConn->rfd.connectionId,
                            newConn->application, &newConn->context,
                            UA_CONNECTIONSTATE_ESTABLISHED,
                            &kvm, UA_BYTESTRING_NULL);
@@ -369,9 +478,8 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     if(listenSocket == UA_INVALID_FD) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Error opening the listen socket for "
-                          "\"%s\" on port %u (%s)",
-                          (unsigned)listenSocket, addrstr, port, errno_str));
+                          "TCP | Error opening the listen socket for "
+                          "\"%s\" on port %u (%s)", addrstr, port, errno_str));
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -384,8 +492,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
        UA_setsockopt(listenSocket, IPPROTO_IPV6, IPV6_V6ONLY,
                      (const char*)&optval, sizeof(optval)) == -1) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not set an IPv6 socket to IPv6 only",
-                       (unsigned)listenSocket);
+                       "TCP | Could not set an IPv6 socket to IPv6 only");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -395,8 +502,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     if(reuseaddr &&
        UA_EventLoopZephyr_setReusable(listenSocket) != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not make the socket addr reusable",
-                       (unsigned)listenSocket);
+                       "TCP | Could not make the socket addr reusable");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -404,8 +510,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     /* Set the socket non-blocking */
     if(UA_EventLoopZephyr_setNonBlocking(listenSocket) != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not set the socket non-blocking",
-                       (unsigned)listenSocket);
+                       "TCP | Could not set the socket non-blocking");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -413,8 +518,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     /* Suppress interrupts from the socket */
     if(UA_EventLoopZephyr_setNoSigPipe(listenSocket) != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not disable SIGPIPE",
-                       (unsigned)listenSocket);
+                       "TCP | Could not disable SIGPIPE");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -434,25 +538,22 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     /* If the INADDR_ANY is used, use the local hostname */
     char hoststr[UA_MAXHOSTNAME_LENGTH];
     if(hostname) {
-        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Creating listen socket for \"%s\" on port %u",
-                    (unsigned)listenSocket, hostname, port);
+        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP | Creating listen socket for \"%s\" on port %u", hostname, port);
     } else {
         UA_gethostname(hoststr, UA_MAXHOSTNAME_LENGTH);
         hostname = hoststr;
-        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Creating listen socket for \"%s\" "
-                    "(with local hostname \"%s\") on port %u",
-                    (unsigned)listenSocket, addrstr, hostname, port);
+        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP | Creating listen socket for \"%s\" "
+                    "(with local hostname \"%s\") on port %u", addrstr, hostname, port);
     }
 
     if(ret < 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Error binding the socket to the address %s (%s)",
-                          (unsigned)listenSocket, hostname, errno_str));
+                          "TCP | Error binding the socket to the address %s (%s)", hostname, errno_str));
         UA_close(listenSocket);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
 
     /* Only validate, don't actually start listening */
@@ -466,19 +567,17 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     if(UA_listen(listenSocket, UA_MAXBACKLOG) < 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Error listening on the socket (%s)",
-                          (unsigned)listenSocket, errno_str));
+                          "TCP | Error listening on the socket (%s)", errno_str));
         UA_EventLoopZephyr_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
 
     /* Allocate the connection */
     TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
     if(!newConn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error allocating memory for the socket",
-                       (unsigned)listenSocket);
+                       "TCP | Error allocating memory for the socket");
         UA_EventLoopZephyr_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -496,8 +595,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     UA_StatusCode res = UA_EventLoopZephyr_registerFD(el, &newConn->rfd);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error registering the socket",
-                       (unsigned)listenSocket);
+                       "TCP | Error registering the socket");
         UA_free(newConn);
         UA_EventLoopZephyr_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
@@ -505,8 +603,16 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     }
 
     /* Register internally */
+    /* Zero is reserved; skip live IDs if the counter wraps. */
+    do {
+        newConn->rfd.connectionId = ++pcm->connectionIdCounter;
+    } while(!newConn->rfd.connectionId ||
+            ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
+    UA_TCP_logAddress(el->eventLoop.logger, newConn->rfd.connectionId,
+                      UA_LOGLEVEL_INFO, "Listening on", ai->ai_addr, ai->ai_addrlen,
+                      (uintptr_t)listenSocket, 0);
 
     /* Set up the callback parameters */
     UA_String listenAddress = UA_STRING((char*)(uintptr_t)hostname);
@@ -519,7 +625,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
 
     /* Announce the listen-socket in the application */
     UA_UNLOCK(&el->elMutex);
-    connectionCallback(&pcm->cm, (uintptr_t)listenSocket,
+    connectionCallback(&pcm->cm, newConn->rfd.connectionId,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_ESTABLISHED,
                        &paramMap, UA_BYTESTRING_NULL);
@@ -533,7 +639,8 @@ TCP_registerListenSockets(UA_ZephyrConnectionManager *pcm, const char *hostname,
                           UA_UInt16 port, void *application, void *context,
                           UA_ConnectionManager_connectionCallback connectionCallback,
                           UA_Boolean validate, UA_Boolean reuseaddr) {
-    UA_LOCK_ASSERT(&((UA_EventLoopZephyr*)pcm->cm.eventSource.eventLoop)->elMutex);
+    UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)pcm->cm.eventSource.eventLoop;
+    UA_LOCK_ASSERT(&el->elMutex);
 
     /* Create a string for the port */
     char portstr[6];
@@ -559,24 +666,31 @@ TCP_registerListenSockets(UA_ZephyrConnectionManager *pcm, const char *hostname,
 
     int retcode = UA_getaddrinfo(hostname, portstr, &hints, &res);
     if(retcode != 0) {
-        UA_LOG_WARNING(pcm->cm.eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "TCP\t| Lookup for \"%s\" on port %u failed (%s)",
                        hostname, port, UA_gai_strerror(retcode));
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Add listen sockets. Aggregate the results to see if at least one
-     * listen-socket was established. */
-    UA_StatusCode total_result = UA_INT32_MAX;
+    /* Add listen sockets. Report success if at least one listen socket was
+     * established; otherwise report the first failure so the caller sees the real
+     * status code (e.g. a bind failure on an occupied port) instead of a value
+     * merged bit-by-bit across the addresses. */
+    UA_Boolean anyListenSocket = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_addrinfo *ai = res;
     while(ai) {
-        total_result &= TCP_registerListenSocket(pcm, ai, hostname, port, application, context,
-                                                 connectionCallback, validate, reuseaddr);
+        UA_StatusCode rv = TCP_registerListenSocket(pcm, ai, hostname, port, application, context,
+                                                    connectionCallback, validate, reuseaddr);
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListenSocket = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
         ai = ai->ai_next;
     }
     UA_freeaddrinfo(res);
 
-    return total_result;
+    return anyListenSocket ? UA_STATUSCODE_GOOD : firstError;
 }
 
 /* Close the connection via a delayed callback */
@@ -586,10 +700,16 @@ TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)cm->eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
+    TCP_clearCandidates(conn);
+    if(conn->rfd.dc.callback == TCP_retry) {
+        conn->rfd.dc.callback = TCP_delayedClose;
+        return;
+    }
+
     if(conn->rfd.dc.callback) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP %u\t| Cannot close - already closing",
-                     (unsigned)conn->rfd.fd);
+                     "TCP %" PRIuPTR " | Cannot close - already closing",
+                     conn->rfd.connectionId);
         return;
     }
 
@@ -597,8 +717,8 @@ TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn) {
     UA_shutdown(conn->rfd.fd, UA_SHUT_RDWR);
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Shutdown triggered",
-                 (unsigned)conn->rfd.fd);
+                 "TCP %" PRIuPTR " | Shutdown triggered",
+                 conn->rfd.connectionId);
 
     /* Add to the delayed callback list. Will be cleaned up in the next
      * iteration. */
@@ -618,16 +738,19 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr *)cm->eventSource.eventLoop;
     UA_LOCK(&el->elMutex);
 
-    UA_fd fd = (UA_fd)connectionId;
-    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP\t| Cannot close TCP connection %u - not found",
-                       (unsigned)connectionId);
+                       "TCP %" PRIuPTR " | Cannot close: connection not found",
+                       connectionId);
         UA_UNLOCK(&el->elMutex);
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
+    if((conn->rfd.listenEvents & UA_FDEVENT_OUT) &&
+       (!conn->rfd.dc.callback || conn->rfd.dc.callback == TCP_retry))
+        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connection attempt cancelled", conn->rfd.connectionId);
     TCP_shutdown(cm, conn);
 
     UA_UNLOCK(&el->elMutex);
@@ -637,56 +760,59 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
 static UA_StatusCode
 TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                        const UA_KeyValueMap *params, UA_ByteString *buf) {
-    /* We may not have a lock. But we need not take it. As the connectionId is
-     * the fd, no need to do a lookup and access internal data structures. */
-
-    /* Prevent OS signals when sending to a closed socket */
-    int flags = MSG_NOSIGNAL;
-
-    UA_pollfd tmp_poll_fd;
-    tmp_poll_fd.fd = (UA_fd)connectionId;
-    tmp_poll_fd.events = UA_POLLOUT;
-
-    /* Send the full buffer. This may require several calls to send */
+    UA_ZephyrConnectionManager *pcm = (UA_ZephyrConnectionManager*)cm;
+    UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)cm->eventSource.eventLoop;
+    int error = 0;
+    UA_pollfd pollFd = {0};
+    pollFd.events = UA_POLLOUT;
     size_t nWritten = 0;
     do {
-        ssize_t n = 0;
-        do {
-            UA_LOG_DEBUG(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                         "TCP %u\t| Attempting to send", (unsigned)connectionId);
-            size_t bytes_to_send = buf->length - nWritten;
-            n = UA_send((UA_fd)connectionId,
-                        (const char*)buf->data + nWritten,
-                        (int)bytes_to_send, flags);
-            if(n < 0) {
-                /* An error we cannot recover from? */
-                if(UA_ERRNO != UA_INTERRUPTED && UA_ERRNO != UA_WOULDBLOCK &&
-                   UA_ERRNO != UA_AGAIN)
-                    goto shutdown;
-
-                /* Poll for the socket resources to become available and retry
-                 * (blocking) */
-                int poll_ret;
-                do {
-                    poll_ret = UA_poll(&tmp_poll_fd, 1, 100);
-                    if(poll_ret < 0 && UA_ERRNO != UA_INTERRUPTED)
-                        goto shutdown;
-                } while(poll_ret <= 0);
+        /* Keep lookup and the non-blocking send together. A concurrent close
+         * must not redirect this send to a reused descriptor. Recheck after
+         * every wait; never hold the event-loop lock while waiting. */
+        UA_LOCK(&el->elMutex);
+        TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
+        if(!conn || conn->rfd.dc.callback ||
+           conn->rfd.eventSourceCB != TCP_connectionSocketCallback ||
+           conn->rfd.listenEvents != UA_FDEVENT_IN) {
+            UA_UNLOCK(&el->elMutex);
+            UA_EventLoopZephyr_freeNetworkBuffer(cm, connectionId, buf);
+            return UA_STATUSCODE_BADCONNECTIONCLOSED;
+        }
+        pollFd.fd = conn->rfd.fd;
+        UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | Attempting to send", connectionId);
+        ssize_t n = UA_send(pollFd.fd, (const char*)buf->data + nWritten,
+                            (int)(buf->length - nWritten), MSG_NOSIGNAL);
+        error = UA_ERRNO;
+        UA_UNLOCK(&el->elMutex);
+        if(n < 0) {
+            if(error == UA_INTERRUPTED)
+                continue;
+            if(error != UA_WOULDBLOCK && error != UA_AGAIN)
+                goto shutdown;
+            /* Wait for send capacity, then revalidate the connection. */
+            int ready = UA_poll(&pollFd, 1, 100);
+            if(ready < 0 && UA_ERRNO != UA_INTERRUPTED) {
+                error = UA_ERRNO;
+                goto shutdown;
             }
-        } while(n < 0);
+            continue;
+        }
+        if(n == 0 && nWritten < buf->length) {
+            error = EPIPE;
+            goto shutdown;
+        }
         nWritten += (size_t)n;
     } while(nWritten < buf->length);
 
-    /* Clean up and return */
     UA_EventLoopZephyr_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_GOOD;
 
  shutdown:
-    /* Error -> shutdown the connection  */
-    UA_LOG_SOCKET_ERRNO_WRAP(
-       UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Send failed with error %s",
-                    (unsigned)connectionId, errno_str));
+    UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                   "TCP %" PRIuPTR " | Send failed: %s (%d)",
+                   connectionId, strerror(error), error);
     TCP_shutdownConnection(cm, connectionId);
     UA_EventLoopZephyr_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_BADCONNECTIONCLOSED;
@@ -735,20 +861,29 @@ TCP_openPassiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap 
                                          context, connectionCallback, validate, reuseaddr);
     }
 
-    /* Iterate over the configured hostnames */
+    /* Iterate over the configured hostnames. Report success if a listen socket
+     * was established for at least one of them; otherwise report the first
+     * failure so the caller sees the real status code (e.g. a bind failure on an
+     * occupied port) instead of a generic BadInternalError. */
+    UA_Boolean anyListener = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_String *hostStrings = (UA_String*)addrs->data;
-    UA_StatusCode retval = UA_STATUSCODE_BADINTERNALERROR;
     for(size_t i = 0; i < addrsSize; i++) {
         char hostname[512];
         if(hostStrings[i].length >= sizeof(hostname))
             continue;
         memcpy(hostname, hostStrings[i].data, hostStrings[i].length);
         hostname[hostStrings[i].length] = '\0';
-        if(TCP_registerListenSockets(pcm, hostname, *port, application,
-                                     context, connectionCallback, validate, reuseaddr) == UA_STATUSCODE_GOOD)
-            retval = UA_STATUSCODE_GOOD;
+        UA_StatusCode rv = TCP_registerListenSockets(pcm, hostname, *port, application,
+                                                     context, connectionCallback, validate, reuseaddr);
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListener = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
     }
-    return retval;
+    if(anyListener)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
 }
 
 /* Open a TCP connection to a remote host */
@@ -788,8 +923,15 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
     strncpy(hostname, (const char*)addr->data, addr->length);
     hostname[addr->length] = 0;
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP\t| Open a connection to \"%s\" on port %s", hostname, portStr);
+    uintptr_t connectionId;
+    do {
+        connectionId = ++pcm->connectionIdCounter;
+    } while(!connectionId || ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId));
+    if(!validate)
+        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connecting to %s%s%s:%s", connectionId,
+                    strchr(hostname, ':') ? "[" : "", hostname,
+                    strchr(hostname, ':') ? "]" : "", portStr);
 
     /* Create the socket description from the connectString
      * TODO: Make this non-blocking */
@@ -805,64 +947,27 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Create a socket */
-    UA_fd newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
-    if(newSock == UA_INVALID_FD) {
-        UA_freeaddrinfo(info);
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Could not create socket to connect to %s (%s)",
-                           hostname, errno_str));
-        return UA_STATUSCODE_BADDISCONNECT;
-    }
-
-    /* Set the socket options */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    res |= UA_EventLoopZephyr_setNonBlocking(newSock);
-    res |= UA_EventLoopZephyr_setNoSigPipe(newSock);
-    res |= TCP_setNoNagle(newSock);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Could not set socket options: %s", errno_str));
-        UA_freeaddrinfo(info);
-        UA_close(newSock);
-        return res;
-    }
-
-    /* Only validate, don't actually open the connection */
-    if(validate) {
-        UA_freeaddrinfo(info);
-        UA_close(newSock);
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Non-blocking connect */
-    error = UA_connect(newSock, info->ai_addr, (int)info->ai_addrlen);
-    UA_freeaddrinfo(info);
-    if(error != 0 &&
-       UA_ERRNO != UA_INPROGRESS &&
-       UA_ERRNO != UA_WOULDBLOCK) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Connecting the socket to %s failed (%s)",
-                           hostname, errno_str));
-        UA_close(newSock);
-        return UA_STATUSCODE_BADDISCONNECT;
-    }
-
-    /* Allocate the UA_RegisteredFD */
     TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
     if(!newConn) {
-        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error allocating memory for the socket",
-                       (unsigned)newSock);
-        UA_close(newSock);
+        UA_freeaddrinfo(info);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    newConn->rfd.connectionId = connectionId;
+    newConn->rfd.es = &pcm->cm.eventSource;
+    newConn->addresses = info;
+    UA_fd newSock = TCP_tryNextAddress(newConn, validate);
+    if(newSock == UA_INVALID_FD || validate) {
+        TCP_clearCandidates(newConn);
+        UA_free(newConn);
+        if(newSock != UA_INVALID_FD) {
+            UA_close(newSock);
+            return UA_STATUSCODE_GOOD;
+        }
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    }
+    UA_StatusCode res;
 
     newConn->rfd.fd = newSock;
-    newConn->rfd.es = &pcm->cm.eventSource;
     newConn->rfd.eventSourceCB = (UA_FDCallback)TCP_connectionSocketCallback;
     newConn->rfd.listenEvents = UA_FDEVENT_OUT; /* Switched to _IN once the
                                                  * connection is open */
@@ -876,6 +981,7 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "TCP\t| Registering the socket to connect to %s failed", hostname);
         UA_close(newSock);
+        TCP_clearCandidates(newConn);
         UA_free(newConn);
         return res;
     }
@@ -884,13 +990,9 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
-    UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                "TCP %u\t| Opening a connection to \"%s\" on port %s",
-                (unsigned)newSock, hostname, portStr);
-
     /* Signal the new connection to the application as asynchronously opening */
     UA_UNLOCK(&el->elMutex);
-    connectionCallback(&pcm->cm, (uintptr_t)newSock,
+    connectionCallback(&pcm->cm, newConn->rfd.connectionId,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_OPENING, &UA_KEYVALUEMAP_NULL,
                        UA_BYTESTRING_NULL);
@@ -995,7 +1097,12 @@ TCP_eventSourceStart(UA_ConnectionManager *cm) {
 static void *
 TCP_shutdownCB(void *application, UA_RegisteredFD *rfd) {
     UA_ConnectionManager *cm = (UA_ConnectionManager*)application;
-    TCP_shutdown(cm, (TCP_FD*)rfd);
+    TCP_FD *conn = (TCP_FD*)rfd;
+    if((conn->rfd.listenEvents & UA_FDEVENT_OUT) &&
+       (!conn->rfd.dc.callback || conn->rfd.dc.callback == TCP_retry))
+        UA_LOG_INFO(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connection attempt cancelled", conn->rfd.connectionId);
+    TCP_shutdown(cm, conn);
     return NULL;
 }
 
@@ -1003,11 +1110,10 @@ static void
 TCP_eventSourceStop(UA_ConnectionManager *cm) {
     UA_ZephyrConnectionManager *pcm = (UA_ZephyrConnectionManager*)cm;
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)cm->eventSource.eventLoop;
-    (void)el;
 
     UA_LOCK(&el->elMutex);
 
-    UA_LOG_DEBUG(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                  "TCP\t| Shutting down the ConnectionManager");
 
     /* Prevent new connections to open */

@@ -210,6 +210,7 @@ struct UA_RegisteredFD {
 
     ZIP_ENTRY(UA_RegisteredFD) zipPointers; /* Register FD in the EventSource */
     UA_FD fd;
+    uintptr_t connectionId; /* Stable even when TCP replaces the socket. */
     short listenEvents; /* UA_FDEVENT_IN | UA_FDEVENT_OUT*/
 
     /* Information to reopen listen socket */
@@ -229,9 +230,9 @@ struct UA_RegisteredFD {
 #endif
 };
 
-enum ZIP_CMP cmpFD(const UA_FD *a, const UA_FD *b);
+enum ZIP_CMP cmpConnectionId(const uintptr_t *a, const uintptr_t *b);
 typedef ZIP_HEAD(UA_FDTree, UA_RegisteredFD) UA_FDTree;
-ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, UA_FD, fd, cmpFD)
+ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, uintptr_t, connectionId, cmpConnectionId)
 
 typedef struct UA_DeregisteredListenFD {
     LIST_ENTRY(UA_DeregisteredListenFD) pointers;
@@ -253,6 +254,7 @@ typedef struct {
     /* Sorted tree of the FDs */
     size_t fdsSize;
     UA_FDTree fds;
+    uintptr_t connectionIdCounter;
 
     /* Closed listening sockets queued for later reopening */
     UA_DeregisteredListenFDList listenFDs;
@@ -456,6 +458,12 @@ UA_EventLoopPOSIX_cancel(UA_EventLoop *el);
 void
 UA_EventLoopPOSIX_addDelayedCallback(UA_EventLoop *public_el,
                                      UA_DelayedCallback *dc);
+
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error);
 
 _UA_END_DECLS
 

@@ -150,6 +150,37 @@ isFullyConnected(UA_Client *client) {
     return true;
 }
 
+/* Verify the server certificate of the selected endpoint with the certificate
+ * store and the EKU rule of the SecurityPolicy that uses it. The client uses
+ * the certificate when it secures the SecureChannel or encrypts the
+ * UserIdentityToken. Otherwise the client ignores it (OPC UA Part 4, 5.7.2.2:
+ * "If the securityPolicyUri is None and none of the UserTokenPolicies requires
+ * encryption, the Client shall ignore the ApplicationInstanceCertificate"). */
+static UA_StatusCode
+verifyEndpointServerCertificate(UA_Client *client, const UA_SecurityPolicy *sp) {
+    if(client->endpoint.serverCertificate.length == 0)
+        return UA_STATUSCODE_GOOD;
+
+    /* A CertificateGroup without verification accepts all certificates */
+    UA_CertificateGroup *cv = &client->config.certificateVerification;
+    if(cv->verifyCertificate) {
+        UA_StatusCode res = cv->verifyCertificate(cv, &client->endpoint.serverCertificate);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                         "Cannot validate the server certificate "
+                         "defined for the selected endpoint");
+            return res;
+        }
+    } else {
+        UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                       "No certificate store configured. "
+                       "Accepting the server certificate.");
+    }
+
+    return verifyServerCertificateEku(&client->config, sp,
+                                      &client->endpoint.serverCertificate);
+}
+
 static UA_StatusCode
 initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
                     char *logPrefix) {
@@ -209,11 +240,23 @@ initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
         return UA_STATUSCODE_GOOD;
     }
 
+    /* A UserName or Issued token is encrypted with the server certificate. If
+     * the SecureChannel is not secured with it, the certificate has not been
+     * verified so far. */
+    UA_StatusCode res;
+    if((utp->tokenType == UA_USERTOKENTYPE_USERNAME ||
+        utp->tokenType == UA_USERTOKENTYPE_ISSUEDTOKEN) &&
+       utsp->policyType != UA_SECURITYPOLICYTYPE_NONE &&
+       !UA_SecureChannel_hasApplicationSecurity(&client->channel)) {
+        res = verifyEndpointServerCertificate(client, utsp);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
     /* Create an instance of the SecurityPolicy using the server certificate
      * from the endpoint */
-    UA_StatusCode res =
-        utsp->newChannelContext(utsp, &client->endpoint.serverCertificate,
-                                &client->utpSpContext);
+    res = utsp->newChannelContext(utsp, &client->endpoint.serverCertificate,
+                                  &client->utpSpContext);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                      "%s: UserTokenPolicy %S could not be instantiated with the "
@@ -2124,27 +2167,12 @@ initSecurityPolicy(UA_Client *client, const UA_ClientTransport *transport) {
         return (client->channel.securityPolicy == sp) ?
             UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
 
-    /* Verify the remote server certificate */
+    /* Verify the remote server certificate. A SecureChannel with
+     * SecurityPolicy None does not use it; an encrypted UserIdentityToken
+     * verifies it in initUserTokenPolicy. */
     UA_StatusCode res;
-    if(client->endpoint.serverCertificate.length > 0) {
-        /* A CertificateGroup without verification accepts all certificates */
-        UA_CertificateGroup *cv = &client->config.certificateVerification;
-        if(cv->verifyCertificate) {
-            res = cv->verifyCertificate(cv, &client->endpoint.serverCertificate);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                             "Cannot validate the server certificate "
-                             "defined for the selected endpoint");
-                return res;
-            }
-        } else {
-            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                           "No certificate store configured. "
-                           "Accepting the server certificate.");
-        }
-
-        res = verifyServerCertificateEku(&client->config, sp,
-                                         &client->endpoint.serverCertificate);
+    if(sp->policyType != UA_SECURITYPOLICYTYPE_NONE) {
+        res = verifyEndpointServerCertificate(client, sp);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -2561,6 +2589,19 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                client->reconnectWasConnected)
                 res = UA_STATUSCODE_GOOD;
             setConnectStatus(client, res);
+        }
+
+        /* Fail the initial handshake if the peer closes without an ERR.
+         * Recovery of a previously established connection uses backoff. */
+        if((oldState == UA_SECURECHANNELSTATE_CONNECTED ||
+            oldState == UA_SECURECHANNELSTATE_HEL_SENT ||
+            oldState == UA_SECURECHANNELSTATE_ACK_RECEIVED ||
+            oldState == UA_SECURECHANNELSTATE_OPN_SENT) &&
+           !client->reconnectWasConnected && client->connectStatus == UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                           "The connection was closed before the SecureChannel "
+                           "opened. No automatic reconnect.");
+            setConnectStatus(client, UA_STATUSCODE_BADCONNECTIONCLOSED);
         }
 
         /* Try to reconnect. Duplicate the code instead of continue_connect to

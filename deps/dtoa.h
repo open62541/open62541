@@ -37,6 +37,9 @@ extern "C" {
 // null-terminate.
 unsigned dtoa(double d, char* buffer);
 
+// Same contract, using the rounding interval of an IEEE-754 binary32 value.
+unsigned ftoa(float f, char* buffer);
+
 #ifdef __cplusplus
 }
 #endif

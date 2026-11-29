@@ -34,4 +34,36 @@ ZTEST(eventloop, test_wakeup_is_consumed) {
     zassert_equal(el->free(el), UA_STATUSCODE_GOOD);
 }
 
+#if UA_MULTITHREADING >= 100
+static K_THREAD_STACK_DEFINE(lockStack, 2048);
+static struct k_thread lockThread;
+static struct k_sem lockAcquired;
+
+static void
+acquireLock(void *lock, void *unused1, void *unused2) {
+    UA_LOCK((UA_Lock*)lock);
+    UA_LOCK_ASSERT((UA_Lock*)lock);
+    k_sem_give(&lockAcquired);
+    UA_UNLOCK((UA_Lock*)lock);
+}
+
+ZTEST(eventloop, test_recursive_lock_excludes_other_threads) {
+    UA_Lock lock;
+    UA_LOCK_INIT(&lock);
+    k_sem_init(&lockAcquired, 0, 1);
+    UA_LOCK(&lock);
+    UA_LOCK(&lock);
+    UA_LOCK_ASSERT(&lock);
+    k_thread_create(&lockThread, lockStack, K_THREAD_STACK_SIZEOF(lockStack),
+                    acquireLock, &lock, NULL, NULL, K_PRIO_PREEMPT(0), 0, K_NO_WAIT);
+    zassert_equal(k_sem_take(&lockAcquired, K_MSEC(20)), -EAGAIN);
+    UA_UNLOCK(&lock);
+    zassert_equal(k_sem_take(&lockAcquired, K_MSEC(20)), -EAGAIN);
+    UA_UNLOCK(&lock);
+    zassert_equal(k_sem_take(&lockAcquired, K_SECONDS(1)), 0);
+    zassert_equal(k_thread_join(&lockThread, K_SECONDS(1)), 0);
+    UA_LOCK_DESTROY(&lock);
+}
+#endif
+
 ZTEST_SUITE(eventloop, NULL, NULL, NULL, NULL, NULL);

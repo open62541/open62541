@@ -51,9 +51,12 @@ getArgumentsValue(const UA_VariableNode *argRequirements,
 static void *
 getArgumentsNodeCallback(void *context, UA_ReferenceTarget *t) {
     struct GetArgumentsNodeContext *ctx = (struct GetArgumentsNodeContext*)context;
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
     const UA_Node *refTarget =
         UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
                                           UA_NODEATTRIBUTESMASK_NODECLASS |
+                                          UA_NODEATTRIBUTESMASK_BROWSENAME |
                                           UA_NODEATTRIBUTESMASK_VALUE,
                                           UA_REFERENCETYPESET_NONE,
                                           UA_BROWSEDIRECTION_INVALID);
@@ -86,9 +89,45 @@ getArgumentsVariableNode(UA_Server *server, const UA_NodeHead *head,
     return NULL;
 }
 
+static void *
+matchOptionalInputName(void *context, UA_ReferenceTarget *t) {
+    struct GetArgumentsNodeContext *ctx = (struct GetArgumentsNodeContext*)context;
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
+    const UA_Node *description =
+        UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
+                                          UA_NODEATTRIBUTESMASK_NODECLASS |
+                                          UA_NODEATTRIBUTESMASK_BROWSENAME,
+                                          UA_REFERENCETYPESET_NONE,
+                                          UA_BROWSEDIRECTION_INVALID);
+    if(!description)
+        return NULL;
+    /* Argument names have no namespace. */
+    UA_Boolean matches = description->head.nodeClass == UA_NODECLASS_VARIABLE &&
+        UA_String_equal(&ctx->withBrowseName, &description->head.browseName.name);
+    UA_NODESTORE_RELEASE(ctx->server, description);
+    return matches ? t : NULL;
+}
+
+static UA_Boolean
+isOptionalInput(UA_Server *server, const UA_NodeHead *method,
+                const UA_ReferenceTypeSet *optionalRefs, UA_String name) {
+    struct GetArgumentsNodeContext ctx = {server, name};
+    for(size_t i = 0; i < method->referencesSize; ++i) {
+        UA_NodeReferenceKind *rk = &method->references[i];
+        if(rk->isInverse ||
+           !UA_ReferenceTypeSet_contains(optionalRefs, rk->referenceTypeIndex))
+            continue;
+        if(UA_NodeReferenceKind_iterate(rk, matchOptionalInputName, &ctx))
+            return true;
+    }
+    return false;
+}
+
 /* inputArgumentResults has the length request->inputArgumentsSize */
 static UA_StatusCode
 checkAdjustArguments(UA_Server *server, UA_Session *session,
+                     const UA_NodeHead *method,
                      const UA_VariableNode *argRequirements, size_t argsSize,
                      UA_Variant *args, UA_StatusCode *inputArgumentResults) {
     /* Verify that we have a Variant containing UA_Argument (scalar or array) in
@@ -100,24 +139,36 @@ checkAdjustArguments(UA_Server *server, UA_Session *session,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    /* Verify the number of arguments */
-    if(argReqsSize > argsSize)
-        return UA_STATUSCODE_BADARGUMENTSMISSING;
     if(argReqsSize < argsSize)
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
 
-    /* Type-check every argument against the definition */
-    retval = UA_STATUSCODE_GOOD;
     UA_Argument *argReqs = (UA_Argument*)argVal->data;
+    if(argsSize < argReqsSize) {
+        /* Only trailing inputs described as optional may be omitted. */
+        const UA_NodeId optional =
+            UA_NODEID_NUMERIC(0, UA_NS0ID_HASOPTIONALINPUTARGUMENTDESCRIPTION);
+        UA_ReferenceTypeSet refs;
+        if(referenceTypeIndices(server, &optional, &refs, true) != UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADARGUMENTSMISSING;
+        for(size_t i = argsSize; i < argReqsSize; i++) {
+            if(!isOptionalInput(server, method, &refs, argReqs[i].name))
+                return UA_STATUSCODE_BADARGUMENTSMISSING;
+        }
+    }
+
+    /* Type-check the supplied arguments against the definition */
     const char *reason;
-    for(size_t i = 0; i < argReqsSize; ++i) {
+    for(size_t i = 0; i < argsSize; ++i) {
         /* Incompatible value. Try to correct the type if possible. */
         adjustValueType(server, &args[i], &argReqs[i].dataType);
 
-        /* Check */
+        /* compatibleValue accepts empty arrays for any ValueRank. Method
+         * callbacks rely on scalar arguments pointing to a value. */
         if(!compatibleValue(server, session, &argReqs[i].dataType, argReqs[i].valueRank,
                             argReqs[i].arrayDimensionsSize, argReqs[i].arrayDimensions,
-                            &args[i], NULL, &reason)) {
+                            &args[i], NULL, &reason) ||
+           (argReqs[i].valueRank == UA_VALUERANK_SCALAR &&
+            !UA_Variant_isEmpty(&args[i]) && !UA_Variant_isScalar(&args[i]))) {
             inputArgumentResults[i] = UA_STATUSCODE_BADTYPEMISMATCH;
             retval = UA_STATUSCODE_BADINVALIDARGUMENT;
         }
@@ -213,7 +264,7 @@ callMethod(UA_Server *server, UA_Session *session,
                                  UA_STRING("InputArguments"));
     if(inputArguments) {
         res = checkAdjustArguments(server, session,
-                                   inputArguments, inputSize,
+                                   &resolvedMethod->head, inputArguments, inputSize,
                                    inputArgs, result->inputArgumentResults);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)inputArguments);
     } else if(inputSize > 0) {
@@ -358,10 +409,14 @@ callWithMethodAndObject(UA_Server *server, UA_Session *session,
             UA_NODESTORE_GET_SELECTIVE(server, &resolvedMethodId,
                                        UA_NODEATTRIBUTESMASK_NODECLASS |
                                        UA_NODEATTRIBUTESMASK_EXECUTABLE,
-                                       UA_REFERENCETYPESET_NONE,
-                                       UA_BROWSEDIRECTION_INVALID);
+                                       UA_REFERENCETYPESET_ALL,
+                                       UA_BROWSEDIRECTION_FORWARD);
         if(!resolvedMethod) {
             res = UA_STATUSCODE_BADINTERNALERROR;
+            goto errout;
+        }
+        if(resolvedMethod->head.nodeClass != UA_NODECLASS_METHOD) {
+            res = UA_STATUSCODE_BADNODECLASSINVALID;
             goto errout;
         }
     }
@@ -384,14 +439,14 @@ Operation_CallMethod(UA_Server *server, UA_Session *session,
                      UA_CallMethodResult *result) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Get the method node. We only need the nodeClass and browseName
-     * attribute. */
+    /* A directly referenced method is executed using this node. */
     const UA_Node *method =
         UA_NODESTORE_GET_SELECTIVE(server, &request->methodId,
                                    UA_NODEATTRIBUTESMASK_NODECLASS |
-                                   UA_NODEATTRIBUTESMASK_BROWSENAME,
-                                   UA_REFERENCETYPESET_NONE,
-                                   UA_BROWSEDIRECTION_INVALID);
+                                   UA_NODEATTRIBUTESMASK_BROWSENAME |
+                                   UA_NODEATTRIBUTESMASK_EXECUTABLE,
+                                   UA_REFERENCETYPESET_ALL,
+                                   UA_BROWSEDIRECTION_FORWARD);
     if(!method) {
         result->statusCode = UA_STATUSCODE_BADMETHODINVALID;
         return true;

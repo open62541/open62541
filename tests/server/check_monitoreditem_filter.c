@@ -12,6 +12,8 @@
 #include <open62541/server_config_default.h>
 
 #include "client/ua_client_internal.h"
+#include "server/ua_server_internal.h"
+#include "server/ua_subscription.h"
 
 #include <check.h>
 #include <stdlib.h>
@@ -1221,6 +1223,171 @@ START_TEST(Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange)
 }
 END_TEST
 
+static UA_UInt32
+subscriptionMonitoredItemCount(void) {
+    lockServer(server);
+    UA_Subscription *sub = getSubscriptionById(server, subId);
+    UA_Boolean found = (sub != NULL);
+    UA_UInt32 count = found ? sub->monitoredItemsSize : 0;
+    unlockServer(server);
+    ck_assert(found);
+    return count;
+}
+
+START_TEST(Server_MonitoredItemsCreateInvalidTrigger) {
+    /* An out-of-range DataChangeTrigger is an invalid filter. It must be
+     * rejected instead of being stored for later sampling. */
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = (UA_DataChangeTrigger)3;
+    filter.deadbandType = UA_DEADBANDTYPE_NONE;
+    filter.deadbandValue = 0.0;
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    item.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_Client_DataChangeNotificationCallback callbacks[1] = {dataChangeHandler};
+    UA_Client_DeleteMonitoredItemCallback deleteCallbacks[1] = {NULL};
+    void *contexts[1] = {NULL};
+
+    UA_CreateMonitoredItemsRequest createRequest;
+    UA_CreateMonitoredItemsRequest_init(&createRequest);
+    createRequest.subscriptionId = subId;
+    createRequest.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    createRequest.itemsToCreate = &item;
+    createRequest.itemsToCreateSize = 1;
+    UA_UInt32 countBefore = subscriptionMonitoredItemCount();
+    UA_CreateMonitoredItemsResponse createResponse =
+       UA_Client_MonitoredItems_createDataChanges(client, createRequest, contexts,
+                                                  callbacks, deleteCallbacks);
+
+    ck_assert_uint_eq(createResponse.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(createResponse.resultsSize, 1);
+    ck_assert_uint_eq(createResponse.results[0].statusCode,
+                      UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID);
+    UA_CreateMonitoredItemsResponse_clear(&createResponse);
+    ck_assert_uint_eq(subscriptionMonitoredItemCount(), countBefore);
+} END_TEST
+
+START_TEST(Server_MonitoredItemsModifyInvalidTrigger) {
+    /* A valid item must keep its previous parameters when a modify with an
+     * out-of-range trigger is rejected. */
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUS;
+    filter.deadbandType = UA_DEADBANDTYPE_NONE;
+    filter.deadbandValue = 0.0;
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    item.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+    /* Sample each write and retain both samples if both are reported. */
+    item.requestedParameters.samplingInterval = 0.0;
+    item.requestedParameters.queueSize = 2;
+
+    UA_UInt32 newMonitoredItemIds[1] = {0};
+    UA_Client_DataChangeNotificationCallback callbacks[1] = {dataChangeHandler};
+    UA_Client_DeleteMonitoredItemCallback deleteCallbacks[1] = {NULL};
+    void *contexts[1] = {NULL};
+
+    UA_CreateMonitoredItemsRequest createRequest;
+    UA_CreateMonitoredItemsRequest_init(&createRequest);
+    createRequest.subscriptionId = subId;
+    createRequest.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    createRequest.itemsToCreate = &item;
+    createRequest.itemsToCreateSize = 1;
+    UA_CreateMonitoredItemsResponse createResponse =
+       UA_Client_MonitoredItems_createDataChanges(client, createRequest, contexts,
+                                                  callbacks, deleteCallbacks);
+    ck_assert_uint_eq(createResponse.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(createResponse.resultsSize, 1);
+    ck_assert_uint_eq(createResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
+    ck_assert(createResponse.results[0].revisedSamplingInterval == 0.0);
+    ck_assert_uint_ge(createResponse.results[0].revisedQueueSize, 2);
+    newMonitoredItemIds[0] = createResponse.results[0].monitoredItemId;
+    UA_CreateMonitoredItemsResponse_clear(&createResponse);
+
+    /* Consume the initial notification. */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(waitForNotification(1), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert_uint_eq(lastValue.status, UA_STATUSCODE_GOOD);
+    ck_assert(fuzzyLastValueIsEqualTo(40.0));
+
+    /* Modify with an invalid trigger. */
+    UA_MonitoredItemModifyRequest itemModify;
+    UA_MonitoredItemModifyRequest_init(&itemModify);
+    itemModify.monitoredItemId = newMonitoredItemIds[0];
+    itemModify.requestedParameters = item.requestedParameters;
+    UA_DataChangeFilter badFilter;
+    UA_DataChangeFilter_init(&badFilter);
+    badFilter.trigger = (UA_DataChangeTrigger)3;
+    badFilter.deadbandType = UA_DEADBANDTYPE_NONE;
+    badFilter.deadbandValue = 0.0;
+    itemModify.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    itemModify.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    itemModify.requestedParameters.filter.content.decoded.data = &badFilter;
+
+    UA_ModifyMonitoredItemsRequest modifyRequest;
+    UA_ModifyMonitoredItemsRequest_init(&modifyRequest);
+    modifyRequest.subscriptionId = subId;
+    modifyRequest.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    modifyRequest.itemsToModify = &itemModify;
+    modifyRequest.itemsToModifySize = 1;
+    UA_ModifyMonitoredItemsResponse modifyResponse =
+       UA_Client_MonitoredItems_modify(client, modifyRequest);
+    ck_assert_uint_eq(modifyResponse.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(modifyResponse.resultsSize, 1);
+    ck_assert_uint_eq(modifyResponse.results[0].statusCode,
+                      UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID);
+    UA_ModifyMonitoredItemsResponse_clear(&modifyResponse);
+
+    /* STATUS reports only the second write; STATUS_VALUE would report both. */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, 45.0), UA_STATUSCODE_GOOD);
+
+    UA_Double unchangedValue = 45.0;
+    UA_DataValue statusChange;
+    UA_DataValue_init(&statusChange);
+    UA_Variant_setScalar(&statusChange.value, &unchangedValue,
+                         &UA_TYPES[UA_TYPES_DOUBLE]);
+    statusChange.hasValue = true;
+    statusChange.hasStatus = true;
+    statusChange.status = UA_STATUSCODE_UNCERTAIN;
+    ck_assert_uint_eq(UA_Server_writeDataValue(server, outNodeId, statusChange),
+                      UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(waitForNotificationCount(1), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(lastValue.hasStatus);
+    ck_assert_uint_eq(lastValue.status, UA_STATUSCODE_UNCERTAIN);
+    ck_assert(fuzzyLastValueIsEqualTo(45.0));
+
+    UA_DeleteMonitoredItemsRequest deleteRequest;
+    UA_DeleteMonitoredItemsRequest_init(&deleteRequest);
+    deleteRequest.subscriptionId = subId;
+    deleteRequest.monitoredItemIds = newMonitoredItemIds;
+    deleteRequest.monitoredItemIdsSize = 1;
+    UA_DeleteMonitoredItemsResponse deleteResponse =
+        UA_Client_MonitoredItems_delete(client, deleteRequest);
+    ck_assert_uint_eq(deleteResponse.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(deleteResponse.resultsSize, 1);
+    ck_assert_uint_eq(deleteResponse.results[0], UA_STATUSCODE_GOOD);
+    UA_DeleteMonitoredItemsResponse_clear(&deleteResponse);
+} END_TEST
+
 #endif /*UA_ENABLE_SUBSCRIPTIONS*/
 
 static Suite* testSuite_Client(void) {
@@ -1242,6 +1409,8 @@ static Suite* testSuite_Client(void) {
 
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreate);
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange);
+    tcase_add_test(tc_server, Server_MonitoredItemsCreateInvalidTrigger);
+    tcase_add_test(tc_server, Server_MonitoredItemsModifyInvalidTrigger);
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
 
     suite_add_tcase(s, tc_server);
