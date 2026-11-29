@@ -68,8 +68,9 @@ setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
 
     UA_DataValue_clear(&rangeVal);
 
-    /* EURange invalid or NaN? */
-    if(absDeadband < 0.0 || absDeadband != absDeadband) {
+    /* EURange invalid, NaN or infinite? */
+    if(absDeadband < 0.0 || absDeadband != absDeadband ||
+       absDeadband > DBL_MAX) {
         UA_DataValue_clear(&rangeVal);
         return UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED;
     }
