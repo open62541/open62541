@@ -595,6 +595,14 @@ START_TEST(string_equal_edge_cases) {
 
     /* Normal vs empty */
     ck_assert(!UA_String_equal(&normalStr, &emptyStr));
+
+    /* DataChange comparison must not alter the public equality and order. */
+    UA_ByteString nullBytes = UA_BYTESTRING_NULL;
+    UA_ByteString emptyBytes = UA_BYTESTRING("");
+    ck_assert(!UA_ByteString_equal(&nullBytes, &emptyBytes));
+    ck_assert(!UA_ByteString_equal(&emptyBytes, &nullBytes));
+    ck_assert_int_eq(UA_order(&nullBytes, &emptyBytes, &UA_TYPES[UA_TYPES_BYTESTRING]),
+                     UA_ORDER_LESS);
 } END_TEST
 
 static Suite *testSuite_util(void) {
