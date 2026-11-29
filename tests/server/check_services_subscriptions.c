@@ -129,6 +129,16 @@ subscriptionNotificationCallback(UA_Server *server,
     }
 }
 
+#ifdef UA_ENABLE_DIAGNOSTICS
+static void
+createTestSessionDiagnostics(UA_Session *testSession) {
+    /* UA_Session_create skips the address-space setup of CreateSession. */
+    ck_assert_uint_eq(UA_NodeId_print(&testSession->sessionId, &testSession->sessionName),
+                      UA_STATUSCODE_GOOD);
+    createSessionObject(server, testSession);
+}
+#endif
+
 static void
 createSession(void) {
     UA_CreateSessionRequest request;
@@ -136,6 +146,10 @@ createSession(void) {
     request.requestedSessionTimeout = UA_UINT32_MAX;
     lockServer(server);
     UA_StatusCode retval = UA_Session_create(server, NULL, &request, &session);
+#ifdef UA_ENABLE_DIAGNOSTICS
+    if(retval == UA_STATUSCODE_GOOD)
+        createTestSessionDiagnostics(session);
+#endif
     unlockServer(server);
     ck_assert_uint_eq(retval, 0);
 }
@@ -148,6 +162,10 @@ createSecondSession(void) {
     request.requestedSessionTimeout = UA_UINT32_MAX;
     lockServer(server);
     UA_StatusCode retval = UA_Session_create(server, NULL, &request, &session2);
+#ifdef UA_ENABLE_DIAGNOSTICS
+    if(retval == UA_STATUSCODE_GOOD)
+        createTestSessionDiagnostics(session2);
+#endif
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert(session2 != NULL);
@@ -1170,6 +1188,24 @@ START_TEST(Server_transferSubscriptionDiagnostics) {
     UA_UInt32 countAfterTransfer = server->serverDiagnosticsSummary.currentSubscriptionCount;
     ck_assert_uint_eq(countAfterTransfer, initialCount + 1);
 
+#ifdef UA_ENABLE_DIAGNOSTICS
+    lockServer(server);
+    UA_Subscription *received = UA_Session_getSubscriptionById(session2, subscriptionId);
+    ck_assert_ptr_nonnull(received);
+    ck_assert_uint_gt(received->diagnostics.nodesSize, 0);
+    UA_Variant diagnostics;
+    UA_StatusCode res = UA_Server_readValue(server, received->diagnostics.root, &diagnostics);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&diagnostics,
+                                       &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]));
+    const UA_SubscriptionDiagnosticsDataType *data =
+        (const UA_SubscriptionDiagnosticsDataType*)diagnostics.data;
+    ck_assert(UA_NodeId_equal(&data->sessionId, &session2->sessionId));
+    ck_assert_uint_eq(data->subscriptionId, subscriptionId);
+    UA_Variant_clear(&diagnostics);
+    unlockServer(server);
+#endif
+
     /* Close the first session (subscription now belongs to session2) */
     lockServer(server);
     UA_Server_closeSession(server, &session->sessionId);
@@ -1223,10 +1259,6 @@ setBrowseName(UA_Server *server, UA_Session *adminSession,
 
 START_TEST(Server_diagnosticsRejectLongBrowseNames) {
     lockServer(server);
-    UA_String_clear(&session->sessionName);
-    session->sessionName = UA_STRING_ALLOC("diagnostics");
-    createSessionObject(server, session);
-
     UA_BrowsePath bp;
     UA_BrowsePath_init(&bp);
     bp.startingNode = session->sessionId;
@@ -1254,7 +1286,7 @@ START_TEST(Server_diagnosticsRejectLongBrowseNames) {
     ck_assert_ptr_ne(sub, NULL);
     UA_NodeId diagnosticNode;
     UA_NodeId_init(&diagnosticNode);
-    res = UA_NodeId_copy(&sub->ns0Id, &diagnosticNode);
+    res = UA_NodeId_copy(&sub->diagnostics.root, &diagnosticNode);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 

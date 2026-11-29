@@ -78,23 +78,41 @@ fillSubscriptionDiagnostics(UA_Subscription *sub,
              countDisabledMonitoredItemsVisitor, diag);
 }
 
-/* The node context points to the subscription */
+/* Only a fully set up representation on an attached Subscription can be read.
+ * A node left behind by failed deletion has no Subscription pointer. */
+static UA_Subscription *
+findSubscriptionDiagnosticsOwner(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Subscription *sub;
+    LIST_FOREACH(sub, &server->subscriptions, serverListEntry) {
+        if(!sub->session || sub->state == UA_SUBSCRIPTIONSTATE_REMOVING)
+            continue;
+        const UA_SubscriptionDiagnostics *diag = &sub->diagnostics;
+        for(size_t i = 0; i < diag->nodesSize; i++) {
+            if(UA_NodeId_equal(&diag->nodes[i].nodeId, nodeId))
+                return sub;
+        }
+    }
+    return NULL;
+}
+
 static UA_StatusCode
 readSubscriptionDiagnostics(UA_Server *server,
                             const UA_NodeId *sessionId, void *sessionContext,
                             const UA_NodeId *nodeId, void *nodeContext,
                             UA_Boolean sourceTimestamp,
                             const UA_NumericRange *range, UA_DataValue *value) {
-    /* Check the Subscription pointer */
-    UA_Subscription *sub = (UA_Subscription*)nodeContext;
-    if(!sub)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
     /* Read the BrowseName */
     UA_QualifiedName bn;
     UA_StatusCode res = UA_Server_readBrowseName(server, *nodeId, &bn);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+
+    UA_Subscription *sub = findSubscriptionDiagnosticsOwner(server, nodeId);
+    if(!sub) {
+        UA_QualifiedName_clear(&bn);
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    }
 
     /* Set the value */
     UA_SubscriptionDiagnosticsDataType sddt;
@@ -176,28 +194,69 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
 }
 
 void
+removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnostics) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    /* Retire the read binding before any address-space cleanup or destructor.
+     * Keep the identities locally while checking the physical removal. */
+    UA_SubscriptionDiagnostics retired = *diagnostics;
+    memset(diagnostics, 0, sizeof(*diagnostics));
+    if(UA_NodeId_isNull(&retired.root))
+        return;
+
+    UA_StatusCode res = deleteNode(server, retired.root, true);
+    UA_Boolean nodesRemain = false;
+    for(size_t i = 0; i <= retired.nodesSize; i++) {
+        const UA_NodeId *id = (i == 0) ? &retired.root : &retired.nodes[i - 1].nodeId;
+        const UA_Node *node =
+            UA_NODESTORE_GET_SELECTIVE(server, id, UA_NODEATTRIBUTESMASK_NODEID,
+                                       UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+        if(!node)
+            continue;
+        UA_NODESTORE_RELEASE(server, node);
+        nodesRemain = true;
+        break;
+    }
+    if(nodesRemain || (res != UA_STATUSCODE_GOOD &&
+                       res != UA_STATUSCODE_BADNODEIDUNKNOWN)) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                       "Retired subscription diagnostics %N; "
+                       "node removal incomplete or unconfirmed (DeleteNode: %s)",
+                       retired.root, UA_StatusCode_name(res));
+    }
+
+    UA_Array_delete(retired.nodes, retired.nodesSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    UA_NodeId_clear(&retired.root);
+}
+
+UA_StatusCode
 createSubscriptionObject(UA_Server *server, UA_Session *session,
-                         UA_Subscription *sub) {
-    UA_ExpandedNodeId *children = NULL;
-    size_t childrenSize = 0;
-    UA_ReferenceTypeSet refTypes;
-    UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
+                         UA_UInt32 subscriptionId, UA_SubscriptionDiagnostics *out) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_assert(UA_NodeId_isNull(&out->root));
+    UA_SubscriptionDiagnostics pending = {0};
 
     char subIdStr[32];
-    itoaUnsigned(sub->subscriptionId, subIdStr, 10);
+    itoaUnsigned(subscriptionId, subIdStr, 10);
 
     /* Find the NodeId of the SubscriptionDiagnosticsArray */
     UA_BrowsePath bp;
     UA_BrowsePath_init(&bp);
-    bp.startingNode = sub->session->sessionId;
+    bp.startingNode = session->sessionId;
     UA_RelativePathElement rpe[1];
     memset(rpe, 0, sizeof(UA_RelativePathElement) * 1);
     rpe[0].targetName = UA_QUALIFIEDNAME(0, "SubscriptionDiagnosticsArray");
     bp.relativePath.elements = rpe;
     bp.relativePath.elementsSize = 1;
     UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    if(bpr.targetsSize < 1)
-        return;
+    UA_StatusCode res = bpr.statusCode;
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    if(bpr.targetsSize != 1 || bpr.targets[0].remainingPathIndex != UA_UINT32_MAX ||
+       !UA_ExpandedNodeId_isLocal(&bpr.targets[0].targetId)) {
+        res = UA_STATUSCODE_BADNOTFOUND;
+        goto cleanup;
+    }
 
     /* Create an object for the subscription. Instantiates all the mandatory
      * children. */
@@ -211,43 +270,56 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
     UA_CallbackValueSource subDiagSource = {readSubscriptionDiagnostics, NULL};
 
     /* Assign a random free NodeId */
-    UA_StatusCode res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NUMERIC(1, 0),
-                                bpr.targets[0].targetId.nodeId,
-                                refId, browseName, typeId, &var_attr,
-                                &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
-                                &sub->ns0Id);
-    UA_CHECK_STATUS(res, goto cleanup);
-
-    /* Add a second reference from the overall SubscriptionDiagnosticsArray variable */
-    res = addRefWithSession(server, session,  &subDiagArray, &refId, &sub->ns0Id, true);
+    res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NUMERIC(1, 0),
+                  bpr.targets[0].targetId.nodeId, refId, browseName, typeId,
+                  &var_attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
+                  &pending.root);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    /* Get all children (including the variable itself) and set the contenxt + callback */
-    res = referenceTypeIndices(server, &hasComponent, &refTypes, false);
-    if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
-        res = browseRecursive(server, 1, &sub->ns0Id,
-                              UA_BROWSEDIRECTION_FORWARD, &refTypes,
-                              UA_NODECLASS_VARIABLE, true, &childrenSize, &children);
-    }
+    /* Include the root and all of its diagnostic Variable children. */
+    UA_ReferenceTypeSet refTypes;
+    res = referenceTypeIndices(server, &refId, &refTypes, false);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    res = browseRecursive(server, 1, &pending.root, UA_BROWSEDIRECTION_FORWARD,
+                          &refTypes, UA_NODECLASS_VARIABLE, true,
+                          &pending.nodesSize, &pending.nodes);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    /* Add the callback to all variables  */
-    for(size_t i = 0; i < childrenSize; i++) {
-        setVariableNode_callbackValueSource(server, children[i].nodeId, subDiagSource);
-        setNodeContext(server, children[i].nodeId, sub);
+    /* The first result must be the root when includeStartNodes is set. */
+    if(pending.nodesSize == 0 || !UA_NodeId_equal(&pending.nodes[0].nodeId, &pending.root)) {
+        res = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        goto cleanup;
+    }
+    for(size_t i = 0; i < pending.nodesSize; i++) {
+        if(!UA_ExpandedNodeId_isLocal(&pending.nodes[i])) {
+            res = UA_STATUSCODE_BADNODEIDUNKNOWN;
+            goto cleanup;
+        }
+        res = setVariableNode_callbackValueSource(server, pending.nodes[i].nodeId,
+                                                  subDiagSource);
+        if(res != UA_STATUSCODE_GOOD)
+            goto cleanup;
     }
 
-    UA_Array_delete(children, childrenSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    /* This is a server-owned reference, not a client AddReferences operation. */
+    res = addRef(server, subDiagArray, refId, pending.root, true);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    *out = pending;
 
  cleanup:
     UA_BrowsePathResult_clear(&bpr);
     if(res != UA_STATUSCODE_GOOD) {
+        removeSubscriptionObject(server, &pending);
         UA_LOG_WARNING_SESSION(server->config.logging, session,
                                "Creating the subscription diagnostics object failed "
                                "with StatusCode %s", UA_StatusCode_name(res));
     }
+    return res;
 }
 
 /***********************/

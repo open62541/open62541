@@ -269,6 +269,14 @@ typedef enum {
  * subscription is always generated for a Session. But the CloseSession Service
  * may keep Subscriptions intact beyond the Session lifetime. They can then be
  * re-bound to a new Session with the TransferSubscription Service. */
+#ifdef UA_ENABLE_DIAGNOSTICS
+typedef struct {
+    UA_NodeId root;
+    size_t nodesSize;
+    UA_ExpandedNodeId *nodes;
+} UA_SubscriptionDiagnostics;
+#endif
+
 struct UA_Subscription {
     UA_DelayedCallback delayedFreePointers;
     LIST_ENTRY(UA_Subscription) serverListEntry;
@@ -336,7 +344,7 @@ struct UA_Subscription {
     /* Statistics for the server diagnostics. The fields are defined according
      * to the SubscriptionDiagnosticsDataType (Part 5, §12.15). */
 #ifdef UA_ENABLE_DIAGNOSTICS
-    UA_NodeId ns0Id; /* Representation in the Session object */
+    UA_SubscriptionDiagnostics diagnostics;
 
     UA_UInt32 modifyCount;
     UA_UInt32 enableCount;

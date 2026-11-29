@@ -135,6 +135,9 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
             UA_LOG_INFO_SUBSCRIPTION(server->config.logging, sub,
                                      "Detaching the Subscription from the timed-out Session");
             UA_Session_detachSubscription(server, session, sub, true);
+#ifdef UA_ENABLE_DIAGNOSTICS
+            removeSubscriptionObject(server, &sub->diagnostics);
+#endif
         } else {
             UA_Subscription_delete(server, sub, true);
         }
@@ -1599,6 +1602,9 @@ Service_CloseSession(UA_Server *server, UA_SecureChannel *channel,
             UA_LOG_INFO_SUBSCRIPTION(server->config.logging, sub,
                                      "Detaching the Subscription from the Session");
             UA_Session_detachSubscription(server, session, sub, true);
+#ifdef UA_ENABLE_DIAGNOSTICS
+            removeSubscriptionObject(server, &sub->diagnostics);
+#endif
         }
     }
 #endif
