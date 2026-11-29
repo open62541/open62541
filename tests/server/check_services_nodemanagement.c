@@ -1859,6 +1859,46 @@ START_TEST(AddVariableNode_WrongDataType) {
     ck_assert_int_ne(retval, UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(AddVariableNode_BrowseNameNamespaceInvalid) {
+    /* QualifiedName.namespaceIndex must be inside the namespace table. Only
+     * requestedNewNodeId.namespaceIndex was checked, so a BrowseName in a
+     * non-existent namespace was stored and later returned by Browse. */
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "BadBrowseNameNs");
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+
+    UA_UInt16 badNs = (UA_UInt16)(server->namespacesSize + 1);
+    UA_NodeId out;
+    UA_NodeId_init(&out);
+    UA_StatusCode retval =
+        UA_Server_addVariableNode(server, UA_NODEID_STRING(1, "bn.ns.invalid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                  UA_QUALIFIEDNAME(badNs, "bn.ns.invalid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                  attr, NULL, &out);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADBROWSENAMEINVALID);
+
+    /* No node was created. */
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server,
+                          UA_NODEID_STRING(1, "bn.ns.invalid"), &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+
+    /* Control: a BrowseName in a registered namespace succeeds. */
+    UA_UInt16 ns = UA_Server_addNamespace(server, "urn:bn:test");
+    ck_assert_uint_gt(ns, 0);
+    retval = UA_Server_addVariableNode(server, UA_NODEID_STRING(ns, "bn.ns.valid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                  UA_QUALIFIEDNAME(ns, "bn.ns.valid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                  attr, NULL, &out);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&out);
+} END_TEST
+
 START_TEST(AddVariableTypeNode) {
     UA_VariableTypeAttributes attr = UA_VariableTypeAttributes_default;
     attr.displayName = UA_LOCALIZEDTEXT("en-US", "TestVarType");
@@ -3435,6 +3475,7 @@ int main(void) {
     tcase_add_checked_fixture(tc_ext, setup, teardown);
     tcase_add_test(tc_ext, AddObjectNode_InvalidParent);
     tcase_add_test(tc_ext, AddVariableNode_WrongDataType);
+    tcase_add_test(tc_ext, AddVariableNode_BrowseNameNamespaceInvalid);
     tcase_add_test(tc_ext, AddVariableTypeNode);
     tcase_add_test(tc_ext, AddDataTypeNode);
     tcase_add_test(tc_ext, AddReferenceTypeNode);
