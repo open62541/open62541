@@ -1407,6 +1407,15 @@ addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
         return UA_STATUSCODE_BADNODEIDINVALID;
     }
 
+    /* The BrowseName must live in a registered namespace as well. Otherwise the
+     * stored QualifiedName carries an index that is not in the NamespaceArray. */
+    if(item->browseName.namespaceIndex >= server->namespacesSize) {
+        UA_LOG_INFO_SESSION(server->config.logging, session,
+                            "AddNode (%N): BrowseName namespace invalid",
+                            item->requestedNewNodeId.nodeId);
+        return UA_STATUSCODE_BADBROWSENAMEINVALID;
+    }
+
     if(item->nodeAttributes.encoding != UA_EXTENSIONOBJECT_DECODED &&
        item->nodeAttributes.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
