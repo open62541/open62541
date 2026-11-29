@@ -1226,8 +1226,14 @@ UA_StatusCode writeNs0MaxTrustListSize(UA_Server *server);
 #ifdef UA_ENABLE_DIAGNOSTICS
 void createSessionObject(UA_Server *server, UA_Session *session);
 
-void createSubscriptionObject(UA_Server *server, UA_Session *session,
-                              UA_Subscription *sub);
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+UA_StatusCode
+createSubscriptionObject(UA_Server *server, UA_Session *session,
+                         UA_UInt32 subscriptionId, UA_SubscriptionDiagnostics *out);
+
+void
+removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnostics);
+#endif
 
 UA_StatusCode
 readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,

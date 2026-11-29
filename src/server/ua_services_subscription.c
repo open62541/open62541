@@ -144,9 +144,15 @@ Service_CreateSubscription(UA_Server *server, UA_Session *session,
     /* Attach the Subscription to the session */
     UA_Session_attachSubscription(session, sub);
 
-    /* Create representation in the Session object */
 #ifdef UA_ENABLE_DIAGNOSTICS
-    createSubscriptionObject(server, session, sub);
+    /* Keep diagnostics best-effort for newly created Subscriptions. Only
+     * adopt the representation if its Subscription is still attached. */
+    UA_SubscriptionDiagnostics diagnostics = {0};
+    (void)createSubscriptionObject(server, session, sub->subscriptionId, &diagnostics);
+    if(sub->session == session && sub->state != UA_SUBSCRIPTIONSTATE_REMOVING)
+        sub->diagnostics = diagnostics;
+    else
+        removeSubscriptionObject(server, &diagnostics);
 #endif
 
     /* Set the subscription state. This also registers the callback.
@@ -644,18 +650,40 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
         return;
     }
 
+    /* Prepare the new owner's diagnostics before taking a copy of the source.
+     * The node setup can call application code, so revalidate the owners
+     * before copying any Subscription state. */
+#ifdef UA_ENABLE_DIAGNOSTICS
+    UA_SubscriptionDiagnostics diagnostics = {0};
+    result->statusCode =
+        createSubscriptionObject(server, session, *subscriptionId, &diagnostics);
+    if(result->statusCode != UA_STATUSCODE_GOOD)
+        goto abortTransfer;
+    if(session->state == UA_SESSIONSTATE_CLOSED) {
+        result->statusCode = UA_STATUSCODE_BADSESSIONCLOSED;
+        goto abortTransfer;
+    }
+    if(getSubscriptionById(server, *subscriptionId) != sub || sub->session != oldSession) {
+        result->statusCode = UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
+        goto abortTransfer;
+    }
+#endif
+
     /* Set the available sequence numbers */
     result->statusCode = setTransferredSequenceNumbers(sub, result);
-    if(result->statusCode != UA_STATUSCODE_GOOD) {
-        UA_free(newSub);
-        return;
-    }
+    if(result->statusCode != UA_STATUSCODE_GOOD)
+        goto abortTransfer;
 
     /* Create an identical copy of the Subscription struct. The original
      * subscription remains in place until a StatusChange notification has been
      * sent. The elements for lists and queues are moved over manually to ensure
      * that all backpointers are set correctly. */
     memcpy(newSub, sub, sizeof(UA_Subscription));
+    newSub->session = NULL;
+#ifdef UA_ENABLE_DIAGNOSTICS
+    /* Never share the old Session's diagnostics identity with the new owner. */
+    newSub->diagnostics = diagnostics;
+#endif
 
     /* The owner identity remains with (and is freed by) the original */
     newSub->ownerKnown = false;
@@ -665,14 +693,8 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
     /* Set to the same state as the original subscription */
     newSub->publishCallbackId = 0;
     result->statusCode = Subscription_setState(server, newSub, sub->state);
-    if(result->statusCode != UA_STATUSCODE_GOOD) {
-        UA_Array_delete(result->availableSequenceNumbers,
-                        sub->retransmissionQueueSize, &UA_TYPES[UA_TYPES_UINT32]);
-        result->availableSequenceNumbers = NULL;
-        result->availableSequenceNumbersSize = 0;
-        UA_free(newSub);
-        return;
-    }
+    if(result->statusCode != UA_STATUSCODE_GOOD)
+        goto abortTransfer;
 
     /* <-- The point of no return --> */
 
@@ -772,6 +794,17 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
     else
         sub->transferredToAltClientCount++;
 #endif
+    return;
+
+ abortTransfer:
+#ifdef UA_ENABLE_DIAGNOSTICS
+    removeSubscriptionObject(server, &diagnostics);
+#endif
+    UA_Array_delete(result->availableSequenceNumbers,
+                    result->availableSequenceNumbersSize, &UA_TYPES[UA_TYPES_UINT32]);
+    result->availableSequenceNumbers = NULL;
+    result->availableSequenceNumbersSize = 0;
+    UA_free(newSub);
 }
 
 UA_Boolean
