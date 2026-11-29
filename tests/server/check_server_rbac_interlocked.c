@@ -27,6 +27,7 @@
 #include <open62541/nodeids.h>
 
 #include "test_helpers.h"
+#include "ua_server_internal.h"
 #include "ua_server_rbac.h"
 
 #include <check.h>
@@ -55,6 +56,51 @@ static void teardown(void) {
 /* --------------------------------------------------------------------- */
 /* Helpers                                                               */
 /* --------------------------------------------------------------------- */
+
+/* The server evaluates the RolePermissions (ua_server_rbac.h). The tests give
+ * the admin Session their Roles and ask the server directly; the services skip
+ * these checks for the admin Session. */
+static UA_PermissionType
+permissions(const UA_NodeId *nodeId) {
+    UA_PermissionType p = UA_PERMISSIONTYPE_ALL;
+    lockServer(server);
+    getEffectivePermissions(server, &server->adminSession, nodeId, &p);
+    unlockServer(server);
+    return p;
+}
+
+static UA_Boolean
+allows(const UA_NodeId *nodeId, UA_PermissionType permission) {
+    lockServer(server);
+    UA_Boolean res = rbacAllows(server, &server->adminSession, nodeId, permission);
+    unlockServer(server);
+    return res;
+}
+
+static UA_Boolean
+allowsNamespace(UA_UInt16 namespaceIndex, UA_PermissionType permission) {
+    lockServer(server);
+    UA_Boolean res = rbacAllowsNamespace(server, &server->adminSession,
+                                         namespaceIndex, permission);
+    unlockServer(server);
+    return res;
+}
+
+static UA_Boolean
+executableOnObject(const UA_NodeId *methodId, const UA_NodeId *objectId) {
+    return allows(objectId, UA_PERMISSIONTYPE_CALL) &&
+        allows(methodId, UA_PERMISSIONTYPE_CALL);
+}
+
+static UA_Byte
+userAccessLevel(const UA_NodeId *nodeId) {
+    return rbacAccessLevel(permissions(nodeId));
+}
+
+static UA_UInt32
+userWriteMask(const UA_NodeId *nodeId) {
+    return rbacWriteMask(permissions(nodeId));
+}
 
 /* Add a custom role with AuthenticatedUser identity mapping. */
 static UA_NodeId
@@ -191,9 +237,7 @@ START_TEST(Call_interlock_objectOnly) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, mth, roleId,
         UA_PERMISSIONTYPE_BROWSE, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean exec = ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &mth, NULL, &obj, NULL);
+    UA_Boolean exec = executableOnObject(&mth, &obj);
     ck_assert_msg(exec == false,
         "Spec §8.55: CALL on object alone must NOT permit method invocation");
 
@@ -218,9 +262,7 @@ START_TEST(Call_interlock_methodOnly) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, mth, roleId,
         UA_PERMISSIONTYPE_CALL, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean exec = ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &mth, NULL, &obj, NULL);
+    UA_Boolean exec = executableOnObject(&mth, &obj);
     ck_assert_msg(exec == false,
         "Spec §8.55: CALL on method alone must NOT permit method invocation");
 
@@ -244,9 +286,7 @@ START_TEST(Call_interlock_both) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, mth, roleId,
         UA_PERMISSIONTYPE_CALL, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean exec = ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &mth, NULL, &obj, NULL);
+    UA_Boolean exec = executableOnObject(&mth, &obj);
     ck_assert_msg(exec == true,
         "Spec §8.55: CALL on both object and method must permit invocation");
 
@@ -272,9 +312,7 @@ START_TEST(Call_interlock_neither) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, mth, roleId,
         UA_PERMISSIONTYPE_BROWSE, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean exec = ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &mth, NULL, &obj, NULL);
+    UA_Boolean exec = executableOnObject(&mth, &obj);
     ck_assert_msg(exec == false,
         "Spec §8.55: no CALL on either node => method invocation denied");
 
@@ -299,19 +337,16 @@ START_TEST(Browse_does_not_imply_Read) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, v, roleId,
         UA_PERMISSIONTYPE_BROWSE, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_READ) == 0,
         "Spec §8.55 bit 5: BROWSE alone must not grant CurrentRead "
         "(got UserAccessLevel=0x%02x)", ual);
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_WRITE) == 0,
         "BROWSE alone must not grant CurrentWrite");
 
-    UA_Boolean canBrowse = ac->allowBrowseNode(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Boolean canBrowse = allows(&v, UA_PERMISSIONTYPE_BROWSE);
     ck_assert_msg(canBrowse == true,
-        "BROWSE bit must allow allowBrowseNode");
+        "BROWSE bit must allow browsing");
 
     clearAdminSessionRoles();
     UA_Server_deleteNode(server, v, true);
@@ -328,18 +363,15 @@ START_TEST(Read_does_not_imply_Browse) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, v, roleId,
         UA_PERMISSIONTYPE_READ, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_READ) != 0,
         "Spec §8.55 bit 5: READ must drive CurrentRead "
         "(got UserAccessLevel=0x%02x)", ual);
 
-    UA_Boolean canBrowse = ac->allowBrowseNode(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Boolean canBrowse = allows(&v, UA_PERMISSIONTYPE_BROWSE);
     ck_assert_msg(canBrowse == false,
         "Spec §8.55 bit 0: READ alone must not grant Browse "
-        "(got allowBrowseNode=%d)", (int)canBrowse);
+        "(got canBrowse=%d)", (int)canBrowse);
 
     clearAdminSessionRoles();
     UA_Server_deleteNode(server, v, true);
@@ -365,9 +397,7 @@ START_TEST(ReadRolePermissions_distinct_from_Read) {
         "Spec §8.55 bit 1: READ must not imply ReadRolePermissions");
 
     /* The plugin must not advertise WriteRolePermissions in WriteMask. */
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_UInt32 uwm = ac->getUserRightsMask(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_UInt32 uwm = userWriteMask(&v);
     ck_assert_msg((uwm & UA_WRITEMASK_ROLEPERMISSIONS) == 0,
         "READ must not imply WriteRolePermissions (UserWriteMask=0x%08x)",
         uwm);
@@ -388,17 +418,14 @@ START_TEST(Write_does_not_imply_WriteAttribute) {
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, v, roleId,
         UA_PERMISSIONTYPE_WRITE, false, false), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
 
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_WRITE) != 0,
         "Spec §8.55 bit 6: WRITE must drive CurrentWrite "
         "(got UserAccessLevel=0x%02x)", ual);
 
     /* WriteMask must be 0 because WriteAttribute bit is not granted. */
-    UA_UInt32 uwm = ac->getUserRightsMask(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_UInt32 uwm = userWriteMask(&v);
     ck_assert_msg(uwm == 0,
         "Spec §8.55 bit 2: WRITE (Value) must not imply WriteAttribute "
         "(UserWriteMask=0x%08x)", uwm);
@@ -422,9 +449,7 @@ START_TEST(WriteAttribute_does_not_imply_WriteRolePermissions) {
         UA_PERMISSIONTYPE_WRITEATTRIBUTE, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_UInt32 uwm = ac->getUserRightsMask(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_UInt32 uwm = userWriteMask(&v);
 
     ck_assert_msg((uwm & UA_WRITEMASK_ROLEPERMISSIONS) == 0,
         "Spec §8.55 bit 3: WriteAttribute must NOT imply "
@@ -454,9 +479,7 @@ START_TEST(WriteRolePermissions_distinct_bit) {
         UA_PERMISSIONTYPE_WRITEROLEPERMISSIONS, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_UInt32 uwm = ac->getUserRightsMask(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_UInt32 uwm = userWriteMask(&v);
 
     ck_assert_msg((uwm & UA_WRITEMASK_ROLEPERMISSIONS) != 0,
         "Spec §8.55 bit 3: WriteRolePermissions must set "
@@ -656,31 +679,23 @@ START_TEST(GDS_SecurityAdmin_call_and_visibility) {
      * running server; this unit test does not start the GDS driver). */
     ck_assert_uint_eq(initGDSRolePermissions(server), UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
 
     assignRoleToAdminSession(securityAdmin);
-    ck_assert_msg(ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &updateCertificate, NULL, &serverConfig, NULL),
+    ck_assert_msg(executableOnObject(&updateCertificate, &serverConfig),
         "SecurityAdmin must be able to call ServerConfiguration methods");
-    ck_assert_msg(ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &openTrustList, NULL, &trustList, NULL),
+    ck_assert_msg(executableOnObject(&openTrustList, &trustList),
         "SecurityAdmin must have CALL on TrustList object and method");
-    ck_assert_msg(ac->allowBrowseNode(server, ac,
-        &adminSessionId, NULL, &defaultApplicationGroup, NULL),
+    ck_assert_msg(allows(&defaultApplicationGroup, UA_PERMISSIONTYPE_BROWSE),
         "SecurityAdmin must be able to browse CertificateGroups children");
 
     assignRoleToAdminSession(anonymous);
-    ck_assert_msg(!ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &updateCertificate, NULL, &serverConfig, NULL),
+    ck_assert_msg(!executableOnObject(&updateCertificate, &serverConfig),
         "Anonymous must not call ServerConfiguration security methods");
-    ck_assert_msg(!ac->getUserExecutableOnObject(server, ac,
-        &adminSessionId, NULL, &openTrustList, NULL, &trustList, NULL),
+    ck_assert_msg(!executableOnObject(&openTrustList, &trustList),
         "Anonymous must not call TrustList methods");
-    ck_assert_msg(ac->allowBrowseNode(server, ac,
-        &adminSessionId, NULL, &certificateGroups, NULL),
+    ck_assert_msg(allows(&certificateGroups, UA_PERMISSIONTYPE_BROWSE),
         "CertificateGroups is an immediate ServerConfiguration child and remains visible");
-    ck_assert_msg(!ac->allowBrowseNode(server, ac,
-        &adminSessionId, NULL, &defaultApplicationGroup, NULL),
+    ck_assert_msg(!allows(&defaultApplicationGroup, UA_PERMISSIONTYPE_BROWSE),
         "CertificateGroups children must be visible only to SecurityAdmin");
 
     clearAdminSessionRoles();
@@ -702,9 +717,7 @@ START_TEST(WriteHistorizing_distinct_bit) {
         UA_PERMISSIONTYPE_WRITEHISTORIZING, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_UInt32 uwm = ac->getUserRightsMask(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_UInt32 uwm = userWriteMask(&v);
 
     ck_assert_msg((uwm & UA_WRITEMASK_HISTORIZING) != 0,
         "Spec §8.55 bit 4: WriteHistorizing must set "
@@ -735,9 +748,7 @@ START_TEST(ReadHistory_setsHistoryReadAccessLevel) {
         UA_PERMISSIONTYPE_READHISTORY, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
 
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_HISTORYREAD) != 0,
         "Spec §8.55 bit 7: ReadHistory must set HistoryRead "
@@ -765,9 +776,7 @@ START_TEST(InsertHistory_setsHistoryWriteAccessLevel) {
         UA_PERMISSIONTYPE_INSERTHISTORY, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
 
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_HISTORYWRITE) != 0,
         "Spec §8.55 bit 8: InsertHistory must set HistoryWrite "
@@ -792,9 +801,7 @@ START_TEST(ModifyHistory_setsHistoryWriteAccessLevel) {
         UA_PERMISSIONTYPE_MODIFYHISTORY, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
 
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_HISTORYWRITE) != 0,
         "Spec §8.55 bit 9: ModifyHistory must set HistoryWrite "
@@ -816,9 +823,7 @@ START_TEST(DeleteHistory_setsHistoryWriteAccessLevel) {
         UA_PERMISSIONTYPE_DELETEHISTORY, false, false),
         UA_STATUSCODE_GOOD);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Byte ual = ac->getUserAccessLevel(server, ac,
-        &adminSessionId, NULL, &v, NULL);
+    UA_Byte ual = userAccessLevel(&v);
 
     ck_assert_msg((ual & UA_ACCESSLEVELMASK_HISTORYWRITE) != 0,
         "Spec §8.55 bit 10: DeleteHistory must set HistoryWrite "
@@ -856,19 +861,16 @@ START_TEST(AddReference_checked_on_source) {
     item.isForward = true;
     item.targetNodeId.nodeId = tgt;
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean allowed = ac->allowAddReference(server, ac,
-        &adminSessionId, NULL, &item);
+    UA_Boolean allowed = allows(&item.sourceNodeId, UA_PERMISSIONTYPE_ADDREFERENCE);
     ck_assert_msg(allowed == false,
         "Spec §8.55 bit 13: AddReference must be denied without bit "
-        "on source (allowAddReference returned true)");
+        "on source");
 
     /* Now grant AddReference — should be allowed. */
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, src, roleId,
         UA_PERMISSIONTYPE_ADDREFERENCE, false, false),
         UA_STATUSCODE_GOOD);
-    allowed = ac->allowAddReference(server, ac,
-        &adminSessionId, NULL, &item);
+    allowed = allows(&item.sourceNodeId, UA_PERMISSIONTYPE_ADDREFERENCE);
     ck_assert_msg(allowed == true,
         "AddReference must be allowed once bit 13 is granted on source");
 
@@ -897,18 +899,15 @@ START_TEST(RemoveReference_checked_on_source) {
     item.targetNodeId.nodeId = tgt;
     item.deleteBidirectional = true;
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean allowed = ac->allowDeleteReference(server, ac,
-        &adminSessionId, NULL, &item);
+    UA_Boolean allowed = allows(&item.sourceNodeId, UA_PERMISSIONTYPE_REMOVEREFERENCE);
     ck_assert_msg(allowed == false,
         "Spec §8.55 bit 14: RemoveReference must be denied without bit "
-        "on source (allowDeleteReference returned true)");
+        "on source");
 
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, src, roleId,
         UA_PERMISSIONTYPE_REMOVEREFERENCE, false, false),
         UA_STATUSCODE_GOOD);
-    allowed = ac->allowDeleteReference(server, ac,
-        &adminSessionId, NULL, &item);
+    allowed = allows(&item.sourceNodeId, UA_PERMISSIONTYPE_REMOVEREFERENCE);
     ck_assert_msg(allowed == true,
         "RemoveReference must be allowed once bit 14 is granted");
 
@@ -933,18 +932,15 @@ START_TEST(DeleteNode_checked_on_target) {
     item.nodeId = v;
     item.deleteTargetReferences = true;
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean allowed = ac->allowDeleteNode(server, ac,
-        &adminSessionId, NULL, &item);
+    UA_Boolean allowed = allows(&item.nodeId, UA_PERMISSIONTYPE_DELETENODE);
     ck_assert_msg(allowed == false,
         "Spec §8.55 bit 15: DeleteNode must be denied without bit "
-        "on the target node (allowDeleteNode returned true)");
+        "on the target node");
 
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, v, roleId,
         UA_PERMISSIONTYPE_DELETENODE, false, false),
         UA_STATUSCODE_GOOD);
-    allowed = ac->allowDeleteNode(server, ac,
-        &adminSessionId, NULL, &item);
+    allowed = allows(&item.nodeId, UA_PERMISSIONTYPE_DELETENODE);
     ck_assert_msg(allowed == true,
         "DeleteNode must be allowed once bit 15 is granted");
 
@@ -981,12 +977,10 @@ START_TEST(AddNode_checked_on_target_namespace) {
     item.typeDefinition.nodeId =
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE);
 
-    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
-    UA_Boolean allowed = ac->allowAddNode(server, ac,
-        &adminSessionId, NULL, &item);
+    UA_Boolean allowed = allowsNamespace(ns2, UA_PERMISSIONTYPE_ADDNODE);
     ck_assert_msg(allowed == false,
         "Spec §8.55 bit 16: AddNode must be denied without the bit in "
-        "the target namespace default (allowAddNode returned true)");
+        "the target namespace default");
 
     namespacePermission.permissions |= UA_PERMISSIONTYPE_ADDNODE;
     ck_assert_uint_eq(UA_Server_setNamespaceDefaultRolePermissions(
@@ -994,13 +988,12 @@ START_TEST(AddNode_checked_on_target_namespace) {
         UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addRolePermissions(server, parent, roleId,
         UA_PERMISSIONTYPE_BROWSE, true, false), UA_STATUSCODE_GOOD);
-    allowed = ac->allowAddNode(server, ac,
-        &adminSessionId, NULL, &item);
-    /* allowAddNode only decides on the AddNode bit. The AddNodes service
+    allowed = allowsNamespace(ns2, UA_PERMISSIONTYPE_ADDNODE);
+    /* This only decides on the AddNode bit. The AddNodes service
      * additionally requires AddReference (bit 13) on the parent, since the
      * parent is the source of the new Reference. */
     ck_assert_msg(allowed == true,
-        "allowAddNode must be allowed once bit 16 is granted by the target "
+        "AddNode must be allowed once bit 16 is granted by the target "
         "namespace, regardless of the parent permission");
 
     clearAdminSessionRoles();
