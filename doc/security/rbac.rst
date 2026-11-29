@@ -29,9 +29,11 @@ share.  Without a list the namespace default of
 access.  Clients cannot write the RolePermissions attribute.  The local admin
 Session of the C API bypasses all checks.
 
-The services and the default AccessControl plugin check the PermissionType
-bits (``UA_PERMISSIONTYPE_*``) as follows.  The derived UserAccessLevel,
-UserWriteMask and UserExecutable never exceed the Node's own attributes.
+The services check the PermissionType bits (``UA_PERMISSIONTYPE_*``) as
+follows.  The derived UserAccessLevel, UserWriteMask and UserExecutable never
+exceed the Node's own attributes.  The AccessControl plugin is asked after the
+RolePermissions and can only restrict further, so a plugin of the application
+does not switch RBAC off.
 
 .. list-table::
    :header-rows: 1
@@ -48,13 +50,14 @@ UserWriteMask and UserExecutable never exceed the Node's own attributes.
        RolePermissions, Historizing.
    * - ``READ``, ``WRITE``, ``READHISTORY``, ``INSERTHISTORY``,
        ``MODIFYHISTORY``, ``DELETEHISTORY``
-     - UserAccessLevel CurrentRead, CurrentWrite, HistoryRead; HistoryUpdate
-       insert, replace/update, delete.
+     - UserAccessLevel CurrentRead, CurrentWrite, HistoryRead; the HistoryRead
+       service with every history backend; HistoryUpdate insert,
+       replace/update, delete, denied per Node.
    * - ``RECEIVEEVENTS``
      - Event delivery; needed on the EventType and on the SourceNode.
    * - ``CALL``
      - Call, needed on the Object and on the Method; UserExecutable of the
-       Method.
+       Method.  GetSecurityKeys of the SKS also needs it on the SecurityGroup.
    * - ``ADDREFERENCE``, ``REMOVEREFERENCE``, ``DELETENODE``
      - AddReferences / DeleteReferences on the source Node (AddNodes also on
        the parent), DeleteNodes on every deleted Node and child.  The
