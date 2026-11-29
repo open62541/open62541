@@ -23,6 +23,8 @@
 #include "ua_services.h"
 #include "ua_subscription.h"
 
+#include <float.h>
+
 #ifdef UA_ENABLE_SUBSCRIPTIONS /* conditional compilation */
 
 
@@ -249,6 +251,10 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
                 if(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_VALUE ||
                    !valueType || !UA_DataType_isNumeric(valueType))
                     return UA_STATUSCODE_BADFILTERNOTALLOWED;
+                /* An absolute deadband is a finite, non-negative magnitude. */
+                if(!(filter->deadbandValue >= 0.0) ||
+                   filter->deadbandValue > DBL_MAX)
+                    return UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID;
                 break;
             case UA_DEADBANDTYPE_PERCENT: {
                 if(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_VALUE ||

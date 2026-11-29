@@ -16,6 +16,8 @@
 #include "server/ua_subscription.h"
 
 #include <check.h>
+#include <float.h>
+#include <math.h>
 #include <stdlib.h>
 
 #include "test_helpers.h"
@@ -1223,6 +1225,76 @@ START_TEST(Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange)
 }
 END_TEST
 
+static size_t
+monitoredItemCount(void) {
+    lockServer(server);
+    size_t count = server->monitoredItemsSize;
+    unlockServer(server);
+    return count;
+}
+
+START_TEST(Server_MonitoredItemsAbsoluteFilterInvalidDeadband) {
+    const UA_Double invalid[] = {NAN, -1.0, INFINITY};
+    const size_t initialCount = monitoredItemCount();
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter,
+                                        &filter, &UA_TYPES[UA_TYPES_DATACHANGEFILTER]);
+
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        filter.deadbandValue = invalid[i];
+        UA_MonitoredItemCreateResult result =
+            UA_Client_MonitoredItems_createDataChange(client, subId,
+                UA_TIMESTAMPSTORETURN_BOTH, item, NULL, dataChangeHandler, NULL);
+        ck_assert_uint_eq(result.statusCode,
+                          UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID);
+        ck_assert_uint_eq(monitoredItemCount(), initialCount);
+        UA_MonitoredItemCreateResult_clear(&result);
+    }
+}
+END_TEST
+
+START_TEST(Server_MonitoredItemsAbsoluteFilterFiniteBoundaries) {
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    filter.deadbandValue = 0.0;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter,
+                                        &filter, &UA_TYPES[UA_TYPES_DATACHANGEFILTER]);
+    UA_MonitoredItemCreateResult created =
+        UA_Client_MonitoredItems_createDataChange(client, subId,
+            UA_TIMESTAMPSTORETURN_BOTH, item, NULL, dataChangeHandler, NULL);
+    ck_assert_uint_eq(created.statusCode, UA_STATUSCODE_GOOD);
+
+    filter.deadbandValue = DBL_MAX;
+    UA_MonitoredItemModifyRequest modify;
+    UA_MonitoredItemModifyRequest_init(&modify);
+    modify.monitoredItemId = created.monitoredItemId;
+    modify.requestedParameters = item.requestedParameters;
+    UA_MonitoredItemCreateResult_clear(&created);
+
+    UA_ModifyMonitoredItemsRequest request;
+    UA_ModifyMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.itemsToModify = &modify;
+    request.itemsToModifySize = 1;
+    UA_ModifyMonitoredItemsResponse result =
+        UA_Client_MonitoredItems_modify(client, request);
+    ck_assert_uint_eq(result.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.resultsSize, 1);
+    ck_assert_uint_eq(result.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_ModifyMonitoredItemsResponse_clear(&result);
+}
+END_TEST
+
 static UA_UInt32
 subscriptionMonitoredItemCount(void) {
     lockServer(server);
@@ -1409,6 +1481,8 @@ static Suite* testSuite_Client(void) {
 
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreate);
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange);
+    tcase_add_test(tc_server, Server_MonitoredItemsAbsoluteFilterInvalidDeadband);
+    tcase_add_test(tc_server, Server_MonitoredItemsAbsoluteFilterFiniteBoundaries);
     tcase_add_test(tc_server, Server_MonitoredItemsCreateInvalidTrigger);
     tcase_add_test(tc_server, Server_MonitoredItemsModifyInvalidTrigger);
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
