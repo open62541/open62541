@@ -2330,12 +2330,20 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
         CHECK_DATATYPE_SCALAR(UINT32);
         node->variableNode.accessLevel = (UA_Byte)(*(const UA_UInt32*)value & 0xFF);
         break;
-    case UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL:
+    case UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL: {
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE);
         CHECK_USERWRITEMASK(UA_WRITEMASK_MINIMUMSAMPLINGINTERVAL);
         CHECK_DATATYPE_SCALAR(DOUBLE);
-        node->variableNode.minimumSamplingInterval = *(const UA_Double*)value;
+        /* MinimumSamplingInterval is a Duration: -1 (indeterminate) or a
+         * non-negative finite value. */
+        UA_Double msi = *(const UA_Double*)value;
+        if(msi != -1.0 && !(msi >= 0.0 && msi <= UA_DOUBLE_MAX)) {
+            retval = UA_STATUSCODE_BADOUTOFRANGE;
+            break;
+        }
+        node->variableNode.minimumSamplingInterval = msi;
         break;
+    }
     case UA_ATTRIBUTEID_HISTORIZING:
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE);
         CHECK_USERWRITEMASK(UA_WRITEMASK_HISTORIZING);

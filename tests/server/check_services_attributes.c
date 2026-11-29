@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <math.h>
 
 #ifdef __clang__
 //required for ck_assert_ptr_eq and const casting
@@ -2495,6 +2496,93 @@ START_TEST(WriteValue_TimestampWrite) {
     ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts), UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(MinimumSamplingIntervalInvalidValueRejectedOnWrite) {
+    /* MinimumSamplingInterval is a Duration: -1 (indeterminate) or a
+     * non-negative finite value. An accepted +inf later propagates into the
+     * sampling interval of MonitoredItems and makes their creation fail with
+     * BadInternalError. */
+    UA_NodeId id = UA_NODEID_STRING(1, "the.answer");
+    const UA_Double invalid[] = {INFINITY, NAN, -5.0, -0.5};
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        UA_WriteValue wv;
+        UA_WriteValue_init(&wv);
+        wv.nodeId = id;
+        wv.attributeId = UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL;
+        UA_Variant_setScalar(&wv.value.value, (void*)&invalid[i],
+                             &UA_TYPES[UA_TYPES_DOUBLE]);
+        wv.value.hasValue = true;
+        ck_assert_uint_eq(UA_Server_write(server, &wv),
+                          UA_STATUSCODE_BADOUTOFRANGE);
+        UA_Double back = -123.0;
+        ck_assert_uint_eq(UA_Server_readMinimumSamplingInterval(server, id, &back),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(back == 0.0);
+    }
+
+    /* -1 (indeterminate) and a positive interval remain valid. */
+    const UA_Double valid[] = {-1.0, 250.0};
+    for(size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        UA_WriteValue wv;
+        UA_WriteValue_init(&wv);
+        wv.nodeId = id;
+        wv.attributeId = UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL;
+        UA_Variant_setScalar(&wv.value.value, (void*)&valid[i],
+                             &UA_TYPES[UA_TYPES_DOUBLE]);
+        wv.value.hasValue = true;
+        ck_assert_uint_eq(UA_Server_write(server, &wv), UA_STATUSCODE_GOOD);
+        UA_Double back = -123.0;
+        ck_assert_uint_eq(UA_Server_readMinimumSamplingInterval(server, id, &back),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(back == valid[i]);
+    }
+} END_TEST
+
+START_TEST(MinimumSamplingIntervalInvalidValueRejectedOnAddNode) {
+    const UA_Double invalid[] = {INFINITY, NAN, -5.0};
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        UA_VariableAttributes attr = UA_VariableAttributes_default;
+        attr.minimumSamplingInterval = invalid[i];
+        attr.displayName = UA_LOCALIZEDTEXT("en-US", "msi invalid");
+        UA_NodeId outId;
+        UA_NodeId_init(&outId);
+        UA_StatusCode res = UA_Server_addVariableNode(
+            server, UA_NODEID_NUMERIC(1, 9300),
+            UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+            UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+            UA_QUALIFIEDNAME(1, "msi invalid"),
+            UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+            attr, NULL, &outId);
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFRANGE);
+        UA_NodeId check;
+        UA_NodeId_init(&check);
+        ck_assert_uint_eq(UA_Server_readNodeId(
+                              server, UA_NODEID_NUMERIC(1, 9300), &check),
+                          UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_NodeId_clear(&check);
+        UA_NodeId_clear(&outId);
+    }
+
+    /* Control: the same call with a valid interval succeeds. */
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.minimumSamplingInterval = 250.0;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "msi valid");
+    UA_NodeId outId;
+    UA_NodeId_init(&outId);
+    UA_StatusCode res = UA_Server_addVariableNode(
+        server, UA_NODEID_NUMERIC(1, 9301),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "msi valid"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &outId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_Double back = -123.0;
+    ck_assert_uint_eq(UA_Server_readMinimumSamplingInterval(server, outId, &back),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(back == 250.0);
+    UA_NodeId_clear(&outId);
+} END_TEST
+
 static Suite * testSuite_services_attributes(void) {
     Suite *s = suite_create("services_attributes_read");
 
@@ -2582,6 +2670,15 @@ static Suite * testSuite_services_attributes(void) {
                    SwitchDataSourceToInternalDoesNotRead);
 
     suite_add_tcase(s, tc_writeSingleAttributes);
+
+    TCase *tc_minimumSamplingInterval =
+        tcase_create("minimumSamplingInterval");
+    tcase_add_checked_fixture(tc_minimumSamplingInterval, setup, teardown);
+    tcase_add_test(tc_minimumSamplingInterval,
+                   MinimumSamplingIntervalInvalidValueRejectedOnWrite);
+    tcase_add_test(tc_minimumSamplingInterval,
+                   MinimumSamplingIntervalInvalidValueRejectedOnAddNode);
+    suite_add_tcase(s, tc_minimumSamplingInterval);
 
     TCase *tc_permissions = tcase_create("Attribute write permissions");
     tcase_add_checked_fixture(tc_permissions, setupPermissionWrites, teardownPermissionWrites);
