@@ -2716,7 +2716,8 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
     /* Check the ReferenceType and get the index */
     const UA_Node *refType =
         UA_NODESTORE_GET_SELECTIVE(server, &item->referenceTypeId,
-                                   UA_NODEATTRIBUTESMASK_NODECLASS,
+                                   UA_NODEATTRIBUTESMASK_NODECLASS |
+                                   UA_NODEATTRIBUTESMASK_ISABSTRACT,
                                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
     if(!refType) {
         UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -2731,6 +2732,15 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
                              item->referenceTypeId);
         UA_NODESTORE_RELEASE(server, refType);
         *retval = UA_STATUSCODE_BADREFERENCETYPEIDINVALID;
+        return;
+    }
+    /* References with an abstract ReferenceType cannot be instantiated. */
+    if(refType->referenceTypeNode.isAbstract) {
+        UA_LOG_DEBUG_SESSION(server->config.logging, session,
+                             "Cannot add reference - ReferenceType %N is abstract",
+                             item->referenceTypeId);
+        UA_NODESTORE_RELEASE(server, refType);
+        *retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
         return;
     }
     UA_Byte refTypeIndex = refType->referenceTypeNode.referenceTypeIndex;

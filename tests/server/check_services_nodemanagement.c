@@ -1802,6 +1802,40 @@ START_TEST(AddReference_InvalidRefType) {
     ck_assert_int_ne(st, UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(AddReference_AbstractRefType_rejected) {
+    /* Part 3: references with an abstract ReferenceType shall not be added.
+     * AddNodes already rejects an abstract parent reference; AddReferences
+     * must reject the same types. */
+    UA_NodeId objectsNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId sourceId = addObjInstance(objectsNodeId, "absRefSrc");
+    UA_NodeId targetId = addObjInstance(objectsNodeId, "absRefTgt");
+
+    UA_ExpandedNodeId targetExpId;
+    UA_ExpandedNodeId_init(&targetExpId);
+    targetExpId.nodeId = targetId;
+
+    const UA_UInt32 abstractRefs[] = {
+        UA_NS0ID_REFERENCES,
+        UA_NS0ID_HIERARCHICALREFERENCES,
+        UA_NS0ID_HASCHILD,
+        UA_NS0ID_AGGREGATES
+    };
+    for(size_t i = 0; i < sizeof(abstractRefs) / sizeof(abstractRefs[0]); i++) {
+        UA_StatusCode st =
+            UA_Server_addReference(server, sourceId,
+                                   UA_NODEID_NUMERIC(0, abstractRefs[i]),
+                                   targetExpId, true);
+        ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    }
+
+    /* Control: a concrete reference type is accepted. */
+    UA_StatusCode st =
+        UA_Server_addReference(server, sourceId,
+                               UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                               targetExpId, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(AddReference_InvalidTargetNodeClass) {
     UA_NodeId refTypeId = registerRefType("HasTypedRef", "IsTypedRefOf");
     UA_NodeId objectsNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
@@ -3073,6 +3107,7 @@ int main(void) {
     tcase_add_test(tc_addreferences, AddDoubleReference);
     tcase_add_test(tc_addreferences, DeleteReference);
     tcase_add_test(tc_addreferences, AddReference_InvalidRefType);
+    tcase_add_test(tc_addreferences, AddReference_AbstractRefType_rejected);
     tcase_add_test(tc_addreferences, AddReference_InvalidTargetNodeClass);
     tcase_add_test(tc_addreferences, AddReference_NonRefTypeAsRefType_rejected);
     tcase_add_test(tc_addreferences, AddReference_SourceNodeUnknown_rejected);
