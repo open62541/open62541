@@ -325,13 +325,19 @@ if(NOT UA_ARCHITECTURE_LWIP)
     ua_add_test(check_eventloop_tcp_dns.c)
 endif()
 ua_add_test(check_eventloop_udp.c)
-if(UA_ARCHITECTURE_POSIX AND NOT UA_ARCHITECTURE_LWIP)
+if(UA_ARCHITECTURE_POSIX)
     ua_add_test(check_eventloop_udp_dns.c)
-    ua_add_test(check_eventloop_tcp_candidates.c)
+    if(NOT UA_ARCHITECTURE_LWIP)
+        ua_add_test(check_eventloop_tcp_candidates.c)
+    endif()
 endif()
 
 if(UA_ARCHITECTURE_LWIP AND UA_ARCHITECTURE_POSIX)
     ua_add_test(check_eventloop_lwip.c)
+    ua_add_test(check_eventloop_lwip_dns.c)
+    target_link_options(check_eventloop_lwip_dns PRIVATE
+        -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo
+        -Wl,--wrap=lwip_getaddrinfo -Wl,--wrap=lwip_freeaddrinfo)
     set_tests_properties(check_eventloop_lwip PROPERTIES TIMEOUT 120)
 endif()
 
