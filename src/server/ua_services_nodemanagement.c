@@ -22,9 +22,7 @@
 #include "ua_server_internal.h"
 #include "ua_services.h"
 
-#ifdef UA_ENABLE_RBAC
 #include "ua_server_rbac.h"
-#endif
 
 /*********************/
 /* Edit Node Context */
@@ -1402,17 +1400,27 @@ addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
             const UA_AddNodesItem *item, UA_NodeId *outNewNodeId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Do not check access for server */
-    if(session != &server->adminSession && server->config.accessControl.allowAddNode) {
-        if(!server->config.accessControl.
-           allowAddNode(server, &server->config.accessControl,
-                        &session->sessionId, session->context, item)) {
+    /* Do not check access for server. AddNode is a permission of the namespace
+     * of the new Node (Part 3, 8.55). */
+    if(session != &server->adminSession) {
+        if(!rbacAllowsNamespace(server, session,
+                                item->requestedNewNodeId.nodeId.namespaceIndex,
+                                UA_PERMISSIONTYPE_ADDNODE))
             return UA_STATUSCODE_BADUSERACCESSDENIED;
-        }
+        if(server->config.accessControl.allowAddNode &&
+           !server->config.accessControl.
+           allowAddNode(server, &server->config.accessControl,
+                        &session->sessionId, session->context, item))
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
     /* The reference from the parent modifies the parent: require AddReference
      * there. Only for the requested Node, not for instantiated children. */
+    if(session != &server->adminSession &&
+       !UA_NodeId_isNull(&item->parentNodeId.nodeId) &&
+       !rbacAllows(server, session, &item->parentNodeId.nodeId,
+                   UA_PERMISSIONTYPE_ADDREFERENCE))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(session != &server->adminSession &&
        server->config.accessControl.allowAddReference &&
        !UA_NodeId_isNull(&item->parentNodeId.nodeId)) {
@@ -2506,12 +2514,13 @@ checkDeleteNodeSetAccess(UA_Server *server, UA_Session *session,
                          const UA_DeleteNodesItem *item, const RefTree *refTree) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_AccessControl *ac = &server->config.accessControl;
-    if(!ac->allowDeleteNode)
-        return UA_STATUSCODE_GOOD;
     UA_DeleteNodesItem childItem = *item;
     for(size_t i = 1; i < refTree->size; i++) {
         childItem.nodeId = refTree->targets[i].nodeId;
-        if(!ac->allowDeleteNode(server, ac, &session->sessionId,
+        if(!rbacAllows(server, session, &childItem.nodeId, UA_PERMISSIONTYPE_DELETENODE))
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
+        if(ac->allowDeleteNode &&
+           !ac->allowDeleteNode(server, ac, &session->sessionId,
                                 session->context, &childItem))
             return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
@@ -2547,13 +2556,14 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Do not check access for server */
-    if(session != &server->adminSession && server->config.accessControl.allowDeleteNode) {
-        if(!server->config.accessControl.
-           allowDeleteNode(server, &server->config.accessControl,
-                           &session->sessionId, session->context, item)) {
-            *result = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
-        }
+    if(session != &server->adminSession &&
+       (!rbacAllows(server, session, &item->nodeId, UA_PERMISSIONTYPE_DELETENODE) ||
+        (server->config.accessControl.allowDeleteNode &&
+         !server->config.accessControl.
+         allowDeleteNode(server, &server->config.accessControl,
+                         &session->sessionId, session->context, item)))) {
+        *result = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
     }
 
     /* UA_Node_hasSubTypeOrInstances looks at the HasSubtype and
@@ -2748,14 +2758,15 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
     UA_Boolean firstChanged = false;
     UA_Boolean secondChanged = false;
 
-    /* Check access rights */
-    if(session != &server->adminSession && server->config.accessControl.allowAddReference) {
-        if (!server->config.accessControl.
-                allowAddReference(server, &server->config.accessControl,
-                                  &session->sessionId, session->context, item)) {
-            *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
-        }
+    /* Check access rights. AddReference is checked on the source Node. */
+    if(session != &server->adminSession &&
+       (!rbacAllows(server, session, &item->sourceNodeId, UA_PERMISSIONTYPE_ADDREFERENCE) ||
+        (server->config.accessControl.allowAddReference &&
+         !server->config.accessControl.
+         allowAddReference(server, &server->config.accessControl,
+                           &session->sessionId, session->context, item)))) {
+        *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
     }
 
     /* TODO: Currently no expandednodeids are allowed */
@@ -2981,15 +2992,17 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session, void *co
                                 UA_StatusCode *retval) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Do not check access for server */
+    /* Do not check access for server. RemoveReference is checked on the source
+     * Node. */
     if(session != &server->adminSession &&
-       server->config.accessControl.allowDeleteReference) {
-        if(!server->config.accessControl.
-           allowDeleteReference(server, &server->config.accessControl,
-                                &session->sessionId, session->context, item)) {
-            *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
-        }
+       (!rbacAllows(server, session, &item->sourceNodeId,
+                    UA_PERMISSIONTYPE_REMOVEREFERENCE) ||
+        (server->config.accessControl.allowDeleteReference &&
+         !server->config.accessControl.
+         allowDeleteReference(server, &server->config.accessControl,
+                              &session->sessionId, session->context, item)))) {
+        *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
     }
 
     /* Check the ReferenceType and get the RefTypeIndex */

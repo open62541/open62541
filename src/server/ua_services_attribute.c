@@ -25,9 +25,7 @@
 #include "ua_server_internal.h"
 #include "ua_services.h"
 
-#ifdef UA_ENABLE_RBAC
 #include "ua_server_rbac.h"
-#endif
 
 #ifdef UA_ENABLE_HISTORIZING
 #include <open62541/plugin/historydatabase.h>
@@ -87,7 +85,9 @@ getUserWriteMask(UA_Server *server, const UA_Session *session,
     UA_LOCK_ASSERT(&server->serviceMutex);
     if(session == &server->adminSession)
         return 0xFFFFFFFF; /* the local admin user has all rights */
-    return head->writeMask & server->config.accessControl.
+    return head->writeMask &
+        rbacWriteMask(getNodePermissions(server, session, (const UA_Node*)head)) &
+        server->config.accessControl.
         getUserRightsMask(server, &server->config.accessControl,
                           session ? &session->sessionId : NULL,
                           session ? session->context : NULL,
@@ -108,7 +108,9 @@ getUserAccessLevel(UA_Server *server, const UA_Session *session,
     UA_LOCK_ASSERT(&server->serviceMutex);
     if(session == &server->adminSession)
         return 0xFF; /* the local admin user has all rights */
-    return node->accessLevel & server->config.accessControl.
+    return node->accessLevel &
+        rbacAccessLevel(getNodePermissions(server, session, (const UA_Node*)node)) &
+        server->config.accessControl.
         getUserAccessLevel(server, &server->config.accessControl,
                            session ? &session->sessionId : NULL,
                            session ? session->context : NULL,
@@ -121,7 +123,9 @@ getUserExecutable(UA_Server *server, const UA_Session *session,
     UA_LOCK_ASSERT(&server->serviceMutex);
     if(session == &server->adminSession)
         return true; /* the local admin user has all rights */
-    return node->executable & server->config.accessControl.
+    return node->executable &&
+        rbacAllowsNode(server, session, (const UA_Node*)node, UA_PERMISSIONTYPE_CALL) &&
+        server->config.accessControl.
         getUserExecutable(server, &server->config.accessControl,
                           session ? &session->sessionId : NULL,
                           session ? session->context : NULL,
@@ -141,16 +145,9 @@ readRolePermissions(UA_Server *server, UA_Session *session,
      * Subscription) there are none. */
     if(!session)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    if(session != &server->adminSession) {
-        UA_UInt32 effectivePerms = 0;
-        UA_StatusCode res =
-            UA_Server_getEffectivePermissions(server, &session->sessionId,
-                                              &node->head.nodeId, &effectivePerms);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-        if(!(effectivePerms & UA_PERMISSIONTYPE_READROLEPERMISSIONS))
-            return UA_STATUSCODE_BADUSERACCESSDENIED;
-    }
+    if(session != &server->adminSession &&
+       !rbacAllowsNode(server, session, node, UA_PERMISSIONTYPE_READROLEPERMISSIONS))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
 
     /* Check if node has a valid permission index */
     if(node->head.permissionIndex == UA_PERMISSION_INDEX_INVALID) {
@@ -668,7 +665,8 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
     if(session != &server->adminSession &&
        id->attributeId != UA_ATTRIBUTEID_VALUE &&
        id->attributeId != UA_ATTRIBUTEID_ROLEPERMISSIONS &&
-       (!session || !server->config.accessControl.allowBrowseNode(
+       (!session || !rbacAllowsNode(server, session, node, UA_PERMISSIONTYPE_BROWSE) ||
+        !server->config.accessControl.allowBrowseNode(
             server, &server->config.accessControl,
             &session->sessionId, session->context,
             &node->head.nodeId, node->head.context))) {
@@ -2668,6 +2666,55 @@ UA_Server_writeAccessRestrictions(UA_Server *server, const UA_NodeId nodeId,
 }
 
 #ifdef UA_ENABLE_HISTORIZING
+enum HistoryReadKind {
+    HISTORYREAD_RAW,
+    HISTORYREAD_MODIFIED,
+    HISTORYREAD_EVENT,
+    HISTORYREAD_PROCESSED,
+    HISTORYREAD_ATTIME
+};
+
+/* Forward the Nodes to the history backend. It writes the results by
+ * position. */
+static void
+historyReadBackend(UA_Server *server, UA_Session *session,
+                   const UA_HistoryReadRequest *request,
+                   enum HistoryReadKind readKind, size_t nodesSize,
+                   const UA_HistoryReadValueId *nodes,
+                   UA_HistoryReadResponse *response, void **historyData) {
+#define CALL_HISTORY_READ(FUNC, DETAILS, DATA)                               \
+    FUNC(server, server->config.historyDatabase.context,                    \
+         &session->sessionId, session->context, &request->requestHeader,    \
+         (const DETAILS*)request->historyReadDetails.content.decoded.data,  \
+         request->timestampsToReturn, request->releaseContinuationPoints,   \
+         nodesSize, nodes, response, (DATA * const * const)historyData)
+
+    switch(readKind) {
+    case HISTORYREAD_RAW:
+        CALL_HISTORY_READ(server->config.historyDatabase.readRaw,
+                          UA_ReadRawModifiedDetails, UA_HistoryData);
+        break;
+    case HISTORYREAD_MODIFIED:
+        CALL_HISTORY_READ(server->config.historyDatabase.readModified,
+                          UA_ReadRawModifiedDetails, UA_HistoryModifiedData);
+        break;
+    case HISTORYREAD_EVENT:
+        CALL_HISTORY_READ(server->config.historyDatabase.readEvent,
+                          UA_ReadEventDetails, UA_HistoryEvent);
+        break;
+    case HISTORYREAD_PROCESSED:
+        CALL_HISTORY_READ(server->config.historyDatabase.readProcessed,
+                          UA_ReadProcessedDetails, UA_HistoryData);
+        break;
+    case HISTORYREAD_ATTIME:
+        CALL_HISTORY_READ(server->config.historyDatabase.readAtTime,
+                          UA_ReadAtTimeDetails, UA_HistoryData);
+        break;
+    }
+
+#undef CALL_HISTORY_READ
+}
+
 UA_Boolean
 Service_HistoryRead(UA_Server *server, UA_Session *session,
                     const void *request_, void *response_) {
@@ -2685,13 +2732,7 @@ Service_HistoryRead(UA_Server *server, UA_Session *session,
         return true;
     }
 
-    enum HistoryReadKind {
-        HISTORYREAD_RAW,
-        HISTORYREAD_MODIFIED,
-        HISTORYREAD_EVENT,
-        HISTORYREAD_PROCESSED,
-        HISTORYREAD_ATTIME
-    } readKind;
+    enum HistoryReadKind readKind;
     const UA_DataType *historyDataType = &UA_TYPES[UA_TYPES_HISTORYDATA];
     if(request->historyReadDetails.content.decoded.type ==
        &UA_TYPES[UA_TYPES_READRAWMODIFIEDDETAILS]) {
@@ -2774,38 +2815,38 @@ Service_HistoryRead(UA_Server *server, UA_Session *session,
                                     data, historyDataType);
         historyData[i] = data;
     }
-#define CALL_HISTORY_READ(FUNC, DETAILS, DATA)                               \
-    FUNC(server, server->config.historyDatabase.context,                    \
-         &session->sessionId, session->context, &request->requestHeader,    \
-         (const DETAILS*)request->historyReadDetails.content.decoded.data,  \
-         request->timestampsToReturn, request->releaseContinuationPoints,   \
-         request->nodesToReadSize, request->nodesToRead, response,          \
-         (DATA * const * const)historyData)
 
-    switch(readKind) {
-    case HISTORYREAD_RAW:
-        CALL_HISTORY_READ(server->config.historyDatabase.readRaw,
-                          UA_ReadRawModifiedDetails, UA_HistoryData);
-        break;
-    case HISTORYREAD_MODIFIED:
-        CALL_HISTORY_READ(server->config.historyDatabase.readModified,
-                          UA_ReadRawModifiedDetails, UA_HistoryModifiedData);
-        break;
-    case HISTORYREAD_EVENT:
-        CALL_HISTORY_READ(server->config.historyDatabase.readEvent,
-                          UA_ReadEventDetails, UA_HistoryEvent);
-        break;
-    case HISTORYREAD_PROCESSED:
-        CALL_HISTORY_READ(server->config.historyDatabase.readProcessed,
-                          UA_ReadProcessedDetails, UA_HistoryData);
-        break;
-    case HISTORYREAD_ATTIME:
-        CALL_HISTORY_READ(server->config.historyDatabase.readAtTime,
-                          UA_ReadAtTimeDetails, UA_HistoryData);
-        break;
+    /* The Session needs ReadHistory on the Node (Part 3, 8.55). The backend
+     * only gets the Nodes that the Session may read. */
+    UA_Boolean denied = false;
+    if(session != &server->adminSession) {
+        for(size_t i = 0; i < request->nodesToReadSize; i++) {
+            if(rbacAllows(server, session, &request->nodesToRead[i].nodeId,
+                          UA_PERMISSIONTYPE_READHISTORY))
+                continue;
+            response->results[i].statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
+            denied = true;
+        }
     }
 
-#undef CALL_HISTORY_READ
+    if(!denied) {
+        historyReadBackend(server, session, request, readKind,
+                           request->nodesToReadSize, request->nodesToRead,
+                           response, historyData);
+    } else {
+        /* Forward the permitted Nodes one by one */
+        for(size_t i = 0; i < request->nodesToReadSize; i++) {
+            if(response->results[i].statusCode == UA_STATUSCODE_BADUSERACCESSDENIED)
+                continue;
+            UA_HistoryReadResponse single = *response;
+            single.results = &response->results[i];
+            single.resultsSize = 1;
+            historyReadBackend(server, session, request, readKind, 1,
+                               &request->nodesToRead[i], &single, &historyData[i]);
+            response->responseHeader = single.responseHeader;
+        }
+    }
+
     UA_free(historyData);
 
     return true;
@@ -2844,6 +2885,19 @@ Service_HistoryUpdate(UA_Server *server, UA_Session *session,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
+            const UA_UpdateDataDetails *details =
+                (const UA_UpdateDataDetails*)updateDetailsData;
+            UA_PermissionType needed = 0;
+            if(details->performInsertReplace == UA_PERFORMUPDATETYPE_INSERT)
+                needed = UA_PERMISSIONTYPE_INSERTHISTORY;
+            else if(details->performInsertReplace == UA_PERFORMUPDATETYPE_REPLACE ||
+                    details->performInsertReplace == UA_PERFORMUPDATETYPE_UPDATE)
+                needed = UA_PERMISSIONTYPE_MODIFYHISTORY;
+            if(needed != 0 && session != &server->adminSession &&
+               !rbacAllows(server, session, &details->nodeId, needed)) {
+                response->results[i].statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
+                continue;
+            }
             server->config.historyDatabase.
                 updateData(server, server->config.historyDatabase.context,
                            &session->sessionId, session->context,
@@ -2856,6 +2910,13 @@ Service_HistoryUpdate(UA_Server *server, UA_Session *session,
         if(updateDetailsType == &UA_TYPES[UA_TYPES_DELETERAWMODIFIEDDETAILS]) {
             if(!server->config.historyDatabase.deleteRawModified) {
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
+                continue;
+            }
+            if(session != &server->adminSession &&
+               !rbacAllows(server, session,
+                           &((const UA_DeleteRawModifiedDetails*)updateDetailsData)->nodeId,
+                           UA_PERMISSIONTYPE_DELETEHISTORY)) {
+                response->results[i].statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
                 continue;
             }
             server->config.historyDatabase.
