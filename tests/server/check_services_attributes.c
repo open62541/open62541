@@ -2502,7 +2502,9 @@ START_TEST(MinimumSamplingIntervalInvalidValueRejectedOnWrite) {
      * sampling interval of MonitoredItems and makes their creation fail with
      * BadInternalError. */
     UA_NodeId id = UA_NODEID_STRING(1, "the.answer");
-    const UA_Double invalid[] = {INFINITY, NAN, -5.0, -0.5};
+    /* Non-const: UA_Variant_setScalar takes an unqualified pointer and a
+     * cast from const would trip -Werror=cast-qual in the CI matrix. */
+    UA_Double invalid[] = {INFINITY, NAN, -5.0, -0.5};
     for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         UA_WriteValue wv;
         UA_WriteValue_init(&wv);
@@ -2519,8 +2521,8 @@ START_TEST(MinimumSamplingIntervalInvalidValueRejectedOnWrite) {
         ck_assert(back == 0.0);
     }
 
-    /* -1 (indeterminate) and a positive interval remain valid. */
-    const UA_Double valid[] = {-1.0, 250.0};
+    /* Indeterminate, continuous, and a positive interval remain valid. */
+    UA_Double valid[] = {-1.0, 0.0, 250.0};
     for(size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
         UA_WriteValue wv;
         UA_WriteValue_init(&wv);
@@ -2562,25 +2564,23 @@ START_TEST(MinimumSamplingIntervalInvalidValueRejectedOnAddNode) {
         UA_NodeId_clear(&outId);
     }
 
-    /* Control: the same call with a valid interval succeeds. */
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.minimumSamplingInterval = 250.0;
-    attr.displayName = UA_LOCALIZEDTEXT("en-US", "msi valid");
-    UA_NodeId outId;
-    UA_NodeId_init(&outId);
-    UA_StatusCode res = UA_Server_addVariableNode(
-        server, UA_NODEID_NUMERIC(1, 9301),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
-        UA_QUALIFIEDNAME(1, "msi valid"),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-        attr, NULL, &outId);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Double back = -123.0;
-    ck_assert_uint_eq(UA_Server_readMinimumSamplingInterval(server, outId, &back),
-                      UA_STATUSCODE_GOOD);
-    ck_assert(back == 250.0);
-    UA_NodeId_clear(&outId);
+    const UA_Double valid[] = {-1.0, 0.0, 250.0};
+    for(size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        UA_VariableAttributes attr = UA_VariableAttributes_default;
+        attr.minimumSamplingInterval = valid[i];
+        attr.displayName = UA_LOCALIZEDTEXT("en-US", "msi valid");
+        UA_NodeId id = UA_NODEID_NUMERIC(1, 9301 + (UA_UInt32)i);
+        ck_assert_uint_eq(UA_Server_addVariableNode(
+            server, id, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+            UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+            UA_QUALIFIEDNAME(1, "msi valid"),
+            UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+            attr, NULL, NULL), UA_STATUSCODE_GOOD);
+        UA_Double back = -123.0;
+        ck_assert_uint_eq(UA_Server_readMinimumSamplingInterval(server, id, &back),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(back == valid[i]);
+    }
 } END_TEST
 
 static Suite * testSuite_services_attributes(void) {
