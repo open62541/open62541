@@ -51,13 +51,15 @@ typedef struct ChannelMetadata {
     UA_ByteString certificate;
 } ChannelMetadata;
 
-/* The CSR of the last CreateSigningRequest for a certificate type. The
+/* The last CSR for a certificate type, if it generated a new key. The
  * SecurityPolicies keep the private key of the CSR until a certificate for it
  * is applied. The CSR is independent of the transactions. */
 typedef struct UA_GDSPendingCsr {
     LIST_ENTRY(UA_GDSPendingCsr) pointers;
     UA_NodeId certificateTypeId;
     UA_ByteString csr;
+    size_t policyUrisSize;
+    UA_String *policyUris; /* Policies that received the generated key */
 } UA_GDSPendingCsr;
 
 /* An open TrustList: the encoded snapshot of a read or the staged bytes of a
