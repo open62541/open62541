@@ -1432,6 +1432,25 @@ addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    /* The NodeClass must be one of the defined classes. Otherwise the
+     * nodestore cannot allocate the node and would report BadOutOfMemory. */
+    switch(item->nodeClass) {
+    case UA_NODECLASS_OBJECT:
+    case UA_NODECLASS_VARIABLE:
+    case UA_NODECLASS_METHOD:
+    case UA_NODECLASS_OBJECTTYPE:
+    case UA_NODECLASS_VARIABLETYPE:
+    case UA_NODECLASS_REFERENCETYPE:
+    case UA_NODECLASS_DATATYPE:
+    case UA_NODECLASS_VIEW:
+        break;
+    default:
+        UA_LOG_INFO_SESSION(server->config.logging, session,
+                            "AddNode (%N): NodeClass invalid",
+                            item->requestedNewNodeId.nodeId);
+        return UA_STATUSCODE_BADNODECLASSINVALID;
+    }
+
     /* Create a Node */
     UA_Node *node = UA_NODESTORE_NEW(server, item->nodeClass);
     if(!node) {

@@ -3030,6 +3030,85 @@ START_TEST(Service_AddNodes_maxNodesPerNodeManagement_atLimit) {
     UA_AddNodesResponse_clear(&response);
 } END_TEST
 
+START_TEST(Service_AddNodes_invalidNodeClass) {
+    /* AddNodesItem.nodeClass must be one of the defined NodeClasses. The
+     * nodestore allocation returned NULL for unknown classes, which surfaced
+     * as BadOutOfMemory instead of BadNodeClassInvalid. */
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "invalid node class");
+
+    UA_NodeClass badClasses[] = {
+        UA_NODECLASS_UNSPECIFIED, (UA_NodeClass)99, (UA_NodeClass)-1
+    };
+    for(size_t i = 0; i < 3; i++) {
+        UA_AddNodesItem item;
+        UA_AddNodesItem_init(&item);
+        item.parentNodeId.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+        item.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
+        item.requestedNewNodeId.nodeId = UA_NODEID_STRING(1, "invalid.nodeclass");
+        item.browseName = UA_QUALIFIEDNAME(1, "invalid.nodeclass");
+        item.nodeClass = badClasses[i];
+        item.typeDefinition.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE);
+        item.nodeAttributes.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+        item.nodeAttributes.content.decoded.type = &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES];
+        item.nodeAttributes.content.decoded.data = &attr;
+
+        UA_AddNodesRequest request;
+        UA_AddNodesRequest_init(&request);
+        request.nodesToAdd = &item;
+        request.nodesToAddSize = 1;
+
+        UA_AddNodesResponse response;
+        UA_AddNodesResponse_init(&response);
+        lockServer(server);
+        UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
+                                         &request, &response);
+        unlockServer(server);
+        ck_assert(ok);
+        ck_assert_uint_eq(response.responseHeader.serviceResult,
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(response.resultsSize, 1);
+        ck_assert_uint_eq(response.results[0].statusCode,
+                          UA_STATUSCODE_BADNODECLASSINVALID);
+
+        UA_NodeClass nc;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server,
+                              UA_NODEID_STRING(1, "invalid.nodeclass"), &nc),
+                          UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_AddNodesResponse_clear(&response);
+    }
+
+    /* Control: a valid NodeClass is accepted. */
+    UA_AddNodesItem item;
+    UA_AddNodesItem_init(&item);
+    item.parentNodeId.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    item.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
+    item.requestedNewNodeId.nodeId = UA_NODEID_STRING(1, "valid.nodeclass");
+    item.browseName = UA_QUALIFIEDNAME(1, "valid.nodeclass");
+    item.nodeClass = UA_NODECLASS_OBJECT;
+    item.typeDefinition.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE);
+    item.nodeAttributes.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+    item.nodeAttributes.content.decoded.type = &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES];
+    item.nodeAttributes.content.decoded.data = &attr;
+
+    UA_AddNodesRequest request;
+    UA_AddNodesRequest_init(&request);
+    request.nodesToAdd = &item;
+    request.nodesToAddSize = 1;
+    UA_AddNodesResponse response;
+    UA_AddNodesResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
+                                     &request, &response);
+    unlockServer(server);
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_AddNodesResponse_clear(&response);
+} END_TEST
+
 START_TEST(Service_DeleteNodes_maxNodesPerNodeManagement_exceeded) {
     /* src/server/ua_services_nodemanagement.c:2211-2214: the same
      * guard for DeleteNodesRequest. */
@@ -3310,6 +3389,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, ObjectWithDynamicVariableChild);
     tcase_add_test(tc_addnodes, Service_AddNodes_maxNodesPerNodeManagement_exceeded);
     tcase_add_test(tc_addnodes, Service_AddNodes_maxNodesPerNodeManagement_atLimit);
+    tcase_add_test(tc_addnodes, Service_AddNodes_invalidNodeClass);
     suite_add_tcase(s, tc_addnodes);
 
     TCase *tc_deletenodes = tcase_create("deletenodes");
