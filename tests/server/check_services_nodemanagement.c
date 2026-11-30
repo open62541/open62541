@@ -1712,6 +1712,17 @@ START_TEST(Service_AddNodes_rejectsInvalidMethodParent) {
     }
 } END_TEST
 
+START_TEST(AddUnattachedMethodRespectsConfiguration) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->allowUnattachedMethods = UA_RULEHANDLING_ABORT;
+    ck_assert_uint_eq(addMethodWithParent(UA_NODEID_NULL, UA_NODEID_NULL, 81009),
+                      UA_STATUSCODE_BADPARENTNODEIDINVALID);
+
+    config->allowUnattachedMethods = UA_RULEHANDLING_ACCEPT;
+    ck_assert_uint_eq(addMethodWithParent(UA_NODEID_NULL, UA_NODEID_NULL, 81009),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(AddDoubleReference) {
     // create two different reference types
     UA_NodeId ref1TypeId = registerRefType("HasRef1", "IsRefOf1");
@@ -3170,6 +3181,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, Ns0EnumValueHasEnumType);
 #endif
     tcase_add_test(tc_addnodes, Service_AddNodes_rejectsInvalidMethodParent);
+    tcase_add_test(tc_addnodes, AddUnattachedMethodRespectsConfiguration);
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
     tcase_add_test(tc_addnodes, AddComplexTypeWithInheritance);
     tcase_add_test(tc_addnodes, AddNodeTwiceGivesError);
