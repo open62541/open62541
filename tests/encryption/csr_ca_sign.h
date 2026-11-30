@@ -118,13 +118,12 @@ issueCertificate(mbedtls_pk_context *subjectKey, const mbedtls_x509_name *subjec
     mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
     mbedtls_x509write_crt_set_subject_key(&crt, subjectKey);
     mbedtls_x509write_crt_set_issuer_key(&crt, &issuerKey);
-    /* The KeyUsage of an application certificate (Part 6, 6.2.2). EC keys do
-     * not encrypt (RFC 5480). */
+    /* The KeyUsage that Part 6, 6.2.2 requires for RSA keys and recommends
+     * for ECC keys. */
     unsigned char keyUsage = UA_mbedTLS_compat_isRsaKey(subjectKey) ?
         (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
          MBEDTLS_X509_KU_KEY_ENCIPHERMENT | MBEDTLS_X509_KU_DATA_ENCIPHERMENT) :
-        (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
-         MBEDTLS_X509_KU_KEY_AGREEMENT);
+        MBEDTLS_X509_KU_DIGITAL_SIGNATURE;
     ck_assert_int_eq(mbedtls_x509write_crt_set_key_usage(&crt, keyUsage), 0);
     char name[512];
     ck_assert_int_gt(mbedtls_x509_dn_gets(name, sizeof(name), subject), 0);
