@@ -2409,27 +2409,6 @@ START_TEST(WriteValue_StatusWrite) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
-START_TEST(WriteValue_TimestampWrite) {
-    const UA_Byte rw = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
-    const UA_DateTime ts = UA_DateTime_now();
-    /* AccessLevel lacks TimestampWrite */
-    addAccessLevelVariable(rw, 0xFF);
-    ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts),
-                      UA_STATUSCODE_BADWRITENOTSUPPORTED);
-
-    /* AccessLevel allows TimestampWrite, UserAccessLevel does not */
-    UA_Byte al = rw | UA_ACCESSLEVELMASK_TIMESTAMPWRITE;
-    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, accessLevelNodeId, al),
-                      UA_STATUSCODE_GOOD);
-    testUserAccessLevel = rw;
-    ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts),
-                      UA_STATUSCODE_BADUSERACCESSDENIED);
-
-    /* Both allow TimestampWrite */
-    testUserAccessLevel = al;
-    ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts), UA_STATUSCODE_GOOD);
-} END_TEST
-
 START_TEST(DataTypeAttributeRejectsInvalidNodeId) {
     /* A variable constrained by BaseDataType with no value: compatibleDataTypes()
      * accepts any non-null NodeId and the current-value check is skipped, which
@@ -2522,6 +2501,27 @@ START_TEST(AddVariableChecksEffectiveDataType) {
     UA_NodeId_clear(&effective);
 } END_TEST
 
+START_TEST(WriteValue_TimestampWrite) {
+    const UA_Byte rw = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    const UA_DateTime ts = UA_DateTime_now();
+    /* AccessLevel lacks TimestampWrite */
+    addAccessLevelVariable(rw, 0xFF);
+    ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts),
+                      UA_STATUSCODE_BADWRITENOTSUPPORTED);
+
+    /* AccessLevel allows TimestampWrite, UserAccessLevel does not */
+    UA_Byte al = rw | UA_ACCESSLEVELMASK_TIMESTAMPWRITE;
+    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, accessLevelNodeId, al),
+                      UA_STATUSCODE_GOOD);
+    testUserAccessLevel = rw;
+    ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+
+    /* Both allow TimestampWrite */
+    testUserAccessLevel = al;
+    ck_assert_uint_eq(writeValueAsUser(UA_STATUSCODE_GOOD, ts), UA_STATUSCODE_GOOD);
+} END_TEST
+
 static Suite * testSuite_services_attributes(void) {
     Suite *s = suite_create("services_attributes_read");
 
@@ -2609,18 +2609,18 @@ static Suite * testSuite_services_attributes(void) {
 
     suite_add_tcase(s, tc_writeSingleAttributes);
 
-    TCase *tc_dataType = tcase_create("dataTypeAttribute");
-    tcase_add_checked_fixture(tc_dataType, setup, teardown);
-    tcase_add_test(tc_dataType, DataTypeAttributeRejectsInvalidNodeId);
-    tcase_add_test(tc_dataType, AddVariableChecksEffectiveDataType);
-    suite_add_tcase(s, tc_dataType);
-
     TCase *tc_permissions = tcase_create("Attribute write permissions");
     tcase_add_checked_fixture(tc_permissions, setupPermissionWrites, teardownPermissionWrites);
     tcase_add_loop_test(tc_permissions, attributeWritePermissionPreservesRejectedValue,
                        0, 4 * (int)(sizeof(permissionAttributes) / sizeof(permissionAttributes[0])));
     tcase_add_loop_test(tc_permissions, valueStatusAndTimestampNeedSeparatePermission, 0, 8);
     suite_add_tcase(s, tc_permissions);
+
+    TCase *tc_dataType = tcase_create("dataTypeAttribute");
+    tcase_add_checked_fixture(tc_dataType, setup, teardown);
+    tcase_add_test(tc_dataType, DataTypeAttributeRejectsInvalidNodeId);
+    tcase_add_test(tc_dataType, AddVariableChecksEffectiveDataType);
+    suite_add_tcase(s, tc_dataType);
 
     TCase *tc_localization = tcase_create("localization");
     tcase_add_checked_fixture(tc_localization, setup, teardown);
