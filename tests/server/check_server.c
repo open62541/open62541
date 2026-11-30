@@ -13,6 +13,7 @@
 #include "server/ua_server_internal.h"
 #include "server/ua_services.h"
 #include "ua_types_encoding_binary.h"
+#include "testing_clock.h"
 #include "testing_networklayers.h"
 
 #include <stdio.h>
@@ -68,6 +69,43 @@ START_TEST(checkGetNamespaceById) {
     ck_assert_uint_eq(found, UA_STATUSCODE_GOOD);
     UA_String_clear(&searchResultNamespace);
 } END_TEST
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+static void
+checkShutdownCountdown(UA_NodeId secondsNode, UA_UInt32 expected) {
+    UA_Variant value;
+    UA_StatusCode ret = UA_Server_readValue(server, secondsNode, &value);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_UINT32]));
+    UA_UInt32 seconds = *(UA_UInt32*)value.data;
+    UA_Variant_clear(&value);
+
+    UA_NodeId statusNode = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS);
+    ret = UA_Server_readValue(server, statusNode, &value);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_SERVERSTATUSDATATYPE]));
+    UA_ServerStatusDataType *status = (UA_ServerStatusDataType*)value.data;
+    ck_assert_int_eq(status->state, UA_SERVERSTATE_SHUTDOWN);
+    ck_assert_uint_eq(status->secondsTillShutdown, expected);
+    ck_assert_uint_eq(seconds, expected);
+    UA_Variant_clear(&value);
+}
+
+START_TEST(shutdownCountdown) {
+    UA_NodeId secondsNode = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    UA_UInt32 seconds = 2;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &seconds, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, secondsNode, value), UA_STATUSCODE_GOOD);
+
+    UA_fakeSleep(1000);
+    checkShutdownCountdown(secondsNode, 1);
+    UA_fakeSleep(1000);
+    checkShutdownCountdown(secondsNode, 0);
+    UA_fakeSleep(2000);
+    checkShutdownCountdown(secondsNode, 0);
+} END_TEST
+#endif
 
 static void timedCallbackHandler(UA_Server *s, void *data) {
     *((UA_Boolean*)data) = false;  // stop the server via a timedCallback
@@ -183,6 +221,9 @@ int main(void) {
     tcase_add_test(tc_call, checkGetNamespaceByName);
     tcase_add_test(tc_call, checkGetNamespaceById);
     tcase_add_test(tc_call, checkServer_run);
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+    tcase_add_test(tc_call, shutdownCountdown);
+#endif
     tcase_add_test(tc_call, helloEndpointUrlLimit);
     tcase_add_test(tc_call, helloTrailingData);
     suite_add_tcase(s, tc_call);

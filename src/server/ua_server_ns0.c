@@ -311,6 +311,13 @@ writeStatus(UA_Server *server, const UA_NodeId *sessionId,
     return UA_STATUSCODE_GOOD;
 }
 
+static UA_UInt32
+secondsTillShutdown(UA_DateTime endTime, UA_DateTime now) {
+    if(endTime <= now)
+        return 0;
+    return (UA_UInt32)((endTime - now) / UA_DATETIME_SEC);
+}
+
 static UA_StatusCode
 readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
            const UA_NodeId *nodeId, void *nodeContext, UA_Boolean sourceTimestamp,
@@ -336,7 +343,7 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         if(!shutdown)
             return UA_STATUSCODE_BADOUTOFMEMORY;
         if(server->endTime != 0)
-            *shutdown = (UA_UInt32)((server->endTime - UA_DateTime_now()) / UA_DATETIME_SEC);
+            *shutdown = secondsTillShutdown(server->endTime, UA_DateTime_now());
         value->value.data = shutdown;
         value->value.type = &UA_TYPES[UA_TYPES_UINT32];
         value->hasValue = true;
@@ -366,8 +373,8 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         statustype->secondsTillShutdown = 0;
         if(server->endTime != 0) {
             statustype->state = UA_SERVERSTATE_SHUTDOWN;
-            statustype->secondsTillShutdown = (UA_UInt32)
-                ((server->endTime - UA_DateTime_now()) / UA_DATETIME_SEC);
+            statustype->secondsTillShutdown =
+                secondsTillShutdown(server->endTime, statustype->currentTime);
         }
 
         value->value.data = statustype;
