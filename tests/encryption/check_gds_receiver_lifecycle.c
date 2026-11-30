@@ -263,6 +263,679 @@ START_TEST(removeStoppedReceiver) {
     ck_assert_ptr_eq(methodContext, receiver);
 } END_TEST
 
+static UA_String capabilityDA = UA_STRING_STATIC("DA");
+static UA_String capabilityNA = UA_STRING_STATIC("NA");
+static UA_String capabilityRCP = UA_STRING_STATIC("RCP");
+static UA_String capabilityLDS = UA_STRING_STATIC("LDS");
+static UA_String capabilitiesNAandRCP[2] = {
+    UA_STRING_STATIC("NA"), UA_STRING_STATIC("RCP")
+};
+static UA_String capabilitiesNAandDA[2] = {
+    UA_STRING_STATIC("NA"), UA_STRING_STATIC("DA")
+};
+static UA_String capabilitiesRCPandDA[2] = {
+    UA_STRING_STATIC("RCP"), UA_STRING_STATIC("DA")
+};
+
+static void
+setCapabilities(UA_ManagedApplication *app, UA_String *capabilities,
+                size_t capabilitiesSize) {
+    app->serverCapabilities = capabilities;
+    app->serverCapabilitiesSize = capabilitiesSize;
+}
+
+static void
+removeApplicationNames(UA_ManagedApplication *app) {
+    app->applicationNames = NULL;
+    app->applicationNamesSize = 0;
+}
+
+/* A Server that meets the conditions of the ApplicationConfigurationType */
+static void
+initManagedApplication(UA_ManagedApplication *app) {
+    static UA_LocalizedText applicationName;
+    applicationName = UA_LOCALIZEDTEXT("en", "App");
+    memset(app, 0, sizeof(UA_ManagedApplication));
+    app->browseName = UA_QUALIFIEDNAME(1, "App");
+    app->applicationUri = UA_STRING("urn:open62541:test:app");
+    app->productUri = UA_STRING("urn:open62541:test");
+    app->applicationType = UA_APPLICATIONTYPE_SERVER;
+    app->enabled = true;
+    app->applicationNames = &applicationName;
+    app->applicationNamesSize = 1;
+    setCapabilities(app, &capabilityDA, 1);
+    app->certificateTypes = &rsaSha256CertificateType;
+    app->certificateTypesSize = 1;
+}
+
+static void
+initClient(UA_ManagedApplication *app) {
+    initManagedApplication(app);
+    app->applicationType = UA_APPLICATIONTYPE_CLIENT;
+    removeApplicationNames(app);
+    setCapabilities(app, &capabilityNA, 1);
+}
+
+static void
+initDiscoveryServer(UA_ManagedApplication *app) {
+    initManagedApplication(app);
+    app->applicationType = UA_APPLICATIONTYPE_DISCOVERYSERVER;
+    removeApplicationNames(app);
+    setCapabilities(app, &capabilityLDS, 1);
+}
+
+/* Without an ApplicationUri and with a CertificateType that is not an
+ * ApplicationCertificateType */
+static void
+initNonUaApplication(UA_ManagedApplication *app) {
+    static UA_NodeId httpsCertificateType;
+    httpsCertificateType = UA_NS0ID(HTTPSCERTIFICATETYPE);
+    initClient(app);
+    app->isNonUaApplication = true;
+    app->applicationUri = UA_STRING_NULL;
+    app->certificateTypes = &httpsCertificateType;
+}
+
+static void
+clearManagedApplication(UA_ManagedApplication *app) {
+    UA_NodeId_clear(&app->nodeId);
+    UA_QualifiedName_clear(&app->browseName);
+    UA_String_clear(&app->applicationUri);
+    UA_String_clear(&app->productUri);
+    UA_Array_delete(app->applicationNames, app->applicationNamesSize,
+                    &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    UA_Array_delete(app->serverCapabilities, app->serverCapabilitiesSize,
+                    &UA_TYPES[UA_TYPES_STRING]);
+    UA_Array_delete(app->supportedPrivateKeyFormats,
+                    app->supportedPrivateKeyFormatsSize,
+                    &UA_TYPES[UA_TYPES_STRING]);
+    UA_Array_delete(app->certificateTypes, app->certificateTypesSize,
+                    &UA_TYPES[UA_TYPES_NODEID]);
+    memset(app, 0, sizeof(UA_ManagedApplication));
+}
+
+START_TEST(managedApplicationArguments) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(NULL, &app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, NULL, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+
+    /* An array with a size needs data */
+    app.certificateTypes = NULL;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    app.certificateTypes = &rsaSha256CertificateType;
+
+    /* The BrowseName is also the DisplayName */
+    app.browseName = UA_QUALIFIEDNAME(1, "");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADBROWSENAMEINVALID);
+
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(
+                          NULL, UA_NODEID_NUMERIC(1, 1)),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(
+                          receiver, UA_NODEID_NUMERIC(1, 1)),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
+/* Each violates one condition of Part 12, 7.10.14 or 7.8.3.3 */
+static void
+initInvalidManagedApplication(UA_ManagedApplication *app, int variant) {
+    switch(variant) {
+    case 0: /* No CertificateTypes */
+        initManagedApplication(app);
+        app->certificateTypes = NULL;
+        app->certificateTypesSize = 0;
+        break;
+    case 1: /* A Server without ApplicationNames */
+        initManagedApplication(app);
+        removeApplicationNames(app);
+        break;
+    case 2: /* A Server without ServerCapabilities */
+        initManagedApplication(app);
+        setCapabilities(app, NULL, 0);
+        break;
+    case 3: /* A ClientAndServer without ApplicationNames */
+        initManagedApplication(app);
+        app->applicationType = UA_APPLICATIONTYPE_CLIENTANDSERVER;
+        removeApplicationNames(app);
+        break;
+    case 4: /* A Client with ApplicationNames */
+        initManagedApplication(app);
+        app->applicationType = UA_APPLICATIONTYPE_CLIENT;
+        setCapabilities(app, &capabilityNA, 1);
+        break;
+    case 5: /* A Client with a Server capability */
+        initClient(app);
+        setCapabilities(app, &capabilityDA, 1);
+        break;
+    case 6: /* A Client with a Server capability besides RCP */
+        initClient(app);
+        setCapabilities(app, capabilitiesRCPandDA, 2);
+        break;
+    case 7: /* A Client without ServerCapabilities */
+        initClient(app);
+        setCapabilities(app, NULL, 0);
+        break;
+    case 8: /* A DiscoveryServer with ApplicationNames */
+        initManagedApplication(app);
+        app->applicationType = UA_APPLICATIONTYPE_DISCOVERYSERVER;
+        setCapabilities(app, &capabilityLDS, 1);
+        break;
+    case 9: /* A DiscoveryServer that is no LDS */
+        initDiscoveryServer(app);
+        setCapabilities(app, &capabilityNA, 1);
+        break;
+    case 10: /* An OPC UA application without ApplicationUri */
+        initManagedApplication(app);
+        app->applicationUri = UA_STRING_NULL;
+        break;
+    case 11: /* An unknown ApplicationType */
+        initManagedApplication(app);
+        app->applicationType = (UA_ApplicationType)4;
+        break;
+    case 12: /* A NonUaApplication that is a Server */
+        initNonUaApplication(app);
+        app->applicationType = UA_APPLICATIONTYPE_SERVER;
+        break;
+    case 13: { /* A NonUaApplication with ApplicationNames */
+        static UA_LocalizedText applicationName;
+        applicationName = UA_LOCALIZEDTEXT("en", "App");
+        initNonUaApplication(app);
+        app->applicationNames = &applicationName;
+        app->applicationNamesSize = 1;
+        break;
+    }
+    case 14: /* A NonUaApplication with Reverse Connect */
+        initNonUaApplication(app);
+        setCapabilities(app, &capabilityRCP, 1);
+        break;
+    case 15: /* A NonUaApplication with multicast DNS */
+        initNonUaApplication(app);
+        app->multicastDnsEnabled = true;
+        break;
+    case 16: /* A Client with NA besides RCP */
+        initClient(app);
+        setCapabilities(app, capabilitiesNAandRCP, 2);
+        break;
+    case 17: /* A Server with NA besides DA */
+        initManagedApplication(app);
+        setCapabilities(app, capabilitiesNAandDA, 2);
+        break;
+    case 18: /* A Server that is an LDS */
+        initManagedApplication(app);
+        setCapabilities(app, &capabilityLDS, 1);
+        break;
+    default: /* A NonUaApplication without ServerCapabilities */
+        initNonUaApplication(app);
+        setCapabilities(app, NULL, 0);
+        break;
+    }
+}
+
+START_TEST(managedApplicationViolatesConditions) {
+    UA_ManagedApplication app;
+    initInvalidManagedApplication(&app, _i);
+    app.nodeId = UA_NODEID_STRING(1, "managed-app");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
+/* The receiver keeps its own copy. The sanitizer reports a shallow copy when
+ * the description of the caller is freed. */
+START_TEST(managedApplicationCopiesDescription) {
+    UA_ManagedApplication app;
+    memset(&app, 0, sizeof(UA_ManagedApplication));
+    app.nodeId = UA_NODEID_STRING_ALLOC(1, "managed-app");
+    app.browseName = UA_QUALIFIEDNAME_ALLOC(1, "App");
+    app.applicationUri = UA_STRING_ALLOC("urn:open62541:test:app");
+    app.productUri = UA_STRING_ALLOC("urn:open62541:test");
+    app.applicationType = UA_APPLICATIONTYPE_SERVER;
+    app.enabled = true;
+    app.maxTrustListSize = 65535;
+
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "App");
+    UA_String capability = UA_STRING("NA");
+    UA_String keyFormat = UA_STRING("PEM");
+    UA_NodeId certificateType = UA_NODEID_STRING(1, "CertificateType");
+    ck_assert_uint_eq(UA_Array_copy(&name, 1, (void**)&app.applicationNames,
+                                    &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]),
+                      UA_STATUSCODE_GOOD);
+    app.applicationNamesSize = 1;
+    ck_assert_uint_eq(UA_Array_copy(&capability, 1,
+                                    (void**)&app.serverCapabilities,
+                                    &UA_TYPES[UA_TYPES_STRING]),
+                      UA_STATUSCODE_GOOD);
+    app.serverCapabilitiesSize = 1;
+    ck_assert_uint_eq(UA_Array_copy(&keyFormat, 1,
+                                    (void**)&app.supportedPrivateKeyFormats,
+                                    &UA_TYPES[UA_TYPES_STRING]),
+                      UA_STATUSCODE_GOOD);
+    app.supportedPrivateKeyFormatsSize = 1;
+    ck_assert_uint_eq(UA_Array_copy(&certificateType, 1,
+                                    (void**)&app.certificateTypes,
+                                    &UA_TYPES[UA_TYPES_NODEID]),
+                      UA_STATUSCODE_GOOD);
+    app.certificateTypesSize = 1;
+
+    UA_NodeId outNodeId;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &outNodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&outNodeId, &app.nodeId));
+
+    /* A second application with the NodeId is rejected */
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADNODEIDEXISTS);
+
+    clearManagedApplication(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              outNodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              outNodeId),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    UA_NodeId_clear(&outNodeId);
+} END_TEST
+
+START_TEST(managedApplicationRandomNodeIds) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+
+    /* Before the start */
+    UA_NodeId first;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &first),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(first.namespaceIndex, 1);
+    ck_assert_int_eq(first.identifierType, UA_NODEIDTYPE_GUID);
+
+    /* While started */
+    startup();
+    UA_NodeId second;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &second),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!UA_NodeId_equal(&first, &second));
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver, first),
+                      UA_STATUSCODE_GOOD);
+
+    /* The second application is freed with the receiver */
+} END_TEST
+
+static UA_StatusCode
+readChildValue(const UA_NodeId *nodeId, size_t pathSize,
+               const UA_QualifiedName *path, UA_Variant *out) {
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server, *nodeId, pathSize, path);
+    UA_StatusCode res = bpr.statusCode;
+    if(res == UA_STATUSCODE_GOOD && bpr.targetsSize != 1)
+        res = UA_STATUSCODE_BADNOTFOUND;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_readValue(server, bpr.targets[0].targetId.nodeId, out);
+    UA_BrowsePathResult_clear(&bpr);
+    return res;
+}
+
+static UA_StatusCode
+readPropertyValue(const UA_NodeId *nodeId, char *name, UA_Variant *out) {
+    UA_QualifiedName browseName = UA_QUALIFIEDNAME(0, name);
+    return readChildValue(nodeId, 1, &browseName, out);
+}
+
+static UA_Boolean
+nodeExists(const UA_NodeId nodeId) {
+    UA_NodeClass nodeClass;
+    return UA_Server_readNodeClass(server, nodeId, &nodeClass) ==
+        UA_STATUSCODE_GOOD;
+}
+
+static void
+assertManagedApplicationNode(const UA_ManagedApplication *app) {
+    /* The Object in the ManagedApplications Folder */
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(
+        server, UA_NS0ID(MANAGEDAPPLICATIONS), 1, &app->browseName);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    ck_assert(UA_NodeId_equal(&bpr.targets[0].targetId.nodeId, &app->nodeId));
+    UA_BrowsePathResult_clear(&bpr);
+
+    UA_NodeId typeId;
+    ck_assert_uint_eq(UA_Server_getNodeType(server, app->nodeId, &typeId),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId expectedTypeId = UA_NS0ID(APPLICATIONCONFIGURATIONTYPE);
+    ck_assert(UA_NodeId_equal(&typeId, &expectedTypeId));
+
+    UA_LocalizedText displayName;
+    ck_assert_uint_eq(UA_Server_readDisplayName(server, app->nodeId,
+                                                &displayName),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&displayName.text, &app->browseName.name));
+    UA_LocalizedText_clear(&displayName);
+
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "ApplicationUri", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal((UA_String*)v.data, &app->applicationUri));
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "ProductUri", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal((UA_String*)v.data, &app->productUri));
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "ApplicationType", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_APPLICATIONTYPE]));
+    ck_assert_int_eq(*(UA_ApplicationType*)v.data, app->applicationType);
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "Enabled", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(*(UA_Boolean*)v.data, app->enabled);
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "ServerCapabilities", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_STRING]));
+    ck_assert_uint_eq(v.arrayLength, app->serverCapabilitiesSize);
+    for(size_t i = 0; i < app->serverCapabilitiesSize; i++)
+        ck_assert(UA_String_equal(&((UA_String*)v.data)[i],
+                                  &app->serverCapabilities[i]));
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId,
+                                        "SupportedPrivateKeyFormats", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_STRING]));
+    ck_assert_uint_eq(v.arrayLength, app->supportedPrivateKeyFormatsSize);
+    for(size_t i = 0; i < app->supportedPrivateKeyFormatsSize; i++)
+        ck_assert(UA_String_equal(&((UA_String*)v.data)[i],
+                                  &app->supportedPrivateKeyFormats[i]));
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "MaxTrustListSize", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(*(UA_UInt32*)v.data, app->maxTrustListSize);
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(readPropertyValue(&app->nodeId, "MulticastDnsEnabled", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(*(UA_Boolean*)v.data, app->multicastDnsEnabled);
+    UA_Variant_clear(&v);
+
+    UA_QualifiedName certificateTypesPath[3] = {
+        UA_QUALIFIEDNAME(0, "CertificateGroups"),
+        UA_QUALIFIEDNAME(0, "DefaultApplicationGroup"),
+        UA_QUALIFIEDNAME(0, "CertificateTypes")
+    };
+    ck_assert_uint_eq(readChildValue(&app->nodeId, 3, certificateTypesPath, &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_NODEID]));
+    ck_assert_uint_eq(v.arrayLength, app->certificateTypesSize);
+    for(size_t i = 0; i < app->certificateTypesSize; i++)
+        ck_assert(UA_NodeId_equal(&((UA_NodeId*)v.data)[i],
+                                  &app->certificateTypes[i]));
+    UA_Variant_clear(&v);
+
+    /* Optional Properties */
+    UA_StatusCode res = readPropertyValue(&app->nodeId, "ApplicationNames", &v);
+    if(app->applicationNamesSize == 0) {
+        ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]));
+        ck_assert_uint_eq(v.arrayLength, app->applicationNamesSize);
+        for(size_t i = 0; i < app->applicationNamesSize; i++)
+            ck_assert(UA_LocalizedText_equal(&((UA_LocalizedText*)v.data)[i],
+                                             &app->applicationNames[i]));
+        UA_Variant_clear(&v);
+    }
+
+    res = readPropertyValue(&app->nodeId, "IsNonUaApplication", &v);
+    if(!app->isNonUaApplication) {
+        ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(*(UA_Boolean*)v.data);
+        UA_Variant_clear(&v);
+    }
+}
+
+/* The started receiver adds the Objects and removes them when it stops */
+START_TEST(managedApplicationNodesOnStart) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Managed App");
+    UA_String capability = UA_STRING("DA");
+    UA_String keyFormat = UA_STRING("PEM");
+    app.applicationNames = &name;
+    app.applicationNamesSize = 1;
+    app.serverCapabilities = &capability;
+    app.serverCapabilitiesSize = 1;
+    app.supportedPrivateKeyFormats = &keyFormat;
+    app.supportedPrivateKeyFormatsSize = 1;
+    app.maxTrustListSize = 65535;
+    app.multicastDnsEnabled = true;
+    app.certificateTypes = &rsaSha256CertificateType;
+    app.certificateTypesSize = 1;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!nodeExists(app.nodeId));
+
+    startup();
+    assertManagedApplicationNode(&app);
+
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    serverStarted = false;
+    ck_assert(!nodeExists(app.nodeId));
+
+    /* The Method of the type that the Object referenced stays */
+    ck_assert(nodeExists(UA_NS0ID(SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE)));
+
+    /* The restarted receiver adds the Object with the same NodeId */
+    startup();
+    assertManagedApplicationNode(&app);
+} END_TEST
+
+START_TEST(managedApplicationNodesAtRuntime) {
+    startup();
+
+    UA_ManagedApplication app;
+    initNonUaApplication(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    assertManagedApplicationNode(&app);
+
+    /* The empty SupportedPrivateKeyFormats are an array */
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(&app.nodeId,
+                                        "SupportedPrivateKeyFormats", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!UA_Variant_isEmpty(&v));
+    ck_assert(!UA_Variant_isScalar(&v));
+    ck_assert_uint_eq(v.arrayLength, 0);
+    UA_Variant_clear(&v);
+
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!nodeExists(app.nodeId));
+} END_TEST
+
+/* Each OPC UA application type that meets the conditions */
+static void
+initValidManagedApplication(UA_ManagedApplication *app, int variant) {
+    static UA_NodeId eccNistP256CertificateType;
+    switch(variant) {
+    case 0:
+        initManagedApplication(app);
+        break;
+    case 1: /* A subtype below a subtype of the ApplicationCertificateType */
+        eccNistP256CertificateType =
+            UA_NS0ID(ECCNISTP256APPLICATIONCERTIFICATETYPE);
+        initManagedApplication(app);
+        app->applicationType = UA_APPLICATIONTYPE_CLIENTANDSERVER;
+        app->certificateTypes = &eccNistP256CertificateType;
+        break;
+    case 2:
+        initClient(app);
+        break;
+    case 3:
+        initClient(app);
+        setCapabilities(app, &capabilityRCP, 1);
+        break;
+    case 4: /* A Server without capability information */
+        initManagedApplication(app);
+        setCapabilities(app, &capabilityNA, 1);
+        break;
+    default:
+        initDiscoveryServer(app);
+        break;
+    }
+}
+
+START_TEST(managedApplicationMeetsConditions) {
+    startup();
+    UA_ManagedApplication app;
+    initValidManagedApplication(&app, _i);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    assertManagedApplicationNode(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Each has a CertificateType that is not a subtype of the required type */
+static void
+initCertificateTypeNotSubtype(UA_ManagedApplication *app, int variant) {
+    static UA_NodeId certificateType;
+    if(variant == 4)
+        initNonUaApplication(app);
+    else
+        initManagedApplication(app);
+    switch(variant) {
+    case 0: /* The abstract base type itself */
+        certificateType = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
+        break;
+    case 1: /* A CertificateType for HTTPS */
+        certificateType = UA_NS0ID(HTTPSCERTIFICATETYPE);
+        break;
+    case 2: /* An Object */
+        certificateType = UA_NS0ID(SERVER);
+        break;
+    case 3: /* No node */
+        certificateType = UA_NODEID_STRING(1, "unknown");
+        break;
+    default: /* The base type of a NonUaApplication itself */
+        certificateType = UA_NS0ID(CERTIFICATETYPE);
+        break;
+    }
+    app->certificateTypes = &certificateType;
+    app->nodeId = UA_NODEID_STRING(1, "managed-app");
+}
+
+/* The server checks the CertificateTypes when the receiver adds the Object */
+START_TEST(managedApplicationCertificateTypeNotSubtype) {
+    startup();
+    lockServer(server);
+    receiver->drv.stop(&receiver->drv);
+    unlockServer(server);
+
+    UA_ManagedApplication app;
+    initCertificateTypeNotSubtype(&app, _i);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    UA_StatusCode res = receiver->drv.start(&receiver->drv);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert(!nodeExists(app.nodeId));
+
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    res = receiver->drv.start(&receiver->drv);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    /* The started receiver rejects the application and does not store it */
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert(!nodeExists(app.nodeId));
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
+/* An Object that cannot be added fails the start completely. The receiver
+ * does not remove the node that has the NodeId. */
+START_TEST(managedApplicationNodeIdConflict) {
+    startup();
+    lockServer(server);
+    receiver->drv.stop(&receiver->drv);
+    unlockServer(server);
+
+    UA_ManagedApplication conflicting;
+    initManagedApplication(&conflicting);
+    conflicting.nodeId = UA_NS0ID(SERVER);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver,
+                                                           &conflicting, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+
+    lockServer(server);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv),
+                      UA_STATUSCODE_BADNODEIDEXISTS);
+    unlockServer(server);
+    ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert(!nodeExists(app.nodeId));
+    ck_assert(nodeExists(UA_NS0ID(SERVER)));
+
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(
+                          receiver, conflicting.nodeId),
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_GOOD);
+    unlockServer(server);
+    assertManagedApplicationNode(&app);
+
+    /* The started receiver rejects the application and does not store it */
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver,
+                                                           &conflicting, NULL),
+                      UA_STATUSCODE_BADNODEIDEXISTS);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(
+                          receiver, conflicting.nodeId),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert(nodeExists(UA_NS0ID(SERVER)));
+} END_TEST
+
+START_TEST(managedApplicationDetachedReceiver) {
+    UA_GDSReceiver *detached = UA_GDSReceiver_new();
+    ck_assert_ptr_nonnull(detached);
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(detached, &app, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(detached->drv.free(&detached->drv), UA_STATUSCODE_GOOD);
+} END_TEST
+
 /* Without an RSA endpoint, no certificate type can be updated. The
  * CertificateTypes are an empty array, and the methods are still bound. */
 START_TEST(noUpdatableCertificateType) {
@@ -1106,6 +1779,16 @@ main(void) {
     tcase_add_test(tc, rejectDuplicateReceiver);
     tcase_add_test(tc, helpersBeforeStartupAndDuringShutdown);
     tcase_add_test(tc, removeStoppedReceiver);
+    tcase_add_test(tc, managedApplicationArguments);
+    tcase_add_loop_test(tc, managedApplicationViolatesConditions, 0, 20);
+    tcase_add_test(tc, managedApplicationCopiesDescription);
+    tcase_add_test(tc, managedApplicationRandomNodeIds);
+    tcase_add_test(tc, managedApplicationDetachedReceiver);
+    tcase_add_test(tc, managedApplicationNodesOnStart);
+    tcase_add_test(tc, managedApplicationNodesAtRuntime);
+    tcase_add_loop_test(tc, managedApplicationMeetsConditions, 0, 6);
+    tcase_add_loop_test(tc, managedApplicationCertificateTypeNotSubtype, 0, 5);
+    tcase_add_test(tc, managedApplicationNodeIdConflict);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);
 #endif

@@ -61,6 +61,199 @@ typedef struct UA_GDSReceiver {
     UA_Driver drv; /* Must be the first member */
 } UA_GDSReceiver;
 
+/* A certificate of the DefaultApplicationGroup that UpdateCertificate staged
+ * (Part 12, 7.10.5) */
+typedef struct {
+    UA_NodeId certificateTypeId;
+    UA_ByteString certificate;
+    size_t issuerCertificatesSize;
+    UA_ByteString *issuerCertificates;
+
+    /* Empty if the application keeps its private key, e.g. after a
+     * CreateSigningRequest. Otherwise the new private key in one of the
+     * SupportedPrivateKeyFormats. */
+    UA_String privateKeyFormat;
+    UA_ByteString privateKey;
+} UA_ManagedApplicationCertificate;
+
+/* The changes of a transaction that ApplyChanges applies (Part 12, 7.10.9) */
+typedef struct {
+    /* The complete new TrustList of the DefaultApplicationGroup, or NULL if
+     * the transaction does not change it */
+    const UA_TrustListDataType *trustList;
+
+    size_t certificatesSize;
+    const UA_ManagedApplicationCertificate *certificates;
+} UA_ManagedApplicationChanges;
+
+/* Managed applications are registered through the GDS receiver driver. They
+ * represent certificate push targets that are managed via the server acting as
+ * a proxy. They are represented in the address space as object nodes of type
+ * ``ApplicationConfigurationType``. In addition to basic properties, they
+ * define notification callbacks for certificate management-related operations.
+ */
+typedef struct UA_ManagedApplication {
+    /* The Object in the ManagedApplications Folder. A null NodeId creates a
+     * NodeId in namespace 1. The BrowseName is also used as the
+     * DisplayName. */
+    UA_NodeId nodeId;
+    UA_QualifiedName browseName;
+
+    /* Properties of the ApplicationConfigurationType. The ApplicationUri can
+     * be empty for a NonUaApplication. */
+    UA_String applicationUri;
+    UA_String productUri;
+    UA_ApplicationType applicationType;
+
+    /* False if the application does not run */
+    UA_Boolean enabled;
+
+    /* True adds the IsNonUaApplication Property */
+    UA_Boolean isNonUaApplication;
+
+    /* Properties inherited from the ServerConfigurationType (Part 12,
+     * 7.10.3) */
+
+    /* Zero omits the ApplicationNames Property */
+    size_t applicationNamesSize;
+    UA_LocalizedText *applicationNames;
+
+    /* Capability identifiers of Annex D */
+    size_t serverCapabilitiesSize;
+    UA_String *serverCapabilities;
+
+    /* Empty if the PrivateKey cannot be updated */
+    size_t supportedPrivateKeyFormatsSize;
+    UA_String *supportedPrivateKeyFormats;
+
+    /* In bytes, zero for no limit */
+    UA_UInt32 maxTrustListSize;
+
+    UA_Boolean multicastDnsEnabled;
+
+    /* CertificateTypes of the DefaultApplicationGroup. These are the
+     * certificate types that can be updated. */
+    size_t certificateTypesSize;
+    UA_NodeId *certificateTypes;
+
+    /* The managed application keeps its certificates, private keys and
+     * TrustList. The receiver reads them through the callbacks below. Changes
+     * are staged by the driver and delivered via the ``applyChanges`` callback.
+     */
+
+    /* Application-specific data. */
+    void *context;
+
+    /* Copy the TrustList of the DefaultApplicationGroup. The receiver uses the
+     * copy when a Client reads the TrustList and as the base of the staged
+     * changes. If NULL, the TrustList Methods return Bad_NotSupported.
+     *
+     * @param server The server of the GDS Receiver driver.
+     * @param applicationId The NodeId of the managed application.
+     * @param applicationContext The ``context`` of the managed application.
+     * @param trustList On input, ``specifiedLists`` selects the lists to
+     *        copy. Returns the copied lists. Set ``specifiedLists`` to the
+     *        copied lists. */
+    UA_StatusCode (*getTrustList)(UA_Server *server,
+                                  const UA_NodeId *applicationId,
+                                  void *applicationContext,
+                                  UA_TrustListDataType *trustList);
+
+    /* Get the certificates that the application rejected (GetRejectedList).
+     * If NULL, GetRejectedList returns an empty list.
+     *
+     * @param server The server of the GDS Receiver driver.
+     * @param applicationId The NodeId of the managed application.
+     * @param applicationContext The ``context`` of the managed application.
+     * @param rejectedListSize Returns the number of rejected certificates.
+     * @param rejectedList Returns the rejected certificates. */
+    UA_StatusCode (*getRejectedList)(UA_Server *server,
+                                     const UA_NodeId *applicationId,
+                                     void *applicationContext,
+                                     size_t *rejectedListSize,
+                                     UA_ByteString **rejectedList);
+
+    /* Get the certificates of the DefaultApplicationGroup (GetCertificates).
+     * If NULL, GetCertificates returns Bad_NotSupported.
+     *
+     * @param server The server of the GDS Receiver driver.
+     * @param applicationId The NodeId of the managed application.
+     * @param applicationContext The ``context`` of the managed application.
+     * @param certificatesSize Returns the number of certificates.
+     * @param certificateTypeIds Returns the CertificateType of each
+     *        certificate.
+     * @param certificates Returns the certificates. */
+    UA_StatusCode (*getCertificates)(UA_Server *server,
+                                     const UA_NodeId *applicationId,
+                                     void *applicationContext,
+                                     size_t *certificatesSize,
+                                     UA_NodeId **certificateTypeIds,
+                                     UA_ByteString **certificates);
+
+    /* Create a certificate signing request (CSR) with the private key of the
+     * application (CreateSigningRequest).
+     *
+     * @param server The server of the GDS Receiver driver.
+     * @param applicationId The NodeId of the managed application.
+     * @param applicationContext The ``context`` of the managed application.
+     * @param certificateTypeId The CertificateType of the CSR.
+     * @param subjectName The subject name of the CSR. If NULL, use the subject
+     *        name of the current certificate.
+     * @param regeneratePrivateKey If true, create a new private key for the
+     *        CSR. If false, use the current private key.
+     * @param nonce Optional additional entropy. If present, it has at least 32
+     *        bytes.
+     * @param csr Returns the PKCS #10 DER-encoded CSR. */
+    UA_StatusCode (*createSigningRequest)(UA_Server *server,
+                                          const UA_NodeId *applicationId,
+                                          void *applicationContext,
+                                          const UA_NodeId *certificateTypeId,
+                                          const UA_String *subjectName,
+                                          UA_Boolean regeneratePrivateKey,
+                                          const UA_ByteString *nonce,
+                                          UA_ByteString *csr);
+
+    /* Apply the changes of a transaction (ApplyChanges). Apply all changes or
+     * no changes. If the callback fails, the receiver returns its error to the
+     * Client. If NULL, the Methods that stage changes return Bad_NotSupported.
+     *
+     * @param server The server of the GDS Receiver driver.
+     * @param applicationId The NodeId of the managed application.
+     * @param applicationContext The ``context`` of the managed application.
+     * @param changes The changes of the transaction. */
+    UA_StatusCode (*applyChanges)(UA_Server *server,
+                                  const UA_NodeId *applicationId,
+                                  void *applicationContext,
+                                  const UA_ManagedApplicationChanges *changes);
+} UA_ManagedApplication;
+
+/* Add a managed application. The receiver copies ``app``. A started receiver
+ * adds the Object to the ManagedApplications Folder immediately. Otherwise,
+ * the receiver adds the Object when it starts. The Methods of the Object use
+ * the callbacks of ``app``. This function is thread-safe.
+ *
+ * @param receiver The GDS Receiver driver.
+ * @param app The managed application. If ``app->nodeId`` is null, the
+ *        receiver creates a random NodeId in namespace 1.
+ * @param outNodeId Returns the NodeId of the managed application. Can be
+ *        NULL.
+ * @return Bad_InvalidArgument if ``app`` violates Part 12, 7.10.14, 7.8.3.3
+ *         or Annex D. Bad_BrowseNameInvalid if the BrowseName is empty.
+ *         Bad_NodeIdExists if another managed application has the NodeId. */
+UA_EXPORT UA_StatusCode
+UA_GDSReceiver_addManagedApplication(UA_GDSReceiver *receiver,
+                                     const UA_ManagedApplication *app,
+                                     UA_NodeId *outNodeId);
+
+/* Remove a managed application and its Object. This function is thread-safe.
+ *
+ * @param receiver The GDS Receiver driver.
+ * @param nodeId The NodeId of the managed application.
+ * @return Bad_NodeIdUnknown if no managed application has the NodeId. */
+UA_EXPORT UA_StatusCode
+UA_GDSReceiver_removeManagedApplication(UA_GDSReceiver *receiver,
+                                        const UA_NodeId nodeId);
+
 /* Create a GDS Receiver driver. The returned driver is heap-allocated and
  * must either be passed to UA_Server_addDriver() or released with its ``free``
  * callback. Returns NULL if allocation fails. */
