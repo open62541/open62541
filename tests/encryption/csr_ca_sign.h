@@ -92,33 +92,12 @@ signCsr(const UA_ByteString *csr, UA_ByteString *certificate) {
     X509_REQ_free(req);
 }
 
-/* Issue a new certificate for the public key, the subject and the
- * SubjectAltName of a certificate. No CSR is needed for the key of the
- * certificate. */
-static UA_INLINE void
-renewCertificate(const UA_ByteString *oldCertificate, UA_ByteString *certificate) {
-    const unsigned char *p = oldCertificate->data;
-    X509 *old = d2i_X509(NULL, &p, (long)oldCertificate->length);
-    ck_assert_ptr_nonnull(old);
-    EVP_PKEY *subjectKey = X509_get_pubkey(old);
-    ck_assert_ptr_nonnull(subjectKey);
-    STACK_OF(X509_EXTENSION) *exts = sk_X509_EXTENSION_new_null();
-    ck_assert_ptr_nonnull(exts);
-    int pos = X509_get_ext_by_NID(old, NID_subject_alt_name, -1);
-    if(pos >= 0)
-        ck_assert_int_gt(sk_X509_EXTENSION_push(exts, X509_get_ext(old, pos)), 0);
-    issueCertificate(subjectKey, X509_get_subject_name(old), exts, certificate);
-    sk_X509_EXTENSION_free(exts); /* The extension belongs to the certificate */
-    EVP_PKEY_free(subjectKey);
-    X509_free(old);
-}
-
 #else /* mbedTLS */
 
 #define MAX_SAN_ENTRIES 8
 
-/* Issue a certificate for the subject key with the subject name and the
- * SubjectAltName */
+/* Issue a certificate for the subject key with the subject name, the
+ * SubjectAltName and the KeyUsage of an application certificate */
 static UA_INLINE void
 issueCertificate(mbedtls_pk_context *subjectKey, const mbedtls_x509_name *subject,
                  const mbedtls_x509_sequence *subjectAltNames,
@@ -139,6 +118,14 @@ issueCertificate(mbedtls_pk_context *subjectKey, const mbedtls_x509_name *subjec
     mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
     mbedtls_x509write_crt_set_subject_key(&crt, subjectKey);
     mbedtls_x509write_crt_set_issuer_key(&crt, &issuerKey);
+    /* The KeyUsage of an application certificate (Part 6, 6.2.2). EC keys do
+     * not encrypt (RFC 5480). */
+    unsigned char keyUsage = UA_mbedTLS_compat_isRsaKey(subjectKey) ?
+        (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
+         MBEDTLS_X509_KU_KEY_ENCIPHERMENT | MBEDTLS_X509_KU_DATA_ENCIPHERMENT) :
+        (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
+         MBEDTLS_X509_KU_KEY_AGREEMENT);
+    ck_assert_int_eq(mbedtls_x509write_crt_set_key_usage(&crt, keyUsage), 0);
     char name[512];
     ck_assert_int_gt(mbedtls_x509_dn_gets(name, sizeof(name), subject), 0);
     ck_assert_int_eq(mbedtls_x509write_crt_set_subject_name(&crt, name), 0);
@@ -191,19 +178,6 @@ signCsr(const UA_ByteString *csr, UA_ByteString *certificate) {
     ck_assert_int_eq(mbedtls_x509_csr_parse_der(&req, csr->data, csr->length), 0);
     issueCertificate(&req.pk, &req.subject, &req.subject_alt_names, certificate);
     mbedtls_x509_csr_free(&req);
-}
-
-/* Issue a new certificate for the public key, the subject and the
- * SubjectAltName of a certificate. No CSR is needed for the key of the
- * certificate. */
-static UA_INLINE void
-renewCertificate(const UA_ByteString *oldCertificate, UA_ByteString *certificate) {
-    mbedtls_x509_crt old;
-    mbedtls_x509_crt_init(&old);
-    ck_assert_int_eq(mbedtls_x509_crt_parse_der(&old, oldCertificate->data,
-                                                oldCertificate->length), 0);
-    issueCertificate(&old.pk, &old.subject, &old.subject_alt_names, certificate);
-    mbedtls_x509_crt_free(&old);
 }
 
 #endif /* mbedTLS */

@@ -31,21 +31,12 @@
 #include <thread_wrapper.h>
 #include "test_helpers.h"
 #include "certificates.h"
-#include "certificates_csr_ca.h"
+#include "csr_ca_sign.h"
 
-#if defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL)
-#include <openssl/evp.h>
+#if defined(UA_ENABLE_ENCRYPTION_OPENSSL)
 #include <openssl/opensslv.h>
-#include <openssl/x509.h>
-#define CAN_SIGN_CSR
-#if defined(UA_ENABLE_ENCRYPTION_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #define HAS_CURVE25519
-#endif
-#elif defined(UA_ENABLE_ENCRYPTION_MBEDTLS)
-#include <mbedtls/version.h>
-#if MBEDTLS_VERSION_NUMBER >= 0x03050000
-#include "crypto/mbedtls/securitypolicy_mbedtls_compat.h"
-#define CAN_SIGN_CSR
 #endif
 #endif
 
@@ -527,131 +518,6 @@ START_TEST(failed_policy_update_keeps_policy) {
 } END_TEST
 
 #ifdef CAN_SIGN_CSR
-
-static UA_UInt32 serialNumber = 1;
-
-/* Issue a certificate for the public key, the subject and the SubjectAltName
- * of a CSR with CSR_CA_CERT_DER */
-#if defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL)
-static void
-signCsr(const UA_ByteString *csr, UA_ByteString *certificate) {
-    const unsigned char *p = csr->data;
-    X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)csr->length);
-    ck_assert_ptr_nonnull(req);
-    p = CSR_CA_CERT_DER_DATA;
-    X509 *issuer = d2i_X509(NULL, &p, CSR_CA_CERT_DER_LENGTH);
-    ck_assert_ptr_nonnull(issuer);
-    p = CSR_CA_KEY_DER_DATA;
-    EVP_PKEY *issuerKey = d2i_AutoPrivateKey(NULL, &p, CSR_CA_KEY_DER_LENGTH);
-    ck_assert_ptr_nonnull(issuerKey);
-    EVP_PKEY *subjectKey = X509_REQ_get_pubkey(req);
-    ck_assert_ptr_nonnull(subjectKey);
-
-    X509 *crt = X509_new();
-    ck_assert_ptr_nonnull(crt);
-    ck_assert_int_eq(X509_set_version(crt, 2), 1);
-    ck_assert_int_eq(ASN1_INTEGER_set(X509_get_serialNumber(crt),
-                                      (long)serialNumber++), 1);
-    ck_assert_int_eq(X509_set_issuer_name(crt, X509_get_subject_name(issuer)), 1);
-    ck_assert_int_eq(X509_set_subject_name(crt, X509_REQ_get_subject_name(req)), 1);
-    ck_assert_ptr_nonnull(X509_gmtime_adj(X509_getm_notBefore(crt), 0));
-    ck_assert_ptr_nonnull(X509_gmtime_adj(X509_getm_notAfter(crt), 60 * 60 * 24));
-    ck_assert_int_eq(X509_set_pubkey(crt, subjectKey), 1);
-
-    STACK_OF(X509_EXTENSION) *exts = X509_REQ_get_extensions(req);
-    for(int i = 0; i < sk_X509_EXTENSION_num(exts); i++)
-        ck_assert_int_eq(X509_add_ext(crt, sk_X509_EXTENSION_value(exts, i), -1), 1);
-    sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
-
-    ck_assert_int_gt(X509_sign(crt, issuerKey, EVP_sha256()), 0);
-    int len = i2d_X509(crt, NULL);
-    ck_assert_int_gt(len, 0);
-    UA_StatusCode res = UA_ByteString_allocBuffer(certificate, (size_t)len);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    unsigned char *out = certificate->data;
-    ck_assert_int_eq(i2d_X509(crt, &out), len);
-
-    X509_free(crt);
-    EVP_PKEY_free(subjectKey);
-    EVP_PKEY_free(issuerKey);
-    X509_free(issuer);
-    X509_REQ_free(req);
-}
-#else
-#define MAX_SAN_ENTRIES 8
-static void
-signCsr(const UA_ByteString *csr, UA_ByteString *certificate) {
-    mbedtls_x509_csr req;
-    mbedtls_x509_crt issuer;
-    mbedtls_pk_context issuerKey;
-    mbedtls_x509write_cert crt;
-    mbedtls_x509_csr_init(&req);
-    mbedtls_x509_crt_init(&issuer);
-    mbedtls_pk_init(&issuerKey);
-    mbedtls_x509write_crt_init(&crt);
-
-    ck_assert_int_eq(mbedtls_x509_csr_parse_der(&req, csr->data, csr->length), 0);
-    ck_assert_int_eq(mbedtls_x509_crt_parse_der(&issuer, CSR_CA_CERT_DER_DATA,
-                                                CSR_CA_CERT_DER_LENGTH), 0);
-    ck_assert_int_eq(UA_mbedTLS_compat_parsePrivateKey(&issuerKey, CSR_CA_KEY_DER_DATA,
-                                                       CSR_CA_KEY_DER_LENGTH, NULL, 0), 0);
-
-    mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
-    mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
-    mbedtls_x509write_crt_set_subject_key(&crt, &req.pk);
-    mbedtls_x509write_crt_set_issuer_key(&crt, &issuerKey);
-    /* The KeyUsage of an application certificate (Part 6, 6.2.2). EC keys do
-     * not encrypt (RFC 5480). */
-    unsigned char keyUsage = UA_mbedTLS_compat_isRsaKey(&req.pk) ?
-        (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
-         MBEDTLS_X509_KU_KEY_ENCIPHERMENT | MBEDTLS_X509_KU_DATA_ENCIPHERMENT) :
-        (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
-         MBEDTLS_X509_KU_KEY_AGREEMENT);
-    ck_assert_int_eq(mbedtls_x509write_crt_set_key_usage(&crt, keyUsage), 0);
-    char name[512];
-    ck_assert_int_gt(mbedtls_x509_dn_gets(name, sizeof(name), &req.subject), 0);
-    ck_assert_int_eq(mbedtls_x509write_crt_set_subject_name(&crt, name), 0);
-    ck_assert_int_gt(mbedtls_x509_dn_gets(name, sizeof(name), &issuer.subject), 0);
-    ck_assert_int_eq(mbedtls_x509write_crt_set_issuer_name(&crt, name), 0);
-    unsigned char serial[4] = {
-        (unsigned char)(serialNumber >> 24), (unsigned char)(serialNumber >> 16),
-        (unsigned char)(serialNumber >> 8), (unsigned char)serialNumber};
-    serialNumber++;
-    ck_assert_int_eq(mbedtls_x509write_crt_set_serial_raw(&crt, serial,
-                                                          sizeof(serial)), 0);
-    ck_assert_int_eq(mbedtls_x509write_crt_set_validity(&crt, "20240101000000",
-                                                        "20991231235959"), 0);
-
-    mbedtls_x509_san_list san[MAX_SAN_ENTRIES];
-    size_t sanSize = 0;
-    for(const mbedtls_x509_sequence *cur = &req.subject_alt_names;
-        cur && cur->buf.p; cur = cur->next) {
-        ck_assert_uint_lt(sanSize, MAX_SAN_ENTRIES);
-        ck_assert_int_eq(mbedtls_x509_parse_subject_alt_name(&cur->buf,
-                                                             &san[sanSize].node), 0);
-        san[sanSize].next = NULL;
-        if(sanSize > 0)
-            san[sanSize - 1].next = &san[sanSize];
-        sanSize++;
-    }
-    if(sanSize > 0)
-        ck_assert_int_eq(mbedtls_x509write_crt_set_subject_alternative_name(&crt, san), 0);
-
-    unsigned char buf[4096];
-    int len = UA_mbedTLS_compat_writeCertificateDer(&crt, buf, sizeof(buf));
-    ck_assert_int_gt(len, 0);
-    UA_StatusCode res = UA_ByteString_allocBuffer(certificate, (size_t)len);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    memcpy(certificate->data, buf + sizeof(buf) - (size_t)len, (size_t)len);
-
-    for(size_t i = 0; i < sanSize; i++)
-        mbedtls_x509_free_subject_alt_name(&san[i].node);
-    mbedtls_x509write_crt_free(&crt);
-    mbedtls_pk_free(&issuerKey);
-    mbedtls_x509_crt_free(&issuer);
-    mbedtls_x509_csr_free(&req);
-}
-#endif
 
 static UA_ByteString
 createSigningRequest(const UA_NodeId type, UA_Boolean regenerateKey) {
