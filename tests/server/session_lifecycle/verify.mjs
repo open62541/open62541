@@ -20,6 +20,8 @@ const option = (name, fallback) => {
 const build = resolve(option('--build', join(source, 'build-session-model')));
 const runDir = resolve(option('--evidence', join(build, 'evidence', new Date().toISOString().replace(/[:.]/g, '-'))));
 const lean = option('--lean-bin', 'lean');
+const cpuSeconds = Number(option('--cpu-seconds', '45'));
+assert(Number.isSafeInteger(cpuSeconds) && cpuSeconds > 0);
 const refresh = args.includes('--refresh');
 const phases = [];
 const started = performance.now();
@@ -59,8 +61,9 @@ async function command(name, program, commandArgs, options = {}) {
 
 const leanArgs = ['-j1', '-s1024', '-DElab.async=false'];
 const proof = (name, extra, allowFailure = false) =>
-  command(name, 'prlimit', ['--as=1073741824', '--cpu=45:46', '--core=0', '--', lean, ...leanArgs, ...extra],
-    { env: { LEAN_PATH: runDir, LEAN_NUM_THREADS: '1', MALLOC_ARENA_MAX: '1' }, timeout: 60000, allowFailure });
+  command(name, 'prlimit', ['--as=1073741824', `--cpu=${cpuSeconds}:${cpuSeconds + 1}`, '--core=0', '--', lean, ...leanArgs, ...extra],
+    { env: { LEAN_PATH: runDir, LEAN_NUM_THREADS: '1', MALLOC_ARENA_MAX: '1' },
+      timeout: (cpuSeconds + 15) * 1000, allowFailure });
 
 let rows;
 try {
@@ -77,7 +80,7 @@ try {
   const version = await command('lean-version', lean, ['--version']);
   assert.match(version.text, /version 4\.19\.0,/);
   const model = await proof('model', ['-o', join(runDir, 'Model.olean'), join(root, 'Model.lean')]);
-  auditAxioms(model.text, 17, ['propext', 'Quot.sound']);
+  auditAxioms(model.text, 18, ['propext', 'Quot.sound']);
   const corpus = await proof('corpus', ['-o', join(runDir, 'Corpus.olean'), join(root, 'Corpus.lean')]);
   auditAxioms(corpus.text, 1, ['propext']);
   const emitted = await proof('json', ['--run', join(root, 'Emit.lean'), 'json']);

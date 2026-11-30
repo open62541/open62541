@@ -22,6 +22,10 @@ structure State where
   now : Nat := 0
   next : Nat := 0
   sessions : List Session := []
+  /- Ids of records that were closed, evicted or expired but whose tokens are
+     still known to the Server. Closing one of them answers Bad_SessionClosed,
+     not Bad_SessionIdInvalid (OPC 10000-4 5.7.4.1). -/
+  retired : List Nat := []
   deriving DecidableEq, Repr
 
 inductive Operation where
@@ -32,7 +36,7 @@ inductive Operation where
   deriving DecidableEq, Repr
 
 inductive Status where
-  | good | invalidSession | tooManySessions
+  | good | invalidSession | closedSession | tooManySessions
   deriving DecidableEq, Repr
 
 structure Result where
@@ -102,12 +106,15 @@ theorem no_pending_iff_all_active (q : List Session) :
 def insert (timeout : Nat) (st : State) (q : List Session) : State :=
   { st with next := st.next + 1, sessions := q ++ [⟨st.next, false, timeout, st.now + timeout⟩] }
 
+def retire (id : Nat) (st : State) : State :=
+  { st with retired := id :: st.retired }
+
 def create (maximum timeout : Nat) (st : State) : Result :=
   if maximum = 0 ∨ st.sessions.length < maximum then
     ⟨.good, insert timeout st st.sessions⟩
   else match firstPending st.sessions with
     | none => ⟨.tooManySessions, { st with next := st.next + 1 }⟩
-    | some _ => ⟨.good, insert timeout st (evictOldest st.sessions)⟩
+    | some victim => ⟨.good, insert timeout (retire victim.id st) (evictOldest st.sessions)⟩
 
 def activate (id : Nat) (st : State) : Result :=
   if st.sessions.any (fun s => s.id == id) then
@@ -118,11 +125,18 @@ def activate (id : Nat) (st : State) : Result :=
 
 def close (id : Nat) (st : State) : Result :=
   if st.sessions.any (fun s => s.id == id) then
-    ⟨.good, { st with sessions := st.sessions.filter (fun s => s.id != id) }⟩
+    ⟨.good, { (retire id st) with
+      sessions := st.sessions.filter (fun s => s.id != id) }⟩
+  else if st.retired.contains id then
+    ⟨.closedSession, st⟩
   else ⟨.invalidSession, st⟩
 
 def advance (dt : Nat) (st : State) : State :=
-  { st with now := st.now + dt, sessions := st.sessions.filter (fun s => st.now + dt ≤ s.deadline) }
+  let now := st.now + dt
+  let expired := st.sessions.filter (fun s => ¬ now ≤ s.deadline)
+  { st with now := now,
+            sessions := st.sessions.filter (fun s => now ≤ s.deadline),
+            retired := expired.map (fun s => s.id) ++ st.retired }
 
 def execute (maximum : Nat) (op : Operation) (st : State) : Result :=
   match op with
@@ -137,7 +151,7 @@ theorem create_preserves_active (maximum timeout : Nat) (st : State) :
   split
   · simp [insert, active, List.filter_append]
   · cases h : firstPending st.sessions <;>
-      simp [insert, active, List.filter_append, h, eviction_preserves_active]
+      simp [insert, retire, active, List.filter_append, h, eviction_preserves_active]
     exact eviction_preserves_active st.sessions
 
 theorem unlimited_does_not_evict (timeout : Nat) (st : State) :
@@ -191,20 +205,31 @@ theorem close_removes_identity (id : Nat) (st : State)
   unfold close at member
   split at member
   · simpa using (List.mem_filter.mp member).2
-  · rename_i absent
-    have notAny : st.sessions.any (fun x => x.id == id) = false := by
-      simpa using absent
-    intro matching
-    have anyTrue : st.sessions.any (fun x => x.id == id) = true :=
-      List.any_eq_true.mpr ⟨s, member, by simp [matching]⟩
-    simp [notAny] at anyTrue
+  · split at member
+    · rename_i absent retired
+      intro matching
+      have anyTrue : st.sessions.any (fun x => x.id == id) = true :=
+        List.any_eq_true.mpr ⟨s, member, by simp [matching]⟩
+      simp [absent] at anyTrue
+    · rename_i absent notRetired
+      intro matching
+      have anyTrue : st.sessions.any (fun x => x.id == id) = true :=
+        List.any_eq_true.mpr ⟨s, member, by simp [matching]⟩
+      simp [absent] at anyTrue
 
 theorem close_does_not_grow (id : Nat) (st : State) :
     (close id st).state.sessions.length ≤ st.sessions.length := by
   unfold close
   split
   · exact List.length_filter_le _ _
-  · exact Nat.le_refl _
+  · split <;> exact Nat.le_refl _
+
+theorem close_of_retired_is_closed (id : Nat) (st : State)
+    (retired : st.retired.contains id = true)
+    (absent : st.sessions.any (fun s => s.id == id) = false) :
+    (close id st).status = .closedSession := by
+  unfold close
+  rw [if_neg (by simp [absent]), if_pos retired]
 
 theorem expiry_retains_exact_deadline (dt : Nat) (st : State) (s : Session)
     (member : s ∈ st.sessions) (boundary : st.now + dt = s.deadline) :
@@ -216,8 +241,8 @@ theorem expiry_removes_past_deadline (dt : Nat) (st : State) (s : Session)
   simp [advance, List.mem_filter, show ¬ st.now + dt ≤ s.deadline by omega]
 
 theorem expiry_does_not_grow (dt : Nat) (st : State) :
-    (advance dt st).sessions.length ≤ st.sessions.length :=
-  List.length_filter_le _ _
+    (advance dt st).sessions.length ≤ st.sessions.length := by
+  simpa [advance] using List.length_filter_le (fun s => st.now + dt ≤ s.deadline) st.sessions
 
 theorem step_respects_capacity (maximum : Nat) (op : Operation) (st : State)
     (positive : 0 < maximum) (within : st.sessions.length ≤ maximum) :
@@ -252,6 +277,7 @@ theorem history_respects_capacity (maximum : Nat) (ops : List Operation) (st : S
 #print axioms activation_makes_matching_session_active
 #print axioms close_removes_identity
 #print axioms close_does_not_grow
+#print axioms close_of_retired_is_closed
 #print axioms expiry_retains_exact_deadline
 #print axioms expiry_removes_past_deadline
 #print axioms expiry_does_not_grow

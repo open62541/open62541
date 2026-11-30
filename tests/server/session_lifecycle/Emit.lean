@@ -13,6 +13,7 @@ def opLiteral : Operation → String
 def statusLiteral : Status → String
   | .good => ".good"
   | .invalidSession => ".invalidSession"
+  | .closedSession => ".closedSession"
   | .tooManySessions => ".tooManySessions"
 
 def scenarioLiteral (s : Scenario) : String :=
@@ -40,6 +41,7 @@ def opJson (op : Operation) : String :=
 def statusJson : Status → String
   | .good => "good"
   | .invalidSession => "invalidSession"
+  | .closedSession => "closedSession"
   | .tooManySessions => "tooManySessions"
 
 def observationJson (o : Observation) : String :=
