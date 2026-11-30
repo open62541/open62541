@@ -413,11 +413,13 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
                       const UA_VariableNode *node,
                       const UA_VariableTypeNode *vt,
                       UA_Boolean valueDeferred) {
-    /* Check the datatype against the vt */
-    if(!compatibleDataTypes(server, &node->dataType, &vt->dataType)) {
+    /* Validate the effective attribute after inheritance. Leave NS0
+     * bootstrap ordering unchanged here. */
+    if((!server->bootstrapNS0 &&
+        !isDataTypeAttributeValid(server, &node->dataType)) ||
+       !compatibleDataTypes(server, &node->dataType, &vt->dataType)) {
         logAddNode(server->config.logging, session, &node->head.nodeId,
-                   "The value of is incompatible with "
-                   "the datatype of the VariableType");
+                   "Invalid DataType or incompatible with the VariableType");
         return UA_STATUSCODE_BADTYPEMISMATCH;
     }
 

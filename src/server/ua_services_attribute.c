@@ -1278,6 +1278,20 @@ compatibleValueDataType(UA_Server *server, const UA_DataType *dataType,
 }
 
 UA_Boolean
+isDataTypeAttributeValid(UA_Server *server, const UA_NodeId *dataType) {
+    if(UA_NodeId_isNull(dataType))
+        return false;
+    const UA_Node *node =
+        UA_NODESTORE_GET_SELECTIVE(server, dataType, UA_NODEATTRIBUTESMASK_NODECLASS,
+                                   UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return false;
+    UA_Boolean valid = (node->head.nodeClass == UA_NODECLASS_DATATYPE);
+    UA_NODESTORE_RELEASE(server, node);
+    return valid;
+}
+
+UA_Boolean
 compatibleDataTypes(UA_Server *server, const UA_NodeId *dataType,
                     const UA_NodeId *constraintDataType) {
     /* Do not allow empty datatypes */
@@ -1737,8 +1751,8 @@ writeDataTypeAttribute(UA_Server *server, UA_Session *session,
        UA_Node_hasSubTypeOrInstances(&node->head))
         return UA_STATUSCODE_BADINTERNALERROR;
 
-    /* Does the new type match the constraints of the variabletype? */
-    if(!compatibleDataTypes(server, dataType, &type->dataType))
+    if(!isDataTypeAttributeValid(server, dataType) ||
+       !compatibleDataTypes(server, dataType, &type->dataType))
         return UA_STATUSCODE_BADTYPEMISMATCH;
 
     /* Check if the current value would match the new type */
