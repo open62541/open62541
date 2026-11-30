@@ -12,8 +12,11 @@
 #include <open62541/server_config_default.h>
 
 #include "client/ua_client_internal.h"
+#include "server/ua_server_internal.h"
 
 #include <check.h>
+#include <float.h>
+#include <math.h>
 #include <stdlib.h>
 
 #include "test_helpers.h"
@@ -1221,6 +1224,268 @@ START_TEST(Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange)
 }
 END_TEST
 
+static size_t
+monitoredItemCount(void) {
+    lockServer(server);
+    size_t count = server->monitoredItemsSize;
+    unlockServer(server);
+    return count;
+}
+
+START_TEST(Server_MonitoredItemsAbsoluteFilterInvalidDeadband) {
+    const UA_Double invalid[] = {NAN, -1.0, INFINITY};
+    const size_t initialCount = monitoredItemCount();
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter,
+                                        &filter, &UA_TYPES[UA_TYPES_DATACHANGEFILTER]);
+
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        filter.deadbandValue = invalid[i];
+        UA_MonitoredItemCreateResult result =
+            UA_Client_MonitoredItems_createDataChange(client, subId,
+                UA_TIMESTAMPSTORETURN_BOTH, item, NULL, dataChangeHandler, NULL);
+        ck_assert_uint_eq(result.statusCode,
+                          UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID);
+        ck_assert_uint_eq(monitoredItemCount(), initialCount);
+        UA_MonitoredItemCreateResult_clear(&result);
+    }
+}
+END_TEST
+
+START_TEST(Server_MonitoredItemsAbsoluteFilterFiniteBoundaries) {
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    filter.deadbandValue = 0.0;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter,
+                                        &filter, &UA_TYPES[UA_TYPES_DATACHANGEFILTER]);
+    UA_MonitoredItemCreateResult created =
+        UA_Client_MonitoredItems_createDataChange(client, subId,
+            UA_TIMESTAMPSTORETURN_BOTH, item, NULL, dataChangeHandler, NULL);
+    ck_assert_uint_eq(created.statusCode, UA_STATUSCODE_GOOD);
+
+    filter.deadbandValue = DBL_MAX;
+    UA_MonitoredItemModifyRequest modify;
+    UA_MonitoredItemModifyRequest_init(&modify);
+    modify.monitoredItemId = created.monitoredItemId;
+    modify.requestedParameters = item.requestedParameters;
+    UA_MonitoredItemCreateResult_clear(&created);
+
+    UA_ModifyMonitoredItemsRequest request;
+    UA_ModifyMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.itemsToModify = &modify;
+    request.itemsToModifySize = 1;
+    UA_ModifyMonitoredItemsResponse result =
+        UA_Client_MonitoredItems_modify(client, request);
+    ck_assert_uint_eq(result.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.resultsSize, 1);
+    ck_assert_uint_eq(result.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_ModifyMonitoredItemsResponse_clear(&result);
+}
+END_TEST
+
+START_TEST(Server_MonitoredItemsPercentFilterInfiniteRange) {
+    /* A percent deadband is converted with EURange. A +inf range, or a
+     * high-low difference that overflows to +inf, must not produce an
+     * infinite absolute deadband: fabs(change) < inf is always true, so the
+     * item would never report. */
+    UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "EURange");
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(
+        server, outNodeIdAnalogItem, 1, &qn);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    UA_NodeId rangeNode = bpr.targets[0].targetId.nodeId;
+
+    UA_Range range;
+    range.low = 10.0;
+    range.high = INFINITY;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_Variant_setScalar(&v, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, rangeNode, v),
+                      UA_STATUSCODE_GOOD);
+
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeIdAnalogItem);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_PERCENT;
+    filter.deadbandValue = 50.0;
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    item.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_Client_DataChangeNotificationCallback callbacks[1] = {dataChangeHandler};
+    UA_Client_DeleteMonitoredItemCallback deleteCallbacks[1] = {NULL};
+    void *contexts[1] = {NULL};
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.itemsToCreate = &item;
+    request.itemsToCreateSize = 1;
+
+    UA_CreateMonitoredItemsResponse response =
+        UA_Client_MonitoredItems_createDataChanges(client, request, contexts,
+                                                   callbacks, deleteCallbacks);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode,
+                      UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+
+    range.low = -DBL_MAX;
+    range.high = DBL_MAX;
+    UA_Variant_setScalar(&v, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, rangeNode, v),
+                      UA_STATUSCODE_GOOD);
+    response = UA_Client_MonitoredItems_createDataChanges(client, request,
+        contexts, callbacks, deleteCallbacks);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode,
+                      UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+
+    range.low = 10.0;
+    range.high = 120.0;
+    UA_Variant_setScalar(&v, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, rangeNode, v),
+                      UA_STATUSCODE_GOOD);
+    response = UA_Client_MonitoredItems_createDataChanges(client, request,
+        contexts, callbacks, deleteCallbacks);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+    UA_BrowsePathResult_clear(&bpr);
+}
+END_TEST
+
+START_TEST(Server_MonitoredItemsPercentFilterInfiniteRangeOnModify) {
+    /* The percent deadband is re-evaluated on Modify. A non-finite EURange
+     * must be rejected there too, and the live item must keep its filter. */
+    UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "EURange");
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(
+        server, outNodeIdAnalogItem, 1, &qn);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    UA_NodeId rangeNode = bpr.targets[0].targetId.nodeId;
+
+    UA_Range range;
+    range.low = 10.0;
+    range.high = 120.0;
+    UA_Variant rv;
+    UA_Variant_init(&rv);
+    UA_Variant_setScalar(&rv, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, rangeNode, rv),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(setDouble(client, outNodeIdAnalogItem, 40.0),
+                      UA_STATUSCODE_GOOD);
+
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_PERCENT;
+    filter.deadbandValue = 50.0;
+
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeIdAnalogItem);
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    item.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_UInt32 ids[1];
+    UA_Client_DataChangeNotificationCallback callbacks[1] = {dataChangeHandler};
+    UA_Client_DeleteMonitoredItemCallback deleteCallbacks[1] = {NULL};
+    void *contexts[1] = {NULL};
+
+    UA_CreateMonitoredItemsRequest createRequest;
+    UA_CreateMonitoredItemsRequest_init(&createRequest);
+    createRequest.subscriptionId = subId;
+    createRequest.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    createRequest.itemsToCreate = &item;
+    createRequest.itemsToCreateSize = 1;
+    UA_CreateMonitoredItemsResponse createResponse =
+        UA_Client_MonitoredItems_createDataChanges(client, createRequest,
+                                                   contexts, callbacks,
+                                                   deleteCallbacks);
+    ck_assert_uint_eq(createResponse.resultsSize, 1);
+    ck_assert_uint_eq(createResponse.results[0].statusCode,
+                      UA_STATUSCODE_GOOD);
+    ids[0] = createResponse.results[0].monitoredItemId;
+    UA_CreateMonitoredItemsResponse_clear(&createResponse);
+
+    /* Non-finite range, same percent filter. */
+    range.high = INFINITY;
+    UA_Variant_setScalar(&rv, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, rangeNode, rv),
+                      UA_STATUSCODE_GOOD);
+
+    UA_MonitoredItemModifyRequest itemModify;
+    UA_MonitoredItemModifyRequest_init(&itemModify);
+    itemModify.monitoredItemId = ids[0];
+    itemModify.requestedParameters.clientHandle = ids[0];
+    itemModify.requestedParameters.samplingInterval = 250;
+    itemModify.requestedParameters.queueSize = 1;
+    itemModify.requestedParameters.discardOldest = true;
+    itemModify.requestedParameters.filter.encoding =
+        UA_EXTENSIONOBJECT_DECODED;
+    itemModify.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    itemModify.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_ModifyMonitoredItemsRequest modifyRequest;
+    UA_ModifyMonitoredItemsRequest_init(&modifyRequest);
+    modifyRequest.subscriptionId = subId;
+    modifyRequest.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    modifyRequest.itemsToModify = &itemModify;
+    modifyRequest.itemsToModifySize = 1;
+
+    UA_ModifyMonitoredItemsResponse modifyResponse =
+        UA_Client_MonitoredItems_modify(client, modifyRequest);
+    ck_assert_uint_eq(modifyResponse.resultsSize, 1);
+    ck_assert_uint_eq(modifyResponse.results[0].statusCode,
+                      UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED);
+    UA_ModifyMonitoredItemsResponse_clear(&modifyResponse);
+
+    /* The previous 55 deadband is still active: 40 -> 110 is 70. */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeIdAnalogItem, 110.0),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(notificationReceived, true);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+
+    /* Control: finite range, same filter must be accepted. */
+    range.high = 120.0;
+    UA_Variant_setScalar(&rv, &range, &UA_TYPES[UA_TYPES_RANGE]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, rangeNode, rv),
+                      UA_STATUSCODE_GOOD);
+    modifyResponse = UA_Client_MonitoredItems_modify(client, modifyRequest);
+    ck_assert_uint_eq(modifyResponse.resultsSize, 1);
+    ck_assert_uint_eq(modifyResponse.results[0].statusCode,
+                      UA_STATUSCODE_GOOD);
+    UA_ModifyMonitoredItemsResponse_clear(&modifyResponse);
+    UA_BrowsePathResult_clear(&bpr);
+}
+END_TEST
+
 #endif /*UA_ENABLE_SUBSCRIPTIONS*/
 
 static Suite* testSuite_Client(void) {
@@ -1242,6 +1507,10 @@ static Suite* testSuite_Client(void) {
 
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreate);
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange);
+    tcase_add_test(tc_server, Server_MonitoredItemsAbsoluteFilterInvalidDeadband);
+    tcase_add_test(tc_server, Server_MonitoredItemsAbsoluteFilterFiniteBoundaries);
+    tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterInfiniteRange);
+    tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterInfiniteRangeOnModify);
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
 
     suite_add_tcase(s, tc_server);
