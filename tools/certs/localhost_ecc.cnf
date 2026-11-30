@@ -1,7 +1,8 @@
 #
 # OpenSSL configuration for ECC certificates.
-# Like localhost.cnf but uses keyAgreement instead of keyEncipherment
-# (required for ECDH-based OPC UA ECC security policies).
+# Like localhost.cnf, but for ECC keys, for which OPC UA Part 6, 6.2.2
+# recommends only digitalSignature. The key agreement uses ephemeral keys
+# (Part 6, 6.8.1).
 #
 # Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
 #
@@ -56,7 +57,7 @@ unstructuredName		= An optional company name
 [ v3_req ]
 
 basicConstraints = CA:FALSE
-keyUsage = nonRepudiation, digitalSignature, keyAgreement
+keyUsage = digitalSignature
 subjectAltName = @alt_names
 
 [ alt_names ]
@@ -73,7 +74,7 @@ authorityKeyIdentifier=keyid:always,issuer
 
 basicConstraints = CA:false
 
-keyUsage = nonRepudiation, digitalSignature, keyAgreement, keyCertSign
+keyUsage = digitalSignature, keyCertSign
 extendedKeyUsage = TLS Web Server Authentication, TLS Web Client Authentication
 
 subjectAltName         = @alt_names
