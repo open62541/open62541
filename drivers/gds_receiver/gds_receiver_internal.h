@@ -91,6 +91,11 @@ typedef struct UA_GDSManagedApplication {
     LIST_ENTRY(UA_GDSManagedApplication) pointers;
     UA_ManagedApplication app;
     UA_Boolean nodeAdded; /* The receiver added the Object */
+
+    /* The NodeIds of the CertificateGroup Objects: the
+     * DefaultApplicationGroup, then app.additionalCertificateGroups in their
+     * order. NULL while the Object is not added. */
+    UA_NodeId *groupIds;
 } UA_GDSManagedApplication;
 
 #define UA_GDSRECEIVER_TRUSTLISTS 2
@@ -168,7 +173,8 @@ UA_GDSReceiver_getPrivateKeyFormats(const UA_GDSReceiverContext *ctx,
 UA_StatusCode
 UA_GDSReceiver_addManagedApplicationNodes(UA_GDSReceiverContext *ctx);
 
-/* Remove the Objects that the receiver added */
+/* Remove the Objects that the receiver added and the callbacks from the
+ * Methods of the ServerConfigurationType */
 void
 UA_GDSReceiver_removeManagedApplicationNodes(UA_GDSReceiverContext *ctx);
 
@@ -185,6 +191,11 @@ initGDSRolePermissions(UA_Server *server);
 
 UA_CertificateGroup *
 getCertGroup(UA_Server *server, const UA_NodeId *objectId);
+
+/* Check the number of the input and output arguments of a Method call */
+UA_StatusCode
+checkGDSMethodArguments(size_t inputSize, size_t expectedInputSize,
+                        size_t outputSize, size_t expectedOutputSize);
 
 /* CertificateGroups without a TrustList, e.g. UA_CertificateGroup_AcceptAll,
  * leave the TrustList callbacks NULL. They do not support the TrustList
