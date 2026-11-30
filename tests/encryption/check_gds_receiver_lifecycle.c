@@ -18,6 +18,8 @@ static UA_Boolean serverStarted;
 
 static UA_NodeId defaultApplicationGroup;
 static UA_NodeId rsaSha256CertificateType;
+static UA_NodeId eccNistP256CertificateType;
+static UA_NodeId httpsCertificateType;
 
 static void
 setup(void) {
@@ -25,6 +27,8 @@ setup(void) {
         0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     rsaSha256CertificateType = UA_NODEID_NUMERIC(
         0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    eccNistP256CertificateType = UA_NS0ID(ECCNISTP256APPLICATIONCERTIFICATETYPE);
+    httpsCertificateType = UA_NS0ID(HTTPSCERTIFICATETYPE);
 
     UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
     UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
@@ -290,7 +294,35 @@ removeApplicationNames(UA_ManagedApplication *app) {
     app->applicationNamesSize = 0;
 }
 
-/* A Server that meets the conditions of the ApplicationConfigurationType */
+/* The additional CertificateGroups of the managed applications in the tests:
+ * the DefaultHttpsGroup, the DefaultUserTokenGroup and an additional
+ * CertificateGroup. The tests change them after the initialization. */
+static UA_ManagedCertificateGroup testGroups[3];
+
+static void
+initGroup(UA_ManagedCertificateGroup *group, UA_UInt16 nsIndex, char *name,
+          UA_NodeId *certificateTypes, size_t certificateTypesSize) {
+    memset(group, 0, sizeof(UA_ManagedCertificateGroup));
+    group->browseName = UA_QUALIFIEDNAME(nsIndex, name);
+    group->certificateTypes = certificateTypes;
+    group->certificateTypesSize = certificateTypesSize;
+}
+
+/* The other standard CertificateGroups and an additional CertificateGroup
+ * with a Purpose */
+static void
+addAllGroups(UA_ManagedApplication *app) {
+    initGroup(&testGroups[0], 0, "DefaultHttpsGroup", &httpsCertificateType, 1);
+    initGroup(&testGroups[1], 0, "DefaultUserTokenGroup", NULL, 0);
+    initGroup(&testGroups[2], 1, "AdditionalGroup",
+              &eccNistP256CertificateType, 1);
+    testGroups[2].purpose = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
+    app->additionalCertificateGroups = testGroups;
+    app->additionalCertificateGroupsSize = 3;
+}
+
+/* A Server that meets the conditions of the ApplicationConfigurationType. It
+ * has the DefaultApplicationGroup only. */
 static void
 initManagedApplication(UA_ManagedApplication *app) {
     static UA_LocalizedText applicationName;
@@ -304,8 +336,8 @@ initManagedApplication(UA_ManagedApplication *app) {
     app->applicationNames = &applicationName;
     app->applicationNamesSize = 1;
     setCapabilities(app, &capabilityDA, 1);
-    app->certificateTypes = &rsaSha256CertificateType;
-    app->certificateTypesSize = 1;
+    app->defaultApplicationGroupCertificateTypes = &rsaSha256CertificateType;
+    app->defaultApplicationGroupCertificateTypesSize = 1;
 }
 
 static void
@@ -328,12 +360,10 @@ initDiscoveryServer(UA_ManagedApplication *app) {
  * ApplicationCertificateType */
 static void
 initNonUaApplication(UA_ManagedApplication *app) {
-    static UA_NodeId httpsCertificateType;
-    httpsCertificateType = UA_NS0ID(HTTPSCERTIFICATETYPE);
     initClient(app);
     app->isNonUaApplication = true;
     app->applicationUri = UA_STRING_NULL;
-    app->certificateTypes = &httpsCertificateType;
+    app->defaultApplicationGroupCertificateTypes = &httpsCertificateType;
 }
 
 static void
@@ -349,8 +379,17 @@ clearManagedApplication(UA_ManagedApplication *app) {
     UA_Array_delete(app->supportedPrivateKeyFormats,
                     app->supportedPrivateKeyFormatsSize,
                     &UA_TYPES[UA_TYPES_STRING]);
-    UA_Array_delete(app->certificateTypes, app->certificateTypesSize,
+    UA_Array_delete(app->defaultApplicationGroupCertificateTypes,
+                    app->defaultApplicationGroupCertificateTypesSize,
                     &UA_TYPES[UA_TYPES_NODEID]);
+    for(size_t i = 0; i < app->additionalCertificateGroupsSize; i++) {
+        UA_ManagedCertificateGroup *group = &app->additionalCertificateGroups[i];
+        UA_QualifiedName_clear(&group->browseName);
+        UA_NodeId_clear(&group->purpose);
+        UA_Array_delete(group->certificateTypes, group->certificateTypesSize,
+                        &UA_TYPES[UA_TYPES_NODEID]);
+    }
+    UA_free(app->additionalCertificateGroups);
     memset(app, 0, sizeof(UA_ManagedApplication));
 }
 
@@ -363,12 +402,27 @@ START_TEST(managedApplicationArguments) {
                       UA_STATUSCODE_BADINVALIDARGUMENT);
 
     /* An array with a size needs data */
-    app.certificateTypes = NULL;
+    app.defaultApplicationGroupCertificateTypes = NULL;
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
                       UA_STATUSCODE_BADINVALIDARGUMENT);
-    app.certificateTypes = &rsaSha256CertificateType;
+    app.defaultApplicationGroupCertificateTypes = &rsaSha256CertificateType;
+    addAllGroups(&app);
+    app.additionalCertificateGroups = NULL;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    app.additionalCertificateGroups = testGroups;
+    testGroups[0].certificateTypes = NULL;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    testGroups[0].certificateTypes = &httpsCertificateType;
+
+    /* A CertificateGroup needs a BrowseName */
+    testGroups[2].browseName = UA_QUALIFIEDNAME(1, "");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+                      UA_STATUSCODE_BADBROWSENAMEINVALID);
 
     /* The BrowseName is also the DisplayName */
+    initManagedApplication(&app);
     app.browseName = UA_QUALIFIEDNAME(1, "");
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
                       UA_STATUSCODE_BADBROWSENAMEINVALID);
@@ -385,10 +439,10 @@ START_TEST(managedApplicationArguments) {
 static void
 initInvalidManagedApplication(UA_ManagedApplication *app, int variant) {
     switch(variant) {
-    case 0: /* No CertificateTypes */
+    case 0: /* A DefaultApplicationGroup without CertificateTypes */
         initManagedApplication(app);
-        app->certificateTypes = NULL;
-        app->certificateTypesSize = 0;
+        app->defaultApplicationGroupCertificateTypes = NULL;
+        app->defaultApplicationGroupCertificateTypesSize = 0;
         break;
     case 1: /* A Server without ApplicationNames */
         initManagedApplication(app);
@@ -469,9 +523,44 @@ initInvalidManagedApplication(UA_ManagedApplication *app, int variant) {
         initManagedApplication(app);
         setCapabilities(app, &capabilityLDS, 1);
         break;
-    default: /* A NonUaApplication without ServerCapabilities */
+    case 19: /* A NonUaApplication without ServerCapabilities */
         initNonUaApplication(app);
         setCapabilities(app, NULL, 0);
+        break;
+    case 20: /* An additional DefaultApplicationGroup */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[2].browseName = UA_QUALIFIEDNAME(0, "DefaultApplicationGroup");
+        break;
+    case 21: /* The Name of the DefaultApplicationGroup in another
+              * namespace */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[2].browseName = UA_QUALIFIEDNAME(1, "DefaultApplicationGroup");
+        break;
+    case 22: /* Two CertificateGroups with the same Name in different
+              * namespaces */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[0].browseName = UA_QUALIFIEDNAME(2, "AdditionalGroup");
+        break;
+    case 23: /* The Name of a standard CertificateGroup in another
+              * namespace */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[0].browseName = UA_QUALIFIEDNAME(1, "DefaultHttpsGroup");
+        break;
+    case 24: /* A DefaultHttpsGroup without CertificateTypes */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[0].certificateTypes = NULL;
+        testGroups[0].certificateTypesSize = 0;
+        break;
+    default: /* A DefaultUserTokenGroup with CertificateTypes */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[1].certificateTypes = &rsaSha256CertificateType;
+        testGroups[1].certificateTypesSize = 1;
         break;
     }
 }
@@ -518,11 +607,24 @@ START_TEST(managedApplicationCopiesDescription) {
                                     &UA_TYPES[UA_TYPES_STRING]),
                       UA_STATUSCODE_GOOD);
     app.supportedPrivateKeyFormatsSize = 1;
-    ck_assert_uint_eq(UA_Array_copy(&certificateType, 1,
-                                    (void**)&app.certificateTypes,
+    void *certificateTypes = NULL;
+    ck_assert_uint_eq(UA_Array_copy(&certificateType, 1, &certificateTypes,
                                     &UA_TYPES[UA_TYPES_NODEID]),
                       UA_STATUSCODE_GOOD);
-    app.certificateTypesSize = 1;
+    app.defaultApplicationGroupCertificateTypes = (UA_NodeId*)certificateTypes;
+    app.defaultApplicationGroupCertificateTypesSize = 1;
+    app.additionalCertificateGroups = (UA_ManagedCertificateGroup*)
+        UA_calloc(1, sizeof(UA_ManagedCertificateGroup));
+    ck_assert_ptr_nonnull(app.additionalCertificateGroups);
+    app.additionalCertificateGroupsSize = 1;
+    UA_ManagedCertificateGroup *group = &app.additionalCertificateGroups[0];
+    group->browseName = UA_QUALIFIEDNAME_ALLOC(1, "AdditionalGroup");
+    group->purpose = UA_NODEID_STRING_ALLOC(1, "Purpose");
+    ck_assert_uint_eq(UA_Array_copy(&certificateType, 1,
+                                    (void**)&group->certificateTypes,
+                                    &UA_TYPES[UA_TYPES_NODEID]),
+                      UA_STATUSCODE_GOOD);
+    group->certificateTypesSize = 1;
 
     UA_NodeId outNodeId;
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
@@ -594,6 +696,110 @@ nodeExists(const UA_NodeId nodeId) {
     UA_NodeClass nodeClass;
     return UA_Server_readNodeClass(server, nodeId, &nodeClass) ==
         UA_STATUSCODE_GOOD;
+}
+
+static UA_NodeId
+findChildNodeId(const UA_NodeId *nodeId, size_t pathSize,
+                const UA_QualifiedName *path) {
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server, *nodeId, pathSize, path);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    UA_NodeId childId;
+    ck_assert_uint_eq(UA_NodeId_copy(&bpr.targets[0].targetId.nodeId, &childId),
+                      UA_STATUSCODE_GOOD);
+    UA_BrowsePathResult_clear(&bpr);
+    return childId;
+}
+
+/* The hierarchical References from the CertificateGroups Folder to Objects */
+static UA_BrowseResult
+browseCertificateGroups(const UA_NodeId *folderId) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *folderId;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_OBJECT;
+    bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    return br;
+}
+
+/* The CertificateGroup Object of the description. Returns its NodeId. */
+static UA_NodeId
+assertCertificateGroupNode(const UA_NodeId *folderId,
+                           const UA_ManagedCertificateGroup *group) {
+    UA_NodeId groupId = findChildNodeId(folderId, 1, &group->browseName);
+
+    UA_NodeId typeId;
+    ck_assert_uint_eq(UA_Server_getNodeType(server, groupId, &typeId),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId expectedTypeId = UA_NS0ID(CERTIFICATEGROUPTYPE);
+    ck_assert(UA_NodeId_equal(&typeId, &expectedTypeId));
+
+    UA_LocalizedText displayName;
+    ck_assert_uint_eq(UA_Server_readDisplayName(server, groupId, &displayName),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&displayName.text, &group->browseName.name));
+    UA_LocalizedText_clear(&displayName);
+
+    /* The Folder has the standard CertificateGroups as components and
+     * organizes the additional ones */
+    UA_String name = group->browseName.name;
+    UA_String httpsName = UA_STRING("DefaultHttpsGroup");
+    UA_String userTokenName = UA_STRING("DefaultUserTokenGroup");
+    UA_String applicationName = UA_STRING("DefaultApplicationGroup");
+    UA_Boolean standard = UA_String_equal(&name, &applicationName) ||
+        UA_String_equal(&name, &httpsName) ||
+        UA_String_equal(&name, &userTokenName);
+    UA_NodeId expectedRefType = standard ?
+        UA_NS0ID(HASCOMPONENT) : UA_NS0ID(ORGANIZES);
+    UA_BrowseResult br = browseCertificateGroups(folderId);
+    size_t found = 0;
+    for(size_t i = 0; i < br.referencesSize; i++) {
+        if(!UA_NodeId_equal(&br.references[i].nodeId.nodeId, &groupId))
+            continue;
+        found++;
+        ck_assert(UA_NodeId_equal(&br.references[i].referenceTypeId,
+                                  &expectedRefType));
+    }
+    ck_assert_uint_eq(found, 1);
+    UA_BrowseResult_clear(&br);
+
+    /* The CertificateTypes are an array, also when empty */
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(&groupId, "CertificateTypes", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_NODEID]));
+    ck_assert(!UA_Variant_isScalar(&v));
+    ck_assert_uint_eq(v.arrayLength, group->certificateTypesSize);
+    for(size_t i = 0; i < group->certificateTypesSize; i++)
+        ck_assert(UA_NodeId_equal(&((UA_NodeId*)v.data)[i],
+                                  &group->certificateTypes[i]));
+    UA_Variant_clear(&v);
+
+    UA_StatusCode res = readPropertyValue(&groupId, "Purpose", &v);
+    if(UA_NodeId_isNull(&group->purpose)) {
+        ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_NODEID]));
+        ck_assert(UA_NodeId_equal((UA_NodeId*)v.data, &group->purpose));
+        UA_Variant_clear(&v);
+    }
+
+    /* The instantiation adds the TrustList */
+    UA_QualifiedName trustListName = UA_QUALIFIEDNAME(0, "TrustList");
+    UA_NodeId trustListId = findChildNodeId(&groupId, 1, &trustListName);
+    ck_assert_uint_eq(UA_Server_getNodeType(server, trustListId, &typeId),
+                      UA_STATUSCODE_GOOD);
+    expectedTypeId = UA_NS0ID(TRUSTLISTTYPE);
+    ck_assert(UA_NodeId_equal(&typeId, &expectedTypeId));
+    UA_NodeId_clear(&trustListId);
+    return groupId;
 }
 
 static void
@@ -670,19 +876,27 @@ assertManagedApplicationNode(const UA_ManagedApplication *app) {
     ck_assert_int_eq(*(UA_Boolean*)v.data, app->multicastDnsEnabled);
     UA_Variant_clear(&v);
 
-    UA_QualifiedName certificateTypesPath[3] = {
-        UA_QUALIFIEDNAME(0, "CertificateGroups"),
-        UA_QUALIFIEDNAME(0, "DefaultApplicationGroup"),
-        UA_QUALIFIEDNAME(0, "CertificateTypes")
-    };
-    ck_assert_uint_eq(readChildValue(&app->nodeId, 3, certificateTypesPath, &v),
-                      UA_STATUSCODE_GOOD);
-    ck_assert(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_NODEID]));
-    ck_assert_uint_eq(v.arrayLength, app->certificateTypesSize);
-    for(size_t i = 0; i < app->certificateTypesSize; i++)
-        ck_assert(UA_NodeId_equal(&((UA_NodeId*)v.data)[i],
-                                  &app->certificateTypes[i]));
-    UA_Variant_clear(&v);
+    /* Exactly the CertificateGroups of the description */
+    UA_QualifiedName folderName = UA_QUALIFIEDNAME(0, "CertificateGroups");
+    UA_NodeId folderId = findChildNodeId(&app->nodeId, 1, &folderName);
+    UA_BrowseResult br = browseCertificateGroups(&folderId);
+    ck_assert_uint_eq(br.referencesSize,
+                      1 + app->additionalCertificateGroupsSize);
+    UA_BrowseResult_clear(&br);
+    UA_ManagedCertificateGroup defaultGroup;
+    memset(&defaultGroup, 0, sizeof(UA_ManagedCertificateGroup));
+    defaultGroup.browseName = UA_QUALIFIEDNAME(0, "DefaultApplicationGroup");
+    defaultGroup.certificateTypes = app->defaultApplicationGroupCertificateTypes;
+    defaultGroup.certificateTypesSize =
+        app->defaultApplicationGroupCertificateTypesSize;
+    UA_NodeId groupId = assertCertificateGroupNode(&folderId, &defaultGroup);
+    UA_NodeId_clear(&groupId);
+    for(size_t i = 0; i < app->additionalCertificateGroupsSize; i++) {
+        groupId = assertCertificateGroupNode(
+            &folderId, &app->additionalCertificateGroups[i]);
+        UA_NodeId_clear(&groupId);
+    }
+    UA_NodeId_clear(&folderId);
 
     /* Optional Properties */
     UA_StatusCode res = readPropertyValue(&app->nodeId, "ApplicationNames", &v);
@@ -723,8 +937,6 @@ START_TEST(managedApplicationNodesOnStart) {
     app.supportedPrivateKeyFormatsSize = 1;
     app.maxTrustListSize = 65535;
     app.multicastDnsEnabled = true;
-    app.certificateTypes = &rsaSha256CertificateType;
-    app.certificateTypesSize = 1;
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
                                                            &app.nodeId),
                       UA_STATUSCODE_GOOD);
@@ -774,17 +986,15 @@ START_TEST(managedApplicationNodesAtRuntime) {
 /* Each OPC UA application type that meets the conditions */
 static void
 initValidManagedApplication(UA_ManagedApplication *app, int variant) {
-    static UA_NodeId eccNistP256CertificateType;
     switch(variant) {
     case 0:
         initManagedApplication(app);
         break;
     case 1: /* A subtype below a subtype of the ApplicationCertificateType */
-        eccNistP256CertificateType =
-            UA_NS0ID(ECCNISTP256APPLICATIONCERTIFICATETYPE);
         initManagedApplication(app);
         app->applicationType = UA_APPLICATIONTYPE_CLIENTANDSERVER;
-        app->certificateTypes = &eccNistP256CertificateType;
+        app->defaultApplicationGroupCertificateTypes =
+            &eccNistP256CertificateType;
         break;
     case 2:
         initClient(app);
@@ -797,8 +1007,27 @@ initValidManagedApplication(UA_ManagedApplication *app, int variant) {
         initManagedApplication(app);
         setCapabilities(app, &capabilityNA, 1);
         break;
-    default:
+    case 5:
         initDiscoveryServer(app);
+        break;
+    case 6: /* All standard CertificateGroups and an additional one */
+        initManagedApplication(app);
+        addAllGroups(app);
+        break;
+    case 7: /* The Purposes of the standard CertificateGroups. The
+             * DefaultUserTokenGroup has no CertificateTypes. */
+        initManagedApplication(app);
+        addAllGroups(app);
+        testGroups[0].purpose = httpsCertificateType;
+        testGroups[1].purpose = UA_NS0ID(USERCERTIFICATETYPE);
+        break;
+    default: /* A NonUaApplication with an additional CertificateGroup that
+              * only has a TrustList */
+        initNonUaApplication(app);
+        addAllGroups(app);
+        testGroups[2].certificateTypes = NULL;
+        testGroups[2].certificateTypesSize = 0;
+        testGroups[2].purpose = httpsCertificateType;
         break;
     }
 }
@@ -816,44 +1045,118 @@ START_TEST(managedApplicationMeetsConditions) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
-/* Each has a CertificateType that is not a subtype of the required type */
+/* The CertificateGroups are removed with the Object. Variant 0 removes the
+ * application, variant 1 stops the receiver. */
+START_TEST(managedApplicationCertificateGroupNodes) {
+    startup();
+    UA_ManagedApplication app;
+    initValidManagedApplication(&app, 7);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    assertManagedApplicationNode(&app);
+
+    UA_NodeId groupIds[4];
+    ck_assert_uint_eq(app.additionalCertificateGroupsSize, 3);
+    for(size_t i = 0; i < 4; i++) {
+        UA_QualifiedName path[2] = {
+            UA_QUALIFIEDNAME(0, "CertificateGroups"),
+            (i == 0) ? UA_QUALIFIEDNAME(0, "DefaultApplicationGroup") :
+            app.additionalCertificateGroups[i - 1].browseName
+        };
+        groupIds[i] = findChildNodeId(&app.nodeId, 2, path);
+        /* The CertificateGroups are in the namespace of the application */
+        ck_assert_uint_eq(groupIds[i].namespaceIndex,
+                          app.nodeId.namespaceIndex);
+    }
+
+    if(_i == 0) {
+        ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                                  app.nodeId),
+                          UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+        serverStarted = false;
+    }
+    for(size_t i = 0; i < 4; i++) {
+        ck_assert(!nodeExists(groupIds[i]));
+        UA_NodeId_clear(&groupIds[i]);
+    }
+} END_TEST
+
+/* Each violates a condition of the CertificateTypes or the Purpose of a
+ * CertificateGroup (Part 12, 7.8.3.1 and 7.8.3.3) */
 static void
-initCertificateTypeNotSubtype(UA_ManagedApplication *app, int variant) {
+initInvalidCertificateTypes(UA_ManagedApplication *app, int variant) {
     static UA_NodeId certificateType;
-    if(variant == 4)
+    static UA_NodeId twoPurposes[2];
+    twoPurposes[0] = httpsCertificateType;
+    twoPurposes[1] = rsaSha256CertificateType;
+    if(variant == 4 || variant == 7)
         initNonUaApplication(app);
     else
         initManagedApplication(app);
+    if(variant >= 5)
+        addAllGroups(app);
+    app->nodeId = UA_NODEID_STRING(1, "managed-app");
     switch(variant) {
     case 0: /* The abstract base type itself */
         certificateType = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
+        app->defaultApplicationGroupCertificateTypes = &certificateType;
         break;
     case 1: /* A CertificateType for HTTPS */
-        certificateType = UA_NS0ID(HTTPSCERTIFICATETYPE);
+        app->defaultApplicationGroupCertificateTypes = &httpsCertificateType;
         break;
     case 2: /* An Object */
         certificateType = UA_NS0ID(SERVER);
+        app->defaultApplicationGroupCertificateTypes = &certificateType;
         break;
     case 3: /* No node */
         certificateType = UA_NODEID_STRING(1, "unknown");
+        app->defaultApplicationGroupCertificateTypes = &certificateType;
         break;
-    default: /* The base type of a NonUaApplication itself */
+    case 4: /* The base type of a NonUaApplication itself */
         certificateType = UA_NS0ID(CERTIFICATETYPE);
+        app->defaultApplicationGroupCertificateTypes = &certificateType;
+        break;
+    case 5: /* A DefaultHttpsGroup with an ApplicationCertificateType */
+        testGroups[0].certificateTypes = &rsaSha256CertificateType;
+        break;
+    case 6: /* An additional CertificateGroup with two Purposes */
+        testGroups[2].certificateTypes = twoPurposes;
+        testGroups[2].certificateTypesSize = 2;
+        testGroups[2].purpose = UA_NODEID_NULL;
+        break;
+    case 7: /* A NonUaApplication with two Purposes in the
+             * DefaultApplicationGroup */
+        app->defaultApplicationGroupCertificateTypes = twoPurposes;
+        app->defaultApplicationGroupCertificateTypesSize = 2;
+        break;
+    case 8: /* A Purpose that is no direct subtype of the CertificateType */
+        testGroups[2].purpose = eccNistP256CertificateType;
+        break;
+    case 9: /* A Purpose that differs from the CertificateTypes */
+        testGroups[0].purpose = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
+        break;
+    default: /* An additional CertificateGroup with the CertificateType
+              * itself */
+        certificateType = UA_NS0ID(CERTIFICATETYPE);
+        testGroups[2].certificateTypes = &certificateType;
+        testGroups[2].purpose = UA_NODEID_NULL;
         break;
     }
-    app->certificateTypes = &certificateType;
-    app->nodeId = UA_NODEID_STRING(1, "managed-app");
 }
 
-/* The server checks the CertificateTypes when the receiver adds the Object */
-START_TEST(managedApplicationCertificateTypeNotSubtype) {
+/* The server checks the CertificateTypes and the Purposes when the receiver
+ * adds the Object */
+START_TEST(managedApplicationInvalidCertificateTypes) {
     startup();
     lockServer(server);
     receiver->drv.stop(&receiver->drv);
     unlockServer(server);
 
     UA_ManagedApplication app;
-    initCertificateTypeNotSubtype(&app, _i);
+    initInvalidCertificateTypes(&app, _i);
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
                       UA_STATUSCODE_GOOD);
     lockServer(server);
@@ -934,6 +1237,377 @@ START_TEST(managedApplicationDetachedReceiver) {
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(detached, &app, NULL),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(detached->drv.free(&detached->drv), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static UA_ByteString testCsr = UA_STRING_STATIC("test-csr");
+
+/* The arguments of the last CreateSigningRequest callback */
+static struct {
+    size_t calls;
+    UA_StatusCode result; /* Returned by the callback */
+    UA_NodeId applicationId;
+    void *applicationContext;
+    UA_QualifiedName certificateGroup;
+    UA_NodeId certificateTypeId;
+    UA_Boolean hasSubjectName;
+    UA_String subjectName;
+    UA_Boolean regeneratePrivateKey;
+    UA_Boolean hasNonce;
+    UA_ByteString nonce;
+} csrCallback;
+
+static void
+clearCsrCallbackArguments(void) {
+    UA_NodeId_clear(&csrCallback.applicationId);
+    UA_QualifiedName_clear(&csrCallback.certificateGroup);
+    UA_NodeId_clear(&csrCallback.certificateTypeId);
+    UA_String_clear(&csrCallback.subjectName);
+    UA_ByteString_clear(&csrCallback.nonce);
+}
+
+static void
+clearCsrCallback(void) {
+    clearCsrCallbackArguments();
+    memset(&csrCallback, 0, sizeof(csrCallback));
+}
+
+static UA_StatusCode
+createSigningRequestCallback(UA_Server *server_, const UA_NodeId *applicationId,
+                             void *applicationContext,
+                             const UA_QualifiedName *certificateGroup,
+                             const UA_NodeId *certificateTypeId,
+                             const UA_String *subjectName,
+                             UA_Boolean regeneratePrivateKey,
+                             const UA_ByteString *nonce, UA_ByteString *csr) {
+    ck_assert_ptr_eq(server_, server);
+    clearCsrCallbackArguments();
+    csrCallback.calls++;
+    ck_assert_uint_eq(UA_NodeId_copy(applicationId, &csrCallback.applicationId),
+                      UA_STATUSCODE_GOOD);
+    csrCallback.applicationContext = applicationContext;
+    ck_assert_uint_eq(UA_QualifiedName_copy(certificateGroup,
+                                            &csrCallback.certificateGroup),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_NodeId_copy(certificateTypeId,
+                                     &csrCallback.certificateTypeId),
+                      UA_STATUSCODE_GOOD);
+    csrCallback.hasSubjectName = (subjectName != NULL);
+    if(subjectName)
+        ck_assert_uint_eq(UA_String_copy(subjectName, &csrCallback.subjectName),
+                          UA_STATUSCODE_GOOD);
+    csrCallback.regeneratePrivateKey = regeneratePrivateKey;
+    csrCallback.hasNonce = (nonce != NULL);
+    if(nonce)
+        ck_assert_uint_eq(UA_ByteString_copy(nonce, &csrCallback.nonce),
+                          UA_STATUSCODE_GOOD);
+
+    /* A failing callback can leave a CSR behind */
+    ck_assert_uint_eq(UA_ByteString_copy(&testCsr, csr), UA_STATUSCODE_GOOD);
+    return csrCallback.result;
+}
+
+typedef struct {
+    UA_NodeId certificateGroupId;
+    UA_NodeId certificateTypeId;
+    UA_String subjectName;
+    UA_Boolean regeneratePrivateKey;
+    UA_ByteString nonce;
+} CsrArguments;
+
+/* The DefaultApplicationGroup, the subject name of the current certificate
+ * and the current private key */
+static void
+initCsrArguments(CsrArguments *args) {
+    memset(args, 0, sizeof(CsrArguments));
+    args->certificateTypeId = rsaSha256CertificateType;
+}
+
+static UA_StatusCode
+callCreateSigningRequest(const UA_NodeId objectId, const UA_NodeId methodId,
+                         CsrArguments *args, UA_ByteString *csr) {
+    UA_Variant input[5];
+    UA_Variant_setScalar(&input[0], &args->certificateGroupId,
+                         &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&input[1], &args->certificateTypeId,
+                         &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&input[2], &args->subjectName,
+                         &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&input[3], &args->regeneratePrivateKey,
+                         &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&input[4], &args->nonce,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+
+    UA_CallMethodRequest request;
+    UA_CallMethodRequest_init(&request);
+    request.objectId = objectId;
+    request.methodId = methodId;
+    request.inputArgumentsSize = 5;
+    request.inputArguments = input;
+
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    UA_StatusCode res = result.statusCode;
+    if(res == UA_STATUSCODE_GOOD) {
+        ck_assert_uint_eq(result.outputArgumentsSize, 1);
+        ck_assert(UA_Variant_hasScalarType(&result.outputArguments[0],
+                                           &UA_TYPES[UA_TYPES_BYTESTRING]));
+        ck_assert_uint_eq(UA_ByteString_copy(
+                              (UA_ByteString*)result.outputArguments[0].data,
+                              csr), UA_STATUSCODE_GOOD);
+    }
+    UA_CallMethodResult_clear(&result);
+    return res;
+}
+
+static void
+assertTypeMethodWithoutCallback(void) {
+    UA_MethodCallback callback = NULL;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(
+                          server,
+                          UA_NS0ID(SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST),
+                          &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(callback == NULL);
+}
+
+/* CreateSigningRequest on the Object of a managed application calls its
+ * callback. Variant 1 copies the Methods into the Objects. */
+START_TEST(managedApplicationCreateSigningRequest) {
+    UA_Boolean copyMethods = (_i == 1);
+    UA_Server_getConfig(server)->copyMethodsOnInstances = copyMethods;
+
+    static int applicationContext;
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    app.context = &applicationContext;
+    app.createSigningRequest = createSigningRequestCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    /* The Method that a Client finds by browsing the Object */
+    UA_QualifiedName methodName = UA_QUALIFIEDNAME(0, "CreateSigningRequest");
+    UA_NodeId methodId = findChildNodeId(&app.nodeId, 1, &methodName);
+    UA_NodeId typeMethodId = UA_NS0ID(SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST);
+    ck_assert(UA_NodeId_equal(&methodId, &typeMethodId) == !copyMethods);
+    if(copyMethods)
+        assertTypeMethodWithoutCallback();
+
+    CsrArguments args;
+    initCsrArguments(&args);
+    UA_ByteString csr;
+    ck_assert_uint_eq(callCreateSigningRequest(app.nodeId, methodId, &args,
+                                               &csr), UA_STATUSCODE_GOOD);
+    ck_assert(UA_ByteString_equal(&csr, &testCsr));
+    UA_ByteString_clear(&csr);
+    ck_assert_uint_eq(csrCallback.calls, 1);
+    ck_assert(UA_NodeId_equal(&csrCallback.applicationId, &app.nodeId));
+    ck_assert_ptr_eq(csrCallback.applicationContext, &applicationContext);
+    UA_QualifiedName defaultGroupName =
+        UA_QUALIFIEDNAME(0, "DefaultApplicationGroup");
+    ck_assert(UA_QualifiedName_equal(&csrCallback.certificateGroup,
+                                     &defaultGroupName));
+    ck_assert(UA_NodeId_equal(&csrCallback.certificateTypeId,
+                              &rsaSha256CertificateType));
+    ck_assert(!csrCallback.hasSubjectName);
+    ck_assert(!csrCallback.regeneratePrivateKey);
+    ck_assert(!csrCallback.hasNonce);
+
+    /* The DefaultApplicationGroup of the Object, a subject name and a new
+     * private key. The Method of the type resolves to the Method of the
+     * Object. */
+    UA_QualifiedName groupPath[2] = {
+        UA_QUALIFIEDNAME(0, "CertificateGroups"),
+        UA_QUALIFIEDNAME(0, "DefaultApplicationGroup")
+    };
+    UA_Byte nonce[32];
+    memset(nonce, 0x2a, sizeof(nonce));
+    args.certificateGroupId = findChildNodeId(&app.nodeId, 2, groupPath);
+    args.subjectName = UA_STRING("CN=Managed App");
+    args.regeneratePrivateKey = true;
+    args.nonce.data = nonce;
+    args.nonce.length = sizeof(nonce);
+    ck_assert_uint_eq(callCreateSigningRequest(app.nodeId, typeMethodId, &args,
+                                               &csr), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&csr);
+    ck_assert_uint_eq(csrCallback.calls, 2);
+    ck_assert(UA_QualifiedName_equal(&csrCallback.certificateGroup,
+                                     &defaultGroupName));
+    ck_assert(csrCallback.hasSubjectName);
+    ck_assert(UA_String_equal(&csrCallback.subjectName, &args.subjectName));
+    ck_assert(csrCallback.regeneratePrivateKey);
+    ck_assert(csrCallback.hasNonce);
+    ck_assert(UA_ByteString_equal(&csrCallback.nonce, &args.nonce));
+
+    /* The callback gets no Nonce of less than 32 bytes */
+    args.regeneratePrivateKey = false;
+    args.nonce.length = 16;
+    ck_assert_uint_eq(callCreateSigningRequest(app.nodeId, methodId, &args,
+                                               &csr), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&csr);
+    ck_assert_uint_eq(csrCallback.calls, 3);
+    ck_assert(!csrCallback.hasNonce);
+
+    /* The stopped receiver removes the callback from the Method of the
+     * type */
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    serverStarted = false;
+    assertTypeMethodWithoutCallback();
+
+    UA_NodeId_clear(&args.certificateGroupId);
+    UA_NodeId_clear(&methodId);
+    UA_NodeId_clear(&app.nodeId);
+    clearCsrCallback();
+} END_TEST
+
+/* The receiver checks the arguments before it calls the callback. The error
+ * of the callback is returned. */
+START_TEST(managedApplicationCreateSigningRequestFails) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    app.createSigningRequest = createSigningRequestCallback;
+    CsrArguments args;
+    initCsrArguments(&args);
+    UA_Byte nonce[31];
+    memset(nonce, 0x2a, sizeof(nonce));
+    UA_Boolean unmanagedObject = false;
+    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
+    switch(_i) {
+    case 0: /* The DefaultApplicationGroup of the server */
+        args.certificateGroupId = defaultApplicationGroup;
+        break;
+    case 1: /* A CertificateType that the application does not have */
+        args.certificateTypeId = UA_NS0ID(ECCNISTP256APPLICATIONCERTIFICATETYPE);
+        break;
+    case 2: /* A new private key with a Nonce of less than 32 bytes */
+        args.regeneratePrivateKey = true;
+        args.nonce.data = nonce;
+        args.nonce.length = sizeof(nonce);
+        break;
+    case 3: /* Without a callback */
+        app.createSigningRequest = NULL;
+        expected = UA_STATUSCODE_BADNOTSUPPORTED;
+        break;
+    case 4: /* An Object of the type that the receiver does not manage */
+        unmanagedObject = true;
+        expected = UA_STATUSCODE_BADNOTIMPLEMENTED;
+        break;
+    default: /* The callback fails */
+        csrCallback.result = UA_STATUSCODE_BADCERTIFICATEINVALID;
+        expected = UA_STATUSCODE_BADCERTIFICATEINVALID;
+        break;
+    }
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_NodeId objectId;
+    if(unmanagedObject) {
+        ck_assert_uint_eq(UA_Server_addObjectNode(
+                              server, UA_NODEID_NUMERIC(1, 0),
+                              UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                              UA_QUALIFIEDNAME(1, "Unmanaged"),
+                              UA_NS0ID(APPLICATIONCONFIGURATIONTYPE),
+                              UA_ObjectAttributes_default, NULL, &objectId),
+                          UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(UA_NodeId_copy(&app.nodeId, &objectId),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(callCreateSigningRequest(
+                          objectId,
+                          UA_NS0ID(SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST),
+                          &args, &csr), expected);
+    ck_assert_uint_eq(csr.length, 0);
+    ck_assert_uint_eq(csrCallback.calls, (_i >= 5) ? 1 : 0);
+
+    UA_NodeId_clear(&objectId);
+    UA_NodeId_clear(&app.nodeId);
+    clearCsrCallback();
+} END_TEST
+
+/* CreateSigningRequest for the CertificateGroups of the Object. The
+ * CertificateType is one of the CertificateGroup. */
+START_TEST(managedApplicationCreateSigningRequestGroups) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    app.createSigningRequest = createSigningRequestCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    UA_ManagedApplication other = app;
+    other.nodeId = UA_NODEID_NULL;
+    other.browseName = UA_QUALIFIEDNAME(1, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &other,
+                                                           &other.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    CsrArguments args;
+    initCsrArguments(&args);
+    const UA_NodeId *groupOwner = &app.nodeId;
+    size_t groupIndex = SIZE_MAX; /* The null CertificateGroupId */
+    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
+    switch(_i) {
+    case 0: /* The DefaultHttpsGroup */
+        groupIndex = 0;
+        args.certificateTypeId = httpsCertificateType;
+        expected = UA_STATUSCODE_GOOD;
+        break;
+    case 1: /* An additional CertificateGroup */
+        groupIndex = 2;
+        args.certificateTypeId = eccNistP256CertificateType;
+        expected = UA_STATUSCODE_GOOD;
+        break;
+    case 2: /* A CertificateType of the DefaultApplicationGroup */
+        groupIndex = 2;
+        break;
+    case 3: /* A CertificateGroup without CertificateTypes */
+        groupIndex = 1;
+        break;
+    case 4: /* The DefaultApplicationGroup with a CertificateType of an
+             * additional CertificateGroup */
+        args.certificateTypeId = eccNistP256CertificateType;
+        break;
+    default: /* A CertificateGroup of another managed application */
+        groupIndex = 0;
+        groupOwner = &other.nodeId;
+        args.certificateTypeId = httpsCertificateType;
+        break;
+    }
+    if(groupIndex != SIZE_MAX) {
+        UA_QualifiedName path[2] = {
+            UA_QUALIFIEDNAME(0, "CertificateGroups"),
+            testGroups[groupIndex].browseName
+        };
+        args.certificateGroupId = findChildNodeId(groupOwner, 2, path);
+    }
+
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(callCreateSigningRequest(
+                          app.nodeId,
+                          UA_NS0ID(SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST),
+                          &args, &csr), expected);
+    if(expected == UA_STATUSCODE_GOOD) {
+        ck_assert(UA_ByteString_equal(&csr, &testCsr));
+        ck_assert_uint_eq(csrCallback.calls, 1);
+        ck_assert(UA_NodeId_equal(&csrCallback.applicationId, &app.nodeId));
+        ck_assert(UA_QualifiedName_equal(&csrCallback.certificateGroup,
+                                         &testGroups[groupIndex].browseName));
+        ck_assert(UA_NodeId_equal(&csrCallback.certificateTypeId,
+                                  &args.certificateTypeId));
+    } else {
+        ck_assert_uint_eq(csr.length, 0);
+        ck_assert_uint_eq(csrCallback.calls, 0);
+    }
+
+    UA_ByteString_clear(&csr);
+    UA_NodeId_clear(&args.certificateGroupId);
+    clearCsrCallback();
 } END_TEST
 
 /* Without an RSA endpoint, no certificate type can be updated. The
@@ -1780,15 +2454,19 @@ main(void) {
     tcase_add_test(tc, helpersBeforeStartupAndDuringShutdown);
     tcase_add_test(tc, removeStoppedReceiver);
     tcase_add_test(tc, managedApplicationArguments);
-    tcase_add_loop_test(tc, managedApplicationViolatesConditions, 0, 20);
+    tcase_add_loop_test(tc, managedApplicationViolatesConditions, 0, 26);
     tcase_add_test(tc, managedApplicationCopiesDescription);
     tcase_add_test(tc, managedApplicationRandomNodeIds);
     tcase_add_test(tc, managedApplicationDetachedReceiver);
     tcase_add_test(tc, managedApplicationNodesOnStart);
     tcase_add_test(tc, managedApplicationNodesAtRuntime);
-    tcase_add_loop_test(tc, managedApplicationMeetsConditions, 0, 6);
-    tcase_add_loop_test(tc, managedApplicationCertificateTypeNotSubtype, 0, 5);
+    tcase_add_loop_test(tc, managedApplicationMeetsConditions, 0, 9);
+    tcase_add_loop_test(tc, managedApplicationCertificateGroupNodes, 0, 2);
+    tcase_add_loop_test(tc, managedApplicationInvalidCertificateTypes, 0, 11);
     tcase_add_test(tc, managedApplicationNodeIdConflict);
+    tcase_add_loop_test(tc, managedApplicationCreateSigningRequest, 0, 2);
+    tcase_add_loop_test(tc, managedApplicationCreateSigningRequestFails, 0, 6);
+    tcase_add_loop_test(tc, managedApplicationCreateSigningRequestGroups, 0, 6);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);
 #endif

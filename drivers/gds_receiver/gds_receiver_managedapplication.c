@@ -10,6 +10,22 @@
 #ifdef UA_ENABLE_DRIVER_GDS_RECEIVER
 
 static void
+ManagedCertificateGroup_clear(UA_ManagedCertificateGroup *group) {
+    UA_QualifiedName_clear(&group->browseName);
+    UA_NodeId_clear(&group->purpose);
+    UA_Array_delete(group->certificateTypes, group->certificateTypesSize,
+                    &UA_TYPES[UA_TYPES_NODEID]);
+    memset(group, 0, sizeof(UA_ManagedCertificateGroup));
+}
+
+static void
+deleteCertificateGroups(UA_ManagedCertificateGroup *groups, size_t size) {
+    for(size_t i = 0; i < size; i++)
+        ManagedCertificateGroup_clear(&groups[i]);
+    UA_free(groups);
+}
+
+static void
 ManagedApplication_clear(UA_ManagedApplication *app) {
     UA_NodeId_clear(&app->nodeId);
     UA_QualifiedName_clear(&app->browseName);
@@ -22,8 +38,11 @@ ManagedApplication_clear(UA_ManagedApplication *app) {
     UA_Array_delete(app->supportedPrivateKeyFormats,
                     app->supportedPrivateKeyFormatsSize,
                     &UA_TYPES[UA_TYPES_STRING]);
-    UA_Array_delete(app->certificateTypes, app->certificateTypesSize,
+    UA_Array_delete(app->defaultApplicationGroupCertificateTypes,
+                    app->defaultApplicationGroupCertificateTypesSize,
                     &UA_TYPES[UA_TYPES_NODEID]);
+    deleteCertificateGroups(app->additionalCertificateGroups,
+                            app->additionalCertificateGroupsSize);
     memset(app, 0, sizeof(UA_ManagedApplication));
 }
 
@@ -36,6 +55,44 @@ copyArray(const void *src, size_t size, void **dst, size_t *dstSize,
     if(res == UA_STATUSCODE_GOOD)
         *dstSize = size;
     return res;
+}
+
+static UA_StatusCode
+ManagedCertificateGroup_copy(const UA_ManagedCertificateGroup *src,
+                             UA_ManagedCertificateGroup *dst) {
+    memset(dst, 0, sizeof(UA_ManagedCertificateGroup));
+    UA_StatusCode res = UA_QualifiedName_copy(&src->browseName, &dst->browseName);
+    res |= UA_NodeId_copy(&src->purpose, &dst->purpose);
+    res |= copyArray(src->certificateTypes, src->certificateTypesSize,
+                     (void**)&dst->certificateTypes, &dst->certificateTypesSize,
+                     &UA_TYPES[UA_TYPES_NODEID]);
+    if(res != UA_STATUSCODE_GOOD) {
+        ManagedCertificateGroup_clear(dst);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Like copyArray, sets the size only after a successful copy */
+static UA_StatusCode
+copyCertificateGroups(const UA_ManagedCertificateGroup *src, size_t size,
+                      UA_ManagedCertificateGroup **dst, size_t *dstSize) {
+    if(size == 0)
+        return UA_STATUSCODE_GOOD;
+    UA_ManagedCertificateGroup *groups = (UA_ManagedCertificateGroup*)
+        UA_calloc(size, sizeof(UA_ManagedCertificateGroup));
+    if(!groups)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    for(size_t i = 0; i < size; i++) {
+        UA_StatusCode res = ManagedCertificateGroup_copy(&src[i], &groups[i]);
+        if(res != UA_STATUSCODE_GOOD) {
+            deleteCertificateGroups(groups, i);
+            return res;
+        }
+    }
+    *dst = groups;
+    *dstSize = size;
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
@@ -69,9 +126,15 @@ ManagedApplication_copy(const UA_ManagedApplication *src,
                      (void**)&dst->supportedPrivateKeyFormats,
                      &dst->supportedPrivateKeyFormatsSize,
                      &UA_TYPES[UA_TYPES_STRING]);
-    res |= copyArray(src->certificateTypes, src->certificateTypesSize,
-                     (void**)&dst->certificateTypes, &dst->certificateTypesSize,
+    res |= copyArray(src->defaultApplicationGroupCertificateTypes,
+                     src->defaultApplicationGroupCertificateTypesSize,
+                     (void**)&dst->defaultApplicationGroupCertificateTypes,
+                     &dst->defaultApplicationGroupCertificateTypesSize,
                      &UA_TYPES[UA_TYPES_NODEID]);
+    res |= copyCertificateGroups(src->additionalCertificateGroups,
+                                 src->additionalCertificateGroupsSize,
+                                 &dst->additionalCertificateGroups,
+                                 &dst->additionalCertificateGroupsSize);
     if(res != UA_STATUSCODE_GOOD) {
         ManagedApplication_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -82,11 +145,102 @@ ManagedApplication_copy(const UA_ManagedApplication *src,
 /* An array with a size needs data */
 static UA_Boolean
 ManagedApplication_arraysValid(const UA_ManagedApplication *app) {
-    return (app->applicationNamesSize == 0 || app->applicationNames) &&
-        (app->serverCapabilitiesSize == 0 || app->serverCapabilities) &&
-        (app->supportedPrivateKeyFormatsSize == 0 ||
-         app->supportedPrivateKeyFormats) &&
-        (app->certificateTypesSize == 0 || app->certificateTypes);
+    if((app->applicationNamesSize > 0 && !app->applicationNames) ||
+       (app->serverCapabilitiesSize > 0 && !app->serverCapabilities) ||
+       (app->supportedPrivateKeyFormatsSize > 0 &&
+        !app->supportedPrivateKeyFormats) ||
+       (app->defaultApplicationGroupCertificateTypesSize > 0 &&
+        !app->defaultApplicationGroupCertificateTypes) ||
+       (app->additionalCertificateGroupsSize > 0 &&
+        !app->additionalCertificateGroups))
+        return false;
+    for(size_t i = 0; i < app->additionalCertificateGroupsSize; i++) {
+        const UA_ManagedCertificateGroup *group =
+            &app->additionalCertificateGroups[i];
+        if(group->certificateTypesSize > 0 && !group->certificateTypes)
+            return false;
+    }
+    return true;
+}
+
+/* The standard CertificateGroups of the CertificateGroupFolderType (Part 12,
+ * 7.8.3.3). Their Names are reserved for namespace 0. */
+typedef enum {
+    CERTIFICATEGROUP_DEFAULTAPPLICATION,
+    CERTIFICATEGROUP_DEFAULTHTTPS,
+    CERTIFICATEGROUP_DEFAULTUSERTOKEN,
+    CERTIFICATEGROUP_ADDITIONAL
+} CertificateGroupKind;
+
+static const UA_String standardGroupNames[CERTIFICATEGROUP_ADDITIONAL] = {
+    UA_STRING_STATIC("DefaultApplicationGroup"),
+    UA_STRING_STATIC("DefaultHttpsGroup"),
+    UA_STRING_STATIC("DefaultUserTokenGroup")
+};
+
+/* The kind of a CertificateGroup by its Name, regardless of the namespace */
+static CertificateGroupKind
+certificateGroupKind(const UA_QualifiedName *browseName) {
+    int kind = 0;
+    while(kind < CERTIFICATEGROUP_ADDITIONAL &&
+          !UA_String_equal(&browseName->name, &standardGroupNames[kind]))
+        kind++;
+    return (CertificateGroupKind)kind;
+}
+
+/* The CertificateGroups of an application, including the
+ * DefaultApplicationGroup */
+static size_t
+certificateGroupsSize(const UA_ManagedApplication *app) {
+    return 1 + app->additionalCertificateGroupsSize;
+}
+
+/* The CertificateGroup at the index. Index 0 is the DefaultApplicationGroup
+ * with the CertificateTypes of the application, the others are the additional
+ * CertificateGroups. The result points into the description. */
+static UA_ManagedCertificateGroup
+getCertificateGroup(const UA_ManagedApplication *app, size_t index) {
+    if(index > 0)
+        return app->additionalCertificateGroups[index - 1];
+    UA_ManagedCertificateGroup group;
+    memset(&group, 0, sizeof(UA_ManagedCertificateGroup));
+    group.browseName.name =
+        standardGroupNames[CERTIFICATEGROUP_DEFAULTAPPLICATION];
+    group.certificateTypesSize =
+        app->defaultApplicationGroupCertificateTypesSize;
+    group.certificateTypes = app->defaultApplicationGroupCertificateTypes;
+    return group;
+}
+
+/* The conditions of the CertificateGroups that need no server (Part 12,
+ * 7.8.3.3): The Names are unique within the CertificateGroups Folder, so no
+ * additional CertificateGroup is called DefaultApplicationGroup. The Names of
+ * the standard CertificateGroups are in namespace 0. The
+ * DefaultApplicationGroup and the DefaultHttpsGroup have CertificateTypes and
+ * the DefaultUserTokenGroup has none. */
+static UA_Boolean
+certificateGroupsValid(const UA_ManagedApplication *app) {
+    size_t groupsSize = certificateGroupsSize(app);
+    for(size_t i = 0; i < groupsSize; i++) {
+        UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
+        for(size_t j = 0; j < i; j++) {
+            UA_ManagedCertificateGroup other = getCertificateGroup(app, j);
+            if(UA_String_equal(&group.browseName.name, &other.browseName.name))
+                return false;
+        }
+        CertificateGroupKind kind = certificateGroupKind(&group.browseName);
+        if(kind != CERTIFICATEGROUP_ADDITIONAL &&
+           group.browseName.namespaceIndex != 0)
+            return false;
+        if((kind == CERTIFICATEGROUP_DEFAULTAPPLICATION ||
+            kind == CERTIFICATEGROUP_DEFAULTHTTPS) &&
+           group.certificateTypesSize == 0)
+            return false;
+        if(kind == CERTIFICATEGROUP_DEFAULTUSERTOKEN &&
+           group.certificateTypesSize > 0)
+            return false;
+    }
+    return true;
 }
 
 static const UA_String capabilityNA = UA_STRING_STATIC("NA");
@@ -122,11 +276,12 @@ hasOnlyCapabilities(const UA_ManagedApplication *app,
 }
 
 /* The conditions of the ApplicationConfigurationType (Part 12, 7.10.14,
- * Table 98 and 99) and of its DefaultApplicationGroup (Part 12, 7.8.3.3) that
- * need no server. addManagedApplicationNode checks the CertificateTypes. */
+ * Table 98 and 99) and of its CertificateGroups (Part 12, 7.8.3.3) that need
+ * no server. addManagedApplicationNode checks the CertificateTypes and the
+ * Purposes. */
 static UA_Boolean
 ManagedApplication_valid(const UA_ManagedApplication *app) {
-    if(app->certificateTypesSize == 0)
+    if(!certificateGroupsValid(app))
         return false;
 
     /* NA cannot be combined with other capabilities (Part 12, Annex D) */
@@ -160,37 +315,124 @@ ManagedApplication_valid(const UA_ManagedApplication *app) {
     }
 }
 
-static UA_Boolean
-isSubtypeOf(UA_Server *server, const UA_NodeId *typeId,
-            const UA_NodeId baseTypeId) {
+/* The supertype of a type. Fails without exactly one supertype. */
+static UA_StatusCode
+getSupertype(UA_Server *server, const UA_NodeId *typeId,
+             UA_NodeId *supertypeId) {
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = *typeId;
     bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
     bd.referenceTypeId = UA_NS0ID(HASSUBTYPE);
-    size_t resultsSize = 0;
-    UA_ExpandedNodeId *results = NULL;
-    UA_StatusCode res =
-        UA_Server_browseRecursive(server, &bd, &resultsSize, &results);
-    UA_Boolean found = false;
-    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < resultsSize; i++) {
-        if(UA_NodeId_equal(&results[i].nodeId, &baseTypeId)) {
-            found = true;
-            break;
-        }
-    }
-    UA_Array_delete(results, resultsSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
-    return found;
+    bd.resultMask = UA_BROWSERESULTMASK_NONE;
+    UA_BrowseResult br = UA_Server_browse(server, 2, &bd);
+    UA_StatusCode res = br.statusCode;
+    if(res == UA_STATUSCODE_GOOD && br.referencesSize != 1)
+        res = UA_STATUSCODE_BADNOTFOUND;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NodeId_copy(&br.references[0].nodeId.nodeId, supertypeId);
+    UA_BrowseResult_clear(&br);
+    return res;
 }
 
-/* The CertificateTypes are subtypes of the ApplicationCertificateType, for a
- * NonUaApplication of the CertificateType (Part 12, 7.8.3.3) */
+/* The number of supertypes that getPurpose follows at most */
+#define CERTIFICATETYPE_MAXDEPTH 16
+
+/* The direct subtype of the CertificateType that is the type itself or its
+ * supertype. This is the Purpose of the CertificateGroups that can contain the
+ * type (Part 12, 7.8.3.1). Fails for the CertificateType itself and for nodes
+ * that are no subtypes of the CertificateType. */
+static UA_Boolean
+getPurpose(UA_Server *server, const UA_NodeId *typeId, UA_NodeId *purpose) {
+    const UA_NodeId certificateType = UA_NS0ID(CERTIFICATETYPE);
+    UA_NodeId current;
+    if(UA_NodeId_copy(typeId, &current) != UA_STATUSCODE_GOOD)
+        return false;
+    for(size_t depth = 0; depth < CERTIFICATETYPE_MAXDEPTH; depth++) {
+        UA_NodeId supertype;
+        if(getSupertype(server, &current, &supertype) != UA_STATUSCODE_GOOD)
+            break;
+        if(UA_NodeId_equal(&supertype, &certificateType)) {
+            UA_NodeId_clear(&supertype);
+            *purpose = current;
+            return true;
+        }
+        UA_NodeId_clear(&current);
+        current = supertype;
+    }
+    UA_NodeId_clear(&current);
+    return false;
+}
+
+/* The condition of a standard CertificateGroup for one of its CertificateTypes
+ * with the given Purpose (Part 12, 7.8.3.3) */
+static UA_Boolean
+certificateTypeAllowed(const UA_ManagedApplication *app,
+                       const UA_ManagedCertificateGroup *group,
+                       const UA_NodeId *typeId, const UA_NodeId *purpose) {
+    const UA_NodeId applicationType = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
+    const UA_NodeId httpsType = UA_NS0ID(HTTPSCERTIFICATETYPE);
+    switch(certificateGroupKind(&group->browseName)) {
+    case CERTIFICATEGROUP_DEFAULTAPPLICATION:
+        /* A subtype of the ApplicationCertificateType. A NonUaApplication can
+         * use any subtype of the CertificateType. */
+        return app->isNonUaApplication ||
+            (UA_NodeId_equal(purpose, &applicationType) &&
+             !UA_NodeId_equal(typeId, &applicationType));
+    case CERTIFICATEGROUP_DEFAULTHTTPS:
+        /* The HttpsCertificateType as the only entry or its subtypes */
+        return UA_NodeId_equal(purpose, &httpsType) &&
+            (!UA_NodeId_equal(typeId, &httpsType) ||
+             group->certificateTypesSize == 1);
+    default:
+        return true;
+    }
+}
+
+/* The CertificateTypes of the CertificateGroup are subtypes of a single
+ * direct subtype of the CertificateType. The Purpose is that type (Part 12,
+ * 7.8.3.1). The standard CertificateGroups restrict the CertificateTypes
+ * further (Part 12, 7.8.3.3). */
+static UA_Boolean
+certificateGroupTypesValid(UA_Server *server, const UA_ManagedApplication *app,
+                           const UA_ManagedCertificateGroup *group) {
+    UA_NodeId common = UA_NODEID_NULL;
+    UA_Boolean valid = true;
+    for(size_t i = 0; valid && i < group->certificateTypesSize; i++) {
+        const UA_NodeId *typeId = &group->certificateTypes[i];
+        UA_NodeId purpose;
+        if(!getPurpose(server, typeId, &purpose)) {
+            valid = false;
+            break;
+        }
+        valid = (i == 0 || UA_NodeId_equal(&purpose, &common)) &&
+            certificateTypeAllowed(app, group, typeId, &purpose);
+        if(i == 0)
+            common = purpose;
+        else
+            UA_NodeId_clear(&purpose);
+    }
+
+    if(valid && !UA_NodeId_isNull(&group->purpose)) {
+        UA_NodeId purpose;
+        valid = getPurpose(server, &group->purpose, &purpose);
+        if(valid) {
+            valid = UA_NodeId_equal(&purpose, &group->purpose) &&
+                (group->certificateTypesSize == 0 ||
+                 UA_NodeId_equal(&purpose, &common));
+            UA_NodeId_clear(&purpose);
+        }
+    }
+    UA_NodeId_clear(&common);
+    return valid;
+}
+
 static UA_Boolean
 certificateTypesValid(UA_Server *server, const UA_ManagedApplication *app) {
-    const UA_NodeId baseTypeId = app->isNonUaApplication ?
-        UA_NS0ID(CERTIFICATETYPE) : UA_NS0ID(APPLICATIONCERTIFICATETYPE);
-    for(size_t i = 0; i < app->certificateTypesSize; i++) {
-        if(!isSubtypeOf(server, &app->certificateTypes[i], baseTypeId))
+    size_t groupsSize = certificateGroupsSize(app);
+    for(size_t i = 0; i < groupsSize; i++) {
+        UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
+        if(!certificateGroupTypesValid(server, app, &group))
             return false;
     }
     return true;
@@ -207,24 +449,46 @@ findManagedApplication(UA_GDSReceiverContext *ctx, const UA_NodeId *nodeId) {
 }
 
 static void
+clearGroupIds(UA_GDSManagedApplication *ma) {
+    if(!ma->groupIds)
+        return;
+    UA_Array_delete(ma->groupIds, certificateGroupsSize(&ma->app),
+                    &UA_TYPES[UA_TYPES_NODEID]);
+    ma->groupIds = NULL;
+}
+
+static void
 freeManagedApplication(UA_GDSManagedApplication *ma) {
+    clearGroupIds(ma);
     ManagedApplication_clear(&ma->app);
     UA_free(ma);
 }
 
-/* Write the value of the child at the BrowsePath below the Object */
+/* The NodeId of the child at the BrowsePath below the Object */
 static UA_StatusCode
-writeChildValue(UA_Server *server, const UA_NodeId *nodeId, size_t pathSize,
-                const UA_QualifiedName *path, const UA_Variant *value) {
+findChild(UA_Server *server, const UA_NodeId *nodeId, size_t pathSize,
+          const UA_QualifiedName *path, UA_NodeId *childId) {
     UA_BrowsePathResult bpr =
         UA_Server_browseSimplifiedBrowsePath(server, *nodeId, pathSize, path);
     UA_StatusCode res = bpr.statusCode;
     if(res == UA_STATUSCODE_GOOD && bpr.targetsSize == 0)
         res = UA_STATUSCODE_BADNOTFOUND;
     if(res == UA_STATUSCODE_GOOD)
-        res = UA_Server_writeValue(server, bpr.targets[0].targetId.nodeId,
-                                   *value);
+        res = UA_NodeId_copy(&bpr.targets[0].targetId.nodeId, childId);
     UA_BrowsePathResult_clear(&bpr);
+    return res;
+}
+
+/* Write the value of the child at the BrowsePath below the Object */
+static UA_StatusCode
+writeChildValue(UA_Server *server, const UA_NodeId *nodeId, size_t pathSize,
+                const UA_QualifiedName *path, const UA_Variant *value) {
+    UA_NodeId childId;
+    UA_StatusCode res = findChild(server, nodeId, pathSize, path, &childId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_Server_writeValue(server, childId, *value);
+    UA_NodeId_clear(&childId);
     return res;
 }
 
@@ -318,20 +582,8 @@ writeProperties(UA_Server *server, UA_ManagedApplication *app) {
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* CertificateTypes of the DefaultApplicationGroup */
-    UA_QualifiedName certificateTypesPath[3] = {
-        UA_QUALIFIEDNAME(0, "CertificateGroups"),
-        UA_QUALIFIEDNAME(0, "DefaultApplicationGroup"),
-        UA_QUALIFIEDNAME(0, "CertificateTypes")
-    };
-    UA_Variant value;
-    setArrayValue(&value, app->certificateTypes, app->certificateTypesSize,
-                  &UA_TYPES[UA_TYPES_NODEID]);
-    res = writeChildValue(server, id, 3, certificateTypesPath, &value);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     /* Optional Properties */
+    UA_Variant value;
     if(app->applicationNamesSize > 0) {
         setArrayValue(&value, app->applicationNames, app->applicationNamesSize,
                       &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
@@ -347,6 +599,223 @@ writeProperties(UA_Server *server, UA_ManagedApplication *app) {
                           UA_NS0ID(BOOLEAN), UA_VALUERANK_SCALAR);
     }
     return res;
+}
+
+static const UA_QualifiedName certificateGroupsName =
+    {0, UA_STRING_STATIC("CertificateGroups")};
+
+/* Add the Object of a CertificateGroup to the CertificateGroups Folder. The
+ * instantiation of the ApplicationConfigurationType adds the
+ * DefaultApplicationGroup. The Folder has the other standard CertificateGroups
+ * as components and organizes the additional CertificateGroups (Part 12,
+ * 7.8.3.3). The new NodeIds are in the namespace of the application. */
+static UA_StatusCode
+addCertificateGroupNode(UA_Server *server, const UA_ManagedApplication *app,
+                        const UA_NodeId *folderId,
+                        const UA_ManagedCertificateGroup *group,
+                        UA_NodeId *groupId) {
+    CertificateGroupKind kind = certificateGroupKind(&group->browseName);
+    if(kind == CERTIFICATEGROUP_DEFAULTAPPLICATION)
+        return findChild(server, folderId, 1, &group->browseName, groupId);
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    attr.displayName.text = group->browseName.name;
+    return UA_Server_addObjectNode(server,
+                                   UA_NODEID_NUMERIC(app->nodeId.namespaceIndex, 0),
+                                   *folderId,
+                                   kind == CERTIFICATEGROUP_ADDITIONAL ?
+                                   UA_NS0ID(ORGANIZES) : UA_NS0ID(HASCOMPONENT),
+                                   group->browseName,
+                                   UA_NS0ID(CERTIFICATEGROUPTYPE), attr, NULL,
+                                   groupId);
+}
+
+/* Write the CertificateTypes and add the optional Purpose */
+static UA_StatusCode
+writeCertificateGroupProperties(UA_Server *server, const UA_NodeId *groupId,
+                                UA_ManagedCertificateGroup *group) {
+    UA_StatusCode res =
+        writeArrayProperty(server, groupId, "CertificateTypes",
+                           group->certificateTypes, group->certificateTypesSize,
+                           &UA_TYPES[UA_TYPES_NODEID]);
+    if(res != UA_STATUSCODE_GOOD || UA_NodeId_isNull(&group->purpose))
+        return res;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &group->purpose, &UA_TYPES[UA_TYPES_NODEID]);
+    return addProperty(server, groupId, "Purpose", &value, UA_NS0ID(NODEID),
+                       UA_VALUERANK_SCALAR);
+}
+
+/* Add the CertificateGroups of the application and keep their NodeIds. The
+ * caller removes the Object and the NodeIds if this fails. */
+static UA_StatusCode
+addCertificateGroupNodes(UA_Server *server, UA_GDSManagedApplication *ma) {
+    UA_ManagedApplication *app = &ma->app;
+    UA_NodeId folderId;
+    UA_StatusCode res =
+        findChild(server, &app->nodeId, 1, &certificateGroupsName, &folderId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    size_t groupsSize = certificateGroupsSize(app);
+    ma->groupIds = (UA_NodeId*)
+        UA_Array_new(groupsSize, &UA_TYPES[UA_TYPES_NODEID]);
+    if(!ma->groupIds)
+        res = UA_STATUSCODE_BADOUTOFMEMORY;
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < groupsSize; i++) {
+        UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
+        res = addCertificateGroupNode(server, app, &folderId, &group,
+                                      &ma->groupIds[i]);
+        if(res == UA_STATUSCODE_GOOD)
+            res = writeCertificateGroupProperties(server, &ma->groupIds[i],
+                                                  &group);
+    }
+    UA_NodeId_clear(&folderId);
+    return res;
+}
+
+/* The index of the CertificateGroup of the application with the NodeId (see
+ * getCertificateGroup). A null CertificateGroupId selects the
+ * DefaultApplicationGroup (Part 12, 7.10.10). Returns false for another
+ * NodeId. */
+static UA_Boolean
+findCertificateGroup(const UA_GDSManagedApplication *ma,
+                     const UA_NodeId *certificateGroupId, size_t *index) {
+    *index = 0;
+    if(UA_NodeId_isNull(certificateGroupId))
+        return true;
+    if(!ma->groupIds)
+        return false;
+    size_t groupsSize = certificateGroupsSize(&ma->app);
+    for(; *index < groupsSize; (*index)++) {
+        if(UA_NodeId_equal(&ma->groupIds[*index], certificateGroupId))
+            return true;
+    }
+    return false;
+}
+
+static UA_Boolean
+hasCertificateType(const UA_ManagedCertificateGroup *group,
+                   const UA_NodeId *certificateTypeId) {
+    for(size_t i = 0; i < group->certificateTypesSize; i++) {
+        if(UA_NodeId_equal(&group->certificateTypes[i], certificateTypeId))
+            return true;
+    }
+    return false;
+}
+
+/* CreateSigningRequest of a managed application (Part 12, 7.10.10) */
+static UA_StatusCode
+createSigningRequestAction(UA_Server *server,
+                           const UA_NodeId *sessionId, void *sessionContext,
+                           const UA_NodeId *methodId, void *methodContext,
+                           const UA_NodeId *objectId, void *objectContext,
+                           size_t inputSize, const UA_Variant *input,
+                           size_t outputSize, UA_Variant *output) {
+    UA_StatusCode res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]) ||
+       !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_NODEID]) ||
+       !UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_STRING]) ||
+       !UA_Variant_hasScalarType(&input[3], &UA_TYPES[UA_TYPES_BOOLEAN]) ||
+       !UA_Variant_hasScalarType(&input[4], &UA_TYPES[UA_TYPES_BYTESTRING]))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+    const UA_NodeId *certificateGroupId = (const UA_NodeId*)input[0].data;
+    const UA_NodeId *certificateTypeId = (const UA_NodeId*)input[1].data;
+    const UA_String *subjectName = (const UA_String*)input[2].data;
+    UA_Boolean regeneratePrivateKey = *(const UA_Boolean*)input[3].data;
+    const UA_ByteString *nonce = (const UA_ByteString*)input[4].data;
+
+    /* Another Object of the type that the receiver does not manage */
+    UA_GDSManagedApplication *ma =
+        findManagedApplication((UA_GDSReceiverContext*)methodContext, objectId);
+    if(!ma)
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    UA_ManagedApplication *app = &ma->app;
+    if(!app->createSigningRequest)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+
+    /* The CertificateType is one of the CertificateGroup. A CertificateGroup
+     * without CertificateTypes has no certificates. */
+    size_t groupIndex;
+    if(!findCertificateGroup(ma, certificateGroupId, &groupIndex))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_ManagedCertificateGroup group = getCertificateGroup(app, groupIndex);
+    if(!hasCertificateType(&group, certificateTypeId))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    /* The Nonce has at least 32 bytes if a new private key is created. The
+     * callback gets only a Nonce of at least 32 bytes. */
+    if(regeneratePrivateKey && nonce->length < 32)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    UA_ByteString *csr = UA_ByteString_new();
+    if(!csr)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    res = app->createSigningRequest(server, &app->nodeId, app->context,
+                                    &group.browseName, certificateTypeId,
+                                    subjectName->length > 0 ?
+                                    subjectName : NULL,
+                                    regeneratePrivateKey,
+                                    nonce->length >= 32 ? nonce : NULL, csr);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_ByteString_delete(csr);
+        return res;
+    }
+    UA_Variant_setScalar(output, csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The Methods of the ServerConfigurationType that the managed applications
+ * implement with their callbacks. By default, the Object of an application
+ * references the Method of the type. With copyMethodsOnInstances, the Object
+ * has a copy without context. Both find the application by the Object. */
+typedef struct {
+    UA_QualifiedName browseName;
+    UA_UInt32 typeMethodId;
+    UA_MethodCallback callback;
+} ManagedApplicationMethod;
+
+static const ManagedApplicationMethod managedApplicationMethods[] = {
+    {{0, UA_STRING_STATIC("CreateSigningRequest")},
+     UA_NS0ID_SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST,
+     createSigningRequestAction}
+};
+
+#define MANAGEDAPPLICATIONMETHODS                                        \
+    (sizeof(managedApplicationMethods) / sizeof(managedApplicationMethods[0]))
+
+static UA_StatusCode
+setMethodCallbacks(UA_GDSReceiverContext *ctx, const UA_NodeId *nodeId) {
+    UA_Server *server = ctx->drv.server;
+    for(size_t i = 0; i < MANAGEDAPPLICATIONMETHODS; i++) {
+        const ManagedApplicationMethod *m = &managedApplicationMethods[i];
+        UA_NodeId methodId;
+        UA_StatusCode res = findChild(server, nodeId, 1, &m->browseName,
+                                      &methodId);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        res = UA_Server_setNodeContext(server, methodId, ctx);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_Server_setMethodNodeCallback(server, methodId,
+                                                  m->callback);
+        UA_NodeId_clear(&methodId);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The copies of copyMethodsOnInstances are removed with the Objects. The
+ * Methods of the type stay. */
+static void
+clearTypeMethodCallbacks(UA_GDSReceiverContext *ctx) {
+    UA_Server *server = ctx->drv.server;
+    for(size_t i = 0; i < MANAGEDAPPLICATIONMETHODS; i++) {
+        UA_NodeId methodId =
+            UA_NODEID_NUMERIC(0, managedApplicationMethods[i].typeMethodId);
+        UA_Server_setMethodNodeCallback(server, methodId, NULL);
+        UA_Server_setNodeContext(server, methodId, NULL);
+    }
 }
 
 /* Add the Object of the application to the ManagedApplications Folder */
@@ -370,21 +839,27 @@ addManagedApplicationNode(UA_GDSReceiverContext *ctx,
         return res;
 
     res = writeProperties(server, app);
+    if(res == UA_STATUSCODE_GOOD)
+        res = addCertificateGroupNodes(server, ma);
+    if(res == UA_STATUSCODE_GOOD)
+        res = setMethodCallbacks(ctx, &app->nodeId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_Server_deleteNode(server, app->nodeId, true);
+        clearGroupIds(ma);
         return res;
     }
     ma->nodeAdded = true;
     return UA_STATUSCODE_GOOD;
 }
 
-/* Remove the Object if the receiver added it */
+/* Remove the Object with its CertificateGroups if the receiver added it */
 static void
 removeManagedApplicationNode(UA_GDSReceiverContext *ctx,
                              UA_GDSManagedApplication *ma) {
     if(!ma->nodeAdded)
         return;
     ma->nodeAdded = false;
+    clearGroupIds(ma);
     UA_Server *server = ctx->drv.server;
     UA_StatusCode res = UA_Server_deleteNode(server, ma->app.nodeId, true);
     if(res != UA_STATUSCODE_GOOD) {
@@ -417,6 +892,7 @@ UA_GDSReceiver_removeManagedApplicationNodes(UA_GDSReceiverContext *ctx) {
     UA_GDSManagedApplication *ma;
     LIST_FOREACH(ma, &ctx->managedApplications, pointers)
         removeManagedApplicationNode(ctx, ma);
+    clearTypeMethodCallbacks(ctx);
 }
 
 /* A receiver that is not attached to a server is not shared yet and needs no
@@ -488,6 +964,10 @@ UA_GDSReceiver_addManagedApplication(UA_GDSReceiver *receiver,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(app->browseName.name.length == 0)
         return UA_STATUSCODE_BADBROWSENAMEINVALID;
+    for(size_t i = 0; i < app->additionalCertificateGroupsSize; i++) {
+        if(app->additionalCertificateGroups[i].browseName.name.length == 0)
+            return UA_STATUSCODE_BADBROWSENAMEINVALID;
+    }
     if(!ManagedApplication_valid(app))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
