@@ -1674,16 +1674,18 @@ START_TEST(AddVariableNode_BrowseNameNamespaceInvalid) {
                           UA_NODEID_STRING(1, "bn.ns.invalid"), &nc),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
 
-    /* Control: a BrowseName in a registered namespace succeeds. */
+    /* The BrowseName namespace is independent of the NodeId namespace. */
     UA_UInt16 ns = UA_Server_addNamespace(server, "urn:bn:test");
-    ck_assert_uint_gt(ns, 0);
-    retval = UA_Server_addVariableNode(server, UA_NODEID_STRING(ns, "bn.ns.valid"),
+    ck_assert_uint_gt(ns, 1);
+    retval = UA_Server_addVariableNode(server, UA_NODEID_STRING(1, "bn.ns.valid"),
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
                                   UA_QUALIFIEDNAME(ns, "bn.ns.valid"),
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                                   attr, NULL, &out);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_QualifiedName expected = UA_QUALIFIEDNAME(ns, "bn.ns.valid");
+    ck_assert(nodeHasBrowseName(server, &out, &expected));
     UA_NodeId_clear(&out);
 } END_TEST
 
