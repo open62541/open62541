@@ -23,7 +23,7 @@ checkGDSMethodOutputArguments(size_t outputSize, size_t expectedOutputSize) {
     return UA_STATUSCODE_GOOD;
 }
 
-static UA_StatusCode
+UA_StatusCode
 checkGDSMethodArguments(size_t inputSize, size_t expectedInputSize,
                         size_t outputSize, size_t expectedOutputSize) {
     if(inputSize != expectedInputSize)
