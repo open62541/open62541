@@ -566,8 +566,8 @@ END_TEST
 /* --- Test: CSR generation for ECC policies --- */
 
 /* The CSR is signed with the digest that fits the curve (SHA-384 for the
- * 384-bit curves, none for EdDSA). EC keys must not be used for key or data
- * encipherment (RFC 5480). */
+ * 384-bit curves, none for EdDSA). The key usage is only digitalSignature, as
+ * Part 6, 6.2.2 recommends for ECC keys. */
 static void
 checkCsr(const EccCurveTestData *c, const UA_ByteString *csr) {
 #ifdef UA_ENABLE_ENCRYPTION_OPENSSL
@@ -591,8 +591,8 @@ checkCsr(const EccCurveTestData *c, const UA_ByteString *csr) {
         X509V3_EXT_d2i(X509v3_get_ext(exts, pos));
     ck_assert_ptr_ne(usage, NULL);
     ck_assert_int_eq(ASN1_BIT_STRING_get_bit(usage, 0), 1); /* digitalSignature */
-    ck_assert_int_eq(ASN1_BIT_STRING_get_bit(usage, 2), 0); /* keyEncipherment */
-    ck_assert_int_eq(ASN1_BIT_STRING_get_bit(usage, 3), 0); /* dataEncipherment */
+    for(int bit = 1; bit <= 8; bit++)
+        ck_assert_int_eq(ASN1_BIT_STRING_get_bit(usage, bit), 0);
     ASN1_BIT_STRING_free(usage);
     sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
     X509_REQ_free(req);
@@ -601,9 +601,7 @@ checkCsr(const EccCurveTestData *c, const UA_ByteString *csr) {
     mbedtls_x509_csr req;
     mbedtls_x509_csr_init(&req);
     ck_assert_int_eq(mbedtls_x509_csr_parse_der(&req, csr->data, csr->length), 0);
-    ck_assert(req.key_usage & MBEDTLS_X509_KU_DIGITAL_SIGNATURE);
-    ck_assert(!(req.key_usage & MBEDTLS_X509_KU_KEY_ENCIPHERMENT));
-    ck_assert(!(req.key_usage & MBEDTLS_X509_KU_DATA_ENCIPHERMENT));
+    ck_assert_uint_eq(req.key_usage, MBEDTLS_X509_KU_DIGITAL_SIGNATURE);
     mbedtls_x509_csr_free(&req);
 #else
     (void)c;

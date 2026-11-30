@@ -1146,14 +1146,13 @@ isEdKey(const EVP_PKEY *key) {
     return false;
 }
 
-/* Key usage of a CSR. EC keys must not be used for key or data encipherment
- * (RFC 5480), EdDSA keys only sign (RFC 8410). */
+/* Key usage of a CSR. Part 6, 6.2.2 recommends only digitalSignature for ECC
+ * keys. Encipherment is forbidden for EC keys (RFC 8813) and EdDSA keys
+ * (RFC 8410). */
 static const char *
 csrKeyUsage(const EVP_PKEY *key) {
-    if(isEdKey(key))
-        return "digitalSignature,nonRepudiation";
-    if(EVP_PKEY_base_id(key) == EVP_PKEY_EC)
-        return "digitalSignature,nonRepudiation,keyAgreement";
+    if(isEdKey(key) || EVP_PKEY_base_id(key) == EVP_PKEY_EC)
+        return "digitalSignature";
     return "digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment";
 }
 
