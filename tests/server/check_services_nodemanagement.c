@@ -598,10 +598,11 @@ START_TEST(AddVariableNodeAdjustsEnumWireType) {
 } END_TEST
 
 START_TEST(AddVariableNodeAdjustsEnumArrayWireType) {
-    UA_Int32 rawValues[2] = {UA_IDTYPE_NUMERIC, UA_IDTYPE_STRING};
+    /* ServerState is available in both full and reduced namespace zero. */
+    UA_Int32 rawValues[2] = {UA_SERVERSTATE_RUNNING, UA_SERVERSTATE_FAILED};
     UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.displayName = UA_LOCALIZEDTEXT("en-US", "Id Types");
-    attr.dataType = UA_TYPES[UA_TYPES_IDTYPE].typeId;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "Server States");
+    attr.dataType = UA_TYPES[UA_TYPES_SERVERSTATE].typeId;
     attr.valueRank = UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
     UA_Variant_setArray(&attr.value, rawValues, 2, &UA_TYPES[UA_TYPES_INT32]);
 
@@ -610,7 +611,7 @@ START_TEST(AddVariableNodeAdjustsEnumArrayWireType) {
         UA_Server_addVariableNode(server, UA_NODEID_NULL,
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-                                  UA_QUALIFIEDNAME(1, "Id Types"),
+                                  UA_QUALIFIEDNAME(1, "Server States"),
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                                   attr, NULL, &nodeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -619,9 +620,9 @@ START_TEST(AddVariableNodeAdjustsEnumArrayWireType) {
     UA_Variant_init(&value);
     res = UA_Server_readValue(server, nodeId, &value);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_IDTYPE]));
+    ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_SERVERSTATE]));
     ck_assert_uint_eq(value.arrayLength, 2);
-    ck_assert_int_eq(((UA_IdType*)value.data)[1], UA_IDTYPE_STRING);
+    ck_assert_int_eq(((UA_ServerState*)value.data)[1], UA_SERVERSTATE_FAILED);
     UA_Variant_clear(&value);
 } END_TEST
 
