@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 
-export const statusCodes = { good: 0, invalidSession: 0x80250000, tooManySessions: 0x80560000 };
+export const statusCodes = { good: 0, invalidSession: 0x80250000, closedSession: 0x80260000, tooManySessions: 0x80560000 };
 const statusNames = {
   good: 'UA_STATUSCODE_GOOD', invalidSession: 'UA_STATUSCODE_BADSESSIONIDINVALID',
+  closedSession: 'UA_STATUSCODE_BADSESSIONCLOSED',
   tooManySessions: 'UA_STATUSCODE_BADTOOMANYSESSIONS',
 };
 const kinds = { create: 0, activate: 1, close: 2, advance: 3 };

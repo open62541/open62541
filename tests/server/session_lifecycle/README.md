@@ -44,14 +44,24 @@ identify the eight selected longer histories.
 
 ## What the logic establishes
 
-There are 17 transition/supporting properties in `Model.lean` and one
-observation-count property in `Corpus.lean`, not 18 separately extracted
+There are 18 transition/supporting properties in `Model.lean` and one
+observation-count property in `Corpus.lean`, not 19 separately extracted
 standard requirements. The model proves oldest-pending selection, removal of
 exactly one eligible victim, preservation of existing activated records during
 creation, and preservation of existing records on capacity refusal.
 Activation preserves population size and changes reclamation eligibility;
 close removes the matching identity; expiry removes past-deadline records and
 retains exact-deadline records.
+
+The model also keeps the ids of records that were closed, evicted or expired
+but whose tokens the Server still knows. Closing such a retired Session answers
+`Bad_SessionClosed`, while an id that was never created answers
+`Bad_SessionIdInvalid`; activation of a retired Session is still invalid. This
+matches OPC 10000-4 5.7.4.1 (subsequent requests for a closed Session receive
+`Bad_SessionClosed`), the explicit passthrough in `src/server/ua_services.c`,
+and the pinned-base behavior of all 2,033 histories. The corpus contains 58
+such repeated-close observations; before this correction the model expected
+`Bad_SessionIdInvalid` for all of them.
 
 The capacity theorem applies to any finite model history under a fixed positive
 limit and an initially bounded population, not only the enumerated capacities
@@ -115,6 +125,8 @@ regenerate, and rerun native tests before accepting the generated diff.
 `--isolate-network` uses an unprivileged isolated loopback namespace where the
 host supports it. `--multithreading 0` selects the non-locking configuration
 and the in-process corpus only; threaded TCP replay requires 100, the default.
+`--cpu-seconds N` raises the per-Lean-process CPU limit (default 45, matching
+the CI budget); slower hosts can use it without changing the checked content.
 The receipt records this distinction. `--c-flags` supplies instrumentation.
 
 Every run gets a fresh evidence directory under its build directory; use
