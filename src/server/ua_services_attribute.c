@@ -2812,6 +2812,14 @@ Service_HistoryUpdate(UA_Server *server, UA_Session *session,
     UA_assert(session != NULL);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* Nothing to do if the request carries no update details. UA_Array_new(0)
+     * returns the non-NULL empty-array sentinel, so without this check the
+     * service would answer Good with an empty result list. */
+    if(request->historyUpdateDetailsSize == 0) {
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADNOTHINGTODO;
+        return true;
+    }
+
     response->resultsSize = request->historyUpdateDetailsSize;
     response->results = (UA_HistoryUpdateResult*)
         UA_Array_new(response->resultsSize, &UA_TYPES[UA_TYPES_HISTORYUPDATERESULT]);
