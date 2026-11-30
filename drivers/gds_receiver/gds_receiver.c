@@ -1847,6 +1847,12 @@ UA_GDSReceiver_start(UA_Driver *drv) {
             clearNS0PushManagement(ctx);
             return res;
         }
+        res = UA_GDSReceiver_addManagedApplicationNodes(ctx);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_GDSReceiver_stopTrustLists(ctx);
+            clearNS0PushManagement(ctx);
+            return res;
+        }
 #ifdef UA_ENABLE_RBAC
         /* Restrict the GDS methods to the SecurityAdmin role. Runs after the
          * ns0 GDS nodes have been created so the permissions can be applied.
@@ -1873,6 +1879,7 @@ static void
 UA_GDSReceiver_stop(UA_Driver *drv) {
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
     if(ctx->initialized) {
+        UA_GDSReceiver_removeManagedApplicationNodes(ctx);
         UA_StatusCode res = UA_GDSReceiver_stopTrustLists(ctx);
         if(res != UA_STATUSCODE_GOOD)
             UA_LOG_WARNING(UA_Server_getConfig(drv->server)->logging, UA_LOGCATEGORY_SERVER,
@@ -1908,6 +1915,7 @@ UA_GDSReceiver_free(UA_Driver *drv) {
     res = clearNS0PushManagement(ctx);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    UA_GDSReceiver_clearManagedApplications(ctx);
     UA_GDSTransaction_clear(&ctx->transaction);
     UA_KeyValueMap_clear(&drv->params);
 

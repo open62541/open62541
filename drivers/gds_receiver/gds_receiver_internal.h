@@ -85,6 +85,14 @@ typedef struct {
     LIST_HEAD(, UA_GDSTrustListHandle) handles;
 } UA_GDSTrustList;
 
+/* A managed application with the receiver's own copy of the description.
+ * app.nodeId is the NodeId assigned when the application was added. */
+typedef struct UA_GDSManagedApplication {
+    LIST_ENTRY(UA_GDSManagedApplication) pointers;
+    UA_ManagedApplication app;
+    UA_Boolean nodeAdded; /* The receiver added the Object */
+} UA_GDSManagedApplication;
+
 #define UA_GDSRECEIVER_TRUSTLISTS 2
 #define UA_GDSRECEIVER_METHODS 12
 
@@ -101,6 +109,7 @@ struct UA_GDSReceiverContext {
     UA_SavedMethod savedMethods[UA_GDSRECEIVER_METHODS];
     LIST_HEAD(, ChannelMetadata) secureChannels;
     LIST_HEAD(, UA_GDSPendingCsr) pendingCsrs;
+    LIST_HEAD(, UA_GDSManagedApplication) managedApplications;
     size_t pendingDelayedCallbacks;
     /* The PrivateKey formats that UpdateCertificate accepts. Bit i stands for
      * the i-th known format. Set from the private-key-formats parameter. */
@@ -154,6 +163,18 @@ clearNS0PushManagement(UA_GDSReceiverContext *ctx);
 size_t
 UA_GDSReceiver_getPrivateKeyFormats(const UA_GDSReceiverContext *ctx,
                                     UA_String *formats);
+/* Add the Objects of the managed applications to the ManagedApplications
+ * Folder. If one fails, the Objects added so far are removed again. */
+UA_StatusCode
+UA_GDSReceiver_addManagedApplicationNodes(UA_GDSReceiverContext *ctx);
+
+/* Remove the Objects that the receiver added */
+void
+UA_GDSReceiver_removeManagedApplicationNodes(UA_GDSReceiverContext *ctx);
+
+/* Free all managed applications */
+void
+UA_GDSReceiver_clearManagedApplications(UA_GDSReceiverContext *ctx);
 
 #ifdef UA_ENABLE_RBAC
 /* Restrict the GDS PushManagement methods to the SecurityAdmin role
