@@ -51,6 +51,8 @@
 #define POLICY_P256 "http://opcfoundation.org/UA/SecurityPolicy#ECC_nistP256"
 #define POLICY_P256_AESGCM \
     "http://opcfoundation.org/UA/SecurityPolicy#ECC_nistP256_AesGcm"
+#define POLICY_BASIC256SHA256 \
+    "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
 
 #define TYPE(ID) UA_NODEID_NUMERIC(0, UA_NS0ID_##ID##APPLICATIONCERTIFICATETYPE)
 
@@ -622,37 +624,42 @@ START_TEST(signing_request_discarded_key) {
     UA_ByteString_clear(&csr1);
 } END_TEST
 
-/* The Methods: CreateSigningRequest, UpdateCertificate without a PrivateKey
- * and ApplyChanges. The RSA and the ECC certificate are applied together. */
-START_TEST(methods_with_apply_changes) {
+/* The CreateSigningRequest Method in the admin Session. The CA signs the CSR. */
+static void
+callCreateSigningRequest(UA_NodeId type, UA_Boolean regenerateKey,
+                         UA_ByteString *certificate) {
     UA_NodeId group = UA_NODEID_NUMERIC(0,
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    UA_NodeId types[2] = {TYPE(ECCNISTP384), TYPE(RSASHA256)};
-    UA_ByteString certificates[2];
     UA_Byte nonceData[32];
     memset(nonceData, 0x2a, sizeof(nonceData));
     UA_ByteString nonce = {sizeof(nonceData), nonceData};
     UA_String subjectName = UA_STRING_NULL;
-    UA_Boolean regenerateKey = true;
+    UA_Variant input[5];
+    UA_Variant_setScalar(&input[0], &group, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&input[1], &type, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&input[2], &subjectName, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&input[3], &regenerateKey, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&input[4], &nonce, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant out;
+    UA_Variant_init(&out);
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST,
+                          5, input, &out), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&out, &UA_TYPES[UA_TYPES_BYTESTRING]));
+    signCsr((UA_ByteString*)out.data, certificate);
+    UA_Variant_clear(&out);
+}
+
+/* The Methods: CreateSigningRequest, UpdateCertificate without a PrivateKey
+ * and ApplyChanges. The RSA and the ECC certificate are applied together. */
+START_TEST(methods_with_apply_changes) {
+    UA_NodeId types[2] = {TYPE(ECCNISTP384), TYPE(RSASHA256)};
+    UA_ByteString certificates[2];
 
     size_t size = 0;
     UA_ByteString *before = snapshotCertificates(&size);
-    for(size_t i = 0; i < 2; i++) {
-        UA_Variant input[5];
-        UA_Variant_setScalar(&input[0], &group, &UA_TYPES[UA_TYPES_NODEID]);
-        UA_Variant_setScalar(&input[1], &types[i], &UA_TYPES[UA_TYPES_NODEID]);
-        UA_Variant_setScalar(&input[2], &subjectName, &UA_TYPES[UA_TYPES_STRING]);
-        UA_Variant_setScalar(&input[3], &regenerateKey, &UA_TYPES[UA_TYPES_BOOLEAN]);
-        UA_Variant_setScalar(&input[4], &nonce, &UA_TYPES[UA_TYPES_BYTESTRING]);
-        UA_Variant out;
-        UA_Variant_init(&out);
-        ck_assert_uint_eq(callServerConfigurationMethod(
-                              UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST,
-                              5, input, &out), UA_STATUSCODE_GOOD);
-        ck_assert(UA_Variant_hasScalarType(&out, &UA_TYPES[UA_TYPES_BYTESTRING]));
-        signCsr((UA_ByteString*)out.data, &certificates[i]);
-        UA_Variant_clear(&out);
-    }
+    for(size_t i = 0; i < 2; i++)
+        callCreateSigningRequest(types[i], true, &certificates[i]);
 
     for(size_t i = 0; i < 2; i++)
         ck_assert_uint_eq(callUpdateCertificate(types[i], &certificates[i], NULL),
@@ -691,6 +698,55 @@ START_TEST(methods_with_apply_changes) {
     UA_ByteString_clear(&certificates[1]);
 } END_TEST
 
+/* ApplyChanges changes all certificate types of the transaction or none. The
+ * staged P-384 certificate without a PrivateKey belongs to the key of a CSR. A
+ * later CSR for the current key discards that key (Part 12, 7.10.10). Then
+ * ApplyChanges fails and the staged RSA certificate is not applied either. */
+START_TEST(apply_changes_failed_type_changes_nothing) {
+    UA_NodeId types[2] = {TYPE(RSASHA256), TYPE(ECCNISTP384)};
+    UA_ByteString certificates[2];
+
+    size_t size = 0;
+    UA_ByteString *before = snapshotCertificates(&size);
+    UA_ByteString rsaEndpointBefore;
+    getEndpointCertificate(POLICY_BASIC256SHA256, &rsaEndpointBefore);
+
+    /* The RSA certificate is applied first */
+    for(size_t i = 0; i < 2; i++) {
+        callCreateSigningRequest(types[i], true, &certificates[i]);
+        ck_assert_uint_eq(callUpdateCertificate(types[i], &certificates[i], NULL),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    UA_ByteString discard = UA_BYTESTRING_NULL;
+    callCreateSigningRequest(types[1], false, &discard);
+    UA_ByteString_clear(&discard);
+
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL, NULL),
+                      UA_STATUSCODE_BADCERTIFICATEINVALID);
+    checkCertificates(before, types[0], NULL);
+    UA_ByteString rsaEndpoint;
+    getEndpointCertificate(POLICY_BASIC256SHA256, &rsaEndpoint);
+    ck_assert(UA_ByteString_equal(&rsaEndpoint, &rsaEndpointBefore));
+    UA_ByteString_clear(&rsaEndpoint);
+    UA_ByteString_clear(&rsaEndpointBefore);
+
+    /* The transaction is discarded. The key of the RSA CSR is still pending,
+     * so the RSA certificate can be applied in a new transaction. */
+    ck_assert_uint_eq(callUpdateCertificate(types[0], &certificates[0], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    getEndpointCertificate(POLICY_BASIC256SHA256, &rsaEndpoint);
+    ck_assert(UA_ByteString_equal(&rsaEndpoint, &certificates[0]));
+    UA_ByteString_clear(&rsaEndpoint);
+
+    UA_ByteString_clear(&certificates[0]);
+    UA_ByteString_clear(&certificates[1]);
+} END_TEST
+
 #endif /* CAN_SIGN_CSR */
 
 static Suite *testSuite_gds_receiver_ecc(void) {
@@ -712,6 +768,7 @@ static Suite *testSuite_gds_receiver_ecc(void) {
 #endif
     tcase_add_test(tc, signing_request_discarded_key);
     tcase_add_test(tc, methods_with_apply_changes);
+    tcase_add_test(tc, apply_changes_failed_type_changes_nothing);
 #endif
     suite_add_tcase(s, tc);
     return s;
