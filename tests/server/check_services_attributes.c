@@ -943,29 +943,27 @@ START_TEST(ReadSingleAttributeServerTimestampOnError) {
     ck_assert_int_eq(UA_STATUSCODE_BADINDEXRANGENODATA, resp.status);
     ck_assert(resp.hasServerTimestamp);
     UA_DataValue_clear(&resp);
-
-    UA_ReadValueId_init(&rvi);
-    rvi.nodeId = UA_NODEID_STRING(1, "the.answer");
-    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
-    rvi.dataEncoding.name = UA_STRING("invalid");
-
-    resp = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_BOTH);
-    ck_assert_int_eq(UA_STATUSCODE_BADDATAENCODINGINVALID, resp.status);
-    ck_assert(resp.hasServerTimestamp);
-    UA_DataValue_clear(&resp);
 } END_TEST
 
-START_TEST(ReadSingleAttributeSourceTimestampOnValueError) {
+START_TEST(ReadSingleAttributeIgnoresObsoleteDataEncoding) {
     UA_ReadValueId rvi;
     UA_ReadValueId_init(&rvi);
     rvi.nodeId = UA_NODEID_STRING(1, "the.answer");
     rvi.attributeId = UA_ATTRIBUTEID_VALUE;
-    rvi.dataEncoding.name = UA_STRING("invalid");
 
-    UA_DataValue resp = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_BOTH);
-    ck_assert_int_eq(UA_STATUSCODE_BADDATAENCODINGINVALID, resp.status);
-    ck_assert(resp.hasSourceTimestamp);
-    UA_DataValue_clear(&resp);
+    const UA_QualifiedName encodings[] = {
+        UA_QUALIFIEDNAME(0, "Default XML"),
+        UA_QUALIFIEDNAME(1, "Default Binary"),
+        UA_QUALIFIEDNAME(1, "custom")};
+    for(size_t i = 0; i < sizeof(encodings) / sizeof(encodings[0]); i++) {
+        rvi.dataEncoding = encodings[i];
+        UA_DataValue resp = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_BOTH);
+        ck_assert_uint_eq(resp.status, UA_STATUSCODE_GOOD);
+        ck_assert(resp.hasValue && resp.hasServerTimestamp && resp.hasSourceTimestamp);
+        ck_assert(UA_Variant_hasScalarType(&resp.value, &UA_TYPES[UA_TYPES_INT32]));
+        ck_assert_int_eq(*(UA_Int32*)resp.value.data, 42);
+        UA_DataValue_clear(&resp);
+    }
 } END_TEST
 
 START_TEST(ReadSingleAttributeDataTypeDefinitionWithoutTimestamp) {
@@ -2531,7 +2529,7 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_readSingleAttributes, ReadSingleDataSourceAttributeDataTypeWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleDataSourceAttributeArrayDimensionsWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeServerTimestampOnError);
-    tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeSourceTimestampOnValueError);
+    tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeIgnoresObsoleteDataEncoding);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeDataTypeDefinitionWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes,
                    ReadSingleAttributeDataTypeDefinitionForSimpleType);
