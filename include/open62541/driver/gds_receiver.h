@@ -61,9 +61,26 @@ typedef struct UA_GDSReceiver {
     UA_Driver drv; /* Must be the first member */
 } UA_GDSReceiver;
 
-/* A certificate of the DefaultApplicationGroup that UpdateCertificate staged
- * (Part 12, 7.10.5) */
+/* A CertificateGroup of a managed application with the minimum information
+ * necessary to make it a valid push management target (Part 12, 7.8.3). */
+typedef struct UA_ManagedCertificateGroup {
+    /* CertificateGroups of managed applications are identified by their browse
+     * name. While these groups are represented in the address space, the NodeId
+     * is chosen by the driver and therefore cannot be relied on in the callbacks.
+     */
+    UA_QualifiedName browseName;
+
+    /* The allowed CertificateTypes. It is optional: a null NodeId omits it. */
+    UA_NodeId purpose;
+
+    /* The CertificateTypes that can be updated. */
+    size_t certificateTypesSize;
+    UA_NodeId *certificateTypes;
+} UA_ManagedCertificateGroup;
+
+/* A certificate that UpdateCertificate staged (Part 12, 7.10.5) */
 typedef struct {
+    UA_QualifiedName certificateGroup;
     UA_NodeId certificateTypeId;
     UA_ByteString certificate;
     size_t issuerCertificatesSize;
@@ -76,11 +93,18 @@ typedef struct {
     UA_ByteString privateKey;
 } UA_ManagedApplicationCertificate;
 
+/* The complete new TrustList of a CertificateGroup */
+typedef struct {
+    UA_QualifiedName certificateGroup;
+    UA_TrustListDataType trustList;
+} UA_ManagedApplicationTrustList;
+
 /* The changes of a transaction that ApplyChanges applies (Part 12, 7.10.9) */
 typedef struct {
-    /* The complete new TrustList of the DefaultApplicationGroup, or NULL if
-     * the transaction does not change it */
-    const UA_TrustListDataType *trustList;
+    /* The TrustLists that the transaction changes. A CertificateGroup with an
+     * unchanged TrustList is not included. */
+    size_t trustListsSize;
+    const UA_ManagedApplicationTrustList *trustLists;
 
     size_t certificatesSize;
     const UA_ManagedApplicationCertificate *certificates;
@@ -92,6 +116,28 @@ typedef struct {
  * ``ApplicationConfigurationType``. In addition to basic properties, they
  * define notification callbacks for certificate management-related operations.
  */
+
+/* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ * !!  WARNING: THE METHODS OF MANAGED APPLICATIONS ARE NOT ACCESS-RESTRICTED !!
+ * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ *
+ * Part 12 (7.2, 7.10.10) allows the PushManagement Methods only for a Session
+ * with the SecurityAdmin Role on an encrypted SecureChannel. With
+ * UA_ENABLE_RBAC, the receiver restricts the Methods of the
+ * ServerConfiguration Object to the SecurityAdmin Role. It does NOT restrict
+ * the Objects of the managed applications or the Methods of the
+ * ServerConfigurationType that these Objects reference. With
+ * allPermissionsForAnonymous (the default), EVERY Session can call them, e.g.
+ * CreateSigningRequest with the private key of a managed application. The
+ * receiver does not check the SecurityMode of the SecureChannel either.
+ *
+ * Until this is fixed, restrict these Methods in the AccessControl plugin
+ * (getUserExecutableOnObject). Do NOT use managed applications in production
+ * without this restriction.
+ *
+ * TODO: Set RolePermissions for the Objects of the managed applications, their
+ * CertificateGroups and the Methods of the ServerConfigurationType, and check
+ * the SecurityMode. */
 typedef struct UA_ManagedApplication {
     /* The Object in the ManagedApplications Folder. A null NodeId creates a
      * NodeId in namespace 1. The BrowseName is also used as the
@@ -131,10 +177,14 @@ typedef struct UA_ManagedApplication {
 
     UA_Boolean multicastDnsEnabled;
 
-    /* CertificateTypes of the DefaultApplicationGroup. These are the
-     * certificate types that can be updated. */
-    size_t certificateTypesSize;
-    UA_NodeId *certificateTypes;
+    /* CertificateTypes of the mandatory DefaultApplicationGroup.
+     * Must include at least one subtype of ApplicationCertificateType. */
+    size_t defaultApplicationGroupCertificateTypesSize;
+    UA_NodeId *defaultApplicationGroupCertificateTypes;
+
+    /* Optional CertificateGroups of the application. */
+    size_t additionalCertificateGroupsSize;
+    UA_ManagedCertificateGroup *additionalCertificateGroups;
 
     /* The managed application keeps its certificates, private keys and
      * TrustList. The receiver reads them through the callbacks below. Changes
@@ -144,23 +194,26 @@ typedef struct UA_ManagedApplication {
     /* Application-specific data. */
     void *context;
 
-    /* Copy the TrustList of the DefaultApplicationGroup. The receiver uses the
-     * copy when a Client reads the TrustList and as the base of the staged
-     * changes. If NULL, the TrustList Methods return Bad_NotSupported.
+    /* Copy the TrustList of a CertificateGroup. The receiver uses the copy
+     * when a Client reads the TrustList and as the base of the staged changes.
+     * If NULL, the TrustList Methods return Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
      * @param applicationContext The ``context`` of the managed application.
+     * @param certificateGroup The BrowseName of the CertificateGroup.
      * @param trustList On input, ``specifiedLists`` selects the lists to
      *        copy. Returns the copied lists. Set ``specifiedLists`` to the
      *        copied lists. */
     UA_StatusCode (*getTrustList)(UA_Server *server,
                                   const UA_NodeId *applicationId,
                                   void *applicationContext,
+                                  const UA_QualifiedName *certificateGroup,
                                   UA_TrustListDataType *trustList);
 
     /* Get the certificates that the application rejected (GetRejectedList).
-     * If NULL, GetRejectedList returns an empty list.
+     * The list is not divided by CertificateGroups (Part 12, 7.10.12). If
+     * NULL, GetRejectedList returns an empty list.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
@@ -173,12 +226,13 @@ typedef struct UA_ManagedApplication {
                                      size_t *rejectedListSize,
                                      UA_ByteString **rejectedList);
 
-    /* Get the certificates of the DefaultApplicationGroup (GetCertificates).
-     * If NULL, GetCertificates returns Bad_NotSupported.
+    /* Get the certificates of a CertificateGroup (GetCertificates). If NULL,
+     * GetCertificates returns Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
      * @param applicationContext The ``context`` of the managed application.
+     * @param certificateGroup The BrowseName of the CertificateGroup.
      * @param certificatesSize Returns the number of certificates.
      * @param certificateTypeIds Returns the CertificateType of each
      *        certificate.
@@ -186,16 +240,24 @@ typedef struct UA_ManagedApplication {
     UA_StatusCode (*getCertificates)(UA_Server *server,
                                      const UA_NodeId *applicationId,
                                      void *applicationContext,
+                                     const UA_QualifiedName *certificateGroup,
                                      size_t *certificatesSize,
                                      UA_NodeId **certificateTypeIds,
                                      UA_ByteString **certificates);
 
     /* Create a certificate signing request (CSR) with the private key of the
-     * application (CreateSigningRequest).
+     * application (CreateSigningRequest). The receiver checks the arguments
+     * first: The CertificateGroup is a CertificateGroup of the Object or null
+     * for the DefaultApplicationGroup, the CertificateType is one of the
+     * CertificateTypes of the CertificateGroup, and a new private key comes
+     * with a Nonce of at least 32 bytes. Otherwise, the Method returns
+     * Bad_InvalidArgument. The error of the callback is returned to the
+     * Client. If NULL, CreateSigningRequest returns Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
      * @param applicationContext The ``context`` of the managed application.
+     * @param certificateGroup The BrowseName of the CertificateGroup.
      * @param certificateTypeId The CertificateType of the CSR.
      * @param subjectName The subject name of the CSR. If NULL, use the subject
      *        name of the current certificate.
@@ -207,6 +269,7 @@ typedef struct UA_ManagedApplication {
     UA_StatusCode (*createSigningRequest)(UA_Server *server,
                                           const UA_NodeId *applicationId,
                                           void *applicationContext,
+                                          const UA_QualifiedName *certificateGroup,
                                           const UA_NodeId *certificateTypeId,
                                           const UA_String *subjectName,
                                           UA_Boolean regeneratePrivateKey,
@@ -237,8 +300,9 @@ typedef struct UA_ManagedApplication {
  *        receiver creates a random NodeId in namespace 1.
  * @param outNodeId Returns the NodeId of the managed application. Can be
  *        NULL.
- * @return Bad_InvalidArgument if ``app`` violates Part 12, 7.10.14, 7.8.3.3
- *         or Annex D. Bad_BrowseNameInvalid if the BrowseName is empty.
+ * @return Bad_InvalidArgument if ``app`` violates Part 12, 7.10.14, 7.8.3.1,
+ *         7.8.3.3 or Annex D. Bad_BrowseNameInvalid if the BrowseName of
+ *         the application or of a CertificateGroup is empty.
  *         Bad_NodeIdExists if another managed application has the NodeId. */
 UA_EXPORT UA_StatusCode
 UA_GDSReceiver_addManagedApplication(UA_GDSReceiver *receiver,
