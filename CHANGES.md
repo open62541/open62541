@@ -9,6 +9,10 @@ refactorings and bug fixes are not reported here.
 public key matches an ApplicationCertificateType. It checks the key algorithm
 and, for ECC keys, the curve.
 
+For ECC keys, `UA_CreateCertificate` sets only the key usage `digitalSignature`
+and `keyCertSign`, and the CSRs of the SecurityPolicies request only
+`digitalSignature`. `nonRepudiation` and `keyAgreement` are no longer set.
+
 ### Extended access flags in the nodestore
 
 `UA_VariableNode` now stores bits 8 through 31 of `AccessLevelEx` in
