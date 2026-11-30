@@ -304,6 +304,23 @@ checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *
         return UA_STATUSCODE_GOOD;
     }
 
+    /* Part 3 (5.7.1): A Method shall always be the TargetNode of at least one
+     * HasComponent Reference. The SourceNode of these HasComponent References
+     * shall be an Object or an ObjectType. The parent reference created here is
+     * the only one at AddNodes time, so it has to satisfy the requirement. */
+    if(head->nodeClass == UA_NODECLASS_METHOD) {
+        const UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
+        if((parentNodeClass != UA_NODECLASS_OBJECT &&
+            parentNodeClass != UA_NODECLASS_OBJECTTYPE) ||
+           !isNodeInTree_singleRef(server, referenceTypeId, &hasComponent,
+                                   UA_REFERENCETYPEINDEX_HASSUBTYPE)) {
+            logAddNode(server->config.logging, session, &head->nodeId,
+                       "A Method must be a HasComponent child of an "
+                       "Object or ObjectType");
+            return UA_STATUSCODE_BADREFERENCENOTALLOWED;
+        }
+    }
+
     /* Test if the referencetype is hierarchical */
     const UA_NodeId hierarchRefs = UA_NS0ID(HIERARCHICALREFERENCES);
     if(!isNodeInTree_singleRef(server, referenceTypeId, &hierarchRefs,

@@ -1581,6 +1581,137 @@ addObjInstance(const UA_NodeId parentNodeId, char *dispName) {
     return outNodeId;
 }
 
+/* Add a Method below parentNodeId via referenceTypeId and return the status
+ * code of the single AddNodes item. */
+static UA_StatusCode
+addMethodWithParent(const UA_NodeId parentNodeId,
+                    const UA_NodeId referenceTypeId, UA_UInt32 identifier) {
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "methodWithParent");
+    attr.executable = true;
+    attr.userExecutable = true;
+
+    UA_AddNodesItem item;
+    UA_AddNodesItem_init(&item);
+    item.parentNodeId.nodeId = parentNodeId;
+    item.referenceTypeId = referenceTypeId;
+    item.requestedNewNodeId.nodeId = UA_NODEID_NUMERIC(1, identifier);
+    item.browseName = UA_QUALIFIEDNAME(1, "methodWithParent");
+    item.nodeClass = UA_NODECLASS_METHOD;
+    item.nodeAttributes.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+    item.nodeAttributes.content.decoded.type =
+        &UA_TYPES[UA_TYPES_METHODATTRIBUTES];
+    item.nodeAttributes.content.decoded.data = &attr;
+
+    UA_AddNodesRequest request;
+    UA_AddNodesRequest_init(&request);
+    request.nodesToAdd = &item;
+    request.nodesToAddSize = 1;
+
+    UA_AddNodesResponse response;
+    UA_AddNodesResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
+                                     &request, &response);
+    unlockServer(server);
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    UA_StatusCode res = response.results[0].statusCode;
+    UA_AddNodesResponse_clear(&response);
+    return res;
+}
+
+START_TEST(Service_AddNodes_rejectsInvalidMethodParent) {
+    /* Part 3 (5.7.1): A Method shall always be the TargetNode of at least one
+     * HasComponent Reference. The SourceNode of these HasComponent References
+     * shall be an Object or an ObjectType. checkParentReference only required
+     * the parent reference to be hierarchical, so a Method under ObjectsFolder
+     * via Organizes / HasProperty, or under a Variable via HasComponent, was
+     * accepted even though no HasComponent-Object(ObjectType) relation exists. */
+    UA_NodeId objectsNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+
+    /* Rejected: Organizes is hierarchical but not a HasComponent subtype. */
+    UA_StatusCode st = addMethodWithParent(
+        objectsNodeId, UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), 81001);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+
+    /* Rejected: HasProperty is a HasComponent sibling, not a subtype. */
+    st = addMethodWithParent(objectsNodeId,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), 81002);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+
+    /* Rejected: HasComponent from a Variable (SourceNode must be Object or
+     * ObjectType). */
+    UA_VariableAttributes vAttr = UA_VariableAttributes_default;
+    vAttr.displayName = UA_LOCALIZEDTEXT("en-US", "methodParentVar");
+    vAttr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    vAttr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Int32 value = 1;
+    UA_Variant_setScalar(&vAttr.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId varId;
+    UA_NodeId_init(&varId);
+    st = UA_Server_addVariableNode(server, UA_NODEID_NUMERIC(1, 81003),
+                                   objectsNodeId,
+                                   UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                   UA_QUALIFIEDNAME(1, "methodParentVar"),
+                                   UA_NODEID_NUMERIC(0,
+                                       UA_NS0ID_BASEDATAVARIABLETYPE),
+                                   vAttr, NULL, &varId);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = addMethodWithParent(varId,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), 81004);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    UA_NodeId_clear(&varId);
+
+    /* None of the rejected Methods may exist. */
+    UA_UInt32 rejectedIds[] = {81001, 81002, 81004};
+    for(size_t i = 0; i < 3; i++) {
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        UA_StatusCode readSt = UA_Server_readNodeClass(
+            server, UA_NODEID_NUMERIC(1, rejectedIds[i]), &nc);
+        ck_assert_uint_eq(readSt, UA_STATUSCODE_BADNODEIDUNKNOWN);
+    }
+
+    /* Controls: HasComponent and its subtype HasOrderedComponent below an
+     * Object are accepted. */
+    UA_NodeId okObject = addObjInstance(objectsNodeId, "methodParentObject");
+    st = addMethodWithParent(okObject,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), 81005);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = addMethodWithParent(okObject,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASORDEREDCOMPONENT),
+                             81006);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+
+    /* HasComponent below an ObjectType is accepted as well. */
+    UA_ObjectTypeAttributes otAttr = UA_ObjectTypeAttributes_default;
+    otAttr.displayName = UA_LOCALIZEDTEXT("en-US", "methodParentType");
+    UA_NodeId otId;
+    UA_NodeId_init(&otId);
+    st = UA_Server_addObjectTypeNode(server, UA_NODEID_NUMERIC(1, 81007),
+                                     UA_NODEID_NUMERIC(0,
+                                         UA_NS0ID_BASEOBJECTTYPE),
+                                     UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
+                                     UA_QUALIFIEDNAME(1, "methodParentType"),
+                                     otAttr, NULL, &otId);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = addMethodWithParent(otId,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), 81008);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&otId);
+
+    /* The accepted Methods exist. */
+    UA_UInt32 acceptedIds[] = {81005, 81006, 81008};
+    for(size_t i = 0; i < 3; i++) {
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        UA_StatusCode readSt = UA_Server_readNodeClass(
+            server, UA_NODEID_NUMERIC(1, acceptedIds[i]), &nc);
+        ck_assert_uint_eq(readSt, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nc, UA_NODECLASS_METHOD);
+    }
+} END_TEST
+
 START_TEST(AddDoubleReference) {
     // create two different reference types
     UA_NodeId ref1TypeId = registerRefType("HasRef1", "IsRefOf1");
@@ -3038,6 +3169,7 @@ int main(void) {
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     tcase_add_test(tc_addnodes, Ns0EnumValueHasEnumType);
 #endif
+    tcase_add_test(tc_addnodes, Service_AddNodes_rejectsInvalidMethodParent);
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
     tcase_add_test(tc_addnodes, AddComplexTypeWithInheritance);
     tcase_add_test(tc_addnodes, AddNodeTwiceGivesError);
