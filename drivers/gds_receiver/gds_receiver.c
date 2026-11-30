@@ -15,7 +15,6 @@
 #include <open62541/driver/file_transfer.h>
 
 #define UA_SHA1_LENGTH 20
-#define GDS_RECEIVER_MAX_ENDPOINTS 32
 #define STATIC_NS0ID(ID) {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_##ID}}
 
 typedef enum UA_GDSTransactionChanges {
@@ -1179,19 +1178,24 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
                            const UA_NodeId *certificateTypeId,
                            const UA_ByteString certificate,
                            const UA_ByteString privateKey) {
-    if(sc->endpointsSize > GDS_RECEIVER_MAX_ENDPOINTS) {
-        UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SECURITYPOLICY,
-                     "Cannot update the certificate for more than %u endpoints",
-                     (unsigned)GDS_RECEIVER_MAX_ENDPOINTS);
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
+    /* No endpoint uses the certificate type */
+    if(sc->endpointsSize == 0)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_SecurityPolicy *policies[GDS_RECEIVER_MAX_ENDPOINTS];
     size_t policiesSize = 0;
-    UA_ByteString endpointCertificates[GDS_RECEIVER_MAX_ENDPOINTS] = {0};
-    UA_Boolean updateEndpoint[GDS_RECEIVER_MAX_ENDPOINTS] = {0};
+    UA_SecurityPolicy **policies = (UA_SecurityPolicy**)
+        UA_calloc(sc->endpointsSize, sizeof(UA_SecurityPolicy*));
+    UA_ByteString *endpointCertificates = (UA_ByteString*)
+        UA_calloc(sc->endpointsSize, sizeof(UA_ByteString));
+    UA_Boolean *updateEndpoint = (UA_Boolean*)
+        UA_calloc(sc->endpointsSize, sizeof(UA_Boolean));
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(!policies || !endpointCertificates || !updateEndpoint) {
+        res = UA_STATUSCODE_BADOUTOFMEMORY;
+        goto cleanup;
+    }
+
     for(size_t i = 0; i < sc->endpointsSize; i++) {
         UA_EndpointDescription *ed = &sc->endpoints[i];
         UA_SecurityPolicy *sp = getSecPolicyByUri(sc, &ed->securityPolicyUri);
@@ -1218,8 +1222,10 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
 
     /* No endpoint uses the certificate type. The update would have no
      * effect. */
-    if(policiesSize == 0)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(policiesSize == 0) {
+        res = UA_STATUSCODE_BADINVALIDARGUMENT;
+        goto cleanup;
+    }
 
     /* A SecurityPolicy#None endpoint presents the certificate of the None
      * SecurityPolicy, which is usually the replaced certificate. Update it as
@@ -1276,8 +1282,13 @@ applyCertificateToPolicies(UA_ServerConfig *sc,
     }
 
 cleanup:
-    for(size_t i = 0; i < sc->endpointsSize; i++)
-        UA_ByteString_clear(&endpointCertificates[i]);
+    if(endpointCertificates) {
+        for(size_t i = 0; i < sc->endpointsSize; i++)
+            UA_ByteString_clear(&endpointCertificates[i]);
+    }
+    UA_free(endpointCertificates);
+    UA_free(updateEndpoint);
+    UA_free(policies);
     return res;
 }
 
