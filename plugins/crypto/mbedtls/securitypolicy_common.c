@@ -1033,8 +1033,9 @@ mbedtls_createSigningRequest(mbedtls_pk_context *localPrivateKey,
         goto cleanup;
     mbedtls_x509write_csr_set_key(&request, requestKey);
 
-    /* EC keys must not be used for key or data encipherment (RFC 5480). EC
-     * keys of more than 256 bit sign with SHA-384, like UA_CreateCertificate. */
+    /* Part 6, 6.2.2 recommends only digitalSignature for ECC keys.
+     * Encipherment is forbidden for EC keys (RFC 8813). EC keys of more than
+     * 256 bit sign with SHA-384, like UA_CreateCertificate. */
     UA_mbedTLS_KeyAlgorithm keyAlgorithm =
         UA_mbedTLS_compat_getKeyAlgorithm(requestKey);
     UA_Boolean eccKey = (keyAlgorithm != UA_MBEDTLS_KEYALGORITHM_RSA &&
@@ -1042,9 +1043,7 @@ mbedtls_createSigningRequest(mbedtls_pk_context *localPrivateKey,
     mbedtls_x509write_csr_set_md_alg(&request,
         (eccKey && mbedtls_pk_get_bitlen(requestKey) > 256) ?
         MBEDTLS_MD_SHA384 : MBEDTLS_MD_SHA256);
-    unsigned char keyUsage = eccKey ?
-        (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
-         MBEDTLS_X509_KU_KEY_AGREEMENT) :
+    unsigned char keyUsage = eccKey ? MBEDTLS_X509_KU_DIGITAL_SIGNATURE :
         (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_DATA_ENCIPHERMENT |
          MBEDTLS_X509_KU_NON_REPUDIATION | MBEDTLS_X509_KU_KEY_ENCIPHERMENT);
     err = mbedtls_x509write_csr_set_key_usage(&request, keyUsage);
