@@ -887,8 +887,9 @@ START_TEST(removeNeededCa) {
     ck_assert_uint_eq(certificateCount(pki), 0);
 } END_TEST
 
-/* Only the Session of the transaction can open a TrustList (Part 12, 7.8.2.2).
- * While a handle is open, the file locking of Part 20 decides first. */
+/* Only the Session of the transaction can open a TrustList for writing (Part
+ * 12, 7.8.2.2). While a handle is open, the file locking of Part 20 decides
+ * first. */
 START_TEST(transactionOfAnotherSession) {
     UA_UInt32 h = openList(&appList, admin(), WRITEMODE, UA_STATUSCODE_GOOD);
     UA_ByteString encoded = encodeTrusted(intermediateCa());
@@ -896,8 +897,14 @@ START_TEST(transactionOfAnotherSession) {
     UA_ByteString_clear(&encoded);
     openList(&appList, &otherSession, UA_OPENFILEMODE_READ, UA_STATUSCODE_BADNOTREADABLE);
     openList(&appList, &otherSession, WRITEMODE, UA_STATUSCODE_BADNOTWRITABLE);
-    openList(&userList, &otherSession, UA_OPENFILEMODE_READ,
-             UA_STATUSCODE_BADTRANSACTIONPENDING);
+    /* The TrustList open for writing is part of the transaction for every
+     * Session */
+    openWithMasks(&appList, &otherSession, UA_TRUSTLISTMASKS_ALL,
+                  UA_STATUSCODE_BADTRANSACTIONPENDING);
+    /* The TrustList is not part of the transaction */
+    UA_UInt32 r = openList(&userList, &otherSession, UA_OPENFILEMODE_READ,
+                           UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(closeList(&userList, &otherSession, r), UA_STATUSCODE_GOOD);
     openList(&userList, &otherSession, WRITEMODE, UA_STATUSCODE_BADTRANSACTIONPENDING);
     ck_assert_uint_eq(closeAndUpdate(&appList, admin(), h), UA_STATUSCODE_GOOD);
 
@@ -938,6 +945,70 @@ START_TEST(transactionKeptWhileWriting) {
     ck_assert_uint_eq(closeList(&userList, admin(), h2), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(closeList(&appList, admin(), h1), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(applyChanges(admin()), UA_STATUSCODE_BADNOTHINGTODO);
+} END_TEST
+
+/* Open the TrustList for reading with Open and with OpenWithMasks. A handle
+ * that opens is closed again. */
+static void
+openForReading(const TrustListIds *tl, const UA_NodeId *session,
+               UA_StatusCode expected) {
+    UA_UInt32 h = openList(tl, session, UA_OPENFILEMODE_READ, expected);
+    if(expected == UA_STATUSCODE_GOOD)
+        ck_assert_uint_eq(closeList(tl, session, h), UA_STATUSCODE_GOOD);
+    h = openWithMasks(tl, session, UA_TRUSTLISTMASKS_ALL, expected);
+    if(expected == UA_STATUSCODE_GOOD)
+        ck_assert_uint_eq(closeList(tl, session, h), UA_STATUSCODE_GOOD);
+}
+
+/* Only a TrustList that is part of the transaction cannot be read (Part 12,
+ * 7.8.2.2 and 7.8.2.3): it is open for writing, or CloseAndUpdate staged it.
+ * This also applies to the Session of the transaction. The other TrustLists
+ * stay readable. */
+START_TEST(readTrustListOutsideTransaction) {
+    const UA_NodeId *sessions[2] = {admin(), &otherSession};
+
+    /* Open for writing. The file locking of Part 20 refuses Open first. */
+    UA_UInt32 h = openList(&appList, admin(), WRITEMODE, UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++) {
+        openList(&appList, sessions[i], UA_OPENFILEMODE_READ,
+                 UA_STATUSCODE_BADNOTREADABLE);
+        openWithMasks(&appList, sessions[i], UA_TRUSTLISTMASKS_ALL,
+                      UA_STATUSCODE_BADTRANSACTIONPENDING);
+        openForReading(&userList, sessions[i], UA_STATUSCODE_GOOD);
+    }
+
+    /* Staged */
+    UA_ByteString encoded = encodeTrusted(intermediateCa());
+    ck_assert_uint_eq(writeList(&appList, admin(), h, encoded), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&encoded);
+    ck_assert_uint_eq(closeAndUpdate(&appList, admin(), h), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++) {
+        openForReading(&appList, sessions[i], UA_STATUSCODE_BADTRANSACTIONPENDING);
+        openForReading(&userList, sessions[i], UA_STATUSCODE_GOOD);
+    }
+
+    /* Close without CloseAndUpdate takes the TrustList out of the
+     * transaction. The transaction continues with the staged TrustList. */
+    h = openList(&userList, admin(), WRITEMODE, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(closeList(&userList, admin(), h), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++)
+        openForReading(&userList, sessions[i], UA_STATUSCODE_GOOD);
+
+    /* The staged TrustList stays part of the transaction while ApplyChanges
+     * is queued */
+    ck_assert_uint_eq(callAs(admin(), UA_NS0ID_SERVERCONFIGURATION,
+                             UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL,
+                             0, NULL), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++) {
+        openForReading(&appList, sessions[i], UA_STATUSCODE_BADTRANSACTIONPENDING);
+        openForReading(&userList, sessions[i], UA_STATUSCODE_GOOD);
+    }
+
+    /* The transaction ends with the staged TrustList applied */
+    UA_Server_run_iterate(server, false);
+    ck_assert_uint_eq(trustedCount(&UA_Server_getConfig(server)->secureChannelPKI), 1);
+    for(size_t i = 0; i < 2; i++)
+        openForReading(&appList, sessions[i], UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* A MaxTrustListSize above the default chunk size allows a whole TrustList in
@@ -1332,6 +1403,7 @@ int main(void) {
     tcase_add_loop_test(tc, removeNeededCa, 0, 4);
     tcase_add_test(tc, transactionOfAnotherSession);
     tcase_add_test(tc, transactionKeptWhileWriting);
+    tcase_add_test(tc, readTrustListOutsideTransaction);
     tcase_add_test(tc, writeChunkFollowsMaxTrustListSize);
     tcase_add_test(tc, openModes);
     tcase_add_test(tc, sessionCloseDiscardsTransaction);

@@ -1251,6 +1251,89 @@ UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
     return res;
 }
 
+#ifdef UA_ENABLE_RBAC
+/* The Methods of the FileType that the TrustLists reference */
+static const UA_QualifiedName fileTypeMethodNames[] = {
+    {0, UA_STRING_STATIC("Open")},
+    {0, UA_STRING_STATIC("Close")},
+    {0, UA_STRING_STATIC("Read")},
+    {0, UA_STRING_STATIC("Write")},
+    {0, UA_STRING_STATIC("GetPosition")},
+    {0, UA_STRING_STATIC("SetPosition")}
+};
+
+/* Restrict the Object of the application like the ServerConfiguration (see
+ * initGDSRolePermissions). The Methods are the ones that the Objects
+ * reference: the shared Methods of the types, or their copies with
+ * copyMethodsOnInstances. */
+static UA_StatusCode
+setRolePermissions(UA_GDSReceiverContext *ctx, UA_GDSManagedApplication *ma) {
+    UA_Server *server = ctx->drv.server;
+    const UA_NodeId *appId = &ma->app.nodeId;
+    const size_t groupsSize = certificateGroupsSize(&ma->app);
+    const size_t appMethodsSize = METHODS_SIZE(managedApplicationMethods);
+    const size_t fileMethodsSize = METHODS_SIZE(fileTypeMethodNames);
+    const size_t trustListMethodsSize =
+        METHODS_SIZE(trustListMethods) + fileMethodsSize;
+
+    /* The Object, its Methods and the CertificateGroups Folder */
+    const size_t publicVisibleSize = appMethodsSize + 2;
+    const size_t callObjectsSize = groupsSize + 1;
+    const size_t methodsSize = appMethodsSize + groupsSize * trustListMethodsSize;
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_NODEID];
+    UA_NodeId *publicVisible = (UA_NodeId*)UA_Array_new(publicVisibleSize, type);
+    UA_NodeId *subtrees = (UA_NodeId*)UA_Array_new(groupsSize, type);
+    UA_NodeId *callObjects = (UA_NodeId*)UA_Array_new(callObjectsSize, type);
+    UA_NodeId *methods = (UA_NodeId*)UA_Array_new(methodsSize, type);
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(!publicVisible || !subtrees || !callObjects || !methods)
+        res = UA_STATUSCODE_BADOUTOFMEMORY;
+
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NodeId_copy(appId, &publicVisible[0]);
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < appMethodsSize; i++) {
+        res = findChild(server, appId, 1, &managedApplicationMethods[i].browseName,
+                        &publicVisible[1 + i]);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_NodeId_copy(&publicVisible[1 + i], &methods[i]);
+    }
+    if(res == UA_STATUSCODE_GOOD)
+        res = findChild(server, appId, 1, &certificateGroupsName,
+                        &publicVisible[publicVisibleSize - 1]);
+
+    /* The CertificateGroups, the TrustLists and their Methods */
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NodeId_copy(appId, &callObjects[0]);
+    UA_NodeId *method = &methods[appMethodsSize];
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < groupsSize; i++) {
+        UA_GDSTrustList *tl = &ma->trustLists[i];
+        res = UA_NodeId_copy(&tl->certificateGroupId, &subtrees[i]);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_NodeId_copy(&tl->objectId, &callObjects[1 + i]);
+        for(size_t j = 0; res == UA_STATUSCODE_GOOD &&
+                j < METHODS_SIZE(trustListMethods); j++)
+            res = findChild(server, &tl->objectId, 1,
+                            &trustListMethods[j].browseName, method++);
+        for(size_t j = 0; res == UA_STATUSCODE_GOOD && j < fileMethodsSize; j++)
+            res = findChild(server, &tl->objectId, 1, &fileTypeMethodNames[j],
+                            method++);
+    }
+
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_GDSReceiver_setRolePermissions(server,
+                                                publicVisibleSize, publicVisible,
+                                                groupsSize, subtrees,
+                                                callObjectsSize, callObjects,
+                                                methodsSize, methods);
+
+    UA_Array_delete(publicVisible, publicVisibleSize, type);
+    UA_Array_delete(subtrees, groupsSize, type);
+    UA_Array_delete(callObjects, callObjectsSize, type);
+    UA_Array_delete(methods, methodsSize, type);
+    return res;
+}
+#endif
+
 /* Add the Object of the application to the ManagedApplications Folder */
 static UA_StatusCode
 addManagedApplicationNode(UA_GDSReceiverContext *ctx,
@@ -1282,6 +1365,19 @@ addManagedApplicationNode(UA_GDSReceiverContext *ctx,
         UA_Server_deleteNode(server, app->nodeId, true);
         return res;
     }
+#ifdef UA_ENABLE_RBAC
+    /* Like for the ServerConfiguration, the AccessControl plugin can restrict
+     * the methods as well. So a failure is only logged. */
+    res = setRolePermissions(ctx, ma);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_ServerConfig *sc = UA_Server_getConfig(server);
+        UA_LOG_WARNING(sc->logging, UA_LOGCATEGORY_SERVER,
+                       "Could not restrict the PushManagement methods of the "
+                       "managed application %N to the SecurityAdmin role "
+                       "(%s). Only the AccessControl restricts them.",
+                       app->nodeId, UA_StatusCode_name(res));
+    }
+#endif
     ma->nodeAdded = true;
     return UA_STATUSCODE_GOOD;
 }

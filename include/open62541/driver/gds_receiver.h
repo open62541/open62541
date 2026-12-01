@@ -154,29 +154,41 @@ typedef struct {
  * define notification callbacks for certificate management-related operations.
  */
 
-/* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- * !!  WARNING: THE METHODS OF MANAGED APPLICATIONS ARE NOT ACCESS-RESTRICTED !!
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- *
+/* Access Restrictions
+ * ~~~~~~~~~~~~~~~~~~~
  * Part 12 (7.2, 7.10.10) allows the PushManagement Methods only for a Session
  * with the SecurityAdmin Role on an encrypted SecureChannel. With
- * UA_ENABLE_RBAC, the receiver restricts the Methods of the
- * ServerConfiguration Object to the SecurityAdmin Role. It does NOT restrict
- * the Objects of the managed applications, their TrustLists or the Methods
- * of the ServerConfigurationType, the TrustListType and the FileType that
- * these Objects reference. With allPermissionsForAnonymous (the default),
- * EVERY Session can call them, e.g. CreateSigningRequest with the private key
- * of a managed application, or UpdateCertificate, CloseAndUpdate and
- * ApplyChanges to replace its certificates and TrustLists. The receiver does
- * not check the SecurityMode of the SecureChannel either.
+ * UA_ENABLE_RBAC, the receiver sets the same RolePermissions for the Object of
+ * every managed application as for the ServerConfiguration Object:
  *
- * Until this is fixed, restrict these Methods in the AccessControl plugin
- * (getUserExecutableOnObject). Do NOT use managed applications in production
- * without this restriction.
+ * - Everyone browses the Object, its Methods and its CertificateGroups
+ *   Folder.
+ * - Only the SecurityAdmin browses and reads the CertificateGroups and their
+ *   TrustLists.
+ * - Only the SecurityAdmin calls the Methods of the Object and of its
+ *   TrustLists.
  *
- * TODO: Set RolePermissions for the Objects of the managed applications, their
- * CertificateGroups and TrustLists and the Methods that they reference, and
- * check the SecurityMode. */
+ * The Methods are the ones that the Objects reference. Without
+ * ``copyMethodsOnInstances``, these are the shared Method nodes of the
+ * ServerConfigurationType, of its DefaultApplicationGroup and of the
+ * CertificateGroupType (see above). Their RolePermissions apply to every
+ * Object that references them. If the receiver cannot set the
+ * RolePermissions, it logs a warning and adds the application anyway.
+ *
+ * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ * !!  WARNING: WITHOUT UA_ENABLE_RBAC, THE METHODS ARE NOT ACCESS-RESTRICTED !!
+ * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ *
+ * Without UA_ENABLE_RBAC, or with an AccessControl plugin that ignores the
+ * RolePermissions, EVERY Session can call the Methods of the managed
+ * applications, e.g. CreateSigningRequest with the private key of a managed
+ * application, or UpdateCertificate, CloseAndUpdate and ApplyChanges to
+ * replace its certificates and TrustLists. Then restrict these Methods in the
+ * AccessControl plugin (getUserExecutableOnObject). The receiver does not
+ * check the SecurityMode of the SecureChannel, neither for the
+ * ServerConfiguration nor for the managed applications.
+ *
+ * TODO: Check the SecurityMode. */
 typedef struct UA_ManagedApplication {
     /* The Object in the ManagedApplications Folder. A null NodeId creates a
      * NodeId in namespace 1. The BrowseName is also used as the
