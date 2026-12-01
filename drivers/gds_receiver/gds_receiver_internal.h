@@ -82,36 +82,35 @@ typedef struct UA_GDSTrustListHandle {
 /* A TrustList Object of a CertificateGroup, served by a file transfer driver.
  * The receiver lists the TrustList while it has a driver. */
 typedef struct UA_GDSTrustList {
-    LIST_ENTRY(UA_GDSTrustList) pointers;
-    UA_GDSReceiverContext *receiver;
+    /* The TrustList Object and its CertificateGroup Object */
     UA_NodeId objectId;
     UA_NodeId certificateGroupId;
 
-    /* The CertificateGroup with the TrustList: a CertificateGroup of the
-     * Server, or the CertificateGroup at groupIndex of a managed
-     * application */
+    /* The source of the TrustList. Exactly one of certGroup and application
+     * is set: a CertificateGroup of the Server, or a managed application with
+     * this TrustList in its trustLists. */
+    UA_GDSReceiverContext *receiver;
     UA_CertificateGroup *certGroup;
     UA_GDSManagedApplication *application;
-    size_t groupIndex;
-
-    /* The Purpose of the CertificateGroup is the ApplicationCertificateType.
-     * Only then the validation rules of Part 4 apply to the TrustList (Part
-     * 12, 7.8.2.5). */
-    UA_Boolean applicationPurpose;
 
     /* The Properties of the TrustList Object. LastUpdateTime is mandatory.
      * The receiver adds a missing optional Property with its NodeId. A
      * numeric NodeId with identifier 0 is replaced by the new NodeId. */
-    UA_NodeId lastUpdateTimeId;
-    UA_NodeId lastModifiedTimeId;
-    UA_NodeId maxByteStringLengthId;
-    UA_NodeId activityTimeoutId;
+    struct {
+        UA_NodeId lastUpdateTime;
+        UA_NodeId lastModifiedTime;
+        UA_NodeId maxByteStringLength;
+        UA_NodeId activityTimeout;
+    } propertyIds;
     UA_Boolean activityTimeoutCreated; /* The receiver added the Property */
-
     UA_UtcTime lastUpdateTime;
+
+    /* The file transfer driver that serves the TrustList. The TrustList is
+     * in the served TrustLists of the receiver exactly while it has a
+     * driver. */
+    LIST_ENTRY(UA_GDSTrustList) pointers;
     UA_Driver *driver;
     UA_UInt32 nextHandle;
-    size_t handlesSize;  /* OpenCount */
     LIST_HEAD(, UA_GDSTrustListHandle) handles;
 } UA_GDSTrustList;
 
@@ -128,6 +127,12 @@ struct UA_GDSManagedApplication {
      * Object. NULL while the Object is not added. */
     UA_GDSTrustList *trustLists;
 };
+
+/* The index of the CertificateGroup of a TrustList of a managed application */
+static UA_INLINE size_t
+UA_GDSTrustList_groupIndex(const UA_GDSTrustList *tl) {
+    return (size_t)(tl - tl->application->trustLists);
+}
 
 /* The TrustLists of the DefaultApplicationGroup and the DefaultUserTokenGroup
  * of the ServerConfiguration */
@@ -201,6 +206,12 @@ UA_GDSTrustList_writable(const UA_GDSTrustList *tl);
 UA_UInt32
 UA_GDSTrustList_maxSize(const UA_GDSTrustList *tl);
 
+/* The Purpose of the CertificateGroup of the TrustList is the
+ * ApplicationCertificateType. Only then the validation rules of Part 4 apply
+ * to the TrustList (Part 12, 7.8.2.5). */
+UA_Boolean
+UA_GDSTrustList_hasApplicationPurpose(const UA_GDSTrustList *tl);
+
 /* UA_GDSTrustList_getTrustList for the CertificateGroup at groupIndex of a
  * managed application with a getTrustList callback */
 UA_StatusCode
@@ -208,6 +219,12 @@ UA_GDSManagedApplication_getTrustList(UA_Server *server,
                                       UA_GDSManagedApplication *ma,
                                       size_t groupIndex,
                                       UA_TrustListDataType *trustList);
+
+/* UA_GDSTrustList_hasApplicationPurpose for the CertificateGroup at
+ * groupIndex of a managed application */
+UA_Boolean
+UA_GDSManagedApplication_hasApplicationPurpose(
+    UA_Server *server, const UA_GDSManagedApplication *ma, size_t groupIndex);
 
 /* Is any TrustList open for writing */
 UA_Boolean
@@ -286,6 +303,16 @@ UA_GDSReceiver_certificateTypeSupported(UA_ServerConfig *sc,
 
 UA_StatusCode
 writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl);
+
+/* Add an optional Property that the instantiation of the type leaves out to
+ * the Object. id is the requested NodeId. A numeric NodeId with identifier 0
+ * is replaced by the new NodeId. An existing node with the NodeId is used.
+ * The Property gets the AccessRestrictions of the Object. created can be
+ * NULL. */
+UA_StatusCode
+UA_GDSReceiver_addProperty(UA_Server *server, const UA_NodeId *objectId,
+                           UA_NodeId *id, char *name, const UA_Variant *value,
+                           UA_Boolean *created);
 
 UA_Boolean
 UA_GDSReceiver_transactionPending(UA_GDSReceiverContext *ctx);

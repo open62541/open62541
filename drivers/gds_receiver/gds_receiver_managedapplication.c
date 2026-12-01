@@ -389,41 +389,49 @@ certificateTypeAllowed(const UA_ManagedApplication *app,
     }
 }
 
-/* The CertificateTypes of the CertificateGroup are subtypes of a single
- * direct subtype of the CertificateType. The Purpose is that type (Part 12,
- * 7.8.3.1). The standard CertificateGroups restrict the CertificateTypes
- * further (Part 12, 7.8.3.3). */
+/* The Purpose of the CertificateGroup: the Purpose of the description, or
+ * else the Purpose of its first CertificateType. Null without both. */
+static UA_Boolean
+getGroupPurpose(UA_Server *server, const UA_ManagedCertificateGroup *group,
+                UA_NodeId *purpose) {
+    *purpose = UA_NODEID_NULL;
+    if(!UA_NodeId_isNull(&group->purpose))
+        return UA_NodeId_copy(&group->purpose, purpose) == UA_STATUSCODE_GOOD;
+    return group->certificateTypesSize == 0 ||
+        getPurpose(server, &group->certificateTypes[0], purpose);
+}
+
+/* The Purpose of the description is a direct subtype of the CertificateType.
+ * The CertificateTypes of the CertificateGroup have the Purpose of the
+ * CertificateGroup (Part 12, 7.8.3.1). The standard CertificateGroups restrict
+ * the CertificateTypes further (Part 12, 7.8.3.3). */
 static UA_Boolean
 certificateGroupTypesValid(UA_Server *server, const UA_ManagedApplication *app,
                            const UA_ManagedCertificateGroup *group) {
-    UA_NodeId common = UA_NODEID_NULL;
+    if(!UA_NodeId_isNull(&group->purpose)) {
+        const UA_NodeId certificateType = UA_NS0ID(CERTIFICATETYPE);
+        UA_NodeId supertype = UA_NODEID_NULL;
+        UA_Boolean direct =
+            getSupertype(server, &group->purpose, &supertype) ==
+            UA_STATUSCODE_GOOD && UA_NodeId_equal(&supertype, &certificateType);
+        UA_NodeId_clear(&supertype);
+        if(!direct)
+            return false;
+    }
+
+    UA_NodeId groupPurpose;
+    if(!getGroupPurpose(server, group, &groupPurpose))
+        return false;
     UA_Boolean valid = true;
     for(size_t i = 0; valid && i < group->certificateTypesSize; i++) {
         const UA_NodeId *typeId = &group->certificateTypes[i];
-        UA_NodeId purpose;
-        if(!getPurpose(server, typeId, &purpose)) {
-            valid = false;
-            break;
-        }
-        valid = (i == 0 || UA_NodeId_equal(&purpose, &common)) &&
+        UA_NodeId purpose = UA_NODEID_NULL;
+        valid = getPurpose(server, typeId, &purpose) &&
+            UA_NodeId_equal(&purpose, &groupPurpose) &&
             certificateTypeAllowed(app, group, typeId, &purpose);
-        if(i == 0)
-            common = purpose;
-        else
-            UA_NodeId_clear(&purpose);
+        UA_NodeId_clear(&purpose);
     }
-
-    if(valid && !UA_NodeId_isNull(&group->purpose)) {
-        UA_NodeId purpose;
-        valid = getPurpose(server, &group->purpose, &purpose);
-        if(valid) {
-            valid = UA_NodeId_equal(&purpose, &group->purpose) &&
-                (group->certificateTypesSize == 0 ||
-                 UA_NodeId_equal(&purpose, &common));
-            UA_NodeId_clear(&purpose);
-        }
-    }
-    UA_NodeId_clear(&common);
+    UA_NodeId_clear(&groupPurpose);
     return valid;
 }
 
@@ -459,10 +467,10 @@ clearTrustLists(UA_GDSManagedApplication *ma) {
         UA_GDSTrustList_stop(tl);
         UA_NodeId_clear(&tl->objectId);
         UA_NodeId_clear(&tl->certificateGroupId);
-        UA_NodeId_clear(&tl->lastUpdateTimeId);
-        UA_NodeId_clear(&tl->lastModifiedTimeId);
-        UA_NodeId_clear(&tl->maxByteStringLengthId);
-        UA_NodeId_clear(&tl->activityTimeoutId);
+        UA_NodeId_clear(&tl->propertyIds.lastUpdateTime);
+        UA_NodeId_clear(&tl->propertyIds.lastModifiedTime);
+        UA_NodeId_clear(&tl->propertyIds.maxByteStringLength);
+        UA_NodeId_clear(&tl->propertyIds.activityTimeout);
     }
     UA_free(ma->trustLists);
     ma->trustLists = NULL;
@@ -490,19 +498,6 @@ findChild(UA_Server *server, const UA_NodeId *nodeId, size_t pathSize,
     return res;
 }
 
-/* Write the value of the child at the BrowsePath below the Object */
-static UA_StatusCode
-writeChildValue(UA_Server *server, const UA_NodeId *nodeId, size_t pathSize,
-                const UA_QualifiedName *path, const UA_Variant *value) {
-    UA_NodeId childId;
-    UA_StatusCode res = findChild(server, nodeId, pathSize, path, &childId);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    res = UA_Server_writeValue(server, childId, *value);
-    UA_NodeId_clear(&childId);
-    return res;
-}
-
 /* An empty array stays an array. A Variant without data would be empty. */
 static void
 setArrayValue(UA_Variant *value, void *data, size_t size,
@@ -513,44 +508,30 @@ setArrayValue(UA_Variant *value, void *data, size_t size,
 
 static UA_StatusCode
 writeScalarProperty(UA_Server *server, const UA_NodeId *nodeId, char *name,
-                    void *data, const UA_DataType *type) {
-    UA_QualifiedName browseName = UA_QUALIFIEDNAME(0, name);
-    UA_Variant value;
-    UA_Variant_setScalar(&value, data, type);
-    return writeChildValue(server, nodeId, 1, &browseName, &value);
+                    const void *data, const UA_DataType *type) {
+    return UA_Server_writeObjectProperty_scalar(server, *nodeId,
+                                                UA_QUALIFIEDNAME(0, name),
+                                                data, type);
 }
 
 static UA_StatusCode
 writeArrayProperty(UA_Server *server, const UA_NodeId *nodeId, char *name,
                    void *data, size_t size, const UA_DataType *type) {
-    UA_QualifiedName browseName = UA_QUALIFIEDNAME(0, name);
     UA_Variant value;
     setArrayValue(&value, data, size, type);
-    return writeChildValue(server, nodeId, 1, &browseName, &value);
+    return UA_Server_writeObjectProperty(server, *nodeId,
+                                         UA_QUALIFIEDNAME(0, name), value);
 }
 
-/* Add an optional Property that the instantiation leaves out */
+/* Add an optional Property with a new NodeId in the namespace of the Object */
 static UA_StatusCode
 addProperty(UA_Server *server, const UA_NodeId *nodeId, char *name,
-            const UA_Variant *value, const UA_NodeId dataType,
-            UA_Int32 valueRank) {
-    UA_UInt32 arrayDimensions = 0;
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.displayName = UA_LOCALIZEDTEXT("", name);
-    attr.value = *value;
-    attr.dataType = dataType;
-    attr.valueRank = valueRank;
-    if(valueRank == UA_VALUERANK_ONE_DIMENSION) {
-        attr.arrayDimensionsSize = 1;
-        attr.arrayDimensions = &arrayDimensions;
-    }
-    attr.accessLevel = UA_ACCESSLEVELMASK_READ;
-    attr.userAccessLevel = UA_ACCESSLEVELMASK_READ;
-    return UA_Server_addVariableNode(server,
-                                     UA_NODEID_NUMERIC(nodeId->namespaceIndex, 0),
-                                     *nodeId, UA_NS0ID(HASPROPERTY),
-                                     UA_QUALIFIEDNAME(0, name),
-                                     UA_NS0ID(PROPERTYTYPE), attr, NULL, NULL);
+            const UA_Variant *value) {
+    UA_NodeId propertyId = UA_NODEID_NUMERIC(nodeId->namespaceIndex, 0);
+    UA_StatusCode res = UA_GDSReceiver_addProperty(server, nodeId, &propertyId,
+                                                   name, value, NULL);
+    UA_NodeId_clear(&propertyId);
+    return res;
 }
 
 static UA_StatusCode
@@ -598,16 +579,14 @@ writeProperties(UA_Server *server, UA_ManagedApplication *app) {
     if(app->applicationNamesSize > 0) {
         setArrayValue(&value, app->applicationNames, app->applicationNamesSize,
                       &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
-        res = addProperty(server, id, "ApplicationNames", &value,
-                          UA_NS0ID(LOCALIZEDTEXT), UA_VALUERANK_ONE_DIMENSION);
+        res = addProperty(server, id, "ApplicationNames", &value);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
     if(app->isNonUaApplication) {
         UA_Variant_setScalar(&value, &app->isNonUaApplication,
                              &UA_TYPES[UA_TYPES_BOOLEAN]);
-        res = addProperty(server, id, "IsNonUaApplication", &value,
-                          UA_NS0ID(BOOLEAN), UA_VALUERANK_SCALAR);
+        res = addProperty(server, id, "IsNonUaApplication", &value);
     }
     return res;
 }
@@ -652,8 +631,7 @@ writeCertificateGroupProperties(UA_Server *server, const UA_NodeId *groupId,
         return res;
     UA_Variant value;
     UA_Variant_setScalar(&value, &group->purpose, &UA_TYPES[UA_TYPES_NODEID]);
-    return addProperty(server, groupId, "Purpose", &value, UA_NS0ID(NODEID),
-                       UA_VALUERANK_SCALAR);
+    return addProperty(server, groupId, "Purpose", &value);
 }
 
 /* The Methods of the ServerConfigurationType and the TrustListType that the
@@ -789,14 +767,14 @@ static UA_StatusCode
 startTrustList(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl) {
     UA_Server *server = ctx->drv.server;
     UA_UInt16 nsIndex = tl->certificateGroupId.namespaceIndex;
-    tl->lastModifiedTimeId = UA_NODEID_NUMERIC(nsIndex, 0);
-    tl->maxByteStringLengthId = UA_NODEID_NUMERIC(nsIndex, 0);
-    tl->activityTimeoutId = UA_NODEID_NUMERIC(nsIndex, 0);
+    tl->propertyIds.lastModifiedTime = UA_NODEID_NUMERIC(nsIndex, 0);
+    tl->propertyIds.maxByteStringLength = UA_NODEID_NUMERIC(nsIndex, 0);
+    tl->propertyIds.activityTimeout = UA_NODEID_NUMERIC(nsIndex, 0);
     UA_StatusCode res = findChild(server, &tl->certificateGroupId, 1,
                                   &trustListName, &tl->objectId);
     if(res == UA_STATUSCODE_GOOD)
         res = findChild(server, &tl->objectId, 1, &lastUpdateTimeName,
-                        &tl->lastUpdateTimeId);
+                        &tl->propertyIds.lastUpdateTime);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     tl->lastUpdateTime = UA_DateTime_now();
@@ -807,24 +785,6 @@ startTrustList(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl) {
     if(res == UA_STATUSCODE_GOOD)
         res = UA_GDSTrustList_start(tl, ctx->activityTimeout);
     return res;
-}
-
-/* The Purpose of the CertificateGroup is the ApplicationCertificateType. This
- * is the Purpose of the description or the Purpose of its CertificateTypes,
- * which certificateTypesValid checked. */
-static UA_Boolean
-hasApplicationPurpose(UA_Server *server,
-                      const UA_ManagedCertificateGroup *group) {
-    const UA_NodeId applicationType = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_isNull(&group->purpose))
-        return UA_NodeId_equal(&group->purpose, &applicationType);
-    UA_NodeId purpose;
-    if(group->certificateTypesSize == 0 ||
-       !getPurpose(server, &group->certificateTypes[0], &purpose))
-        return false;
-    UA_Boolean result = UA_NodeId_equal(&purpose, &applicationType);
-    UA_NodeId_clear(&purpose);
-    return result;
 }
 
 /* Add the CertificateGroups of the application and serve their TrustLists.
@@ -848,10 +808,8 @@ addCertificateGroupNodes(UA_GDSReceiverContext *ctx,
         UA_GDSTrustList *tl = &ma->trustLists[i];
         tl->receiver = ctx;
         tl->application = ma;
-        tl->groupIndex = i;
         LIST_INIT(&tl->handles);
         UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
-        tl->applicationPurpose = hasApplicationPurpose(server, &group);
         res = addCertificateGroupNode(server, app, &folderId, &group,
                                       &tl->certificateGroupId);
         if(res == UA_STATUSCODE_GOOD)
@@ -936,6 +894,20 @@ UA_GDSManagedApplication_getTrustList(UA_Server *server,
     }
     trustList->specifiedLists &= specifiedLists;
     return UA_STATUSCODE_GOOD;
+}
+
+UA_Boolean
+UA_GDSManagedApplication_hasApplicationPurpose(
+    UA_Server *server, const UA_GDSManagedApplication *ma, size_t groupIndex) {
+    const UA_NodeId applicationType = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
+    UA_ManagedCertificateGroup group =
+        getCertificateGroup(&ma->app, groupIndex);
+    UA_NodeId purpose;
+    if(!getGroupPurpose(server, &group, &purpose))
+        return false;
+    UA_Boolean result = UA_NodeId_equal(&purpose, &applicationType);
+    UA_NodeId_clear(&purpose);
+    return result;
 }
 
 static UA_Boolean
@@ -1225,8 +1197,8 @@ UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
             res = UA_STATUSCODE_BADINTERNALERROR;
             goto cleanup;
         }
-        trustLists[i].certificateGroup =
-            getCertificateGroup(app, tls[i]->groupIndex).browseName;
+        trustLists[i].certificateGroup = getCertificateGroup(
+            app, UA_GDSTrustList_groupIndex(tls[i])).browseName;
         trustLists[i].trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
         res = staged->getTrustList(staged, &trustLists[i].trustList);
         if(res != UA_STATUSCODE_GOOD)
