@@ -611,38 +611,45 @@ START_TEST(AddVariableNodeAdjustsEnumWireType) {
 } END_TEST
 
 START_TEST(AddVariableNodeInheritsEnumDataType) {
-    UA_Int32 rawValue = UA_IDTYPE_NUMERIC;
+    /* ServerState is modeled in both Full and Reduced namespace zero. */
+    UA_Int32 rawValue = UA_SERVERSTATE_RUNNING;
     UA_VariableTypeAttributes typeAttr = UA_VariableTypeAttributes_default;
-    typeAttr.dataType = UA_TYPES[UA_TYPES_IDTYPE].typeId;
+    typeAttr.dataType = UA_TYPES[UA_TYPES_SERVERSTATE].typeId;
     typeAttr.valueRank = UA_VALUERANK_SCALAR;
     UA_Variant_setScalar(&typeAttr.value, &rawValue, &UA_TYPES[UA_TYPES_INT32]);
 
     UA_NodeId typeId;
     UA_StatusCode res = UA_Server_addVariableTypeNode(
         server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE), UA_QUALIFIEDNAME(1, "IdTypeVariable"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE), UA_QUALIFIEDNAME(1, "ServerStateType"),
         UA_NODEID_NULL, typeAttr, NULL, &typeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     attr.dataType = UA_NODEID_NULL;
     attr.valueRank = UA_VALUERANK_SCALAR;
-    rawValue = UA_IDTYPE_STRING;
+    rawValue = UA_SERVERSTATE_FAILED;
     UA_Variant_setScalar(&attr.value, &rawValue, &UA_TYPES[UA_TYPES_INT32]);
 
     UA_NodeId nodeId;
     res = UA_Server_addVariableNode(
         server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), UA_QUALIFIEDNAME(1, "Id"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), UA_QUALIFIEDNAME(1, "State"),
         typeId, attr, NULL, &nodeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_NodeId dataType;
+    res = UA_Server_readDataType(server, nodeId, &dataType);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&dataType, &typeAttr.dataType));
+    UA_NodeId_clear(&dataType);
 
     UA_Variant value;
     UA_Variant_init(&value);
     res = UA_Server_readValue(server, nodeId, &value);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_IDTYPE]));
-    ck_assert_int_eq(*(UA_IdType*)value.data, UA_IDTYPE_STRING);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_SERVERSTATE]));
+    ck_assert_int_eq(*(UA_ServerState*)value.data, UA_SERVERSTATE_FAILED);
     UA_Variant_clear(&value);
 } END_TEST
 
