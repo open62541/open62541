@@ -148,78 +148,67 @@ UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
     return newGroup;
 }
 
-static UA_StatusCode
+static void
+UA_GDSCertificateInfo_clear(UA_GDSCertificateInfo *info) {
+    UA_ByteString_clear(&info->certificate);
+    UA_Array_delete(info->issuerCertificates, info->issuerCertificatesSize,
+                    &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_String_clear(&info->privateKeyFormat);
+    UA_ByteString_memZero(&info->privateKey);
+    UA_ByteString_clear(&info->privateKey);
+    UA_NodeId_clear(&info->certificateGroup);
+    UA_NodeId_clear(&info->certificateType);
+    memset(info, 0, sizeof(UA_GDSCertificateInfo));
+}
+
+UA_StatusCode
 UA_GDSTransaction_addCertificateInfo(UA_GDSTransaction *transaction,
-                                     const UA_NodeId certificateGroupId,
-                                     const UA_NodeId certificateTypeId,
-                                     const UA_ByteString *certificate,
-                                     const UA_ByteString *privateKey) {
-    if(!transaction || !certificate)
+                                     const UA_GDSCertificateInfo *info) {
+    if(!transaction || !info)
         return UA_STATUSCODE_BADINTERNALERROR;
 
     /* Check if transaction was initialized */
     if(transaction->state != UA_GDSTRANSACTIONSTATE_PENDING)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
-    /* Check if an entry with certificateGroupId and certificateTypeId already exists */
-    for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
-        if(!UA_NodeId_equal(&certInfo->certificateGroup, &certificateGroupId) ||
-           !UA_NodeId_equal(&certInfo->certificateType, &certificateTypeId))
-            continue;
-
-        UA_ByteString newCertificate = UA_BYTESTRING_NULL;
-        UA_ByteString newPrivateKey = UA_BYTESTRING_NULL;
-        UA_StatusCode res = UA_ByteString_copy(certificate, &newCertificate);
-        if(privateKey)
-            res |= UA_ByteString_copy(privateKey, &newPrivateKey);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_ByteString_clear(&newCertificate);
-            UA_ByteString_memZero(&newPrivateKey);
-            UA_ByteString_clear(&newPrivateKey);
-            return res;
-        }
-        UA_ByteString_clear(&certInfo->certificate);
-        UA_ByteString_memZero(&certInfo->privateKey);
-        UA_ByteString_clear(&certInfo->privateKey);
-        certInfo->certificate = newCertificate;
-        certInfo->privateKey = newPrivateKey;
-        return UA_STATUSCODE_GOOD;
+    UA_GDSCertificateInfo staged;
+    memset(&staged, 0, sizeof(UA_GDSCertificateInfo));
+    UA_StatusCode res = UA_ByteString_copy(&info->certificate, &staged.certificate);
+    res |= UA_Array_copy(info->issuerCertificates, info->issuerCertificatesSize,
+                         (void**)&staged.issuerCertificates,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+    if(res == UA_STATUSCODE_GOOD)
+        staged.issuerCertificatesSize = info->issuerCertificatesSize;
+    res |= UA_String_copy(&info->privateKeyFormat, &staged.privateKeyFormat);
+    res |= UA_ByteString_copy(&info->privateKey, &staged.privateKey);
+    res |= UA_NodeId_copy(&info->certificateGroup, &staged.certificateGroup);
+    res |= UA_NodeId_copy(&info->certificateType, &staged.certificateType);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_GDSCertificateInfo_clear(&staged);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
-    UA_GDSCertificateInfo stagedInfo;
-    memset(&stagedInfo, 0, sizeof(stagedInfo));
-    UA_StatusCode res = UA_ByteString_copy(certificate, &stagedInfo.certificate);
-    res |= UA_NodeId_copy(&certificateGroupId, &stagedInfo.certificateGroup);
-    res |= UA_NodeId_copy(&certificateTypeId, &stagedInfo.certificateType);
-    if(privateKey)
-        res |= UA_ByteString_copy(privateKey, &stagedInfo.privateKey);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_ByteString_clear(&stagedInfo.certificate);
-        UA_ByteString_memZero(&stagedInfo.privateKey);
-        UA_ByteString_clear(&stagedInfo.privateKey);
-        UA_NodeId_clear(&stagedInfo.certificateGroup);
-        UA_NodeId_clear(&stagedInfo.certificateType);
-        return res;
+    /* Replace the entry with the same certificateGroupId and certificateTypeId */
+    for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
+        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
+        if(!UA_NodeId_equal(&certInfo->certificateGroup, &staged.certificateGroup) ||
+           !UA_NodeId_equal(&certInfo->certificateType, &staged.certificateType))
+            continue;
+        UA_GDSCertificateInfo_clear(certInfo);
+        *certInfo = staged;
+        return UA_STATUSCODE_GOOD;
     }
 
     UA_GDSCertificateInfo *newCertInfos = (UA_GDSCertificateInfo *)
         UA_realloc(transaction->certificateInfos,
                    (transaction->certificateInfosSize + 1) * sizeof(UA_GDSCertificateInfo));
     if(!newCertInfos) {
-        UA_ByteString_clear(&stagedInfo.certificate);
-        UA_ByteString_memZero(&stagedInfo.privateKey);
-        UA_ByteString_clear(&stagedInfo.privateKey);
-        UA_NodeId_clear(&stagedInfo.certificateGroup);
-        UA_NodeId_clear(&stagedInfo.certificateType);
+        UA_GDSCertificateInfo_clear(&staged);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
-
     transaction->certificateInfos = newCertInfos;
-
-    transaction->certificateInfos[transaction->certificateInfosSize] = stagedInfo;
+    transaction->certificateInfos[transaction->certificateInfosSize] = staged;
     transaction->certificateInfosSize++;
-
     return UA_STATUSCODE_GOOD;
 }
 
@@ -242,13 +231,8 @@ UA_GDSTransaction_clear(UA_GDSTransaction *transaction) {
     }
 
     if(transaction->certificateInfos) {
-        for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-            UA_ByteString_clear(&transaction->certificateInfos[i].certificate);
-            UA_ByteString_memZero(&transaction->certificateInfos[i].privateKey);
-            UA_ByteString_clear(&transaction->certificateInfos[i].privateKey);
-            UA_NodeId_clear(&transaction->certificateInfos[i].certificateGroup);
-            UA_NodeId_clear(&transaction->certificateInfos[i].certificateType);
-        }
+        for(size_t i = 0; i < transaction->certificateInfosSize; i++)
+            UA_GDSCertificateInfo_clear(&transaction->certificateInfos[i]);
         UA_free(transaction->certificateInfos);
         transaction->certificateInfosSize = 0;
         transaction->certificateInfos = NULL;
@@ -845,9 +829,120 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
             return retval;
     }
 
-    return UA_GDSTransaction_addCertificateInfo(transaction, *certificateGroupId,
-                                                *certificateTypeId, &leafCertificate,
-                                                privateKey);
+    UA_GDSCertificateInfo info;
+    memset(&info, 0, sizeof(UA_GDSCertificateInfo));
+    info.certificate = leafCertificate;
+    if(privateKey)
+        info.privateKey = *privateKey;
+    info.certificateGroup = *certificateGroupId;
+    info.certificateType = *certificateTypeId;
+    return UA_GDSTransaction_addCertificateInfo(transaction, &info);
+}
+
+/* A PrivateKey that the receiver can decode and compare with the
+ * certificate */
+static UA_Boolean
+privateKeyDecodable(const UA_String *privateKeyFormat) {
+    const UA_String pemFormat = UA_STRING_STATIC("PEM");
+    const UA_String pkcs8Format = UA_STRING_STATIC("PKCS8");
+    return UA_String_equal(privateKeyFormat, &pemFormat) ||
+        UA_String_equal(privateKeyFormat, &pkcs8Format);
+}
+
+UA_StatusCode
+UA_GDSReceiver_stageManagedCertificate(UA_GDSReceiverContext *ctx,
+                                       UA_GDSTrustList *tl,
+                                       const UA_NodeId *sessionId,
+                                       const UA_NodeId *certificateTypeId,
+                                       const UA_ByteString *certificate,
+                                       size_t issuerCertificatesSize,
+                                       const UA_ByteString *issuerCertificates,
+                                       const UA_String *privateKeyFormat,
+                                       const UA_ByteString *privateKey) {
+    UA_ManagedApplication *app = &tl->application->app;
+    UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
+    if(!app->applyChanges)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+
+    /* The application gets the leaf. The issuers come from the
+     * IssuerCertificates. A certificate that does not parse is invalid. */
+    UA_ByteString leafCertificate = UA_GDSReceiver_getLeafCertificate(*certificate);
+    size_t keySize = 0;
+    if(leafCertificate.length == 0 ||
+       UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
+       UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+
+    /* The PrivateKey must be in one of the SupportedPrivateKeyFormats */
+    const UA_Boolean hasPrivateKey = (privateKey->length > 0);
+    if(hasPrivateKey) {
+        size_t i = 0;
+        while(i < app->supportedPrivateKeyFormatsSize &&
+              !UA_String_equal(&app->supportedPrivateKeyFormats[i],
+                               privateKeyFormat))
+            i++;
+        if(i == app->supportedPrivateKeyFormatsSize)
+            return UA_STATUSCODE_BADNOTSUPPORTED;
+    }
+
+    /* The transaction must belong to the Session and the application */
+    UA_GDSTransaction *transaction = &ctx->transaction;
+    if(transaction->applyChangesQueued)
+        return UA_STATUSCODE_BADTRANSACTIONPENDING;
+    if(transaction->state != UA_GDSTRANSACTIONSTATE_FRESH &&
+       (!UA_NodeId_equal(&transaction->sessionId, sessionId) ||
+        transaction->application != tl->application))
+        return UA_STATUSCODE_BADTRANSACTIONPENDING;
+
+    /* Verify the certificate with the TrustList of its CertificateGroup that
+     * applies after ApplyChanges (Part 12, 7.10.5). The validation rules of
+     * other Purposes than the ApplicationCertificateType are not defined
+     * (Part 12, 7.8.2.5). */
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(tl->applicationPurpose) {
+        UA_TrustListDataType trustList;
+        res = getStagedTrustList(ctx, tl, &trustList);
+        if(res == UA_STATUSCODE_GOOD)
+            res = verifyWithTrustList(&tl->certificateGroupId, &trustList,
+                                      sc->logging, &leafCertificate);
+        UA_TrustListDataType_clear(&trustList);
+        if(res == UA_STATUSCODE_BADNOTSUPPORTED)
+            return res;
+        res = checkIssuedCertificate(sc, res, true, &leafCertificate,
+                                     "UpdateCertificate");
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
+    /* The application keeps the private key of a CSR, so a certificate
+     * without a PrivateKey is not checked. The application checks a
+     * PrivateKey in another format. */
+    if(hasPrivateKey && privateKeyDecodable(privateKeyFormat)) {
+        res = checkCertificateKey(ctx, sc, certificateTypeId, &leafCertificate,
+                                  privateKey);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
+    if(transaction->state == UA_GDSTRANSACTIONSTATE_FRESH) {
+        res = UA_GDSTransaction_init(transaction, ctx->drv.server, *sessionId,
+                                     tl->application);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
+    UA_GDSCertificateInfo info;
+    memset(&info, 0, sizeof(UA_GDSCertificateInfo));
+    info.certificate = leafCertificate;
+    info.issuerCertificatesSize = issuerCertificatesSize;
+    info.issuerCertificates = (UA_ByteString*)(uintptr_t)issuerCertificates;
+    if(hasPrivateKey) {
+        info.privateKeyFormat = *privateKeyFormat;
+        info.privateKey = *privateKey;
+    }
+    info.certificateGroup = tl->certificateGroupId;
+    info.certificateType = *certificateTypeId;
+    return UA_GDSTransaction_addCertificateInfo(transaction, &info);
 }
 
 /* TODO: Expose implementation in core open62541 */
