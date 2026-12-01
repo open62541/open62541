@@ -18,6 +18,7 @@
 _UA_BEGIN_DECLS
 
 typedef struct UA_GDSReceiverContext UA_GDSReceiverContext;
+typedef struct UA_GDSManagedApplication UA_GDSManagedApplication;
 
 typedef enum {
     UA_GDSTRANSACTIONSTATE_FRESH,
@@ -31,9 +32,13 @@ typedef struct {
     UA_NodeId certificateType;
 } UA_GDSCertificateInfo;
 
+/* The single transaction of the receiver (Part 12, 7.10.2). It belongs to the
+ * Object of its first change: the ServerConfiguration or a managed
+ * application. */
 typedef struct {
     UA_Server *server;
     UA_NodeId sessionId;
+    UA_GDSManagedApplication *application; /* NULL for the ServerConfiguration */
     UA_GDSTransactionState state;
     size_t certGroupSize;
     UA_CertificateGroup *certGroups;
@@ -69,34 +74,59 @@ typedef struct UA_GDSTrustListHandle {
     size_t position;
 } UA_GDSTrustListHandle;
 
-/* A TrustList Object of a CertificateGroup, served by a file transfer driver
- * while the receiver is started */
-typedef struct {
+/* A TrustList Object of a CertificateGroup, served by a file transfer driver.
+ * The receiver lists the TrustList while it has a driver. */
+typedef struct UA_GDSTrustList {
+    LIST_ENTRY(UA_GDSTrustList) pointers;
     UA_GDSReceiverContext *receiver;
     UA_NodeId objectId;
     UA_NodeId certificateGroupId;
+
+    /* The CertificateGroup with the TrustList: a CertificateGroup of the
+     * Server, or the CertificateGroup at groupIndex of a managed
+     * application */
+    UA_CertificateGroup *certGroup;
+    UA_GDSManagedApplication *application;
+    size_t groupIndex;
+
+    /* The Purpose of the CertificateGroup is the ApplicationCertificateType.
+     * Only then the validation rules of Part 4 apply to the TrustList (Part
+     * 12, 7.8.2.5). */
+    UA_Boolean applicationPurpose;
+
+    /* The Properties of the TrustList Object. LastUpdateTime is mandatory.
+     * The receiver adds a missing optional Property with its NodeId. A
+     * numeric NodeId with identifier 0 is replaced by the new NodeId. */
+    UA_NodeId lastUpdateTimeId;
+    UA_NodeId lastModifiedTimeId;
+    UA_NodeId maxByteStringLengthId;
+    UA_NodeId activityTimeoutId;
+    UA_Boolean activityTimeoutCreated; /* The receiver added the Property */
+
     UA_UtcTime lastUpdateTime;
     UA_Driver *driver;
     UA_UInt32 nextHandle;
     size_t handlesSize;  /* OpenCount */
     LIST_HEAD(, UA_GDSTrustListHandle) handles;
-    UA_Boolean activityTimeoutCreated; /* The receiver added the Property */
 } UA_GDSTrustList;
 
 /* A managed application with the receiver's own copy of the description.
  * app.nodeId is the NodeId assigned when the application was added. */
-typedef struct UA_GDSManagedApplication {
+struct UA_GDSManagedApplication {
     LIST_ENTRY(UA_GDSManagedApplication) pointers;
     UA_ManagedApplication app;
     UA_Boolean nodeAdded; /* The receiver added the Object */
 
-    /* The NodeIds of the CertificateGroup Objects: the
-     * DefaultApplicationGroup, then app.additionalCertificateGroups in their
-     * order. NULL while the Object is not added. */
-    UA_NodeId *groupIds;
-} UA_GDSManagedApplication;
+    /* The TrustLists of the CertificateGroups: the DefaultApplicationGroup,
+     * then app.additionalCertificateGroups in their order. The
+     * certificateGroupId of a TrustList is the NodeId of its CertificateGroup
+     * Object. NULL while the Object is not added. */
+    UA_GDSTrustList *trustLists;
+};
 
-#define UA_GDSRECEIVER_TRUSTLISTS 2
+/* The TrustLists of the DefaultApplicationGroup and the DefaultUserTokenGroup
+ * of the ServerConfiguration */
+#define UA_GDSRECEIVER_SERVERTRUSTLISTS 2
 
 /* ServerConfiguration Variables that the started receiver writes */
 #define UA_GDSRECEIVER_SAVEDVARIABLES 4
@@ -105,19 +135,26 @@ struct UA_GDSReceiverContext {
     UA_Driver drv;
     UA_Boolean initialized;
     UA_GDSTransaction transaction;
-    UA_GDSTrustList trustLists[UA_GDSRECEIVER_TRUSTLISTS];
+    UA_GDSTrustList serverTrustLists[UA_GDSRECEIVER_SERVERTRUSTLISTS];
+    LIST_HEAD(, UA_GDSTrustList) trustLists; /* The served TrustLists */
+    UA_Double activityTimeout; /* Of the TrustLists, set at the start */
     /* The values before the start. They are restored when the receiver stops.
      * An empty Variant is not restored. */
     UA_Variant savedVariables[UA_GDSRECEIVER_SAVEDVARIABLES];
     LIST_HEAD(, ChannelMetadata) secureChannels;
     LIST_HEAD(, UA_GDSPendingCsr) pendingCsrs;
     LIST_HEAD(, UA_GDSManagedApplication) managedApplications;
+    /* The Methods of the types that have a callback for the managed
+     * applications */
+    size_t typeMethodIdsSize;
+    UA_NodeId *typeMethodIds;
     size_t pendingDelayedCallbacks;
 };
 
 UA_StatusCode
 UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
-                       const UA_NodeId sessionId);
+                       const UA_NodeId sessionId,
+                       UA_GDSManagedApplication *application);
 
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
@@ -125,22 +162,62 @@ UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
 void
 UA_GDSReceiver_initTrustLists(UA_GDSReceiverContext *ctx);
 
-/* The TrustList of a TrustList Object or CertificateGroup */
+/* The served TrustList of a TrustList Object or CertificateGroup */
 UA_GDSTrustList *
 UA_GDSReceiver_getTrustList(UA_GDSReceiverContext *ctx, const UA_NodeId *id);
 
 UA_GDSTrustListHandle *
 UA_GDSTrustList_findHandle(UA_GDSTrustList *tl, UA_UInt32 id);
 
+/* Can the CertificateGroup of the TrustList provide its TrustList. Returns
+ * Bad_NotSupported otherwise. */
+UA_StatusCode
+UA_GDSTrustList_checkSource(const UA_GDSTrustList *tl);
+
+/* Copy the lists of trustList->specifiedLists from the CertificateGroup of
+ * the TrustList and set specifiedLists to the copied lists. Returns
+ * Bad_NotSupported if the CertificateGroup cannot provide its TrustList. */
+UA_StatusCode
+UA_GDSTrustList_getTrustList(UA_GDSTrustList *tl,
+                             UA_TrustListDataType *trustList);
+
+/* Can the TrustList be changed. A managed application needs the
+ * applyChanges callback. */
+UA_Boolean
+UA_GDSTrustList_writable(const UA_GDSTrustList *tl);
+
+/* The maximum size of the TrustList in bytes, 0 for no limit */
+UA_UInt32
+UA_GDSTrustList_maxSize(const UA_GDSTrustList *tl);
+
+/* UA_GDSTrustList_getTrustList for the CertificateGroup at groupIndex of a
+ * managed application with a getTrustList callback */
+UA_StatusCode
+UA_GDSManagedApplication_getTrustList(UA_Server *server,
+                                      UA_GDSManagedApplication *ma,
+                                      size_t groupIndex,
+                                      UA_TrustListDataType *trustList);
+
 /* Is any TrustList open for writing */
 UA_Boolean
 UA_GDSReceiver_trustListOpenForWrite(UA_GDSReceiverContext *ctx);
 
-/* Register and start the file transfer drivers of the TrustLists */
+/* Add the optional Properties of the TrustList Object. Then register and
+ * start a file transfer driver for it. A failed start leaves the TrustList
+ * stopped. */
+UA_StatusCode
+UA_GDSTrustList_start(UA_GDSTrustList *tl, UA_Double activityTimeout);
+
+/* Stop, remove and free the file transfer driver of the TrustList */
+void
+UA_GDSTrustList_stop(UA_GDSTrustList *tl);
+
+/* Set the ActivityTimeout of the TrustLists and start the TrustLists of the
+ * ServerConfiguration */
 UA_StatusCode
 UA_GDSReceiver_startTrustLists(UA_GDSReceiverContext *ctx);
 
-/* Stop, remove and free the file transfer drivers again */
+/* Stop the TrustLists of the ServerConfiguration */
 void
 UA_GDSReceiver_stopTrustLists(UA_GDSReceiverContext *ctx);
 
@@ -202,9 +279,18 @@ writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl);
 UA_Boolean
 UA_GDSReceiver_transactionPending(UA_GDSReceiverContext *ctx);
 
+/* ApplyChanges on the ServerConfiguration (application NULL) or on the
+ * Object of a managed application. Returns Bad_NothingToDo if the
+ * transaction belongs to another Object. */
 UA_StatusCode
 UA_GDSReceiver_applyChangesForSession(UA_GDSReceiverContext *ctx,
+                                     UA_GDSManagedApplication *application,
                                      const UA_NodeId *sessionId);
+
+/* Apply the transaction of a managed application with its applyChanges
+ * callback. The transaction ends in any case. */
+UA_StatusCode
+UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx);
 
 /* CreateSigningRequest of a Session. Returns Bad_TransactionPending if a
  * transaction is active for another Session. */
@@ -217,6 +303,22 @@ UA_GDSReceiver_createSigningRequestForSession(UA_GDSReceiver *receiver,
                                               const UA_Boolean *regenerateKey,
                                               const UA_ByteString *nonce,
                                               UA_ByteString *csr);
+
+/* The Method callbacks of the TrustListType for every TrustList that the
+ * receiver serves. They find the TrustList by the Object. For another Object,
+ * they return Bad_NotImplemented. */
+#define UA_GDSRECEIVER_METHODCALLBACK(NAME)                             \
+    UA_StatusCode NAME(UA_Server *server, const UA_NodeId *sessionId,   \
+                       void *sessionHandle, const UA_NodeId *methodId,  \
+                       void *methodContext, const UA_NodeId *objectId,  \
+                       void *objectContext, size_t inputSize,           \
+                       const UA_Variant *input, size_t outputSize,      \
+                       UA_Variant *output)
+
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_openWithMasksAction);
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_closeAndUpdateAction);
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_addCertificateAction);
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_removeCertificateAction);
 
 UA_StatusCode
 UA_GDSReceiver_closeAndUpdateTrustList(UA_GDSReceiverContext *ctx,
@@ -238,12 +340,13 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx, const UA_NodeI
                                 const UA_String *privateKeyFormat,
                                 const UA_ByteString *privateKey);
 UA_StatusCode
-UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_CertificateGroup *certGroup,
+UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
+                             const UA_NodeId *sessionId,
                              UA_ByteString *certificate,
                              const UA_Boolean *isTrustedCertificate);
 UA_StatusCode
 UA_GDSReceiver_removeCertificate(UA_GDSReceiverContext *ctx,
-                                UA_CertificateGroup *certGroup,
+                                UA_GDSTrustList *tl,
                                 const UA_NodeId *sessionId,
                                 const UA_String *thumbprint,
                                 const UA_Boolean *isTrustedCertificate);

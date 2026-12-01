@@ -26,7 +26,7 @@
  * PushManagement additionally requires encryption, the Method service set
  * and the full Namespace Zero.
  *
- * Two file transfer drivers, registered while the receiver is started, serve
+ * File transfer drivers, registered while the receiver is started, serve
  * the TrustList Objects of the DefaultApplicationGroup and the
  * DefaultUserTokenGroup with the FileType Methods and Properties. Like every
  * file transfer driver, they also serve the FileType Methods of Namespace
@@ -37,6 +37,19 @@
  * (Part 12, 7.8.2). A MaxTrustListSize above 1 MiB raises the
  * MaxByteStringLength of the TrustLists, so that a TrustList fits into one
  * Write.
+ *
+ * The receiver also serves the TrustList of each CertificateGroup of a
+ * managed application while its Object exists. A Client reads it from the
+ * ``getTrustList`` callback of the application. With the ``applyChanges``
+ * callback, a Client can also change it like a TrustList of the
+ * ServerConfiguration; otherwise it is read-only. The MaxTrustListSize of the
+ * application applies to these TrustLists.
+ *
+ * The receiver has one transaction (Part 12, 7.10.2). It belongs to the
+ * Object of its first change: the ServerConfiguration or the Object of a
+ * managed application. Until it ends, a change to another Object returns
+ * Bad_TransactionPending and ApplyChanges on another Object returns
+ * Bad_NothingToDo. Removing a managed application discards its transaction.
  *
  * Set ``drv.params`` before the start; all keys use namespace 0.
  *
@@ -278,7 +291,10 @@ typedef struct UA_ManagedApplication {
 
     /* Apply the changes of a transaction (ApplyChanges). Apply all changes or
      * no changes. If the callback fails, the receiver returns its error to the
-     * Client. If NULL, the Methods that stage changes return Bad_NotSupported.
+     * Client. The transaction ends in both cases. AddCertificate and
+     * RemoveCertificate call it right away with the changed TrustList. If
+     * NULL, the TrustLists are read-only, and the Methods that change them
+     * return Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
