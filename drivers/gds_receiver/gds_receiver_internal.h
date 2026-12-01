@@ -25,9 +25,14 @@ typedef enum {
     UA_GDSTRANSACTIONSTATE_PENDING,
 } UA_GDSTransactionState;
 
+/* A certificate that UpdateCertificate staged. The issuers and the
+ * PrivateKeyFormat are kept for managed applications. */
 typedef struct {
     UA_ByteString certificate;
-    UA_ByteString privateKey;
+    size_t issuerCertificatesSize;
+    UA_ByteString *issuerCertificates;
+    UA_String privateKeyFormat;
+    UA_ByteString privateKey; /* Empty to keep the current private key */
     UA_NodeId certificateGroup;
     UA_NodeId certificateType;
 } UA_GDSCertificateInfo;
@@ -158,6 +163,12 @@ UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
 
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
+
+/* Stage a copy of the certificate in the pending transaction. It replaces
+ * the staged certificate of the same CertificateGroup and CertificateType. */
+UA_StatusCode
+UA_GDSTransaction_addCertificateInfo(UA_GDSTransaction *transaction,
+                                     const UA_GDSCertificateInfo *info);
 
 void
 UA_GDSReceiver_initTrustLists(UA_GDSReceiverContext *ctx);
@@ -339,6 +350,20 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx, const UA_NodeI
                                 const UA_ByteString *certificate,
                                 const UA_String *privateKeyFormat,
                                 const UA_ByteString *privateKey);
+/* UpdateCertificate of a managed application for the CertificateGroup of the
+ * TrustList. The caller checked that the CertificateType belongs to the
+ * CertificateGroup. */
+UA_StatusCode
+UA_GDSReceiver_stageManagedCertificate(UA_GDSReceiverContext *ctx,
+                                       UA_GDSTrustList *tl,
+                                       const UA_NodeId *sessionId,
+                                       const UA_NodeId *certificateTypeId,
+                                       const UA_ByteString *certificate,
+                                       size_t issuerCertificatesSize,
+                                       const UA_ByteString *issuerCertificates,
+                                       const UA_String *privateKeyFormat,
+                                       const UA_ByteString *privateKey);
+
 UA_StatusCode
 UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
                              const UA_NodeId *sessionId,
