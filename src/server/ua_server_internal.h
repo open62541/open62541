@@ -1180,7 +1180,7 @@ addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
 UA_StatusCode
 addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
-                const UA_NodeId *typeDefinitionId);
+                const UA_NodeId *typeDefinitionId, UA_Boolean validateMethodParent);
 
 /* Complete the begin phase for a node already inserted by addNode_raw. Adds
  * defining references and runs the early constructors. Deletes the raw node
@@ -1188,7 +1188,7 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
 UA_StatusCode
 addNode_prepare(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
-                const UA_NodeId *typeDefinitionId);
+                const UA_NodeId *typeDefinitionId, UA_Boolean validateMethodParent);
 
 /* Type-check type-definition; Run the constructors */
 UA_StatusCode

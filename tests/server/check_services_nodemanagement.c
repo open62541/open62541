@@ -1723,6 +1723,27 @@ START_TEST(AddUnattachedMethodRespectsConfiguration) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
+#ifdef UA_ENABLE_METHODCALLS
+START_TEST(AddMethodStagedWithOrganizingParent) {
+    UA_NodeId folderId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId objectId = addObjInstance(folderId, "methodOwner");
+    UA_ExpandedNodeId methodId = UA_EXPANDEDNODEID_NUMERIC(1, 81010);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+
+    UA_StatusCode res = UA_Server_addNode_begin(
+        server, UA_NODECLASS_METHOD, methodId.nodeId, folderId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "stagedMethod"),
+        UA_NODEID_NULL, &attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES], NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_addReference(server, objectId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                 methodId, true);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_addMethodNode_finish(server, methodId.nodeId, NULL, 0, NULL, 0, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&objectId);
+} END_TEST
+#endif
+
 START_TEST(AddDoubleReference) {
     // create two different reference types
     UA_NodeId ref1TypeId = registerRefType("HasRef1", "IsRefOf1");
@@ -3303,6 +3324,9 @@ int main(void) {
 #endif
     tcase_add_test(tc_addnodes, Service_AddNodes_rejectsInvalidMethodParent);
     tcase_add_test(tc_addnodes, AddUnattachedMethodRespectsConfiguration);
+#ifdef UA_ENABLE_METHODCALLS
+    tcase_add_test(tc_addnodes, AddMethodStagedWithOrganizingParent);
+#endif
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
     tcase_add_test(tc_addnodes, AddComplexTypeWithInheritance);
     tcase_add_test(tc_addnodes, AddNodeTwiceGivesError);

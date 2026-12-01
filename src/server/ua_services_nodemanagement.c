@@ -216,7 +216,8 @@ logAddNode(const UA_Logger *logger, UA_Session *session,
  * only hasSubType references are allowed. */
 static UA_StatusCode
 checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *head,
-                     const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId) {
+                     const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
+                     UA_Boolean validateMethodParent) {
     UA_Boolean noParent = UA_NodeId_isNull(parentNodeId) &&
                           UA_NodeId_isNull(referenceTypeId);
 
@@ -306,9 +307,10 @@ checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *
 
     /* Part 3 (5.7.1): A Method shall always be the TargetNode of at least one
      * HasComponent Reference. The SourceNode of these HasComponent References
-     * shall be an Object or an ObjectType. The parent reference created here is
-     * the only one at AddNodes time, so it has to satisfy the requirement. */
-    if(head->nodeClass == UA_NODECLASS_METHOD) {
+     * shall be an Object or an ObjectType. In one-shot AddNodes the parent
+     * reference is the only one supplied. A staged importer can add other
+     * references between begin and finish. */
+    if(validateMethodParent && head->nodeClass == UA_NODECLASS_METHOD) {
         const UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
         if((parentNodeClass != UA_NODECLASS_OBJECT &&
             parentNodeClass != UA_NODECLASS_OBJECTTYPE) ||
@@ -1034,7 +1036,7 @@ copyChildNode(UA_Server *server, UA_Session *session,
 
     /* Add the node references */
     res = addNode_addRefs(server, session, &newNodeId, destinationNodeId,
-                          &rd->referenceTypeId, &rd->typeDefinition.nodeId);
+                          &rd->referenceTypeId, &rd->typeDefinition.nodeId, false);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
 
@@ -1213,7 +1215,7 @@ static const UA_NodeId hasSubtype = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASSUBT
 UA_StatusCode
 addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
-                const UA_NodeId *typeDefinitionId) {
+                const UA_NodeId *typeDefinitionId, UA_Boolean validateMethodParent) {
     /* Parent validation and reference creation use the NodeClass and NodeId. */
     const UA_Node *type = NULL;
     const UA_Node *node =
@@ -1248,7 +1250,8 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
 
 
     /* Check parent reference. Objects may have no parent. */
-    retval = checkParentReference(server, session, head, parentNodeId, referenceTypeId);
+    retval = checkParentReference(server, session, head, parentNodeId,
+                                  referenceTypeId, validateMethodParent);
     if(retval != UA_STATUSCODE_GOOD) {
         logAddNode(server->config.logging, session, nodeId,
                    "The parent reference is invalid");
@@ -1603,7 +1606,8 @@ checkSetBrowseName(UA_Server *server, UA_Session *session, UA_AddNodesItem *item
 static UA_StatusCode
 Operation_addNode_begin(UA_Server *server, UA_Session *session, void *nodeContext,
                         const UA_AddNodesItem *item, const UA_NodeId *parentNodeId,
-                        const UA_NodeId *referenceTypeId, UA_NodeId *outNewNodeId) {
+                        const UA_NodeId *referenceTypeId, UA_Boolean validateMethodParent,
+                        UA_NodeId *outNewNodeId) {
     /* Create a temporary NodeId if none is returned */
     UA_NodeId newId;
     if(!outNewNodeId) {
@@ -1625,7 +1629,8 @@ Operation_addNode_begin(UA_Server *server, UA_Session *session, void *nodeContex
         goto cleanup;
 
     retval = addNode_prepare(server, session, outNewNodeId, parentNodeId,
-                             referenceTypeId, &item->typeDefinition.nodeId);
+                             referenceTypeId, &item->typeDefinition.nodeId,
+                             validateMethodParent);
 
     if(outNewNodeId == &newId)
         UA_NodeId_clear(&newId);
@@ -1639,10 +1644,11 @@ Operation_addNode_begin(UA_Server *server, UA_Session *session, void *nodeContex
 UA_StatusCode
 addNode_prepare(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
-                const UA_NodeId *typeDefinitionId) {
+                const UA_NodeId *typeDefinitionId, UA_Boolean validateMethodParent) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_StatusCode retval = addNode_addRefs(server, session, nodeId, parentNodeId,
-                                           referenceTypeId, typeDefinitionId);
+                                           referenceTypeId, typeDefinitionId,
+                                           validateMethodParent);
     if(retval == UA_STATUSCODE_GOOD)
         retval = callEarlyConstructors(server, session, nodeId);
     if(retval != UA_STATUSCODE_GOOD)
@@ -2049,7 +2055,7 @@ Operation_addNode_inner(UA_Server *server, UA_Session *session, void *nodeContex
     result->statusCode =
         Operation_addNode_begin(server, session, nodeContext,
                                 item, &item->parentNodeId.nodeId,
-                                &item->referenceTypeId, &result->addedNodeId);
+                                &item->referenceTypeId, true, &result->addedNodeId);
     if(result->statusCode != UA_STATUSCODE_GOOD)
         return;
 
@@ -2263,7 +2269,7 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         (void*)(uintptr_t)attr, attributeType);
     return Operation_addNode_begin(server, &server->adminSession, nodeContext, &item,
-                                   &parentNodeId, &referenceTypeId, outNewNodeId);
+                                   &parentNodeId, &referenceTypeId, false, outNewNodeId);
 }
 
 UA_StatusCode
@@ -3326,7 +3332,7 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
 
     /* Typecheck and add references to parent and type definition */
     retval = addNode_addRefs(server, &server->adminSession, outNewNodeId, &parentNodeId,
-                             &referenceTypeId, &typeDefinition);
+                             &referenceTypeId, &typeDefinition, false);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -3518,7 +3524,7 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
     }
     UA_StatusCode retval = Operation_addNode_begin(server, &server->adminSession,
                                                    nodeContext, &item, &parentNodeId,
-                                                   &referenceTypeId, outNewNodeId);
+                                                   &referenceTypeId, true, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
