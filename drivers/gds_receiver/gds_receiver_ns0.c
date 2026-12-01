@@ -484,10 +484,18 @@ clearNS0PushManagement(UA_GDSReceiverContext *ctx) {
 
 #ifdef UA_ENABLE_RBAC
 /* OPC UA Part 12 v1.05 §7.2 and §7.10.4: PushManagement is restricted to
- * SecurityAdmin. ServerConfiguration and its immediate children stay visible,
- * the CertificateGroups children only to SecurityAdmin. */
+ * SecurityAdmin. The configuration Object and its immediate children stay
+ * visible, the CertificateGroups children only to SecurityAdmin. */
 UA_StatusCode
-initGDSRolePermissions(UA_Server *server) {
+UA_GDSReceiver_setRolePermissions(UA_Server *server,
+                                  size_t publicVisibleNodesSize,
+                                  const UA_NodeId *publicVisibleNodes,
+                                  size_t protectedSubtreesSize,
+                                  const UA_NodeId *protectedSubtrees,
+                                  size_t callObjectIdsSize,
+                                  const UA_NodeId *callObjectIds,
+                                  size_t methodIdsSize,
+                                  const UA_NodeId *methodIds) {
     const UA_NodeId secAdmin =
         UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
     const UA_NodeId publicRoles[] = {
@@ -495,6 +503,73 @@ initGDSRolePermissions(UA_Server *server) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER)
     };
 
+    /* Apply the permissions, aborting on the first failure. StatusCodes are
+     * not bit flags, so they are checked individually instead of OR-ed. */
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < publicVisibleNodesSize; i++) {
+        retval = UA_Server_addRolePermissions(server,
+                                              publicVisibleNodes[i],
+                                              secAdmin,
+                                              UA_PERMISSIONTYPE_BROWSE |
+                                              UA_PERMISSIONTYPE_READROLEPERMISSIONS,
+                                              false, false);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+        for(size_t j = 0; j < sizeof(publicRoles) / sizeof(publicRoles[0]); j++) {
+            retval = UA_Server_addRolePermissions(server,
+                                                  publicVisibleNodes[i],
+                                                  publicRoles[j],
+                                                  UA_PERMISSIONTYPE_BROWSE,
+                                                  false, false);
+            if(retval != UA_STATUSCODE_GOOD)
+                return retval;
+        }
+    }
+
+    for(size_t i = 0; i < protectedSubtreesSize; i++) {
+        retval = UA_Server_addRolePermissions(server,
+                                              protectedSubtrees[i],
+                                              secAdmin,
+                                              UA_PERMISSIONTYPE_BROWSE |
+                                              UA_PERMISSIONTYPE_READ |
+                                              UA_PERMISSIONTYPE_READROLEPERMISSIONS,
+                                              false, true);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+
+    for(size_t i = 0; i < callObjectIdsSize; i++) {
+        retval = UA_Server_addRolePermissions(server,
+                                              callObjectIds[i],
+                                              secAdmin,
+                                              UA_PERMISSIONTYPE_CALL,
+                                              false, false);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+
+    for(size_t i = 0; i < methodIdsSize; i++) {
+        retval = UA_Server_addRolePermissions(server,
+                                              methodIds[i],
+                                              secAdmin,
+                                              UA_PERMISSIONTYPE_CALL,
+                                              false, false);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+    return retval;
+}
+
+#define GDS_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+static void
+toNodeIds(const UA_UInt32 *ids, size_t size, UA_NodeId *nodeIds) {
+    for(size_t i = 0; i < size; i++)
+        nodeIds[i] = UA_NODEID_NUMERIC(0, ids[i]);
+}
+
+UA_StatusCode
+initGDSRolePermissions(UA_Server *server) {
     const UA_UInt32 publicVisibleNodes[] = {
         UA_NS0ID_SERVERCONFIGURATION,
         UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
@@ -542,61 +617,20 @@ initGDSRolePermissions(UA_Server *server) {
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_SETPOSITION
     };
 
-    /* Apply the permissions, aborting on the first failure. StatusCodes are
-     * not bit flags, so they are checked individually instead of OR-ed. */
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < sizeof(publicVisibleNodes) / sizeof(publicVisibleNodes[0]); i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              UA_NODEID_NUMERIC(0, publicVisibleNodes[i]),
-                                              secAdmin,
-                                              UA_PERMISSIONTYPE_BROWSE |
-                                              UA_PERMISSIONTYPE_READROLEPERMISSIONS,
-                                              false, false);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-        for(size_t j = 0; j < sizeof(publicRoles) / sizeof(publicRoles[0]); j++) {
-            retval = UA_Server_addRolePermissions(server,
-                                                  UA_NODEID_NUMERIC(0, publicVisibleNodes[i]),
-                                                  publicRoles[j],
-                                                  UA_PERMISSIONTYPE_BROWSE,
-                                                  false, false);
-            if(retval != UA_STATUSCODE_GOOD)
-                return retval;
-        }
-    }
-
-    for(size_t i = 0; i < sizeof(protectedSubtrees) / sizeof(protectedSubtrees[0]); i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              UA_NODEID_NUMERIC(0, protectedSubtrees[i]),
-                                              secAdmin,
-                                              UA_PERMISSIONTYPE_BROWSE |
-                                              UA_PERMISSIONTYPE_READ |
-                                              UA_PERMISSIONTYPE_READROLEPERMISSIONS,
-                                              false, true);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-    }
-
-    for(size_t i = 0; i < sizeof(callObjectIds) / sizeof(callObjectIds[0]); i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              UA_NODEID_NUMERIC(0, callObjectIds[i]),
-                                              secAdmin,
-                                              UA_PERMISSIONTYPE_CALL,
-                                              false, false);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-    }
-
-    for(size_t i = 0; i < sizeof(methodIds) / sizeof(methodIds[0]); i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              UA_NODEID_NUMERIC(0, methodIds[i]),
-                                              secAdmin,
-                                              UA_PERMISSIONTYPE_CALL,
-                                              false, false);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-    }
-    return retval;
+    UA_NodeId publicVisible[GDS_ARRAY_SIZE(publicVisibleNodes)];
+    UA_NodeId subtrees[GDS_ARRAY_SIZE(protectedSubtrees)];
+    UA_NodeId callObjects[GDS_ARRAY_SIZE(callObjectIds)];
+    UA_NodeId methods[GDS_ARRAY_SIZE(methodIds)];
+    toNodeIds(publicVisibleNodes, GDS_ARRAY_SIZE(publicVisibleNodes),
+              publicVisible);
+    toNodeIds(protectedSubtrees, GDS_ARRAY_SIZE(protectedSubtrees), subtrees);
+    toNodeIds(callObjectIds, GDS_ARRAY_SIZE(callObjectIds), callObjects);
+    toNodeIds(methodIds, GDS_ARRAY_SIZE(methodIds), methods);
+    return UA_GDSReceiver_setRolePermissions(
+        server, GDS_ARRAY_SIZE(publicVisible), publicVisible,
+        GDS_ARRAY_SIZE(subtrees), subtrees,
+        GDS_ARRAY_SIZE(callObjects), callObjects,
+        GDS_ARRAY_SIZE(methods), methods);
 }
 #endif
 

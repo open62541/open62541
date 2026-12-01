@@ -230,6 +230,12 @@ UA_GDSManagedApplication_hasApplicationPurpose(
 UA_Boolean
 UA_GDSReceiver_trustListOpenForWrite(UA_GDSReceiverContext *ctx);
 
+/* Is the TrustList part of the pending transaction: open for writing, or
+ * staged by CloseAndUpdate. Then no Session can open it for reading (Part 12,
+ * 7.8.2.2 and 7.8.2.3). */
+UA_Boolean
+UA_GDSTrustList_inTransaction(const UA_GDSTrustList *tl);
+
 /* Add the optional Properties of the TrustList Object. Then register and
  * start a file transfer driver for it. A failed start leaves the TrustList
  * stopped. */
@@ -276,8 +282,27 @@ void
 UA_GDSReceiver_clearManagedApplications(UA_GDSReceiverContext *ctx);
 
 #ifdef UA_ENABLE_RBAC
-/* Restrict the GDS PushManagement methods to the SecurityAdmin role
- * (OPC UA Part 12 v1.05 §7.2, §7.10.4) */
+/* Restrict the PushManagement methods of a configuration Object to the
+ * SecurityAdmin role (OPC UA Part 12 v1.05 §7.2, §7.10.4):
+ * - publicVisibleNodes: Browse for everyone (the Object, its Methods and the
+ *   CertificateGroups Folder)
+ * - protectedSubtrees: Browse and Read for SecurityAdmin only, with all
+ *   children (the CertificateGroups)
+ * - callObjectIds: Call for SecurityAdmin (the Object and its TrustLists)
+ * - methodIds: Call for SecurityAdmin (the Methods of the Object and of its
+ *   TrustLists) */
+UA_StatusCode
+UA_GDSReceiver_setRolePermissions(UA_Server *server,
+                                  size_t publicVisibleNodesSize,
+                                  const UA_NodeId *publicVisibleNodes,
+                                  size_t protectedSubtreesSize,
+                                  const UA_NodeId *protectedSubtrees,
+                                  size_t callObjectIdsSize,
+                                  const UA_NodeId *callObjectIds,
+                                  size_t methodIdsSize,
+                                  const UA_NodeId *methodIds);
+
+/* UA_GDSReceiver_setRolePermissions for the ServerConfiguration */
 UA_StatusCode
 initGDSRolePermissions(UA_Server *server);
 #endif

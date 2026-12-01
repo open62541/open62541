@@ -2205,6 +2205,25 @@ callApplyChanges(const UA_NodeId *objectId) {
     return callObjectMethod(objectId, "ApplyChanges", 0, NULL, NULL);
 }
 
+/* Open the TrustList for reading with Open and with OpenWithMasks. A handle
+ * that opens is closed again. */
+static void
+assertTrustListReadable(const UA_NodeId *fileId, UA_StatusCode expected) {
+    UA_TrustListDataType trustList;
+    UA_TrustListDataType_init(&trustList);
+    ck_assert_uint_eq(readTrustListFile(fileId, &trustList), expected);
+    UA_TrustListDataType_clear(&trustList);
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openTrustListWithMasks(fileId, UA_TRUSTLISTMASKS_ALL,
+                                             &handle), expected);
+    if(expected != UA_STATUSCODE_GOOD)
+        return;
+    UA_Variant input;
+    UA_Variant_setScalar(&input, &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(callObjectMethod(fileId, "Close", 1, &input, NULL),
+                      UA_STATUSCODE_GOOD);
+}
+
 static UA_UtcTime
 readLastUpdateTime(const UA_NodeId *fileId) {
     UA_Variant v;
@@ -2397,6 +2416,70 @@ START_TEST(managedApplicationTransactionOwner) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(callApplyChanges(&other.nodeId), UA_STATUSCODE_GOOD);
     assertAppliedTrustList(&other, &defaultGroup, NULL);
+
+    UA_NodeId_clear(&fileId);
+    UA_NodeId_clear(&httpsFileId);
+    UA_NodeId_clear(&otherFileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* Only the TrustLists that are part of the transaction cannot be read (Part
+ * 12, 7.8.2.2 and 7.8.2.3). The other TrustLists of the application, of
+ * another application and of the ServerConfiguration stay readable. */
+START_TEST(managedApplicationTrustListReadDuringTransaction) {
+    UA_ManagedApplication app, other;
+    initWritableApplication(&app, "App");
+    initWritableApplication(&other, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &other,
+                                                           &other.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName defaultGroup = testGroupName(0);
+    UA_QualifiedName httpsGroup = testGroupName(1);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &defaultGroup);
+    UA_NodeId httpsFileId = findManagedTrustList(&app.nodeId, &httpsGroup);
+    UA_NodeId otherFileId = findManagedTrustList(&other.nodeId, &defaultGroup);
+    UA_NodeId serverFileId = UA_NS0ID(
+        SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
+
+    /* Staged */
+    ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
+                      UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&fileId, UA_STATUSCODE_BADTRANSACTIONPENDING);
+    assertTrustListReadable(&httpsFileId, UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&otherFileId, UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&serverFileId, UA_STATUSCODE_GOOD);
+
+    /* Open for writing. The file locking of Part 20 refuses Open first. */
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openFile(&httpsFileId, UA_OPENFILEMODE_WRITE |
+                               UA_OPENFILEMODE_ERASEEXISTING, &handle),
+                      UA_STATUSCODE_GOOD);
+    UA_UInt32 readHandle = 0;
+    ck_assert_uint_eq(openFile(&httpsFileId, UA_OPENFILEMODE_READ, &readHandle),
+                      UA_STATUSCODE_BADNOTREADABLE);
+    ck_assert_uint_eq(openTrustListWithMasks(&httpsFileId, UA_TRUSTLISTMASKS_ALL,
+                                             &readHandle),
+                      UA_STATUSCODE_BADTRANSACTIONPENDING);
+
+    /* Close without CloseAndUpdate takes the TrustList out of the
+     * transaction */
+    UA_Variant input;
+    UA_Variant_setScalar(&input, &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(callObjectMethod(&httpsFileId, "Close", 1, &input, NULL),
+                      UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&httpsFileId, UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&fileId, UA_STATUSCODE_BADTRANSACTIONPENDING);
+
+    /* The transaction ends with the staged TrustList applied */
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId), UA_STATUSCODE_GOOD);
+    assertAppliedTrustList(&app, &defaultGroup, NULL);
+    assertTrustListReadable(&fileId, UA_STATUSCODE_GOOD);
 
     UA_NodeId_clear(&fileId);
     UA_NodeId_clear(&httpsFileId);
@@ -2791,6 +2874,50 @@ START_TEST(managedApplicationUpdateCertificateTransaction) {
                       UA_STATUSCODE_BADTRANSACTIONPENDING);
     ck_assert_uint_eq(callApplyChanges(&app.nodeId),
                       UA_STATUSCODE_BADNOTHINGTODO);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* A transaction with only a staged certificate has no TrustList. All
+ * TrustLists stay readable. Variant 0 stages the certificate of the
+ * ServerConfiguration, variant 1 the certificate of the managed
+ * application. */
+START_TEST(trustListsReadableWithStagedCertificate) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    if(_i == 0) {
+        ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
+                                                &rsaSha256CertificateType),
+                          UA_STATUSCODE_GOOD);
+    } else {
+        UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+        UA_ByteString rootCertificate = {ROOT_CERT_DER_LENGTH,
+                                         ROOT_CERT_DER_DATA};
+        UA_NodeId nullGroupId = UA_NODEID_NULL;
+        ck_assert_uint_eq(callManagedUpdateCertificate(
+                              &app.nodeId, &nullGroupId,
+                              &rsaSha256CertificateType, &certificate,
+                              &rootCertificate, 1, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    UA_QualifiedName defaultGroup = testGroupName(0);
+    UA_QualifiedName httpsGroup = testGroupName(1);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &defaultGroup);
+    UA_NodeId httpsFileId = findManagedTrustList(&app.nodeId, &httpsGroup);
+    UA_NodeId serverFileId = UA_NS0ID(
+        SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
+    assertTrustListReadable(&fileId, UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&httpsFileId, UA_STATUSCODE_GOOD);
+    assertTrustListReadable(&serverFileId, UA_STATUSCODE_GOOD);
+
+    UA_NodeId_clear(&fileId);
+    UA_NodeId_clear(&httpsFileId);
     clearTrustListCallback();
     clearApplyCallback();
 } END_TEST
@@ -3858,6 +3985,124 @@ START_TEST(signingRequestMethodReturnsMatchingPublicKey) {
         UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL), UA_STATUSCODE_BADNOTHINGTODO);
 } END_TEST
 
+#ifdef UA_ENABLE_RBAC
+/* The Session of the access checks has only this role */
+static void
+setAdminSessionRole(UA_UInt32 roleId) {
+    UA_NodeId role = UA_NODEID_NUMERIC(0, roleId);
+    UA_Variant roles;
+    UA_Variant_setArray(&roles, &role, 1, &UA_TYPES[UA_TYPES_NODEID]);
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(
+                          server, &server->adminSession.sessionId,
+                          UA_QUALIFIEDNAME(0, "roles"), &roles),
+                      UA_STATUSCODE_GOOD);
+}
+
+static UA_Boolean
+canCall(const UA_NodeId *objectId, const UA_NodeId *methodId) {
+    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
+    return ac->getUserExecutableOnObject(server, ac,
+                                         &server->adminSession.sessionId, NULL,
+                                         methodId, NULL, objectId, NULL);
+}
+
+static UA_Boolean
+canBrowse(const UA_NodeId *nodeId) {
+    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
+    return ac->allowBrowseNode(server, ac, &server->adminSession.sessionId,
+                               NULL, nodeId, NULL);
+}
+
+/* The Objects of a managed application get the RolePermissions of the
+ * ServerConfiguration. Only the SecurityAdmin calls the Methods of the
+ * application and of its TrustLists. Variants 1 and 3 copy the Methods into
+ * the Objects. Variants 2 and 3 add the application to the started
+ * receiver. */
+START_TEST(managedApplicationRolePermissions) {
+    UA_Boolean copyMethods = (_i % 2 == 1);
+    UA_Boolean atRuntime = (_i >= 2);
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    sc->copyMethodsOnInstances = copyMethods;
+
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    if(atRuntime)
+        startup();
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    if(!atRuntime)
+        startup();
+    sc->allPermissionsForAnonymous = false;
+
+    UA_QualifiedName updateName = UA_QUALIFIEDNAME(0, "UpdateCertificate");
+    UA_QualifiedName groupsName = UA_QUALIFIEDNAME(0, "CertificateGroups");
+    UA_QualifiedName defaultName = testGroupName(0);
+    UA_QualifiedName openName = UA_QUALIFIEDNAME(0, "Open");
+    UA_QualifiedName closeAndUpdateName = UA_QUALIFIEDNAME(0, "CloseAndUpdate");
+    UA_QualifiedName groupPath[2] = {groupsName, defaultName};
+    UA_NodeId updateCertificate = findChildNodeId(&app.nodeId, 1, &updateName);
+    UA_NodeId certificateGroups = findChildNodeId(&app.nodeId, 1, &groupsName);
+    UA_NodeId defaultGroup = findChildNodeId(&app.nodeId, 2, groupPath);
+
+    /* The TrustLists of the DefaultApplicationGroup and of the additional
+     * CertificateGroup reference the Methods of different types */
+    UA_QualifiedName additionalName = testGroupName(3);
+    UA_NodeId defaultTrustList = findManagedTrustList(&app.nodeId, &defaultName);
+    UA_NodeId additionalTrustList =
+        findManagedTrustList(&app.nodeId, &additionalName);
+    UA_NodeId defaultOpen = findChildNodeId(&defaultTrustList, 1, &openName);
+    UA_NodeId additionalOpen = findChildNodeId(&additionalTrustList, 1, &openName);
+    UA_NodeId additionalCloseAndUpdate =
+        findChildNodeId(&additionalTrustList, 1, &closeAndUpdateName);
+
+    /* Without copies, the Objects reference the Methods of the types */
+    UA_NodeId typeUpdate = UA_NS0ID(SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE);
+    UA_NodeId typeDefaultOpen = UA_NS0ID(
+        SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPEN);
+    UA_NodeId typeGroupOpen = UA_NS0ID(CERTIFICATEGROUPTYPE_TRUSTLIST_OPEN);
+    ck_assert(UA_NodeId_equal(&updateCertificate, &typeUpdate) == !copyMethods);
+    ck_assert(UA_NodeId_equal(&defaultOpen, &typeDefaultOpen) == !copyMethods);
+    ck_assert(UA_NodeId_equal(&additionalOpen, &typeGroupOpen) == !copyMethods);
+
+    setAdminSessionRole(UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
+    ck_assert(canCall(&app.nodeId, &updateCertificate));
+    ck_assert(canCall(&defaultTrustList, &defaultOpen));
+    ck_assert(canCall(&additionalTrustList, &additionalOpen));
+    ck_assert(canCall(&additionalTrustList, &additionalCloseAndUpdate));
+    ck_assert(canBrowse(&defaultGroup));
+    ck_assert(canBrowse(&additionalTrustList));
+
+    UA_UInt32 publicRoles[2] = {UA_NS0ID_WELLKNOWNROLE_ANONYMOUS,
+                                UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER};
+    for(size_t i = 0; i < 2; i++) {
+        setAdminSessionRole(publicRoles[i]);
+        ck_assert(!canCall(&app.nodeId, &updateCertificate));
+        ck_assert(!canCall(&defaultTrustList, &defaultOpen));
+        ck_assert(!canCall(&additionalTrustList, &additionalOpen));
+        ck_assert(!canCall(&additionalTrustList, &additionalCloseAndUpdate));
+        /* The Object and its immediate children stay visible */
+        ck_assert(canBrowse(&app.nodeId));
+        ck_assert(canBrowse(&updateCertificate));
+        ck_assert(canBrowse(&certificateGroups));
+        ck_assert(!canBrowse(&defaultGroup));
+        ck_assert(!canBrowse(&additionalTrustList));
+    }
+
+    UA_Server_deleteSessionAttribute(server, &server->adminSession.sessionId,
+                                     UA_QUALIFIEDNAME(0, "roles"));
+    UA_NodeId_clear(&updateCertificate);
+    UA_NodeId_clear(&certificateGroups);
+    UA_NodeId_clear(&defaultGroup);
+    UA_NodeId_clear(&defaultTrustList);
+    UA_NodeId_clear(&additionalTrustList);
+    UA_NodeId_clear(&defaultOpen);
+    UA_NodeId_clear(&additionalOpen);
+    UA_NodeId_clear(&additionalCloseAndUpdate);
+} END_TEST
+#endif
+
 int
 main(void) {
     Suite *suite = suite_create("GDS Receiver lifecycle");
@@ -3888,18 +4133,23 @@ main(void) {
     tcase_add_loop_test(tc, managedApplicationTrustListUnavailable, 0, 2);
     tcase_add_test(tc, managedApplicationTrustListLimits);
     tcase_add_test(tc, managedApplicationRemoveWithOpenTrustList);
+#ifdef UA_ENABLE_RBAC
+    tcase_add_loop_test(tc, managedApplicationRolePermissions, 0, 4);
+#endif
     tcase_add_loop_test(tc, managedApplicationTrustListOpenWithMasks, 0, 8);
     tcase_add_test(tc, managedApplicationTrustListTypeMethod);
     tcase_add_loop_test(tc, managedApplicationTrustListUpdate, 0, 4);
     tcase_add_loop_test(tc, managedApplicationTrustListVerification, 0, 4);
     tcase_add_test(tc, managedApplicationApplyChangesFails);
     tcase_add_test(tc, managedApplicationTransactionOwner);
+    tcase_add_test(tc, managedApplicationTrustListReadDuringTransaction);
     tcase_add_loop_test(tc, managedApplicationAddCertificate, 0, 3);
     tcase_add_loop_test(tc, managedApplicationRemoveCertificate, 0, 4);
     tcase_add_test(tc, managedApplicationTrustListReadOnly);
     tcase_add_loop_test(tc, managedApplicationUpdateCertificate, 0, 4);
     tcase_add_loop_test(tc, managedApplicationUpdateCertificateFails, 0, 7);
     tcase_add_test(tc, managedApplicationUpdateCertificateTransaction);
+    tcase_add_loop_test(tc, trustListsReadableWithStagedCertificate, 0, 2);
     tcase_add_loop_test(tc, managedApplicationGetCertificates, 0, 8);
     tcase_add_loop_test(tc, managedApplicationGetRejectedList, 0, 3);
 #ifdef UA_ENABLE_RBAC

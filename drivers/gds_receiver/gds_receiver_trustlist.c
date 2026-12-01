@@ -130,6 +130,25 @@ UA_GDSReceiver_trustListOpenForWrite(UA_GDSReceiverContext *ctx) {
     return false;
 }
 
+UA_Boolean
+UA_GDSTrustList_inTransaction(const UA_GDSTrustList *tl) {
+    const UA_GDSTransaction *transaction = &tl->receiver->transaction;
+    if(transaction->state != UA_GDSTRANSACTIONSTATE_PENDING)
+        return false;
+    /* Opening for writing starts or continues the transaction */
+    UA_GDSTrustListHandle *h;
+    LIST_FOREACH(h, &tl->handles, entry) {
+        if(h->mode != UA_OPENFILEMODE_READ)
+            return true;
+    }
+    for(size_t i = 0; i < transaction->certGroupSize; i++) {
+        if(UA_NodeId_equal(&transaction->certGroups[i].certificateGroupId,
+                           &tl->certificateGroupId))
+            return true;
+    }
+    return false;
+}
+
 static void
 gdsTrustListRemoveHandle(UA_GDSTrustList *tl, UA_GDSTrustListHandle *h) {
     LIST_REMOVE(h, entry);
@@ -189,15 +208,21 @@ gdsTrustListOpen(UA_FileTransferFileBackend *b, const UA_String path, UA_Byte mo
     if(mode != UA_OPENFILEMODE_READ && !UA_GDSTrustList_writable(tl))
         return UA_STATUSCODE_BADNOTWRITABLE;
 
-    /* Only an Open for writing from the Session of the transaction continues
-     * it (Part 12, 7.8.2.2), unless ApplyChanges is already queued. The
-     * TrustList must belong to the Object of the transaction. */
+    /* A TrustList that is part of the transaction cannot be read. The other
+     * TrustLists stay readable (Part 12, 7.8.2.2). Only an Open for writing
+     * from the Session of the transaction continues it, unless ApplyChanges
+     * is already queued. The TrustList must belong to the Object of the
+     * transaction. */
     UA_GDSTransaction *transaction = &ctx->transaction;
-    if(transaction->state == UA_GDSTRANSACTIONSTATE_PENDING &&
-       (mode != GDS_TRUSTLIST_WRITEMODE || transaction->applyChangesQueued ||
-        !UA_NodeId_equal(&transaction->sessionId, sessionId) ||
-        transaction->application != tl->application))
+    if(mode == UA_OPENFILEMODE_READ) {
+        if(UA_GDSTrustList_inTransaction(tl))
+            return UA_STATUSCODE_BADTRANSACTIONPENDING;
+    } else if(transaction->state == UA_GDSTRANSACTIONSTATE_PENDING &&
+              (transaction->applyChangesQueued ||
+               !UA_NodeId_equal(&transaction->sessionId, sessionId) ||
+               transaction->application != tl->application)) {
         return UA_STATUSCODE_BADTRANSACTIONPENDING;
+    }
 
     UA_GDSTrustListHandle *h = (UA_GDSTrustListHandle*)
         UA_calloc(1, sizeof(UA_GDSTrustListHandle));
@@ -522,12 +547,14 @@ UA_GDSReceiver_stopTrustLists(UA_GDSReceiverContext *ctx) {
  **************************************/
 
 /* OpenWithMasks opens the TrustList for reading with a snapshot of the lists
- * in the masks (Part 12, 7.8.2.3) */
+ * in the masks (Part 12, 7.8.2.3). A TrustList that is part of the
+ * transaction is refused before the file locking, which would refuse a
+ * TrustList open for writing with Bad_NotReadable. */
 UA_StatusCode
 UA_GDSReceiver_openTrustListWithMask(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
                                     const UA_NodeId *sessionId, void *sessionContext,
                                     UA_UInt32 mask, UA_Variant *output) {
-    if(ctx->transaction.state == UA_GDSTRANSACTIONSTATE_PENDING)
+    if(UA_GDSTrustList_inTransaction(tl))
         return UA_STATUSCODE_BADTRANSACTIONPENDING;
     if(!tl->driver)
         return UA_STATUSCODE_BADINVALIDSTATE;
