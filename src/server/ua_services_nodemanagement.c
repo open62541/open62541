@@ -305,11 +305,9 @@ checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *
         return UA_STATUSCODE_GOOD;
     }
 
-    /* Part 3 (5.7.1): A Method shall always be the TargetNode of at least one
-     * HasComponent Reference. The SourceNode of these HasComponent References
-     * shall be an Object or an ObjectType. In one-shot AddNodes the parent
-     * reference is the only one supplied. A staged importer can add other
-     * references between begin and finish. */
+    /* Part 3 (5.7.1) requires a HasComponent owner. The AddNodes service
+     * receives only the parent reference. Local model builders can add
+     * the actual owner separately. */
     if(validateMethodParent && head->nodeClass == UA_NODECLASS_METHOD) {
         const UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
         if((parentNodeClass != UA_NODECLASS_OBJECT &&
@@ -2051,13 +2049,16 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
 
 static void
 Operation_addNode_inner(UA_Server *server, UA_Session *session, void *nodeContext,
-                        const UA_AddNodesItem *item, UA_AddNodesResult *result) {
+                        const UA_AddNodesItem *item, UA_AddNodesResult *result,
+                        UA_Boolean validateMethodParent) {
+    beginModelChange(server);
     result->statusCode =
         Operation_addNode_begin(server, session, nodeContext,
                                 item, &item->parentNodeId.nodeId,
-                                &item->referenceTypeId, true, &result->addedNodeId);
+                                &item->referenceTypeId, validateMethodParent,
+                                &result->addedNodeId);
     if(result->statusCode != UA_STATUSCODE_GOOD)
-        return;
+        goto done;
 
     /* AddNodes_finish */
     result->statusCode = addNode_finish(server, session, &result->addedNodeId);
@@ -2069,19 +2070,20 @@ Operation_addNode_inner(UA_Server *server, UA_Session *session, void *nodeContex
         recordModelChangeEvent(server, &result->addedNodeId,
                           UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
     }
+
+ done:
+    endModelChange(server);
 }
 
 static void
 Operation_addNode(UA_Server *server, UA_Session *session,
-                  const void *context /* void *nodeContext */,
+                  const void *context,
                   const void *request /* UA_AddNodesItem */,
                   void *response /* UA_AddNodesResult */) {
-    void *nodeContext = (void*)(uintptr_t)context;
+    (void)context;
     const UA_AddNodesItem *item = (const UA_AddNodesItem*)request;
     UA_AddNodesResult *result = (UA_AddNodesResult*)response;
-    beginModelChange(server);
-    Operation_addNode_inner(server, session, nodeContext, item, result);
-    endModelChange(server);
+    Operation_addNode_inner(server, session, NULL, item, result, true);
 }
 
 UA_Boolean
@@ -2133,10 +2135,10 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass, const UA_NodeId request
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         (void*)(uintptr_t)attr, attributeType);
 
-    /* Call the normal addnodes service */
     UA_AddNodesResult result;
     UA_AddNodesResult_init(&result);
-    Operation_addNode(server, &server->adminSession, nodeContext, &item, &result);
+    Operation_addNode_inner(server, &server->adminSession, nodeContext, &item,
+                            &result, false);
     if(outNewNodeId)
         *outNewNodeId = result.addedNodeId;
     else
@@ -3524,7 +3526,7 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
     }
     UA_StatusCode retval = Operation_addNode_begin(server, &server->adminSession,
                                                    nodeContext, &item, &parentNodeId,
-                                                   &referenceTypeId, true, outNewNodeId);
+                                                   &referenceTypeId, false, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
