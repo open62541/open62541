@@ -1615,6 +1615,123 @@ registerRefType(char *forwName, char *invName) {
     return outNodeId;
 }
 
+static void
+assertExpandedAdd(UA_Session *session, UA_AddNodesItem *item,
+                  UA_StatusCode expected, const UA_NodeId *id) {
+    UA_AddNodesRequest request;
+    UA_AddNodesRequest_init(&request);
+    request.nodesToAdd = item;
+    request.nodesToAddSize = 1;
+    UA_AddNodesResponse response;
+    UA_AddNodesResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_AddNodes(server, session, &request, &response);
+    unlockServer(server);
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, expected);
+    if(id)
+        ck_assert(UA_NodeId_equal(&response.results[0].addedNodeId, id));
+    else
+        ck_assert(UA_NodeId_isNull(&response.results[0].addedNodeId));
+    UA_AddNodesResponse_clear(&response);
+}
+
+static void
+expandedAddItem(UA_AddNodesItem *item, UA_ObjectAttributes *attributes) {
+    UA_AddNodesItem_init(item);
+    item->nodeClass = UA_NODECLASS_OBJECT;
+    item->referenceTypeId = UA_NS0ID(ORGANIZES);
+    item->browseName = UA_QUALIFIEDNAME(1, "Object");
+    item->parentNodeId.nodeId = UA_NS0ID(OBJECTSFOLDER);
+    item->typeDefinition.nodeId = UA_NS0ID(BASEOBJECTTYPE);
+    item->requestedNewNodeId.nodeId = UA_NODEID_NUMERIC(0, 60100);
+    UA_ExtensionObject_setValueNoDelete(&item->nodeAttributes, attributes,
+                                        &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES]);
+}
+
+START_TEST(AddNodesExpandedNodeIdNamespaces) {
+    UA_UInt16 ns = UA_Server_addNamespace(server, "urn:open62541:test:expanded-id");
+    ck_assert_uint_gt(ns, 1);
+    UA_AddNodesItem item;
+    UA_ObjectAttributes attributes = UA_ObjectAttributes_default;
+    expandedAddItem(&item, &attributes);
+    UA_Session *session = &server->adminSession;
+
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:unregistered");
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNODEIDREJECTED, NULL);
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:open62541:test:expanded-id");
+    item.requestedNewNodeId.serverIndex = 1;
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNODEIDREJECTED, NULL);
+    item.requestedNewNodeId.serverIndex = 0;
+    item.parentNodeId.serverIndex = 1;
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNOTIMPLEMENTED, NULL);
+    item.parentNodeId.serverIndex = 0;
+    item.typeDefinition.serverIndex = 1;
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNOTIMPLEMENTED, NULL);
+    item.typeDefinition.serverIndex = 0;
+    item.parentNodeId.namespaceUri = UA_STRING("http://opcfoundation.org/UA/");
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADPARENTNODEIDINVALID, NULL);
+    item.parentNodeId.namespaceUri = UA_STRING_NULL;
+    item.typeDefinition.namespaceUri = UA_STRING("http://opcfoundation.org/UA/");
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADTYPEDEFINITIONINVALID, NULL);
+    item.typeDefinition.namespaceUri = UA_STRING_NULL;
+    UA_NodeId expected = UA_NODEID_NUMERIC(ns, 60100);
+    assertExpandedAdd(session, &item, UA_STATUSCODE_GOOD, &expected);
+} END_TEST
+
+typedef struct {
+    UA_UInt16 allowedNamespace;
+    UA_UInt16 observedNamespace;
+    size_t calls;
+} ExpandedAddAccess;
+
+static UA_Boolean
+allowAddExpandedNamespace(UA_Server *s, UA_AccessControl *ac,
+                          const UA_NodeId *sessionId, void *sessionContext,
+                          const UA_AddNodesItem *item) {
+    ExpandedAddAccess *access = (ExpandedAddAccess*)sessionContext;
+    access->calls++;
+    access->observedNamespace = item->requestedNewNodeId.nodeId.namespaceIndex;
+    return access->observedNamespace == access->allowedNamespace &&
+        item->requestedNewNodeId.namespaceUri.length == 0;
+}
+
+START_TEST(AddNodesExpandedNodeIdAccessControl) {
+    UA_UInt16 allowed = UA_Server_addNamespace(server, "urn:open62541:test:allowed");
+    UA_UInt16 denied = UA_Server_addNamespace(server, "urn:open62541:test:denied");
+    ck_assert_uint_gt(allowed, 1);
+    ck_assert_uint_gt(denied, allowed);
+    ExpandedAddAccess access = {allowed, 0, 0};
+    UA_Session session;
+    UA_Session_init(&session);
+    session.context = &access;
+    UA_Server_getConfig(server)->accessControl.allowAddNode = allowAddExpandedNamespace;
+
+    UA_AddNodesItem item;
+    UA_ObjectAttributes attributes = UA_ObjectAttributes_default;
+    expandedAddItem(&item, &attributes);
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:open62541:test:allowed");
+    UA_NodeId allowedId = UA_NODEID_NUMERIC(allowed, 60100);
+    assertExpandedAdd(&session, &item, UA_STATUSCODE_GOOD, &allowedId);
+    ck_assert_uint_eq(access.calls, 1);
+    ck_assert_uint_eq(access.observedNamespace, allowed);
+    ck_assert_uint_eq(item.requestedNewNodeId.nodeId.namespaceIndex, 0);
+    ck_assert_uint_gt(item.requestedNewNodeId.namespaceUri.length, 0);
+
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:open62541:test:denied");
+    assertExpandedAdd(&session, &item, UA_STATUSCODE_BADUSERACCESSDENIED, NULL);
+    ck_assert_uint_eq(access.calls, 2);
+    ck_assert_uint_eq(access.observedNamespace, denied);
+    UA_NodeClass nodeClass;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, allowedId, &nodeClass),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nodeClass, UA_NODECLASS_OBJECT);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NODEID_NUMERIC(denied, 60100),
+                                            &nodeClass), UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
 static UA_NodeId
 addObjInstance(const UA_NodeId parentNodeId, char *dispName) {
     UA_NodeId outNodeId;
@@ -1629,6 +1746,209 @@ addObjInstance(const UA_NodeId parentNodeId, char *dispName) {
     ck_assert(st == UA_STATUSCODE_GOOD);
     return outNodeId;
 }
+
+/* Add a Method below parentNodeId via referenceTypeId and return the status
+ * code of the single AddNodes item. */
+static UA_StatusCode
+addMethodWithParent(const UA_NodeId parentNodeId,
+                    const UA_NodeId referenceTypeId, UA_UInt32 identifier) {
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "methodWithParent");
+    attr.executable = true;
+    attr.userExecutable = true;
+
+    UA_AddNodesItem item;
+    UA_AddNodesItem_init(&item);
+    item.parentNodeId.nodeId = parentNodeId;
+    item.referenceTypeId = referenceTypeId;
+    item.requestedNewNodeId.nodeId = UA_NODEID_NUMERIC(1, identifier);
+    item.browseName = UA_QUALIFIEDNAME(1, "methodWithParent");
+    item.nodeClass = UA_NODECLASS_METHOD;
+    item.nodeAttributes.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+    item.nodeAttributes.content.decoded.type =
+        &UA_TYPES[UA_TYPES_METHODATTRIBUTES];
+    item.nodeAttributes.content.decoded.data = &attr;
+
+    UA_AddNodesRequest request;
+    UA_AddNodesRequest_init(&request);
+    request.nodesToAdd = &item;
+    request.nodesToAddSize = 1;
+
+    UA_AddNodesResponse response;
+    UA_AddNodesResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
+                                     &request, &response);
+    unlockServer(server);
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    UA_StatusCode res = response.results[0].statusCode;
+    UA_AddNodesResponse_clear(&response);
+    return res;
+}
+
+START_TEST(Service_AddNodes_rejectsInvalidMethodParent) {
+    /* Part 3 (5.7.1): A Method shall always be the TargetNode of at least one
+     * HasComponent Reference. The SourceNode of these HasComponent References
+     * shall be an Object or an ObjectType. checkParentReference only required
+     * the parent reference to be hierarchical, so a Method under ObjectsFolder
+     * via Organizes / HasProperty, or under a Variable via HasComponent, was
+     * accepted even though no HasComponent-Object(ObjectType) relation exists. */
+    UA_NodeId objectsNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+
+    /* Rejected: Organizes is hierarchical but not a HasComponent subtype. */
+    UA_StatusCode st = addMethodWithParent(
+        objectsNodeId, UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), 81001);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+
+    /* Rejected: HasProperty is a HasComponent sibling, not a subtype. */
+    st = addMethodWithParent(objectsNodeId,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), 81002);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+
+    /* Rejected: HasComponent from a Variable (SourceNode must be Object or
+     * ObjectType). */
+    UA_VariableAttributes vAttr = UA_VariableAttributes_default;
+    vAttr.displayName = UA_LOCALIZEDTEXT("en-US", "methodParentVar");
+    vAttr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    vAttr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Int32 value = 1;
+    UA_Variant_setScalar(&vAttr.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId varId;
+    UA_NodeId_init(&varId);
+    st = UA_Server_addVariableNode(server, UA_NODEID_NUMERIC(1, 81003),
+                                   objectsNodeId,
+                                   UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                   UA_QUALIFIEDNAME(1, "methodParentVar"),
+                                   UA_NODEID_NUMERIC(0,
+                                       UA_NS0ID_BASEDATAVARIABLETYPE),
+                                   vAttr, NULL, &varId);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = addMethodWithParent(varId,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), 81004);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    UA_NodeId_clear(&varId);
+
+    /* None of the rejected Methods may exist. */
+    UA_UInt32 rejectedIds[] = {81001, 81002, 81004};
+    for(size_t i = 0; i < 3; i++) {
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        UA_StatusCode readSt = UA_Server_readNodeClass(
+            server, UA_NODEID_NUMERIC(1, rejectedIds[i]), &nc);
+        ck_assert_uint_eq(readSt, UA_STATUSCODE_BADNODEIDUNKNOWN);
+    }
+
+    /* Controls: HasComponent and its subtype HasOrderedComponent below an
+     * Object are accepted. */
+    UA_NodeId okObject = addObjInstance(objectsNodeId, "methodParentObject");
+    st = addMethodWithParent(okObject,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), 81005);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = addMethodWithParent(okObject,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASORDEREDCOMPONENT),
+                             81006);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+
+    /* HasComponent below an ObjectType is accepted as well. */
+    UA_ObjectTypeAttributes otAttr = UA_ObjectTypeAttributes_default;
+    otAttr.displayName = UA_LOCALIZEDTEXT("en-US", "methodParentType");
+    UA_NodeId otId;
+    UA_NodeId_init(&otId);
+    st = UA_Server_addObjectTypeNode(server, UA_NODEID_NUMERIC(1, 81007),
+                                     UA_NODEID_NUMERIC(0,
+                                         UA_NS0ID_BASEOBJECTTYPE),
+                                     UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
+                                     UA_QUALIFIEDNAME(1, "methodParentType"),
+                                     otAttr, NULL, &otId);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = addMethodWithParent(otId,
+                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), 81008);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&otId);
+
+    /* The accepted Methods exist. */
+    UA_UInt32 acceptedIds[] = {81005, 81006, 81008};
+    for(size_t i = 0; i < 3; i++) {
+        UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+        UA_StatusCode readSt = UA_Server_readNodeClass(
+            server, UA_NODEID_NUMERIC(1, acceptedIds[i]), &nc);
+        ck_assert_uint_eq(readSt, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nc, UA_NODECLASS_METHOD);
+    }
+} END_TEST
+
+START_TEST(AddUnattachedMethodRespectsConfiguration) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->allowUnattachedMethods = UA_RULEHANDLING_ABORT;
+    ck_assert_uint_eq(addMethodWithParent(UA_NODEID_NULL, UA_NODEID_NULL, 81009),
+                      UA_STATUSCODE_BADPARENTNODEIDINVALID);
+
+    config->allowUnattachedMethods = UA_RULEHANDLING_ACCEPT;
+    ck_assert_uint_eq(addMethodWithParent(UA_NODEID_NULL, UA_NODEID_NULL, 81009),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+#ifdef UA_ENABLE_METHODCALLS
+static UA_StatusCode
+testOrganizedMethodCallback(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                            const UA_NodeId *methodId, void *methodContext,
+                            const UA_NodeId *objectId, void *objectContext,
+                            size_t inputSize, const UA_Variant *input,
+                            size_t outputSize, UA_Variant *output) {
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(AddLocalMethodWithOrganizingParent) {
+    UA_NodeId folderId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId ownerId = addObjInstance(folderId, "localMethodOwner");
+    UA_ExpandedNodeId methodId = UA_EXPANDEDNODEID_NUMERIC(1, 81011);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.executable = true;
+    attr.userExecutable = true;
+    UA_StatusCode res = UA_Server_addMethodNode(
+        server, methodId.nodeId, folderId, UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "localMethod"), attr, testOrganizedMethodCallback,
+        0, NULL, 0, NULL, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = folderId;
+    req.methodId = methodId.nodeId;
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADMETHODINVALID);
+    UA_CallMethodResult_clear(&result);
+
+    res = UA_Server_addReference(server, ownerId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                 methodId, true);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    req.objectId = ownerId;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&ownerId);
+} END_TEST
+
+START_TEST(AddMethodStagedWithOrganizingParent) {
+    UA_NodeId folderId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId objectId = addObjInstance(folderId, "methodOwner");
+    UA_ExpandedNodeId methodId = UA_EXPANDEDNODEID_NUMERIC(1, 81010);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+
+    UA_StatusCode res = UA_Server_addNode_begin(
+        server, UA_NODECLASS_METHOD, methodId.nodeId, folderId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "stagedMethod"),
+        UA_NODEID_NULL, &attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES], NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_addReference(server, objectId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                 methodId, true);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_addMethodNode_finish(server, methodId.nodeId, NULL, 0, NULL, 0, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&objectId);
+} END_TEST
+#endif
 
 START_TEST(AddDoubleReference) {
     // create two different reference types
@@ -1694,6 +2014,48 @@ START_TEST(AddVariableNode_WrongDataType) {
                                   UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                                   attr, NULL, NULL);
     ck_assert_int_ne(retval, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(AddVariableNode_BrowseNameNamespaceInvalid) {
+    /* QualifiedName.namespaceIndex must be inside the namespace table. Only
+     * requestedNewNodeId.namespaceIndex was checked, so a BrowseName in a
+     * non-existent namespace was stored and later returned by Browse. */
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "BadBrowseNameNs");
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+
+    UA_UInt16 badNs = (UA_UInt16)(server->namespacesSize + 1);
+    UA_NodeId out;
+    UA_NodeId_init(&out);
+    UA_StatusCode retval =
+        UA_Server_addVariableNode(server, UA_NODEID_STRING(1, "bn.ns.invalid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                  UA_QUALIFIEDNAME(badNs, "bn.ns.invalid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                  attr, NULL, &out);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADBROWSENAMEINVALID);
+
+    /* No node was created. */
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server,
+                          UA_NODEID_STRING(1, "bn.ns.invalid"), &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+
+    /* The BrowseName namespace is independent of the NodeId namespace. */
+    UA_UInt16 ns = UA_Server_addNamespace(server, "urn:bn:test");
+    ck_assert_uint_gt(ns, 1);
+    retval = UA_Server_addVariableNode(server, UA_NODEID_STRING(1, "bn.ns.valid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                  UA_QUALIFIEDNAME(ns, "bn.ns.valid"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                  attr, NULL, &out);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_QualifiedName expected = UA_QUALIFIEDNAME(ns, "bn.ns.valid");
+    ck_assert(nodeHasBrowseName(server, &out, &expected));
+    UA_NodeId_clear(&out);
 } END_TEST
 
 START_TEST(AddVariableTypeNode) {
@@ -2866,6 +3228,85 @@ START_TEST(Service_AddNodes_maxNodesPerNodeManagement_atLimit) {
     UA_AddNodesResponse_clear(&response);
 } END_TEST
 
+START_TEST(Service_AddNodes_invalidNodeClass) {
+    /* AddNodesItem.nodeClass must be one of the defined NodeClasses. The
+     * nodestore allocation returned NULL for unknown classes, which surfaced
+     * as BadOutOfMemory instead of BadNodeClassInvalid. */
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "invalid node class");
+
+    UA_NodeClass badClasses[] = {
+        UA_NODECLASS_UNSPECIFIED, (UA_NodeClass)99, (UA_NodeClass)-1
+    };
+    for(size_t i = 0; i < 3; i++) {
+        UA_AddNodesItem item;
+        UA_AddNodesItem_init(&item);
+        item.parentNodeId.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+        item.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
+        item.requestedNewNodeId.nodeId = UA_NODEID_STRING(1, "invalid.nodeclass");
+        item.browseName = UA_QUALIFIEDNAME(1, "invalid.nodeclass");
+        item.nodeClass = badClasses[i];
+        item.typeDefinition.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE);
+        item.nodeAttributes.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+        item.nodeAttributes.content.decoded.type = &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES];
+        item.nodeAttributes.content.decoded.data = &attr;
+
+        UA_AddNodesRequest request;
+        UA_AddNodesRequest_init(&request);
+        request.nodesToAdd = &item;
+        request.nodesToAddSize = 1;
+
+        UA_AddNodesResponse response;
+        UA_AddNodesResponse_init(&response);
+        lockServer(server);
+        UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
+                                         &request, &response);
+        unlockServer(server);
+        ck_assert(ok);
+        ck_assert_uint_eq(response.responseHeader.serviceResult,
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(response.resultsSize, 1);
+        ck_assert_uint_eq(response.results[0].statusCode,
+                          UA_STATUSCODE_BADNODECLASSINVALID);
+
+        UA_NodeClass nc;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server,
+                              UA_NODEID_STRING(1, "invalid.nodeclass"), &nc),
+                          UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_AddNodesResponse_clear(&response);
+    }
+
+    /* Control: a valid NodeClass is accepted. */
+    UA_AddNodesItem item;
+    UA_AddNodesItem_init(&item);
+    item.parentNodeId.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    item.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
+    item.requestedNewNodeId.nodeId = UA_NODEID_STRING(1, "valid.nodeclass");
+    item.browseName = UA_QUALIFIEDNAME(1, "valid.nodeclass");
+    item.nodeClass = UA_NODECLASS_OBJECT;
+    item.typeDefinition.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE);
+    item.nodeAttributes.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+    item.nodeAttributes.content.decoded.type = &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES];
+    item.nodeAttributes.content.decoded.data = &attr;
+
+    UA_AddNodesRequest request;
+    UA_AddNodesRequest_init(&request);
+    request.nodesToAdd = &item;
+    request.nodesToAddSize = 1;
+    UA_AddNodesResponse response;
+    UA_AddNodesResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
+                                     &request, &response);
+    unlockServer(server);
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_AddNodesResponse_clear(&response);
+} END_TEST
+
 START_TEST(Service_DeleteNodes_maxNodesPerNodeManagement_exceeded) {
     /* src/server/ua_services_nodemanagement.c:2211-2214: the same
      * guard for DeleteNodesRequest. */
@@ -3106,6 +3547,8 @@ int main(void) {
     TCase *tc_addnodes = tcase_create("addnodes");
     tcase_add_checked_fixture(tc_addnodes, setup, teardown);
     tcase_add_test(tc_addnodes, AddVariableNode);
+    tcase_add_test(tc_addnodes, AddNodesExpandedNodeIdNamespaces);
+    tcase_add_test(tc_addnodes, AddNodesExpandedNodeIdAccessControl);
     tcase_add_test(tc_addnodes, EarlyConstructorReplacesVariableWithObject);
     tcase_add_test(tc_addnodes, ValueRankConstraintAcceptsEquality);
     tcase_add_test(tc_addnodes, AddVariableNode_ValueRankZero);
@@ -3121,6 +3564,12 @@ int main(void) {
     tcase_add_test(tc_addnodes, AddVariableNodeAdjustsEnumArrayWireType);
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     tcase_add_test(tc_addnodes, Ns0EnumValueHasEnumType);
+#endif
+    tcase_add_test(tc_addnodes, Service_AddNodes_rejectsInvalidMethodParent);
+    tcase_add_test(tc_addnodes, AddUnattachedMethodRespectsConfiguration);
+#ifdef UA_ENABLE_METHODCALLS
+    tcase_add_test(tc_addnodes, AddLocalMethodWithOrganizingParent);
+    tcase_add_test(tc_addnodes, AddMethodStagedWithOrganizingParent);
 #endif
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
     tcase_add_test(tc_addnodes, AddComplexTypeWithInheritance);
@@ -3143,6 +3592,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, ObjectWithDynamicVariableChild);
     tcase_add_test(tc_addnodes, Service_AddNodes_maxNodesPerNodeManagement_exceeded);
     tcase_add_test(tc_addnodes, Service_AddNodes_maxNodesPerNodeManagement_atLimit);
+    tcase_add_test(tc_addnodes, Service_AddNodes_invalidNodeClass);
     suite_add_tcase(s, tc_addnodes);
 
     TCase *tc_deletenodes = tcase_create("deletenodes");
@@ -3188,6 +3638,7 @@ int main(void) {
     tcase_add_checked_fixture(tc_ext, setup, teardown);
     tcase_add_test(tc_ext, AddObjectNode_InvalidParent);
     tcase_add_test(tc_ext, AddVariableNode_WrongDataType);
+    tcase_add_test(tc_ext, AddVariableNode_BrowseNameNamespaceInvalid);
     tcase_add_test(tc_ext, AddVariableTypeNode);
     tcase_add_test(tc_ext, AddDataTypeNode);
     tcase_add_test(tc_ext, AddReferenceTypeNode);
