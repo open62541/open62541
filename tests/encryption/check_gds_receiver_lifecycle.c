@@ -1610,6 +1610,872 @@ START_TEST(managedApplicationCreateSigningRequestGroups) {
     clearCsrCallback();
 } END_TEST
 
+/* One entry for each list of the TrustList of the getTrustList callback */
+static UA_ByteString testTrustListEntries[4] = {
+    UA_STRING_STATIC("trusted-certificate"), UA_STRING_STATIC("trusted-crl"),
+    UA_STRING_STATIC("issuer-certificate"), UA_STRING_STATIC("issuer-crl")
+};
+
+/* The arguments of the last getTrustList callback */
+static struct {
+    size_t calls;
+    UA_StatusCode result; /* Returned by the callback */
+    const UA_TrustListDataType *trustList; /* Returned if set */
+    UA_NodeId applicationId;
+    UA_QualifiedName certificateGroup;
+    UA_UInt32 specifiedLists;
+} trustListCallback;
+
+static void
+clearTrustListCallback(void) {
+    UA_NodeId_clear(&trustListCallback.applicationId);
+    UA_QualifiedName_clear(&trustListCallback.certificateGroup);
+    memset(&trustListCallback, 0, sizeof(trustListCallback));
+}
+
+static void
+getTestTrustListLists(UA_TrustListDataType *trustList,
+                      UA_ByteString **lists[4], size_t *sizes[4]) {
+    lists[0] = &trustList->trustedCertificates;
+    sizes[0] = &trustList->trustedCertificatesSize;
+    lists[1] = &trustList->trustedCrls;
+    sizes[1] = &trustList->trustedCrlsSize;
+    lists[2] = &trustList->issuerCertificates;
+    sizes[2] = &trustList->issuerCertificatesSize;
+    lists[3] = &trustList->issuerCrls;
+    sizes[3] = &trustList->issuerCrlsSize;
+}
+
+/* Returns all lists, also the ones that were not requested */
+static UA_StatusCode
+getTrustListCallback(UA_Server *s, const UA_NodeId *applicationId,
+                     void *applicationContext,
+                     const UA_QualifiedName *certificateGroup,
+                     UA_TrustListDataType *trustList) {
+    trustListCallback.calls++;
+    UA_NodeId_clear(&trustListCallback.applicationId);
+    UA_QualifiedName_clear(&trustListCallback.certificateGroup);
+    ck_assert_uint_eq(UA_NodeId_copy(applicationId,
+                                     &trustListCallback.applicationId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_QualifiedName_copy(certificateGroup,
+                                            &trustListCallback.certificateGroup),
+                      UA_STATUSCODE_GOOD);
+    trustListCallback.specifiedLists = trustList->specifiedLists;
+    if(trustListCallback.result != UA_STATUSCODE_GOOD)
+        return trustListCallback.result;
+    if(trustListCallback.trustList)
+        return UA_TrustListDataType_copy(trustListCallback.trustList,
+                                         trustList);
+    UA_ByteString **lists[4];
+    size_t *sizes[4];
+    getTestTrustListLists(trustList, lists, sizes);
+    for(size_t i = 0; i < 4; i++) {
+        ck_assert_uint_eq(UA_Array_copy(&testTrustListEntries[i], 1,
+                                        (void**)lists[i],
+                                        &UA_TYPES[UA_TYPES_BYTESTRING]),
+                          UA_STATUSCODE_GOOD);
+        *sizes[i] = 1;
+    }
+    trustList->specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The TrustList Object of a CertificateGroup of a managed application */
+static UA_NodeId
+findManagedTrustList(const UA_NodeId *applicationId,
+                     const UA_QualifiedName *groupName) {
+    UA_QualifiedName path[3] = {
+        UA_QUALIFIEDNAME(0, "CertificateGroups"), *groupName,
+        UA_QUALIFIEDNAME(0, "TrustList")
+    };
+    return findChildNodeId(applicationId, 3, path);
+}
+
+/* Call a Method of the Object that the Object references by the
+ * BrowseName */
+static UA_StatusCode
+callObjectMethod(const UA_NodeId *objectId, char *method, size_t inputSize,
+                 UA_Variant *input, UA_Variant *output) {
+    UA_QualifiedName methodName = UA_QUALIFIEDNAME(0, method);
+    UA_NodeId methodId = findChildNodeId(objectId, 1, &methodName);
+    UA_CallMethodRequest request;
+    UA_CallMethodRequest_init(&request);
+    request.objectId = *objectId;
+    request.methodId = methodId;
+    request.inputArgumentsSize = inputSize;
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    UA_StatusCode res = result.statusCode;
+    if(res == UA_STATUSCODE_GOOD && output) {
+        ck_assert_uint_eq(result.outputArgumentsSize, 1);
+        res = UA_Variant_copy(&result.outputArguments[0], output);
+    }
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&methodId);
+    return res;
+}
+
+static UA_StatusCode
+openFile(const UA_NodeId *fileId, UA_Byte mode, UA_UInt32 *handle) {
+    UA_Variant input, output;
+    UA_Variant_setScalar(&input, &mode, &UA_TYPES[UA_TYPES_BYTE]);
+    UA_Variant_init(&output);
+    UA_StatusCode res = callObjectMethod(fileId, "Open", 1, &input, &output);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    ck_assert(UA_Variant_hasScalarType(&output, &UA_TYPES[UA_TYPES_UINT32]));
+    *handle = *(UA_UInt32*)output.data;
+    UA_Variant_clear(&output);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Read the open TrustList and close it */
+static UA_StatusCode
+readOpenTrustListFile(const UA_NodeId *fileId, UA_UInt32 handle,
+                      UA_TrustListDataType *trustList) {
+    UA_Int32 length = 65536;
+    UA_Variant input[2], output;
+    UA_Variant_setScalar(&input[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&input[1], &length, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Variant_init(&output);
+    UA_StatusCode res = callObjectMethod(fileId, "Read", 2, input, &output);
+    if(res == UA_STATUSCODE_GOOD) {
+        ck_assert(UA_Variant_hasScalarType(&output,
+                                           &UA_TYPES[UA_TYPES_BYTESTRING]));
+        res = UA_decodeBinary((UA_ByteString*)output.data, trustList,
+                              &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], NULL);
+    }
+    UA_Variant_clear(&output);
+    ck_assert_uint_eq(callObjectMethod(fileId, "Close", 1, input, NULL),
+                      UA_STATUSCODE_GOOD);
+    return res;
+}
+
+/* Open, read and close the TrustList */
+static UA_StatusCode
+readTrustListFile(const UA_NodeId *fileId, UA_TrustListDataType *trustList) {
+    UA_UInt32 handle = 0;
+    UA_StatusCode res = openFile(fileId, UA_OPENFILEMODE_READ, &handle);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return readOpenTrustListFile(fileId, handle, trustList);
+}
+
+static UA_StatusCode
+openTrustListWithMasks(const UA_NodeId *fileId, UA_UInt32 masks,
+                       UA_UInt32 *handle) {
+    UA_Variant input, output;
+    UA_Variant_setScalar(&input, &masks, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_init(&output);
+    UA_StatusCode res =
+        callObjectMethod(fileId, "OpenWithMasks", 1, &input, &output);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    ck_assert(UA_Variant_hasScalarType(&output, &UA_TYPES[UA_TYPES_UINT32]));
+    *handle = *(UA_UInt32*)output.data;
+    UA_Variant_clear(&output);
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+assertTestTrustList(const UA_TrustListDataType *trustList) {
+    ck_assert_uint_eq(trustList->specifiedLists, UA_TRUSTLISTMASKS_ALL);
+    UA_ByteString **lists[4];
+    size_t *sizes[4];
+    getTestTrustListLists((UA_TrustListDataType*)(uintptr_t)trustList,
+                          lists, sizes);
+    for(size_t i = 0; i < 4; i++) {
+        ck_assert_uint_eq(*sizes[i], 1);
+        ck_assert(UA_ByteString_equal(&(*lists[i])[0],
+                                      &testTrustListEntries[i]));
+    }
+}
+
+/* The name of the CertificateGroup at the index: the
+ * DefaultApplicationGroup, then the testGroups */
+static UA_QualifiedName
+testGroupName(size_t index) {
+    if(index == 0)
+        return UA_QUALIFIEDNAME(0, "DefaultApplicationGroup");
+    return testGroups[index - 1].browseName;
+}
+
+/* A Client reads the TrustList of each CertificateGroup from the getTrustList
+ * callback. The TrustLists are read-only. */
+START_TEST(managedApplicationTrustListRead) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    app.getTrustList = getTrustListCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName((size_t)_i);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_TrustListDataType trustList;
+    UA_TrustListDataType_init(&trustList);
+    ck_assert_uint_eq(readTrustListFile(&fileId, &trustList),
+                      UA_STATUSCODE_GOOD);
+    assertTestTrustList(&trustList);
+    UA_TrustListDataType_clear(&trustList);
+    ck_assert_uint_eq(trustListCallback.calls, 1);
+    ck_assert(UA_NodeId_equal(&trustListCallback.applicationId, &app.nodeId));
+    ck_assert(UA_QualifiedName_equal(&trustListCallback.certificateGroup,
+                                     &groupName));
+    ck_assert_uint_eq(trustListCallback.specifiedLists, UA_TRUSTLISTMASKS_ALL);
+
+    /* Read-only */
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(&fileId, "Writable", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_BOOLEAN]));
+    ck_assert(!*(UA_Boolean*)v.data);
+    UA_Variant_clear(&v);
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openFile(&fileId, UA_OPENFILEMODE_WRITE |
+                               UA_OPENFILEMODE_ERASEEXISTING, &handle),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+
+    /* The Properties of the TrustList */
+    ck_assert_uint_eq(readPropertyValue(&fileId, "LastUpdateTime", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UTCTIME]));
+    ck_assert_int_ne(*(UA_UtcTime*)v.data, 0);
+    UA_Variant_clear(&v);
+    ck_assert_uint_eq(readPropertyValue(&fileId, "ActivityTimeout", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DURATION]));
+    ck_assert(*(UA_Double*)v.data == 60000.0);
+    UA_Variant_clear(&v);
+
+    /* The restarted receiver serves the TrustList again */
+    if(_i == 0) {
+        ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+        serverStarted = false;
+        startup();
+        UA_NodeId_clear(&fileId);
+        fileId = findManagedTrustList(&app.nodeId, &groupName);
+        ck_assert_uint_eq(readTrustListFile(&fileId, &trustList),
+                          UA_STATUSCODE_GOOD);
+        assertTestTrustList(&trustList);
+        UA_TrustListDataType_clear(&trustList);
+    }
+
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+} END_TEST
+
+/* Without the getTrustList callback, or if it fails, Open fails */
+START_TEST(managedApplicationTrustListUnavailable) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    UA_StatusCode expected = UA_STATUSCODE_BADNOTSUPPORTED;
+    if(_i == 1) {
+        app.getTrustList = getTrustListCallback;
+        trustListCallback.result = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+        expected = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+    }
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName(0);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openFile(&fileId, UA_OPENFILEMODE_READ, &handle),
+                      expected);
+    ck_assert_uint_eq(trustListCallback.calls, (_i == 1) ? 1 : 0);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+} END_TEST
+
+/* The MaxTrustListSize of the application and the ActivityTimeout of the
+ * receiver apply to the TrustLists of the application */
+START_TEST(managedApplicationTrustListLimits) {
+    UA_Double activityTimeout = 5000.0;
+    ck_assert_uint_eq(UA_KeyValueMap_setScalar(
+                          &receiver->drv.params,
+                          UA_QUALIFIEDNAME(0, "activity-timeout"),
+                          &activityTimeout, &UA_TYPES[UA_TYPES_DOUBLE]),
+                      UA_STATUSCODE_GOOD);
+    startup();
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    app.maxTrustListSize = 2u << 20;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+
+    UA_QualifiedName groupName = testGroupName(0);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(&fileId, "MaxByteStringLength", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT32]));
+    ck_assert_uint_eq(*(UA_UInt32*)v.data, app.maxTrustListSize);
+    UA_Variant_clear(&v);
+    ck_assert_uint_eq(readPropertyValue(&fileId, "ActivityTimeout", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(*(UA_Double*)v.data == activityTimeout);
+    UA_Variant_clear(&v);
+    UA_NodeId_clear(&fileId);
+} END_TEST
+
+/* OpenWithMasks returns only the lists of the masks, also if the callback
+ * returns more lists (Part 12, 7.8.2.3). Variants 4 to 7 copy the Methods
+ * into the Objects. */
+START_TEST(managedApplicationTrustListOpenWithMasks) {
+    UA_Server_getConfig(server)->copyMethodsOnInstances = (_i >= 4);
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    app.getTrustList = getTrustListCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_UInt32 masks = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES |
+        UA_TRUSTLISTMASKS_ISSUERCRLS;
+    UA_QualifiedName groupName = testGroupName((size_t)_i % 4);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openTrustListWithMasks(&fileId, masks, &handle),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(trustListCallback.calls, 1);
+    ck_assert_uint_eq(trustListCallback.specifiedLists, masks);
+    ck_assert(UA_QualifiedName_equal(&trustListCallback.certificateGroup,
+                                     &groupName));
+
+    UA_TrustListDataType trustList;
+    UA_TrustListDataType_init(&trustList);
+    ck_assert_uint_eq(readOpenTrustListFile(&fileId, handle, &trustList),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(trustList.specifiedLists, masks);
+    ck_assert_uint_eq(trustList.trustedCertificatesSize, 1);
+    ck_assert(UA_ByteString_equal(&trustList.trustedCertificates[0],
+                                  &testTrustListEntries[0]));
+    ck_assert_uint_eq(trustList.trustedCrlsSize, 0);
+    ck_assert_uint_eq(trustList.issuerCertificatesSize, 0);
+    ck_assert_uint_eq(trustList.issuerCrlsSize, 1);
+    ck_assert(UA_ByteString_equal(&trustList.issuerCrls[0],
+                                  &testTrustListEntries[3]));
+    UA_TrustListDataType_clear(&trustList);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+} END_TEST
+
+/* The TrustLists of the additional CertificateGroups share the OpenWithMasks
+ * Method of the CertificateGroupType with other Objects of the type. The
+ * receiver does not serve the TrustList of another Object. */
+START_TEST(managedApplicationTrustListTypeMethod) {
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    app.getTrustList = getTrustListCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_NodeId otherId;
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", "OtherGroup");
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NUMERIC(1, 0),
+                                              UA_NS0ID(OBJECTSFOLDER),
+                                              UA_NS0ID(ORGANIZES),
+                                              UA_QUALIFIEDNAME(1, "OtherGroup"),
+                                              UA_NS0ID(CERTIFICATEGROUPTYPE),
+                                              attr, NULL, &otherId),
+                      UA_STATUSCODE_GOOD);
+    UA_QualifiedName path[2] = {
+        UA_QUALIFIEDNAME(0, "TrustList"), UA_QUALIFIEDNAME(0, "OpenWithMasks")
+    };
+    UA_NodeId methodId = findChildNodeId(&otherId, 2, path);
+    UA_NodeId otherTrustListId = findChildNodeId(&otherId, 1, path);
+    UA_QualifiedName groupName = testGroupName(3);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_NodeId managedMethodId = findChildNodeId(&fileId, 1, &path[1]);
+    ck_assert(UA_NodeId_equal(&methodId, &managedMethodId));
+
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openTrustListWithMasks(&otherTrustListId,
+                                             UA_TRUSTLISTMASKS_ALL, &handle),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    ck_assert_uint_eq(trustListCallback.calls, 0);
+
+    /* The callback stays on the Method of the type until the receiver
+     * stops */
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    UA_MethodCallback callback = NULL;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId,
+                                                      &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(callback != NULL);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    serverStarted = false;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId,
+                                                      &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(callback == NULL);
+    UA_NodeId_clear(&otherId);
+    UA_NodeId_clear(&otherTrustListId);
+    UA_NodeId_clear(&methodId);
+    UA_NodeId_clear(&managedMethodId);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+} END_TEST
+
+/* Removing the application closes its open TrustLists */
+START_TEST(managedApplicationRemoveWithOpenTrustList) {
+    startup();
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    app.getTrustList = getTrustListCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId fileIds[4];
+    for(size_t i = 0; i < 4; i++) {
+        UA_QualifiedName groupName = testGroupName(i);
+        fileIds[i] = findManagedTrustList(&app.nodeId, &groupName);
+        UA_UInt32 handle = 0;
+        ck_assert_uint_eq(openFile(&fileIds[i], UA_OPENFILEMODE_READ, &handle),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 4; i++) {
+        ck_assert(!nodeExists(fileIds[i]));
+        UA_NodeId_clear(&fileIds[i]);
+    }
+    clearTrustListCallback();
+} END_TEST
+
+/* The changes of the last applyChanges callback */
+static struct {
+    size_t calls;
+    UA_StatusCode result; /* Returned by the callback */
+    UA_NodeId applicationId;
+    size_t trustListsSize;
+    UA_QualifiedName certificateGroups[4];
+    UA_TrustListDataType trustLists[4];
+    size_t certificatesSize;
+} applyCallback;
+
+static void
+clearApplyCallbackChanges(void) {
+    UA_NodeId_clear(&applyCallback.applicationId);
+    for(size_t i = 0; i < applyCallback.trustListsSize; i++) {
+        UA_QualifiedName_clear(&applyCallback.certificateGroups[i]);
+        UA_TrustListDataType_clear(&applyCallback.trustLists[i]);
+    }
+    applyCallback.trustListsSize = 0;
+}
+
+static void
+clearApplyCallback(void) {
+    clearApplyCallbackChanges();
+    memset(&applyCallback, 0, sizeof(applyCallback));
+}
+
+static UA_StatusCode
+applyChangesCallback(UA_Server *s, const UA_NodeId *applicationId,
+                     void *applicationContext,
+                     const UA_ManagedApplicationChanges *changes) {
+    applyCallback.calls++;
+    clearApplyCallbackChanges();
+    ck_assert_uint_le(changes->trustListsSize, 4);
+    ck_assert_uint_eq(UA_NodeId_copy(applicationId,
+                                     &applyCallback.applicationId),
+                      UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < changes->trustListsSize; i++) {
+        ck_assert_uint_eq(UA_QualifiedName_copy(
+                              &changes->trustLists[i].certificateGroup,
+                              &applyCallback.certificateGroups[i]),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_TrustListDataType_copy(
+                              &changes->trustLists[i].trustList,
+                              &applyCallback.trustLists[i]),
+                          UA_STATUSCODE_GOOD);
+    }
+    applyCallback.trustListsSize = changes->trustListsSize;
+    applyCallback.certificatesSize = changes->certificatesSize;
+    return applyCallback.result;
+}
+
+/* A managed application with all CertificateGroups, an empty TrustList and
+ * the applyChanges callback */
+static UA_TrustListDataType emptyTrustList = {
+    UA_TRUSTLISTMASKS_ALL, 0, NULL, 0, NULL, 0, NULL, 0, NULL
+};
+
+static void
+initWritableApplication(UA_ManagedApplication *app, char *name) {
+    initManagedApplication(app);
+    app->browseName = UA_QUALIFIEDNAME(1, name);
+    addAllGroups(app);
+    app->getTrustList = getTrustListCallback;
+    app->applyChanges = applyChangesCallback;
+    trustListCallback.trustList = &emptyTrustList;
+}
+
+/* Open, write and CloseAndUpdate. A failed CloseAndUpdate keeps the handle,
+ * so it is closed. */
+static UA_StatusCode
+writeTrustListFile(const UA_NodeId *fileId,
+                   const UA_TrustListDataType *trustList) {
+    UA_UInt32 handle = 0;
+    UA_StatusCode res = openFile(fileId, UA_OPENFILEMODE_WRITE |
+                                 UA_OPENFILEMODE_ERASEEXISTING, &handle);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_encodeBinary(trustList,
+                                      &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE],
+                                      &encoded, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant input[2], output;
+    UA_Variant_setScalar(&input[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&input[1], &encoded, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    res = callObjectMethod(fileId, "Write", 2, input, NULL);
+    UA_ByteString_clear(&encoded);
+    UA_Variant_init(&output);
+    if(res == UA_STATUSCODE_GOOD)
+        res = callObjectMethod(fileId, "CloseAndUpdate", 1, input, &output);
+    if(res == UA_STATUSCODE_GOOD) {
+        /* ApplyChanges is required */
+        ck_assert(UA_Variant_hasScalarType(&output,
+                                           &UA_TYPES[UA_TYPES_BOOLEAN]));
+        ck_assert(*(UA_Boolean*)output.data);
+        UA_Variant_clear(&output);
+    } else {
+        callObjectMethod(fileId, "Close", 1, input, NULL);
+    }
+    return res;
+}
+
+static UA_StatusCode
+callApplyChanges(const UA_NodeId *objectId) {
+    return callObjectMethod(objectId, "ApplyChanges", 0, NULL, NULL);
+}
+
+static UA_UtcTime
+readLastUpdateTime(const UA_NodeId *fileId) {
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(fileId, "LastUpdateTime", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UTCTIME]));
+    UA_UtcTime time = *(UA_UtcTime*)v.data;
+    UA_Variant_clear(&v);
+    return time;
+}
+
+/* The changes of the applyChanges callback: one TrustList with a single
+ * trusted certificate */
+static void
+assertAppliedTrustList(const UA_ManagedApplication *app,
+                       const UA_QualifiedName *groupName,
+                       const UA_ByteString *trustedCertificate) {
+    ck_assert_uint_eq(applyCallback.calls, 1);
+    ck_assert(UA_NodeId_equal(&applyCallback.applicationId, &app->nodeId));
+    ck_assert_uint_eq(applyCallback.trustListsSize, 1);
+    ck_assert_uint_eq(applyCallback.certificatesSize, 0);
+    ck_assert(UA_QualifiedName_equal(&applyCallback.certificateGroups[0],
+                                     groupName));
+    const UA_TrustListDataType *trustList = &applyCallback.trustLists[0];
+    ck_assert_uint_eq(trustList->specifiedLists, UA_TRUSTLISTMASKS_ALL);
+    ck_assert_uint_eq(trustList->trustedCertificatesSize,
+                      trustedCertificate ? 1 : 0);
+    if(trustedCertificate)
+        ck_assert(UA_ByteString_equal(&trustList->trustedCertificates[0],
+                                      trustedCertificate));
+    ck_assert_uint_eq(trustList->trustedCrlsSize, 0);
+    ck_assert_uint_eq(trustList->issuerCertificatesSize, 0);
+    ck_assert_uint_eq(trustList->issuerCrlsSize, 0);
+}
+
+/* CloseAndUpdate stages the new TrustList. ApplyChanges on the Object of the
+ * application passes it to the applyChanges callback. */
+START_TEST(managedApplicationTrustListUpdate) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName((size_t)_i);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_Variant v;
+    ck_assert_uint_eq(readPropertyValue(&fileId, "Writable", &v),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(*(UA_Boolean*)v.data);
+    UA_Variant_clear(&v);
+    UA_UtcTime lastUpdateTime = readLastUpdateTime(&fileId);
+
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_TrustListDataType update;
+    UA_TrustListDataType_init(&update);
+    update.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    update.trustedCertificates = &certificate;
+    update.trustedCertificatesSize = 1;
+    ck_assert_uint_eq(writeTrustListFile(&fileId, &update), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(applyCallback.calls, 0);
+
+    UA_fakeSleep(1000);
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId), UA_STATUSCODE_GOOD);
+    assertAppliedTrustList(&app, &groupName, &certificate);
+    ck_assert_int_gt(readLastUpdateTime(&fileId), lastUpdateTime);
+
+    /* The transaction has ended */
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* The certificates of a TrustList are verified only for the Purpose
+ * ApplicationCertificateType: the DefaultApplicationGroup and the additional
+ * CertificateGroup (Part 12, 7.8.2.5). The issuer of the certificate is not
+ * in the TrustList. */
+START_TEST(managedApplicationTrustListVerification) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName((size_t)_i);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_ByteString certificate = {APPLICATION_CERT_DER_LENGTH,
+                                 APPLICATION_CERT_DER_DATA};
+    UA_TrustListDataType update;
+    UA_TrustListDataType_init(&update);
+    update.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    update.trustedCertificates = &certificate;
+    update.trustedCertificatesSize = 1;
+    UA_Boolean verified = (_i == 0 || _i == 3);
+    UA_StatusCode res = writeTrustListFile(&fileId, &update);
+    if(verified) {
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
+        /* Closing the TrustList ended the transaction without changes */
+        ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                          UA_STATUSCODE_BADNOTHINGTODO);
+        ck_assert_uint_eq(applyCallback.calls, 0);
+    } else {
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(callApplyChanges(&app.nodeId), UA_STATUSCODE_GOOD);
+        assertAppliedTrustList(&app, &groupName, &certificate);
+    }
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* A failed applyChanges callback ends the transaction without changes */
+START_TEST(managedApplicationApplyChangesFails) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    applyCallback.result = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName(1);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_UtcTime lastUpdateTime = readLastUpdateTime(&fileId);
+    ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
+                      UA_STATUSCODE_GOOD);
+    UA_fakeSleep(1000);
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
+    ck_assert_uint_eq(applyCallback.calls, 1);
+    ck_assert_int_eq(readLastUpdateTime(&fileId), lastUpdateTime);
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* The transaction belongs to the Object of its first change. Changes to
+ * other Objects wait until it ends. Removing the application ends it. */
+START_TEST(managedApplicationTransactionOwner) {
+    UA_ManagedApplication app, other;
+    initWritableApplication(&app, "App");
+    initWritableApplication(&other, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &other,
+                                                           &other.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName defaultGroup = testGroupName(0);
+    UA_QualifiedName httpsGroup = testGroupName(1);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &defaultGroup);
+    UA_NodeId httpsFileId = findManagedTrustList(&app.nodeId, &httpsGroup);
+    UA_NodeId otherFileId = findManagedTrustList(&other.nodeId, &defaultGroup);
+    ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
+                      UA_STATUSCODE_GOOD);
+
+    /* Other Objects have nothing to apply */
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    ck_assert_uint_eq(callApplyChanges(&other.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+
+    /* Other Objects cannot be changed */
+    UA_UInt32 handle = 0;
+    ck_assert_uint_eq(openFile(&otherFileId, UA_OPENFILEMODE_WRITE |
+                               UA_OPENFILEMODE_ERASEEXISTING, &handle),
+                      UA_STATUSCODE_BADTRANSACTIONPENDING);
+    ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
+                                            &rsaSha256CertificateType),
+                      UA_STATUSCODE_BADTRANSACTIONPENDING);
+
+    /* Another TrustList of the Object continues the transaction */
+    ck_assert_uint_eq(writeTrustListFile(&httpsFileId, &emptyTrustList),
+                      UA_STATUSCODE_GOOD);
+
+    /* Removing the application discards its transaction */
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(writeTrustListFile(&otherFileId, &emptyTrustList),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callApplyChanges(&other.nodeId), UA_STATUSCODE_GOOD);
+    assertAppliedTrustList(&other, &defaultGroup, NULL);
+
+    UA_NodeId_clear(&fileId);
+    UA_NodeId_clear(&httpsFileId);
+    UA_NodeId_clear(&otherFileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+static UA_StatusCode
+callAddCertificate(const UA_NodeId *fileId, UA_ByteString *certificate) {
+    UA_Boolean isTrusted = true;
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], certificate, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&input[1], &isTrusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    return callObjectMethod(fileId, "AddCertificate", 2, input, NULL);
+}
+
+static UA_StatusCode
+callRemoveCertificate(const UA_NodeId *fileId, UA_ByteString *certificate) {
+    UA_Byte buf[40];
+    UA_String thumbprint = {sizeof(buf), buf};
+    ck_assert_uint_eq(UA_CertificateUtils_getThumbprint(certificate,
+                                                        &thumbprint),
+                      UA_STATUSCODE_GOOD);
+    UA_Boolean isTrusted = true;
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &thumbprint, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&input[1], &isTrusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    return callObjectMethod(fileId, "RemoveCertificate", 2, input, NULL);
+}
+
+/* AddCertificate applies the TrustList with the certificate right away. The
+ * issuers of the certificate must be in the TrustList (Part 12, 7.8.2.6). */
+START_TEST(managedApplicationAddCertificate) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName(_i == 1 ? 1 : 0);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_UtcTime lastUpdateTime = readLastUpdateTime(&fileId);
+    UA_fakeSleep(1000);
+    if(_i < 2) {
+        UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+        ck_assert_uint_eq(callAddCertificate(&fileId, &certificate),
+                          UA_STATUSCODE_GOOD);
+        assertAppliedTrustList(&app, &groupName, &certificate);
+        ck_assert_int_gt(readLastUpdateTime(&fileId), lastUpdateTime);
+    } else {
+        UA_ByteString certificate = {APPLICATION_CERT_DER_LENGTH,
+                                     APPLICATION_CERT_DER_DATA};
+        ck_assert_uint_eq(callAddCertificate(&fileId, &certificate),
+                          UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
+        ck_assert_uint_eq(applyCallback.calls, 0);
+    }
+    /* No transaction is left */
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* RemoveCertificate applies the TrustList without the certificate right
+ * away */
+START_TEST(managedApplicationRemoveCertificate) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_TrustListDataType trustList = emptyTrustList;
+    trustList.trustedCertificates = &certificate;
+    trustList.trustedCertificatesSize = 1;
+    trustListCallback.trustList = &trustList;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName((size_t)_i);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    ck_assert_uint_eq(callRemoveCertificate(&fileId, &certificate),
+                      UA_STATUSCODE_GOOD);
+    assertAppliedTrustList(&app, &groupName, NULL);
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* Without the applyChanges callback, the TrustLists cannot be changed */
+START_TEST(managedApplicationTrustListReadOnly) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    app.applyChanges = NULL;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName(1);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(callAddCertificate(&fileId, &certificate),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(callRemoveCertificate(&fileId, &certificate),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+} END_TEST
+
 /* Without an RSA endpoint, no certificate type can be updated. The
  * CertificateTypes are an empty array, and the methods are still bound. */
 START_TEST(noUpdatableCertificateType) {
@@ -2467,6 +3333,19 @@ main(void) {
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequest, 0, 2);
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequestFails, 0, 6);
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequestGroups, 0, 6);
+    tcase_add_loop_test(tc, managedApplicationTrustListRead, 0, 4);
+    tcase_add_loop_test(tc, managedApplicationTrustListUnavailable, 0, 2);
+    tcase_add_test(tc, managedApplicationTrustListLimits);
+    tcase_add_test(tc, managedApplicationRemoveWithOpenTrustList);
+    tcase_add_loop_test(tc, managedApplicationTrustListOpenWithMasks, 0, 8);
+    tcase_add_test(tc, managedApplicationTrustListTypeMethod);
+    tcase_add_loop_test(tc, managedApplicationTrustListUpdate, 0, 4);
+    tcase_add_loop_test(tc, managedApplicationTrustListVerification, 0, 4);
+    tcase_add_test(tc, managedApplicationApplyChangesFails);
+    tcase_add_test(tc, managedApplicationTransactionOwner);
+    tcase_add_loop_test(tc, managedApplicationAddCertificate, 0, 3);
+    tcase_add_loop_test(tc, managedApplicationRemoveCertificate, 0, 4);
+    tcase_add_test(tc, managedApplicationTrustListReadOnly);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);
 #endif
