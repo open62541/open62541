@@ -401,7 +401,8 @@ START_TEST(listenTCPReuseRejectsDuplicateAndAllowsRestart) {
     ck_assert_uint_eq(cm->openConnection(cm, &params, &first, NULL, reuseListenerCallback), UA_STATUSCODE_GOOD);
     ck_assert_uint_ne(first.port, 0);
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"), &first.port, &UA_TYPES[UA_TYPES_UINT16]);
-    ck_assert_uint_ne(cm->openConnection(cm, &params, &second, NULL, reuseListenerCallback), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(cm->openConnection(cm, &params, &second, NULL, reuseListenerCallback),
+                      UA_STATUSCODE_BADCOMMUNICATIONERROR);
     ck_assert_uint_eq(cm->closeConnection(cm, first.id), UA_STATUSCODE_GOOD);
     for(unsigned i = 0; i < 100 && !first.closed; ++i)
         el->run(el, 1);

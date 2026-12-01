@@ -1706,6 +1706,13 @@ writeValueRank(UA_Server *server, UA_Session *session,
        UA_Node_hasSubTypeOrInstances(&node->head))
         return UA_STATUSCODE_BADINTERNALERROR;
 
+    /* Reject ValueRanks that are not defined by Part 3 (5.6.5): n > 0,
+     * OneOrMoreDimensions (0), Scalar (-1), Any (-2), ScalarOrOneDimension
+     * (-3). compatibleValueRankArrayDimensions checks this as well, but the
+     * "no value" fast path below applies the ValueRank without calling it. */
+    if(valueRank < UA_VALUERANK_SCALAR_OR_ONE_DIMENSION)
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+
     /* Check if the valuerank of the variabletype allows the change. */
     if(!compatibleValueRanks(valueRank, constraintValueRank))
         return UA_STATUSCODE_BADTYPEMISMATCH;
@@ -2825,6 +2832,14 @@ Service_HistoryUpdate(UA_Server *server, UA_Session *session,
     UA_HistoryUpdateResponse *response = (UA_HistoryUpdateResponse*)response_;
     UA_assert(session != NULL);
     UA_LOCK_ASSERT(&server->serviceMutex);
+
+    /* Nothing to do if the request carries no update details. UA_Array_new(0)
+     * returns the non-NULL empty-array sentinel, so without this check the
+     * service would answer Good with an empty result list. */
+    if(request->historyUpdateDetailsSize == 0) {
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADNOTHINGTODO;
+        return true;
+    }
 
     response->resultsSize = request->historyUpdateDetailsSize;
     response->results = (UA_HistoryUpdateResult*)
