@@ -578,12 +578,13 @@ START_TEST(AddVariableNodeAdjustsEnumWireType) {
 
     UA_NodeId nodeId;
     UA_StatusCode res =
-        UA_Server_addVariableNode(server, UA_NODEID_NULL,
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-                                  UA_QUALIFIEDNAME(1, "Application Type"),
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-                                  attr, NULL, &nodeId);
+        UA_Server_addNode_begin(server, UA_NODECLASS_VARIABLE, UA_NODEID_NULL,
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                UA_QUALIFIEDNAME(1, "Application Type"),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
+                                NULL, &nodeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
     UA_Variant value;
@@ -594,6 +595,54 @@ START_TEST(AddVariableNodeAdjustsEnumWireType) {
                                       &UA_TYPES[UA_TYPES_APPLICATIONTYPE]));
     ck_assert_int_eq(*(UA_ApplicationType*)value.data,
                      UA_APPLICATIONTYPE_SERVER);
+    UA_Variant_clear(&value);
+
+    res = UA_Server_addNode_finish(server, nodeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    rawValue = UA_APPLICATIONTYPE_CLIENT;
+    res = UA_Server_writeValue(server, nodeId, attr.value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_readValue(server, nodeId, &value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_APPLICATIONTYPE]));
+    ck_assert_int_eq(*(UA_ApplicationType*)value.data, UA_APPLICATIONTYPE_CLIENT);
+    UA_Variant_clear(&value);
+} END_TEST
+
+START_TEST(AddVariableNodeInheritsEnumDataType) {
+    UA_Int32 rawValue = UA_IDTYPE_NUMERIC;
+    UA_VariableTypeAttributes typeAttr = UA_VariableTypeAttributes_default;
+    typeAttr.dataType = UA_TYPES[UA_TYPES_IDTYPE].typeId;
+    typeAttr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&typeAttr.value, &rawValue, &UA_TYPES[UA_TYPES_INT32]);
+
+    UA_NodeId typeId;
+    UA_StatusCode res = UA_Server_addVariableTypeNode(
+        server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE), UA_QUALIFIEDNAME(1, "IdTypeVariable"),
+        UA_NODEID_NULL, typeAttr, NULL, &typeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_NODEID_NULL;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    rawValue = UA_IDTYPE_STRING;
+    UA_Variant_setScalar(&attr.value, &rawValue, &UA_TYPES[UA_TYPES_INT32]);
+
+    UA_NodeId nodeId;
+    res = UA_Server_addVariableNode(
+        server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), UA_QUALIFIEDNAME(1, "Id"),
+        typeId, attr, NULL, &nodeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_Variant value;
+    UA_Variant_init(&value);
+    res = UA_Server_readValue(server, nodeId, &value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_IDTYPE]));
+    ck_assert_int_eq(*(UA_IdType*)value.data, UA_IDTYPE_STRING);
     UA_Variant_clear(&value);
 } END_TEST
 
@@ -3034,6 +3083,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, InstantiateVariableTypeNodeLessDims);
     tcase_add_test(tc_addnodes, VariableTypeRestrictionGetsMatchingDefaultValue);
     tcase_add_test(tc_addnodes, AddVariableNodeAdjustsEnumWireType);
+    tcase_add_test(tc_addnodes, AddVariableNodeInheritsEnumDataType);
     tcase_add_test(tc_addnodes, AddVariableNodeAdjustsEnumArrayWireType);
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     tcase_add_test(tc_addnodes, Ns0EnumValueHasEnumType);
