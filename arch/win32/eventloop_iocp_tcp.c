@@ -845,10 +845,13 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
     UA_StatusCode result = setIPv6Only(socket, ai->ai_family);
     if(reuseAddress)
         result |= setReusable(socket);
-    if(result != UA_STATUSCODE_GOOD ||
-       bind(socket, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
+    if(result != UA_STATUSCODE_GOOD) {
         closesocket(socket);
         return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    if(bind(socket, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
+        closesocket(socket);
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
     if(validate) {
         closesocket(socket);
@@ -856,7 +859,7 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
     }
     if(listen(socket, UA_MAXBACKLOG) != 0) {
         closesocket(socket);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
     LPFN_ACCEPTEX acceptEx = NULL;
     GUID acceptGuid = WSAID_ACCEPTEX;
@@ -950,7 +953,9 @@ openPassive(UA_TCPConnectionManagerIOCP *manager,
     size_t addressCount = addresses ?
         (UA_Variant_isScalar(addresses) ? 1 : addresses->arrayLength) : 0;
 
-    UA_StatusCode aggregate = UA_STATUSCODE_BADCONNECTIONREJECTED;
+    UA_Boolean anyListener = false;
+    UA_Boolean haveError = false;
+    UA_StatusCode firstError = UA_STATUSCODE_BADCONNECTIONREJECTED;
     size_t iterations = addressCount ? addressCount : 1;
     for(size_t i = 0; i < iterations; i++) {
         char hostname[UA_MAXHOSTNAME_LENGTH];
@@ -980,12 +985,16 @@ openPassive(UA_TCPConnectionManagerIOCP *manager,
             UA_StatusCode result = registerListener(
                 manager, ai, host, *port, application, context,
                 callback, validate, reuseAddress);
-            if(result == UA_STATUSCODE_GOOD)
-                aggregate = UA_STATUSCODE_GOOD;
+            if(result == UA_STATUSCODE_GOOD) {
+                anyListener = true;
+            } else if(!haveError) {
+                firstError = result;
+                haveError = true;
+            }
         }
         freeaddrinfo(resolved);
     }
-    return aggregate;
+    return anyListener ? UA_STATUSCODE_GOOD : firstError;
 }
 
 static UA_StatusCode
