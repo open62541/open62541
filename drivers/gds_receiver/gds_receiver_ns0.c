@@ -66,12 +66,9 @@ static const UA_UInt32 groupVariables[] = {
 
 UA_StatusCode
 writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl) {
-    size_t index = (size_t)(tl - ctx->trustLists);
-    UA_assert(index < UA_GDSRECEIVER_TRUSTLISTS);
-    UA_NodeId id = UA_NODEID_NUMERIC(0, groupVariables[2 + index]);
     UA_Variant value;
     UA_Variant_setScalar(&value, &tl->lastUpdateTime, &UA_TYPES[UA_TYPES_UTCTIME]);
-    return UA_Server_writeValue(ctx->drv.server, id, value);
+    return UA_Server_writeValue(ctx->drv.server, tl->lastUpdateTimeId, value);
 }
 
 /* Leave deleted or transferred Variables alone. */
@@ -107,12 +104,12 @@ setGroupVariables(UA_GDSReceiverContext *ctx, UA_Boolean install) {
     }
 
     /* Without a receiver the arrays are empty and both timestamps unknown. */
-    UA_Variant values[2 + UA_GDSRECEIVER_TRUSTLISTS];
+    UA_Variant values[2 + UA_GDSRECEIVER_SERVERTRUSTLISTS];
     UA_Variant_setArray(&values[0], formats, formatsSize, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setArray(&values[1], types, typesSize, &UA_TYPES[UA_TYPES_NODEID]);
     UA_UtcTime zero = 0;
-    for(size_t i = 0; i < UA_GDSRECEIVER_TRUSTLISTS; i++)
-        UA_Variant_setScalar(&values[2 + i], install ? &ctx->trustLists[i].lastUpdateTime : &zero,
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++)
+        UA_Variant_setScalar(&values[2 + i], install ? &ctx->serverTrustLists[i].lastUpdateTime : &zero,
                              &UA_TYPES[UA_TYPES_UTCTIME]);
 
     size_t count = install ? sizeof(groupVariables) / sizeof(groupVariables[0])
@@ -258,16 +255,10 @@ applyChangesAction(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    return UA_GDSReceiver_applyChangesForSession(ctx, sessionId);
+    return UA_GDSReceiver_applyChangesForSession(ctx, NULL, sessionId);
 }
 
-static UA_StatusCode
-addCertificateAction(UA_Server *server,
-                     const UA_NodeId *sessionId, void *sessionHandle,
-                     const UA_NodeId *methodId, void *methodContext,
-                     const UA_NodeId *objectId, void *objectContext,
-                     size_t inputSize, const UA_Variant *input,
-                     size_t outputSize, UA_Variant *output) {
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_addCertificateAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -282,22 +273,17 @@ addCertificateAction(UA_Server *server,
     if(!*isTrustedCertificate || certificate->length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    UA_CertificateGroup *certGroup = getCertGroup(server, objectId);
-    if(!certGroup)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
+    /* Another Object of the TrustListType that the receiver does not
+     * serve */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    return UA_GDSReceiver_addCertificate(ctx, certGroup, certificate,
+    UA_GDSTrustList *tl = UA_GDSReceiver_getTrustList(ctx, objectId);
+    if(!tl)
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    return UA_GDSReceiver_addCertificate(ctx, tl, sessionId, certificate,
                                         isTrustedCertificate);
 }
 
-static UA_StatusCode
-removeCertificateAction(UA_Server *server,
-                        const UA_NodeId *sessionId, void *sessionHandle,
-                        const UA_NodeId *methodId, void *methodContext,
-                        const UA_NodeId *objectId, void *objectContext,
-                        size_t inputSize, const UA_Variant *input,
-                        size_t outputSize, UA_Variant *output) {
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_removeCertificateAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -309,22 +295,17 @@ removeCertificateAction(UA_Server *server,
     UA_String *thumbprint = (UA_String *)input[0].data;
     UA_Boolean *isTrustedCertificate = (UA_Boolean *)input[1].data;
 
-    UA_CertificateGroup *certGroup = getCertGroup(server, objectId);
-    if(!certGroup)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
+    /* Another Object of the TrustListType that the receiver does not
+     * serve */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    return UA_GDSReceiver_removeCertificate(ctx, certGroup, sessionId,
-                                           thumbprint, isTrustedCertificate);
+    UA_GDSTrustList *tl = UA_GDSReceiver_getTrustList(ctx, objectId);
+    if(!tl)
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    return UA_GDSReceiver_removeCertificate(ctx, tl, sessionId, thumbprint,
+                                           isTrustedCertificate);
 }
 
-static UA_StatusCode
-openTrustListWithMaskAction(UA_Server *server,
-                            const UA_NodeId *sessionId, void *sessionHandle,
-                            const UA_NodeId *methodId, void *methodContext,
-                            const UA_NodeId *objectId, void *objectContext,
-                            size_t inputSize, const UA_Variant *input,
-                            size_t outputSize, UA_Variant *output) {
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_openWithMasksAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -334,21 +315,17 @@ openTrustListWithMaskAction(UA_Server *server,
         return UA_STATUSCODE_BADTYPEMISMATCH;
     UA_UInt32 mask = *(UA_UInt32*)input[0].data;
 
+    /* Another Object of the TrustListType that the receiver does not
+     * serve */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
     UA_GDSTrustList *tl = UA_GDSReceiver_getTrustList(ctx, objectId);
     if(!tl)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
     return UA_GDSReceiver_openTrustListWithMask(ctx, tl, sessionId, sessionHandle,
                                                mask, output);
 }
 
-static UA_StatusCode
-closeAndUpdateTrustListAction(UA_Server *server,
-                              const UA_NodeId *sessionId, void *sessionHandle,
-                              const UA_NodeId *methodId, void *methodContext,
-                              const UA_NodeId *objectId, void *objectContext,
-                              size_t inputSize, const UA_Variant *input,
-                              size_t outputSize, UA_Variant *output) {
+UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_closeAndUpdateAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -358,10 +335,12 @@ closeAndUpdateTrustListAction(UA_Server *server,
         return UA_STATUSCODE_BADTYPEMISMATCH;
     UA_UInt32 fileHandle = *(UA_UInt32*)input[0].data;
 
+    /* Another Object of the TrustListType that the receiver does not
+     * serve */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
     UA_GDSTrustList *tl = UA_GDSReceiver_getTrustList(ctx, objectId);
     if(!tl)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
     return UA_GDSReceiver_closeAndUpdateTrustList(ctx, tl, sessionId,
                                                  fileHandle, output);
 }
@@ -376,21 +355,21 @@ static const UA_DriverMethod receiverMethods[UA_GDSRECEIVER_METHODS] = {
     {UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES,
      applyChangesAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
-     addCertificateAction},
+     UA_GDSReceiver_addCertificateAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ADDCERTIFICATE,
-     addCertificateAction},
+     UA_GDSReceiver_addCertificateAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE,
-     removeCertificateAction},
+     UA_GDSReceiver_removeCertificateAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_REMOVECERTIFICATE,
-     removeCertificateAction},
+     UA_GDSReceiver_removeCertificateAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
-     openTrustListWithMaskAction},
+     UA_GDSReceiver_openWithMasksAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPENWITHMASKS,
-     openTrustListWithMaskAction},
+     UA_GDSReceiver_openWithMasksAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE,
-     closeAndUpdateTrustListAction},
+     UA_GDSReceiver_closeAndUpdateAction},
     {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_CLOSEANDUPDATE,
-     closeAndUpdateTrustListAction},
+     UA_GDSReceiver_closeAndUpdateAction},
 };
 
 UA_StatusCode
