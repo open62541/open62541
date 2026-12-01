@@ -1791,6 +1791,46 @@ START_TEST(AddUnattachedMethodRespectsConfiguration) {
 } END_TEST
 
 #ifdef UA_ENABLE_METHODCALLS
+static UA_StatusCode
+testOrganizedMethodCallback(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                            const UA_NodeId *methodId, void *methodContext,
+                            const UA_NodeId *objectId, void *objectContext,
+                            size_t inputSize, const UA_Variant *input,
+                            size_t outputSize, UA_Variant *output) {
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(AddLocalMethodWithOrganizingParent) {
+    UA_NodeId folderId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId ownerId = addObjInstance(folderId, "localMethodOwner");
+    UA_ExpandedNodeId methodId = UA_EXPANDEDNODEID_NUMERIC(1, 81011);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.executable = true;
+    attr.userExecutable = true;
+    UA_StatusCode res = UA_Server_addMethodNode(
+        server, methodId.nodeId, folderId, UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "localMethod"), attr, testOrganizedMethodCallback,
+        0, NULL, 0, NULL, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = folderId;
+    req.methodId = methodId.nodeId;
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADMETHODINVALID);
+    UA_CallMethodResult_clear(&result);
+
+    res = UA_Server_addReference(server, ownerId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                 methodId, true);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    req.objectId = ownerId;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&ownerId);
+} END_TEST
+
 START_TEST(AddMethodStagedWithOrganizingParent) {
     UA_NodeId folderId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
     UA_NodeId objectId = addObjInstance(folderId, "methodOwner");
@@ -3431,6 +3471,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, Service_AddNodes_rejectsInvalidMethodParent);
     tcase_add_test(tc_addnodes, AddUnattachedMethodRespectsConfiguration);
 #ifdef UA_ENABLE_METHODCALLS
+    tcase_add_test(tc_addnodes, AddLocalMethodWithOrganizingParent);
     tcase_add_test(tc_addnodes, AddMethodStagedWithOrganizingParent);
 #endif
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
