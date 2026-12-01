@@ -1633,6 +1633,123 @@ registerRefType(char *forwName, char *invName) {
     return outNodeId;
 }
 
+static void
+assertExpandedAdd(UA_Session *session, UA_AddNodesItem *item,
+                  UA_StatusCode expected, const UA_NodeId *id) {
+    UA_AddNodesRequest request;
+    UA_AddNodesRequest_init(&request);
+    request.nodesToAdd = item;
+    request.nodesToAddSize = 1;
+    UA_AddNodesResponse response;
+    UA_AddNodesResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_AddNodes(server, session, &request, &response);
+    unlockServer(server);
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, expected);
+    if(id)
+        ck_assert(UA_NodeId_equal(&response.results[0].addedNodeId, id));
+    else
+        ck_assert(UA_NodeId_isNull(&response.results[0].addedNodeId));
+    UA_AddNodesResponse_clear(&response);
+}
+
+static void
+expandedAddItem(UA_AddNodesItem *item, UA_ObjectAttributes *attributes) {
+    UA_AddNodesItem_init(item);
+    item->nodeClass = UA_NODECLASS_OBJECT;
+    item->referenceTypeId = UA_NS0ID(ORGANIZES);
+    item->browseName = UA_QUALIFIEDNAME(1, "Object");
+    item->parentNodeId.nodeId = UA_NS0ID(OBJECTSFOLDER);
+    item->typeDefinition.nodeId = UA_NS0ID(BASEOBJECTTYPE);
+    item->requestedNewNodeId.nodeId = UA_NODEID_NUMERIC(0, 60100);
+    UA_ExtensionObject_setValueNoDelete(&item->nodeAttributes, attributes,
+                                        &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES]);
+}
+
+START_TEST(AddNodesExpandedNodeIdNamespaces) {
+    UA_UInt16 ns = UA_Server_addNamespace(server, "urn:open62541:test:expanded-id");
+    ck_assert_uint_gt(ns, 1);
+    UA_AddNodesItem item;
+    UA_ObjectAttributes attributes = UA_ObjectAttributes_default;
+    expandedAddItem(&item, &attributes);
+    UA_Session *session = &server->adminSession;
+
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:unregistered");
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNODEIDREJECTED, NULL);
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:open62541:test:expanded-id");
+    item.requestedNewNodeId.serverIndex = 1;
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNODEIDREJECTED, NULL);
+    item.requestedNewNodeId.serverIndex = 0;
+    item.parentNodeId.serverIndex = 1;
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNOTIMPLEMENTED, NULL);
+    item.parentNodeId.serverIndex = 0;
+    item.typeDefinition.serverIndex = 1;
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADNOTIMPLEMENTED, NULL);
+    item.typeDefinition.serverIndex = 0;
+    item.parentNodeId.namespaceUri = UA_STRING("http://opcfoundation.org/UA/");
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADPARENTNODEIDINVALID, NULL);
+    item.parentNodeId.namespaceUri = UA_STRING_NULL;
+    item.typeDefinition.namespaceUri = UA_STRING("http://opcfoundation.org/UA/");
+    assertExpandedAdd(session, &item, UA_STATUSCODE_BADTYPEDEFINITIONINVALID, NULL);
+    item.typeDefinition.namespaceUri = UA_STRING_NULL;
+    UA_NodeId expected = UA_NODEID_NUMERIC(ns, 60100);
+    assertExpandedAdd(session, &item, UA_STATUSCODE_GOOD, &expected);
+} END_TEST
+
+typedef struct {
+    UA_UInt16 allowedNamespace;
+    UA_UInt16 observedNamespace;
+    size_t calls;
+} ExpandedAddAccess;
+
+static UA_Boolean
+allowAddExpandedNamespace(UA_Server *s, UA_AccessControl *ac,
+                          const UA_NodeId *sessionId, void *sessionContext,
+                          const UA_AddNodesItem *item) {
+    ExpandedAddAccess *access = (ExpandedAddAccess*)sessionContext;
+    access->calls++;
+    access->observedNamespace = item->requestedNewNodeId.nodeId.namespaceIndex;
+    return access->observedNamespace == access->allowedNamespace &&
+        item->requestedNewNodeId.namespaceUri.length == 0;
+}
+
+START_TEST(AddNodesExpandedNodeIdAccessControl) {
+    UA_UInt16 allowed = UA_Server_addNamespace(server, "urn:open62541:test:allowed");
+    UA_UInt16 denied = UA_Server_addNamespace(server, "urn:open62541:test:denied");
+    ck_assert_uint_gt(allowed, 1);
+    ck_assert_uint_gt(denied, allowed);
+    ExpandedAddAccess access = {allowed, 0, 0};
+    UA_Session session;
+    UA_Session_init(&session);
+    session.context = &access;
+    UA_Server_getConfig(server)->accessControl.allowAddNode = allowAddExpandedNamespace;
+
+    UA_AddNodesItem item;
+    UA_ObjectAttributes attributes = UA_ObjectAttributes_default;
+    expandedAddItem(&item, &attributes);
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:open62541:test:allowed");
+    UA_NodeId allowedId = UA_NODEID_NUMERIC(allowed, 60100);
+    assertExpandedAdd(&session, &item, UA_STATUSCODE_GOOD, &allowedId);
+    ck_assert_uint_eq(access.calls, 1);
+    ck_assert_uint_eq(access.observedNamespace, allowed);
+    ck_assert_uint_eq(item.requestedNewNodeId.nodeId.namespaceIndex, 0);
+    ck_assert_uint_gt(item.requestedNewNodeId.namespaceUri.length, 0);
+
+    item.requestedNewNodeId.namespaceUri = UA_STRING("urn:open62541:test:denied");
+    assertExpandedAdd(&session, &item, UA_STATUSCODE_BADUSERACCESSDENIED, NULL);
+    ck_assert_uint_eq(access.calls, 2);
+    ck_assert_uint_eq(access.observedNamespace, denied);
+    UA_NodeClass nodeClass;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, allowedId, &nodeClass),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nodeClass, UA_NODECLASS_OBJECT);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NODEID_NUMERIC(denied, 60100),
+                                            &nodeClass), UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
 static UA_NodeId
 addObjInstance(const UA_NodeId parentNodeId, char *dispName) {
     UA_NodeId outNodeId;
@@ -3452,6 +3569,8 @@ int main(void) {
     TCase *tc_addnodes = tcase_create("addnodes");
     tcase_add_checked_fixture(tc_addnodes, setup, teardown);
     tcase_add_test(tc_addnodes, AddVariableNode);
+    tcase_add_test(tc_addnodes, AddNodesExpandedNodeIdNamespaces);
+    tcase_add_test(tc_addnodes, AddNodesExpandedNodeIdAccessControl);
     tcase_add_test(tc_addnodes, EarlyConstructorReplacesVariableWithObject);
     tcase_add_test(tc_addnodes, ValueRankConstraintAcceptsEquality);
     tcase_add_test(tc_addnodes, AddVariableNode_ValueRankZero);
