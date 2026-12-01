@@ -93,7 +93,8 @@ struct UA_AccessControl {
                                             const UA_NodeId *methodId, void *methodContext,
                                             const UA_NodeId *objectId, void *objectContext);
 
-    /* Allow adding a node */
+    /* Allow adding a node. AddNodes resolves the requested new NodeId's
+     * namespace URI to a namespace index before this callback. */
     UA_Boolean (*allowAddNode)(UA_Server *server, UA_AccessControl *ac,
                                const UA_NodeId *sessionId, void *sessionContext,
                                const UA_AddNodesItem *item);

@@ -2083,6 +2083,45 @@ Operation_addNode(UA_Server *server, UA_Session *session,
     (void)context;
     const UA_AddNodesItem *item = (const UA_AddNodesItem*)request;
     UA_AddNodesResult *result = (UA_AddNodesResult*)response;
+
+    if(item->requestedNewNodeId.serverIndex != 0) {
+        result->statusCode = UA_STATUSCODE_BADNODEIDREJECTED;
+        return;
+    }
+
+    /* Local parents and type definitions use namespace indices (Part 4,
+     * 5.8.2). This implementation does not resolve remote nodes. */
+    if(item->parentNodeId.serverIndex != 0 ||
+       item->typeDefinition.serverIndex != 0) {
+        result->statusCode = UA_STATUSCODE_BADNOTIMPLEMENTED;
+        return;
+    }
+    if(item->parentNodeId.namespaceUri.length > 0) {
+        result->statusCode = UA_STATUSCODE_BADPARENTNODEIDINVALID;
+        return;
+    }
+    if(item->typeDefinition.namespaceUri.length > 0) {
+        result->statusCode = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
+        return;
+    }
+
+    /* Authorize and create the same local NodeId without changing the
+     * decoded item that is also used for auditing. */
+    UA_AddNodesItem normalized;
+    if(item->requestedNewNodeId.namespaceUri.length > 0) {
+        size_t index;
+        if(getNamespaceByName(server, item->requestedNewNodeId.namespaceUri,
+                              &index) != UA_STATUSCODE_GOOD ||
+           index > UA_UINT16_MAX) {
+            result->statusCode = UA_STATUSCODE_BADNODEIDREJECTED;
+            return;
+        }
+        normalized = *item;
+        normalized.requestedNewNodeId.nodeId.namespaceIndex = (UA_UInt16)index;
+        normalized.requestedNewNodeId.namespaceUri = UA_STRING_NULL;
+        item = &normalized;
+    }
+
     Operation_addNode_inner(server, session, NULL, item, result, true);
 }
 
