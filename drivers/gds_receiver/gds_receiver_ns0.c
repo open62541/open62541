@@ -78,8 +78,46 @@ writeGDSNs0Variable(UA_Server *server, const UA_NodeId id,
 UA_StatusCode
 writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl) {
     UA_Server *server = ((UA_GDSReceiver*)ctx)->drv.server;
-    return writeGDSNs0Variable(server, tl->lastUpdateTimeId,
+    return writeGDSNs0Variable(server, tl->propertyIds.lastUpdateTime,
                                &tl->lastUpdateTime, &UA_TYPES[UA_TYPES_UTCTIME]);
+}
+
+UA_StatusCode
+UA_GDSReceiver_addProperty(UA_Server *server, const UA_NodeId *objectId,
+                           UA_NodeId *id, char *name, const UA_Variant *value,
+                           UA_Boolean *created) {
+    if(created)
+        *created = false;
+    UA_NodeClass nodeClass;
+    if(UA_Server_readNodeClass(server, *id, &nodeClass) == UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD;
+    UA_UInt32 arrayDimensions = 0;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", name);
+    attr.value = *value;
+    attr.dataType = value->type->typeId;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ;
+    if(!UA_Variant_isScalar(value)) {
+        attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+        attr.arrayDimensionsSize = 1;
+        attr.arrayDimensions = &arrayDimensions;
+    }
+    UA_NodeId newId;
+    UA_StatusCode res =
+        UA_Server_addVariableNode(server, *id, *objectId, UA_NS0ID(HASPROPERTY),
+                                  UA_QUALIFIEDNAME(0, name), UA_NS0ID(PROPERTYTYPE),
+                                  attr, NULL, &newId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_NodeId_clear(id);
+    *id = newId;
+    if(created)
+        *created = true;
+    UA_AccessRestrictionType restrictions = 0;
+    if(UA_Server_readAccessRestrictions(server, *objectId, &restrictions) ==
+       UA_STATUSCODE_GOOD && restrictions != 0)
+        res = UA_Server_writeAccessRestrictions(server, *id, restrictions);
+    return res;
 }
 
 static UA_StatusCode

@@ -37,7 +37,7 @@ checkTrustListClosed(UA_GDSTrustList *tl) {
         if(h->mode == (UA_OPENFILEMODE_WRITE | UA_OPENFILEMODE_ERASEEXISTING))
             return UA_STATUSCODE_BADINVALIDSTATE;
     }
-    if(tl->handlesSize > 0)
+    if(!LIST_EMPTY(&tl->handles))
         return UA_STATUSCODE_BADNOTWRITABLE;
     return UA_STATUSCODE_GOOD;
 }
@@ -416,7 +416,7 @@ UA_GDSReceiver_closeAndUpdateTrustList(UA_GDSReceiverContext *ctx,
     /* Verify the new TrustList before it is staged. The validation rules of
      * Purposes other than the ApplicationCertificateType are not defined
      * (Part 12, 7.8.2.5). */
-    if(tl->applicationPurpose) {
+    if(UA_GDSTrustList_hasApplicationPurpose(tl)) {
         retval = verifyTrustListUpdate(ctx, tl, &trustList);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_TrustListDataType_clear(&trustList);
@@ -506,16 +506,13 @@ checkIssuedCertificate(UA_ServerConfig *sc, UA_StatusCode verification,
     return res;
 }
 
-/* Verify an AIC for a CertificateGroup of the Server. Only the
- * DefaultApplicationGroup has the Purpose ApplicationCertificateType. */
+/* Verify an AIC for the DefaultApplicationGroup of the Server or its copy in
+ * the transaction. Its Purpose is the ApplicationCertificateType. */
 static UA_StatusCode
 verifyIssuedCertificate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
                         const UA_ByteString *certificate, const char *method) {
-    UA_Boolean applicationPurpose =
-        UA_NodeId_equal(&certGroup->certificateGroupId,
-                        &sc->secureChannelPKI.certificateGroupId);
     return checkIssuedCertificate(sc, verifyInTrustListCopy(certGroup, certificate),
-                                  applicationPurpose, certificate, method);
+                                  true, certificate, method);
 }
 
 static UA_GDSPendingCsr *
@@ -720,7 +717,8 @@ UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
                                   tl->certGroup ? tl->certGroup->logging :
                                   sc->logging, &leafCertificate);
     UA_TrustListDataType_clear(&current);
-    res = checkIssuedCertificate(sc, res, tl->applicationPurpose,
+    res = checkIssuedCertificate(sc, res,
+                                 UA_GDSTrustList_hasApplicationPurpose(tl),
                                  &leafCertificate, "AddCertificate");
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -899,7 +897,7 @@ UA_GDSReceiver_stageManagedCertificate(UA_GDSReceiverContext *ctx,
      * other Purposes than the ApplicationCertificateType are not defined
      * (Part 12, 7.8.2.5). */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(tl->applicationPurpose) {
+    if(UA_GDSTrustList_hasApplicationPurpose(tl)) {
         UA_TrustListDataType trustList;
         res = getStagedTrustList(ctx, tl, &trustList);
         if(res == UA_STATUSCODE_GOOD)
@@ -1691,7 +1689,7 @@ UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
             UA_GDSReceiver_getTrustList(ctx, &certGroup->certificateGroupId);
         if(!tl)
             return UA_STATUSCODE_BADINTERNALERROR;
-        if(tl->handlesSize > 0)
+        if(!LIST_EMPTY(&tl->handles))
             return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
