@@ -2069,7 +2069,37 @@ static struct {
     UA_QualifiedName certificateGroups[4];
     UA_TrustListDataType trustLists[4];
     size_t certificatesSize;
+    UA_ManagedApplicationCertificate certificates[2];
 } applyCallback;
+
+static void
+clearAppliedCertificate(UA_ManagedApplicationCertificate *c) {
+    UA_QualifiedName_clear(&c->certificateGroup);
+    UA_NodeId_clear(&c->certificateTypeId);
+    UA_ByteString_clear(&c->certificate);
+    UA_Array_delete(c->issuerCertificates, c->issuerCertificatesSize,
+                    &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_String_clear(&c->privateKeyFormat);
+    UA_ByteString_clear(&c->privateKey);
+    memset(c, 0, sizeof(UA_ManagedApplicationCertificate));
+}
+
+static void
+copyAppliedCertificate(const UA_ManagedApplicationCertificate *src,
+                       UA_ManagedApplicationCertificate *dst) {
+    memset(dst, 0, sizeof(UA_ManagedApplicationCertificate));
+    UA_StatusCode res =
+        UA_QualifiedName_copy(&src->certificateGroup, &dst->certificateGroup);
+    res |= UA_NodeId_copy(&src->certificateTypeId, &dst->certificateTypeId);
+    res |= UA_ByteString_copy(&src->certificate, &dst->certificate);
+    res |= UA_Array_copy(src->issuerCertificates, src->issuerCertificatesSize,
+                         (void**)&dst->issuerCertificates,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+    dst->issuerCertificatesSize = src->issuerCertificatesSize;
+    res |= UA_String_copy(&src->privateKeyFormat, &dst->privateKeyFormat);
+    res |= UA_ByteString_copy(&src->privateKey, &dst->privateKey);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+}
 
 static void
 clearApplyCallbackChanges(void) {
@@ -2079,6 +2109,9 @@ clearApplyCallbackChanges(void) {
         UA_TrustListDataType_clear(&applyCallback.trustLists[i]);
     }
     applyCallback.trustListsSize = 0;
+    for(size_t i = 0; i < applyCallback.certificatesSize; i++)
+        clearAppliedCertificate(&applyCallback.certificates[i]);
+    applyCallback.certificatesSize = 0;
 }
 
 static void
@@ -2108,6 +2141,10 @@ applyChangesCallback(UA_Server *s, const UA_NodeId *applicationId,
                           UA_STATUSCODE_GOOD);
     }
     applyCallback.trustListsSize = changes->trustListsSize;
+    ck_assert_uint_le(changes->certificatesSize, 2);
+    for(size_t i = 0; i < changes->certificatesSize; i++)
+        copyAppliedCertificate(&changes->certificates[i],
+                               &applyCallback.certificates[i]);
     applyCallback.certificatesSize = changes->certificatesSize;
     return applyCallback.result;
 }
@@ -2474,6 +2511,520 @@ START_TEST(managedApplicationTrustListReadOnly) {
                       UA_STATUSCODE_BADNOTSUPPORTED);
     UA_NodeId_clear(&fileId);
     clearTrustListCallback();
+} END_TEST
+
+static UA_String privateKeyFormats[2] = {
+    UA_STRING_STATIC("PEM"), UA_STRING_STATIC("PKCS8")
+};
+
+/* The UpdateCertificate Method of a managed application */
+static UA_StatusCode
+callManagedUpdateCertificate(const UA_NodeId *applicationId,
+                             UA_NodeId *certificateGroupId,
+                             UA_NodeId *certificateTypeId,
+                             UA_ByteString *certificate,
+                             UA_ByteString *issuers, size_t issuersSize,
+                             UA_String *privateKeyFormat,
+                             UA_ByteString *privateKey) {
+    UA_String noFormat = UA_STRING_NULL;
+    UA_ByteString noKey = UA_BYTESTRING_NULL;
+    UA_Variant input[6], output;
+    UA_Variant_setScalar(&input[0], certificateGroupId,
+                         &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&input[1], certificateTypeId,
+                         &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&input[2], certificate, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setArray(&input[3], issuers, issuersSize,
+                        &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&input[4], privateKeyFormat ? privateKeyFormat :
+                         &noFormat, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&input[5], privateKey ? privateKey : &noKey,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_init(&output);
+    UA_StatusCode res = callObjectMethod(applicationId, "UpdateCertificate", 6,
+                                         input, &output);
+    if(res == UA_STATUSCODE_GOOD) {
+        /* ApplyChanges is required */
+        ck_assert(UA_Variant_hasScalarType(&output,
+                                           &UA_TYPES[UA_TYPES_BOOLEAN]));
+        ck_assert(*(UA_Boolean*)output.data);
+        UA_Variant_clear(&output);
+    }
+    return res;
+}
+
+/* The NodeId of the CertificateGroup at the index (see testGroupName) */
+static UA_NodeId
+findTestGroup(const UA_NodeId *applicationId, size_t index) {
+    UA_QualifiedName path[2] = {
+        UA_QUALIFIEDNAME(0, "CertificateGroups"), testGroupName(index)
+    };
+    return findChildNodeId(applicationId, 2, path);
+}
+
+static void
+assertAppliedCertificate(const UA_ManagedApplicationCertificate *c,
+                         const UA_QualifiedName *groupName,
+                         const UA_NodeId *certificateTypeId,
+                         const UA_ByteString *certificate,
+                         const UA_ByteString *issuer,
+                         const UA_String *privateKeyFormat,
+                         const UA_ByteString *privateKey) {
+    ck_assert(UA_QualifiedName_equal(&c->certificateGroup, groupName));
+    ck_assert(UA_NodeId_equal(&c->certificateTypeId, certificateTypeId));
+    ck_assert(UA_ByteString_equal(&c->certificate, certificate));
+    ck_assert_uint_eq(c->issuerCertificatesSize, issuer ? 1 : 0);
+    if(issuer)
+        ck_assert(UA_ByteString_equal(&c->issuerCertificates[0], issuer));
+    UA_String noFormat = UA_STRING_NULL;
+    UA_ByteString noKey = UA_BYTESTRING_NULL;
+    ck_assert(UA_String_equal(&c->privateKeyFormat,
+                              privateKeyFormat ? privateKeyFormat : &noFormat));
+    ck_assert(UA_ByteString_equal(&c->privateKey,
+                                  privateKey ? privateKey : &noKey));
+}
+
+/* UpdateCertificate stages the certificate of a CertificateGroup until
+ * ApplyChanges. The certificate is verified with the TrustList of the
+ * CertificateGroup for the Purpose ApplicationCertificateType. */
+START_TEST(managedApplicationUpdateCertificate) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    app.supportedPrivateKeyFormats = privateKeyFormats;
+    app.supportedPrivateKeyFormatsSize = 2;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
+    UA_ByteString applicationCertificate = {APPLICATION_CERT_DER_LENGTH,
+                                            APPLICATION_CERT_DER_DATA};
+    UA_ByteString rootCertificate = {ROOT_CERT_DER_LENGTH, ROOT_CERT_DER_DATA};
+    UA_String pkcs8 = UA_STRING("PKCS8");
+    UA_QualifiedName defaultGroup = testGroupName(0);
+    UA_NodeId nullGroupId = UA_NODEID_NULL;
+    switch(_i) {
+    case 0: {
+        /* The null CertificateGroupId selects the DefaultApplicationGroup.
+         * The new private key matches the certificate. */
+        ck_assert_uint_eq(callManagedUpdateCertificate(
+                              &app.nodeId, &nullGroupId,
+                              &rsaSha256CertificateType, &certificate,
+                              &rootCertificate, 1, &pkcs8, &privateKey),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(applyCallback.calls, 0);
+        ck_assert_uint_eq(callApplyChanges(&app.nodeId), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(applyCallback.calls, 1);
+        ck_assert_uint_eq(applyCallback.trustListsSize, 0);
+        ck_assert_uint_eq(applyCallback.certificatesSize, 1);
+        assertAppliedCertificate(&applyCallback.certificates[0], &defaultGroup,
+                                 &rsaSha256CertificateType, &certificate,
+                                 &rootCertificate, &pkcs8, &privateKey);
+        break;
+    }
+    case 1: {
+        /* The application keeps the private key. The DefaultHttpsGroup has
+         * no validation rules, so the issuer need not be in the
+         * TrustList. */
+        UA_NodeId groupId = findTestGroup(&app.nodeId, 1);
+        ck_assert_uint_eq(callManagedUpdateCertificate(
+                              &app.nodeId, &groupId, &httpsCertificateType,
+                              &applicationCertificate, NULL, 0, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(callApplyChanges(&app.nodeId), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(applyCallback.certificatesSize, 1);
+        UA_QualifiedName httpsGroup = testGroupName(1);
+        assertAppliedCertificate(&applyCallback.certificates[0], &httpsGroup,
+                                 &httpsCertificateType, &applicationCertificate,
+                                 NULL, NULL, NULL);
+        UA_NodeId_clear(&groupId);
+        break;
+    }
+    case 2: {
+        /* The issuer is not in the TrustList of the additional
+         * CertificateGroup */
+        UA_NodeId groupId = findTestGroup(&app.nodeId, 3);
+        ck_assert_uint_eq(callManagedUpdateCertificate(
+                              &app.nodeId, &groupId, &eccNistP256CertificateType,
+                              &applicationCertificate, NULL, 0, NULL, NULL),
+                          UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
+        ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                          UA_STATUSCODE_BADNOTHINGTODO);
+        UA_NodeId_clear(&groupId);
+        break;
+    }
+    default: {
+        /* The certificate is verified with the staged TrustList. Both
+         * changes are applied together. */
+        UA_ByteString issuers[2] = {
+            rootCertificate,
+            {INTERMEDIATE_CERT_DER_LENGTH, INTERMEDIATE_CERT_DER_DATA}
+        };
+        UA_ByteString crls[2] = {
+            {ROOT_EMPTY_CRL_PEM_LENGTH, ROOT_EMPTY_CRL_PEM_DATA},
+            {INTERMEDIATE_EMPTY_CRL_PEM_LENGTH, INTERMEDIATE_EMPTY_CRL_PEM_DATA}
+        };
+        UA_TrustListDataType update;
+        UA_TrustListDataType_init(&update);
+        update.specifiedLists = UA_TRUSTLISTMASKS_ISSUERCERTIFICATES |
+            UA_TRUSTLISTMASKS_ISSUERCRLS;
+        update.issuerCertificates = issuers;
+        update.issuerCertificatesSize = 2;
+        update.issuerCrls = crls;
+        update.issuerCrlsSize = 2;
+        ck_assert_uint_eq(callManagedUpdateCertificate(
+                              &app.nodeId, &nullGroupId,
+                              &rsaSha256CertificateType,
+                              &applicationCertificate, NULL, 0, NULL, NULL),
+                          UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
+        UA_NodeId fileId = findManagedTrustList(&app.nodeId, &defaultGroup);
+        ck_assert_uint_eq(writeTrustListFile(&fileId, &update),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(callManagedUpdateCertificate(
+                              &app.nodeId, &nullGroupId,
+                              &rsaSha256CertificateType,
+                              &applicationCertificate, NULL, 0, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(callApplyChanges(&app.nodeId), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(applyCallback.trustListsSize, 1);
+        ck_assert_uint_eq(applyCallback.trustLists[0].issuerCertificatesSize, 2);
+        ck_assert_uint_eq(applyCallback.certificatesSize, 1);
+        assertAppliedCertificate(&applyCallback.certificates[0], &defaultGroup,
+                                 &rsaSha256CertificateType,
+                                 &applicationCertificate, NULL, NULL, NULL);
+        UA_NodeId_clear(&fileId);
+        break;
+    }
+    }
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* UpdateCertificate fails without staging the certificate */
+START_TEST(managedApplicationUpdateCertificateFails) {
+    UA_ManagedApplication app, other;
+    initWritableApplication(&app, "App");
+    app.supportedPrivateKeyFormats = privateKeyFormats;
+    app.supportedPrivateKeyFormatsSize = 2;
+    if(_i == 6)
+        app.applyChanges = NULL;
+    initWritableApplication(&other, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &other,
+                                                           &other.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
+    UA_ByteString otherKey = {APPLICATION_KEY_DER_LENGTH,
+                              APPLICATION_KEY_DER_DATA};
+    UA_String pkcs8 = UA_STRING("PKCS8");
+    UA_String pfx = UA_STRING("PFX");
+    UA_NodeId groupId = UA_NODEID_NULL;
+    UA_NodeId typeId = rsaSha256CertificateType;
+    UA_String *format = NULL;
+    UA_ByteString *key = NULL;
+    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
+    switch(_i) {
+    case 0: /* A CertificateGroup of another application */
+        groupId = findTestGroup(&other.nodeId, 0);
+        break;
+    case 1: /* A CertificateType of another CertificateGroup */
+        typeId = eccNistP256CertificateType;
+        break;
+    case 2: /* A CertificateGroup without CertificateTypes */
+        groupId = findTestGroup(&app.nodeId, 2);
+        break;
+    case 3: /* A certificate that does not parse */
+        certificate = testTrustListEntries[0];
+        expected = UA_STATUSCODE_BADCERTIFICATEINVALID;
+        break;
+    case 4: /* A PrivateKeyFormat that is not supported */
+        format = &pfx;
+        key = &privateKey;
+        expected = UA_STATUSCODE_BADNOTSUPPORTED;
+        break;
+    case 5: /* A private key of another certificate */
+        format = &pkcs8;
+        key = &otherKey;
+        expected = UA_STATUSCODE_BADCERTIFICATEINVALID;
+        break;
+    default: /* Without the applyChanges callback */
+        expected = UA_STATUSCODE_BADNOTSUPPORTED;
+        break;
+    }
+    ck_assert_uint_eq(callManagedUpdateCertificate(&app.nodeId, &groupId,
+                                                   &typeId, &certificate,
+                                                   NULL, 0, format, key),
+                      expected);
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    ck_assert_uint_eq(applyCallback.calls, 0);
+    UA_NodeId_clear(&groupId);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* UpdateCertificate of a managed application waits for the transaction of
+ * the ServerConfiguration */
+START_TEST(managedApplicationUpdateCertificateTransaction) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
+                                            &rsaSha256CertificateType),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_NodeId nullGroupId = UA_NODEID_NULL;
+    ck_assert_uint_eq(callManagedUpdateCertificate(
+                          &app.nodeId, &nullGroupId, &rsaSha256CertificateType,
+                          &certificate, NULL, 0, NULL, NULL),
+                      UA_STATUSCODE_BADTRANSACTIONPENDING);
+    ck_assert_uint_eq(callApplyChanges(&app.nodeId),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* The arguments of the last getCertificates or getRejectedList callback */
+static struct {
+    size_t calls;
+    UA_StatusCode result; /* Returned by the callback */
+    UA_QualifiedName certificateGroup;
+} certificatesCallback;
+
+static void
+clearCertificatesCallback(void) {
+    UA_QualifiedName_clear(&certificatesCallback.certificateGroup);
+    memset(&certificatesCallback, 0, sizeof(certificatesCallback));
+}
+
+static UA_ByteString testCertificates[2] = {
+    {CERT_DER_LENGTH, CERT_DER_DATA},
+    {APPLICATION_CERT_DER_LENGTH, APPLICATION_CERT_DER_DATA}
+};
+
+/* A certificate of the RsaSha256ApplicationCertificateType and one of the
+ * HttpsCertificateType, regardless of the CertificateGroup */
+static UA_StatusCode
+getCertificatesCallback(UA_Server *s, const UA_NodeId *applicationId,
+                        void *applicationContext,
+                        const UA_QualifiedName *certificateGroup,
+                        size_t *certificatesSize,
+                        UA_NodeId **certificateTypeIds,
+                        UA_ByteString **certificates) {
+    certificatesCallback.calls++;
+    UA_QualifiedName_clear(&certificatesCallback.certificateGroup);
+    ck_assert_uint_eq(UA_QualifiedName_copy(certificateGroup,
+                                            &certificatesCallback.certificateGroup),
+                      UA_STATUSCODE_GOOD);
+    if(certificatesCallback.result != UA_STATUSCODE_GOOD)
+        return certificatesCallback.result;
+    UA_NodeId typeIds[2] = {rsaSha256CertificateType, httpsCertificateType};
+    ck_assert_uint_eq(UA_Array_copy(typeIds, 2, (void**)certificateTypeIds,
+                                    &UA_TYPES[UA_TYPES_NODEID]),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Array_copy(testCertificates, 2, (void**)certificates,
+                                    &UA_TYPES[UA_TYPES_BYTESTRING]),
+                      UA_STATUSCODE_GOOD);
+    *certificatesSize = 2;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+getRejectedListCallback(UA_Server *s, const UA_NodeId *applicationId,
+                        void *applicationContext, size_t *rejectedListSize,
+                        UA_ByteString **rejectedList) {
+    certificatesCallback.calls++;
+    if(certificatesCallback.result != UA_STATUSCODE_GOOD)
+        return certificatesCallback.result;
+    ck_assert_uint_eq(UA_Array_copy(testCertificates, 2, (void**)rejectedList,
+                                    &UA_TYPES[UA_TYPES_BYTESTRING]),
+                      UA_STATUSCODE_GOOD);
+    *rejectedListSize = 2;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Call a Method of the Object with the outputs */
+static UA_StatusCode
+callObjectMethodOutputs(const UA_NodeId *objectId, char *method,
+                        size_t inputSize, UA_Variant *input,
+                        size_t outputSize, UA_Variant *output) {
+    UA_QualifiedName methodName = UA_QUALIFIEDNAME(0, method);
+    UA_NodeId methodId = findChildNodeId(objectId, 1, &methodName);
+    UA_CallMethodRequest request;
+    UA_CallMethodRequest_init(&request);
+    request.objectId = *objectId;
+    request.methodId = methodId;
+    request.inputArgumentsSize = inputSize;
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    UA_StatusCode res = result.statusCode;
+    if(res == UA_STATUSCODE_GOOD) {
+        ck_assert_uint_eq(result.outputArgumentsSize, outputSize);
+        for(size_t i = 0; i < outputSize; i++)
+            ck_assert_uint_eq(UA_Variant_copy(&result.outputArguments[i],
+                                              &output[i]),
+                              UA_STATUSCODE_GOOD);
+    }
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&methodId);
+    return res;
+}
+
+/* GetCertificates returns the certificates of the CertificateTypes of the
+ * CertificateGroup. GetCertificates is optional in the
+ * ServerConfigurationType, so the Object references the Method of the type.
+ * Variant 7 copies the other Methods into the Objects. */
+START_TEST(managedApplicationGetCertificates) {
+    UA_Server_getConfig(server)->copyMethodsOnInstances = (_i == 7);
+    UA_ManagedApplication app, other;
+    initWritableApplication(&app, "App");
+    app.getCertificates = getCertificatesCallback;
+    if(_i == 5)
+        app.getCertificates = NULL;
+    if(_i == 6)
+        certificatesCallback.result = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+    initWritableApplication(&other, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &other,
+                                                           &other.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_NodeId groupId = UA_NODEID_NULL;
+    size_t groupIndex = 0;
+    size_t expectedIndex = 0; /* In testCertificates */
+    size_t expectedSize = 1;
+    size_t expectedCalls = 1;
+    UA_StatusCode expected = UA_STATUSCODE_GOOD;
+    switch(_i) {
+    case 1: /* The DefaultHttpsGroup */
+        groupIndex = 1;
+        groupId = findTestGroup(&app.nodeId, 1);
+        expectedIndex = 1;
+        break;
+    case 2: /* No certificate of the CertificateTypes of the group */
+        groupIndex = 3;
+        groupId = findTestGroup(&app.nodeId, 3);
+        expectedSize = 0;
+        break;
+    case 3: /* A CertificateGroup without CertificateTypes */
+        groupId = findTestGroup(&app.nodeId, 2);
+        expectedSize = 0;
+        expectedCalls = 0;
+        break;
+    case 4: /* A CertificateGroup of another application */
+        groupId = findTestGroup(&other.nodeId, 0);
+        expected = UA_STATUSCODE_BADINVALIDARGUMENT;
+        expectedCalls = 0;
+        break;
+    case 5: /* Without the callback */
+        expected = UA_STATUSCODE_BADNOTSUPPORTED;
+        expectedCalls = 0;
+        break;
+    case 6: /* The callback fails */
+        expected = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+        break;
+    default: /* The null CertificateGroupId selects the
+              * DefaultApplicationGroup */
+        break;
+    }
+
+    UA_Variant input, output[2];
+    UA_Variant_setScalar(&input, &groupId, &UA_TYPES[UA_TYPES_NODEID]);
+    memset(output, 0, sizeof(output));
+    ck_assert_uint_eq(callObjectMethodOutputs(&app.nodeId, "GetCertificates",
+                                              1, &input, 2, output),
+                      expected);
+    ck_assert_uint_eq(certificatesCallback.calls, expectedCalls);
+    if(expectedCalls > 0) {
+        UA_QualifiedName groupName = testGroupName(groupIndex);
+        ck_assert(UA_QualifiedName_equal(&certificatesCallback.certificateGroup,
+                                         &groupName));
+    }
+    if(expected == UA_STATUSCODE_GOOD) {
+        ck_assert(UA_Variant_hasArrayType(&output[0], &UA_TYPES[UA_TYPES_NODEID]));
+        ck_assert(UA_Variant_hasArrayType(&output[1],
+                                          &UA_TYPES[UA_TYPES_BYTESTRING]));
+        ck_assert(!UA_Variant_isScalar(&output[0]));
+        ck_assert(!UA_Variant_isScalar(&output[1]));
+        ck_assert_uint_eq(output[0].arrayLength, expectedSize);
+        ck_assert_uint_eq(output[1].arrayLength, expectedSize);
+        if(expectedSize > 0) {
+            UA_NodeId expectedType = (expectedIndex == 0) ?
+                rsaSha256CertificateType : httpsCertificateType;
+            ck_assert(UA_NodeId_equal((UA_NodeId*)output[0].data,
+                                      &expectedType));
+            ck_assert(UA_ByteString_equal((UA_ByteString*)output[1].data,
+                                          &testCertificates[expectedIndex]));
+        }
+    }
+    UA_Variant_clear(&output[0]);
+    UA_Variant_clear(&output[1]);
+
+    /* The Method of the type stays without the callback */
+    if(_i == 0 || _i == 7) {
+        UA_NodeId methodId = UA_NS0ID(SERVERCONFIGURATIONTYPE_GETCERTIFICATES);
+        ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+        serverStarted = false;
+        ck_assert(nodeExists(methodId));
+        UA_MethodCallback callback = NULL;
+        ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId,
+                                                          &callback),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(callback == NULL);
+    }
+    UA_NodeId_clear(&groupId);
+    clearTrustListCallback();
+    clearCertificatesCallback();
+} END_TEST
+
+/* GetRejectedList returns the list of the callback. It is empty without the
+ * callback. */
+START_TEST(managedApplicationGetRejectedList) {
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    app.getRejectedList = (_i == 1) ? NULL : getRejectedListCallback;
+    if(_i == 2)
+        certificatesCallback.result = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_Variant output;
+    UA_Variant_init(&output);
+    UA_StatusCode res = callObjectMethodOutputs(&app.nodeId, "GetRejectedList",
+                                                0, NULL, 1, &output);
+    if(_i == 2) {
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
+    } else {
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_Variant_hasArrayType(&output,
+                                          &UA_TYPES[UA_TYPES_BYTESTRING]));
+        ck_assert(!UA_Variant_isScalar(&output));
+        size_t expectedSize = (_i == 0) ? 2 : 0;
+        ck_assert_uint_eq(output.arrayLength, expectedSize);
+        for(size_t i = 0; i < expectedSize; i++)
+            ck_assert(UA_ByteString_equal(&((UA_ByteString*)output.data)[i],
+                                          &testCertificates[i]));
+    }
+    ck_assert_uint_eq(certificatesCallback.calls, (_i == 1) ? 0 : 1);
+    UA_Variant_clear(&output);
+    clearTrustListCallback();
+    clearCertificatesCallback();
 } END_TEST
 
 /* Without an RSA endpoint, no certificate type can be updated. The
@@ -3346,6 +3897,11 @@ main(void) {
     tcase_add_loop_test(tc, managedApplicationAddCertificate, 0, 3);
     tcase_add_loop_test(tc, managedApplicationRemoveCertificate, 0, 4);
     tcase_add_test(tc, managedApplicationTrustListReadOnly);
+    tcase_add_loop_test(tc, managedApplicationUpdateCertificate, 0, 4);
+    tcase_add_loop_test(tc, managedApplicationUpdateCertificateFails, 0, 7);
+    tcase_add_test(tc, managedApplicationUpdateCertificateTransaction);
+    tcase_add_loop_test(tc, managedApplicationGetCertificates, 0, 8);
+    tcase_add_loop_test(tc, managedApplicationGetRejectedList, 0, 3);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);
 #endif

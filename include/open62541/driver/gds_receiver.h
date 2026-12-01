@@ -45,6 +45,23 @@
  * ServerConfiguration; otherwise it is read-only. The MaxTrustListSize of the
  * application applies to these TrustLists.
  *
+ * The receiver owns the Method nodes that it serves. The start replaces the
+ * callbacks and node contexts that the application set on them, and the stop
+ * removes them without restoring those of the application. These are
+ * UpdateCertificate, CreateSigningRequest, GetRejectedList and ApplyChanges of
+ * the ServerConfiguration, and OpenWithMasks, CloseAndUpdate, AddCertificate
+ * and RemoveCertificate of the TrustLists of its DefaultApplicationGroup and
+ * DefaultUserTokenGroup. From the first Object of a managed application until
+ * the stop, it also owns the Methods that the Objects of the managed
+ * applications and their TrustLists reference. Without
+ * ``copyMethodsOnInstances`` (the default), these are the shared Method nodes
+ * of the ServerConfigurationType, of its DefaultApplicationGroup and of the
+ * CertificateGroupType. GetCertificates is optional, so the Objects of the
+ * managed applications reference the Method of the ServerConfigurationType in
+ * any case. The receiver rejects calls on other Objects of these types,
+ * usually with Bad_NotImplemented. Objects that the application serves itself
+ * need Method nodes of their own.
+ *
  * The receiver has one transaction (Part 12, 7.10.2). It belongs to the
  * Object of its first change: the ServerConfiguration or the Object of a
  * managed application. Until it ends, a change to another Object returns
@@ -95,13 +112,20 @@ typedef struct UA_ManagedCertificateGroup {
 typedef struct {
     UA_QualifiedName certificateGroup;
     UA_NodeId certificateTypeId;
+
+    /* The first certificate of the Certificate argument. Further
+     * certificates in the argument are dropped. */
     UA_ByteString certificate;
+
+    /* The IssuerCertificates argument */
     size_t issuerCertificatesSize;
     UA_ByteString *issuerCertificates;
 
     /* Empty if the application keeps its private key, e.g. after a
      * CreateSigningRequest. Otherwise the new private key in one of the
-     * SupportedPrivateKeyFormats. */
+     * SupportedPrivateKeyFormats. The receiver checks that a PEM or PKCS8
+     * private key matches the certificate. It does not check other
+     * formats. */
     UA_String privateKeyFormat;
     UA_ByteString privateKey;
 } UA_ManagedApplicationCertificate;
@@ -138,19 +162,21 @@ typedef struct {
  * with the SecurityAdmin Role on an encrypted SecureChannel. With
  * UA_ENABLE_RBAC, the receiver restricts the Methods of the
  * ServerConfiguration Object to the SecurityAdmin Role. It does NOT restrict
- * the Objects of the managed applications or the Methods of the
- * ServerConfigurationType that these Objects reference. With
- * allPermissionsForAnonymous (the default), EVERY Session can call them, e.g.
- * CreateSigningRequest with the private key of a managed application. The
- * receiver does not check the SecurityMode of the SecureChannel either.
+ * the Objects of the managed applications, their TrustLists or the Methods
+ * of the ServerConfigurationType, the TrustListType and the FileType that
+ * these Objects reference. With allPermissionsForAnonymous (the default),
+ * EVERY Session can call them, e.g. CreateSigningRequest with the private key
+ * of a managed application, or UpdateCertificate, CloseAndUpdate and
+ * ApplyChanges to replace its certificates and TrustLists. The receiver does
+ * not check the SecurityMode of the SecureChannel either.
  *
  * Until this is fixed, restrict these Methods in the AccessControl plugin
  * (getUserExecutableOnObject). Do NOT use managed applications in production
  * without this restriction.
  *
  * TODO: Set RolePermissions for the Objects of the managed applications, their
- * CertificateGroups and the Methods of the ServerConfigurationType, and check
- * the SecurityMode. */
+ * CertificateGroups and TrustLists and the Methods that they reference, and
+ * check the SecurityMode. */
 typedef struct UA_ManagedApplication {
     /* The Object in the ManagedApplications Folder. A null NodeId creates a
      * NodeId in namespace 1. The BrowseName is also used as the
@@ -202,14 +228,18 @@ typedef struct UA_ManagedApplication {
     /* The managed application keeps its certificates, private keys and
      * TrustList. The receiver reads them through the callbacks below. Changes
      * are staged by the driver and delivered via the ``applyChanges`` callback.
-     */
+     * The receiver takes ownership of the data that a callback returns. Use
+     * the allocator of open62541 for it, e.g. UA_Array_copy. */
 
     /* Application-specific data. */
     void *context;
 
     /* Copy the TrustList of a CertificateGroup. The receiver uses the copy
      * when a Client reads the TrustList and as the base of the staged changes.
-     * If NULL, the TrustList Methods return Bad_NotSupported.
+     * It also verifies the certificates of UpdateCertificate with it. If NULL,
+     * the TrustList Methods return Bad_NotSupported, and so does
+     * UpdateCertificate for a CertificateGroup with the Purpose
+     * ApplicationCertificateType.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
@@ -239,7 +269,10 @@ typedef struct UA_ManagedApplication {
                                      size_t *rejectedListSize,
                                      UA_ByteString **rejectedList);
 
-    /* Get the certificates of a CertificateGroup (GetCertificates). If NULL,
+    /* Get the certificates of a CertificateGroup (GetCertificates). The
+     * receiver drops the certificates of CertificateTypes that are not in the
+     * CertificateGroup. For a CertificateGroup without CertificateTypes, it
+     * returns empty lists and does not call the callback. If NULL,
      * GetCertificates returns Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
@@ -293,8 +326,8 @@ typedef struct UA_ManagedApplication {
      * no changes. If the callback fails, the receiver returns its error to the
      * Client. The transaction ends in both cases. AddCertificate and
      * RemoveCertificate call it right away with the changed TrustList. If
-     * NULL, the TrustLists are read-only, and the Methods that change them
-     * return Bad_NotSupported.
+     * NULL, the TrustLists are read-only, and AddCertificate,
+     * RemoveCertificate and UpdateCertificate return Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.
@@ -306,10 +339,7 @@ typedef struct UA_ManagedApplication {
                                   const UA_ManagedApplicationChanges *changes);
 } UA_ManagedApplication;
 
-/* Add a managed application. The receiver copies ``app``. A started receiver
- * adds the Object to the ManagedApplications Folder immediately. Otherwise,
- * the receiver adds the Object when it starts. The Methods of the Object use
- * the callbacks of ``app``. This function is thread-safe.
+/* Add a managed application. The receiver copies ``app``.
  *
  * @param receiver The GDS Receiver driver.
  * @param app The managed application. If ``app->nodeId`` is null, the
