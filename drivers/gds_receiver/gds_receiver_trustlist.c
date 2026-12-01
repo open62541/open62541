@@ -17,7 +17,8 @@
  * write until CloseAndUpdate. */
 
 /* The nodes of the TrustLists of the ServerConfiguration. The optional
- * Properties have standard NodeIds. */
+ * Properties have standard NodeIds. The Namespace Zero nodeset leaves them
+ * out, so the receiver adds them with these NodeIds. */
 static const struct {
     UA_UInt32 objectId;
     UA_UInt32 groupId;
@@ -53,13 +54,13 @@ UA_GDSReceiver_initTrustLists(UA_GDSReceiverContext *ctx) {
         tl->objectId = UA_NODEID_NUMERIC(0, serverTrustListNodes[i].objectId);
         tl->certificateGroupId =
             UA_NODEID_NUMERIC(0, serverTrustListNodes[i].groupId);
-        tl->lastUpdateTimeId =
+        tl->propertyIds.lastUpdateTime =
             UA_NODEID_NUMERIC(0, serverTrustListNodes[i].lastUpdateTimeId);
-        tl->lastModifiedTimeId =
+        tl->propertyIds.lastModifiedTime =
             UA_NODEID_NUMERIC(0, serverTrustListNodes[i].lastModifiedTimeId);
-        tl->maxByteStringLengthId =
+        tl->propertyIds.maxByteStringLength =
             UA_NODEID_NUMERIC(0, serverTrustListNodes[i].maxByteStringLengthId);
-        tl->activityTimeoutId =
+        tl->propertyIds.activityTimeout =
             UA_NODEID_NUMERIC(0, serverTrustListNodes[i].activityTimeoutId);
         tl->lastUpdateTime = now;
         LIST_INIT(&tl->handles);
@@ -105,9 +106,9 @@ UA_GDSTrustList_getTrustList(UA_GDSTrustList *tl,
     if(res != UA_STATUSCODE_GOOD)
         return res;
     if(tl->application)
-        return UA_GDSManagedApplication_getTrustList(tl->receiver->drv.server,
-                                                     tl->application,
-                                                     tl->groupIndex, trustList);
+        return UA_GDSManagedApplication_getTrustList(
+            tl->receiver->drv.server, tl->application,
+            UA_GDSTrustList_groupIndex(tl), trustList);
     return tl->certGroup->getTrustList(tl->certGroup, trustList);
 }
 
@@ -132,7 +133,6 @@ UA_GDSReceiver_trustListOpenForWrite(UA_GDSReceiverContext *ctx) {
 static void
 gdsTrustListRemoveHandle(UA_GDSTrustList *tl, UA_GDSTrustListHandle *h) {
     LIST_REMOVE(h, entry);
-    tl->handlesSize--;
     UA_ByteString_clear(&h->data);
     UA_free(h);
 }
@@ -152,6 +152,16 @@ UA_GDSTrustList_maxSize(const UA_GDSTrustList *tl) {
     if(tl->application)
         return tl->application->app.maxTrustListSize;
     return UA_Server_getConfig(tl->receiver->drv.server)->maxTrustListSize;
+}
+
+UA_Boolean
+UA_GDSTrustList_hasApplicationPurpose(const UA_GDSTrustList *tl) {
+    UA_Server *server = tl->receiver->drv.server;
+    if(tl->application)
+        return UA_GDSManagedApplication_hasApplicationPurpose(
+            server, tl->application, UA_GDSTrustList_groupIndex(tl));
+    /* Of the ServerConfiguration, only the DefaultApplicationGroup */
+    return tl->certGroup == &UA_Server_getConfig(server)->secureChannelPKI;
 }
 
 /* The TrustList is opened for the Session of a Method call. OpenWithMasks
@@ -225,7 +235,6 @@ gdsTrustListOpen(UA_FileTransferFileBackend *b, const UA_String path, UA_Byte mo
     h->id = tl->nextHandle;
     h->mode = mode;
     LIST_INSERT_HEAD(&tl->handles, h, entry);
-    tl->handlesSize++;
     *handle = h->id;
     return UA_STATUSCODE_GOOD;
 }
@@ -379,9 +388,9 @@ gdsTrustListFileNode(const UA_GDSTrustList *tl, size_t index, UA_NodeId *id) {
     if(index == GDS_FILE_OBJECT)
         return UA_NodeId_copy(&tl->objectId, id);
     if(index == GDS_FILE_LASTMODIFIED)
-        return UA_NodeId_copy(&tl->lastModifiedTimeId, id);
+        return UA_NodeId_copy(&tl->propertyIds.lastModifiedTime, id);
     if(index == GDS_FILE_MAXLENGTH)
-        return UA_NodeId_copy(&tl->maxByteStringLengthId, id);
+        return UA_NodeId_copy(&tl->propertyIds.maxByteStringLength, id);
     UA_QualifiedName name =
         UA_QUALIFIEDNAME(0, (char*)(uintptr_t)gdsFilePropertyNames[index]);
     UA_BrowsePathResult bpr =
@@ -394,49 +403,26 @@ gdsTrustListFileNode(const UA_GDSTrustList *tl, size_t index, UA_NodeId *id) {
     return res;
 }
 
-/* Add an optional FileType Property to the TrustList Object. A numeric NodeId
- * with identifier 0 is replaced by the new NodeId. The Property gets the
- * AccessRestrictions of the Object. The Namespace Zero nodeset leaves out
- * these Properties for the TrustLists of the ServerConfiguration, so they are
- * created with their standard NodeIds. An existing node with the NodeId is
- * used: one of the current owner, one captured from the application or, with
- * fromServer, one transferred from the server. */
+/* Add an optional FileType Property to the TrustList Object. An existing
+ * node with the NodeId is used: one of the current owner, one captured from
+ * the application or, with fromServer, one transferred from the server. */
 static UA_StatusCode
 gdsTrustListAddProperty(UA_GDSTrustList *tl, UA_NodeId *id, char *name,
-                        const void *value, const UA_DataType *type,
-                        UA_Boolean *fromServer) {
+                        const UA_Variant *value, UA_Boolean *fromServer) {
     UA_Server *server = tl->receiver->drv.server;
     const void *owner;
     UA_StatusCode res = UA_Server_getNodeOwner(server, *id, &owner);
-    if(res == UA_STATUSCODE_GOOD) {
-        if(owner == UA_Server_getCurrentNodeOwner(server))
-            return UA_STATUSCODE_GOOD;
-        if(owner != server || !fromServer)
-            return UA_Server_transferNodeOwnership(server, *id, NULL);
-        res = UA_Server_transferNodeOwnership(server, *id, server);
-        *fromServer = (res == UA_STATUSCODE_GOOD);
-        return res;
-    }
-    if(res != UA_STATUSCODE_BADNODEIDUNKNOWN)
-        return res;
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.displayName = UA_LOCALIZEDTEXT("", name);
-    attr.dataType = type->typeId;
-    attr.valueRank = UA_VALUERANK_SCALAR;
-    attr.accessLevel = UA_ACCESSLEVELMASK_READ;
-    UA_Variant_setScalar(&attr.value, (void*)(uintptr_t)value, type);
-    UA_NodeId newId;
-    res = UA_Server_addVariableNode(server, *id, tl->objectId, UA_NS0ID(HASPROPERTY),
-                                    UA_QUALIFIEDNAME(0, name), UA_NS0ID(PROPERTYTYPE),
-                                    attr, NULL, &newId);
+    if(res == UA_STATUSCODE_BADNODEIDUNKNOWN)
+        return UA_GDSReceiver_addProperty(server, &tl->objectId, id, name,
+                                          value, NULL);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    UA_NodeId_clear(id);
-    *id = newId;
-    UA_AccessRestrictionType restrictions = 0;
-    if(UA_Server_readAccessRestrictions(server, tl->objectId, &restrictions) ==
-       UA_STATUSCODE_GOOD && restrictions != 0)
-        res = UA_Server_writeAccessRestrictions(server, *id, restrictions);
+    if(owner == UA_Server_getCurrentNodeOwner(server))
+        return UA_STATUSCODE_GOOD;
+    if(owner != server || !fromServer)
+        return UA_Server_transferNodeOwnership(server, *id, NULL);
+    res = UA_Server_transferNodeOwnership(server, *id, server);
+    *fromServer = (res == UA_STATUSCODE_GOOD);
     return res;
 }
 
@@ -447,16 +433,15 @@ static UA_StatusCode
 gdsTrustListSetActivityTimeout(UA_GDSTrustList *tl, UA_Double timeout) {
     UA_Server *server = tl->receiver->drv.server;
     if(timeout == 0.0)
-        return driverDeleteNode(&tl->receiver->drv, tl->activityTimeoutId);
-    UA_StatusCode res = gdsTrustListAddProperty(tl, &tl->activityTimeoutId,
-                                              "ActivityTimeout", &timeout,
-                                              &UA_TYPES[UA_TYPES_DURATION],
+        return driverDeleteNode(&tl->receiver->drv, tl->propertyIds.activityTimeout);
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &timeout, &UA_TYPES[UA_TYPES_DURATION]);
+    UA_StatusCode res = gdsTrustListAddProperty(tl, &tl->propertyIds.activityTimeout,
+                                              "ActivityTimeout", &value,
                                               &tl->serverActivityTimeout);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    UA_Variant value;
-    UA_Variant_setScalar(&value, &timeout, &UA_TYPES[UA_TYPES_DURATION]);
-    return UA_Server_writeValue(server, tl->activityTimeoutId, value);
+    return UA_Server_writeValue(server, tl->propertyIds.activityTimeout, value);
 }
 
 /* The driver is registered but hasn't started yet. Transfer the nodes of the
@@ -488,15 +473,17 @@ gdsTrustListPrepareFile(UA_GDSTrustList *tl) {
         UA_NodeId_clear(&id);
     }
 
+    UA_DateTime lastModified = tl->lastUpdateTime;
     UA_UInt32 maxLength = 0;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &lastModified, &UA_TYPES[UA_TYPES_DATETIME]);
     if(res == UA_STATUSCODE_GOOD)
-        res = gdsTrustListAddProperty(tl, &tl->lastModifiedTimeId, "LastModifiedTime",
-                                      &tl->lastUpdateTime, &UA_TYPES[UA_TYPES_DATETIME],
-                                      NULL);
+        res = gdsTrustListAddProperty(tl, &tl->propertyIds.lastModifiedTime,
+                                      "LastModifiedTime", &value, NULL);
+    UA_Variant_setScalar(&value, &maxLength, &UA_TYPES[UA_TYPES_UINT32]);
     if(res == UA_STATUSCODE_GOOD)
-        res = gdsTrustListAddProperty(tl, &tl->maxByteStringLengthId,
-                                      "MaxByteStringLength", &maxLength,
-                                      &UA_TYPES[UA_TYPES_UINT32], NULL);
+        res = gdsTrustListAddProperty(tl, &tl->propertyIds.maxByteStringLength,
+                                      "MaxByteStringLength", &value, NULL);
     return res;
 }
 
@@ -519,9 +506,9 @@ gdsTrustListReleaseFile(UA_GDSTrustList *tl) {
            res != UA_STATUSCODE_BADINVALIDSTATE)
             return res;
     }
-    UA_StatusCode res = driverDeleteNode(tl->driver, tl->maxByteStringLengthId);
+    UA_StatusCode res = driverDeleteNode(tl->driver, tl->propertyIds.maxByteStringLength);
     if(res == UA_STATUSCODE_GOOD)
-        res = driverDeleteNode(tl->driver, tl->lastModifiedTimeId);
+        res = driverDeleteNode(tl->driver, tl->propertyIds.lastModifiedTime);
     if(res == UA_STATUSCODE_GOOD)
         tl->fileNodes = 0;
     return res;
@@ -638,11 +625,11 @@ UA_GDSTrustList_stop(UA_GDSTrustList *tl) {
         UA_Variant value;
         UA_Variant_setScalar(&value, &zero, &UA_TYPES[UA_TYPES_DURATION]);
         UA_DRIVER_WITH_OWNER(server, server, res,
-                             returnServerVariable(ctx, tl->activityTimeoutId, value));
+                             returnServerVariable(ctx, tl->propertyIds.activityTimeout, value));
         if(res == UA_STATUSCODE_GOOD)
             tl->serverActivityTimeout = false;
     } else {
-        res = driverDeleteNode(&ctx->drv, tl->activityTimeoutId);
+        res = driverDeleteNode(&ctx->drv, tl->propertyIds.activityTimeout);
     }
     el->unlock(el);
     return res;
@@ -674,10 +661,6 @@ UA_GDSReceiver_startTrustLists(UA_GDSReceiverContext *ctx) {
             res == UA_STATUSCODE_GOOD; i++) {
         UA_GDSTrustList *tl = &ctx->serverTrustLists[i];
         tl->certGroup = getCertGroup(ctx->drv.server, &tl->objectId);
-        /* Only the DefaultApplicationGroup has the Purpose
-         * ApplicationCertificateType */
-        UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
-        tl->applicationPurpose = (tl->certGroup == &sc->secureChannelPKI);
         res = UA_GDSTrustList_start(tl, timeout);
     }
     if(res != UA_STATUSCODE_GOOD)
