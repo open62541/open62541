@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 
 #include <readline/readline.h>
 #include <readline/history.h>
@@ -618,27 +619,25 @@ browseService(void) {
     UA_AttributeOperand_clear(&ao);
 }
 
-static char *nodeClassNames[] = {
-    "Unspecified  ",
-    "Object       ",
-    "Variable     ",
-    "Method       ",
-    "ObjectType   ",
-    "VariableType ",
-    "ReferenceType",
-    "DataType     ",
-    "View         "
-};
+static const char *
+nodeClassName(UA_NodeClass nodeClass) {
+    switch(nodeClass) {
+    case UA_NODECLASS_OBJECT:        return "Object       ";
+    case UA_NODECLASS_VARIABLE:      return "Variable     ";
+    case UA_NODECLASS_METHOD:        return "Method       ";
+    case UA_NODECLASS_OBJECTTYPE:    return "ObjectType   ";
+    case UA_NODECLASS_VARIABLETYPE:  return "VariableType ";
+    case UA_NODECLASS_REFERENCETYPE: return "ReferenceType";
+    case UA_NODECLASS_DATATYPE:      return "DataType     ";
+    case UA_NODECLASS_VIEW:          return "View         ";
+    default:                         return "Unspecified  ";
+    }
+}
 
 static void
 exploreRecursive(char *pathString, size_t pos, const UA_NodeId current,
                  UA_NodeClass nc, size_t depth) {
-    size_t targetlevel = 0;
-    while(nc) {
-        ++targetlevel;
-        nc = (UA_NodeClass)((size_t)nc >> 1);
-    }
-    printf("%s %.*s\n", nodeClassNames[targetlevel], (int)pos, pathString);
+    printf("%s %.*s\n", nodeClassName(nc), (int)pos, pathString);
 
     if(depth == 0)
         return;
