@@ -9,9 +9,11 @@
 #include "gds_receiver_internal.h"
 #include <open62541/plugin/nodestore.h>
 
+#include <stddef.h>
+
 #ifdef UA_ENABLE_DRIVER_GDS_RECEIVER
 
-#define STATIC_NS0ID(ID) {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_##ID}}
+#define GDS_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 /* OutputArguments metadata is resolved dynamically and may have changed. */
 static UA_StatusCode
@@ -31,29 +33,56 @@ checkGDSMethodArguments(size_t inputSize, size_t expectedInputSize,
     return checkGDSMethodOutputArguments(outputSize, expectedOutputSize);
 }
 
+/* The CertificateGroups of the ServerConfiguration, the
+ * DefaultApplicationGroup first. Each holds the UA_CertificateGroup of the
+ * server config at the offset. The optional Properties of the TrustLists have
+ * standard NodeIds. The Namespace Zero nodeset leaves them out, so the
+ * receiver adds them with these NodeIds. */
+static const struct {
+    UA_String browseName;
+    UA_UInt32 purposeId; /* 0 for no Purpose */
+    size_t certGroupOffset;
+    UA_UInt32 groupId;
+    UA_UInt32 trustListId;
+    UA_UInt32 lastUpdateTimeId;
+    UA_UInt32 lastModifiedTimeId;
+    UA_UInt32 maxByteStringLengthId;
+    UA_UInt32 activityTimeoutId;
+} serverCertificateGroupNodes[UA_GDSRECEIVER_SERVERTRUSTLISTS] = {
+    {UA_STRING_STATIC("DefaultApplicationGroup"),
+     UA_NS0ID_APPLICATIONCERTIFICATETYPE,
+     offsetof(UA_ServerConfig, secureChannelPKI),
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_LASTUPDATETIME,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_LASTMODIFIEDTIME,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_MAXBYTESTRINGLENGTH,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ACTIVITYTIMEOUT},
+    {UA_STRING_STATIC("DefaultUserTokenGroup"),
+     0,
+     offsetof(UA_ServerConfig, sessionPKI),
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_LASTUPDATETIME,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_LASTMODIFIEDTIME,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_MAXBYTESTRINGLENGTH,
+     UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ACTIVITYTIMEOUT}
+};
+
 UA_CertificateGroup*
 getCertGroup(UA_Server *server, const UA_NodeId *objectId) {
-    UA_ServerConfig *sc = UA_Server_getConfig(server);
-
-    static UA_NodeId defaultApplicationTrustList =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
-    static UA_NodeId defaultUserTokenTrustList =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST);
-    static UA_NodeId defaultApplicationGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    static UA_NodeId defaultUserTokenGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP);
-
-    if(UA_NodeId_equal(objectId, &defaultApplicationGroup) ||
-       UA_NodeId_equal(objectId, &defaultApplicationTrustList)) {
-        return &sc->secureChannelPKI;
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++) {
+        const UA_NodeId groupId =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].groupId);
+        const UA_NodeId trustListId =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].trustListId);
+        if(!UA_NodeId_equal(objectId, &groupId) &&
+           !UA_NodeId_equal(objectId, &trustListId))
+            continue;
+        UA_Byte *config = (UA_Byte*)UA_Server_getConfig(server);
+        return (UA_CertificateGroup*)(void*)
+            (config + serverCertificateGroupNodes[i].certGroupOffset);
     }
-
-    if(UA_NodeId_equal(objectId, &defaultUserTokenGroup) ||
-       UA_NodeId_equal(objectId, &defaultUserTokenTrustList)) {
-        return &sc->sessionPKI;
-    }
-
     return NULL;
 }
 
@@ -120,13 +149,24 @@ UA_GDSReceiver_addProperty(UA_Server *server, const UA_NodeId *objectId,
     return res;
 }
 
-static UA_StatusCode
-writeGroupVariables(UA_GDSReceiverContext *ctx) {
-    UA_Server *server = ((UA_GDSReceiver*)ctx)->drv.server;
-    UA_ServerConfig *config = UA_Server_getConfig(server);
+static void
+clearServerCertificateGroups(UA_GDSReceiverContext *ctx) {
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++) {
+        UA_GDSServerCertificateGroup *g = &ctx->serverCertificateGroups[i];
+        UA_Array_delete(g->group.certificateTypes, g->group.certificateTypesSize,
+                        &UA_TYPES[UA_TYPES_NODEID]);
+        memset(g, 0, sizeof(UA_GDSServerCertificateGroup));
+    }
+}
 
-    /* Advertise only the certificate types that can be updated. These are the
-     * permitted types for UpdateCertificate and CreateSigningRequest. */
+/* Describe the CertificateGroups of the ServerConfiguration like the
+ * CertificateGroups of a managed application. The DefaultApplicationGroup
+ * has the CertificateTypes that can be updated: the permitted types for
+ * UpdateCertificate and CreateSigningRequest. The DefaultUserTokenGroup has
+ * none. The BrowseNames are static. */
+static UA_StatusCode
+describeServerCertificateGroups(UA_GDSReceiverContext *ctx) {
+    UA_ServerConfig *config = UA_Server_getConfig(ctx->drv.server);
     const UA_NodeId knownCertificateTypes[2] = {
         UA_NODEID_NUMERIC(0, UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE),
         UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE)
@@ -138,24 +178,114 @@ writeGroupVariables(UA_GDSReceiverContext *ctx) {
             certificateTypes[certificateTypesSize++] = knownCertificateTypes[i];
     }
 
-    UA_String supportedPrivateKeyFormats[2] =
-        {UA_STRING("PEM"), UA_STRING("PKCS8")};
-    size_t supportedPrivateKeyFormatsSize = 2;
+    clearServerCertificateGroups(ctx);
+    UA_GDSServerCertificateGroup *groups = ctx->serverCertificateGroups;
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++) {
+        groups[i].certificateGroupId =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].groupId);
+        groups[i].group.browseName.name = serverCertificateGroupNodes[i].browseName;
+        if(serverCertificateGroupNodes[i].purposeId != 0)
+            groups[i].group.purpose =
+                UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].purposeId);
+    }
+    UA_StatusCode res =
+        UA_Array_copy(certificateTypes, certificateTypesSize,
+                      (void**)&groups[0].group.certificateTypes,
+                      &UA_TYPES[UA_TYPES_NODEID]);
+    if(res == UA_STATUSCODE_GOOD)
+        groups[0].group.certificateTypesSize = certificateTypesSize;
+    return res;
+}
+
+UA_StatusCode
+UA_GDSReceiver_getServerCertificateGroupInfo(UA_GDSReceiverContext *ctx,
+                                             const UA_NodeId *certificateGroupId,
+                                             UA_GDSCertificateGroupInfo *info) {
+    UA_Server *server = ctx->drv.server;
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++) {
+        const UA_GDSServerCertificateGroup *g = &ctx->serverCertificateGroups[i];
+        if(!UA_NodeId_equal(&g->certificateGroupId, certificateGroupId))
+            continue;
+        UA_CertificateGroup *certGroup = getCertGroup(server, certificateGroupId);
+        if(!certGroup)
+            return UA_STATUSCODE_BADINTERNALERROR;
+        info->group = g->group;
+        info->writable = true;
+        info->receiverHoldsKeys = true;
+        info->maxTrustListSize = UA_Server_getConfig(server)->maxTrustListSize;
+        info->privateKeyFormatsSize = UA_GDSRECEIVER_PRIVATEKEYFORMATS;
+        info->privateKeyFormats = UA_GDSReceiver_privateKeyFormats;
+        info->hasTrustList = UA_GDSReceiver_hasTrustList(certGroup);
+        info->certGroup = certGroup;
+        return UA_STATUSCODE_GOOD;
+    }
+    return UA_STATUSCODE_BADINTERNALERROR;
+}
+
+UA_StatusCode
+UA_GDSReceiver_startTrustLists(UA_GDSReceiverContext *ctx) {
+    UA_StatusCode res = UA_GDSReceiver_setActivityTimeout(ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    /* The NodeIds of the ServerConfiguration are numeric and need no copy */
+    const UA_NodeId serverConfigurationId = UA_NS0ID(SERVERCONFIGURATION);
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS &&
+            res == UA_STATUSCODE_GOOD; i++) {
+        const UA_NodeId groupId =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].groupId);
+        UA_GDSTrustList *tl =
+            UA_GDSReceiver_newTrustList(ctx, &serverConfigurationId, &groupId);
+        if(!tl) {
+            res = UA_STATUSCODE_BADOUTOFMEMORY;
+            break;
+        }
+        tl->objectId =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].trustListId);
+        tl->propertyIds.lastUpdateTime =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].lastUpdateTimeId);
+        tl->propertyIds.lastModifiedTime =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].lastModifiedTimeId);
+        tl->propertyIds.maxByteStringLength =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].maxByteStringLengthId);
+        tl->propertyIds.activityTimeout =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].activityTimeoutId);
+        res = writeLastUpdateVariable(ctx, tl);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_GDSTrustList_start(tl, ctx->activityTimeout);
+    }
+    if(res != UA_STATUSCODE_GOOD)
+        UA_GDSReceiver_stopTrustLists(ctx);
+    return res;
+}
+
+void
+UA_GDSReceiver_stopTrustLists(UA_GDSReceiverContext *ctx) {
+    const UA_NodeId serverConfigurationId = UA_NS0ID(SERVERCONFIGURATION);
+    UA_GDSReceiver_deleteTrustLists(ctx, &serverConfigurationId);
+}
+
+static UA_StatusCode
+writeGroupVariables(UA_GDSReceiverContext *ctx) {
+    UA_Server *server = ((UA_GDSReceiver*)ctx)->drv.server;
+    UA_StatusCode retval = describeServerCertificateGroups(ctx);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* Set variables. The server writes the MaxTrustListSize of the config at
      * startup. Update savedVariableIds when more variables are written. */
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     retval |= writeGDSNs0VariableArray(server, UA_NS0ID(SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS),
-                                       supportedPrivateKeyFormats, supportedPrivateKeyFormatsSize,
+                                       (UA_String*)(uintptr_t)UA_GDSReceiver_privateKeyFormats,
+                                       UA_GDSRECEIVER_PRIVATEKEYFORMATS,
                                        &UA_TYPES[UA_TYPES_STRING]);
 
+    /* Advertise the CertificateTypes that can be updated */
+    const UA_ManagedCertificateGroup *appGroup =
+        &ctx->serverCertificateGroups[0].group;
     retval |= writeGDSNs0VariableArray(server, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES),
-                                       certificateTypes, certificateTypesSize,
+                                       appGroup->certificateTypes,
+                                       appGroup->certificateTypesSize,
                                        &UA_TYPES[UA_TYPES_NODEID]);
-
-    /* The file transfer drivers serve OpenCount */
-    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++)
-        retval |= writeLastUpdateVariable(ctx, &ctx->serverTrustLists[i]);
     return retval;
 }
 
@@ -179,21 +309,27 @@ updateCertificateAction(UA_Server *server,
        !UA_Variant_hasScalarType(&input[5], &UA_TYPES[UA_TYPES_BYTESTRING])) /*PrivateKey*/
         return UA_STATUSCODE_BADTYPEMISMATCH;
 
-    UA_NodeId *certificateGroupId = (UA_NodeId *)input[0].data;
-    UA_NodeId *certificateTypeId = (UA_NodeId *)input[1].data;
-    UA_ByteString *certificate = (UA_ByteString *)input[2].data;
-    /* TODO: Process issuer certificates */
-    /* UA_ByteString *issuerCertificates = ((UA_ByteString *)input[3].data); */
-    /* size_t issuerCertificatesSize = input[3].arrayLength; */
-    UA_String *privateKeyFormat = (UA_String *)input[4].data;
-    UA_ByteString *privateKey = (UA_ByteString *)input[5].data;
+    const UA_NodeId *certificateGroupId = (const UA_NodeId *)input[0].data;
+    const UA_NodeId *certificateTypeId = (const UA_NodeId *)input[1].data;
 
+    /* The TrustList of the CertificateGroup of the ServerConfiguration. A
+     * null CertificateGroupId selects the DefaultApplicationGroup (Part 12,
+     * 7.10.5). */
+    const UA_NodeId defaultApplicationGroup =
+        UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[0].groupId);
+    if(UA_NodeId_isNull(certificateGroupId))
+        certificateGroupId = &defaultApplicationGroup;
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    res =
-        UA_GDSReceiver_stageCertificateUpdate(ctx, sessionId,
-                                              certificateGroupId,
-                                              certificateTypeId, certificate,
-                                              privateKeyFormat, privateKey);
+    UA_GDSTrustList *tl =
+        UA_GDSReceiver_findTrustList(ctx, objectId, certificateGroupId);
+    if(!tl)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    res = UA_GDSReceiver_stageCertificateUpdate(
+        ctx, tl, sessionId, certificateTypeId,
+        (const UA_ByteString*)input[2].data, input[3].arrayLength,
+        (const UA_ByteString*)input[3].data, (const UA_String*)input[4].data,
+        (const UA_ByteString*)input[5].data);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -280,7 +416,9 @@ applyChangesAction(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    return UA_GDSReceiver_applyChangesForSession(ctx, NULL, sessionId);
+    const UA_NodeId serverConfigurationId = UA_NS0ID(SERVERCONFIGURATION);
+    return UA_GDSReceiver_applyChangesForSession(ctx, &serverConfigurationId,
+                                                 sessionId);
 }
 
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_addCertificateAction) {
@@ -370,14 +508,66 @@ UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_closeAndUpdateAction) {
                                                  fileHandle, output);
 }
 
+/* A Method of the ServerConfiguration or of its TrustLists that the receiver
+ * implements */
+typedef struct {
+    UA_UInt32 methodId;
+    UA_MethodCallback callback;
+} ServerMethod;
+
+/* The Methods of the ServerConfiguration */
+static const ServerMethod serverConfigurationMethods[] = {
+    {UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE, updateCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST, createSigningRequestAction},
+    {UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, getRejectedListAction},
+    {UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, applyChangesAction}
+};
+
+/* The Methods of the TrustListType of the TrustLists of the
+ * ServerConfiguration. They find the TrustList by the Object. */
+static const ServerMethod serverTrustListMethods[] = {
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
+     UA_GDSReceiver_addCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ADDCERTIFICATE,
+     UA_GDSReceiver_addCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE,
+     UA_GDSReceiver_removeCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_REMOVECERTIFICATE,
+     UA_GDSReceiver_removeCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
+     UA_GDSReceiver_openWithMasksAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPENWITHMASKS,
+     UA_GDSReceiver_openWithMasksAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE,
+     UA_GDSReceiver_closeAndUpdateAction},
+    {UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_CLOSEANDUPDATE,
+     UA_GDSReceiver_closeAndUpdateAction}
+};
+
 static UA_StatusCode
-setMethodCallback(UA_GDSReceiverContext *ctx, UA_NodeId methodId,
-                  UA_MethodCallback callback) {
-    UA_Server *server = ((UA_GDSReceiver*)ctx)->drv.server;
-    UA_StatusCode res = UA_Server_setNodeContext(server, methodId, ctx);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    return UA_Server_setMethodNodeCallback(server, methodId, callback);
+setMethodCallbacks(UA_GDSReceiverContext *ctx, const ServerMethod *methods,
+                   size_t methodsSize) {
+    UA_Server *server = ctx->drv.server;
+    for(size_t i = 0; i < methodsSize; i++) {
+        UA_NodeId methodId = UA_NODEID_NUMERIC(0, methods[i].methodId);
+        UA_StatusCode res = UA_Server_setNodeContext(server, methodId, ctx);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_Server_setMethodNodeCallback(server, methodId,
+                                                  methods[i].callback);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+clearMethodCallbacks(UA_Server *server, const ServerMethod *methods,
+                     size_t methodsSize) {
+    for(size_t i = 0; i < methodsSize; i++) {
+        UA_NodeId methodId = UA_NODEID_NUMERIC(0, methods[i].methodId);
+        UA_Server_setMethodNodeCallback(server, methodId, NULL);
+        UA_Server_setNodeContext(server, methodId, NULL);
+    }
 }
 
 /* The ServerConfiguration Variables that writeGroupVariables and
@@ -436,18 +626,10 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx) {
     UA_StatusCode retval = writeGroupVariables(ctx);
 
     /* Set method callbacks */
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_UPDATECERTIFICATE), updateCertificateAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CREATESIGNINGREQUEST), createSigningRequestAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_GETREJECTEDLIST), getRejectedListAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_APPLYCHANGES), applyChangesAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE), UA_GDSReceiver_addCertificateAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ADDCERTIFICATE), UA_GDSReceiver_addCertificateAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE), UA_GDSReceiver_removeCertificateAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_REMOVECERTIFICATE), UA_GDSReceiver_removeCertificateAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS), UA_GDSReceiver_openWithMasksAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPENWITHMASKS), UA_GDSReceiver_openWithMasksAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE), UA_GDSReceiver_closeAndUpdateAction);
-    retval |= setMethodCallback(ctx, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_CLOSEANDUPDATE), UA_GDSReceiver_closeAndUpdateAction);
+    retval |= setMethodCallbacks(ctx, serverConfigurationMethods,
+                                 GDS_ARRAY_SIZE(serverConfigurationMethods));
+    retval |= setMethodCallbacks(ctx, serverTrustListMethods,
+                                 GDS_ARRAY_SIZE(serverTrustListMethods));
     if(retval != UA_STATUSCODE_GOOD)
         clearNS0PushManagement(ctx);
     return retval;
@@ -456,30 +638,15 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx) {
 void
 clearNS0PushManagement(UA_GDSReceiverContext *ctx) {
     UA_Server *server = ((UA_GDSReceiver*)ctx)->drv.server;
-    static const UA_UInt32 methodIds[] = {
-        UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST,
-        UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST,
-        UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ADDCERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_REMOVECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPENWITHMASKS,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_CLOSEANDUPDATE
-    };
-
-    for(size_t i = 0; i < sizeof(methodIds) / sizeof(methodIds[0]); i++) {
-        UA_NodeId methodId = UA_NODEID_NUMERIC(0, methodIds[i]);
-        UA_Server_setMethodNodeCallback(server, methodId, NULL);
-        UA_Server_setNodeContext(server, methodId, NULL);
-    }
+    clearMethodCallbacks(server, serverConfigurationMethods,
+                         GDS_ARRAY_SIZE(serverConfigurationMethods));
+    clearMethodCallbacks(server, serverTrustListMethods,
+                         GDS_ARRAY_SIZE(serverTrustListMethods));
 
     /* The FileType Properties of the TrustLists are restored by the file
      * transfer drivers */
     restoreVariables(ctx);
+    clearServerCertificateGroups(ctx);
 }
 
 #ifdef UA_ENABLE_RBAC
@@ -560,8 +727,6 @@ UA_GDSReceiver_setRolePermissions(UA_Server *server,
     return retval;
 }
 
-#define GDS_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-
 static void
 toNodeIds(const UA_UInt32 *ids, size_t size, UA_NodeId *nodeIds) {
     for(size_t i = 0; i < size; i++)
@@ -570,39 +735,8 @@ toNodeIds(const UA_UInt32 *ids, size_t size, UA_NodeId *nodeIds) {
 
 UA_StatusCode
 initGDSRolePermissions(UA_Server *server) {
-    const UA_UInt32 publicVisibleNodes[] = {
-        UA_NS0ID_SERVERCONFIGURATION,
-        UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST,
-        UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST,
-        UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS
-    };
-
-    const UA_UInt32 protectedSubtrees[] = {
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP
-    };
-
-    const UA_UInt32 callObjectIds[] = {
-        UA_NS0ID_SERVERCONFIGURATION,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST
-    };
-
-    const UA_UInt32 methodIds[] = {
-        UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST,
-        UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST,
-        UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ADDCERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_REMOVECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPENWITHMASKS,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE,
-        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_CLOSEANDUPDATE,
+    /* The FileType Methods of the TrustLists */
+    const UA_UInt32 fileMethodIds[] = {
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPEN,
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_OPEN,
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_READ,
@@ -616,16 +750,39 @@ initGDSRolePermissions(UA_Server *server) {
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_SETPOSITION,
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_SETPOSITION
     };
+    const size_t configMethodsSize = GDS_ARRAY_SIZE(serverConfigurationMethods);
+    const size_t trustListMethodsSize = GDS_ARRAY_SIZE(serverTrustListMethods);
 
-    UA_NodeId publicVisible[GDS_ARRAY_SIZE(publicVisibleNodes)];
-    UA_NodeId subtrees[GDS_ARRAY_SIZE(protectedSubtrees)];
-    UA_NodeId callObjects[GDS_ARRAY_SIZE(callObjectIds)];
-    UA_NodeId methods[GDS_ARRAY_SIZE(methodIds)];
-    toNodeIds(publicVisibleNodes, GDS_ARRAY_SIZE(publicVisibleNodes),
-              publicVisible);
-    toNodeIds(protectedSubtrees, GDS_ARRAY_SIZE(protectedSubtrees), subtrees);
-    toNodeIds(callObjectIds, GDS_ARRAY_SIZE(callObjectIds), callObjects);
-    toNodeIds(methodIds, GDS_ARRAY_SIZE(methodIds), methods);
+    /* The ServerConfiguration, its Methods and the CertificateGroups Folder */
+    UA_NodeId publicVisible[GDS_ARRAY_SIZE(serverConfigurationMethods) + 2];
+    publicVisible[0] = UA_NS0ID(SERVERCONFIGURATION);
+    for(size_t i = 0; i < configMethodsSize; i++)
+        publicVisible[1 + i] =
+            UA_NODEID_NUMERIC(0, serverConfigurationMethods[i].methodId);
+    publicVisible[1 + configMethodsSize] =
+        UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS);
+
+    /* The CertificateGroups with all children, and the ServerConfiguration
+     * and the TrustLists, whose Methods are called */
+    UA_NodeId subtrees[UA_GDSRECEIVER_SERVERTRUSTLISTS];
+    UA_NodeId callObjects[UA_GDSRECEIVER_SERVERTRUSTLISTS + 1];
+    callObjects[0] = UA_NS0ID(SERVERCONFIGURATION);
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++) {
+        subtrees[i] = UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].groupId);
+        callObjects[1 + i] =
+            UA_NODEID_NUMERIC(0, serverCertificateGroupNodes[i].trustListId);
+    }
+
+    /* The Methods of the ServerConfiguration and of the TrustLists */
+    UA_NodeId methods[GDS_ARRAY_SIZE(serverConfigurationMethods) +
+                      GDS_ARRAY_SIZE(serverTrustListMethods) +
+                      GDS_ARRAY_SIZE(fileMethodIds)];
+    UA_NodeId *method = methods;
+    for(size_t i = 0; i < configMethodsSize; i++)
+        *method++ = UA_NODEID_NUMERIC(0, serverConfigurationMethods[i].methodId);
+    for(size_t i = 0; i < trustListMethodsSize; i++)
+        *method++ = UA_NODEID_NUMERIC(0, serverTrustListMethods[i].methodId);
+    toNodeIds(fileMethodIds, GDS_ARRAY_SIZE(fileMethodIds), method);
     return UA_GDSReceiver_setRolePermissions(
         server, GDS_ARRAY_SIZE(publicVisible), publicVisible,
         GDS_ARRAY_SIZE(subtrees), subtrees,

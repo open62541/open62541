@@ -38,12 +38,11 @@ typedef struct {
 } UA_GDSCertificateInfo;
 
 /* The single transaction of the receiver (Part 12, 7.10.2). It belongs to the
- * Object of its first change: the ServerConfiguration or a managed
- * application. */
+ * Session and to the configuration Object of its first change: the
+ * ServerConfiguration or the Object of a managed application. */
 typedef struct {
-    UA_Server *server;
     UA_NodeId sessionId;
-    UA_GDSManagedApplication *application; /* NULL for the ServerConfiguration */
+    UA_NodeId configurationId;
     UA_GDSTransactionState state;
     size_t certGroupSize;
     UA_CertificateGroup *certGroups;
@@ -80,18 +79,18 @@ typedef struct UA_GDSTrustListHandle {
 } UA_GDSTrustListHandle;
 
 /* A TrustList Object of a CertificateGroup, served by a file transfer driver.
- * The receiver lists the TrustList while it has a driver. */
+ */
 typedef struct UA_GDSTrustList {
-    /* The TrustList Object and its CertificateGroup Object */
+    /* The TrustList Object, its CertificateGroup Object and the configuration
+     * Object of the CertificateGroup: the ServerConfiguration or the Object of
+     * a managed application */
     UA_NodeId objectId;
     UA_NodeId certificateGroupId;
+    UA_NodeId configurationId;
 
-    /* The source of the TrustList. Exactly one of certGroup and application
-     * is set: a CertificateGroup of the Server, or a managed application with
-     * this TrustList in its trustLists. */
+    /* The receiver that serves the TrustList. It derives the
+     * UA_GDSCertificateGroupInfo of the CertificateGroup for each request. */
     UA_GDSReceiverContext *receiver;
-    UA_CertificateGroup *certGroup;
-    UA_GDSManagedApplication *application;
 
     /* The Properties of the TrustList Object. LastUpdateTime is mandatory.
      * The receiver adds a missing optional Property with its NodeId. A
@@ -105,8 +104,8 @@ typedef struct UA_GDSTrustList {
     UA_Boolean activityTimeoutCreated; /* The receiver added the Property */
     UA_UtcTime lastUpdateTime;
 
-    /* The file transfer driver that serves the TrustList. The TrustList is
-     * in the served TrustLists of the receiver exactly while it has a
+    /* The TrustLists of the receiver own the TrustList. The file transfer
+     * driver serves it. The TrustList is served exactly while it has a
      * driver. */
     LIST_ENTRY(UA_GDSTrustList) pointers;
     UA_Driver *driver;
@@ -121,22 +120,47 @@ struct UA_GDSManagedApplication {
     UA_ManagedApplication app;
     UA_Boolean nodeAdded; /* The receiver added the Object */
 
-    /* The TrustLists of the CertificateGroups: the DefaultApplicationGroup,
-     * then app.additionalCertificateGroups in their order. The
-     * certificateGroupId of a TrustList is the NodeId of its CertificateGroup
-     * Object. NULL while the Object is not added. */
-    UA_GDSTrustList *trustLists;
+    /* The NodeIds of the CertificateGroup Objects: the
+     * DefaultApplicationGroup, then app.additionalCertificateGroups in their
+     * order. NULL while the Object is not added. Their TrustLists are in the
+     * TrustLists of the receiver. */
+    UA_NodeId *certificateGroupIds;
 };
-
-/* The index of the CertificateGroup of a TrustList of a managed application */
-static UA_INLINE size_t
-UA_GDSTrustList_groupIndex(const UA_GDSTrustList *tl) {
-    return (size_t)(tl - tl->application->trustLists);
-}
 
 /* The TrustLists of the DefaultApplicationGroup and the DefaultUserTokenGroup
  * of the ServerConfiguration */
 #define UA_GDSRECEIVER_SERVERTRUSTLISTS 2
+
+/* A CertificateGroup of the ServerConfiguration, described like a
+ * CertificateGroup of a managed application */
+typedef struct {
+    UA_NodeId certificateGroupId;
+    UA_ManagedCertificateGroup group;
+} UA_GDSServerCertificateGroup;
+
+/* What a request needs to know about a CertificateGroup of the
+ * ServerConfiguration or of a managed application. It is derived for each
+ * request and points into the descriptions of the receiver. */
+typedef struct {
+    /* The BrowseName, the Purpose and the CertificateTypes that
+     * UpdateCertificate can update */
+    UA_ManagedCertificateGroup group;
+
+    /* Of the configuration Object of the CertificateGroup */
+    UA_Boolean writable;          /* The TrustList and the certificates */
+    UA_Boolean receiverHoldsKeys; /* A certificate without a PrivateKey must
+                                   * match a key that the receiver holds */
+    UA_UInt32 maxTrustListSize;   /* In bytes, 0 for no limit */
+    size_t privateKeyFormatsSize;
+    const UA_String *privateKeyFormats;
+
+    /* The source of the TrustList. Exactly one of certGroup and application
+     * is set. hasTrustList is false if the source cannot provide the
+     * TrustList. Use UA_GDSCertificateGroupInfo_getTrustList. */
+    UA_Boolean hasTrustList;
+    UA_CertificateGroup *certGroup;
+    const UA_ManagedApplication *application;
+} UA_GDSCertificateGroupInfo;
 
 /* ServerConfiguration Variables that the started receiver writes */
 #define UA_GDSRECEIVER_SAVEDVARIABLES 4
@@ -145,8 +169,12 @@ struct UA_GDSReceiverContext {
     UA_Driver drv;
     UA_Boolean initialized;
     UA_GDSTransaction transaction;
-    UA_GDSTrustList serverTrustLists[UA_GDSRECEIVER_SERVERTRUSTLISTS];
-    LIST_HEAD(, UA_GDSTrustList) trustLists; /* The served TrustLists */
+    /* Set while the receiver is started */
+    UA_GDSServerCertificateGroup
+        serverCertificateGroups[UA_GDSRECEIVER_SERVERTRUSTLISTS];
+    /* The TrustLists of the ServerConfiguration and of the managed
+     * applications */
+    LIST_HEAD(, UA_GDSTrustList) trustLists;
     UA_Double activityTimeout; /* Of the TrustLists, set at the start */
     /* The values before the start. They are restored when the receiver stops.
      * An empty Variant is not restored. */
@@ -162,21 +190,33 @@ struct UA_GDSReceiverContext {
 };
 
 UA_StatusCode
-UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
+UA_GDSTransaction_init(UA_GDSTransaction *transaction,
                        const UA_NodeId sessionId,
-                       UA_GDSManagedApplication *application);
+                       const UA_NodeId *configurationId);
 
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
 
-/* Stage a copy of the certificate in the pending transaction. It replaces
- * the staged certificate of the same CertificateGroup and CertificateType. */
-UA_StatusCode
-UA_GDSTransaction_addCertificateInfo(UA_GDSTransaction *transaction,
-                                     const UA_GDSCertificateInfo *info);
+/* Allocate a TrustList of the CertificateGroup of the configuration Object
+ * and add it to the TrustLists of the receiver. The caller sets the NodeIds
+ * of the TrustList Object and its Properties and starts it. */
+UA_GDSTrustList *
+UA_GDSReceiver_newTrustList(UA_GDSReceiverContext *ctx,
+                            const UA_NodeId *configurationId,
+                            const UA_NodeId *certificateGroupId);
 
+/* Stop and free the TrustLists of the configuration Object. All TrustLists
+ * for NULL. */
 void
-UA_GDSReceiver_initTrustLists(UA_GDSReceiverContext *ctx);
+UA_GDSReceiver_deleteTrustLists(UA_GDSReceiverContext *ctx,
+                                const UA_NodeId *configurationId);
+
+/* The served TrustList of the CertificateGroup of the configuration Object.
+ * NULL if the Object has no such CertificateGroup. */
+UA_GDSTrustList *
+UA_GDSReceiver_findTrustList(UA_GDSReceiverContext *ctx,
+                             const UA_NodeId *configurationId,
+                             const UA_NodeId *certificateGroupId);
 
 /* The served TrustList of a TrustList Object or CertificateGroup */
 UA_GDSTrustList *
@@ -185,56 +225,71 @@ UA_GDSReceiver_getTrustList(UA_GDSReceiverContext *ctx, const UA_NodeId *id);
 UA_GDSTrustListHandle *
 UA_GDSTrustList_findHandle(UA_GDSTrustList *tl, UA_UInt32 id);
 
-/* Can the CertificateGroup of the TrustList provide its TrustList. Returns
- * Bad_NotSupported otherwise. */
+/* Derive the info of a CertificateGroup of the configuration Object: the
+ * ServerConfiguration or the Object of a managed application. Returns
+ * Bad_InternalError if the Object has no such CertificateGroup. */
 UA_StatusCode
-UA_GDSTrustList_checkSource(const UA_GDSTrustList *tl);
+UA_GDSReceiver_getCertificateGroupInfo(UA_GDSReceiverContext *ctx,
+                                       const UA_NodeId *configurationId,
+                                       const UA_NodeId *certificateGroupId,
+                                       UA_GDSCertificateGroupInfo *info);
 
-/* Copy the lists of trustList->specifiedLists from the CertificateGroup of
- * the TrustList and set specifiedLists to the copied lists. Returns
- * Bad_NotSupported if the CertificateGroup cannot provide its TrustList. */
+/* UA_GDSReceiver_getCertificateGroupInfo for the CertificateGroup of the
+ * TrustList */
+static UA_INLINE UA_StatusCode
+UA_GDSTrustList_getCertificateGroupInfo(const UA_GDSTrustList *tl,
+                                        UA_GDSCertificateGroupInfo *info) {
+    return UA_GDSReceiver_getCertificateGroupInfo(tl->receiver,
+                                                  &tl->configurationId,
+                                                  &tl->certificateGroupId,
+                                                  info);
+}
+
+/* UA_GDSReceiver_getCertificateGroupInfo for the ServerConfiguration */
 UA_StatusCode
-UA_GDSTrustList_getTrustList(UA_GDSTrustList *tl,
-                             UA_TrustListDataType *trustList);
+UA_GDSReceiver_getServerCertificateGroupInfo(UA_GDSReceiverContext *ctx,
+                                             const UA_NodeId *certificateGroupId,
+                                             UA_GDSCertificateGroupInfo *info);
 
-/* Can the TrustList be changed. A managed application needs the
- * applyChanges callback. */
+/* UA_GDSReceiver_getCertificateGroupInfo for a managed application */
+UA_StatusCode
+UA_GDSManagedApplication_getCertificateGroupInfo(UA_GDSReceiverContext *ctx,
+                                                 const UA_NodeId *configurationId,
+                                                 const UA_NodeId *certificateGroupId,
+                                                 UA_GDSCertificateGroupInfo *info);
+
+/* Copy the lists of trustList->specifiedLists from the source of the
+ * TrustList and set specifiedLists to the copied lists. Returns
+ * Bad_NotSupported if the source cannot provide the TrustList. */
+UA_StatusCode
+UA_GDSCertificateGroupInfo_getTrustList(const UA_GDSCertificateGroupInfo *info,
+                                        UA_Server *server,
+                                        UA_TrustListDataType *trustList);
+
+/* The Purpose of the CertificateGroup is the ApplicationCertificateType. Only
+ * then the validation rules of Part 4 apply to the TrustList (Part 12,
+ * 7.8.2.5). Deriving the Purpose can look up the CertificateTypes in the
+ * information model. */
 UA_Boolean
-UA_GDSTrustList_writable(const UA_GDSTrustList *tl);
+UA_GDSCertificateGroupInfo_hasApplicationPurpose(
+    const UA_GDSCertificateGroupInfo *info, UA_Server *server);
 
-/* The maximum size of the TrustList in bytes, 0 for no limit */
-UA_UInt32
-UA_GDSTrustList_maxSize(const UA_GDSTrustList *tl);
-
-/* The Purpose of the CertificateGroup of the TrustList is the
- * ApplicationCertificateType. Only then the validation rules of Part 4 apply
- * to the TrustList (Part 12, 7.8.2.5). */
+/* Is the CertificateType one of the CertificateTypes of the CertificateGroup */
 UA_Boolean
-UA_GDSTrustList_hasApplicationPurpose(const UA_GDSTrustList *tl);
+UA_GDSReceiver_hasCertificateType(const UA_ManagedCertificateGroup *group,
+                                  const UA_NodeId *certificateTypeId);
 
-/* UA_GDSTrustList_getTrustList for the CertificateGroup at groupIndex of a
- * managed application with a getTrustList callback */
+/* UA_GDSCertificateGroupInfo_getTrustList for a managed application with a
+ * getTrustList callback */
 UA_StatusCode
 UA_GDSManagedApplication_getTrustList(UA_Server *server,
-                                      UA_GDSManagedApplication *ma,
-                                      size_t groupIndex,
+                                      const UA_ManagedApplication *app,
+                                      const UA_ManagedCertificateGroup *group,
                                       UA_TrustListDataType *trustList);
-
-/* UA_GDSTrustList_hasApplicationPurpose for the CertificateGroup at
- * groupIndex of a managed application */
-UA_Boolean
-UA_GDSManagedApplication_hasApplicationPurpose(
-    UA_Server *server, const UA_GDSManagedApplication *ma, size_t groupIndex);
 
 /* Is any TrustList open for writing */
 UA_Boolean
 UA_GDSReceiver_trustListOpenForWrite(UA_GDSReceiverContext *ctx);
-
-/* Is the TrustList part of the pending transaction: open for writing, or
- * staged by CloseAndUpdate. Then no Session can open it for reading (Part 12,
- * 7.8.2.2 and 7.8.2.3). */
-UA_Boolean
-UA_GDSTrustList_inTransaction(const UA_GDSTrustList *tl);
 
 /* Add the optional Properties of the TrustList Object. Then register and
  * start a file transfer driver for it. A failed start leaves the TrustList
@@ -242,16 +297,17 @@ UA_GDSTrustList_inTransaction(const UA_GDSTrustList *tl);
 UA_StatusCode
 UA_GDSTrustList_start(UA_GDSTrustList *tl, UA_Double activityTimeout);
 
-/* Stop, remove and free the file transfer driver of the TrustList */
-void
-UA_GDSTrustList_stop(UA_GDSTrustList *tl);
+/* Set the ActivityTimeout of the TrustLists from the parameter of the
+ * receiver. Returns Bad_InvalidArgument for a parameter of another type. */
+UA_StatusCode
+UA_GDSReceiver_setActivityTimeout(UA_GDSReceiverContext *ctx);
 
-/* Set the ActivityTimeout of the TrustLists and start the TrustLists of the
- * ServerConfiguration */
+/* Set the ActivityTimeout of the TrustLists. Then add and start the
+ * TrustLists of the ServerConfiguration. */
 UA_StatusCode
 UA_GDSReceiver_startTrustLists(UA_GDSReceiverContext *ctx);
 
-/* Stop the TrustLists of the ServerConfiguration */
+/* Stop and free the TrustLists of the ServerConfiguration */
 void
 UA_GDSReceiver_stopTrustLists(UA_GDSReceiverContext *ctx);
 
@@ -326,6 +382,12 @@ UA_Boolean
 UA_GDSReceiver_certificateTypeSupported(UA_ServerConfig *sc,
                                         const UA_NodeId *certificateTypeId);
 
+/* The PrivateKey formats that the receiver can decode. They are the
+ * SupportedPrivateKeyFormats of the ServerConfiguration. */
+#define UA_GDSRECEIVER_PRIVATEKEYFORMATS 2
+extern const UA_String
+UA_GDSReceiver_privateKeyFormats[UA_GDSRECEIVER_PRIVATEKEYFORMATS];
+
 UA_StatusCode
 writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl);
 
@@ -339,15 +401,12 @@ UA_GDSReceiver_addProperty(UA_Server *server, const UA_NodeId *objectId,
                            UA_NodeId *id, char *name, const UA_Variant *value,
                            UA_Boolean *created);
 
-UA_Boolean
-UA_GDSReceiver_transactionPending(UA_GDSReceiverContext *ctx);
-
-/* ApplyChanges on the ServerConfiguration (application NULL) or on the
+/* ApplyChanges on a configuration Object: the ServerConfiguration or the
  * Object of a managed application. Returns Bad_NothingToDo if the
  * transaction belongs to another Object. */
 UA_StatusCode
 UA_GDSReceiver_applyChangesForSession(UA_GDSReceiverContext *ctx,
-                                     UA_GDSManagedApplication *application,
+                                     const UA_NodeId *configurationId,
                                      const UA_NodeId *sessionId);
 
 /* Apply the transaction of a managed application with its applyChanges
@@ -395,26 +454,19 @@ UA_GDSReceiver_openTrustListWithMask(UA_GDSReceiverContext *ctx, UA_GDSTrustList
 UA_StatusCode
 UA_GDSReceiver_getRejectedList(UA_GDSReceiverContext *ctx, size_t outputSize,
                               UA_Variant *output);
+/* UpdateCertificate for the CertificateGroup of the TrustList (Part 12,
+ * 7.10.5): of the ServerConfiguration or of a managed application. The
+ * certificate is staged in the transaction until ApplyChanges. */
 UA_StatusCode
-UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx, const UA_NodeId *sessionId,
-                                const UA_NodeId *certificateGroupId,
-                                const UA_NodeId *certificateTypeId,
-                                const UA_ByteString *certificate,
-                                const UA_String *privateKeyFormat,
-                                const UA_ByteString *privateKey);
-/* UpdateCertificate of a managed application for the CertificateGroup of the
- * TrustList. The caller checked that the CertificateType belongs to the
- * CertificateGroup. */
-UA_StatusCode
-UA_GDSReceiver_stageManagedCertificate(UA_GDSReceiverContext *ctx,
-                                       UA_GDSTrustList *tl,
-                                       const UA_NodeId *sessionId,
-                                       const UA_NodeId *certificateTypeId,
-                                       const UA_ByteString *certificate,
-                                       size_t issuerCertificatesSize,
-                                       const UA_ByteString *issuerCertificates,
-                                       const UA_String *privateKeyFormat,
-                                       const UA_ByteString *privateKey);
+UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
+                                      UA_GDSTrustList *tl,
+                                      const UA_NodeId *sessionId,
+                                      const UA_NodeId *certificateTypeId,
+                                      const UA_ByteString *certificate,
+                                      size_t issuerCertificatesSize,
+                                      const UA_ByteString *issuerCertificates,
+                                      const UA_String *privateKeyFormat,
+                                      const UA_ByteString *privateKey);
 
 UA_StatusCode
 UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
