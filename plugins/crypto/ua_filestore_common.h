@@ -17,6 +17,7 @@
 #ifdef UA_ARCHITECTURE_WIN32
 #include <direct.h>
 #include <errno.h>
+#include <io.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -34,6 +35,7 @@
 #define UA_rewinddir rewinddir
 #define UA_closedir closedir
 #define UA_mkdir(path, mode) _mkdir(path)
+#define UA_chmod(path, mode) _chmod(path, mode)
 #define UA_fopen fopen
 #define UA_fread fread
 #define UA_fwrite fwrite
@@ -65,6 +67,12 @@ readFileToByteString(const char *const path,
 UA_StatusCode
 writeByteStringToFile(const char *const path,
                       const UA_ByteString *data);
+
+/* Write sensitive key material without inheriting a permissive process umask
+ * and without following an existing symbolic link on POSIX systems. */
+UA_StatusCode
+writeByteStringToFilePrivate(const char *const path,
+                             const UA_ByteString *data);
 
 #endif /* defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32) || defined(__APPLE__) */
 
