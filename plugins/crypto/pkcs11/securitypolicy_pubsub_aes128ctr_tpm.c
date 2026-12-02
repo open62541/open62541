@@ -10,6 +10,8 @@
 #include <open62541/util.h>
 #include <open62541/types.h>
 
+#include "ua_pubsub_tpm_nonce.h"
+
 #ifdef UA_ENABLE_TPM2_SECURITY
 #include <pkcs11.h>
 #include <stdlib.h>
@@ -21,8 +23,8 @@ static pthread_mutex_t initLock128_g = PTHREAD_MUTEX_INITIALIZER;
 
 #define MAX_ENCRYPTION_SIZE 16
 #define SIGNATURE_LENGTH 32
-#define UA_AES128CTR_MESSAGENONCE_LENGTH 8
-#define UA_AES128CTR_KEYNONCE_LENGTH 4
+#define UA_AES128CTR_MESSAGENONCE_LENGTH UA_PUBSUB_TPM_MESSAGE_NONCE_LENGTH
+#define UA_AES128CTR_KEYNONCE_LENGTH UA_PUBSUB_TPM_KEY_NONCE_LENGTH
 // counter block=keynonce(4Byte)+Messagenonce(8Byte)+counter(4Byte) see Part14 7.2.2.2.3.2
 // for details
 #define UA_AES128CTR_COUNTERBLOCK_SIZE 16
@@ -43,8 +45,7 @@ typedef struct {
 typedef struct {
     unsigned long signingKeyHandle;
     unsigned long encryptingKeyHandle;
-    UA_Byte keyNonce[UA_AES128CTR_KEYNONCE_LENGTH];
-    UA_Byte messageNonce[UA_AES128CTR_MESSAGENONCE_LENGTH];
+    UA_PubSubTpmNonceState nonces;
 } PUBSUB_AES128CTR_GroupContext;
 
 static CK_BBOOL
@@ -346,7 +347,7 @@ newContext_pubsub_aes128ctr_tpm(UA_PubSubSecurityPolicy *policy,
         memcpy(&gc->signingKeyHandle, signingKey->data, sizeof(gc->signingKeyHandle));
     }
 
-    memcpy(gc->keyNonce, keyNonce->data, UA_AES128CTR_KEYNONCE_LENGTH);
+    UA_PubSubTpmNonceState_setKeyNonce(&gc->nonces, keyNonce);
 
     *gContext = gc;
 
@@ -466,11 +467,8 @@ encrypt_pubsub_aes128ctr_tpm(const UA_PubSubSecurityPolicy *policy, void *gConte
 
     /* Prepare the counterBlock required for encryption */
     UA_Byte counterBlockEncrypt[UA_AES128CTR_COUNTERBLOCK_SIZE];
-    memcpy(counterBlockEncrypt, gc->keyNonce, UA_AES128CTR_KEYNONCE_LENGTH);
-    memcpy(counterBlockEncrypt + UA_AES128CTR_KEYNONCE_LENGTH,
-           gc->messageNonce, UA_AES128CTR_MESSAGENONCE_LENGTH);
-    memset(counterBlockEncrypt + UA_AES128CTR_KEYNONCE_LENGTH +
-           UA_AES128CTR_MESSAGENONCE_LENGTH, 0, 4);
+    UA_PubSubTpmNonceState_buildCounterBlock(&gc->nonces,
+                                             counterBlockEncrypt);
 
     params_encrupt_128.ulCounterBits = sizeof(params_encrupt_128.cb) * 8;
     memcpy(params_encrupt_128.cb, counterBlockEncrypt, sizeof(params_encrupt_128.cb));
@@ -553,11 +551,8 @@ decrypt_pubsub_aes128ctr_tpm(const UA_PubSubSecurityPolicy *policy,
 
     /* Prepare the counterBlock required for decryption */
     UA_Byte counterBlockDecrypt[UA_AES128CTR_COUNTERBLOCK_SIZE];
-    memcpy(counterBlockDecrypt, gc->keyNonce, UA_AES128CTR_KEYNONCE_LENGTH);
-    memcpy(counterBlockDecrypt + UA_AES128CTR_KEYNONCE_LENGTH,
-           gc->messageNonce, UA_AES128CTR_MESSAGENONCE_LENGTH);
-    memset(counterBlockDecrypt + UA_AES128CTR_KEYNONCE_LENGTH +
-           UA_AES128CTR_MESSAGENONCE_LENGTH, 0, 4);
+    UA_PubSubTpmNonceState_buildCounterBlock(&gc->nonces,
+                                             counterBlockDecrypt);
 
     params_decrypt_128.ulCounterBits = sizeof(params_decrypt_128.cb) * 8;
     memcpy(params_decrypt_128.cb, counterBlockDecrypt, sizeof(params_decrypt_128.cb));
@@ -619,10 +614,7 @@ setMessageNonce_pubsub_aes128ctr_tpm(UA_PubSubSecurityPolicy *policy,
                                      void *gContext, const UA_ByteString *nonce) {
     PUBSUB_AES128CTR_GroupContext *gc =
         (PUBSUB_AES128CTR_GroupContext *)gContext;
-    if(nonce->length != UA_AES128CTR_MESSAGENONCE_LENGTH)
-        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    memcpy(gc->messageNonce, nonce->data, nonce->length);
-    return UA_STATUSCODE_GOOD;
+    return UA_PubSubTpmNonceState_setMessageNonce(&gc->nonces, nonce);
 }
 
 static size_t
@@ -664,7 +656,7 @@ setKeys_pubsub_aes128ctr_tpm(UA_PubSubSecurityPolicy *policy, void *gContext,
 
     memcpy(&gc->encryptingKeyHandle, encryptingKey->data, sizeof(gc->encryptingKeyHandle));
     memcpy(&gc->signingKeyHandle, signingKey->data, sizeof(gc->signingKeyHandle));
-    memcpy(gc->keyNonce, keyNonce->data, UA_AES128CTR_KEYNONCE_LENGTH);
+    UA_PubSubTpmNonceState_setKeyNonce(&gc->nonces, keyNonce);
     return UA_STATUSCODE_GOOD;
 }
 

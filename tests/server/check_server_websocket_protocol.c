@@ -231,6 +231,86 @@ START_TEST(webSocketFailedListenerIsNotAdvertised) {
     ck_assert(!hasDiscoveryUrl("opc.ws://second.test:4863/other"));
 } END_TEST
 
+START_TEST(webSocketSessionPreflightRejectsBeforeBody) {
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+
+    /* WebSocket carries the same UACP messages as TCP. Drive the shared
+     * dispatcher through a channel backed by the WebSocket provider. */
+    UA_SecureChannel channel;
+    UA_SecureChannel_init(&channel);
+    channel.config = UA_ConnectionConfig_default;
+    channel.connectionManager = mock;
+    channel.connectionId = listenerId;
+    UA_ByteString noCertificate = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_SecureChannel_setSecurityPolicy(
+                          &channel, &server->config.securityPolicies[0],
+                          &noCertificate),
+                      UA_STATUSCODE_GOOD);
+    channel.state = UA_SECURECHANNELSTATE_OPEN;
+    channel.securityToken.channelId = 1;
+    channel.securityToken.tokenId = 1;
+
+    /* The body ends after the RequestHeader. Reaching the body decoder would
+     * yield BadDecodingError instead of the expected session fault. */
+    UA_Byte requestBytes[256];
+    UA_Byte *pos = requestBytes;
+    const UA_Byte *end = requestBytes + sizeof(requestBytes);
+    UA_NodeId typeId = UA_NODEID_NUMERIC(
+        0, UA_NS0ID_READREQUEST_ENCODING_DEFAULTBINARY);
+    ck_assert_uint_eq(UA_NodeId_encodeBinary(&typeId, &pos, end),
+                      UA_STATUSCODE_GOOD);
+    UA_RequestHeader requestHeader;
+    UA_RequestHeader_init(&requestHeader);
+    requestHeader.authenticationToken =
+        UA_NODEID_NUMERIC(0, 0x7fffffff);
+    requestHeader.requestHandle = 765;
+    ck_assert_uint_eq(UA_encodeBinaryInternal(
+                          &requestHeader,
+                          &UA_TYPES[UA_TYPES_REQUESTHEADER],
+                          &pos, &end, NULL, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString request = {(size_t)(pos - requestBytes), requestBytes};
+
+    lockServer(server);
+    UA_StatusCode res = processSecureChannelMessage(
+        server, &channel, UA_MESSAGETYPE_MSG, 23, &request);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    const UA_ByteString *sent = TestConnectionManager_getLastSent(mock);
+    ck_assert_ptr_nonnull(sent);
+    ck_assert_uint_ge(sent->length,
+                      UA_SECURECHANNEL_SYMMETRIC_HEADER_TOTALLENGTH);
+    size_t offset = 0;
+    UA_TcpMessageHeader messageHeader;
+    ck_assert_uint_eq(UA_decodeBinaryInternal(
+                          sent, &offset, &messageHeader,
+                          &UA_TRANSPORT[UA_TRANSPORT_TCPMESSAGEHEADER], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(messageHeader.messageTypeAndChunkType,
+                      UA_MESSAGETYPE_MSG + UA_CHUNKTYPE_FINAL);
+
+    offset = UA_SECURECHANNEL_SYMMETRIC_HEADER_TOTALLENGTH;
+    UA_NodeId responseTypeId;
+    UA_NodeId_init(&responseTypeId);
+    ck_assert_uint_eq(UA_NodeId_decodeBinary(sent, &offset, &responseTypeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(
+        &responseTypeId, &UA_TYPES[UA_TYPES_SERVICEFAULT].binaryEncodingId));
+    UA_NodeId_clear(&responseTypeId);
+    UA_ServiceFault fault;
+    UA_ServiceFault_init(&fault);
+    ck_assert_uint_eq(UA_decodeBinaryInternal(
+                          sent, &offset, &fault,
+                          &UA_TYPES[UA_TYPES_SERVICEFAULT], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(fault.responseHeader.requestHandle, 765);
+    ck_assert_uint_eq(fault.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    UA_ServiceFault_clear(&fault);
+    UA_SecureChannel_clear(&channel);
+} END_TEST
+
 int main(void) {
     Suite *suite = suite_create("WebSocket protocol provider");
     TCase *tc = tcase_create("provider configuration");
@@ -239,6 +319,7 @@ int main(void) {
     tcase_add_loop_test(tc, webSocketRejectsInvalidConfiguration, 0, 7);
     tcase_add_loop_test(tc, webSocketIncompleteListenerMetadata, 0, 3);
     tcase_add_test(tc, webSocketFailedListenerIsNotAdvertised);
+    tcase_add_test(tc, webSocketSessionPreflightRejectsBeforeBody);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);

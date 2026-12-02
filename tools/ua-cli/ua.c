@@ -19,6 +19,8 @@
 #include <readline/readline.h>
 #include <readline/history.h>
 
+#include "ua_cli_util.h"
+
 static UA_Client *client = NULL;
 static UA_ClientConfig cc;
 static char *url = NULL;
@@ -619,25 +621,10 @@ browseService(void) {
     UA_AttributeOperand_clear(&ao);
 }
 
-static const char *
-nodeClassName(UA_NodeClass nodeClass) {
-    switch(nodeClass) {
-    case UA_NODECLASS_OBJECT:        return "Object       ";
-    case UA_NODECLASS_VARIABLE:      return "Variable     ";
-    case UA_NODECLASS_METHOD:        return "Method       ";
-    case UA_NODECLASS_OBJECTTYPE:    return "ObjectType   ";
-    case UA_NODECLASS_VARIABLETYPE:  return "VariableType ";
-    case UA_NODECLASS_REFERENCETYPE: return "ReferenceType";
-    case UA_NODECLASS_DATATYPE:      return "DataType     ";
-    case UA_NODECLASS_VIEW:          return "View         ";
-    default:                         return "Unspecified  ";
-    }
-}
-
 static void
 exploreRecursive(char *pathString, size_t pos, const UA_NodeId current,
                  UA_NodeClass nc, size_t depth) {
-    printf("%s %.*s\n", nodeClassName(nc), (int)pos, pathString);
+    printf("%s %.*s\n", uaCliNodeClassName(nc), (int)pos, pathString);
 
     if(depth == 0)
         return;
