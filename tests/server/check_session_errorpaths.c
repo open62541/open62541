@@ -133,6 +133,93 @@ closeSession(UA_Client *client) {
     UA_CloseSessionResponse_clear(&res);
 }
 
+/* A session-bound Binary request with an unknown token is rejected before the
+ * remainder of its RequestHeader or body is decoded. This keeps compact array
+ * encodings in unauthenticated service bodies from allocating memory. */
+START_TEST(Session_binaryDecode_validatesTokenBeforeBody) {
+    UA_Byte buffer[64];
+    UA_Byte *pos = buffer;
+    const UA_Byte *end = buffer + sizeof(buffer);
+    UA_NodeId typeId = UA_NODEID_NUMERIC(
+        0, UA_NS0ID_READREQUEST_ENCODING_DEFAULTBINARY);
+    UA_NodeId token = UA_NODEID_NUMERIC(0, 0x7fffffff);
+    ck_assert_uint_eq(UA_NodeId_encodeBinary(&typeId, &pos, end),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_NodeId_encodeBinary(&token, &pos, end),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString message = {(size_t)(pos - buffer), buffer};
+
+    UA_SecureChannel channel;
+    UA_SecureChannel_init(&channel);
+    UA_ServiceDescription *description = NULL;
+    UA_Request request;
+    (void)MUTEX_LOCK(fixtureMutex);
+    lockServer(server);
+    UA_StatusCode result = decodeBinaryServiceRequest(
+        server, &message, &channel, &description, &request, NULL, NULL);
+    unlockServer(server);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+
+    ck_assert_uint_eq(result, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_ptr_nonnull(description);
+    ck_assert_ptr_eq(description->requestType, &UA_TYPES[UA_TYPES_READREQUEST]);
+} END_TEST
+
+/* A previously activated Session cannot be rebound to a channel that presents
+ * a different ApplicationInstanceCertificate. The check runs before client
+ * signature or identity-token processing on the replacement channel. */
+START_TEST(Session_reactivationRejectsDifferentClientCertificate) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_uint_eq(UA_Client_connectSecureChannel(
+                          client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+
+    UA_CreateSessionResponse createResponse;
+    UA_CreateSessionResponse_init(&createResponse);
+    ck_assert_uint_eq(createSession(client, &createResponse),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId_copy(&createResponse.authenticationToken,
+                   &client->authenticationToken);
+    ck_assert_uint_eq(activateSession(client), UA_STATUSCODE_GOOD);
+
+    UA_Byte differentCertificateData = 0x42;
+    UA_SecureChannel replacement;
+    UA_SecureChannel_init(&replacement);
+    replacement.remoteCertificate.data = &differentCertificateData;
+    replacement.remoteCertificate.length = 1;
+
+    UA_ActivateSessionRequest request;
+    UA_ActivateSessionRequest_init(&request);
+    UA_NodeId_copy(&createResponse.authenticationToken,
+                   &request.requestHeader.authenticationToken);
+    UA_ActivateSessionResponse response;
+    UA_ActivateSessionResponse_init(&response);
+    (void)MUTEX_LOCK(fixtureMutex);
+    lockServer(server);
+    UA_Session *session = getSessionByToken(
+        server, &createResponse.authenticationToken);
+    ck_assert_ptr_nonnull(session);
+    UA_Byte originalCertificateData = 0x41;
+    UA_ByteString originalCertificate = {1, &originalCertificateData};
+    ck_assert_uint_eq(UA_ByteString_copy(
+                          &originalCertificate,
+                          &session->secureChannelCertificate),
+                      UA_STATUSCODE_GOOD);
+    Service_ActivateSession(server, &replacement, &request, &response);
+    unlockServer(server);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADCERTIFICATEINVALID);
+    UA_ActivateSessionResponse_clear(&response);
+    UA_ActivateSessionRequest_clear(&request);
+    replacement.remoteCertificate = UA_BYTESTRING_NULL;
+    closeSession(client);
+    UA_CreateSessionResponse_clear(&createResponse);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
+
 /* ==== Tests ==== */
 
 /* maxSessions = 2: with two un-activated Sessions already open, a third
@@ -666,6 +753,8 @@ static Suite* testSuite_SessionErrorPaths(void) {
     tcase_add_test(tc, Session_protectedAttributes);
     tcase_add_test(tc, Server_closeSession_helper);
     tcase_add_test(tc, Session_activate_withLocaleIds_succeeds);
+    tcase_add_test(tc, Session_binaryDecode_validatesTokenBeforeBody);
+    tcase_add_test(tc, Session_reactivationRejectsDifferentClientCertificate);
     suite_add_tcase(s, tc);
 
     TCase *tc_channelLimit = tcase_create("channel purge");

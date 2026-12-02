@@ -68,9 +68,10 @@ struct UA_Session {
     UA_ByteString clientNonce;
 
     UA_ApplicationDescription clientDescription;
-    UA_ByteString clientCertificate; /* Must be the same as for the
-                                      * SecureChannel. If the SecureChannel is
-                                      * #None, verify and store here. */
+    UA_ByteString clientCertificate; /* Client certificate supplied without a
+                                      * certificate-bound SecureChannel. */
+    UA_ByteString secureChannelCertificate; /* Leaf certificate that established
+                                             * the original SecureChannel. */
     UA_String clientUserIdOfSession;
     UA_ByteString userCertificate; /* Full certificate for identity comparison */
     UA_UserTokenType userTokenType;

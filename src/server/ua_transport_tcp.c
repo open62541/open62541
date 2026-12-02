@@ -384,13 +384,35 @@ processMSG(UA_Server *server, UA_SecureChannel *channel,
     if(channel->state != UA_SECURECHANNELSTATE_OPEN)
         return UA_STATUSCODE_BADINTERNALERROR;
 
-    /* Decode the service type and body shared by all Binary transports. */
+    /* Resolve the service before decoding its body. This path is shared by
+     * UACP over TCP and WebSocket. */
     UA_Request request;
     UA_ServiceDescription *sd = NULL;
+    UA_Session *session = NULL;
     size_t requestOffset = 0;
     UA_UInt32 requestTypeId = 0;
-    UA_StatusCode retval = decodeBinaryServiceRequest(
-        server, msg, &sd, &request, &requestOffset, &requestTypeId);
+    UA_StatusCode retval = decodeBinaryServiceRequestType(
+        msg, &sd, &requestOffset, &requestTypeId);
+
+    /* Validate the Session from the small RequestHeader before decoding an
+     * attacker-controlled service body that can contain large arrays. */
+    if(retval == UA_STATUSCODE_GOOD && sd->sessionRequired) {
+        UA_RequestHeader requestHeader;
+        retval = decodeBinaryRequestHeader(server, msg, requestOffset,
+                                           &requestHeader);
+        if(retval == UA_STATUSCODE_GOOD) {
+            retval = processSessionRequestHeader(server, channel, sd,
+                                                 &requestHeader, &session);
+            UA_RequestHeader_clear(&requestHeader);
+        }
+    }
+
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = decodeBinaryServiceRequestBody(server, msg, requestOffset,
+                                                sd, &request);
+    if(retval == UA_STATUSCODE_GOOD && !sd->sessionRequired)
+        retval = processSessionRequestHeader(
+            server, channel, sd, &request.requestHeader, &session);
     if(retval != UA_STATUSCODE_GOOD) {
         if(!sd && requestTypeId ==
            UA_NS0ID_CREATESUBSCRIPTIONREQUEST_ENCODING_DEFAULTBINARY) {
@@ -418,7 +440,7 @@ processMSG(UA_Server *server, UA_SecureChannel *channel,
     lockServer(server);
 
     UA_Boolean done = processDecodedServiceRequest(
-        server, channel, requestId, sd, &request, &response);
+        server, channel, session, requestId, sd, &request, &response);
 
     /* Send response if not async */
     if(UA_LIKELY(done))

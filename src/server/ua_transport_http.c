@@ -432,6 +432,30 @@ selectHttpChannel(UA_HttpListener *listener, UA_SecurityPolicy *policy,
     return newHttpChannel(listener, policy, NULL, encoding, remoteAddress);
 }
 
+static UA_StatusCode
+prepareHttpRequestChannel(UA_HttpListener *listener,
+                          UA_HttpServerSequence *sequence,
+                          UA_SecurityPolicy *policy,
+                          UA_ServiceDescription *sd,
+                          const UA_Request *request,
+                          UA_SecureChannelEncoding encoding,
+                          const UA_String *remoteAddress,
+                          UA_SecureChannel **outChannel) {
+    if(sequence->channel) {
+        *outChannel = sequence->channel;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    UA_SecureChannel *channel = selectHttpChannel(
+        listener, policy, sd, request, encoding, remoteAddress);
+    if(!channel)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    sequence->channel = channel;
+    sequence->requestHandle = request->requestHeader.requestHandle;
+    *outChannel = channel;
+    return UA_STATUSCODE_GOOD;
+}
+
 /* Physical HTTPS connections have an unpredictable lifetime. The opaque
  * AuthenticationToken binds later requests to the logical client channel. */
 static UA_StatusCode
@@ -468,27 +492,16 @@ setHttpAuthenticationToken(UA_Session *session,
 static UA_StatusCode
 processDecodedHttpRequest(UA_HttpListener *listener,
                           UA_HttpServerSequence *sequence,
-                          UA_SecureChannelEncoding encoding,
-                          UA_SecurityPolicy *policy,
+                          UA_SecureChannel *channel, UA_Session *session,
                           UA_ServiceDescription *sd, UA_Request *request,
-                          const UA_String *remoteAddress,
                           const UA_ByteString *requestRandom) {
     UA_HttpProtocolManager *hpm = listener->manager;
     UA_Server *server = hpm->drv.server;
-    if(sequence->channel)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    UA_SecureChannel *channel =
-        selectHttpChannel(listener, policy, sd, request, encoding,
-                          remoteAddress);
-    if(!channel)
-        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    sequence->channel = channel;
-    sequence->requestHandle = request->requestHeader.requestHandle;
     UA_UInt64 responseToken = (UA_UInt64)sequence->connectionId;
 
     UA_Response response;
     UA_Boolean done = processDecodedServiceRequest(
-        server, channel, responseToken, sd, request, &response);
+        server, channel, session, responseToken, sd, request, &response);
     UA_Boolean createSession =
         sd->requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST];
     if(createSession) {
@@ -527,16 +540,62 @@ processHttpBody(UA_HttpListener *listener, UA_HttpServerSequence *sequence,
                 const UA_ByteString *requestRandom) {
     UA_Server *server = listener->manager->drv.server;
     if(encoding == UA_SECURECHANNEL_ENCODING_BINARY) {
-        /* Binary service decoding is shared with the TCP transport. */
+        /* Resolve the service and validate the small RequestHeader before
+         * decoding an allocation-heavy body. */
         UA_Request request;
         UA_ServiceDescription *sd = NULL;
-        UA_StatusCode res = decodeBinaryServiceRequest(
-            server, body, &sd, &request, NULL, NULL);
+        UA_SecureChannel *channel = NULL;
+        UA_Session *session = NULL;
+        size_t requestOffset = 0;
+        UA_StatusCode res = decodeBinaryServiceRequestType(
+            body, &sd, &requestOffset, NULL);
         if(res != UA_STATUSCODE_GOOD)
             return res;
+
+        if(sd->sessionRequired) {
+            UA_Request routingRequest;
+            UA_RequestHeader *requestHeader = &routingRequest.requestHeader;
+            res = decodeBinaryRequestHeader(server, body, requestOffset,
+                                            requestHeader);
+            if(res != UA_STATUSCODE_GOOD)
+                return res;
+
+            res = prepareHttpRequestChannel(
+                listener, sequence, policy, sd, &routingRequest, encoding,
+                remoteAddress, &channel);
+            if(res == UA_STATUSCODE_GOOD)
+                res = processSessionRequestHeader(
+                    server, channel, sd, requestHeader, &session);
+            UA_UInt32 requestHandle = requestHeader->requestHandle;
+            UA_RequestHeader_clear(requestHeader);
+            if(res != UA_STATUSCODE_GOOD) {
+                if(!channel)
+                    return res;
+                return sendServiceFault(
+                    server, channel, (UA_UInt64)sequence->connectionId,
+                    requestHandle, res);
+            }
+        }
+
+        res = decodeBinaryServiceRequestBody(server, body, requestOffset,
+                                             sd, &request);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+
+        if(!channel)
+            res = prepareHttpRequestChannel(
+                listener, sequence, policy, sd, &request, encoding,
+                remoteAddress, &channel);
+        if(res == UA_STATUSCODE_GOOD && !sd->sessionRequired)
+            res = processSessionRequestHeader(
+                server, channel, sd, &request.requestHeader, &session);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_clear(&request, sd->requestType);
+            return res;
+        }
         res = processDecodedHttpRequest(
-            listener, sequence, encoding, policy, sd, &request,
-            remoteAddress, requestRandom);
+            listener, sequence, channel, session, sd, &request,
+            requestRandom);
         UA_clear(&request, sd->requestType);
         return res;
     }
@@ -579,11 +638,23 @@ processHttpBody(UA_HttpListener *listener, UA_HttpServerSequence *sequence,
                     requestType->binaryEncodingId.identifier.numeric);
             if(!sd || sd->requestType != requestType)
                 res = UA_STATUSCODE_BADSERVICEUNSUPPORTED;
-            else
-                res = processDecodedHttpRequest(
-                    listener, sequence, encoding, policy, sd,
-                    (UA_Request *)envelope.content.decoded.data,
-                    remoteAddress, requestRandom);
+            else {
+                UA_Request *request =
+                    (UA_Request *)envelope.content.decoded.data;
+                UA_SecureChannel *channel = NULL;
+                UA_Session *session = NULL;
+                res = prepareHttpRequestChannel(
+                    listener, sequence, policy, sd, request, encoding,
+                    remoteAddress, &channel);
+                if(res == UA_STATUSCODE_GOOD)
+                    res = processSessionRequestHeader(
+                        server, channel, sd, &request->requestHeader,
+                        &session);
+                if(res == UA_STATUSCODE_GOOD)
+                    res = processDecodedHttpRequest(
+                        listener, sequence, channel, session, sd, request,
+                        requestRandom);
+            }
         }
     }
     UA_ExtensionObject_clear(&envelope);
