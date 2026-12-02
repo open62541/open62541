@@ -13,12 +13,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "certificates.h"
 #include "check.h"
 
 #define MISSING_FOLDER "./check_pki_folder_errors_missing"
 #define TRUSTED_FILE "./check_pki_folder_errors_trusted.der"
+#define EMPTY_FOLDER "./check_pki_folder_errors_empty"
 
 static UA_StatusCode
 setupFolders(UA_CertificateVerification *cv, const char *trustListFolder,
@@ -42,10 +45,20 @@ verifyTestCertificate(UA_CertificateVerification *cv) {
     return cv->verifyCertificate(cv, &certificate);
 }
 
+/* The mbedTLS backend reads the folders already when they are set */
+static void
+checkSetupResult(UA_StatusCode res) {
+#ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINTERNALERROR);
+#else
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+#endif
+}
+
 START_TEST(missingTrustListFolder) {
     UA_CertificateVerification cv;
     UA_StatusCode res = setupFolders(&cv, MISSING_FOLDER, NULL, NULL);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    checkSetupResult(res);
     ck_assert_uint_eq(verifyTestCertificate(&cv), UA_STATUSCODE_BADINTERNALERROR);
     cv.clear(&cv);
 } END_TEST
@@ -53,7 +66,7 @@ START_TEST(missingTrustListFolder) {
 START_TEST(missingRevocationListFolder) {
     UA_CertificateVerification cv;
     UA_StatusCode res = setupFolders(&cv, NULL, NULL, MISSING_FOLDER);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    checkSetupResult(res);
     ck_assert_uint_eq(verifyTestCertificate(&cv), UA_STATUSCODE_BADINTERNALERROR);
     cv.clear(&cv);
 } END_TEST
@@ -69,7 +82,7 @@ START_TEST(missingIssuerListFolderAfterTrustList) {
 
     UA_CertificateVerification cv;
     UA_StatusCode res = setupFolders(&cv, ".", MISSING_FOLDER, NULL);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    checkSetupResult(res);
     ck_assert_uint_eq(verifyTestCertificate(&cv), UA_STATUSCODE_BADINTERNALERROR);
     cv.clear(&cv);
 
@@ -78,11 +91,16 @@ START_TEST(missingIssuerListFolderAfterTrustList) {
 
 /* Readable folders do not produce the internal error */
 START_TEST(readableFolders) {
+    rmdir(EMPTY_FOLDER); /* Left over from an earlier run */
+    ck_assert_int_eq(mkdir(EMPTY_FOLDER, 0700), 0);
+
     UA_CertificateVerification cv;
-    UA_StatusCode res = setupFolders(&cv, ".", ".", ".");
+    UA_StatusCode res = setupFolders(&cv, EMPTY_FOLDER, EMPTY_FOLDER, EMPTY_FOLDER);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_ne(verifyTestCertificate(&cv), UA_STATUSCODE_BADINTERNALERROR);
     cv.clear(&cv);
+
+    rmdir(EMPTY_FOLDER);
 } END_TEST
 
 static Suite *testSuite_pki_folder_errors(void) {
