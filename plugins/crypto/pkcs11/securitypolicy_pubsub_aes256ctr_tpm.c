@@ -43,8 +43,8 @@ typedef struct {
 typedef struct {
     unsigned long signingKeyHandle;
     unsigned long encryptingKeyHandle;
-    unsigned long keyNonceHandle;
-    unsigned long messageNonceHandle;
+    UA_Byte keyNonce[UA_AES256CTR_KEYNONCE_LENGTH];
+    UA_Byte messageNonce[UA_AES256CTR_MESSAGENONCE_LENGTH];
 } PUBSUB_AES256CTR_GroupContext;
 
 static CK_BBOOL
@@ -339,7 +339,7 @@ newContext_pubsub_aes256ctr_tpm(UA_PubSubSecurityPolicy *policy,
         memcpy(&gc->signingKeyHandle, signingKey->data, sizeof(gc->signingKeyHandle));
     }
 
-    memcpy(&gc->keyNonceHandle, keyNonce->data, UA_AES256CTR_KEYNONCE_LENGTH);
+    memcpy(gc->keyNonce, keyNonce->data, UA_AES256CTR_KEYNONCE_LENGTH);
 
     *gContext = gc;
 
@@ -459,9 +459,9 @@ encrypt_pubsub_aes256ctr_tpm(const UA_PubSubSecurityPolicy *policy, void *gConte
 
     /* Prepare the counterBlock required for encryption */
     UA_Byte counterBlockEncrypt[UA_AES256CTR_COUNTERBLOCK_SIZE];
-    memcpy(counterBlockEncrypt, &gc->keyNonceHandle, UA_AES256CTR_KEYNONCE_LENGTH);
+    memcpy(counterBlockEncrypt, gc->keyNonce, UA_AES256CTR_KEYNONCE_LENGTH);
     memcpy(counterBlockEncrypt + UA_AES256CTR_KEYNONCE_LENGTH,
-           &gc->messageNonceHandle, UA_AES256CTR_MESSAGENONCE_LENGTH);
+           gc->messageNonce, UA_AES256CTR_MESSAGENONCE_LENGTH);
     memset(counterBlockEncrypt + UA_AES256CTR_KEYNONCE_LENGTH +
            UA_AES256CTR_MESSAGENONCE_LENGTH, 0, 4);
 
@@ -544,9 +544,9 @@ decrypt_pubsub_aes256ctr_tpm(const UA_PubSubSecurityPolicy *policy,
 
     /* Prepare the counterBlock required for decryption */
     UA_Byte counterBlockDecrypt[UA_AES256CTR_COUNTERBLOCK_SIZE];
-    memcpy(counterBlockDecrypt, &gc->keyNonceHandle, UA_AES256CTR_KEYNONCE_LENGTH);
+    memcpy(counterBlockDecrypt, gc->keyNonce, UA_AES256CTR_KEYNONCE_LENGTH);
     memcpy(counterBlockDecrypt + UA_AES256CTR_KEYNONCE_LENGTH,
-           &gc->messageNonceHandle, UA_AES256CTR_MESSAGENONCE_LENGTH);
+           gc->messageNonce, UA_AES256CTR_MESSAGENONCE_LENGTH);
     memset(counterBlockDecrypt + UA_AES256CTR_KEYNONCE_LENGTH +
            UA_AES256CTR_MESSAGENONCE_LENGTH, 0, 4);
 
@@ -613,7 +613,7 @@ setMessageNonce_pubsub_aes256ctr_tpm(UA_PubSubSecurityPolicy *policy,
         return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
     PUBSUB_AES256CTR_GroupContext *gc =
         (PUBSUB_AES256CTR_GroupContext*)gContext;
-    memcpy(&gc->messageNonceHandle, nonce->data, nonce->length);
+    memcpy(gc->messageNonce, nonce->data, nonce->length);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -657,7 +657,7 @@ setKeys_pubsub_aes256ctr_tpm(UA_PubSubSecurityPolicy *policy, void *gContext,
 
     memcpy(&gc->encryptingKeyHandle, encryptingKey->data, sizeof(gc->encryptingKeyHandle));
     memcpy(&gc->signingKeyHandle, signingKey->data, sizeof(gc->signingKeyHandle));
-    memcpy(&gc->keyNonceHandle, keyNonce->data, UA_AES256CTR_KEYNONCE_LENGTH);
+    memcpy(gc->keyNonce, keyNonce->data, UA_AES256CTR_KEYNONCE_LENGTH);
     return UA_STATUSCODE_GOOD;
 }
 
