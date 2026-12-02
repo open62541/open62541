@@ -2998,9 +2998,14 @@ UA_decodeJson(const UA_ByteString *src, void *dst, const UA_DataType *type,
               const UA_DecodeJsonOptions *options) {
     if(!dst || !src || !type)
         return UA_STATUSCODE_BADARGUMENTSMISSING;
-
     /* The destination is always initialized, including tokenizer failures. */
     memset(dst, 0, type->memSize);
+
+    /* cj5 represents input lengths and token positions as unsigned integers.
+     * Reject a size_t value that would otherwise wrap and make a suffix beyond
+     * the first UINT_MAX bytes invisible to the tokenizer. */
+    if(src->length > UINT_MAX)
+        return UA_STATUSCODE_BADDECODINGERROR;
 
     /* Set up the context */
     cj5_token tokens[UA_JSON_MAXTOKENCOUNT];
