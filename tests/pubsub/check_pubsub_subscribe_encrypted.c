@@ -766,6 +766,19 @@ START_TEST(RejectReplayNonce) {
                       UA_STATUSCODE_BADSECURITYCHECKSFAILED);
     nm.securityHeader.messageNonceSize = 8;
 
+    /* Custom policies may use longer nonces. The sequence is always stored in
+     * the final four bytes, not at the built-in policy's byte-four offset. */
+    nm.publisherId.id.uint16++;
+    nm.securityHeader.messageNonceSize = 12;
+    memset(nm.securityHeader.messageNonce, 0, 12);
+    nm.securityHeader.messageNonce[8] = 1;
+    ck_assert_uint_eq(UA_ReaderGroup_checkReplay(&rg, &nm), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_ReaderGroup_checkReplay(&rg, &nm),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    nm.securityHeader.messageNonce[8] = 2;
+    ck_assert_uint_eq(UA_ReaderGroup_checkReplay(&rg, &nm), UA_STATUSCODE_GOOD);
+    nm.securityHeader.messageNonceSize = 8;
+
     /* String publisher identifiers are retained by value, and serial
      * arithmetic permits a counter rollover without accepting stale data. */
     nm.publisherId.idType = UA_PUBLISHERIDTYPE_STRING;

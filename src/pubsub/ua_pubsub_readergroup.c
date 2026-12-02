@@ -716,8 +716,11 @@ checkReplay(UA_ReaderGroup *readerGroup,
     if(nm->securityHeader.messageNonceSize < 8)
         return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
 
-    /* The final four nonce bytes contain the little-endian sequence number. */
-    const UA_Byte *nonce = &nm->securityHeader.messageNonce[4];
+    /* The final four nonce bytes contain the little-endian sequence number.
+     * Built-in policies use an eight-byte nonce, but custom policies may use a
+     * longer one. Do not assume that the sequence begins at byte four. */
+    const UA_Byte *nonce = &nm->securityHeader.messageNonce[
+        nm->securityHeader.messageNonceSize - sizeof(UA_UInt32)];
     UA_UInt32 sequenceNumber =
         (UA_UInt32)nonce[0] | ((UA_UInt32)nonce[1] << 8) |
         ((UA_UInt32)nonce[2] << 16) | ((UA_UInt32)nonce[3] << 24);
