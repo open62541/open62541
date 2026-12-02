@@ -290,6 +290,23 @@ START_TEST(SequenceHistoriesArePerStream) {
     assertTarget(true, 40, UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(SequenceHistoryIsBounded) {
+    reader->config.dataSetWriterId = 0;
+    for(size_t i = 0; i < UA_PUBSUB_SEQUENCE_HISTORY_SIZE + 2; i++)
+        ck_assert(processSequence(1, (UA_Int32)i, false, 17,
+                                  (UA_UInt16)(i + 1), false));
+
+    ck_assert_uint_eq(reader->sequencesSize, UA_PUBSUB_SEQUENCE_HISTORY_SIZE);
+
+    /* The oldest stream was evicted and therefore accepts an otherwise stale
+     * first sequence number. A recently used stream still rejects it. */
+    ck_assert(processSequence(0, 100, false, 17, 1, false));
+    ck_assert(!processSequence(0, 101, false, 17,
+                               (UA_UInt16)(UA_PUBSUB_SEQUENCE_HISTORY_SIZE + 2),
+                               false));
+    ck_assert_uint_eq(reader->sequencesSize, UA_PUBSUB_SEQUENCE_HISTORY_SIZE);
+} END_TEST
+
 static UA_DateTime sequenceTime;
 static UA_DateTime sequenceNow(UA_EventLoop *el) { return sequenceTime; }
 
@@ -916,6 +933,7 @@ int main(void) {
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);
     tcase_add_test(tc, SequenceHistoriesArePerStream);
+    tcase_add_test(tc, SequenceHistoryIsBounded);
     tcase_add_test(tc, SequenceHistoryExpiresAfterTwoTimeouts);
     tcase_add_loop_test(tc, PublishBaseTimeControlsSchedule, 0, 4);
     tcase_add_loop_test(tc, RawArraysReachSubscriberTargets, 0, 2);
