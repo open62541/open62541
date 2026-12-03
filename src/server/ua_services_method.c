@@ -405,6 +405,12 @@ Operation_CallMethodAsync(UA_Server *server, UA_Session *session, UA_UInt32 requ
         return;
     }
 
+    /* Verify the NodeClass before accessing MethodNode fields. */
+    if(method->head.nodeClass != UA_NODECLASS_METHOD) {
+        opResult->statusCode = UA_STATUSCODE_BADNODECLASSINVALID;
+        goto cleanup;
+    }
+
     /* Synchronous execution */
     if(!method->methodNode.async) {
         callWithMethodAndObject(server, session, opRequest, opResult,
@@ -412,9 +418,8 @@ Operation_CallMethodAsync(UA_Server *server, UA_Session *session, UA_UInt32 requ
         goto cleanup;
     }
 
-    /* Check the NodeClass */
-    if(method->head.nodeClass != UA_NODECLASS_METHOD ||
-       object->head.nodeClass != UA_NODECLASS_OBJECT) {
+    /* Async methods require an Object. */
+    if(object->head.nodeClass != UA_NODECLASS_OBJECT) {
         opResult->statusCode = UA_STATUSCODE_BADNODECLASSINVALID;
         goto cleanup;
     }
