@@ -488,6 +488,9 @@ eventLoopRun(UA_EventLoop *public_el, UA_UInt32 timeoutMs) {
         result = UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    if(!ok || entryCount > UA_IOCP_COMPLETION_BATCH)
+        entryCount = 0;
+
     for(ULONG i = 0; i < entryCount; i++)
         dispatchCompletion(el, &entries[i]);
     UA_EventLoopWIN32_processDelayed(el);
