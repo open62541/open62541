@@ -1496,6 +1496,71 @@ START_TEST(WriteSingleAttributeValueRank) {
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(WriteSingleAttributeValueRankRejectsUndefined) {
+    /* A ValueRank below ScalarOrOneDimension (-3) is not defined by Part 3
+     * (5.6.5). writeValueRank() applies the new ValueRank without calling
+     * compatibleValueRankArrayDimensions() when the Variable has no value and
+     * no ArrayDimensions. A VariableType with ValueRank = ANY (-2) accepts
+     * every value in compatibleValueRanks(), so the undefined -4 and -5 were
+     * stored on the "no value" fast path. */
+    UA_VariableTypeAttributes vtAttr = UA_VariableTypeAttributes_default;
+    vtAttr.displayName = UA_LOCALIZEDTEXT("en-US", "any rank type");
+    vtAttr.dataType = UA_TYPES[UA_TYPES_VARIANT].typeId;
+    vtAttr.valueRank = UA_VALUERANK_ANY;
+    UA_NodeId vtId;
+    UA_NodeId_init(&vtId);
+    UA_StatusCode retval =
+        UA_Server_addVariableTypeNode(server, UA_NODEID_STRING(1, "any.rank.type"),
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_BASEVARIABLETYPE),
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
+                                      UA_QUALIFIEDNAME(1, "any rank type"),
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_BASEVARIABLETYPE),
+                                      vtAttr, NULL, &vtId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Variable with no value: writeValueRank takes the "no value" fast path. */
+    UA_VariableAttributes vAttr = UA_VariableAttributes_default;
+    vAttr.displayName = UA_LOCALIZEDTEXT("en-US", "any rank value");
+    vAttr.dataType = UA_TYPES[UA_TYPES_VARIANT].typeId;
+    vAttr.valueRank = UA_VALUERANK_ANY;
+    UA_NodeId vid;
+    UA_NodeId_init(&vid);
+    retval = UA_Server_addVariableNode(server, UA_NODEID_STRING(1, "any.rank.value"),
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                       UA_QUALIFIEDNAME(1, "any rank value"),
+                                       vtId, vAttr, NULL, &vid);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Undefined ValueRanks must be rejected and must not be stored. */
+    UA_Int32 undefinedRanks[] = {-4, -5};
+    for(size_t i = 0; i < 2; i++) {
+        retval = UA_Server_writeValueRank(server, vid, undefinedRanks[i]);
+        ck_assert_int_eq(retval, UA_STATUSCODE_BADTYPEMISMATCH);
+
+        UA_Int32 stored = 0;
+        retval = UA_Server_readValueRank(server, vid, &stored);
+        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(stored, UA_VALUERANK_ANY);
+    }
+
+    /* Defined ranks are still accepted on the same path. */
+    UA_Int32 definedRanks[] = {UA_VALUERANK_SCALAR_OR_ONE_DIMENSION,
+                               UA_VALUERANK_SCALAR};
+    for(size_t i = 0; i < 2; i++) {
+        retval = UA_Server_writeValueRank(server, vid, definedRanks[i]);
+        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+        UA_Int32 stored = 0;
+        retval = UA_Server_readValueRank(server, vid, &stored);
+        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(stored, definedRanks[i]);
+    }
+
+    UA_NodeId_clear(&vtId);
+    UA_NodeId_clear(&vid);
+} END_TEST
+
 START_TEST(WriteSingleAttributeArrayDimensions) {
     UA_WriteValue wValue;
     UA_WriteValue_init(&wValue);
@@ -2505,6 +2570,7 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRangeFromArray);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRangeExceedsArray);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRank);
+    tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRankRejectsUndefined);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeArrayDimensions);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeAccessLevel);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeAccessLevelEx);

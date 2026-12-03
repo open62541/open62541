@@ -578,12 +578,13 @@ START_TEST(AddVariableNodeAdjustsEnumWireType) {
 
     UA_NodeId nodeId;
     UA_StatusCode res =
-        UA_Server_addVariableNode(server, UA_NODEID_NULL,
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-                                  UA_QUALIFIEDNAME(1, "Application Type"),
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-                                  attr, NULL, &nodeId);
+        UA_Server_addNode_begin(server, UA_NODECLASS_VARIABLE, UA_NODEID_NULL,
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                UA_QUALIFIEDNAME(1, "Application Type"),
+                                UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
+                                NULL, &nodeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
     UA_Variant value;
@@ -594,6 +595,54 @@ START_TEST(AddVariableNodeAdjustsEnumWireType) {
                                       &UA_TYPES[UA_TYPES_APPLICATIONTYPE]));
     ck_assert_int_eq(*(UA_ApplicationType*)value.data,
                      UA_APPLICATIONTYPE_SERVER);
+    UA_Variant_clear(&value);
+
+    res = UA_Server_addNode_finish(server, nodeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    rawValue = UA_APPLICATIONTYPE_CLIENT;
+    res = UA_Server_writeValue(server, nodeId, attr.value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_readValue(server, nodeId, &value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_APPLICATIONTYPE]));
+    ck_assert_int_eq(*(UA_ApplicationType*)value.data, UA_APPLICATIONTYPE_CLIENT);
+    UA_Variant_clear(&value);
+} END_TEST
+
+START_TEST(AddVariableNodeInheritsEnumDataType) {
+    UA_Int32 rawValue = UA_IDTYPE_NUMERIC;
+    UA_VariableTypeAttributes typeAttr = UA_VariableTypeAttributes_default;
+    typeAttr.dataType = UA_TYPES[UA_TYPES_IDTYPE].typeId;
+    typeAttr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&typeAttr.value, &rawValue, &UA_TYPES[UA_TYPES_INT32]);
+
+    UA_NodeId typeId;
+    UA_StatusCode res = UA_Server_addVariableTypeNode(
+        server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE), UA_QUALIFIEDNAME(1, "IdTypeVariable"),
+        UA_NODEID_NULL, typeAttr, NULL, &typeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_NODEID_NULL;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    rawValue = UA_IDTYPE_STRING;
+    UA_Variant_setScalar(&attr.value, &rawValue, &UA_TYPES[UA_TYPES_INT32]);
+
+    UA_NodeId nodeId;
+    res = UA_Server_addVariableNode(
+        server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), UA_QUALIFIEDNAME(1, "Id"),
+        typeId, attr, NULL, &nodeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_Variant value;
+    UA_Variant_init(&value);
+    res = UA_Server_readValue(server, nodeId, &value);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_IDTYPE]));
+    ck_assert_int_eq(*(UA_IdType*)value.data, UA_IDTYPE_STRING);
     UA_Variant_clear(&value);
 } END_TEST
 
@@ -717,6 +766,24 @@ START_TEST(AddNodeTwiceGivesError) {
                                     UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                                     attr, NULL, NULL);
     ck_assert_int_eq(res, UA_STATUSCODE_BADNODEIDEXISTS);
+} END_TEST
+
+START_TEST(AddMethodNode_ArgumentIdExists) {
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.dataType = UA_NS0ID(INT32);
+    UA_NodeId methodId = UA_NODEID_STRING(1, "Method");
+    UA_NodeId outId = UA_NODEID_NULL;
+    UA_StatusCode res = UA_Server_addMethodNodeEx(
+        server, methodId, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Method"), UA_MethodAttributes_default, NULL,
+        1, &arg, UA_NS0ID(OBJECTSFOLDER), NULL, 0, NULL, UA_NODEID_NULL, NULL,
+        NULL, &outId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADNODEIDEXISTS);
+    ck_assert(UA_NodeId_isNull(&outId));
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, methodId, &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
 
 static UA_StatusCode
@@ -1620,14 +1687,17 @@ START_TEST(AddDoubleReference) {
 START_TEST(AddObjectNode_InvalidParent) {
     UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
     oAttr.displayName = UA_LOCALIZEDTEXT("en-US", "InvalidParentObj");
+    UA_NodeId outId = UA_NODEID_NULL;
     UA_StatusCode retval =
         UA_Server_addObjectNode(server, UA_NODEID_NULL,
                                 UA_NODEID_NUMERIC(1, 99999), /* non-existent parent */
                                 UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
                                 UA_QUALIFIEDNAME(1, "InvalidParentObj"),
                                 UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE),
-                                oAttr, NULL, NULL);
+                                oAttr, NULL, &outId);
     ck_assert_int_ne(retval, UA_STATUSCODE_GOOD);
+    /* The inserted node is rolled back. The output must not name it. */
+    ck_assert(UA_NodeId_isNull(&outId));
 } END_TEST
 
 START_TEST(AddVariableNode_WrongDataType) {
@@ -1757,6 +1827,7 @@ START_TEST(DeleteNode_KeepReferences) {
     ck_assert_int_ne(retval, UA_STATUSCODE_GOOD);
 } END_TEST
 
+
 START_TEST(DeleteReference) {
     /* Add two objects and a reference between them */
     UA_NodeId objectsNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
@@ -1800,6 +1871,40 @@ START_TEST(AddReference_InvalidRefType) {
                                UA_NODEID_NUMERIC(1, 99999),
                                targetExpId, true);
     ck_assert_int_ne(st, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(AddReference_AbstractRefType_rejected) {
+    /* Part 3: references with an abstract ReferenceType shall not be added.
+     * AddNodes already rejects an abstract parent reference; AddReferences
+     * must reject the same types. */
+    UA_NodeId objectsNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId sourceId = addObjInstance(objectsNodeId, "absRefSrc");
+    UA_NodeId targetId = addObjInstance(objectsNodeId, "absRefTgt");
+
+    UA_ExpandedNodeId targetExpId;
+    UA_ExpandedNodeId_init(&targetExpId);
+    targetExpId.nodeId = targetId;
+
+    const UA_UInt32 abstractRefs[] = {
+        UA_NS0ID_REFERENCES,
+        UA_NS0ID_HIERARCHICALREFERENCES,
+        UA_NS0ID_HASCHILD,
+        UA_NS0ID_AGGREGATES
+    };
+    for(size_t i = 0; i < sizeof(abstractRefs) / sizeof(abstractRefs[0]); i++) {
+        UA_StatusCode st =
+            UA_Server_addReference(server, sourceId,
+                                   UA_NODEID_NUMERIC(0, abstractRefs[i]),
+                                   targetExpId, true);
+        ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    }
+
+    /* Control: a concrete reference type is accepted. */
+    UA_StatusCode st =
+        UA_Server_addReference(server, sourceId,
+                               UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                               targetExpId, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(AddReference_InvalidTargetNodeClass) {
@@ -3034,6 +3139,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, InstantiateVariableTypeNodeLessDims);
     tcase_add_test(tc_addnodes, VariableTypeRestrictionGetsMatchingDefaultValue);
     tcase_add_test(tc_addnodes, AddVariableNodeAdjustsEnumWireType);
+    tcase_add_test(tc_addnodes, AddVariableNodeInheritsEnumDataType);
     tcase_add_test(tc_addnodes, AddVariableNodeAdjustsEnumArrayWireType);
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     tcase_add_test(tc_addnodes, Ns0EnumValueHasEnumType);
@@ -3041,6 +3147,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
     tcase_add_test(tc_addnodes, AddComplexTypeWithInheritance);
     tcase_add_test(tc_addnodes, AddNodeTwiceGivesError);
+    tcase_add_test(tc_addnodes, AddMethodNode_ArgumentIdExists);
     tcase_add_test(tc_addnodes, UnattachedMethodRuleDefaultWarnsAndAccepts);
     tcase_add_test(tc_addnodes, UnattachedMethodRuleAbortRejects);
     tcase_add_test(tc_addnodes, UnattachedMethodRuleWarnsAndAccepts);
@@ -3073,6 +3180,7 @@ int main(void) {
     tcase_add_test(tc_addreferences, AddDoubleReference);
     tcase_add_test(tc_addreferences, DeleteReference);
     tcase_add_test(tc_addreferences, AddReference_InvalidRefType);
+    tcase_add_test(tc_addreferences, AddReference_AbstractRefType_rejected);
     tcase_add_test(tc_addreferences, AddReference_InvalidTargetNodeClass);
     tcase_add_test(tc_addreferences, AddReference_NonRefTypeAsRefType_rejected);
     tcase_add_test(tc_addreferences, AddReference_SourceNodeUnknown_rejected);

@@ -51,22 +51,6 @@ logCategoryName(UA_LogCategory category) {
     return logCategoryNames[category];
 }
 
-/* Protect crosstalk during logging via global lock. Use a spinlock as we cannot
- * statically initialize a global lock across all platforms. */
-#if UA_MULTITHREADING >= 100
-static UA_atomic(void *) logSpinLock = NULL;
-static UA_INLINE void spinLock(void) {
-    void *expected;
-    do {
-        expected = NULL;
-        UA_atomic_cmpxchg(&logSpinLock, &expected, (void*)0x1);
-    } while(expected != NULL);
-}
-static UA_INLINE void spinUnLock(void) {
-    UA_atomic_store(&logSpinLock, NULL);
-}
-#endif
-
 #ifdef __clang__
 __attribute__((__format__(__printf__, 4 , 0)))
 #endif
@@ -85,27 +69,16 @@ UA_Log_Stdout_log(void *context, UA_LogLevel level, UA_LogCategory category,
     if(logLevelSlot < 0 || logLevelSlot > 5)
         logLevelSlot = 5; /* Set to fatal if the level is outside the range */
 
-    /* Lock */
-#if UA_MULTITHREADING >= 100
-    spinLock();
-#endif
-
 #define STDOUT_LOGBUFSIZE 512
     char logbuf[STDOUT_LOGBUFSIZE];
+    mp_vsnprintf(logbuf, STDOUT_LOGBUFSIZE, msg, args);
 
-    /* Log */
-    printf("[%04u-%02u-%02u %02u:%02u:%02u.%03u (UTC%+05d)] %s/%s" ANSI_COLOR_RESET "\t",
+    /* A single stdio call keeps the prefix and message together. */
+    printf("[%04u-%02u-%02u %02u:%02u:%02u.%03u (UTC%+05d)] %s/%s" ANSI_COLOR_RESET "\t%s\n",
            dts.year, dts.month, dts.day, dts.hour, dts.min, dts.sec, dts.milliSec,
            (int)(tOffset / UA_DATETIME_SEC / 36), logLevelNames[logLevelSlot],
-           logCategoryName(category));
-    mp_vsnprintf(logbuf, STDOUT_LOGBUFSIZE, msg, args);
-    printf("%s\n", logbuf);
+           logCategoryName(category), logbuf);
     (void)fflush(stdout); /* Logging is best-effort and cannot report failure. */
-
-    /* Unlock */
-#if UA_MULTITHREADING >= 100
-    spinUnLock();
-#endif
 }
 
 static void

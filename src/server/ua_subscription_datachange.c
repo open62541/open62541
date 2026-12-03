@@ -157,8 +157,11 @@ detectValueChange(UA_Server *server, UA_MonitoredItem *mon, const UA_DataValue *
     if(trigger == UA_DATACHANGETRIGGER_STATUS)
         return false;
 
-    UA_assert(trigger == UA_DATACHANGETRIGGER_STATUSVALUE ||
-              trigger == UA_DATACHANGETRIGGER_STATUSVALUETIMESTAMP);
+    /* Unknown triggers are rejected on create/modify. Be defensive for
+     * internally constructed items and use the default reporting behaviour. */
+    if(trigger != UA_DATACHANGETRIGGER_STATUSVALUE &&
+       trigger != UA_DATACHANGETRIGGER_STATUSVALUETIMESTAMP)
+        trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
 
     /* Can we compare values? */
     if(dv->hasValue != mon->lastValue.hasValue)
