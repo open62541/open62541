@@ -3933,6 +3933,30 @@ START_TEST(trustListTransactionFailureIsAtomic) {
         UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL), UA_STATUSCODE_BADNOTHINGTODO);
 } END_TEST
 
+/* A restart of the receiver keeps LastUpdateTime of the ServerConfiguration
+ * TrustLists: the changed one and the unchanged one */
+START_TEST(trustListRestartKeepsLastUpdateTime) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_DateTime lastUpdate[2] = {trustListLastUpdate(0), trustListLastUpdate(1)};
+    UA_fakeSleep(1000);
+    stageTrustList(0, &rollbackCertificates[0]);
+    ck_assert_uint_eq(callServerConfigurationMethod(
+        UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(config->eventLoop->run(config->eventLoop, 0), UA_STATUSCODE_GOOD);
+    ck_assert(trustListLastUpdate(0) > lastUpdate[0]);
+    lastUpdate[0] = trustListLastUpdate(0);
+
+    UA_fakeSleep(5000);
+    lockServer(server);
+    receiver->drv.stop(&receiver->drv);
+    ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    UA_StatusCode res = receiver->drv.start(&receiver->drv);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++)
+        ck_assert(trustListLastUpdate(i) == lastUpdate[i]);
+} END_TEST
+
 START_TEST(signingRequestMethodReturnsMatchingPublicKey) {
     UA_NodeId groupId = _i == 0 ? UA_NODEID_NULL : defaultApplicationGroup;
     UA_NodeId typeId = rsaSha256CertificateType;
@@ -4187,6 +4211,11 @@ main(void) {
     tcase_add_checked_fixture(tcRollback, setupSessionCleanup, teardownLocalMethods);
     tcase_add_loop_test(tcRollback, trustListTransactionFailureIsAtomic, 0, 6);
     suite_add_tcase(suite, tcRollback);
+
+    TCase *tcRestart = tcase_create("GDS receiver restart");
+    tcase_add_checked_fixture(tcRestart, setupSessionCleanup, teardownLocalMethods);
+    tcase_add_test(tcRestart, trustListRestartKeepsLastUpdateTime);
+    suite_add_tcase(suite, tcRestart);
 
     TCase *tcCsr = tcase_create("GDS signing request method");
     tcase_add_checked_fixture(tcCsr, setupLocalTrustLists, teardownLocalMethods);

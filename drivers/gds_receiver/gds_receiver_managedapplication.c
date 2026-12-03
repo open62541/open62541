@@ -456,29 +456,28 @@ findManagedApplication(UA_GDSReceiverContext *ctx, const UA_NodeId *nodeId) {
     return NULL;
 }
 
-/* Stop the TrustLists of the CertificateGroups and free them */
 static void
-clearTrustLists(UA_GDSManagedApplication *ma) {
-    if(!ma->trustLists)
+clearCertificateGroupIds(UA_GDSManagedApplication *ma) {
+    if(!ma->certificateGroupIds)
         return;
-    size_t groupsSize = certificateGroupsSize(&ma->app);
-    for(size_t i = 0; i < groupsSize; i++) {
-        UA_GDSTrustList *tl = &ma->trustLists[i];
-        UA_GDSTrustList_stop(tl);
-        UA_NodeId_clear(&tl->objectId);
-        UA_NodeId_clear(&tl->certificateGroupId);
-        UA_NodeId_clear(&tl->propertyIds.lastUpdateTime);
-        UA_NodeId_clear(&tl->propertyIds.lastModifiedTime);
-        UA_NodeId_clear(&tl->propertyIds.maxByteStringLength);
-        UA_NodeId_clear(&tl->propertyIds.activityTimeout);
-    }
-    UA_free(ma->trustLists);
-    ma->trustLists = NULL;
+    UA_Array_delete(ma->certificateGroupIds, certificateGroupsSize(&ma->app),
+                    &UA_TYPES[UA_TYPES_NODEID]);
+    ma->certificateGroupIds = NULL;
 }
 
+/* Stop and free the TrustLists of the CertificateGroups. The CertificateGroup
+ * Objects are removed with the Object of the application. */
+static void
+clearCertificateGroups(UA_GDSReceiverContext *ctx,
+                       UA_GDSManagedApplication *ma) {
+    UA_GDSReceiver_deleteTrustLists(ctx, &ma->app.nodeId);
+    clearCertificateGroupIds(ma);
+}
+
+/* The TrustLists are deleted with the Object of the application */
 static void
 freeManagedApplication(UA_GDSManagedApplication *ma) {
-    clearTrustLists(ma);
+    clearCertificateGroupIds(ma);
     ManagedApplication_clear(&ma->app);
     UA_free(ma);
 }
@@ -777,7 +776,6 @@ startTrustList(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl) {
                         &tl->propertyIds.lastUpdateTime);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    tl->lastUpdateTime = UA_DateTime_now();
     res = writeLastUpdateVariable(ctx, tl);
     if(res == UA_STATUSCODE_GOOD)
         res = setMethodCallbacks(ctx, &tl->objectId, trustListMethods,
@@ -800,22 +798,22 @@ addCertificateGroupNodes(UA_GDSReceiverContext *ctx,
     if(res != UA_STATUSCODE_GOOD)
         return res;
     size_t groupsSize = certificateGroupsSize(app);
-    ma->trustLists = (UA_GDSTrustList*)
-        UA_calloc(groupsSize, sizeof(UA_GDSTrustList));
-    if(!ma->trustLists)
+    ma->certificateGroupIds = (UA_NodeId*)
+        UA_Array_new(groupsSize, &UA_TYPES[UA_TYPES_NODEID]);
+    if(!ma->certificateGroupIds)
         res = UA_STATUSCODE_BADOUTOFMEMORY;
     for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < groupsSize; i++) {
-        UA_GDSTrustList *tl = &ma->trustLists[i];
-        tl->receiver = ctx;
-        tl->application = ma;
-        LIST_INIT(&tl->handles);
         UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
-        res = addCertificateGroupNode(server, app, &folderId, &group,
-                                      &tl->certificateGroupId);
+        UA_NodeId *groupId = &ma->certificateGroupIds[i];
+        res = addCertificateGroupNode(server, app, &folderId, &group, groupId);
         if(res == UA_STATUSCODE_GOOD)
-            res = writeCertificateGroupProperties(server,
-                                                  &tl->certificateGroupId,
-                                                  &group);
+            res = writeCertificateGroupProperties(server, groupId, &group);
+        UA_GDSTrustList *tl = NULL;
+        if(res == UA_STATUSCODE_GOOD) {
+            tl = UA_GDSReceiver_newTrustList(ctx, &app->nodeId, groupId);
+            if(!tl)
+                res = UA_STATUSCODE_BADOUTOFMEMORY;
+        }
         if(res == UA_STATUSCODE_GOOD)
             res = startTrustList(ctx, tl);
     }
@@ -833,15 +831,36 @@ findCertificateGroup(const UA_GDSManagedApplication *ma,
     *index = 0;
     if(UA_NodeId_isNull(certificateGroupId))
         return true;
-    if(!ma->trustLists)
+    if(!ma->certificateGroupIds)
         return false;
     size_t groupsSize = certificateGroupsSize(&ma->app);
     for(; *index < groupsSize; (*index)++) {
-        if(UA_NodeId_equal(&ma->trustLists[*index].certificateGroupId,
-                           certificateGroupId))
+        if(UA_NodeId_equal(&ma->certificateGroupIds[*index], certificateGroupId))
             return true;
     }
     return false;
+}
+
+UA_StatusCode
+UA_GDSManagedApplication_getCertificateGroupInfo(UA_GDSReceiverContext *ctx,
+                                                 const UA_NodeId *configurationId,
+                                                 const UA_NodeId *certificateGroupId,
+                                                 UA_GDSCertificateGroupInfo *info) {
+    UA_GDSManagedApplication *ma = findManagedApplication(ctx, configurationId);
+    size_t groupIndex;
+    if(!ma || UA_NodeId_isNull(certificateGroupId) ||
+       !findCertificateGroup(ma, certificateGroupId, &groupIndex))
+        return UA_STATUSCODE_BADINTERNALERROR;
+    const UA_ManagedApplication *app = &ma->app;
+    info->group = getCertificateGroup(app, groupIndex);
+    info->writable = (app->applyChanges != NULL);
+    info->receiverHoldsKeys = false; /* The application keeps its keys */
+    info->maxTrustListSize = app->maxTrustListSize;
+    info->privateKeyFormatsSize = app->supportedPrivateKeyFormatsSize;
+    info->privateKeyFormats = app->supportedPrivateKeyFormats;
+    info->hasTrustList = (app->getTrustList != NULL);
+    info->application = app;
+    return UA_STATUSCODE_GOOD;
 }
 
 /* The lists of a TrustListDataType with their masks */
@@ -867,16 +886,14 @@ getLists(UA_TrustListDataType *trustList, UA_UInt32 masks[TRUSTLIST_LISTS],
 
 UA_StatusCode
 UA_GDSManagedApplication_getTrustList(UA_Server *server,
-                                      UA_GDSManagedApplication *ma,
-                                      size_t groupIndex,
+                                      const UA_ManagedApplication *app,
+                                      const UA_ManagedCertificateGroup *group,
                                       UA_TrustListDataType *trustList) {
-    UA_ManagedApplication *app = &ma->app;
     if(!app->getTrustList)
         return UA_STATUSCODE_BADNOTSUPPORTED;
-    UA_ManagedCertificateGroup group = getCertificateGroup(app, groupIndex);
     UA_UInt32 specifiedLists = trustList->specifiedLists;
     UA_StatusCode res = app->getTrustList(server, &app->nodeId, app->context,
-                                          &group.browseName, trustList);
+                                          &group->browseName, trustList);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -897,22 +914,20 @@ UA_GDSManagedApplication_getTrustList(UA_Server *server,
 }
 
 UA_Boolean
-UA_GDSManagedApplication_hasApplicationPurpose(
-    UA_Server *server, const UA_GDSManagedApplication *ma, size_t groupIndex) {
+UA_GDSCertificateGroupInfo_hasApplicationPurpose(
+    const UA_GDSCertificateGroupInfo *info, UA_Server *server) {
     const UA_NodeId applicationType = UA_NS0ID(APPLICATIONCERTIFICATETYPE);
-    UA_ManagedCertificateGroup group =
-        getCertificateGroup(&ma->app, groupIndex);
     UA_NodeId purpose;
-    if(!getGroupPurpose(server, &group, &purpose))
+    if(!getGroupPurpose(server, &info->group, &purpose))
         return false;
     UA_Boolean result = UA_NodeId_equal(&purpose, &applicationType);
     UA_NodeId_clear(&purpose);
     return result;
 }
 
-static UA_Boolean
-hasCertificateType(const UA_ManagedCertificateGroup *group,
-                   const UA_NodeId *certificateTypeId) {
+UA_Boolean
+UA_GDSReceiver_hasCertificateType(const UA_ManagedCertificateGroup *group,
+                                  const UA_NodeId *certificateTypeId) {
     for(size_t i = 0; i < group->certificateTypesSize; i++) {
         if(UA_NodeId_equal(&group->certificateTypes[i], certificateTypeId))
             return true;
@@ -939,19 +954,20 @@ static UA_GDSRECEIVER_METHODCALLBACK(updateCertificateAction) {
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
     UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
-    if(!ma || !ma->trustLists)
+    if(!ma || !ma->certificateGroupIds)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
 
-    /* The CertificateType is one of the CertificateGroup */
+    /* The TrustList of the CertificateGroup of the application */
     size_t groupIndex;
-    if(!findCertificateGroup(ma, certificateGroupId, &groupIndex))
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_ManagedCertificateGroup group = getCertificateGroup(&ma->app, groupIndex);
-    if(!hasCertificateType(&group, certificateTypeId))
+    UA_GDSTrustList *tl = NULL;
+    if(findCertificateGroup(ma, certificateGroupId, &groupIndex))
+        tl = UA_GDSReceiver_findTrustList(ctx, objectId,
+                                          &ma->certificateGroupIds[groupIndex]);
+    if(!tl)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    res = UA_GDSReceiver_stageManagedCertificate(
-        ctx, &ma->trustLists[groupIndex], sessionId, certificateTypeId,
+    res = UA_GDSReceiver_stageCertificateUpdate(
+        ctx, tl, sessionId, certificateTypeId,
         (const UA_ByteString*)input[2].data, input[3].arrayLength,
         (const UA_ByteString*)input[3].data, (const UA_String*)input[4].data,
         (const UA_ByteString*)input[5].data);
@@ -996,7 +1012,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(createSigningRequestAction) {
     if(!findCertificateGroup(ma, certificateGroupId, &groupIndex))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_ManagedCertificateGroup group = getCertificateGroup(app, groupIndex);
-    if(!hasCertificateType(&group, certificateTypeId))
+    if(!UA_GDSReceiver_hasCertificateType(&group, certificateTypeId))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     /* The Nonce has at least 32 bytes if a new private key is created. The
@@ -1030,7 +1046,7 @@ keepGroupCertificates(const UA_ManagedCertificateGroup *group, size_t size,
                       UA_ByteString *certificates) {
     size_t kept = 0;
     for(size_t i = 0; i < size; i++) {
-        if(!hasCertificateType(group, &certificateTypeIds[i])) {
+        if(!UA_GDSReceiver_hasCertificateType(group, &certificateTypeIds[i])) {
             UA_NodeId_clear(&certificateTypeIds[i]);
             UA_ByteString_clear(&certificates[i]);
             continue;
@@ -1071,7 +1087,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(getCertificatesAction) {
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
     UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
-    if(!ma || !ma->trustLists)
+    if(!ma || !ma->certificateGroupIds)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     UA_ManagedApplication *app = &ma->app;
     size_t groupIndex;
@@ -1152,20 +1168,26 @@ static UA_GDSRECEIVER_METHODCALLBACK(applyChangesAction) {
     UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
     if(!ma)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
-    return UA_GDSReceiver_applyChangesForSession(ctx, ma, sessionId);
+    return UA_GDSReceiver_applyChangesForSession(ctx, &ma->app.nodeId,
+                                                 sessionId);
 }
 
 UA_StatusCode
 UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
     UA_GDSTransaction *transaction = &ctx->transaction;
-    UA_GDSManagedApplication *ma = transaction->application;
-    UA_ManagedApplication *app = &ma->app;
+    UA_GDSManagedApplication *ma =
+        findManagedApplication(ctx, &transaction->configurationId);
+    UA_ManagedApplication *app = ma ? &ma->app : NULL;
     size_t trustListsSize = transaction->certGroupSize;
     size_t certificatesSize = transaction->certificateInfosSize;
     UA_ManagedApplicationTrustList *trustLists = NULL;
     UA_GDSTrustList **tls = NULL;
     UA_ManagedApplicationCertificate *certificates = NULL;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(!app) {
+        res = UA_STATUSCODE_BADINTERNALERROR;
+        goto cleanup;
+    }
     if(!app->applyChanges) {
         res = UA_STATUSCODE_BADNOTSUPPORTED;
         goto cleanup;
@@ -1192,13 +1214,16 @@ UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
      * BrowseNames point into the description. */
     for(size_t i = 0; i < trustListsSize; i++) {
         UA_CertificateGroup *staged = &transaction->certGroups[i];
-        tls[i] = UA_GDSReceiver_getTrustList(ctx, &staged->certificateGroupId);
-        if(!tls[i] || tls[i]->application != ma) {
+        tls[i] = UA_GDSReceiver_findTrustList(ctx, &transaction->configurationId,
+                                              &staged->certificateGroupId);
+        size_t groupIndex;
+        if(!tls[i] ||
+           !findCertificateGroup(ma, &staged->certificateGroupId, &groupIndex)) {
             res = UA_STATUSCODE_BADINTERNALERROR;
             goto cleanup;
         }
-        trustLists[i].certificateGroup = getCertificateGroup(
-            app, UA_GDSTrustList_groupIndex(tls[i])).browseName;
+        trustLists[i].certificateGroup =
+            getCertificateGroup(app, groupIndex).browseName;
         trustLists[i].trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
         res = staged->getTrustList(staged, &trustLists[i].trustList);
         if(res != UA_STATUSCODE_GOOD)
@@ -1306,8 +1331,13 @@ setRolePermissions(UA_GDSReceiverContext *ctx, UA_GDSManagedApplication *ma) {
         res = UA_NodeId_copy(appId, &callObjects[0]);
     UA_NodeId *method = &methods[appMethodsSize];
     for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < groupsSize; i++) {
-        UA_GDSTrustList *tl = &ma->trustLists[i];
-        res = UA_NodeId_copy(&tl->certificateGroupId, &subtrees[i]);
+        const UA_NodeId *groupId = &ma->certificateGroupIds[i];
+        UA_GDSTrustList *tl = UA_GDSReceiver_findTrustList(ctx, appId, groupId);
+        if(!tl) {
+            res = UA_STATUSCODE_BADINTERNALERROR;
+            break;
+        }
+        res = UA_NodeId_copy(groupId, &subtrees[i]);
         if(res == UA_STATUSCODE_GOOD)
             res = UA_NodeId_copy(&tl->objectId, &callObjects[1 + i]);
         for(size_t j = 0; res == UA_STATUSCODE_GOOD &&
@@ -1361,7 +1391,7 @@ addManagedApplicationNode(UA_GDSReceiverContext *ctx,
         res = setMethodCallbacks(ctx, &app->nodeId, managedApplicationMethods,
                                  METHODS_SIZE(managedApplicationMethods));
     if(res != UA_STATUSCODE_GOOD) {
-        clearTrustLists(ma);
+        clearCertificateGroups(ctx, ma);
         UA_Server_deleteNode(server, app->nodeId, true);
         return res;
     }
@@ -1392,9 +1422,9 @@ removeManagedApplicationNode(UA_GDSReceiverContext *ctx,
         return;
     ma->nodeAdded = false;
     /* The transaction of the application ends without changes */
-    if(ctx->transaction.application == ma)
+    if(UA_NodeId_equal(&ctx->transaction.configurationId, &ma->app.nodeId))
         UA_GDSTransaction_clear(&ctx->transaction);
-    clearTrustLists(ma);
+    clearCertificateGroups(ctx, ma);
     UA_Server *server = ctx->drv.server;
     UA_StatusCode res = UA_Server_deleteNode(server, ma->app.nodeId, true);
     if(res != UA_STATUSCODE_GOOD) {
@@ -1469,26 +1499,21 @@ addManagedApplicationLocked(UA_GDSReceiverContext *ctx,
         return UA_STATUSCODE_BADNODEIDEXISTS;
     }
 
-    /* The started receiver adds the Object right away */
-    if(ctx->initialized) {
-        res = addManagedApplicationNode(ctx, ma);
-        if(res != UA_STATUSCODE_GOOD) {
-            freeManagedApplication(ma);
-            return res;
-        }
-    }
-
-    if(outNodeId) {
-        res = UA_NodeId_copy(&ma->app.nodeId, outNodeId);
-        if(res != UA_STATUSCODE_GOOD) {
-            removeManagedApplicationNode(ctx, ma);
-            freeManagedApplication(ma);
-            return res;
-        }
-    }
-
+    /* The started receiver adds the Object right away. The TrustLists find
+     * the application in the list when they start. */
     LIST_INSERT_HEAD(&ctx->managedApplications, ma, pointers);
-    return UA_STATUSCODE_GOOD;
+    if(ctx->initialized)
+        res = addManagedApplicationNode(ctx, ma);
+    if(res == UA_STATUSCODE_GOOD && outNodeId) {
+        res = UA_NodeId_copy(&ma->app.nodeId, outNodeId);
+        if(res != UA_STATUSCODE_GOOD)
+            removeManagedApplicationNode(ctx, ma);
+    }
+    if(res != UA_STATUSCODE_GOOD) {
+        LIST_REMOVE(ma, pointers);
+        freeManagedApplication(ma);
+    }
+    return res;
 }
 
 UA_StatusCode

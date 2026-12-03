@@ -362,17 +362,17 @@ typedef struct UA_ManagedApplication {
  *         7.8.3.3 or Annex D. Bad_BrowseNameInvalid if the BrowseName of
  *         the application or of a CertificateGroup is empty.
  *         Bad_NodeIdExists if another managed application has the NodeId. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_THREADSAFE UA_StatusCode
 UA_GDSReceiver_addManagedApplication(UA_GDSReceiver *receiver,
                                      const UA_ManagedApplication *app,
                                      UA_NodeId *outNodeId);
 
-/* Remove a managed application and its Object. This function is thread-safe.
+/* Remove a managed application and its Object.
  *
  * @param receiver The GDS Receiver driver.
  * @param nodeId The NodeId of the managed application.
  * @return Bad_NodeIdUnknown if no managed application has the NodeId. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_THREADSAFE UA_StatusCode
 UA_GDSReceiver_removeManagedApplication(UA_GDSReceiver *receiver,
                                         const UA_NodeId nodeId);
 
@@ -388,9 +388,8 @@ UA_GDSReceiver_new(void);
  * null receiver or empty certificate and BadInvalidState if the receiver is
  * not attached and started. Returns BadNotSupported if the privateKey does not
  * decode, is encrypted or its components do not form a key pair, and
- * BadCertificateInvalid if a valid privateKey does not match the certificate.
- * This function is thread-safe. */
-UA_EXPORT UA_StatusCode
+ * BadCertificateInvalid if a valid privateKey does not match the certificate. */
+UA_EXPORT UA_THREADSAFE UA_StatusCode
 UA_GDSReceiver_updateCertificate(UA_GDSReceiver *receiver,
                                 const UA_NodeId certificateGroupId,
                                 const UA_NodeId certificateTypeId,
@@ -402,8 +401,8 @@ UA_GDSReceiver_updateCertificate(UA_GDSReceiver *receiver,
  * the DefaultApplicationGroup is used. Returns BadInvalidArgument for a null
  * receiver or output pointer, BadInvalidState if the receiver is not
  * attached and started and BadTransactionPending while a push management
- * transaction is active. This function is thread-safe. */
-UA_EXPORT UA_StatusCode
+ * transaction is active. */
+UA_EXPORT UA_THREADSAFE UA_StatusCode
 UA_GDSReceiver_createSigningRequest(UA_GDSReceiver *receiver,
                                    const UA_NodeId certificateGroupId,
                                    const UA_NodeId certificateTypeId,
