@@ -199,7 +199,7 @@ certificateGroupsSize(const UA_ManagedApplication *app) {
  * with the CertificateTypes of the application, the others are the additional
  * CertificateGroups. The result points into the description. */
 static UA_ManagedCertificateGroup
-getCertificateGroup(const UA_ManagedApplication *app, size_t index) {
+getManagedCertificateGroup(const UA_ManagedApplication *app, size_t index) {
     if(index > 0)
         return app->additionalCertificateGroups[index - 1];
     UA_ManagedCertificateGroup group;
@@ -222,9 +222,10 @@ static UA_Boolean
 certificateGroupsValid(const UA_ManagedApplication *app) {
     size_t groupsSize = certificateGroupsSize(app);
     for(size_t i = 0; i < groupsSize; i++) {
-        UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
+        UA_ManagedCertificateGroup group = getManagedCertificateGroup(app, i);
         for(size_t j = 0; j < i; j++) {
-            UA_ManagedCertificateGroup other = getCertificateGroup(app, j);
+            UA_ManagedCertificateGroup other =
+                getManagedCertificateGroup(app, j);
             if(UA_String_equal(&group.browseName.name, &other.browseName.name))
                 return false;
         }
@@ -439,7 +440,7 @@ static UA_Boolean
 certificateTypesValid(UA_Server *server, const UA_ManagedApplication *app) {
     size_t groupsSize = certificateGroupsSize(app);
     for(size_t i = 0; i < groupsSize; i++) {
-        UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
+        UA_ManagedCertificateGroup group = getManagedCertificateGroup(app, i);
         if(!certificateGroupTypesValid(server, app, &group))
             return false;
     }
@@ -649,21 +650,23 @@ typedef struct {
     UA_UInt32 optionalTypeMethodId;
 } ManagedApplicationMethod;
 
-static UA_GDSRECEIVER_METHODCALLBACK(updateCertificateAction);
-static UA_GDSRECEIVER_METHODCALLBACK(createSigningRequestAction);
-static UA_GDSRECEIVER_METHODCALLBACK(getCertificatesAction);
-static UA_GDSRECEIVER_METHODCALLBACK(applyChangesAction);
-static UA_GDSRECEIVER_METHODCALLBACK(getRejectedListAction);
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppUpdateCertificateAction);
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction);
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetCertificatesAction);
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppApplyChangesAction);
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetRejectedListAction);
 
 /* The Methods of the Object of the application */
 static const ManagedApplicationMethod managedApplicationMethods[] = {
-    {{0, UA_STRING_STATIC("UpdateCertificate")}, updateCertificateAction, 0},
+    {{0, UA_STRING_STATIC("UpdateCertificate")},
+     managedAppUpdateCertificateAction, 0},
     {{0, UA_STRING_STATIC("CreateSigningRequest")},
-     createSigningRequestAction, 0},
-    {{0, UA_STRING_STATIC("GetCertificates")}, getCertificatesAction,
+     managedAppCreateSigningRequestAction, 0},
+    {{0, UA_STRING_STATIC("GetCertificates")}, managedAppGetCertificatesAction,
      UA_NS0ID_SERVERCONFIGURATIONTYPE_GETCERTIFICATES},
-    {{0, UA_STRING_STATIC("ApplyChanges")}, applyChangesAction, 0},
-    {{0, UA_STRING_STATIC("GetRejectedList")}, getRejectedListAction, 0}
+    {{0, UA_STRING_STATIC("ApplyChanges")}, managedAppApplyChangesAction, 0},
+    {{0, UA_STRING_STATIC("GetRejectedList")},
+     managedAppGetRejectedListAction, 0}
 };
 
 /* The Methods of the TrustLists of the application */
@@ -712,9 +715,10 @@ findMethod(UA_Server *server, const UA_NodeId *nodeId,
 /* Set the callbacks of the Methods that the Object references. Without
  * copyMethodsOnInstances, these are the Methods of the type. */
 static UA_StatusCode
-setMethodCallbacks(UA_GDSReceiverContext *ctx, const UA_NodeId *nodeId,
-                   const ManagedApplicationMethod *methods,
-                   size_t methodsSize) {
+setManagedAppMethodCallbacks(UA_GDSReceiverContext *ctx,
+                             const UA_NodeId *nodeId,
+                             const ManagedApplicationMethod *methods,
+                             size_t methodsSize) {
     UA_Server *server = ctx->drv.server;
     UA_Boolean copies = UA_Server_getConfig(server)->copyMethodsOnInstances;
     for(size_t i = 0; i < methodsSize; i++) {
@@ -778,8 +782,9 @@ startTrustList(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl) {
         return res;
     res = writeLastUpdateVariable(ctx, tl);
     if(res == UA_STATUSCODE_GOOD)
-        res = setMethodCallbacks(ctx, &tl->objectId, trustListMethods,
-                                 METHODS_SIZE(trustListMethods));
+        res = setManagedAppMethodCallbacks(ctx, &tl->objectId,
+                                           trustListMethods,
+                                           METHODS_SIZE(trustListMethods));
     if(res == UA_STATUSCODE_GOOD)
         res = UA_GDSTrustList_start(tl, ctx->activityTimeout);
     return res;
@@ -803,7 +808,7 @@ addCertificateGroupNodes(UA_GDSReceiverContext *ctx,
     if(!ma->certificateGroupIds)
         res = UA_STATUSCODE_BADOUTOFMEMORY;
     for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < groupsSize; i++) {
-        UA_ManagedCertificateGroup group = getCertificateGroup(app, i);
+        UA_ManagedCertificateGroup group = getManagedCertificateGroup(app, i);
         UA_NodeId *groupId = &ma->certificateGroupIds[i];
         res = addCertificateGroupNode(server, app, &folderId, &group, groupId);
         if(res == UA_STATUSCODE_GOOD)
@@ -822,7 +827,7 @@ addCertificateGroupNodes(UA_GDSReceiverContext *ctx,
 }
 
 /* The index of the CertificateGroup of the application with the NodeId (see
- * getCertificateGroup). A null CertificateGroupId selects the
+ * getManagedCertificateGroup). A null CertificateGroupId selects the
  * DefaultApplicationGroup (Part 12, 7.10.10). Returns false for another
  * NodeId. */
 static UA_Boolean
@@ -852,7 +857,7 @@ UA_GDSManagedApplication_getCertificateGroupInfo(UA_GDSReceiverContext *ctx,
        !findCertificateGroup(ma, certificateGroupId, &groupIndex))
         return UA_STATUSCODE_BADINTERNALERROR;
     const UA_ManagedApplication *app = &ma->app;
-    info->group = getCertificateGroup(app, groupIndex);
+    info->group = getManagedCertificateGroup(app, groupIndex);
     info->writable = (app->applyChanges != NULL);
     info->receiverHoldsKeys = false; /* The application keeps its keys */
     info->maxTrustListSize = app->maxTrustListSize;
@@ -937,7 +942,7 @@ UA_GDSReceiver_hasCertificateType(const UA_ManagedCertificateGroup *group,
 
 /* UpdateCertificate of a managed application (Part 12, 7.10.5). The
  * certificate is staged until ApplyChanges. */
-static UA_GDSRECEIVER_METHODCALLBACK(updateCertificateAction) {
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppUpdateCertificateAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 6, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -981,7 +986,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(updateCertificateAction) {
 }
 
 /* CreateSigningRequest of a managed application (Part 12, 7.10.10) */
-static UA_GDSRECEIVER_METHODCALLBACK(createSigningRequestAction) {
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1011,7 +1016,8 @@ static UA_GDSRECEIVER_METHODCALLBACK(createSigningRequestAction) {
     size_t groupIndex;
     if(!findCertificateGroup(ma, certificateGroupId, &groupIndex))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_ManagedCertificateGroup group = getCertificateGroup(app, groupIndex);
+    UA_ManagedCertificateGroup group =
+        getManagedCertificateGroup(app, groupIndex);
     if(!UA_GDSReceiver_hasCertificateType(&group, certificateTypeId))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
@@ -1076,7 +1082,7 @@ setArrayOutput(UA_Variant *output, void *data, size_t size,
 /* GetCertificates of a managed application (Part 12, 7.10.8). It returns
  * only the certificates of the CertificateTypes of the CertificateGroup. A
  * CertificateGroup without CertificateTypes has no certificates. */
-static UA_GDSRECEIVER_METHODCALLBACK(getCertificatesAction) {
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetCertificatesAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 2);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1093,7 +1099,8 @@ static UA_GDSRECEIVER_METHODCALLBACK(getCertificatesAction) {
     size_t groupIndex;
     if(!findCertificateGroup(ma, certificateGroupId, &groupIndex))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_ManagedCertificateGroup group = getCertificateGroup(app, groupIndex);
+    UA_ManagedCertificateGroup group =
+        getManagedCertificateGroup(app, groupIndex);
 
     size_t size = 0;
     UA_NodeId *certificateTypeIds = NULL;
@@ -1128,7 +1135,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(getCertificatesAction) {
 
 /* GetRejectedList of a managed application (Part 12, 7.10.12). The list is
  * empty without the getRejectedList callback. */
-static UA_GDSRECEIVER_METHODCALLBACK(getRejectedListAction) {
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetRejectedListAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1159,7 +1166,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(getRejectedListAction) {
 
 /* ApplyChanges of a managed application (Part 12, 7.10.9). It applies the
  * transaction of its Session if the transaction belongs to the Object. */
-static UA_GDSRECEIVER_METHODCALLBACK(applyChangesAction) {
+static UA_GDSRECEIVER_METHODCALLBACK(managedAppApplyChangesAction) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1223,7 +1230,7 @@ UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
             goto cleanup;
         }
         trustLists[i].certificateGroup =
-            getCertificateGroup(app, groupIndex).browseName;
+            getManagedCertificateGroup(app, groupIndex).browseName;
         trustLists[i].trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
         res = staged->getTrustList(staged, &trustLists[i].trustList);
         if(res != UA_STATUSCODE_GOOD)
@@ -1239,7 +1246,8 @@ UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
             goto cleanup;
         }
         UA_ManagedApplicationCertificate *c = &certificates[i];
-        c->certificateGroup = getCertificateGroup(app, groupIndex).browseName;
+        c->certificateGroup =
+            getManagedCertificateGroup(app, groupIndex).browseName;
         c->certificateTypeId = info->certificateType;
         c->certificate = info->certificate;
         c->issuerCertificatesSize = info->issuerCertificatesSize;
@@ -1388,8 +1396,9 @@ addManagedApplicationNode(UA_GDSReceiverContext *ctx,
     if(res == UA_STATUSCODE_GOOD)
         res = addCertificateGroupNodes(ctx, ma);
     if(res == UA_STATUSCODE_GOOD)
-        res = setMethodCallbacks(ctx, &app->nodeId, managedApplicationMethods,
-                                 METHODS_SIZE(managedApplicationMethods));
+        res = setManagedAppMethodCallbacks(
+            ctx, &app->nodeId, managedApplicationMethods,
+            METHODS_SIZE(managedApplicationMethods));
     if(res != UA_STATUSCODE_GOOD) {
         clearCertificateGroups(ctx, ma);
         UA_Server_deleteNode(server, app->nodeId, true);

@@ -556,8 +556,8 @@ static const ServerMethod serverTrustListMethods[] = {
 };
 
 static UA_StatusCode
-setMethodCallbacks(UA_GDSReceiverContext *ctx, const ServerMethod *methods,
-                   size_t methodsSize) {
+setServerMethodCallbacks(UA_GDSReceiverContext *ctx,
+                         const ServerMethod *methods, size_t methodsSize) {
     UA_Server *server = ctx->drv.server;
     for(size_t i = 0; i < methodsSize; i++) {
         UA_NodeId methodId = UA_NODEID_NUMERIC(0, methods[i].methodId);
@@ -572,8 +572,8 @@ setMethodCallbacks(UA_GDSReceiverContext *ctx, const ServerMethod *methods,
 }
 
 static void
-clearMethodCallbacks(UA_Server *server, const ServerMethod *methods,
-                     size_t methodsSize) {
+clearServerMethodCallbacks(UA_Server *server, const ServerMethod *methods,
+                           size_t methodsSize) {
     for(size_t i = 0; i < methodsSize; i++) {
         UA_NodeId methodId = UA_NODEID_NUMERIC(0, methods[i].methodId);
         UA_Server_setMethodNodeCallback(server, methodId, NULL);
@@ -637,10 +637,11 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx) {
     UA_StatusCode retval = writeGroupVariables(ctx);
 
     /* Set method callbacks */
-    retval |= setMethodCallbacks(ctx, serverConfigurationMethods,
-                                 GDS_ARRAY_SIZE(serverConfigurationMethods));
-    retval |= setMethodCallbacks(ctx, serverTrustListMethods,
-                                 GDS_ARRAY_SIZE(serverTrustListMethods));
+    retval |= setServerMethodCallbacks(
+        ctx, serverConfigurationMethods,
+        GDS_ARRAY_SIZE(serverConfigurationMethods));
+    retval |= setServerMethodCallbacks(
+        ctx, serverTrustListMethods, GDS_ARRAY_SIZE(serverTrustListMethods));
     if(retval != UA_STATUSCODE_GOOD)
         clearNS0PushManagement(ctx);
     return retval;
@@ -649,10 +650,10 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx) {
 void
 clearNS0PushManagement(UA_GDSReceiverContext *ctx) {
     UA_Server *server = ((UA_GDSReceiver*)ctx)->drv.server;
-    clearMethodCallbacks(server, serverConfigurationMethods,
-                         GDS_ARRAY_SIZE(serverConfigurationMethods));
-    clearMethodCallbacks(server, serverTrustListMethods,
-                         GDS_ARRAY_SIZE(serverTrustListMethods));
+    clearServerMethodCallbacks(server, serverConfigurationMethods,
+                               GDS_ARRAY_SIZE(serverConfigurationMethods));
+    clearServerMethodCallbacks(server, serverTrustListMethods,
+                               GDS_ARRAY_SIZE(serverTrustListMethods));
 
     /* The FileType Properties of the TrustLists are restored by the file
      * transfer drivers */
