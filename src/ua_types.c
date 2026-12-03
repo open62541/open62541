@@ -2864,19 +2864,23 @@ UA_Array_append(void **p, size_t *size, void *newElem,
 UA_StatusCode
 UA_Array_appendCopy(void **p, size_t *size, const void *newElem,
                     const UA_DataType *type) {
-    char scratch[512];
-    if(type->memSize > 512)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    /* Copy the value */
-    UA_StatusCode res = UA_copy(newElem, (void*)scratch, type);
+    /* Resize the array */
+    size_t oldSize = *size;
+    if(oldSize == SIZE_MAX)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode res = UA_Array_resize(p, size, oldSize + 1, type);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* Append */
-    res = UA_Array_append(p, size, (void*)scratch, type);
-    if(res != UA_STATUSCODE_GOOD)
-        UA_clear((void*)scratch, type);
+    /* Copy the value */
+    res = UA_copy(newElem, (void*)((uintptr_t)*p + (oldSize * type->memSize)), type);
+    if(res != UA_STATUSCODE_GOOD) {
+        if(oldSize == 0) {
+            UA_free(*p);
+            *p = NULL;
+        }
+        *size = oldSize;
+    }
     return res;
 }
 
