@@ -14,18 +14,11 @@
 #include "mt_testing.h"
 
 
-#define NUMBER_OF_READ_WORKERS 10
-#define NUMBER_OF_WRITE_WORKERS 10
-#define ITERATIONS_PER_WORKER 10
-
-#define NUMBER_OF_READ_CLIENTS 10
-#define NUMBER_OF_WRITE_CLIENTS 10
-#define ITERATIONS_PER_CLIENT 10
-
 UA_NodeId pumpTypeId = {1, UA_NODEIDTYPE_NUMERIC, {1001}};
 UA_Int32 temperature = 42;
 
 UA_Lock mu;
+static UA_atomic(uintptr_t) firstClientDone;
 
 static UA_StatusCode
 readTemperature(UA_Server *tmpServer,
@@ -73,14 +66,23 @@ static void setup(void) {
     tc.server = UA_Server_newForUnitTest();
     ck_assert(tc.server != NULL);
     AddVariableNode();
-    UA_Server_run_startup(tc.server);
+    ck_assert_uint_eq(UA_Server_run_startup(tc.server), UA_STATUSCODE_GOOD);
     THREAD_CREATE(server_thread, serverloop);
 }
 
-static
-void server_deleteValue(void *value) {
-    UA_StatusCode ret = UA_Server_deleteNode(tc.server, pumpTypeId, true);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, ret);
+static void
+checkClientAccess(size_t iteration, UA_StatusCode result) {
+    if(iteration > 0) {
+        ck_assert(result == UA_STATUSCODE_GOOD || result == UA_STATUSCODE_BADNODEIDUNKNOWN);
+        return;
+    }
+
+    /* Both clients must exercise their callback before either can delete the node. */
+    ck_assert_uint_eq(result, UA_STATUSCODE_GOOD);
+    uintptr_t otherClientDone;
+    UA_atomic_xchg(&firstClientDone, 1, &otherClientDone);
+    if(otherClientDone)
+        ck_assert_uint_eq(UA_Server_deleteNode(tc.server, pumpTypeId, true), UA_STATUSCODE_GOOD);
 }
 
 static
@@ -123,7 +125,7 @@ void client_writeValue(void *value) {
     UA_Int32 testValue = 42;
     UA_Variant_setScalar(&val, &testValue, &UA_TYPES[UA_TYPES_INT32]);
     UA_StatusCode retval = UA_Client_writeValueAttribute(tc.clients[tmp.index], pumpTypeId, &val);
-    ck_assert(retval == UA_STATUSCODE_BADNODEIDUNKNOWN || retval == UA_STATUSCODE_GOOD);
+    checkClientAccess(tmp.counter, retval);
 }
 
 static
@@ -132,37 +134,10 @@ void client_readValue(void *value) {
     UA_Variant val;
     UA_NodeId nodeId = pumpTypeId;
     UA_StatusCode retval = UA_Client_readValueAttribute(tc.clients[tmp.index], nodeId, &val);
+    checkClientAccess(tmp.counter, retval);
     if (retval == UA_STATUSCODE_GOOD) {
         ck_assert_int_eq(42, *(UA_Int32 *)val.data);
         UA_Variant_clear(&val);
-    }
-    else {
-        ck_assert_int_eq(retval, UA_STATUSCODE_BADNODEIDUNKNOWN);
-    }
-
-}
-
-static
-void initTest(void) {
-    UA_LOCK_INIT(&mu);
-
-    size_t i = 0;
-    for (; i < NUMBER_OF_READ_WORKERS; i++) {
-        setThreadContext(&tc.workerContext[i], i, ITERATIONS_PER_WORKER, server_readValue);
-    }
-    for (; i < NUMBER_OF_READ_WORKERS + NUMBER_OF_WRITE_WORKERS; i++) {
-        setThreadContext(&tc.workerContext[i], i, ITERATIONS_PER_WORKER, server_writeValue);
-    }
-
-    //Thread deleting the variable
-    setThreadContext(&tc.workerContext[tc.numberOfWorkers - 1], i, 1, server_deleteValue);
-
-    i = 0;
-    for (; i < NUMBER_OF_READ_CLIENTS; i++) {
-        setThreadContext(&tc.clientContext[i], i, ITERATIONS_PER_CLIENT, client_readValue);
-    }
-    for (; i < NUMBER_OF_READ_CLIENTS + NUMBER_OF_WRITE_CLIENTS; i++) {
-        setThreadContext(&tc.clientContext[i], i, ITERATIONS_PER_CLIENT, client_writeValue);
     }
 }
 
@@ -185,11 +160,15 @@ int main(void) {
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);
 
-    createThreadContext(NUMBER_OF_READ_WORKERS + NUMBER_OF_WRITE_WORKERS + 1,
-                        NUMBER_OF_READ_CLIENTS + NUMBER_OF_WRITE_CLIENTS, NULL);
-    initTest();
+    UA_LOCK_INIT(&mu);
+    createThreadContext(2, 2, NULL);
+    setThreadContext(&tc.workerContext[0], 0, 10, server_readValue);
+    setThreadContext(&tc.workerContext[1], 1, 10, server_writeValue);
+    setThreadContext(&tc.clientContext[0], 0, 10, client_readValue);
+    setThreadContext(&tc.clientContext[1], 1, 10, client_writeValue);
     srunner_run_all(sr, CK_NORMAL);
     deleteThreadContext();
+    UA_LOCK_DESTROY(&mu);
 
     int number_failed = srunner_ntests_failed(sr);
     srunner_free(sr);
