@@ -107,6 +107,27 @@ START_TEST(callMethodAndObjectExistsButMethodHasWrongNodeClass) {
     UA_CallMethodResult_init(&result);
     result = UA_Server_call(server, &callMethodRequest);
     ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADNODECLASSINVALID);
+
+#if UA_MULTITHREADING >= 100
+    /* The multithreaded Call service has its own dispatch path. */
+    UA_CallRequest request;
+    UA_CallRequest_init(&request);
+    request.methodsToCall = &callMethodRequest;
+    request.methodsToCallSize = 1;
+    UA_CallResponse response;
+    UA_CallResponse_init(&response);
+    UA_Boolean finished = true;
+
+    lockServer(server);
+    Service_CallAsync(server, &server->adminSession, 1, &request, &response, &finished);
+    unlockServer(server);
+
+    ck_assert(finished);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_BADNODECLASSINVALID);
+    UA_CallResponse_clear(&response);
+#endif
 } END_TEST
 
 START_TEST(callMethodOnUnrelatedObject) {
