@@ -639,7 +639,10 @@ typedef struct {
 
 /**
  * MethodNode
- * ---------- */
+ * ----------
+ * The callback receives the inputs supplied in the Call request. When a Method
+ * declares optional inputs, check inputSize before accessing them and apply
+ * the Method's defaults for omitted trailing inputs. */
 
 typedef UA_StatusCode
 (*UA_MethodCallback)(UA_Server *server, const UA_NodeId *sessionId,

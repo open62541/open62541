@@ -292,6 +292,90 @@ START_TEST(callMethodWithArrayForScalarArgument) {
 #endif
 } END_TEST
 
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+static UA_StatusCode
+recordInputs(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+             const UA_NodeId *methodId, void *methodContext,
+             const UA_NodeId *objectId, void *objectContext,
+             size_t inputSize, const UA_Variant *input,
+             size_t outputSize, UA_Variant *output) {
+    *(size_t*)methodContext = inputSize;
+    for(size_t i = 0; i < inputSize; i++)
+        ck_assert_uint_eq(*(UA_UInt32*)input[i].data, i + 1);
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(callWithOptionalInputs) {
+    UA_Argument args[2];
+    UA_Argument_init(&args[0]);
+    args[0].name = UA_STRING("value");
+    args[0].dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    args[0].valueRank = UA_VALUERANK_SCALAR;
+    args[1] = args[0];
+    args[1].name = UA_STRING("factor");
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.executable = true;
+    size_t received = 0;
+    UA_StatusCode res = UA_Server_addMethodNode(
+        server, UA_NODEID_NULL, req.objectId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Scale"), attr, recordInputs, 2, args,
+        0, NULL, &received, &req.methodId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_NodeId optional = UA_NODEID_NUMERIC(0, UA_NS0ID_HASOPTIONALINPUTARGUMENTDESCRIPTION);
+    UA_NodeId varType = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE);
+    UA_VariableAttributes var = UA_VariableAttributes_default;
+    var.dataType = args[1].dataType;
+    UA_UInt32 values[2] = {1, 2};
+    UA_Variant_setScalar(&var.value, &values[1], &UA_TYPES[UA_TYPES_UINT32]);
+    res = UA_Server_addVariableNode(server, UA_NODEID_NULL, req.methodId, optional,
+                                    UA_QUALIFIEDNAME(1, "factor"), varType, var, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    /* A trailing optional input may be omitted. The first input is required. */
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADARGUMENTSMISSING);
+    UA_CallMethodResult_clear(&result);
+
+    UA_Variant inputs[2];
+    UA_Variant_setScalar(&inputs[0], &values[0], &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&inputs[1], &values[1], &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = inputs;
+    for(size_t n = 1; n <= 2; n++) {
+        req.inputArgumentsSize = n;
+        result = UA_Server_call(server, &req);
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(received, n);
+        UA_CallMethodResult_clear(&result);
+    }
+
+    /* Diagnostics describe only the supplied arguments. */
+    UA_String wrongType = UA_STRING("wrong type");
+    UA_Variant_setScalar(&inputs[0], &wrongType, &UA_TYPES[UA_TYPES_STRING]);
+    req.inputArgumentsSize = 1;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(result.inputArgumentResultsSize, 1);
+    ck_assert_uint_eq(result.inputArgumentResults[0], UA_STATUSCODE_BADTYPEMISMATCH);
+    UA_CallMethodResult_clear(&result);
+
+    /* With both inputs marked optional the callback can receive zero inputs. */
+    res = UA_Server_addVariableNode(server, UA_NODEID_NULL, req.methodId, optional,
+                                    UA_QUALIFIEDNAME(1, "value"), varType, var, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    req.inputArguments = NULL;
+    req.inputArgumentsSize = 0;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(received, 0);
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+#endif
+
 START_TEST(callObjectTypeMethodOnInstance) {
 /* Minimal nodeset does not add any method nodes we may call here */
 #if defined(UA_GENERATED_NAMESPACE_ZERO) && defined(UA_ENABLE_SUBSCRIPTIONS)
@@ -387,6 +471,9 @@ int main(void) {
     tcase_add_test(tc_call, callMethodAndObjectExistsButNoFunctionPointerAttached);
     tcase_add_test(tc_call, callMethodNonExecutable);
     tcase_add_test(tc_call, callMethodOnUnrelatedObject);
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    tcase_add_test(tc_call, callWithOptionalInputs);
+#endif
     tcase_add_test(tc_call, callMethodWithMissingArguments);
     tcase_add_test(tc_call, callMethodWithTooManyArguments);
     tcase_add_test(tc_call, callMethodWithWronglyTypedArguments);
