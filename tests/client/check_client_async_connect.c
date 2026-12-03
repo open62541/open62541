@@ -361,6 +361,66 @@ START_TEST(Client_connect_async_timeoutDuringSessionHandshake) {
 }
 END_TEST
 
+/* The server accepts the TCP connection and closes it before the SecureChannel
+ * opens, without an ERR message. Here because its only SecureChannel is taken
+ * by a client with an activated Session. The client has to report the failure
+ * instead of reconnecting as fast as the network allows. */
+START_TEST(Client_connect_async_closedBeforeChannelOpen) {
+    UA_Server_getConfig(server)->maxSecureChannels = 1;
+
+    UA_Client *holder = UA_Client_newForUnitTest();
+    UA_Client_getConfig(holder)->stateCallback = currentState;
+    connected = false;
+    UA_StatusCode retval = UA_Client_connectAsync(holder, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    while(!connected) {
+        UA_Server_run_iterate(server, false);
+        UA_Client_run_iterate(holder, 0);
+    }
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    retval = UA_Client_connectAsync(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    for(size_t i = 0; i < 1000 && client->connectStatus == UA_STATUSCODE_GOOD; i++) {
+        UA_Server_run_iterate(server, false);
+        UA_Client_run_iterate(client, 1);
+    }
+    ck_assert_uint_eq(client->connectStatus, UA_STATUSCODE_BADCONNECTIONCLOSED);
+    ck_assert_uint_eq(client->reconnectAttempts, 0);
+    ck_assert_uint_eq(client->reconnectCallbackId, 0);
+
+    /* The failure is not permanent. Once the SecureChannel is free, the same
+     * client connects. */
+    UA_Client_disconnectAsync(holder);
+    while(holder->channel.state != UA_SECURECHANNELSTATE_CLOSED) {
+        UA_Server_run_iterate(server, false);
+        UA_Client_run_iterate(holder, 0);
+    }
+    UA_Client_delete(holder);
+    UA_DateTime start = UA_DateTime_nowMonotonic();
+    while(UA_Server_getStatistics(server).scs.currentChannelCount > 0 &&
+          UA_DateTime_nowMonotonic() - start < 5 * UA_DATETIME_SEC)
+        UA_Server_run_iterate(server, true);
+    ck_assert_uint_eq(UA_Server_getStatistics(server).scs.currentChannelCount, 0);
+
+    UA_Client_getConfig(client)->stateCallback = currentState;
+    connected = false;
+    retval = UA_Client_connectAsync(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    while(!connected) {
+        UA_Server_run_iterate(server, false);
+        UA_Client_run_iterate(client, 0);
+    }
+    UA_Client_disconnectAsync(client);
+    while(client->channel.state != UA_SECURECHANNELSTATE_CLOSED) {
+        UA_Server_run_iterate(server, false);
+        UA_Client_run_iterate(client, 0);
+    }
+    UA_Client_delete(client);
+}
+END_TEST
+
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Client");
     TCase *tc_client_connect = tcase_create("Client Connect Async");
@@ -376,6 +436,7 @@ static Suite* testSuite_Client(void) {
     tcase_add_loop_test(tc_client_connect, Client_connect_async_timeout, 0, 2);
     tcase_add_test(tc_client_connect, Client_connect_async_lateResponse);
     tcase_add_loop_test(tc_client_connect, Client_connect_async_timeoutDuringSessionHandshake, 0, 2);
+    tcase_add_test(tc_client_connect, Client_connect_async_closedBeforeChannelOpen);
     suite_add_tcase(s,tc_client_connect);
     return s;
 }
