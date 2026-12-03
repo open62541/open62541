@@ -951,15 +951,33 @@ addTcpDiscoveryUrl(UA_BinaryProtocolManager *bpm,
     const UA_String *address = (const UA_String*)
         UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "listen-address"),
                                  &UA_TYPES[UA_TYPES_STRING]);
-    if(!port || !address)
+    if(!port || !address || address->length == 0 || !address->data)
         return;
 
-    char urlstr[1024];
-    mp_snprintf(urlstr, 1024, "opc.tcp://%S:%d", *address, *port);
-    UA_String discoveryServerUrl = UA_STRING(urlstr);
-    UA_Server *server = bpm->drv.server;
+    /* Allocate exact buffer: "opc.tcp://" (10) + address + ":" (1) + port (max 5) + NUL (1) */
+    const size_t prefixLen = 10; /* strlen("opc.tcp://") */
+    const size_t maxSuffixLen = 7; /* ":" + 5 digits + NUL */
+    if(address->length > SIZE_MAX - prefixLen - maxSuffixLen)
+        return;
 
+    size_t bufSize = prefixLen + address->length + maxSuffixLen;
+    char *urlstr = (char*)UA_malloc(bufSize);
+    if(!urlstr)
+        return;
+
+    int len = mp_snprintf(urlstr, bufSize, "opc.tcp://%S:%u", *address, *port);
+    if(len < 0 || (size_t)len >= bufSize) {
+        UA_free(urlstr);
+        return;
+    }
+
+    UA_String discoveryServerUrl;
+    discoveryServerUrl.length = (size_t)len;
+    discoveryServerUrl.data = (UA_Byte*)urlstr;
+
+    UA_Server *server = bpm->drv.server;
     addServerDiscoveryUrl(server, &discoveryServerUrl);
+    UA_String_clear(&discoveryServerUrl);
 }
 
 static UA_StatusCode
