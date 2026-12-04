@@ -17,6 +17,9 @@
 
 #include <time.h>
 #include <sys/time.h>
+#if UA_MULTITHREADING >= 100 && !defined(UA_ARCH_LOCAL_TIME_IS_UTC)
+# include <pthread.h>
+#endif
 
 #if defined(__APPLE__) && defined(__MACH__)
 # include <mach/clock.h>
@@ -33,13 +36,27 @@ UA_DateTime UA_DateTime_now(void) {
 
 /* Compare broken-down representations of the same instant. Avoid mktime(),
  * which interprets UTC fields as local time and refreshes global timezone state. */
+#if UA_MULTITHREADING >= 100 && !defined(UA_ARCH_LOCAL_TIME_IS_UTC)
+/* Timezone conversion can access process-wide timezone state. Serialize the
+ * conversions because this function is called from independent threads. */
+static pthread_mutex_t timezoneMutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 UA_Int64 UA_DateTime_localTimeUtcOffset(void) {
 #ifdef UA_ARCH_LOCAL_TIME_IS_UTC
     return 0;
 #else
     time_t rawtime = time(NULL);
     struct tm local, utc;
-    if(!localtime_r(&rawtime, &local) || !gmtime_r(&rawtime, &utc))
+    int ok;
+#if UA_MULTITHREADING >= 100
+    pthread_mutex_lock(&timezoneMutex);
+#endif
+    ok = localtime_r(&rawtime, &local) && gmtime_r(&rawtime, &utc);
+#if UA_MULTITHREADING >= 100
+    pthread_mutex_unlock(&timezoneMutex);
+#endif
+    if(!ok)
         return 0;
     int days = local.tm_yday - utc.tm_yday;
     if(local.tm_year != utc.tm_year)

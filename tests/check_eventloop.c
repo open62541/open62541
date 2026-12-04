@@ -11,6 +11,10 @@
 #include "testing_clock.h"
 #include <time.h>
 #include <stdio.h>
+#if defined(UA_ARCHITECTURE_POSIX) && UA_MULTITHREADING >= 100 && \
+    !defined(UA_ARCH_LOCAL_TIME_IS_UTC)
+# include <pthread.h>
+#endif
 
 #include <stdlib.h>
 #include <check.h>
@@ -144,9 +148,34 @@ START_TEST(localTimeOffset) {
 } END_TEST
 #endif
 
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP) && \
+    UA_MULTITHREADING >= 100 && !defined(UA_ARCH_LOCAL_TIME_IS_UTC)
+static void *
+localTimeOffsetWorker(void *unused) {
+    (void)unused;
+    for(size_t i = 0; i < 1000; i++)
+        (void)UA_DateTime_localTimeUtcOffset();
+    return NULL;
+}
+
+START_TEST(concurrentLocalTimeOffset) {
+    enum { THREADS = 8 };
+    pthread_t threads[THREADS];
+    for(size_t i = 0; i < THREADS; i++)
+        ck_assert_int_eq(pthread_create(&threads[i], NULL,
+                                        localTimeOffsetWorker, NULL), 0);
+    for(size_t i = 0; i < THREADS; i++)
+        ck_assert_int_eq(pthread_join(threads[i], NULL), 0);
+} END_TEST
+#endif
+
 int main(void) {
     Suite *s  = suite_create("Test EventLoop");
     TCase *tc = tcase_create("test cases");
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP) && \
+    UA_MULTITHREADING >= 100 && !defined(UA_ARCH_LOCAL_TIME_IS_UTC)
+    tcase_add_test(tc, concurrentLocalTimeOffset);
+#endif
     tcase_add_test(tc, benchmarkTimer);
 #ifdef UA_ARCHITECTURE_POSIX
 #ifndef UA_ARCHITECTURE_LWIP
