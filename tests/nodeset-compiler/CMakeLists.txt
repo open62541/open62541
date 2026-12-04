@@ -57,7 +57,7 @@ if(UA_NAMESPACE_ZERO STREQUAL "FULL")
     # Machinery with its Machines folder blacklisted
     ua_generate_nodeset_and_datatypes(
         NAME "tests-machinery-blacklist"
-        FILE_NS "${open62541_NODESET_DIR}/Machinery/Opc.Ua.Machinery.NodeSet2.xml"
+        FILE_NS "${UA_NODESET_DIR}/Machinery/Opc.Ua.Machinery.NodeSet2.xml"
         BLACKLIST "${PROJECT_SOURCE_DIR}/tests/nodeset-compiler/machinery_blacklist.txt"
         OUTPUT_DIR "${GENERATE_OUTPUT_DIR}"
         DEPENDS "tests-di"
