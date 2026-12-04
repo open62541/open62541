@@ -138,6 +138,32 @@ reserveTcpPort(void) {
     return port;
 }
 
+/* Leaves a recognizable pattern in the stack area that the event loop uses for
+ * its completion entries. A key and an OVERLAPPED pointer of 0x30 are not
+ * valid addresses. */
+static __declspec(noinline) void
+poisonStack(void) {
+    volatile UA_UInt64 pattern[4096];
+    for(size_t i = 0; i < 4096; i++)
+        pattern[i] = 0x30;
+}
+
+/* GetQueuedCompletionStatusEx leaves the entry count unspecified when it
+ * fails. Windows 10 reports one entry after a timeout without writing it. The
+ * event loop must not dispatch entries from a failed wait. */
+START_TEST(timeoutIgnoresStaleEntries) {
+    el = UA_EventLoop_new_WIN32(NULL);
+    ck_assert_ptr_ne(el, NULL);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 50; i++) {
+        poisonStack();
+        ck_assert_uint_eq(el->run(el, (i % 5 == 0) ? 1 : 0),
+                          UA_STATUSCODE_GOOD);
+    }
+    stopAndFreeEventLoop();
+}
+END_TEST
+
 START_TEST(tcpRefusedConnectCompletion) {
     clientEstablished = 0;
     clientClosing = 0;
@@ -522,6 +548,7 @@ main(void) {
     Suite *suite = suite_create("Win32 IOCP EventLoop");
     TCase *testCase = tcase_create("IOCP");
     tcase_set_timeout(testCase, 180);
+    tcase_add_test(testCase, timeoutIgnoresStaleEntries);
     tcase_add_test(testCase, tcpRefusedConnectCompletion);
     tcase_add_test(testCase, tcpImmediateSendFailure);
     tcase_add_test(testCase, tcpMoreThanFdSetSize);

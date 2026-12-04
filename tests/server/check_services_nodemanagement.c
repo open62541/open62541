@@ -768,6 +768,24 @@ START_TEST(AddNodeTwiceGivesError) {
     ck_assert_int_eq(res, UA_STATUSCODE_BADNODEIDEXISTS);
 } END_TEST
 
+START_TEST(AddMethodNode_ArgumentIdExists) {
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.dataType = UA_NS0ID(INT32);
+    UA_NodeId methodId = UA_NODEID_STRING(1, "Method");
+    UA_NodeId outId = UA_NODEID_NULL;
+    UA_StatusCode res = UA_Server_addMethodNodeEx(
+        server, methodId, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Method"), UA_MethodAttributes_default, NULL,
+        1, &arg, UA_NS0ID(OBJECTSFOLDER), NULL, 0, NULL, UA_NODEID_NULL, NULL,
+        NULL, &outId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADNODEIDEXISTS);
+    ck_assert(UA_NodeId_isNull(&outId));
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, methodId, &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
 static UA_StatusCode
 addUnattachedMethod(UA_UInt32 identifier) {
     UA_MethodAttributes attr = UA_MethodAttributes_default;
@@ -1669,14 +1687,17 @@ START_TEST(AddDoubleReference) {
 START_TEST(AddObjectNode_InvalidParent) {
     UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
     oAttr.displayName = UA_LOCALIZEDTEXT("en-US", "InvalidParentObj");
+    UA_NodeId outId = UA_NODEID_NULL;
     UA_StatusCode retval =
         UA_Server_addObjectNode(server, UA_NODEID_NULL,
                                 UA_NODEID_NUMERIC(1, 99999), /* non-existent parent */
                                 UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
                                 UA_QUALIFIEDNAME(1, "InvalidParentObj"),
                                 UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE),
-                                oAttr, NULL, NULL);
+                                oAttr, NULL, &outId);
     ck_assert_int_ne(retval, UA_STATUSCODE_GOOD);
+    /* The inserted node is rolled back. The output must not name it. */
+    ck_assert(UA_NodeId_isNull(&outId));
 } END_TEST
 
 START_TEST(AddVariableNode_WrongDataType) {
@@ -1805,6 +1826,7 @@ START_TEST(DeleteNode_KeepReferences) {
     retval = UA_Server_readNodeClass(server, outId, &nc);
     ck_assert_int_ne(retval, UA_STATUSCODE_GOOD);
 } END_TEST
+
 
 START_TEST(DeleteReference) {
     /* Add two objects and a reference between them */
@@ -3125,6 +3147,7 @@ int main(void) {
     tcase_add_test(tc_addnodes, AbstractVariableTypeBelowHierarchicalParent);
     tcase_add_test(tc_addnodes, AddComplexTypeWithInheritance);
     tcase_add_test(tc_addnodes, AddNodeTwiceGivesError);
+    tcase_add_test(tc_addnodes, AddMethodNode_ArgumentIdExists);
     tcase_add_test(tc_addnodes, UnattachedMethodRuleDefaultWarnsAndAccepts);
     tcase_add_test(tc_addnodes, UnattachedMethodRuleAbortRejects);
     tcase_add_test(tc_addnodes, UnattachedMethodRuleWarnsAndAccepts);
