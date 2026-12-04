@@ -183,6 +183,39 @@ START_TEST(parseNamespaceIndexRange) {
 #endif
 } END_TEST
 
+START_TEST(parseExpandedNodeIdEscapedNSU) {
+    UA_ExpandedNodeId id;
+    UA_StatusCode res =
+        UA_ExpandedNodeId_parse(&id, UA_STRING("nsu=urn:a%20b%0a;i=1"));
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(id.nodeId.identifierType, UA_NODEIDTYPE_NUMERIC);
+    ck_assert_uint_eq(id.nodeId.identifier.numeric, 1);
+    UA_String nsu = UA_STRING("urn:a b\n");
+    ck_assert(UA_String_equal(&id.namespaceUri, &nsu));
+    UA_ExpandedNodeId_clear(&id);
+} END_TEST
+
+START_TEST(parseExpandedNodeIdBadEscapeNSU) {
+    UA_ExpandedNodeId id;
+    UA_StatusCode res =
+        UA_ExpandedNodeId_parse(&id, UA_STRING("nsu=urn:a%2;i=1"));
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert_ptr_eq(id.namespaceUri.data, NULL);
+} END_TEST
+
+START_TEST(parseExpandedNodeIdEscapedSVU) {
+    UA_String serverUris[2] = {UA_STRING("urn:s0"), UA_STRING("urn:s v")};
+    UA_ExpandedNodeId id;
+    UA_StatusCode res =
+        UA_ExpandedNodeId_parseEx(&id, UA_STRING("svu=urn:s%20v;i=1"),
+                                  NULL, 2, serverUris);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(id.serverIndex, 1);
+    ck_assert_int_eq(id.nodeId.identifierType, UA_NODEIDTYPE_NUMERIC);
+    ck_assert_uint_eq(id.nodeId.identifier.numeric, 1);
+    UA_ExpandedNodeId_clear(&id);
+} END_TEST
+
 START_TEST(parseRelativePath) {
     UA_RelativePath rp;
     UA_String ex = UA_STRING("");
@@ -357,6 +390,32 @@ START_TEST(parseRelativePathWithServer) {
     ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(rp.elementsSize, 2);
     ck_assert(UA_NodeId_equal(&rp.elements[1].referenceTypeId, &refTypeId));
+    UA_RelativePath_clear(&rp);
+
+    UA_Server_delete(server);
+} END_TEST
+
+START_TEST(parseRelativePathWithServerStringRefType) {
+    UA_Server *server = UA_Server_newForUnitTest();
+
+    /* Reference type with a NodeId that has a heap-allocated identifier */
+    UA_NodeId refTypeId = UA_NODEID_STRING(1, "MyRefIdentifierString");
+    UA_ReferenceTypeAttributes refattr = UA_ReferenceTypeAttributes_default;
+    refattr.displayName = UA_LOCALIZEDTEXT(NULL, "MyRef");
+    UA_StatusCode res =
+        UA_Server_addReferenceTypeNode(server, refTypeId,
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_NONHIERARCHICALREFERENCES),
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
+                                       UA_QUALIFIEDNAME(1, "MyRef"), refattr, NULL, NULL);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    /* The parsed path must own a copy of the identifier. Run under
+     * valgrind/ASan to detect a use-after-free or double free. */
+    UA_RelativePath rp;
+    res = UA_RelativePath_parseWithServer(server, &rp, UA_STRING("<1:MyRef>1:Foo"));
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(rp.elementsSize, 1);
+    ck_assert(UA_NodeId_equal(&rp.elements[0].referenceTypeId, &refTypeId));
     UA_RelativePath_clear(&rp);
 
     UA_Server_delete(server);
@@ -554,9 +613,13 @@ int main(void) {
     tcase_add_test(tc, parseExpandedNodeIdIntegerFailNSU);
     tcase_add_test(tc, parseExpandedNodeIdIntegerFailNSU2);
     tcase_add_test(tc, parseNamespaceIndexRange);
+    tcase_add_test(tc, parseExpandedNodeIdEscapedNSU);
+    tcase_add_test(tc, parseExpandedNodeIdBadEscapeNSU);
+    tcase_add_test(tc, parseExpandedNodeIdEscapedSVU);
     tcase_add_test(tc, parseRelativePath);
     tcase_add_test(tc, parseRelativePathMalformed);
     tcase_add_test(tc, parseRelativePathWithServer);
+    tcase_add_test(tc, parseRelativePathWithServerStringRefType);
     tcase_add_test(tc, parseSimpleAttributeOperand);
     tcase_add_test(tc, printSimpleAttributeOperand);
     tcase_add_test(tc, attributeOperandByteStringRoundtrip);

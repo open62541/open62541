@@ -590,7 +590,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                           "TCP | Error binding the socket to the address %s (%s)", hostname, errno_str));
         UA_close(listenSocket);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
 
     /* Only validate, don't actually start listening */
@@ -607,7 +607,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
                           "TCP | Error listening on the socket (%s)", errno_str));
         UA_EventLoopLWIP_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
 
     /* Allocate the connection */
@@ -704,18 +704,25 @@ TCP_registerListenSockets(UA_LWIPConnectionManager *pcm, const char *hostname,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Add listen sockets. Aggregate the results to see if at least one
-     * listen-socket was established. */
-    UA_StatusCode total_result = UA_INT32_MAX;
+    /* Add listen sockets. Report success if at least one listen socket was
+     * established; otherwise report the first failure so the caller sees the real
+     * status code (e.g. a bind failure on an occupied port) instead of a value
+     * merged bit-by-bit across the addresses. */
+    UA_Boolean anyListenSocket = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     struct addrinfo *ai = res;
     while(ai) {
-        total_result &= TCP_registerListenSocket(pcm, ai, hostname, port, application, context,
-                                                 connectionCallback, validate, reuseaddr);
+        UA_StatusCode rv = TCP_registerListenSocket(pcm, ai, hostname, port, application, context,
+                                                    connectionCallback, validate, reuseaddr);
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListenSocket = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
         ai = ai->ai_next;
     }
     UA_freeaddrinfo(res);
 
-    return total_result;
+    return anyListenSocket ? UA_STATUSCODE_GOOD : firstError;
 #else
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
@@ -912,20 +919,29 @@ TCP_openPassiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *p
                                          context, connectionCallback, validate, reuseaddr);
     }
 
-    /* Iterate over the configured hostnames */
+    /* Iterate over the configured hostnames. Report success if a listen socket
+     * was established for at least one of them; otherwise report the first
+     * failure so the caller sees the real status code (e.g. a bind failure on an
+     * occupied port) instead of a generic BadInternalError. */
+    UA_Boolean anyListener = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_String *hostStrings = (UA_String*)addrs->data;
-    UA_StatusCode retval = UA_STATUSCODE_BADINTERNALERROR;
     for(size_t i = 0; i < addrsSize; i++) {
         char hostname[512];
         if(hostStrings[i].length >= sizeof(hostname))
             continue;
         memcpy(hostname, hostStrings[i].data, hostStrings[i].length);
         hostname[hostStrings[i].length] = '\0';
-        if(TCP_registerListenSockets(pcm, hostname, *port, application,
-                                     context, connectionCallback, validate, reuseaddr) == UA_STATUSCODE_GOOD)
-            retval = UA_STATUSCODE_GOOD;
+        UA_StatusCode rv = TCP_registerListenSockets(pcm, hostname, *port, application,
+                                                     context, connectionCallback, validate, reuseaddr);
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListener = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
     }
-    return retval;
+    if(anyListener)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
 }
 
 /* Open a TCP connection to a remote host */

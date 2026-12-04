@@ -382,7 +382,10 @@ typedef struct {
 
 /**
  * MethodNode
- * ---------- */
+ * ----------
+ * The callback receives the inputs supplied in the Call request. When a Method
+ * declares optional inputs, check inputSize before accessing them and apply
+ * the Method's defaults for omitted trailing inputs. */
 
 typedef struct {
     UA_NodeHead head;
