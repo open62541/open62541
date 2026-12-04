@@ -217,7 +217,8 @@ START_TEST(dnsFallback) {
         else
             ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
     }
-    for(unsigned i = 0; i < 1000 && !c.established && !c.closing; ++i)
+    /* DNS fallback can complete asynchronously after a delay on Windows CI. */
+    for(unsigned i = 0; i < 5000 && !c.established && !c.closing; ++i)
         pump(el, 1);
     ck_assert_uint_eq(c.opening, 1);
     ck_assert_uint_eq(c.established, success ? 1 : 0);
