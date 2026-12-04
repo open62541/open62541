@@ -653,13 +653,22 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
     rh->serviceResult |= UA_ApplicationDescription_copy(&request->clientDescription,
                                                         &newSession->clientDescription);
 
-    /* The SecureChannel certificate must correspond to the client's
-     * ApplicationCertificate. But for unencrypted SecureChannels we store the
-     * certificate directly in the Session. We need it later when an encrypted
-     * UserIdentityToken is sent over an unencrypted SecureChannel. */
+    /* If there is no channel certificate, retain the certificate supplied in
+     * CreateSession for encrypted UserIdentityTokens over an unencrypted
+     * channel. SecurityPolicy None otherwise ignores it as required by Part 4. */
     if(channel->remoteCertificate.length == 0)
         rh->serviceResult |= UA_ByteString_copy(&request->clientCertificate,
                                                 &newSession->clientCertificate);
+
+    /* Independently retain the certificate that established the SecureChannel.
+     * The channel can disappear before the Session is reactivated, but the
+     * replacement channel still has to present the same application identity. */
+    if(channel->remoteCertificate.length > 0) {
+        UA_ByteString channelCertificate =
+            getLeafCertificate(channel->remoteCertificate);
+        rh->serviceResult |= UA_ByteString_copy(
+            &channelCertificate, &newSession->secureChannelCertificate);
+    }
 
     /* Retain the clientNonce for the v1.05.07 channel-bound
      * ActivateSession ClientSignature verification
@@ -1242,6 +1251,28 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
         UA_SESSION_REJECT;
     }
 
+    /* A Session may move to a new SecureChannel, but the new channel must use
+     * the same ApplicationInstanceCertificate as the channel that created the
+     * Session. Compare the leaf certificate so a different transmitted chain
+     * for the same application certificate does not cause a false rejection. */
+    if(session->state == UA_SESSIONSTATE_ACTIVATED &&
+       session->channel != channel) {
+        UA_ByteString oldCertificate = session->secureChannelCertificate;
+        /* Compatibility fallback for a live original channel. */
+        if(oldCertificate.length == 0 && session->channel &&
+           session->channel->remoteCertificate.length > 0)
+            oldCertificate = session->channel->remoteCertificate;
+        UA_ByteString oldLeaf = getLeafCertificate(oldCertificate);
+        UA_ByteString newLeaf = getLeafCertificate(channel->remoteCertificate);
+        if(oldLeaf.length > 0 && !UA_ByteString_equal(&oldLeaf, &newLeaf)) {
+            UA_LOG_ERROR_SESSION(server->config.logging, session,
+                                 "ActivateSession: The new SecureChannel uses "
+                                 "a different client certificate");
+            rh->serviceResult = UA_STATUSCODE_BADCERTIFICATEINVALID;
+            UA_SECURITY_REJECT;
+        }
+    }
+
     /* Has the session timed out? */
     UA_EventLoop *el = server->config.eventLoop;
     UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
@@ -1566,32 +1597,12 @@ Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
 }
 
 void
-Service_CloseSession(UA_Server *server, UA_SecureChannel *channel,
+Service_CloseSession(UA_Server *server, UA_Session *session,
                      const void *request_, void *response_) {
     const UA_CloseSessionRequest *request = (const UA_CloseSessionRequest*)request_;
-    UA_CloseSessionResponse *response = (UA_CloseSessionResponse*)response_;
+    (void)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_ResponseHeader *rh = &response->responseHeader;
-
-    /* Part 4, 5.6.4: When the CloseSession Service is called before the Session
-     * is successfully activated, the Server shall reject the request if the
-     * SecureChannel is not the same as the one associated with the
-     * CreateSession request.
-     *
-     * A non-activated Session is already bound to the SecureChannel that
-     * created the Session. */
-    UA_Session *session = NULL;
-    const UA_NodeId *authToken = &request->requestHeader.authenticationToken;
-    rh->serviceResult = getBoundSession(server, channel, authToken, &session);
-    if(!session && rh->serviceResult == UA_STATUSCODE_GOOD)
-        rh->serviceResult = UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(rh->serviceResult != UA_STATUSCODE_GOOD) {
-        UA_LOG_WARNING_CHANNEL(server->config.logging, channel,
-                               "CloseSession: No Session activated to the SecureChannel");
-        return;
-    }
-
-    UA_assert(session); /* Assured by the previous section */
+    UA_assert(session); /* Resolved from the RequestHeader before dispatch */
     UA_LOG_INFO_SESSION(server->config.logging, session, "Closing the Session");
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS

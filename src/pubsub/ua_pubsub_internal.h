@@ -464,6 +464,8 @@ typedef struct UA_ReaderSequence {
     UA_DateTime lastReceived;
 } UA_ReaderSequence;
 
+#define UA_PUBSUB_SEQUENCE_HISTORY_SIZE 64
+
 struct UA_DataSetReader {
     UA_PubSubComponentHead head;
     LIST_ENTRY(UA_DataSetReader) listEntry;
@@ -472,6 +474,7 @@ struct UA_DataSetReader {
     UA_ReaderGroup *linkedReaderGroup;
 
     UA_ReaderSequence *sequences;
+    size_t sequencesSize;
 
     /* MessageReceiveTimeout handling */
     UA_UInt64 msgRcvTimeoutTimerId;

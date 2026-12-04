@@ -648,17 +648,13 @@ getNodeType(UA_Server *server, const UA_NodeHead *nodeHead,
             UA_BrowseDirection referenceDirections);
 
 /* Returns whether the response is done (async call or not) */
-UA_Boolean
-processRequest(UA_Server *server, UA_SecureChannel *channel,
-               UA_UInt64 responseToken, UA_ServiceDescription *sd,
-               const UA_Request *request, UA_Response *response);
-
 /* Initialize and process an already decoded service request. The caller owns
  * the response storage, may amend a synchronous response, and is responsible
- * for sending and clearing it. The server must be locked. */
+ * for sending and clearing it. The Session was resolved from the RequestHeader
+ * while the server lock was held and remains valid through this call. */
 UA_Boolean
 processDecodedServiceRequest(UA_Server *server, UA_SecureChannel *channel,
-                             UA_UInt64 responseToken,
+                             UA_Session *session, UA_UInt64 responseToken,
                              UA_ServiceDescription *sd,
                              const UA_Request *request, UA_Response *response);
 

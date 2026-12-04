@@ -165,10 +165,10 @@ getServiceDescription(UA_UInt32 requestTypeId) {
 }
 
 UA_StatusCode
-decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
-                           UA_ServiceDescription **description,
-                           UA_Request *request, size_t *requestOffset,
-                           UA_UInt32 *requestTypeId) {
+decodeBinaryServiceRequestType(const UA_ByteString *message,
+                               UA_ServiceDescription **description,
+                               size_t *requestOffset,
+                               UA_UInt32 *requestTypeId) {
     *description = NULL;
     size_t offset = 0;
     UA_NodeId typeId;
@@ -192,16 +192,84 @@ decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
     if(!*description)
         return UA_STATUSCODE_BADSERVICEUNSUPPORTED;
 
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+decodeBinaryRequestHeader(UA_Server *server, const UA_ByteString *message,
+                          size_t requestOffset,
+                          UA_RequestHeader *requestHeader) {
+    UA_RequestHeader_init(requestHeader);
+    UA_DecodeBinaryOptions options;
+    memset(&options, 0, sizeof(options));
+    options.customTypes = serverCustomTypes(server);
+    UA_StatusCode res = UA_decodeBinaryInternal(
+        message, &requestOffset, requestHeader,
+        &UA_TYPES[UA_TYPES_REQUESTHEADER], &options);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_RequestHeader_clear(requestHeader);
+    return res;
+}
+
+UA_StatusCode
+processSessionRequestHeader(UA_Server *server, UA_SecureChannel *channel,
+                            const UA_ServiceDescription *description,
+                            UA_RequestHeader *requestHeader,
+                            UA_Session **session) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    *session = NULL;
+
+    /* Set the authenticationToken from the create session request to help
+     * fuzzing cover more lines. */
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    if(!UA_NodeId_isNull(&unsafe_fuzz_authenticationToken)) {
+        UA_NodeId_clear(&requestHeader->authenticationToken);
+        UA_NodeId_copy(&unsafe_fuzz_authenticationToken,
+                       &requestHeader->authenticationToken);
+    }
+#endif
+
+    UA_StatusCode res = getBoundSession(
+        server, channel, &requestHeader->authenticationToken, session);
+    if(!*session) {
+        if(!description->sessionRequired)
+            return UA_STATUSCODE_GOOD;
+        if(description->requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST])
+            return res == UA_STATUSCODE_BADSESSIONCLOSED ? res :
+                UA_STATUSCODE_BADSESSIONIDINVALID;
+        return res;
+    }
+
+    /* CloseSession is intentionally valid before initial activation. */
+    if(description->sessionRequired &&
+       description->requestType != &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST] &&
+       (*session)->state != UA_SESSIONSTATE_ACTIVATED) {
+        UA_Session_remove(server, *session, UA_SHUTDOWNREASON_ABORT);
+        *session = NULL;
+        return UA_STATUSCODE_BADSESSIONNOTACTIVATED;
+    }
+
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+decodeBinaryServiceRequestBody(UA_Server *server,
+                               const UA_ByteString *message,
+                               size_t requestOffset,
+                               const UA_ServiceDescription *description,
+                               UA_Request *request) {
+    size_t offset = requestOffset;
+
     memset(request, 0, sizeof(*request));
     UA_DecodeBinaryOptions options;
     memset(&options, 0, sizeof(options));
     options.customTypes = serverCustomTypes(server);
-    res = UA_decodeBinaryInternal(message, &offset, request,
-                                  (*description)->requestType, &options);
+    UA_StatusCode res = UA_decodeBinaryInternal(
+        message, &offset, request, description->requestType, &options);
     if(res == UA_STATUSCODE_GOOD && offset != message->length)
         res = UA_STATUSCODE_BADDECODINGERROR;
     if(res != UA_STATUSCODE_GOOD)
-        UA_clear(request, (*description)->requestType);
+        UA_clear(request, description->requestType);
     return res;
 }
 
@@ -309,7 +377,7 @@ processServiceInternal(UA_Server *server, UA_SecureChannel *channel, UA_Session 
         else if(sd->requestType == &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST])
             Service_ActivateSession(server, channel, request, response);
         else
-            Service_CloseSession(server, channel, request, response);
+            Service_CloseSession(server, session, request, response);
         /* Store the authentication token created during CreateSession to help
          * fuzzing cover more lines */
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
@@ -332,23 +400,8 @@ processServiceInternal(UA_Server *server, UA_SecureChannel *channel, UA_Session 
         session = &anonymousSession;
     }
 
-    /* Trying to use a non-activated session? */
-    if(sd->sessionRequired &&
-       session->state != UA_SESSIONSTATE_ACTIVATED) {
-        UA_assert(session != &anonymousSession); /* because sd->sessionRequired */
-#ifdef UA_ENABLE_TYPEDESCRIPTION
-        UA_LOG_WARNING_SESSION(server->config.logging, session,
-                               "%s refused on a non-activated session",
-                               sd->requestType->typeName);
-#else
-        UA_LOG_WARNING_SESSION(server->config.logging, session,
-                               "Service %" PRIu32 " refused on a non-activated session",
-                               sd->requestType->binaryEncodingId.identifier.numeric);
-#endif
-        UA_Session_remove(server, session, UA_SHUTDOWNREASON_ABORT);
-        rh->serviceResult = UA_STATUSCODE_BADSESSIONNOTACTIVATED;
-        return true;
-    }
+    UA_assert(!sd->sessionRequired ||
+              session->state == UA_SESSIONSTATE_ACTIVATED);
 
     /* Update the session lifetime */
     UA_EventLoop *el = server->config.eventLoop;
@@ -370,47 +423,13 @@ processServiceInternal(UA_Server *server, UA_SecureChannel *channel, UA_Session 
     return done;
 }
 
-UA_Boolean
+static UA_Boolean
 processRequest(UA_Server *server, UA_SecureChannel *channel,
-               UA_UInt64 responseToken, UA_ServiceDescription *sd,
-               const UA_Request *request, UA_Response *response) {
+               UA_Session *session, UA_UInt64 responseToken,
+               UA_ServiceDescription *sd, const UA_Request *request,
+               UA_Response *response) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-
-    /* Set the authenticationToken from the create session request to help
-     * fuzzing cover more lines */
-#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    UA_NodeId *authenticationToken = (UA_NodeId *)(uintptr_t)
-        &request->requestHeader.authenticationToken;
-    if(!UA_NodeId_isNull(&unsafe_fuzz_authenticationToken)) {
-        UA_NodeId_clear(authenticationToken);
-        UA_NodeId_copy(&unsafe_fuzz_authenticationToken, authenticationToken);
-    }
-#endif
-
-    /* Get the session bound to the SecureChannel (not necessarily activated) */
-    UA_Session *session = NULL;
-    response->responseHeader.serviceResult =
-        getBoundSession(server, channel, &request->requestHeader.authenticationToken, &session);
-    if(!session && sd->sessionRequired) {
-        /* Part 4, 5.7.4.3 lists only Bad_SessionIdInvalid for CloseSession.
-         * Rewrite every other StatusCode except for the listed exceptions.
-         * E.g. a Session bound to another SecureChannel is invalid from the
-         * view of this (still valid) SecureChannel. */
-        if(sd->requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST]) {
-            switch(response->responseHeader.serviceResult) {
-            case UA_STATUSCODE_BADSESSIONCLOSED:
-                break;
-            default:
-                response->responseHeader.serviceResult =
-                    UA_STATUSCODE_BADSESSIONIDINVALID;
-                break;
-            }
-        }
-        return true;
-    }
-
-    /* The session can be NULL if not required */
-    response->responseHeader.serviceResult = UA_STATUSCODE_GOOD;
+    UA_assert(!sd->sessionRequired || session);
     UA_NodeId sessionId = (session) ? session->sessionId : UA_NODEID_NULL;
     UA_UInt32 uacpRequestId = getUacpRequestId(channel, responseToken);
 
@@ -463,14 +482,14 @@ processRequest(UA_Server *server, UA_SecureChannel *channel,
 
 UA_Boolean
 processDecodedServiceRequest(UA_Server *server, UA_SecureChannel *channel,
-                             UA_UInt64 responseToken,
+                             UA_Session *session, UA_UInt64 responseToken,
                              UA_ServiceDescription *sd,
                              const UA_Request *request, UA_Response *response) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_init(response, sd->responseType);
     response->responseHeader.requestHandle =
         request->requestHeader.requestHandle;
-    return processRequest(server, channel, responseToken, sd, request,
+    return processRequest(server, channel, session, responseToken, sd, request,
                           response);
 }
 

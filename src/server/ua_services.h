@@ -49,12 +49,35 @@ notifyService(UA_Server *server, UA_ApplicationNotificationType type,
 /* Returns NULL if none found */
 UA_ServiceDescription * getServiceDescription(UA_UInt32 requestTypeId);
 
-/* Decode a complete Binary service request including its type identifier. */
+/* Decode the type identifier of a Binary service request. */
 UA_StatusCode
-decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
-                           UA_ServiceDescription **description,
-                           UA_Request *request, size_t *requestOffset,
-                           UA_UInt32 *requestTypeId);
+decodeBinaryServiceRequestType(const UA_ByteString *message,
+                               UA_ServiceDescription **description,
+                               size_t *requestOffset,
+                               UA_UInt32 *requestTypeId);
+
+/* Decode only the RequestHeader at the start of a Binary service request. */
+UA_StatusCode
+decodeBinaryRequestHeader(UA_Server *server, const UA_ByteString *message,
+                          size_t requestOffset, UA_RequestHeader *requestHeader);
+
+/* Resolve and process the Session carried by a RequestHeader. Invalid use of
+ * a non-activated Session aborts that Session here, before an allocation-heavy
+ * service body is decoded. The resolved Session remains valid while the server
+ * service mutex is held and is passed into service dispatch. */
+UA_StatusCode
+processSessionRequestHeader(UA_Server *server, UA_SecureChannel *channel,
+                            const UA_ServiceDescription *description,
+                            UA_RequestHeader *requestHeader,
+                            UA_Session **session);
+
+/* Decode a Binary service request body beginning with its RequestHeader. */
+UA_StatusCode
+decodeBinaryServiceRequestBody(UA_Server *server,
+                               const UA_ByteString *message,
+                               size_t requestOffset,
+                               const UA_ServiceDescription *description,
+                               UA_Request *request);
 
 /** Discovery Service Set **/
 UA_Boolean
@@ -105,7 +128,7 @@ Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
                         void *response /* UA_ActivateSessionResponse */);
 
 void
-Service_CloseSession(UA_Server *server, UA_SecureChannel *channel,
+Service_CloseSession(UA_Server *server, UA_Session *session,
                      const void *request /* UA_CloseSessionRequest */,
                      void *response /* UA_CloseSessionResponse */);
 
