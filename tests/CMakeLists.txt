@@ -501,6 +501,11 @@ if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL)
                                ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
 endif()
 
+if((UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL OR
+    UA_ENABLE_ENCRYPTION_MBEDTLS) AND ${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
+    ua_add_test(encryption/check_pki_folder_errors.c)
+endif()
+
 # Tests for Nodeset Compiler
 add_subdirectory(nodeset-compiler)
 
