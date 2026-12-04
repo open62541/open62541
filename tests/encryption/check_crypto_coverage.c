@@ -823,17 +823,18 @@ END_TEST
 /* ===== Suite 6: SecurityPolicy Update Certificate via Server ===== */
 
 static UA_Server *policyServer;
-static UA_Boolean policyRunning;
+static void *policyRunning;
+static char policyRunningToken;
 THREAD_HANDLE policy_server_thread;
 
 THREAD_CALLBACK(policyServerloop) {
-    while(policyRunning)
+    while(UA_atomic_load((void**)&policyRunning) != NULL)
         UA_Server_run_iterate(policyServer, true);
     return 0;
 }
 
 static void setup_policy(void) {
-    policyRunning = true;
+    UA_atomic_xchg((void**)&policyRunning, &policyRunningToken);
 
     UA_ByteString certificate;
     certificate.length = CERT_DER_LENGTH;
@@ -861,7 +862,7 @@ static void setup_policy(void) {
 }
 
 static void teardown_policy(void) {
-    policyRunning = false;
+    UA_atomic_xchg((void**)&policyRunning, NULL);
     THREAD_JOIN(policy_server_thread);
     UA_Server_run_shutdown(policyServer);
     UA_Server_delete(policyServer);
