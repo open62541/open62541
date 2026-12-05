@@ -2591,6 +2591,19 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
             setConnectStatus(client, res);
         }
 
+        /* Fail the initial handshake if the peer closes without an ERR.
+         * Recovery of a previously established connection uses backoff. */
+        if((oldState == UA_SECURECHANNELSTATE_CONNECTED ||
+            oldState == UA_SECURECHANNELSTATE_HEL_SENT ||
+            oldState == UA_SECURECHANNELSTATE_ACK_RECEIVED ||
+            oldState == UA_SECURECHANNELSTATE_OPN_SENT) &&
+           !client->reconnectWasConnected && client->connectStatus == UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                           "The connection was closed before the SecureChannel "
+                           "opened. No automatic reconnect.");
+            setConnectStatus(client, UA_STATUSCODE_BADCONNECTIONCLOSED);
+        }
+
         /* Try to reconnect. Duplicate the code instead of continue_connect to
          * pacify compiler warnings. */
         /* goto continue_connect; */
