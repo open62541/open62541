@@ -125,7 +125,7 @@ jobs:
 
           - name: "Encryption (OpenSSL) Build & Unit Tests (gcc)"
             cmd_deps: sudo apt-get install -y -qq openssl
-            cmd_action: unit_tests_encryption OPENSSL
+            cmd_action: RBAC=ON unit_tests_encryption OPENSSL
 
           - name: "PubSub Encryption (OpenSSL) Build & Unit Tests (gcc)"
             cmd_deps: sudo apt-get install -y -qq openssl
