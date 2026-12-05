@@ -239,6 +239,10 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     UA_PubSubComponentHead_clear(&c->head);
     UA_free(c);
 
+    /* Complete a pending manager shutdown after the last connection is gone */
+    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING)
+        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPING);
+
     return UA_STATUSCODE_GOOD;
 }
 
