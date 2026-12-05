@@ -2383,9 +2383,8 @@ START_TEST(ReferenceHooks_DuplicateKeepsReference) {
                            UA_BROWSEDIRECTION_INVERSE));
 } END_TEST
 
-/* A separate list for the test ReferenceType. All its endpoints are Objects
- * with local numeric ids. Deleted entries leave a hole so outstanding indices
- * remain valid. Neither direction of a shadow edit is added to the node. */
+/* Additional references supplied by the test nodestore. Deletes leave a hole
+ * so outstanding positions remain valid. */
 typedef struct {
     UA_NodeId source;
     UA_ExpandedNodeId target;
@@ -2394,7 +2393,7 @@ typedef struct {
     UA_UInt32 nameHash;
 } ShadowReference;
 
-static ShadowReference shadowRefs[12];
+static ShadowReference shadowRefs[35];
 static size_t shadowSize, shadowBrowseCalls;
 
 static UA_StatusCode
@@ -2561,19 +2560,93 @@ START_TEST(ShadowBrowse_RemoteTarget) {
     UA_BrowseResult_clear(&page);
 } END_TEST
 
+static const UA_Node *(*originalGetNodeFromPtr)(
+    UA_Nodestore*, UA_NodePointer, UA_UInt32, UA_ReferenceTypeSet, UA_BrowseDirection);
+
+static const UA_Node *
+checkClassFilterRead(UA_Nodestore *ns, UA_NodePointer target, UA_UInt32 attributes,
+                     UA_ReferenceTypeSet references, UA_BrowseDirection direction) {
+    ck_assert(attributes & UA_NODEATTRIBUTESMASK_NODECLASS);
+    return originalGetNodeFromPtr(ns, target, attributes, references, direction);
+}
+
 START_TEST(ShadowBrowse_FilteredChunks) {
     setupShadowReferences();
     addShadowTestReference(hooksTarget, UA_NS0EXID(SERVER_SERVERSTATUS_CURRENTTIME));
     UA_BrowseDescription bd = shadowQuery(hooksTarget);
     bd.nodeClassMask = UA_NODECLASS_VARIABLE;
     bd.resultMask = 0;
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    originalGetNodeFromPtr = ns->getNodeFromPtr;
+    ns->getNodeFromPtr = checkClassFilterRead;
     UA_BrowseResult page = UA_Server_browse(server, 1, &bd);
+    ns->getNodeFromPtr = originalGetNodeFromPtr;
     /* Two single-target chunks are Objects. The third fills the same page. */
     ck_assert_uint_eq(page.referencesSize, 1);
     checkShadowTarget(&page, 0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME);
     ck_assert_uint_eq(page.references[0].nodeClass, UA_NODECLASS_UNSPECIFIED);
     ck_assert_uint_eq(page.continuationPoint.length, 0);
     UA_BrowseResult_clear(&page);
+} END_TEST
+
+START_TEST(ShadowBrowse_MultipleKindsAcrossPages) {
+    /* Organizes and HasTypeDefinition are outside the requested type set. */
+    UA_NodeId source;
+    ck_assert_uint_eq(UA_Server_addObjectNode(
+        server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Source"), UA_NS0ID(BASEOBJECTTYPE),
+        UA_ObjectAttributes_default, NULL, &source), UA_STATUSCODE_GOOD);
+    shadowSize = 35;
+    for(size_t i = 0; i < shadowSize; i++) {
+        ShadowReference *r = &shadowRefs[i];
+        r->source = source;
+        r->target = UA_EXPANDEDNODEID_NUMERIC(1, (UA_UInt32)i + 1);
+        r->target.serverIndex = 1;
+        r->isForward = i < 33;
+        r->referenceTypeIndex = r->isForward ? UA_REFERENCETYPEINDEX_HASCOMPONENT :
+                                               UA_REFERENCETYPEINDEX_HASORDEREDCOMPONENT;
+        r->nameHash = 0;
+    }
+    UA_Server_getConfig(server)->nodestore->getAdditionalReferences = shadowBrowse;
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = source;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.includeSubtypes = true;
+    bd.browseDirection = UA_BROWSEDIRECTION_BOTH;
+    bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID | UA_BROWSERESULTMASK_ISFORWARD;
+    UA_BrowseResult page = UA_Server_browse(server, 34, &bd);
+    ck_assert_uint_eq(page.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(page.referencesSize, 34);
+    for(size_t i = 0; i < shadowSize; i++) {
+        if(i == 34) {
+            nextShadowPage(&page);
+            ck_assert_uint_eq(page.referencesSize, 1);
+            ck_assert_uint_eq(page.continuationPoint.length, 0);
+        }
+        const UA_ReferenceDescription *rd = &page.references[i == 34 ? 0 : i];
+        UA_NodeId expectedType = (i < 33) ? UA_NS0ID(HASCOMPONENT) :
+                                            UA_NS0ID(HASORDEREDCOMPONENT);
+        ck_assert(UA_ExpandedNodeId_equal(&rd->nodeId, &shadowRefs[i].target));
+        ck_assert(UA_NodeId_equal(&rd->referenceTypeId, &expectedType));
+        ck_assert_uint_eq(rd->isForward, i < 33);
+    }
+    UA_BrowseResult_clear(&page);
+    UA_NodeId_clear(&source);
+} END_TEST
+
+START_TEST(ShadowBrowse_BrowseAll) {
+    setupShadowReferences();
+    UA_BrowseDescription bd = shadowQuery(hooksSource);
+    lockServer(server);
+    UA_BrowseResult result = browseAll(server, &server->adminSession, &bd);
+    unlockServer(server);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.referencesSize, 4);
+    checkShadowTarget(&result, 2, UA_NS0ID_DATATYPESFOLDER);
+    checkShadowTarget(&result, 3, UA_NS0ID_VARIABLETYPESFOLDER);
+    ck_assert_uint_eq(result.continuationPoint.length, 0);
+    UA_BrowseResult_clear(&result);
 } END_TEST
 
 START_TEST(ShadowBrowse_InterleavedContinuations) {
@@ -3226,6 +3299,8 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ReferenceHooks_FailedAddKeepsExistingReference);
     tcase_add_test(tc_referencehooks, ShadowBrowse_NativeThenShadow);
     tcase_add_test(tc_referencehooks, ShadowBrowse_FilteredChunks);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_MultipleKindsAcrossPages);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_BrowseAll);
     tcase_add_test(tc_referencehooks, ShadowBrowse_RemoteTarget);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);

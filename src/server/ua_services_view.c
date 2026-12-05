@@ -536,7 +536,7 @@ struct ContinuationPoint {
 
     /* Parameters of the Browse Request */
     UA_BrowseDescription browseDescription;
-    UA_UInt32 maxReferences;
+    size_t maxReferences;
     UA_ReferenceTypeSet relevantReferences;
 
     /* The last reference target that was transmitted to the client. The results
@@ -652,21 +652,10 @@ addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
     return UA_STATUSCODE_GOOD;
 }
 
-static void *
-browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
-    struct BrowseContext *bc = (struct BrowseContext*)context;
+static const UA_Node *
+getBrowseTarget(struct BrowseContext *bc, UA_NodePointer targetId) {
     const UA_BrowseDescription *bd = &bc->cp->browseDescription;
-    ContinuationPoint *cp = bc->cp;
-
-    if(!UA_NodePointer_isLocal(t->targetId)) {
-        /* A plugin can supply a remote target without local node attributes. */
-        if(cp->nodeReferencesDone)
-            bc->status = addReferenceDescription(bc, t->targetId, NULL);
-        return bc->status == UA_STATUSCODE_GOOD ? NULL : (void*)0x01;
-    }
-
-    /* Include references only for figuring out the TypeDefinition within
-     * addReferenceDescription. */
+    /* Only the TypeDefinition result field needs the target's references. */
     UA_BrowseDirection direction = UA_BROWSEDIRECTION_INVALID;
     UA_ReferenceTypeSet refs = UA_REFERENCETYPESET_NONE;
     if(bd->resultMask & UA_BROWSERESULTMASK_TYPEDEFINITION) {
@@ -674,49 +663,50 @@ browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
         UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
         UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASSUBTYPE);
     }
-    
-    /* Get the node */
+
     UA_UInt32 attributeMask = resultMask2AttributesMask(bd->resultMask);
     if(bd->nodeClassMask)
         attributeMask |= UA_NODEATTRIBUTESMASK_NODECLASS;
-    const UA_Node *target =
-        UA_NODESTORE_GETFROMREF_SELECTIVE(bc->server, t->targetId,
-                                          attributeMask, refs, direction);
-    if(!target)
-        return NULL;
-    
-    /* The node class has to match */
-    if(!matchClassMask(target, bd->nodeClassMask)) {
-        UA_NODESTORE_RELEASE(bc->server, target);
-        return NULL;
+    return UA_NODESTORE_GETFROMREF_SELECTIVE(bc->server, targetId,
+                                             attributeMask, refs, direction);
+}
+
+static void *
+browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
+    struct BrowseContext *bc = (struct BrowseContext*)context;
+    ContinuationPoint *cp = bc->cp;
+    const UA_Node *target = NULL;
+    if(UA_NodePointer_isLocal(t->targetId)) {
+        target = getBrowseTarget(bc, t->targetId);
+        if(!target)
+            return NULL;
+        if(!matchClassMask(target, cp->browseDescription.nodeClassMask)) {
+            UA_NODESTORE_RELEASE(bc->server, target);
+            return NULL;
+        }
+    } else if(!cp->nodeReferencesDone) {
+        return NULL; /* Only the additional-reference hook supplies remote targets. */
     }
-    
-    /* Reached maxrefs. Return the "abort" signal. */
-    if(cp->maxReferences != 0 && bc->rr.size >= cp->maxReferences) {
+
+    /* A matching target beyond the page limit is left for BrowseNext. */
+    UA_Boolean full = (bc->rr.size >= cp->maxReferences);
+    if(!full)
+        bc->status = addReferenceDescription(bc, t->targetId, target);
+    if(target)
         UA_NODESTORE_RELEASE(bc->server, target);
+    if(full)
         return (void*)0x01;
-    }
-
-    /* Create the reference description */
-    bc->status = addReferenceDescription(bc, t->targetId, target);
-
-    /* Release the node */
-    UA_NODESTORE_RELEASE(bc->server, target);
-
-    /* The additional-reference hook has its own continuation position. */
-    if(cp->nodeReferencesDone)
-        return bc->status == UA_STATUSCODE_GOOD ? NULL : (void*)0x01;
-
-    /* Store as last target. The itarget-id is a shallow copy for now. */
-    cp->lastTarget = t->targetId;
-    cp->lastRefKindIndex = bc->rk->referenceTypeIndex;
-    cp->lastRefInverse = bc->rk->isInverse;
-
-    /* Abort if the status is not good. Also doesn't make a deep-copy of
-     * cp->lastTarget after returning from here. */
     if(bc->status != UA_STATUSCODE_GOOD) {
         UA_NodePointer_init(&cp->lastTarget);
         return (void*)0x01;
+    }
+
+    /* Native iteration resumes after this target. Additional references use
+     * the plugin's GUID. */
+    if(!cp->nodeReferencesDone) {
+        cp->lastTarget = t->targetId;
+        cp->lastRefKindIndex = bc->rk->referenceTypeIndex;
+        cp->lastRefInverse = bc->rk->isInverse;
     }
     return NULL;
 }
@@ -962,7 +952,7 @@ browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *resul
 }
 
 typedef struct {
-    UA_UInt32 maxReferences;
+    size_t maxReferences;
     ContinuationPoint *lastPriorContinuationPoint;
 } BrowseOperationContext;
 
@@ -1098,7 +1088,7 @@ browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
-    BrowseOperationContext context = {0, NULL};
+    BrowseOperationContext context = {SIZE_MAX, NULL};
     Operation_BrowseWithContext(server, session, &context, bd, &result);
     return result;
 }
@@ -1193,14 +1183,8 @@ Operation_BrowseNext(UA_Server *server, UA_Session *session,
         return;
     }
 
-    /* Remove the cp */
-    if(*releaseContinuationPoints) {
-        TAILQ_REMOVE(&session->continuationPoints, cp, pointers);
-        ContinuationPoint_clear(cp);
-        UA_free(cp);
-        --session->continuationPointsSize;
-        return;
-    }
+    if(*releaseContinuationPoints)
+        goto remove_cp;
 
     /* Prepare the context */
     struct BrowseContext bc;
