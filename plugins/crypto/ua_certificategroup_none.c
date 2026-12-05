@@ -85,6 +85,12 @@ UA_CertificateUtils_checkPrivateKey(const UA_ByteString *privateKey) {
 }
 
 UA_StatusCode
+UA_CertificateUtils_checkCertificateType(const UA_ByteString *certificate,
+                                         const UA_NodeId *certificateTypeId) {
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+UA_StatusCode
 UA_CertificateUtils_checkCA(const UA_ByteString *certificate) {
     return UA_STATUSCODE_BADNOTSUPPORTED;
 }

@@ -43,7 +43,7 @@ typedef enum {
  *                  - key-type (UA_String) "RSA" or "EC". default: "RSA".
  *                    When "EC", an ECC key is generated for the curve specified
  *                    by the ecc-curve parameter. The certificate key usage is set
- *                    to include keyAgreement (required for ECDH).
+ *                    to digitalSignature and keyCertSign (Part 6, 6.2.2).
  *                  - ecc-curve (UA_String) The EC curve name. Possible values:
  *                    "prime256v1" (NIST P-256, default when key-type is "EC"),
  *                    "secp384r1" (NIST P-384),

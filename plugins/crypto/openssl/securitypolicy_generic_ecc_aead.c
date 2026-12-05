@@ -378,6 +378,7 @@ eccAead_clearPolicyContext(UA_SecurityPolicy *policy) {
     EVP_PKEY_free(pc->csrLocalPrivateKey);
     UA_ByteString_clear(&pc->localCertThumbprint);
     UA_free(pc);
+    policy->policyContext = NULL;
 }
 
 static UA_StatusCode
@@ -413,47 +414,15 @@ eccAead_updateCertificateAndPrivateKey(UA_SecurityPolicy *securityPolicy,
         return UA_STATUSCODE_BADINTERNALERROR;
 
     /* The new certificate must be on the curve of the policy, like the one the
-     * constructor accepted */
-    UA_StatusCode retval =
-        eccAead_checkCertificateCurve(&newCertificate, params, pc->keyId);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
-    /* Set the certificate */
-    UA_ByteString_clear(&securityPolicy->localCertificate);
-    retval = UA_OpenSSL_LoadLocalCertificate(&newCertificate,
-                                             &securityPolicy->localCertificate,
-                                             params->certKeyType);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
-    /* Set the new private key */
-    EVP_PKEY_free(pc->localPrivateKey);
-    pc->localPrivateKey = UA_OpenSSL_LoadPrivateKey(&newPrivateKey);
-    if(!pc->localPrivateKey) {
-        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-        goto error;
-    }
-
-    /* Update the thumbprint */
-    UA_ByteString_clear(&pc->localCertThumbprint);
-    retval = UA_Openssl_X509_GetCertificateThumbprint(&securityPolicy->localCertificate,
-                                                      &pc->localCertThumbprint, true);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto error;
-
-    return UA_STATUSCODE_GOOD;
-
-error:
-    UA_LOG_ERROR(securityPolicy->logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                 "Could not update certificate and private key");
-    /* Through the policy's own clear. The context is gone afterwards: a later
-     * clear must not free it a second time. */
-    if(securityPolicy->policyContext) {
-        securityPolicy->clear(securityPolicy);
-        securityPolicy->policyContext = NULL;
-    }
-    return retval;
+     * constructor accepted. For Ed25519 and Ed448, the key type identifies the
+     * curve. Without a new private key, the current key or the key of the last
+     * CreateSigningRequest is used. A failed update changes nothing. */
+    int curveNid = (params->kexKind == ECC_AEAD_KEX_XDH) ? NID_undef : pc->keyId;
+    return UA_OpenSSL_updateLocalCertificate(securityPolicy, &pc->localPrivateKey,
+                                             &pc->csrLocalPrivateKey,
+                                             &pc->localCertThumbprint,
+                                             params->certKeyType, curveNid,
+                                             newCertificate, newPrivateKey);
 }
 
 /*******************/
