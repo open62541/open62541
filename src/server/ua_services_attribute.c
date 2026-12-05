@@ -378,10 +378,6 @@ readValueAttributeRaw(UA_Server *server, UA_Session *session,
                                       UA_TIMESTAMPSTORETURN_NEITHER, NULL, v);
 }
 
-static const UA_String binEncoding = {sizeof("Default Binary")-1, (UA_Byte*)"Default Binary"};
-static const UA_String xmlEncoding = {sizeof("Default XML")-1, (UA_Byte*)"Default XML"};
-static const UA_String jsonEncoding = {sizeof("Default JSON")-1, (UA_Byte*)"Default JSON"};
-
 #define CHECK_NODECLASS(CLASS)                                  \
     if(!(node->head.nodeClass & (CLASS))) {                     \
         retval = UA_STATUSCODE_BADATTRIBUTEIDINVALID;           \
@@ -636,18 +632,7 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
                          "Read attribute %"PRIi32 " of Node %N",
                          id->attributeId, node->head.nodeId);
 
-    /* Only Binary Encoding is supported */
-    if(id->dataEncoding.name.length > 0 &&
-       !UA_String_equal(&binEncoding, &id->dataEncoding.name)) {
-        if(UA_String_equal(&xmlEncoding, &id->dataEncoding.name) ||
-           UA_String_equal(&jsonEncoding, &id->dataEncoding.name))
-           v->status = UA_STATUSCODE_BADDATAENCODINGUNSUPPORTED;
-        else
-           v->status = UA_STATUSCODE_BADDATAENCODINGINVALID;
-        v->hasStatus = true;
-        addMissingTimestamps(server, v, timestampsToReturn, id->attributeId);
-        return true;
-    }
+    /* Part 4, ReadValueId: dataEncoding is obsolete and must be ignored. */
 
     /* Index range for an attribute other than value */
     if(id->indexRange.length > 0 && id->attributeId != UA_ATTRIBUTEID_VALUE) {
