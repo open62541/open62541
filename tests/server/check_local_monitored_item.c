@@ -1141,12 +1141,128 @@ START_TEST(Server_NotificationFilterDoesNotOutliveItem) {
     ck_assert_uint_eq(filterNotifications, 4);
 } END_TEST
 
+typedef struct {
+    const UA_DataType *type;
+    UA_Boolean array;
+    size_t count;
+    size_t length;
+    UA_Boolean isNull;
+} NullEmptyObservation;
+
+static void
+observeNullEmptyValue(UA_Server *thisServer, UA_UInt32 monitoredItemId,
+                      void *monitoredItemContext, const UA_NodeId *nodeId,
+                      void *nodeContext, UA_UInt32 attributeId,
+                      const UA_DataValue *value) {
+    NullEmptyObservation *observed = (NullEmptyObservation*)monitoredItemContext;
+    ck_assert(value->hasValue);
+    ck_assert_ptr_eq(value->value.type, observed->type);
+    ck_assert_ptr_nonnull(value->value.data);
+    ck_assert(UA_Variant_isScalar(&value->value) == !observed->array);
+    if(observed->array)
+        ck_assert_uint_eq(value->value.arrayLength, 1);
+
+    const UA_String *text;
+    if(observed->type == &UA_TYPES[UA_TYPES_LOCALIZEDTEXT])
+        text = &((const UA_LocalizedText*)value->value.data)->text;
+    else
+        text = (const UA_String*)value->value.data;
+    observed->length = text->length;
+    observed->isNull = (text->data == NULL);
+    observed->count++;
+}
+
+START_TEST(Server_LocalMonitoredItem_nullEmptyValues) {
+    /* Start each direction from its own last reported value. */
+    UA_Boolean startNull = (_i % 2 == 0);
+    UA_String forms[3] = {UA_STRING_NULL, UA_STRING(""), UA_STRING("x")};
+    UA_LocalizedText localized[3];
+    NullEmptyObservation observed = {&UA_TYPES[UA_TYPES_STRING], false, 0, 0, false};
+    switch(_i / 2) {
+    case 1:
+        observed.type = &UA_TYPES[UA_TYPES_BYTESTRING];
+        break;
+    case 2:
+        observed.array = true;
+        break;
+    case 3:
+        observed.type = &UA_TYPES[UA_TYPES_LOCALIZEDTEXT];
+        for(size_t i = 0; i < 3; i++) {
+            localized[i].locale = UA_STRING("en");
+            localized[i].text = forms[i];
+        }
+        break;
+    }
+
+    UA_Variant values[3];
+    for(size_t i = 0; i < 3; i++) {
+        if(observed.array)
+            UA_Variant_setArray(&values[i], &forms[i], 1, observed.type);
+        else if(observed.type == &UA_TYPES[UA_TYPES_LOCALIZEDTEXT])
+            UA_Variant_setScalar(&values[i], &localized[i], observed.type);
+        else
+            UA_Variant_setScalar(&values[i], &forms[i], observed.type);
+    }
+
+    UA_UInt32 dimension = 1;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.value = values[startNull ? 0 : 1];
+    attr.dataType = observed.type->typeId;
+    attr.valueRank = observed.array ? UA_VALUERANK_ONE_DIMENSION : UA_VALUERANK_SCALAR;
+    if(observed.array) {
+        attr.arrayDimensionsSize = 1;
+        attr.arrayDimensions = &dimension;
+    }
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "null-empty-value");
+    UA_NodeId nodeId = UA_NODEID_NUMERIC(1, 5001);
+    UA_StatusCode res =
+        UA_Server_addVariableNode(server, nodeId,
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                  UA_QUALIFIEDNAME(1, "null-empty-value"),
+                                  UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                  attr, NULL, NULL);
+    ASSERT_STATUSCODE(res, UA_STATUSCODE_GOOD);
+
+    UA_MonitoredItemCreateRequest request =
+        UA_MonitoredItemCreateRequest_default(nodeId);
+    request.requestedParameters.samplingInterval = 100;
+    UA_MonitoredItemCreateResult result =
+        UA_Server_createDataChangeMonitoredItem(server, UA_TIMESTAMPSTORETURN_BOTH,
+                                                request, &observed,
+                                                observeNullEmptyValue);
+    ASSERT_STATUSCODE(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_Server_run_iterate(server, false);
+    ck_assert_uint_eq(observed.count, 1);
+    ck_assert_uint_eq(observed.length, 0);
+    ck_assert(observed.isNull == startNull);
+
+    ASSERT_STATUSCODE(UA_Server_writeValue(server, nodeId, values[startNull ? 1 : 0]),
+                      UA_STATUSCODE_GOOD);
+    UA_fakeSleep(100);
+    UA_Server_run_iterate(server, false);
+    ck_assert_uint_eq(observed.count, 1);
+
+    ASSERT_STATUSCODE(UA_Server_writeValue(server, nodeId, values[2]),
+                      UA_STATUSCODE_GOOD);
+    UA_fakeSleep(100);
+    UA_Server_run_iterate(server, false);
+    ck_assert_uint_eq(observed.count, 2);
+    ck_assert_uint_eq(observed.length, 1);
+
+    ASSERT_STATUSCODE(UA_Server_deleteMonitoredItem(server, result.monitoredItemId),
+                      UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateResult_clear(&result);
+} END_TEST
+
 static Suite * testSuite_Client(void) {
     Suite *s = suite_create("Local Monitored Item");
     TCase *tc_server = tcase_create("Local Monitored Item Basic");
     tcase_add_checked_fixture(tc_server, setup, teardown);
     tcase_add_test(tc_server, Server_NotificationFilterDoesNotOutliveItem);
     tcase_add_test(tc_server, Server_LocalMonitoredItem);
+    tcase_add_loop_test(tc_server, Server_LocalMonitoredItem_nullEmptyValues, 0, 8);
     tcase_add_loop_test(tc_server,
                        Server_LocalMonitoredItem_deleteFromCreatedNotification, 0, 2);
     tcase_add_test(tc_server,

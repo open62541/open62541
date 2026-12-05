@@ -51,15 +51,16 @@ typedef void (*UA_clearSignature)(void *p, const UA_DataType *type);
 extern const UA_clearSignature clearJumpTable[UA_DATATYPEKINDS];
 
 typedef UA_Order
-(*UA_orderSignature)(const void *p1, const void *p2, const UA_DataType *type);
+(*UA_orderSignature)(const void *p1, const void *p2, const UA_DataType *type,
+                     UA_Boolean dataChange);
 extern const UA_orderSignature orderJumpTable[UA_DATATYPEKINDS];
 
 static UA_Order
-nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_);
+nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_, UA_Boolean);
 static UA_Order
-expandedNodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_);
+expandedNodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_, UA_Boolean);
 static UA_Order
-guidOrder(const void *p1_, const void *p2_, const UA_DataType *_);
+guidOrder(const void *p1_, const void *p2_, const UA_DataType *_, UA_Boolean);
 
 const UA_DataType *
 UA_findDataTypeWithCustom(const UA_NodeId *typeId,
@@ -85,7 +86,7 @@ UA_findDataTypeWithCustom(const UA_NodeId *typeId,
     /* Search in the customTypes */
     while(customTypes) {
         for(size_t i = 0; i < customTypes->typesSize; ++i) {
-            if(nodeIdOrder(&customTypes->types[i].typeId, typeId, NULL) == UA_ORDER_EQ)
+            if(nodeIdOrder(&customTypes->types[i].typeId, typeId, NULL, false) == UA_ORDER_EQ)
                 return &customTypes->types[i];
         }
         customTypes = customTypes->next;
@@ -855,14 +856,14 @@ UA_NodeId_isNull(const UA_NodeId *p) {
     case UA_NODEIDTYPE_BYTESTRING:
         return (p->identifier.string.length == 0); /* Null and empty string */
     case UA_NODEIDTYPE_GUID:
-        return (guidOrder(&p->identifier.guid, &UA_GUID_NULL, NULL) == UA_ORDER_EQ);
+        return (guidOrder(&p->identifier.guid, &UA_GUID_NULL, NULL, false) == UA_ORDER_EQ);
     }
     return false;
 }
 
 UA_Order
 UA_NodeId_order(const UA_NodeId *n1, const UA_NodeId *n2) {
-    return nodeIdOrder(n1, n2, NULL);
+    return nodeIdOrder(n1, n2, NULL, false);
 }
 
 UA_NodeId
@@ -1196,7 +1197,7 @@ UA_ExpandedNodeId_isLocal(const UA_ExpandedNodeId *n) {
 UA_Order
 UA_ExpandedNodeId_order(const UA_ExpandedNodeId *n1,
                         const UA_ExpandedNodeId *n2) {
-    return expandedNodeIdOrder(n1, n2, NULL);
+    return expandedNodeIdOrder(n1, n2, NULL, false);
 }
 
 u32
@@ -2255,7 +2256,8 @@ UA_delete(void *p, const UA_DataType *type) {
 
 #define UA_NUMERICORDER(NAME, TYPE)                                      \
     static UA_Order                                                      \
-    NAME(const void *p1_, const void *p2_, const UA_DataType *type) {     \
+    NAME(const void *p1_, const void *p2_, const UA_DataType *type,        \
+         UA_Boolean dataChange) {                                        \
         const TYPE *p1 = (const TYPE*)p1_;                                \
         const TYPE *p2 = (const TYPE*)p2_;                                \
         if(*p1 != *p2)                                                    \
@@ -2275,7 +2277,8 @@ UA_NUMERICORDER(uInt64Order, UA_UInt64)
 
 #define UA_FLOATORDER(NAME, TYPE)                                        \
     static UA_Order                                                      \
-    NAME(const void *p1_, const void *p2_, const UA_DataType *type) {     \
+    NAME(const void *p1_, const void *p2_, const UA_DataType *type,        \
+         UA_Boolean dataChange) {                                        \
         const TYPE *p1 = (const TYPE*)p1_;                                \
         const TYPE *p2 = (const TYPE*)p2_;                                \
         if(*p1 != *p2) {                                                  \
@@ -2297,7 +2300,8 @@ UA_FLOATORDER(floatOrder, UA_Float)
 UA_FLOATORDER(doubleOrder, UA_Double)
 
 static UA_Order
-guidOrder(const void *p1_, const void *p2_, const UA_DataType *type) {
+guidOrder(const void *p1_, const void *p2_, const UA_DataType *type,
+          UA_Boolean dataChange) {
     const UA_Guid *p1 = (const UA_Guid*)p1_;
     const UA_Guid *p2 = (const UA_Guid*)p2_;
     if(p1->data1 != p2->data1)
@@ -2313,11 +2317,16 @@ guidOrder(const void *p1_, const void *p2_, const UA_DataType *type) {
 }
 
 static UA_Order
-stringOrder(const void *p1_, const void *p2_, const UA_DataType *type) {
+stringOrder(const void *p1_, const void *p2_, const UA_DataType *type,
+            UA_Boolean dataChange) {
     const UA_String *p1 = (const UA_String*)p1_;
     const UA_String *p2 = (const UA_String*)p2_;
     if(p1->length != p2->length)
         return (p1->length < p2->length) ? UA_ORDER_LESS : UA_ORDER_MORE;
+    /* Part 4 7.10: null and empty Strings and ByteStrings compare equal
+     * when testing for changes, not when ordering identifiers or encoding. */
+    if(dataChange && p1->length == 0)
+        return UA_ORDER_EQ;
     /* For zero-length arrays, every pointer not NULL is considered a
      * UA_EMPTY_ARRAY_SENTINEL. */
     if(p1->data == p2->data) return UA_ORDER_EQ;
@@ -2330,7 +2339,14 @@ stringOrder(const void *p1_, const void *p2_, const UA_DataType *type) {
 }
 
 static UA_Order
-nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+xmlElementOrder(const void *p1, const void *p2, const UA_DataType *type,
+                UA_Boolean dataChange) {
+    return stringOrder(p1, p2, type, false);
+}
+
+static UA_Order
+nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+            UA_Boolean dataChange) {
     const UA_NodeId *p1 = (const UA_NodeId*)p1_;
     const UA_NodeId *p2 = (const UA_NodeId*)p2_;
     /* Compare namespaceIndex */
@@ -2350,46 +2366,50 @@ nodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
                 UA_ORDER_LESS : UA_ORDER_MORE;
         return UA_ORDER_EQ;
     case UA_NODEIDTYPE_GUID:
-        return guidOrder(&p1->identifier.guid, &p2->identifier.guid, NULL);
+        return guidOrder(&p1->identifier.guid, &p2->identifier.guid, NULL, false);
     case UA_NODEIDTYPE_STRING:
     case UA_NODEIDTYPE_BYTESTRING:
-        return stringOrder(&p1->identifier.string, &p2->identifier.string, NULL);
+        return stringOrder(&p1->identifier.string, &p2->identifier.string, NULL, false);
     }
 }
 
 static UA_Order
-expandedNodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+expandedNodeIdOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+                    UA_Boolean dataChange) {
     const UA_ExpandedNodeId *p1 = (const UA_ExpandedNodeId*)p1_;
     const UA_ExpandedNodeId *p2 = (const UA_ExpandedNodeId*)p2_;
     if(p1->serverIndex != p2->serverIndex)
         return (p1->serverIndex < p2->serverIndex) ? UA_ORDER_LESS : UA_ORDER_MORE;
-    UA_Order o = stringOrder(&p1->namespaceUri, &p2->namespaceUri, NULL);
+    UA_Order o = stringOrder(&p1->namespaceUri, &p2->namespaceUri, NULL, false);
     if(o != UA_ORDER_EQ)
         return o;
-    return nodeIdOrder(&p1->nodeId, &p2->nodeId, NULL);
+    return nodeIdOrder(&p1->nodeId, &p2->nodeId, NULL, false);
 }
 
 static UA_Order
-qualifiedNameOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+qualifiedNameOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+                   UA_Boolean dataChange) {
     const UA_QualifiedName *p1 = (const UA_QualifiedName*)p1_;
     const UA_QualifiedName *p2 = (const UA_QualifiedName*)p2_;
     if(p1->namespaceIndex != p2->namespaceIndex)
         return (p1->namespaceIndex < p2->namespaceIndex) ? UA_ORDER_LESS : UA_ORDER_MORE;
-    return stringOrder(&p1->name, &p2->name, NULL);
+    return stringOrder(&p1->name, &p2->name, NULL, false);
 }
 
 static UA_Order
-localizedTextOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+localizedTextOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+                   UA_Boolean dataChange) {
     const UA_LocalizedText *p1 = (const UA_LocalizedText*)p1_;
     const UA_LocalizedText *p2 = (const UA_LocalizedText*)p2_;
-    UA_Order o = stringOrder(&p1->locale, &p2->locale, NULL);
+    UA_Order o = stringOrder(&p1->locale, &p2->locale, NULL, dataChange);
     if(o != UA_ORDER_EQ)
         return o;
-    return stringOrder(&p1->text, &p2->text, NULL);
+    return stringOrder(&p1->text, &p2->text, NULL, dataChange);
 }
 
 static UA_Order
-extensionObjectOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+extensionObjectOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+                     UA_Boolean dataChange) {
     const UA_ExtensionObject *p1 = (const UA_ExtensionObject*)p1_;
     const UA_ExtensionObject *p2 = (const UA_ExtensionObject*)p2_;
     UA_ExtensionObjectEncoding enc1 = p1->encoding;
@@ -2409,11 +2429,11 @@ extensionObjectOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
     case UA_EXTENSIONOBJECT_ENCODED_XML:
     case UA_EXTENSIONOBJECT_ENCODED_JSON: {
             UA_Order o = nodeIdOrder(&p1->content.encoded.typeId,
-                                     &p2->content.encoded.typeId, NULL);
+                                     &p2->content.encoded.typeId, NULL, false);
             if(o != UA_ORDER_EQ)
                 return o;
             return stringOrder((const UA_String*)&p1->content.encoded.body,
-                               (const UA_String*)&p2->content.encoded.body, NULL);
+                               (const UA_String*)&p2->content.encoded.body, NULL, false);
         }
 
     case UA_EXTENSIONOBJECT_DECODED:
@@ -2425,7 +2445,7 @@ extensionObjectOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
             if(!type1)
                 return UA_ORDER_EQ;
             return orderJumpTable[type1->typeKind]
-                (p1->content.decoded.data, p2->content.decoded.data, type1);
+                (p1->content.decoded.data, p2->content.decoded.data, type1, dataChange);
         }
     }
 }
@@ -2439,13 +2459,14 @@ extensionObjectOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
 static UA_Order
 arrayOrder(const void *p1, size_t p1Length,
            const void *p2, size_t p2Length,
-           const UA_DataType *type) {
+           const UA_DataType *type, UA_Boolean dataChange) {
     if(p1Length != p2Length)
         return (p1Length < p2Length) ? UA_ORDER_LESS : UA_ORDER_MORE;
     uintptr_t u1 = (uintptr_t)p1;
     uintptr_t u2 = (uintptr_t)p2;
     for(size_t i = 0; i < p1Length; i++) {
-        UA_Order o = orderJumpTable[type->typeKind]((const void*)u1, (const void*)u2, type);
+        UA_Order o = orderJumpTable[type->typeKind]((const void*)u1, (const void*)u2,
+                                                   type, dataChange);
         if(o != UA_ORDER_EQ)
             return o;
         u1 += type->memSize;
@@ -2455,7 +2476,8 @@ arrayOrder(const void *p1, size_t p1Length,
 }
 
 static UA_Order
-variantOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+variantOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+             UA_Boolean dataChange) {
     const UA_Variant *p1 = (const UA_Variant*)p1_;
     const UA_Variant *p2 = (const UA_Variant*)p2_;
     if(p1->type != p2->type)
@@ -2469,12 +2491,14 @@ variantOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
         if(s1 != s2)
             return s1 ? UA_ORDER_LESS : UA_ORDER_MORE;
         if(s1) {
-            o = orderJumpTable[p1->type->typeKind](p1->data, p2->data, p1->type);
+            o = orderJumpTable[p1->type->typeKind](p1->data, p2->data, p1->type,
+                                                  dataChange);
         } else {
             /* Mismatching array length? */
             if(p1->arrayLength != p2->arrayLength)
                 return (p1->arrayLength < p2->arrayLength) ? UA_ORDER_LESS : UA_ORDER_MORE;
-            o = arrayOrder(p1->data, p1->arrayLength, p2->data, p2->arrayLength, p1->type);
+            o = arrayOrder(p1->data, p1->arrayLength, p2->data, p2->arrayLength,
+                           p1->type, dataChange);
         }
         if(o != UA_ORDER_EQ)
             return o;
@@ -2487,19 +2511,20 @@ variantOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
     if(p1->arrayDimensionsSize > 0)
         o = arrayOrder(p1->arrayDimensions, p1->arrayDimensionsSize,
                        p2->arrayDimensions, p2->arrayDimensionsSize,
-                       &UA_TYPES[UA_TYPES_UINT32]);
+                       &UA_TYPES[UA_TYPES_UINT32], dataChange);
     return o;
 }
 
 static UA_Order
-dataValueOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+dataValueOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+               UA_Boolean dataChange) {
     const UA_DataValue *p1 = (const UA_DataValue*)p1_;
     const UA_DataValue *p2 = (const UA_DataValue*)p2_;
     /* Value */
     if(p1->hasValue != p2->hasValue)
         return (!p1->hasValue) ? UA_ORDER_LESS : UA_ORDER_MORE;
     if(p1->hasValue) {
-        UA_Order o = variantOrder(&p1->value, &p2->value, NULL);
+        UA_Order o = variantOrder(&p1->value, &p2->value, NULL, dataChange);
         if(o != UA_ORDER_EQ)
             return o;
     }
@@ -2540,7 +2565,8 @@ dataValueOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
 }
 
 static UA_Order
-diagnosticInfoOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
+diagnosticInfoOrder(const void *p1_, const void *p2_, const UA_DataType *_,
+                    UA_Boolean dataChange) {
     const UA_DiagnosticInfo *p1 = (const UA_DiagnosticInfo*)p1_;
     const UA_DiagnosticInfo *p2 = (const UA_DiagnosticInfo*)p2_;
     /* SymbolicId */
@@ -2571,7 +2597,8 @@ diagnosticInfoOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
     if(p1->hasAdditionalInfo != p2->hasAdditionalInfo)
         return (!p1->hasAdditionalInfo) ? UA_ORDER_LESS : UA_ORDER_MORE;
     if(p1->hasAdditionalInfo) {
-        UA_Order o = stringOrder(&p1->additionalInfo, &p2->additionalInfo, NULL);
+        UA_Order o = stringOrder(&p1->additionalInfo, &p2->additionalInfo,
+                                 NULL, dataChange);
         if(o != UA_ORDER_EQ)
             return o;
     }
@@ -2589,11 +2616,13 @@ diagnosticInfoOrder(const void *p1_, const void *p2_, const UA_DataType *_) {
         return UA_ORDER_EQ;
     if(!p1->innerDiagnosticInfo || !p2->innerDiagnosticInfo)
         return (!p1->innerDiagnosticInfo) ? UA_ORDER_LESS : UA_ORDER_MORE;
-    return diagnosticInfoOrder(p1->innerDiagnosticInfo, p2->innerDiagnosticInfo, NULL);
+    return diagnosticInfoOrder(p1->innerDiagnosticInfo, p2->innerDiagnosticInfo,
+                               NULL, dataChange);
 }
 
 static UA_Order
-structureOrder(const void *p1, const void *p2, const UA_DataType *type) {
+structureOrder(const void *p1, const void *p2, const UA_DataType *type,
+               UA_Boolean dataChange) {
     uintptr_t u1 = (uintptr_t)p1;
     uintptr_t u2 = (uintptr_t)p2;
     UA_Order o = UA_ORDER_EQ;
@@ -2604,7 +2633,8 @@ structureOrder(const void *p1, const void *p2, const UA_DataType *type) {
         u2 += m->padding;
         if(!m->isOptional) {
             if(!m->isArray) {
-                o = orderJumpTable[mt->typeKind]((const void *)u1, (const void *)u2, mt);
+                o = orderJumpTable[mt->typeKind]((const void*)u1, (const void*)u2,
+                                                mt, dataChange);
                 u1 += mt->memSize;
                 u2 += mt->memSize;
             } else {
@@ -2612,7 +2642,8 @@ structureOrder(const void *p1, const void *p2, const UA_DataType *type) {
                 size_t size2 = *(size_t*)u2;
                 u1 += sizeof(size_t);
                 u2 += sizeof(size_t);
-                o = arrayOrder(*(void* const*)u1, size1, *(void* const*)u2, size2, mt);
+                o = arrayOrder(*(void* const*)u1, size1, *(void* const*)u2, size2,
+                               mt, dataChange);
                 u1 += sizeof(void*);
                 u2 += sizeof(void*);
             }
@@ -2627,14 +2658,15 @@ structureOrder(const void *p1, const void *p2, const UA_DataType *type) {
                 } else if(pp2 == NULL) {
                     o = UA_ORDER_MORE;
                 } else {
-                    o = orderJumpTable[mt->typeKind](pp1, pp2, mt);
+                    o = orderJumpTable[mt->typeKind](pp1, pp2, mt, dataChange);
                 }
             } else {
                 size_t sa1 = *(size_t*)u1;
                 size_t sa2 = *(size_t*)u2;
                 u1 += sizeof(size_t);
                 u2 += sizeof(size_t);
-                o = arrayOrder(*(void* const*)u1, sa1, *(void* const*)u2, sa2, mt);
+                o = arrayOrder(*(void* const*)u1, sa1, *(void* const*)u2, sa2,
+                               mt, dataChange);
             }
             u1 += sizeof(void*);
             u2 += sizeof(void*);
@@ -2647,7 +2679,8 @@ structureOrder(const void *p1, const void *p2, const UA_DataType *type) {
 }
 
 static UA_Order
-unionOrder(const void *p1, const void *p2, const UA_DataType *type) {
+unionOrder(const void *p1, const void *p2, const UA_DataType *type,
+           UA_Boolean dataChange) {
     UA_UInt32 sel1 = *(const UA_UInt32 *)p1;
     UA_UInt32 sel2 = *(const UA_UInt32 *)p2;
     if(sel1 != sel2)
@@ -2667,13 +2700,16 @@ unionOrder(const void *p1, const void *p2, const UA_DataType *type) {
         size_t sa2 = *(size_t*)u2;
         u1 += sizeof(size_t);
         u2 += sizeof(size_t);
-        return arrayOrder(*(void* const*)u1, sa1, *(void* const*)u2, sa2, mt);
+        return arrayOrder(*(void* const*)u1, sa1, *(void* const*)u2, sa2,
+                          mt, dataChange);
     }
-    return orderJumpTable[mt->typeKind]((const void*)u1, (const void*)u2, mt);
+    return orderJumpTable[mt->typeKind]((const void*)u1, (const void*)u2,
+                                       mt, dataChange);
 }
 
 static UA_Order
-notImplementedOrder(const void *p1, const void *p2, const UA_DataType *type) {
+notImplementedOrder(const void *p1, const void *p2, const UA_DataType *type,
+                    UA_Boolean dataChange) {
     return UA_ORDER_EQ;
 }
 
@@ -2694,7 +2730,7 @@ UA_orderSignature orderJumpTable[UA_DATATYPEKINDS] = {
     int64Order,  /* DateTime */
     guidOrder,
     stringOrder, /* ByteString */
-    stringOrder, /* XmlElement */
+    xmlElementOrder,
     nodeIdOrder,
     expandedNodeIdOrder,
     uInt32Order, /* StatusCode */
@@ -2713,13 +2749,20 @@ UA_orderSignature orderJumpTable[UA_DATATYPEKINDS] = {
 };
 
 UA_Order UA_order(const void *p1, const void *p2, const UA_DataType *type) {
-    return orderJumpTable[type->typeKind](p1, p2, type);
+    return orderJumpTable[type->typeKind](p1, p2, type, false);
 }
 
 UA_Boolean
 UA_equal(const void *p1, const void *p2, const UA_DataType *type) {
     return (UA_order(p1, p2, type) == UA_ORDER_EQ);
 }
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+UA_Boolean
+UA_Variant_equalDataChange(const UA_Variant *p1, const UA_Variant *p2) {
+    return variantOrder(p1, p2, NULL, true) == UA_ORDER_EQ;
+}
+#endif
 
 /******************/
 /* Array Handling */
