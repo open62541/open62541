@@ -436,6 +436,16 @@ compatibleVariableTypeValue(UA_Server *server, UA_Session *session,
                            NULL, &reason);
 }
 
+/* Enums arrive as Int32 on the wire. For this input adjustValueType only
+ * changes the type pointer, so it can also be used on an owned variant. */
+static UA_Boolean
+adjustInitialEnumValue(UA_Server *server, UA_Variant *value, const UA_NodeId *dataType) {
+    if(value->type != &UA_TYPES[UA_TYPES_INT32])
+        return false;
+    adjustValueType(server, value, dataType);
+    return value->type != &UA_TYPES[UA_TYPES_INT32];
+}
+
 /* Use attributes from the variable type wherever required. Reload the node if
  * changes were made. */
 static UA_StatusCode
@@ -450,10 +460,18 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
     UA_StatusCode retval = readValueAttribute(server, session, node, &origDv);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
-
     if(origDv.hasValue && origDv.value.type) {
-        /* A value is present */
+        /* An omitted DataType is first known here. Adjust the initial value
+         * before the inherited DataType is checked against it. */
+        if(node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL &&
+           UA_NodeId_isNull(&node->dataType) &&
+           adjustInitialEnumValue(server, &origDv.value, &vt->dataType))
+            retval = writeAttribute(server, &server->adminSession, &node->head.nodeId,
+                                    UA_ATTRIBUTEID_VALUE, &origDv,
+                                    &UA_TYPES[UA_TYPES_DATAVALUE]);
         UA_DataValue_clear(&origDv);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
     } else {
         UA_DataValue_clear(&origDv);
         UA_DataValue v;
@@ -1251,6 +1269,13 @@ addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
                                    item->nodeAttributes.content.decoded.type);
     if(retval != UA_STATUSCODE_GOOD)
         goto create_error;
+
+    /* Store the initial value with its declared enum type. */
+    if(node->head.nodeClass == UA_NODECLASS_VARIABLE ||
+       node->head.nodeClass == UA_NODECLASS_VARIABLETYPE) {
+        UA_VariableNode *vn = &node->variableNode;
+        adjustInitialEnumValue(server, &vn->valueSource.internal.value.value, &vn->dataType);
+    }
 
     /* Create a current source timestamp for values that don't have any */
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
