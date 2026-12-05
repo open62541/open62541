@@ -163,11 +163,12 @@ checkMethodInTypeHierarchy(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
-                                const UA_CallMethodRequest *request,
-                                UA_CallMethodResult *result,
-                                const UA_MethodNode *resolvedMethod,
-                                const UA_Node *callContext) {
+checkMethodCall(UA_Server *server, UA_Session *session,
+                const UA_CallMethodRequest *request,
+                const UA_MethodNode *resolvedMethod, const UA_Node *callContext) {
+    if(request->inputArgumentsSize > UA_MAX_METHOD_ARGUMENTS)
+        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
+
     /* Is there a method to execute? */
     if(!resolvedMethod->method)
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -189,25 +190,21 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
     if(!executable)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
-    /* The input arguments are const and not changed. We move the input
-     * arguments to a secondary array that is mutable. This is used for small
-     * adjustments on the type level during the type checking. But it has to be
-     * ensured that the original array can still by _clear'ed after the methods
-     * call. */
-    if(request->inputArgumentsSize > UA_MAX_METHOD_ARGUMENTS)
-        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
+    return UA_STATUSCODE_GOOD;
+}
 
-    UA_Variant mutableInputArgs[UA_MAX_METHOD_ARGUMENTS];
-    if(request->inputArgumentsSize > 0)
-        memcpy(mutableInputArgs, request->inputArguments,
-               sizeof(UA_Variant) * request->inputArgumentsSize);
+static UA_StatusCode
+callMethod(UA_Server *server, UA_Session *session,
+           const UA_MethodNode *resolvedMethod, const UA_Node *callContext,
+           size_t inputSize, UA_Variant *inputArgs, UA_CallMethodResult *result) {
+    UA_assert(inputSize <= UA_MAX_METHOD_ARGUMENTS);
 
     /* Allocate the inputArgumentResults array */
     result->inputArgumentResults = (UA_StatusCode*)
-        UA_Array_new(request->inputArgumentsSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
+        UA_Array_new(inputSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
     if(!result->inputArgumentResults)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    result->inputArgumentResultsSize = request->inputArgumentsSize;
+    result->inputArgumentResultsSize = inputSize;
 
     /* Type-check the input arguments */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
@@ -216,10 +213,10 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
                                  UA_STRING("InputArguments"));
     if(inputArguments) {
         res = checkAdjustArguments(server, session,
-                                   inputArguments, request->inputArgumentsSize,
-                                   mutableInputArgs, result->inputArgumentResults);
+                                   inputArguments, inputSize,
+                                   inputArgs, result->inputArgumentResults);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)inputArguments);
-    } else if(request->inputArgumentsSize > 0) {
+    } else if(inputSize > 0) {
         res = UA_STATUSCODE_BADTOOMANYARGUMENTS;
     }
 
@@ -264,18 +261,39 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
                                  &resolvedMethod->head.nodeId,
                                  resolvedMethod->head.context,
                                  &callContext->head.nodeId, callContext->head.context,
-                                 request->inputArgumentsSize, mutableInputArgs,
+                                 inputSize, inputArgs,
                                  result->outputArgumentsSize, result->outputArguments);
 
     /* TODO: Verify Output matches the argument definition */
+    return res;
+}
 
+static UA_StatusCode
+callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
+                                const UA_CallMethodRequest *request,
+                                UA_CallMethodResult *result,
+                                const UA_MethodNode *resolvedMethod,
+                                const UA_Node *callContext) {
+    UA_Variant mutableInputArgs[UA_MAX_METHOD_ARGUMENTS];
+    UA_Variant *inputArgs = request->inputArguments;
+    UA_StatusCode res =
+        checkMethodCall(server, session, request, resolvedMethod, callContext);
+    if(res == UA_STATUSCODE_GOOD) {
+        /* Type checking may adjust the variants. Keep the request intact. */
+        if(request->inputArgumentsSize > 0)
+            memcpy(mutableInputArgs, inputArgs,
+                   sizeof(UA_Variant) * request->inputArgumentsSize);
+        inputArgs = mutableInputArgs;
+        res = callMethod(server, session, resolvedMethod, callContext,
+                         request->inputArgumentsSize, inputArgs, result);
+    }
 #ifdef UA_ENABLE_AUDITING
     /* Async output remains application-owned; only audit synchronous calls. */
     if(res != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY &&
        server->config.auditingEnabled && server->config.auditMethodUpdateEnabled) {
         auditMethodUpdateEvent(server, session->channel, session, (res == UA_STATUSCODE_GOOD),
                                &callContext->head.nodeId, &resolvedMethod->head.nodeId,
-                               res, request->inputArgumentsSize, mutableInputArgs,
+                               res, request->inputArgumentsSize, inputArgs,
                                result->outputArgumentsSize, result->outputArguments);
     }
 #endif
