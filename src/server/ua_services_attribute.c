@@ -1278,6 +1278,20 @@ compatibleValueDataType(UA_Server *server, const UA_DataType *dataType,
 }
 
 UA_Boolean
+isDataTypeAttributeValid(UA_Server *server, const UA_NodeId *dataType) {
+    if(UA_NodeId_isNull(dataType))
+        return false;
+    const UA_Node *node =
+        UA_NODESTORE_GET_SELECTIVE(server, dataType, UA_NODEATTRIBUTESMASK_NODECLASS,
+                                   UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return false;
+    UA_Boolean valid = (node->head.nodeClass == UA_NODECLASS_DATATYPE);
+    UA_NODESTORE_RELEASE(server, node);
+    return valid;
+}
+
+UA_Boolean
 compatibleDataTypes(UA_Server *server, const UA_NodeId *dataType,
                     const UA_NodeId *constraintDataType) {
     /* Do not allow empty datatypes */
@@ -1744,8 +1758,8 @@ writeDataTypeAttribute(UA_Server *server, UA_Session *session,
        UA_Node_hasSubTypeOrInstances(&node->head))
         return UA_STATUSCODE_BADINTERNALERROR;
 
-    /* Does the new type match the constraints of the variabletype? */
-    if(!compatibleDataTypes(server, dataType, &type->dataType))
+    if(!isDataTypeAttributeValid(server, dataType) ||
+       !compatibleDataTypes(server, dataType, &type->dataType))
         return UA_STATUSCODE_BADTYPEMISMATCH;
 
     /* Check if the current value would match the new type */
@@ -2330,12 +2344,20 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
         CHECK_DATATYPE_SCALAR(UINT32);
         node->variableNode.accessLevel = (UA_Byte)(*(const UA_UInt32*)value & 0xFF);
         break;
-    case UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL:
+    case UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL: {
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE);
         CHECK_USERWRITEMASK(UA_WRITEMASK_MINIMUMSAMPLINGINTERVAL);
         CHECK_DATATYPE_SCALAR(DOUBLE);
-        node->variableNode.minimumSamplingInterval = *(const UA_Double*)value;
+        /* MinimumSamplingInterval is a Duration: -1 (indeterminate) or a
+         * non-negative finite value. */
+        UA_Double msi = *(const UA_Double*)value;
+        if(msi != -1.0 && !(msi >= 0.0 && msi <= UA_DOUBLE_MAX)) {
+            retval = UA_STATUSCODE_BADOUTOFRANGE;
+            break;
+        }
+        node->variableNode.minimumSamplingInterval = msi;
         break;
+    }
     case UA_ATTRIBUTEID_HISTORIZING:
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE);
         CHECK_USERWRITEMASK(UA_WRITEMASK_HISTORIZING);
