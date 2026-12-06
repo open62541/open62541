@@ -494,7 +494,7 @@ START_TEST(ReadSingleAttributeValueAccessDenied) {
     lockServer(server);
     retval = UA_Session_create(server, NULL, &request, &session);
     if(retval == UA_STATUSCODE_GOOD) {
-        Operation_Read(server, session, UA_TIMESTAMPSTORETURN_BOTH, &rvi, &dv);
+        Operation_Read(server, session, UA_TIMESTAMPSTORETURN_BOTH, &rvi, &dv, NULL);
         UA_Session_remove(server, session, UA_SHUTDOWNREASON_CLOSE);
     }
     unlockServer(server);
