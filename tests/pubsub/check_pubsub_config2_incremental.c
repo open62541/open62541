@@ -20,7 +20,8 @@ static UA_Server *server = NULL;
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
-    UA_Server_run_startup(server);
+    UA_Server_getConfig(server)->tcpEnabled = false;
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
 }
 
 static void teardown(void) {
@@ -401,9 +402,7 @@ START_TEST(MatchElements) {
     UA_PubSubConnectionDataType conn;
     UA_PubSubConnectionDataType_init(&conn);
     conn.transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
-    UA_NetworkAddressUrlDataType addr;
-    UA_PubSubTest_initNetworkAddressUrl(&addr,
-        UA_PubSubTest_getUdpMulticastUrl4801());
+    UA_NetworkAddressUrlDataType addr = UA_PubSubTest_loopbackAddress();
     conn.address.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
     conn.address.content.decoded.type =
         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];

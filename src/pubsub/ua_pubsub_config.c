@@ -297,10 +297,10 @@ indicesFit(const UA_PubSubConfiguration2DataType *cfg) {
 }
 
 UA_StatusCode
-UA_PubSubConfiguration_createReferences(const UA_ByteString *file,
-                                        UA_PubSubConfigurationRefMask mask,
-                                        size_t *referencesSize,
-                                        UA_PubSubConfigurationRefDataType **references) {
+UA_PubSubConfig_createReferences(const UA_ByteString *file, UA_PubSubConfigurationRefMask mask,
+                                 size_t *referencesSize,
+                                 UA_PubSubConfigurationRefDataType **references,
+                                 UA_Boolean *enabled) {
     if(!file || !referencesSize || !references)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     *referencesSize = 0;
@@ -345,8 +345,18 @@ UA_PubSubConfiguration_createReferences(const UA_ByteString *file,
         }
         addReferences(&cfg, mask, *references, referencesSize);
     }
+    if(enabled)
+        *enabled = cfg.enabled;
     UA_ExtensionObject_clear(&eo);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubConfiguration_createReferences(const UA_ByteString *file,
+                                        UA_PubSubConfigurationRefMask mask,
+                                        size_t *referencesSize,
+                                        UA_PubSubConfigurationRefDataType **references) {
+    return UA_PubSubConfig_createReferences(file, mask, referencesSize, references, NULL);
 }
 
 /******************/

@@ -2513,10 +2513,11 @@ UA_loadPubSubConfigMethodCallback(UA_Server *server,
     if(started && psm->connectionsSize > 0)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
+    UA_Boolean fileEnabled = false;
     size_t refsSize = 0;
     UA_PubSubConfigurationRefDataType *refs = NULL;
-    res = UA_PubSubConfiguration_createReferences(
-        file, UA_PUBSUBCONFIGURATIONREFMASK_ELEMENTADD, &refsSize, &refs);
+    res = UA_PubSubConfig_createReferences(
+        file, UA_PUBSUBCONFIGURATIONREFMASK_ELEMENTADD, &refsSize, &refs, &fileEnabled);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -2532,7 +2533,8 @@ UA_loadPubSubConfigMethodCallback(UA_Server *server,
             res = result.referencesResults[i];
         UA_PubSubConfigurationUpdateResult_clear(&result);
     }
-    if(started)
+    if((res == UA_STATUSCODE_GOOD ? fileEnabled : started) &&
+       server->state == UA_LIFECYCLESTATE_STARTED)
         UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
     UA_Array_delete(refs, refsSize, &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONREFDATATYPE]);
     return res;

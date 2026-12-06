@@ -934,6 +934,13 @@ UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
 UA_StatusCode
 UA_PubSubManager_encodeConfig2Blob(UA_PubSubManager *psm, UA_ByteString *buf);
 
+/* Read the whole-file enabled flag when requested by the replacement method. */
+UA_StatusCode
+UA_PubSubConfig_createReferences(const UA_ByteString *file, UA_PubSubConfigurationRefMask mask,
+                                 size_t *referencesSize,
+                                 UA_PubSubConfigurationRefDataType **references,
+                                 UA_Boolean *enabled);
+
 /* Decode a configuration file and remap its namespace indices. cfg borrows
  * from eo, which the caller clears after use. */
 UA_StatusCode

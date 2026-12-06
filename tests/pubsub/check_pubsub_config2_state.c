@@ -24,7 +24,8 @@ static UA_NodeId pubVarId, subVarId;
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
-    UA_Server_run_startup(server);
+    UA_Server_getConfig(server)->tcpEnabled = false;
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
 }
 
 static void teardown(void) {
@@ -357,9 +358,7 @@ START_TEST(FileLoadedReaderReceives) {
     conn.name = UA_STRING("LoopConn");
     conn.enabled = true;
     conn.transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
-    UA_NetworkAddressUrlDataType addr;
-    UA_PubSubTest_initNetworkAddressUrl(&addr,
-        UA_PubSubTest_getUdpMulticastUrl4801());
+    UA_NetworkAddressUrlDataType addr = UA_PubSubTest_loopbackAddress();
     conn.address.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
     conn.address.content.decoded.type =
         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];
@@ -655,8 +654,7 @@ START_TEST(AddRunningSubtreeInOneCall) {
     UA_PubSubConfiguration2DataType cfg;
     buildAddWgFile(&cfg, "NewConn", "NewWG", true);
     fileConn.transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
-    UA_PubSubTest_initNetworkAddressUrl(&subtreeAddr,
-        UA_PubSubTest_getUdpMulticastUrl4801());
+    subtreeAddr = UA_PubSubTest_loopbackAddress();
     fileConn.address.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
     fileConn.address.content.decoded.type =
         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];
@@ -733,8 +731,7 @@ START_TEST(RemoveAndReAddRunningConnection) {
     fileWg.dataSetWritersSize = 1;
     reAddConns[1] = fileConn; /* [1] the connection to add with the group */
     reAddConns[1].transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
-    UA_PubSubTest_initNetworkAddressUrl(&reAddAddr,
-        UA_PubSubTest_getUdpMulticastUrl4801());
+    reAddAddr = UA_PubSubTest_loopbackAddress();
     reAddConns[1].address.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
     reAddConns[1].address.content.decoded.type =
         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];
@@ -885,8 +882,7 @@ buildVetoFile(UA_PubSubConfiguration2DataType *cfg,
     UA_PubSubConnectionDataType_init(&vetoConns[1]);
     vetoConns[1].name = UA_STRING("VetoConn");
     vetoConns[1].transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
-    UA_PubSubTest_initNetworkAddressUrl(&vetoAddr,
-        UA_PubSubTest_getUdpMulticastUrl4801());
+    vetoAddr = UA_PubSubTest_loopbackAddress();
     vetoConns[1].address.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
     vetoConns[1].address.content.decoded.type =
         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];

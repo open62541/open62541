@@ -511,14 +511,14 @@ START_TEST(DataSetWriterTransportSettingsAreCopied) {
     UA_DataSetWriterConfig_clear(&copy);
 } END_TEST
 
-/* Configuration validation only needs the EventLoop, without listening for
- * client connections or enabling any PubSub components. */
+/* Start without a TCP listener. Tests explicitly enable PubSub as needed. */
 static void
 setupFileValidation(void) {
     server = UA_Server_newForUnitTest();
     ck_assert_ptr_nonnull(server);
-    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->tcpEnabled = false;
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    UA_Server_disableAllPubSubComponents(server);
 }
 
 static void
@@ -537,10 +537,10 @@ loadEncodedFile(UA_ExtensionObject *file) {
 }
 
 static UA_StatusCode
-loadFileConfig(UA_PubSubConfigurationDataType *config) {
+loadFileConfig(UA_PubSubConfiguration2DataType *config) {
     UA_UABinaryFileDataType file = {0};
     UA_Variant_setScalar(&file.body, config,
-                         &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]);
+                         &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATION2DATATYPE]);
     UA_ExtensionObject wrapper;
     UA_ExtensionObject_setValueNoDelete(&wrapper, &file,
                                        &UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE]);
@@ -574,25 +574,22 @@ START_TEST(FileConfigurationRejectsWrongWrapper) {
     UA_ExtensionObject_init(&wrapper);
     UA_UABinaryFileDataType file = {0};
     UA_ApplicationDescription application = {0};
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     UA_UInt32 number = 17;
-    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
     if(_i == 1) {
         UA_ExtensionObject_setValueNoDelete(&wrapper, &application,
                                            &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
     } else if(_i >= 2) {
         UA_ExtensionObject_setValueNoDelete(&wrapper, &file,
                                            &UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE]);
-        expected = UA_STATUSCODE_BADTYPEMISMATCH;
         if(_i == 3)
             UA_Variant_setScalar(&file.body, &number, &UA_TYPES[UA_TYPES_UINT32]);
         if(_i == 4) {
             UA_Variant_setArray(&file.body, &config, 1,
-                                &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]);
-            expected = UA_STATUSCODE_BADNOTIMPLEMENTED;
+                                &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATION2DATATYPE]);
         }
     }
-    ck_assert_uint_eq(loadEncodedFile(&wrapper), expected);
+    ck_assert_uint_eq(loadEncodedFile(&wrapper), UA_STATUSCODE_BADTYPEMISMATCH);
     assertEmptyFileConfig();
 } END_TEST
 
@@ -620,12 +617,12 @@ START_TEST(FileConfigurationRejectsInvalidConnection) {
                                            &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
         break;
     }
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     config.connectionsSize = 1;
     config.connections = &connection;
     /* An address with the wrong datatype is rejected before the connection's
      * representation is created. */
-    UA_StatusCode expected = (_i == 3) ? UA_STATUSCODE_BADINVALIDARGUMENT :
+    UA_StatusCode expected = (_i == 1 || _i == 3) ? UA_STATUSCODE_BADINVALIDARGUMENT :
         UA_STATUSCODE_BADINTERNALERROR;
     ck_assert_uint_eq(loadFileConfig(&config), expected);
     assertEmptyFileConfig();
@@ -644,7 +641,7 @@ START_TEST(FileConfigurationRollsBackPublishedDataSets) {
     UA_FieldMetaData field = {0};
     UA_PublishedVariableDataType variable = {0};
     UA_PublishedDataItemsDataType invalidItems = {0};
-    UA_StatusCode expected = UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
     switch(_i) {
     case 0:
         break; /* Missing data source */
@@ -675,7 +672,7 @@ START_TEST(FileConfigurationRollsBackPublishedDataSets) {
         }
         break;
     }
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     config.publishedDataSetsSize = 2;
     config.publishedDataSets = published;
     ck_assert_uint_eq(loadFileConfig(&config), expected);
@@ -700,9 +697,10 @@ START_TEST(FileConfigurationRollsBackWriterGroups) {
     groups[1].writerGroupId = 1;
     UA_ApplicationDescription wrongSettings = {0};
     UA_DataSetWriterDataType writer = {0};
-    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_StatusCode expected = UA_STATUSCODE_BADTYPEMISMATCH;
     if(_i == 0) {
         UA_ExtensionObject_init(&groups[1].messageSettings);
+        expected = UA_STATUSCODE_GOOD; /* Default UADP settings */
     } else if(_i == 1) {
         UA_ExtensionObject_setValueNoDelete(&groups[1].messageSettings, &wrongSettings,
                                            &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
@@ -721,13 +719,19 @@ START_TEST(FileConfigurationRollsBackWriterGroups) {
     published.name = UA_STRING("Existing dataset");
     UA_ExtensionObject_setValueNoDelete(&published.dataSetSource, &items,
                                        &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     config.publishedDataSetsSize = 1;
     config.publishedDataSets = &published;
     config.connectionsSize = 1;
     config.connections = &connection;
     ck_assert_uint_eq(loadFileConfig(&config), expected);
-    assertEmptyFileConfig();
+    if(expected == UA_STATUSCODE_GOOD) {
+        UA_PubSubConnection *created = TAILQ_FIRST(&getPSM(server)->connections);
+        ck_assert_ptr_nonnull(created);
+        ck_assert_uint_eq(created->writerGroupsSize, 2);
+    } else {
+        assertEmptyFileConfig();
+    }
 } END_TEST
 
 START_TEST(FileConfigurationRollsBackReaders) {
@@ -749,15 +753,17 @@ START_TEST(FileConfigurationRollsBackReaders) {
     UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
     switch(_i) {
     case 0:
-        break; /* Missing subscribed dataset */
+        expected = UA_STATUSCODE_GOOD; /* Reader without target variables */
+        break;
     case 1:
         UA_ExtensionObject_setValueNoDelete(&readers[1].subscribedDataSet, &mirror,
                                            &UA_TYPES[UA_TYPES_SUBSCRIBEDDATASETMIRRORDATATYPE]);
+        expected = UA_STATUSCODE_BADNOTIMPLEMENTED;
         break;
     case 2:
         UA_ExtensionObject_setValueNoDelete(&readers[1].subscribedDataSet, &wrongSource,
                                            &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
-        expected = UA_STATUSCODE_BADINTERNALERROR;
+        expected = UA_STATUSCODE_BADINVALIDARGUMENT;
         break;
     default:
         UA_Variant_setScalar(&readers[1].publisherId, &invalidPublisherId,
@@ -771,11 +777,18 @@ START_TEST(FileConfigurationRollsBackReaders) {
     group.dataSetReaders = readers;
     connection.readerGroupsSize = 1;
     connection.readerGroups = &group;
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     config.connectionsSize = 1;
     config.connections = &connection;
     ck_assert_uint_eq(loadFileConfig(&config), expected);
-    assertEmptyFileConfig();
+    if(expected == UA_STATUSCODE_GOOD) {
+        UA_PubSubConnection *created = TAILQ_FIRST(&getPSM(server)->connections);
+        ck_assert_ptr_nonnull(created);
+        ck_assert_ptr_nonnull(LIST_FIRST(&created->readerGroups));
+        ck_assert_uint_eq(LIST_FIRST(&created->readerGroups)->readersCount, 2);
+    } else {
+        assertEmptyFileConfig();
+    }
 } END_TEST
 
 START_TEST(FileConfigurationPreservesPublisherAndTransport) {
@@ -800,7 +813,7 @@ START_TEST(FileConfigurationPreservesPublisherAndTransport) {
                                        &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     UA_ExtensionObject_setValueNoDelete(&connection.transportSettings, &transport,
                                        &UA_TYPES[UA_TYPES_DATAGRAMCONNECTIONTRANSPORTDATATYPE]);
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     config.connectionsSize = 1;
     config.connections = &connection;
     ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
@@ -838,43 +851,6 @@ START_TEST(FileConfigurationPreservesPublisherAndTransport) {
     }
 } END_TEST
 
-START_TEST(FileConfigurationKeepsActiveConfiguration) {
-    UA_NetworkAddressUrlDataType address = {
-        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
-    UA_UInt32 publisherId = 23;
-    UA_PubSubConnectionDataType connection;
-    initFileConnection(&connection, &address, &publisherId);
-    UA_PubSubConfigurationDataType config = {0};
-    config.enabled = true;
-    config.connectionsSize = 1;
-    config.connections = &connection;
-    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
-    UA_PubSubManager *psm = getPSM(server);
-    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
-    UA_PubSubConnection *original = TAILQ_FIRST(&psm->connections);
-    ck_assert_ptr_nonnull(original);
-
-    UA_ByteString saved = UA_BYTESTRING_NULL;
-    ck_assert_uint_eq(UA_Server_readPubSubConfiguration(server, &saved),
-                      UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_PubSubTest_applyConfigFile(server, &saved, true),
-                      UA_STATUSCODE_BADINVALIDSTATE);
-    ck_assert_uint_eq(psm->connectionsSize, 1);
-    ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), original);
-    ck_assert_uint_eq(original->config.publisherId.idType, UA_PUBLISHERIDTYPE_UINT32);
-    ck_assert_uint_eq(original->config.publisherId.id.uint32, publisherId);
-    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
-
-    UA_Server_disableAllPubSubComponents(server);
-    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
-    ck_assert_uint_eq(UA_PubSubTest_applyConfigFile(server, &saved, true),
-                      UA_STATUSCODE_GOOD);
-    UA_ByteString_clear(&saved);
-    ck_assert_uint_eq(psm->connectionsSize, 1);
-    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
-    UA_Server_disableAllPubSubComponents(server);
-} END_TEST
-
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 static UA_NodeId
 configurationMethod(const char *name) {
@@ -909,6 +885,46 @@ callConfigurationMethod(UA_NodeId method, UA_ByteString *configuration) {
     return res;
 }
 
+START_TEST(FileConfigurationKeepsActiveConfiguration) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_UInt32 publisherId = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisherId);
+    UA_PubSubConfiguration2DataType config = {0};
+    config.enabled = true;
+    config.connectionsSize = 1;
+    config.connections = &connection;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    UA_NodeId load = configurationMethod("PubSub configuration");
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    UA_PubSubConnection *original = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(original);
+
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_readPubSubConfiguration(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callConfigurationMethod(load, &saved),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), original);
+    ck_assert_uint_eq(original->config.publisherId.idType, UA_PUBLISHERIDTYPE_UINT32);
+    ck_assert_uint_eq(original->config.publisherId.id.uint32, publisherId);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert_uint_eq(callConfigurationMethod(load, &saved),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+    UA_NodeId_clear(&load);
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
 static void
 createMethodConfiguration(UA_Boolean enabled) {
     UA_NetworkAddressUrlDataType address = {
@@ -921,13 +937,15 @@ createMethodConfiguration(UA_Boolean enabled) {
     dataSet.name = UA_STRING("Method dataset");
     UA_ExtensionObject_setValueNoDelete(&dataSet.dataSetSource, &items,
                                        &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
-    UA_PubSubConfigurationDataType config = {0};
+    UA_PubSubConfiguration2DataType config = {0};
     config.enabled = enabled;
     config.connectionsSize = 1;
     config.connections = &connection;
     config.publishedDataSetsSize = 1;
     config.publishedDataSets = &dataSet;
     ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    if(enabled)
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
 }
 
 START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
@@ -994,7 +1012,7 @@ START_TEST(ConfigurationLoadMethodRejectsMalformedFileWithoutMutation) {
     UA_PublishedDataSet *dataSet = TAILQ_FIRST(&psm->publishedDataSets);
     UA_NodeId load = configurationMethod("PubSub configuration");
     UA_ByteString malformed = UA_BYTESTRING("invalid binary configuration");
-    ck_assert_uint_eq(callConfigurationMethod(load, &malformed), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(callConfigurationMethod(load, &malformed), UA_STATUSCODE_BADTYPEMISMATCH);
     ck_assert_uint_eq(psm->connectionsSize, 1);
     ck_assert_uint_eq(psm->publishedDataSetsSize, 1);
     ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), connection);
@@ -1395,7 +1413,8 @@ START_TEST(ExportImportRoundTrip) {
 
     UA_Server *serverB = UA_Server_newForUnitTest();
     ck_assert(serverB != NULL);
-    UA_Server_run_startup(serverB);
+    UA_Server_getConfig(serverB)->tcpEnabled = false;
+    ck_assert_uint_eq(UA_Server_run_startup(serverB), UA_STATUSCODE_GOOD);
     /* The target/published variables must exist on B as well */
     addVariablesKeepIds(serverB);
 
@@ -1478,7 +1497,8 @@ START_TEST(MixedEnabledFlags) {
 
     UA_Server *serverB = UA_Server_newForUnitTest();
     ck_assert(serverB != NULL);
-    UA_Server_run_startup(serverB);
+    UA_Server_getConfig(serverB)->tcpEnabled = false;
+    ck_assert_uint_eq(UA_Server_run_startup(serverB), UA_STATUSCODE_GOOD);
     addVariablesKeepIds(serverB);
 
     res = UA_PubSubTest_applyConfigFile(serverB, &exportA, false);
@@ -1552,7 +1572,8 @@ START_TEST(NamespaceRemapOnLoad) {
     /* Another namespace on B moves nsA to a different index */
     UA_Server *serverB = UA_Server_newForUnitTest();
     ck_assert(serverB != NULL);
-    UA_Server_run_startup(serverB);
+    UA_Server_getConfig(serverB)->tcpEnabled = false;
+    ck_assert_uint_eq(UA_Server_run_startup(serverB), UA_STATUSCODE_GOOD);
     UA_Server_addNamespace(serverB, "http://config2.test/other");
     addVariablesKeepIds(serverB);
 
@@ -1842,12 +1863,12 @@ int main(void) {
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackWriterGroups, 0, 3);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackReaders, 0, 4);
     tcase_add_loop_test(tc_validation, FileConfigurationPreservesPublisherAndTransport, 0, 3);
-    tcase_add_test(tc_validation, FileConfigurationKeepsActiveConfiguration);
     suite_add_tcase(s, tc_validation);
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     TCase *tc_methods = tcase_create("Configuration methods");
     tcase_add_checked_fixture(tc_methods, setupFileValidation, teardownFileValidation);
+    tcase_add_test(tc_methods, FileConfigurationKeepsActiveConfiguration);
     tcase_add_loop_test(tc_methods, ConfigurationDeleteMethodClearsAndPermitsReload, 0, 3);
     tcase_add_test(tc_methods, ConfigurationLoadMethodRejectsMalformedFileWithoutMutation);
     suite_add_tcase(s, tc_methods);

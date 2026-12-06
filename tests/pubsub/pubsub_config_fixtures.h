@@ -24,6 +24,14 @@
 #define UA_PUBSUBTEST_PROFILE_UDP \
     "http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp"
 
+/* Configuration tests exchange packets within one host. */
+static UA_INLINE UA_NetworkAddressUrlDataType
+UA_PubSubTest_loopbackAddress(void) {
+    UA_NetworkAddressUrlDataType address =
+        {UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4801/")};
+    return address;
+}
+
 /* A UInt32 variable in namespace 1 */
 static UA_INLINE UA_NodeId
 UA_PubSubTest_addVariable(UA_Server *server, UA_UInt32 id, UA_UInt32 value) {
@@ -82,7 +90,7 @@ UA_PubSubTest_addBaseConfig(UA_Server *server, const char *prefix, UA_UInt32 var
     snprintf(name, sizeof(name), "%sConn", prefix);
     connectionConfig.name = UA_STRING(name);
     UA_NetworkAddressUrlDataType networkAddressUrl =
-        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4801);
+        UA_PubSubTest_loopbackAddress();
     UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                          &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     connectionConfig.transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
@@ -153,8 +161,7 @@ UA_PubSubTest_fileConnection(UA_PubSubConnectionDataType *c, const char *name,
     UA_PubSubConnectionDataType_init(c);
     c->name = UA_STRING((char*)(uintptr_t)name);
     c->transportProfileUri = UA_STRING(UA_PUBSUBTEST_PROFILE_UDP);
-    UA_PubSubTest_initNetworkAddressUrl(&UA_PubSubTest_fileAddr,
-        UA_PubSubTest_getUdpMulticastUrl4801());
+    UA_PubSubTest_fileAddr = UA_PubSubTest_loopbackAddress();
     UA_ExtensionObject_setValueNoDelete(&c->address, &UA_PubSubTest_fileAddr,
         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     if(publisherId != 0) {
