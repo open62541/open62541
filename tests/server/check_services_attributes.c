@@ -481,6 +481,7 @@ START_TEST(ReadSingleAttributeValueAccessDenied) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* The admin Session can read everything. Read with a regular Session. */
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
     UA_CreateSessionRequest request;
     UA_CreateSessionRequest_init(&request);
     request.requestedSessionTimeout = 10000;
@@ -506,6 +507,7 @@ START_TEST(ReadSingleAttributeValueAccessDenied) {
     ck_assert(dv.hasServerTimestamp);
     ck_assert(!dv.hasSourceTimestamp);
     UA_DataValue_clear(&dv);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* Variables under the Server object return the current time for the timestamps */
