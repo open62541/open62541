@@ -472,7 +472,7 @@ START_TEST(ReadSingleAttributeValueAccessDenied) {
     UA_Int32 value = 42;
     UA_Variant_setScalar(&vattr.value, &value, &UA_TYPES[UA_TYPES_INT32]);
     vattr.displayName = UA_LOCALIZEDTEXT("en-US", "unreadable");
-    vattr.accessLevel = UA_ACCESSLEVELMASK_WRITE;
+    vattr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
     UA_NodeId id = UA_NODEID_STRING(1, "unreadable");
     UA_StatusCode retval =
         UA_Server_addVariableNode(server, id, UA_NS0ID(OBJECTSFOLDER),
@@ -495,7 +495,11 @@ START_TEST(ReadSingleAttributeValueAccessDenied) {
     lockServer(server);
     retval = UA_Session_create(server, NULL, &request, &session);
     if(retval == UA_STATUSCODE_GOOD) {
+        permissionSession = session;
+        permissionAccessLevel = UA_ACCESSLEVELMASK_WRITE;
+        server->config.accessControl.getUserAccessLevel = attributeUserAccess;
         Operation_Read(server, session, UA_TIMESTAMPSTORETURN_BOTH, &rvi, &dv, NULL);
+        permissionSession = NULL;
         UA_Session_remove(server, session, UA_SHUTDOWNREASON_CLOSE);
     }
     unlockServer(server);
