@@ -789,9 +789,15 @@ copyCommonVariableAttributes(UA_VariableNode *node,
 static UA_StatusCode
 copyVariableNodeAttributes(UA_VariableNode *vnode,
                            const UA_VariableAttributes *attr) {
+    /* MinimumSamplingInterval is a Duration: -1 (indeterminate) or a
+     * non-negative finite value. An unchecked +inf later propagates into the
+     * sampling interval of MonitoredItems and makes their creation fail. */
+    UA_Double msi = attr->minimumSamplingInterval;
+    if(msi != -1.0 && !(msi >= 0.0 && msi <= UA_DOUBLE_MAX))
+        return UA_STATUSCODE_BADOUTOFRANGE;
     vnode->accessLevel = attr->accessLevel;
     vnode->historizing = attr->historizing;
-    vnode->minimumSamplingInterval = attr->minimumSamplingInterval;
+    vnode->minimumSamplingInterval = msi;
     return copyCommonVariableAttributes(vnode, attr);
 }
 
