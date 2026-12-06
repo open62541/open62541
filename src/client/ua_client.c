@@ -507,11 +507,6 @@ sendRequest(UA_Client *client, const void *request,
             const UA_DataType *requestType, AsyncServiceCall *ac) {
     UA_LOCK_ASSERT(&client->clientMutex);
 
-    /* Renew SecureChannel if necessary */
-    __Client_renewSecureChannel(client);
-    if(client->connectStatus != UA_STATUSCODE_GOOD)
-        return client->connectStatus;
-
     UA_EventLoop *el = client->config.eventLoop;
 
     /* Adjusting the request header. The const attribute is violated, but we
@@ -926,6 +921,14 @@ __Client_Service(UA_Client *client, const void *request,
      * reconnection within the EventLoop run method. */
     UA_UInt32 channelId = client->channel.securityToken.channelId;
 
+    /* Renew SecureChannel if necessary */
+    __Client_renewSecureChannel(client);
+    if(client->connectStatus != UA_STATUSCODE_GOOD) {
+        notifyClientState(client);
+        respHeader->serviceResult = client->connectStatus;
+        return;
+    }
+
     /* Set up and register the synchronous service call before sending. */
     AsyncServiceCall ac;
     memset(&ac, 0, sizeof(ac));
@@ -1155,6 +1158,13 @@ asyncServiceWithContext(UA_Client *client, const void *request,
         UA_StatusCode res = __Client_AsyncServiceAdmission(client);
         if(res != UA_STATUSCODE_GOOD)
             return res;
+    }
+
+    /* Renew SecureChannel if necessary */
+    __Client_renewSecureChannel(client);
+    if(client->connectStatus != UA_STATUSCODE_GOOD) {
+        notifyClientState(client);
+        return client->connectStatus;
     }
 
     /* Prepare the entry for the linked list */
