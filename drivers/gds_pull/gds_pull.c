@@ -756,6 +756,13 @@ UA_GDSPull_applyPendingCertificate(UA_GDSPullContext *ctx,
 static void
 UA_GDSPull_dispatchCallback(UA_Server *server, void *data);
 
+/* Absolute timer deadlines must use the clock of the EventLoop that runs them. */
+static UA_DateTime
+UA_GDSPull_nowMonotonic(UA_GDSPullContext *ctx) {
+    UA_EventLoop *el = UA_Server_getConfig(ctx->drv.server)->eventLoop;
+    return el->dateTime_nowMonotonic(el);
+}
+
 /* The workflow is driven by the client state event loop. Steps that don't cause
  * a redispatch must schedule a dispatch manually. */
 static UA_StatusCode
@@ -764,7 +771,7 @@ UA_GDSPull_scheduleDispatch(UA_GDSPullContext *ctx, UA_UInt32 delayMs) {
         return UA_STATUSCODE_BADINVALIDSTATE;
     return UA_Server_addTimedCallback(
         ctx->drv.server, UA_GDSPull_dispatchCallback, ctx,
-        UA_DateTime_nowMonotonic() + (UA_DateTime)delayMs * UA_DATETIME_MSEC,
+        UA_GDSPull_nowMonotonic(ctx) + (UA_DateTime)delayMs * UA_DATETIME_MSEC,
         &ctx->dispatchCallbackId);
 }
 
@@ -776,7 +783,7 @@ UA_GDSPull_workflowStepConnect(UA_Client *client, UA_GDSPullContext *ctx) {
      * cycle timeout ends the wait. */
     UA_UInt32 timeout = UA_Client_getConfig(client)->timeout;
     ctx->namespaceDeadline = (timeout > 0) ?
-        UA_DateTime_nowMonotonic() + (UA_DateTime)timeout * UA_DATETIME_MSEC :
+        UA_GDSPull_nowMonotonic(ctx) + (UA_DateTime)timeout * UA_DATETIME_MSEC :
         UA_INT64_MAX;
     ctx->pendingRequestIndex = 0;
     ctx->finishAttempts = 0;
@@ -794,7 +801,7 @@ UA_GDSPull_workflowStepReadNamespaces(UA_Client *client,
     UA_StatusCode res = UA_Client_getNamespaceIndex(
         client, UA_STRING(UA_GDS_NAMESPACE_URI), &nsIndex);
     if(res != UA_STATUSCODE_GOOD) {
-        if(UA_DateTime_nowMonotonic() >= ctx->namespaceDeadline) {
+        if(UA_GDSPull_nowMonotonic(ctx) >= ctx->namespaceDeadline) {
             UA_LOG_WARNING(UA_Client_getConfig(client)->logging,
                            UA_LOGCATEGORY_CLIENT,
                            "The CertificateManager does not expose the "
@@ -2561,7 +2568,7 @@ UA_GDSPull_runWorkflow(UA_Server *server, UA_GDSPullContext *ctx) {
     /* The client has not connected yet and can be deleted right away */
     res = UA_Server_addTimedCallback(
         server, UA_GDSPull_cycleTimeoutCallback, ctx,
-        UA_DateTime_nowMonotonic() +
+        UA_GDSPull_nowMonotonic(ctx) +
             (UA_DateTime)ctx->conf.cycleTimeout * UA_DATETIME_MSEC,
         &ctx->cycleTimeoutCallbackId);
     if(res != UA_STATUSCODE_GOOD) {
@@ -2591,7 +2598,7 @@ UA_GDSPull_runWorkflowCallback(UA_Server *server, void *data);
  * server and undo the random delay. */
 static UA_StatusCode
 UA_GDSPull_scheduleNextCycle(UA_Server *server, UA_GDSPullContext *ctx) {
-    UA_DateTime now = UA_DateTime_nowMonotonic();
+    UA_DateTime now = UA_GDSPull_nowMonotonic(ctx);
     UA_UInt32 interval = ctx->conf.cycleInterval;
     UA_DateTime delay = (UA_DateTime)interval * UA_DATETIME_MSEC;
     if(!ctx->secondCycleDelayed) {
@@ -2926,7 +2933,7 @@ UA_GDSPull_start(UA_Driver *drv) {
      * cycle. The cycle runs from the timer and not from here: the driver is
      * STARTED only after this function returns, and start() can be called
      * before the EventLoop runs. */
-    ctx->nextCycleTime = UA_DateTime_nowMonotonic();
+    ctx->nextCycleTime = UA_GDSPull_nowMonotonic(ctx);
     ctx->secondCycleDelayed = false;
     res = UA_Server_addTimedCallback(
         drv->server, UA_GDSPull_runWorkflowCallback, ctx, ctx->nextCycleTime,
