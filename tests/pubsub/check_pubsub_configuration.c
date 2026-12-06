@@ -531,7 +531,7 @@ loadEncodedFile(UA_ExtensionObject *file) {
     UA_ByteString encoded = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(UA_encodeBinary(file, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
                                       &encoded, NULL), UA_STATUSCODE_GOOD);
-    UA_StatusCode res = UA_Server_loadPubSubConfigFromByteString(server, encoded);
+    UA_StatusCode res = UA_PubSubTest_applyConfigFile(server, &encoded, false);
     UA_ByteString_clear(&encoded);
     return res;
 }
@@ -829,9 +829,9 @@ START_TEST(FileConfigurationPreservesPublisherAndTransport) {
         ck_assert_ptr_ne(restoredAddress->url.data, address.url.data);
         if(round == 0) {
             UA_ByteString saved = UA_BYTESTRING_NULL;
-            ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+            ck_assert_uint_eq(UA_Server_readPubSubConfiguration(server, &saved),
                               UA_STATUSCODE_GOOD);
-            ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved),
+            ck_assert_uint_eq(UA_PubSubTest_applyConfigFile(server, &saved, true),
                               UA_STATUSCODE_GOOD);
             UA_ByteString_clear(&saved);
         }
@@ -855,9 +855,9 @@ START_TEST(FileConfigurationKeepsActiveConfiguration) {
     ck_assert_ptr_nonnull(original);
 
     UA_ByteString saved = UA_BYTESTRING_NULL;
-    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+    ck_assert_uint_eq(UA_Server_readPubSubConfiguration(server, &saved),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved),
+    ck_assert_uint_eq(UA_PubSubTest_applyConfigFile(server, &saved, true),
                       UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(psm->connectionsSize, 1);
     ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), original);
@@ -867,7 +867,7 @@ START_TEST(FileConfigurationKeepsActiveConfiguration) {
 
     UA_Server_disableAllPubSubComponents(server);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
-    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved),
+    ck_assert_uint_eq(UA_PubSubTest_applyConfigFile(server, &saved, true),
                       UA_STATUSCODE_GOOD);
     UA_ByteString_clear(&saved);
     ck_assert_uint_eq(psm->connectionsSize, 1);
@@ -937,7 +937,7 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
     UA_NodeId remove = configurationMethod("Delete PubSub config");
     UA_NodeId load = configurationMethod("PubSub configuration");
     UA_ByteString saved = UA_BYTESTRING_NULL;
-    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+    ck_assert_uint_eq(UA_Server_readPubSubConfiguration(server, &saved),
                       UA_STATUSCODE_GOOD);
     UA_NodeId connectionId = UA_NODEID_NULL;
     UA_NodeId dataSetId = UA_NODEID_NULL;
