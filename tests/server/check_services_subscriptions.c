@@ -1289,14 +1289,14 @@ START_TEST(Server_rollBackSubscriptionDiagnostics) {
     ck_assert_ptr_nonnull(sub);
     UA_NodeClass nc;
     if(_i) {
-        ck_assert(UA_NodeId_equal(&sub->ns0Id, &deniedTarget));
+        ck_assert(UA_NodeId_equal(&sub->diagnostics.root, &deniedTarget));
         ck_assert_uint_eq(UA_Server_readNodeClass(server, deniedTarget, &nc),
                           UA_STATUSCODE_GOOD);
         lockServer(server);
         UA_Subscription_delete(server, sub, true);
         unlockServer(server);
     } else {
-        ck_assert(UA_NodeId_isNull(&sub->ns0Id));
+        ck_assert(UA_NodeId_isNull(&sub->diagnostics.root));
     }
     ck_assert_uint_eq(UA_Server_readNodeClass(server, deniedTarget, &nc),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);

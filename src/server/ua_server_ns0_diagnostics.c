@@ -193,8 +193,9 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
     return UA_STATUSCODE_GOOD;
 }
 
-void
-removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnostics) {
+static void
+retireSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnostics,
+                         UA_NodeId *retryRoot) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Retire the read binding before any address-space cleanup or destructor.
@@ -205,8 +206,8 @@ removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnost
         return;
 
     UA_StatusCode res = deleteNode(server, retired.root, true);
-    UA_Boolean nodesRemain = false;
-    for(size_t i = 0; i <= retired.nodesSize; i++) {
+    size_t i = 0;
+    for(; i <= retired.nodesSize; i++) {
         const UA_NodeId *id = (i == 0) ? &retired.root : &retired.nodes[i - 1].nodeId;
         const UA_Node *node =
             UA_NODESTORE_GET_SELECTIVE(server, id, UA_NODEATTRIBUTESMASK_NODEID,
@@ -214,11 +215,10 @@ removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnost
         if(!node)
             continue;
         UA_NODESTORE_RELEASE(server, node);
-        nodesRemain = true;
         break;
     }
-    if(nodesRemain || (res != UA_STATUSCODE_GOOD &&
-                       res != UA_STATUSCODE_BADNODEIDUNKNOWN)) {
+    if(i <= retired.nodesSize || (res != UA_STATUSCODE_GOOD &&
+                                  res != UA_STATUSCODE_BADNODEIDUNKNOWN)) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                        "Retired subscription diagnostics %N; "
                        "node removal incomplete or unconfirmed (DeleteNode: %s)",
@@ -226,7 +226,15 @@ removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnost
     }
 
     UA_Array_delete(retired.nodes, retired.nodesSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
-    UA_NodeId_clear(&retired.root);
+    if(i == 0 && retryRoot)
+        *retryRoot = retired.root;
+    else
+        UA_NodeId_clear(&retired.root);
+}
+
+void
+removeSubscriptionObject(UA_Server *server, UA_SubscriptionDiagnostics *diagnostics) {
+    retireSubscriptionObject(server, diagnostics, NULL);
 }
 
 UA_StatusCode
@@ -304,8 +312,7 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
             goto cleanup;
     }
 
-    /* This is a server-owned reference, not a client AddReferences operation. */
-    res = addRef(server, subDiagArray, refId, pending.root, true);
+    res = addRefWithSession(server, session, &subDiagArray, &refId, &pending.root, true);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -314,7 +321,9 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
  cleanup:
     UA_BrowsePathResult_clear(&bpr);
     if(res != UA_STATUSCODE_GOOD) {
-        removeSubscriptionObject(server, &pending);
+        /* Keep only the root for a cleanup retry. Retired nodes must no
+         * longer resolve to a live Subscription. */
+        retireSubscriptionObject(server, &pending, &out->root);
         UA_LOG_WARNING_SESSION(server->config.logging, session,
                                "Creating the subscription diagnostics object failed "
                                "with StatusCode %s", UA_StatusCode_name(res));

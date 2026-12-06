@@ -2422,6 +2422,10 @@ createTestSession(const char *userId) {
     UA_Session *session = NULL;
     lockServer(server_ac);
     UA_StatusCode retval = UA_Session_create(server_ac, NULL, &request, &session);
+#ifdef UA_ENABLE_DIAGNOSTICS
+    if(retval == UA_STATUSCODE_GOOD)
+        createSessionObject(server_ac, session);
+#endif
     if(retval == UA_STATUSCODE_GOOD && userId) {
         UA_String_clear(&session->clientUserIdOfSession);
         session->clientUserIdOfSession = UA_STRING_ALLOC(userId);
