@@ -297,7 +297,9 @@ START_TEST(checkShutdownClosesZeroConnectionId) {
     ck_assert_uint_eq(bpm->serverConnectionsSize, 2);
 
     bpm->drv.state = UA_LIFECYCLESTATE_STARTED;
+    lockServer(server);
     bpm->drv.stop(&bpm->drv);
+    unlockServer(server);
 
     ck_assert_uint_eq(zcm.closeCalls, 2);
     ck_assert_uint_eq(bpm->serverConnectionsSize, 0);
