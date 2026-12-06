@@ -422,7 +422,7 @@ cleanup:
 
 static UA_StatusCode
 FileCertStore_setupStorePath(char *directory, char *rootDirectory,
-                             size_t rootDirectorySize, UA_String *out,
+                             size_t rootDirectorySize, UA_MODE mode, UA_String *out,
                              const UA_Logger *logger) {
     char path[UA_PATH_MAX] = {0};
     int pathLen = mp_snprintf(path, UA_PATH_MAX, "%.*s%s",
@@ -434,11 +434,21 @@ FileCertStore_setupStorePath(char *directory, char *rootDirectory,
     if(out->data == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    if(mkpath(path, 0777) != 0) {
+    if(mkpath(path, mode) != 0) {
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_APPLICATION,
                      "Could not create PKI directory %s (errno %i)", path, errno);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
+
+#ifndef UA_ARCHITECTURE_WIN32
+    /* mkpath respects the umask for ordinary store directories. Enforce the
+     * private-key directory mode also when the directory already existed. */
+    if(mode == 0700 && UA_chmod(path, mode) != 0) {
+        UA_LOG_ERROR(logger, UA_LOGCATEGORY_APPLICATION,
+                     "Could not restrict PKI directory %s (errno %i)", path, errno);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+#endif
     return UA_STATUSCODE_GOOD;
 }
 
@@ -487,25 +497,32 @@ FileCertStore_createPkiDirectory(UA_CertificateGroup *certGroup, const UA_String
 
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     retval |= FileCertStore_setupStorePath("/trusted/certs", rootDirectory,
-                                           rootDirectorySize, &context->trustedCertFolder,
+                                           rootDirectorySize, 0777,
+                                           &context->trustedCertFolder,
                                            certGroup->logging);
     retval |= FileCertStore_setupStorePath("/trusted/crl", rootDirectory,
-                                           rootDirectorySize, &context->trustedCrlFolder,
+                                           rootDirectorySize, 0777,
+                                           &context->trustedCrlFolder,
                                            certGroup->logging);
     retval |= FileCertStore_setupStorePath("/issuer/certs", rootDirectory,
-                                           rootDirectorySize, &context->issuerCertFolder,
+                                           rootDirectorySize, 0777,
+                                           &context->issuerCertFolder,
                                            certGroup->logging);
     retval |= FileCertStore_setupStorePath("/issuer/crl", rootDirectory,
-                                           rootDirectorySize, &context->issuerCrlFolder,
+                                           rootDirectorySize, 0777,
+                                           &context->issuerCrlFolder,
                                            certGroup->logging);
     retval |= FileCertStore_setupStorePath("/rejected/certs", rootDirectory,
-                                           rootDirectorySize, &context->rejectedCertFolder,
+                                           rootDirectorySize, 0777,
+                                           &context->rejectedCertFolder,
                                            certGroup->logging);
     retval |= FileCertStore_setupStorePath("/own/certs", rootDirectory,
-                                           rootDirectorySize, &context->ownCertFolder,
+                                           rootDirectorySize, 0777,
+                                           &context->ownCertFolder,
                                            certGroup->logging);
     retval |= FileCertStore_setupStorePath("/own/private", rootDirectory,
-                                           rootDirectorySize, &context->ownKeyFolder,
+                                           rootDirectorySize, 0700,
+                                           &context->ownKeyFolder,
                                            certGroup->logging);
 
     return retval;

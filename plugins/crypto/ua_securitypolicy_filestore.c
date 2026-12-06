@@ -173,7 +173,7 @@ writeCertificateAndPrivateKeyToFilestore(const UA_String storePath,
 
     /* Write new private key only if it is set */
     if(newPrivateKey.length > 0)
-        return writeByteStringToFile(newKeyFilename, &newPrivateKey);
+        return writeByteStringToFilePrivate(newKeyFilename, &newPrivateKey);
     else
         return UA_STATUSCODE_GOOD;
 }

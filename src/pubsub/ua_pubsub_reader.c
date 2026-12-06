@@ -260,6 +260,7 @@ clearSequences(UA_DataSetReader *reader) {
         UA_PublisherId_clear(&entry->publisherId);
         UA_free(entry);
     }
+    reader->sequencesSize = 0;
 }
 
 UA_Boolean
@@ -274,6 +275,7 @@ UA_DataSetReader_checkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
     UA_Boolean groupEnabled = nm->groupHeaderEnabled && nm->groupHeader.writerGroupIdEnabled;
     UA_UInt16 groupId = groupEnabled ? nm->groupHeader.writerGroupId : 0;
     UA_ReaderSequence **pos = &reader->sequences;
+    UA_ReaderSequence **oldest = NULL;
     *gap = true;
     while(*pos) {
         UA_ReaderSequence *entry = *pos;
@@ -285,8 +287,12 @@ UA_DataSetReader_checkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
             *pos = entry->next;
             UA_PublisherId_clear(&entry->publisherId);
             UA_free(entry);
+            reader->sequencesSize--;
             continue;
         }
+
+        if(!oldest || entry->lastReceived < (*oldest)->lastReceived)
+            oldest = pos;
 
         /* Find the history for this stream, including which header ids are
          * present. */
@@ -325,6 +331,24 @@ UA_DataSetReader_checkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
      * committing it. */
     if(!update)
         return true;
+
+    /* A receiver with wildcard identifiers can see attacker-controlled stream
+     * identities. Bound the retained histories even when the receive timeout is
+     * disabled. Evict the least-recently received stream before inserting. */
+    if(reader->sequencesSize >= UA_PUBSUB_SEQUENCE_HISTORY_SIZE) {
+        UA_assert(oldest && *oldest);
+        UA_ReaderSequence *entry = *oldest;
+        *oldest = entry->next;
+        UA_PublisherId_clear(&entry->publisherId);
+        UA_free(entry);
+        reader->sequencesSize--;
+
+        /* The insertion pointer may have pointed into the evicted entry. */
+        pos = &reader->sequences;
+        while(*pos)
+            pos = &(*pos)->next;
+    }
+
     UA_ReaderSequence *entry = (UA_ReaderSequence*)UA_calloc(1, sizeof(*entry));
     if(!entry)
         return false;
@@ -340,6 +364,7 @@ UA_DataSetReader_checkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
     entry->sequenceNumber = number;
     entry->lastReceived = now;
     *pos = entry;
+    reader->sequencesSize++;
     return true;
 }
 

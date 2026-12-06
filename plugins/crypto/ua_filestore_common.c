@@ -76,6 +76,49 @@ writeByteStringToFile(const char *const path, const UA_ByteString *data) {
     return retval;
 }
 
+UA_StatusCode
+writeByteStringToFilePrivate(const char *const path, const UA_ByteString *data) {
+    if(!path || !data)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+#ifdef UA_ARCHITECTURE_WIN32
+    /* Restrict the mode before writing any key bytes. Windows ACLs can further
+     * restrict access according to the containing directory. */
+    UA_FILE *fp = UA_fopen(path, "wb");
+    if(!fp)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(UA_chmod(path, _S_IREAD | _S_IWRITE) != 0) {
+        UA_fclose(fp);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+#else
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+# ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+# endif
+    int fd = open(path, flags, S_IRUSR | S_IWUSR);
+    if(fd < 0)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        close(fd);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    UA_FILE *fp = fdopen(fd, "wb");
+    if(!fp) {
+        close(fd);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+#endif
+
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    size_t len = UA_fwrite(data->data, sizeof(UA_Byte), data->length, fp);
+    if(len != data->length)
+        retval = UA_STATUSCODE_BADINTERNALERROR;
+    if(UA_fclose(fp) != 0)
+        retval = UA_STATUSCODE_BADINTERNALERROR;
+    return retval;
+}
+
 #endif /* defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32) || defined(__APPLE__) */
 
 #endif /* UA_ENABLE_ENCRYPTION */

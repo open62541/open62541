@@ -14,9 +14,12 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 
 #include <readline/readline.h>
 #include <readline/history.h>
+
+#include "ua_cli_util.h"
 
 static UA_Client *client = NULL;
 static UA_ClientConfig cc;
@@ -618,27 +621,10 @@ browseService(void) {
     UA_AttributeOperand_clear(&ao);
 }
 
-static char *nodeClassNames[] = {
-    "Unspecified  ",
-    "Object       ",
-    "Variable     ",
-    "Method       ",
-    "ObjectType   ",
-    "VariableType ",
-    "ReferenceType",
-    "DataType     ",
-    "View         "
-};
-
 static void
 exploreRecursive(char *pathString, size_t pos, const UA_NodeId current,
                  UA_NodeClass nc, size_t depth) {
-    size_t targetlevel = 0;
-    while(nc) {
-        ++targetlevel;
-        nc = (UA_NodeClass)((size_t)nc >> 1);
-    }
-    printf("%s %.*s\n", nodeClassNames[targetlevel], (int)pos, pathString);
+    printf("%s %.*s\n", uaCliNodeClassName(nc), (int)pos, pathString);
 
     if(depth == 0)
         return;

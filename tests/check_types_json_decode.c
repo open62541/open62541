@@ -11,6 +11,7 @@
 #include <open62541/types_generated.h>
 #include <open62541/util.h>
 #include <check.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -1309,6 +1310,16 @@ START_TEST(json_decode_null_arguments) {
     ck_assert(res != UA_STATUSCODE_GOOD);
 } END_TEST
 
+#if SIZE_MAX > UINT_MAX
+START_TEST(json_decode_rejects_length_above_uint_max) {
+    UA_Byte data = '0';
+    UA_ByteString src = {(size_t)UINT_MAX + 1, &data};
+    UA_Int32 value = 0;
+    UA_StatusCode res = UA_decodeJson(&src, &value, &UA_TYPES[UA_TYPES_INT32], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+} END_TEST
+#endif
+
 /* Int32 round-trip */
 START_TEST(json_decode_roundtrip_int32) {
     UA_Int32 val = -12345;
@@ -1517,6 +1528,9 @@ int main(void) {
 #endif
     tcase_add_test(tc_extra, json_decode_truncated_json);
     tcase_add_test(tc_extra, json_decode_null_arguments);
+#if SIZE_MAX > UINT_MAX
+    tcase_add_test(tc_extra, json_decode_rejects_length_above_uint_max);
+#endif
     tcase_add_test(tc_extra, json_decode_roundtrip_int32);
     tcase_add_test(tc_extra, json_decode_diagnosticinfo);
     tcase_add_test(tc_extra, json_decode_diagnosticinfo_null);
