@@ -12,11 +12,13 @@ server uses `getEditNode` as before. Custom nodestores can omit the callback
 from a designated initializer or leave it unset after zero-initialization.
 When filling uninitialized storage field by field, set it to `NULL` if unused.
 
-The optional `browseReferences` callback adds references to Browse and
-BrowseNext results after the references stored on the node. A nodestore can
-use it to expose references maintained separately by `editReference`. The
-server keeps the callback's opaque token in the session's continuation point.
-Leave `browseReferences` set to `NULL` to browse only the node's references.
+The optional `getAdditionalReferences` callback replaces `browseReferences`.
+Browse and BrowseNext call it after processing the references stored on the
+node. Custom nodestores return one array-backed `UA_NodeReferenceKind` per
+call and use a `UA_Guid` to resume within or between kinds. The server
+resolves local targets, filters by node class and builds the requested
+reference descriptions. For remote targets it can return the ExpandedNodeId,
+reference type and direction.
 
 ### Policy-provided certificate hash for session signatures
 

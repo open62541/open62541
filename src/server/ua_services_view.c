@@ -536,7 +536,7 @@ struct ContinuationPoint {
 
     /* Parameters of the Browse Request */
     UA_BrowseDescription browseDescription;
-    UA_UInt32 maxReferences;
+    size_t maxReferences;
     UA_ReferenceTypeSet relevantReferences;
 
     /* The last reference target that was transmitted to the client. The results
@@ -548,7 +548,7 @@ struct ContinuationPoint {
 
     /* The nodestore phase can start on the next page with an empty token. */
     UA_Boolean nodeReferencesDone;
-    UA_ByteString nodestoreContinuationPoint;
+    UA_Guid nodestoreContinuationPoint;
 };
 
 static void
@@ -556,7 +556,6 @@ ContinuationPoint_clear(ContinuationPoint *cp) {
     UA_ByteString_clear(&cp->identifier);
     UA_BrowseDescription_clear(&cp->browseDescription);
     UA_NodePointer_clear(&cp->lastTarget);
-    UA_ByteString_clear(&cp->nodestoreContinuationPoint);
 }
 
 void
@@ -585,11 +584,10 @@ struct BrowseContext {
     UA_Boolean done;
 };
 
-/* Target node on top of the stack */
+/* curr is NULL for an additional reference to a remote target. */
 static UA_StatusCode
 addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
                         const UA_Node *curr) {
-    UA_assert(curr);
     UA_BrowseDescription *bd = &bc->cp->browseDescription;
 
     /* Ensure capacity is left */
@@ -617,20 +615,20 @@ addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
         descr->isForward = !bc->rk->isInverse;
 
     /* Create fields that require access to the actual node */
-    if(bd->resultMask & UA_BROWSERESULTMASK_NODECLASS)
+    if(curr && (bd->resultMask & UA_BROWSERESULTMASK_NODECLASS))
         descr->nodeClass = curr->head.nodeClass;
 
-    if(bd->resultMask & UA_BROWSERESULTMASK_BROWSENAME)
+    if(curr && (bd->resultMask & UA_BROWSERESULTMASK_BROWSENAME))
         res |= UA_QualifiedName_copy(&curr->head.browseName,
                                      &descr->browseName);
 
-    if(bd->resultMask & UA_BROWSERESULTMASK_DISPLAYNAME) {
+    if(curr && (bd->resultMask & UA_BROWSERESULTMASK_DISPLAYNAME)) {
         UA_LocalizedText displayname =
             UA_Session_getNodeDisplayName(bc->session, &curr->head);
         res |= UA_LocalizedText_copy(&displayname, &descr->displayName);
     }
 
-    if(bd->resultMask & UA_BROWSERESULTMASK_TYPEDEFINITION) {
+    if(curr && (bd->resultMask & UA_BROWSERESULTMASK_TYPEDEFINITION)) {
         if(curr->head.nodeClass == UA_NODECLASS_OBJECT ||
            curr->head.nodeClass == UA_NODECLASS_VARIABLE) {
             const UA_Node *type =
@@ -654,18 +652,10 @@ addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
     return UA_STATUSCODE_GOOD;
 }
 
-static void *
-browseReferencTargetCallback(void *context, UA_ReferenceTarget *t) {
-    struct BrowseContext *bc = (struct BrowseContext*)context;
+static const UA_Node *
+getBrowseTarget(struct BrowseContext *bc, UA_NodePointer targetId) {
     const UA_BrowseDescription *bd = &bc->cp->browseDescription;
-    ContinuationPoint *cp = bc->cp;
-
-    /* Remote references are ignored */
-    if(!UA_NodePointer_isLocal(t->targetId))
-        return NULL;
-
-    /* Include references only for figuring out the TypeDefinition within
-     * addReferenceDescription. */
+    /* Only the TypeDefinition result field needs the target's references. */
     UA_BrowseDirection direction = UA_BROWSEDIRECTION_INVALID;
     UA_ReferenceTypeSet refs = UA_REFERENCETYPESET_NONE;
     if(bd->resultMask & UA_BROWSERESULTMASK_TYPEDEFINITION) {
@@ -673,43 +663,50 @@ browseReferencTargetCallback(void *context, UA_ReferenceTarget *t) {
         UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
         UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASSUBTYPE);
     }
-    
-    /* Get the node */
-    const UA_Node *target =
-        UA_NODESTORE_GETFROMREF_SELECTIVE(bc->server, t->targetId,
-                                          resultMask2AttributesMask(bd->resultMask),
-                                          refs, direction);
-    if(!target)
-        return NULL;
-    
-    /* The node class has to match */
-    if(!matchClassMask(target, bd->nodeClassMask)) {
-        UA_NODESTORE_RELEASE(bc->server, target);
-        return NULL;
+
+    UA_UInt32 attributeMask = resultMask2AttributesMask(bd->resultMask);
+    if(bd->nodeClassMask)
+        attributeMask |= UA_NODEATTRIBUTESMASK_NODECLASS;
+    return UA_NODESTORE_GETFROMREF_SELECTIVE(bc->server, targetId,
+                                             attributeMask, refs, direction);
+}
+
+static void *
+browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
+    struct BrowseContext *bc = (struct BrowseContext*)context;
+    ContinuationPoint *cp = bc->cp;
+    const UA_Node *target = NULL;
+    if(UA_NodePointer_isLocal(t->targetId)) {
+        target = getBrowseTarget(bc, t->targetId);
+        if(!target)
+            return NULL;
+        if(!matchClassMask(target, cp->browseDescription.nodeClassMask)) {
+            UA_NODESTORE_RELEASE(bc->server, target);
+            return NULL;
+        }
+    } else if(!cp->nodeReferencesDone) {
+        return NULL; /* Only the additional-reference hook supplies remote targets. */
     }
-    
-    /* Reached maxrefs. Return the "abort" signal. */
-    if(cp->maxReferences != 0 && bc->rr.size >= cp->maxReferences) {
+
+    /* A matching target beyond the page limit is left for BrowseNext. */
+    UA_Boolean full = (bc->rr.size >= cp->maxReferences);
+    if(!full)
+        bc->status = addReferenceDescription(bc, t->targetId, target);
+    if(target)
         UA_NODESTORE_RELEASE(bc->server, target);
+    if(full)
         return (void*)0x01;
-    }
-
-    /* Create the reference description */
-    bc->status = addReferenceDescription(bc, t->targetId, target);
-
-    /* Release the node */
-    UA_NODESTORE_RELEASE(bc->server, target);
-
-    /* Store as last target. The itarget-id is a shallow copy for now. */
-    cp->lastTarget = t->targetId;
-    cp->lastRefKindIndex = bc->rk->referenceTypeIndex;
-    cp->lastRefInverse = bc->rk->isInverse;
-
-    /* Abort if the status is not good. Also doesn't make a deep-copy of
-     * cp->lastTarget after returning from here. */
     if(bc->status != UA_STATUSCODE_GOOD) {
         UA_NodePointer_init(&cp->lastTarget);
         return (void*)0x01;
+    }
+
+    /* Native iteration resumes after this target. Additional references use
+     * the plugin's GUID. */
+    if(!cp->nodeReferencesDone) {
+        cp->lastTarget = t->targetId;
+        cp->lastRefKindIndex = bc->rk->referenceTypeIndex;
+        cp->lastRefInverse = bc->rk->isInverse;
     }
     return NULL;
 }
@@ -785,7 +782,7 @@ browseWithNode(struct BrowseContext *bc, const UA_NodeHead *head ) {
 
         /* Iterate over all reference targets */
         bc->rk = rk;
-        void *res = UA_NodeReferenceKind_iterate(rk, browseReferencTargetCallback, bc);
+        void *res = UA_NodeReferenceKind_iterate(rk, browseReferenceTargetCallback, bc);
 
         /* Undo the "skipping ahead" for the continuation point */
         if(bc->activeCP) {
@@ -882,53 +879,35 @@ static void
 browseNodestore(struct BrowseContext *bc) {
     ContinuationPoint *cp = bc->cp;
     RefResult *rr = &bc->rr;
-    UA_UInt32 slots = cp->maxReferences - (UA_UInt32)rr->size;
-    if(slots == 0)
-        return; /* Start the nodestore phase on the next page. */
-
+    const UA_BrowseDescription *bd = &cp->browseDescription;
     UA_Nodestore *ns = bc->server->config.nodestore;
-    UA_BrowseResult page;
-    UA_BrowseResult_init(&page);
-    ns->browseReferences(ns, &cp->browseDescription, &cp->relevantReferences,
-                         bc->session->localeIdsSize, bc->session->localeIds,
-                         &cp->nodestoreContinuationPoint, slots, &page);
-    bc->status = page.statusCode;
-    if(bc->status != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    if(page.referencesSize > slots) {
-        bc->status = UA_STATUSCODE_BADINTERNALERROR;
-        goto cleanup;
-    }
 
-    /* Move the descriptions. A page with only nodestore references can take
-     * over the entire array, including its variable-length fields. */
-    if(page.referencesSize > 0) {
-        size_t total = rr->size + page.referencesSize; /* bounded by maxReferences */
-        if(rr->size == 0) {
-            UA_free(rr->descr);
-            rr->descr = page.references;
-            rr->capacity = total;
-            page.references = NULL;
+    while(rr->size < cp->maxReferences) {
+        UA_ReferenceTarget targets[32] = {0};
+        size_t capacity = UA_MIN(sizeof(targets) / sizeof(targets[0]),
+                                 cp->maxReferences - rr->size);
+        UA_NodeReferenceKind kind;
+        memset(&kind, 0, sizeof(kind));
+        kind.targets.array = targets;
+        bc->status = ns->getAdditionalReferences(
+            ns, &bd->nodeId, &cp->relevantReferences, bd->browseDirection,
+            &cp->nodestoreContinuationPoint, capacity, &kind);
+        if(bc->status != UA_STATUSCODE_GOOD)
+            return; /* The plugin clears partial output on error. */
+
+        bc->done = UA_Guid_equal(&cp->nodestoreContinuationPoint, &UA_GUID_NULL);
+        if(kind.hasRefTree || kind.targets.array != targets ||
+           kind.targetsSize > capacity || (!kind.targetsSize && !bc->done)) {
+            bc->status = UA_STATUSCODE_BADINTERNALERROR;
         } else {
-            if(total > rr->capacity) {
-                bc->status = UA_Array_resize((void**)&rr->descr, &rr->capacity, total,
-                                             &UA_TYPES[UA_TYPES_REFERENCEDESCRIPTION]);
-                if(bc->status != UA_STATUSCODE_GOOD)
-                    goto cleanup;
-            }
-            memcpy(&rr->descr[rr->size], page.references,
-                   page.referencesSize * sizeof(UA_ReferenceDescription));
+            bc->rk = &kind;
+            UA_NodeReferenceKind_iterate(&kind, browseReferenceTargetCallback, bc);
         }
-        rr->size = total;
-        page.referencesSize = 0;
+        for(size_t i = 0; i < UA_MIN(kind.targetsSize, capacity); i++)
+            UA_NodePointer_clear(&targets[i].targetId);
+        if(bc->done || bc->status != UA_STATUSCODE_GOOD)
+            return;
     }
-
-    UA_ByteString_clear(&cp->nodestoreContinuationPoint);
-    cp->nodestoreContinuationPoint = page.continuationPoint;
-    UA_ByteString_init(&page.continuationPoint);
-    bc->done = (cp->nodestoreContinuationPoint.length == 0);
- cleanup:
-    UA_BrowseResult_clear(&page);
 }
 
 static void
@@ -956,7 +935,7 @@ browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *resul
     }
 
     if(bc->status == UA_STATUSCODE_GOOD && cp->nodeReferencesDone) {
-        if(bc->server->config.nodestore->browseReferences)
+        if(bc->server->config.nodestore->getAdditionalReferences)
             browseNodestore(bc);
         else
             bc->done = true;
@@ -973,7 +952,7 @@ browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *resul
 }
 
 typedef struct {
-    UA_UInt32 maxReferences;
+    size_t maxReferences;
     ContinuationPoint *lastPriorContinuationPoint;
 } BrowseOperationContext;
 
@@ -1016,7 +995,6 @@ Operation_BrowseWithContextAndNode(UA_Server *server, UA_Session *session,
     browsePage(&bc, node, result);
     if(bc.status != UA_STATUSCODE_GOOD || bc.done) {
         UA_NodePointer_clear(&cp.lastTarget);
-        UA_ByteString_clear(&cp.nodestoreContinuationPoint);
         return;
     }
 
@@ -1064,7 +1042,6 @@ Operation_BrowseWithContextAndNode(UA_Server *server, UA_Session *session,
     cp2->lastRefInverse = cp.lastRefInverse;
     cp2->nodeReferencesDone = cp.nodeReferencesDone;
     cp2->nodestoreContinuationPoint = cp.nodestoreContinuationPoint;
-    UA_ByteString_init(&cp.nodestoreContinuationPoint);
 
     /* Create a random bytestring via a Guid */
     ident = UA_Guid_new();
@@ -1092,7 +1069,6 @@ Operation_BrowseWithContextAndNode(UA_Server *server, UA_Session *session,
         UA_free(cp2);
     }
     UA_NodePointer_clear(&cp.lastTarget);
-    UA_ByteString_clear(&cp.nodestoreContinuationPoint);
     UA_BrowseResult_clear(result);
     result->statusCode = retval;
 }
@@ -1112,7 +1088,7 @@ browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
-    BrowseOperationContext context = {0, NULL};
+    BrowseOperationContext context = {SIZE_MAX, NULL};
     Operation_BrowseWithContext(server, session, &context, bd, &result);
     return result;
 }
@@ -1207,14 +1183,8 @@ Operation_BrowseNext(UA_Server *server, UA_Session *session,
         return;
     }
 
-    /* Remove the cp */
-    if(*releaseContinuationPoints) {
-        TAILQ_REMOVE(&session->continuationPoints, cp, pointers);
-        ContinuationPoint_clear(cp);
-        UA_free(cp);
-        --session->continuationPointsSize;
-        return;
-    }
+    if(*releaseContinuationPoints)
+        goto remove_cp;
 
     /* Prepare the context */
     struct BrowseContext bc;
