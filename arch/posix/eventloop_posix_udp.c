@@ -881,18 +881,25 @@ UDP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
-    /* Add listen sockets */
+    /* Add a listen socket for every returned address. Report success if at
+     * least one bound; otherwise report the first failure so the caller sees
+     * the real status code instead of a stale last-iteration value. */
     struct addrinfo *ai = res;
-    UA_StatusCode rv = UA_STATUSCODE_GOOD;
+    UA_Boolean anyListenSocket = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     while(ai) {
-        rv = UDP_registerListenSocket(pcm, port, ai, params, application,
-                                      context, connectionCallback, validate);
-        if(rv != UA_STATUSCODE_GOOD)
-            break;
+        UA_StatusCode rv = UDP_registerListenSocket(pcm, port, ai, params, application,
+                                                    context, connectionCallback, validate);
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListenSocket = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
         ai = ai->ai_next;
     }
     UA_freeaddrinfo(res);
-    return rv;
+    if(anyListenSocket)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
 }
 
 /* Close the connection via a delayed callback */
@@ -1201,7 +1208,13 @@ UDP_openReceiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *
                                          context, connectionCallback, validate);
     }
 
-    /* Iterate over the configured hostnames */
+    /* Iterate over the configured hostnames. Report success if a listen socket
+     * was established for at least one of them; otherwise report the first
+     * failure so the caller sees the real status code instead of a generic
+     * BadInternalError. A run where every hostname is skipped (e.g. all too
+     * long) is no longer reported as success with no listen socket open. */
+    UA_Boolean anyListener = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_String *hostStrings = (UA_String*)addrs->data;
     for(size_t i = 0; i < addrsSize; i++) {
         char hn[UA_MAXHOSTNAME_LENGTH];
@@ -1212,11 +1225,14 @@ UDP_openReceiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *
         UA_StatusCode rv =
             UDP_registerListenSockets(pcm, hn, *port, params, application,
                                       context, connectionCallback, validate);
-        if(rv != UA_STATUSCODE_GOOD)
-            return rv;
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListener = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
     }
-
-    return UA_STATUSCODE_GOOD;
+    if(anyListener)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
 }
 
 static UA_StatusCode
