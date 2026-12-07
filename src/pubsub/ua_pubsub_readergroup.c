@@ -378,9 +378,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                        UA_PubSubState_name(rg->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, rg->head.identifier, rg->head.state, ret);
+    UA_PubSubManager_notifyState(psm, &rg->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */
@@ -1040,6 +1038,10 @@ UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId groupIdentifier) 
     lockServer(server);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubManager *psm = getPSM(server);
+    if(psm && psm->notifyingState) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupIdentifier);
     if(rg)
         UA_ReaderGroup_remove(psm, rg);

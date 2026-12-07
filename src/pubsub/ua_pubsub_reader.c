@@ -528,10 +528,7 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                        UA_PubSubState_name(dsr->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, dsr->head.identifier,
-                                dsr->head.state, errorReason);
+    UA_PubSubManager_notifyState(psm, &dsr->head, errorReason);
                                 
     return res;
 }
@@ -697,6 +694,10 @@ UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId readerId) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
+    if(psm && psm->notifyingState) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, readerId);
     UA_StatusCode res = (dsr) ?
         UA_DataSetReader_remove(psm, dsr) : UA_STATUSCODE_BADNOTFOUND;

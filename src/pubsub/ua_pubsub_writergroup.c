@@ -529,9 +529,7 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
                        UA_PubSubState_name(wg->head.state));
 
     /* Inform the application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, wg->head.identifier, wg->head.state, ret);
+    UA_PubSubManager_notifyState(psm, &wg->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */
@@ -1339,6 +1337,10 @@ UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId writerGroup) {
     lockServer(server);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubManager *psm = getPSM(server);
+    if(psm && psm->notifyingState) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
     if(wg)
         UA_WriterGroup_remove(psm, wg);

@@ -148,9 +148,7 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
                        UA_PubSubState_name(dsw->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, dsw->head.identifier, dsw->head.state, res);
+    UA_PubSubManager_notifyState(psm, &dsw->head, res);
 
     return res;
 }
@@ -834,6 +832,10 @@ UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
+    if(psm && psm->notifyingState) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
     UA_StatusCode res = (dsw) ?
         UA_DataSetWriter_remove(psm, dsw) : UA_STATUSCODE_BADNOTFOUND;
