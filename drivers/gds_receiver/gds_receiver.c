@@ -695,6 +695,62 @@ UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx,
     return UA_STATUSCODE_GOOD;
 }
 
+/* The PrivateKey formats that UpdateCertificate can accept. A PFX
+ * (PKCS #12) container is not supported. */
+static const UA_String knownPrivateKeyFormats[UA_GDSRECEIVER_PRIVATEKEYFORMATS] = {
+    UA_STRING_STATIC("PEM"), UA_STRING_STATIC("PKCS8")
+};
+
+/* Read the private-key-formats parameter. Without it, all known formats are
+ * accepted. An empty array accepts none, so a PrivateKey cannot be pushed. */
+static UA_StatusCode
+readPrivateKeyFormats(UA_GDSReceiverContext *ctx) {
+    ctx->privateKeyFormats = (UA_Byte)((1u << UA_GDSRECEIVER_PRIVATEKEYFORMATS) - 1);
+    const UA_Variant *param =
+        UA_KeyValueMap_get(&ctx->drv.params,
+                           UA_QUALIFIEDNAME(0, "private-key-formats"));
+    if(!param)
+        return UA_STATUSCODE_GOOD;
+    if(param->type != &UA_TYPES[UA_TYPES_STRING] || UA_Variant_isScalar(param))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_Byte formats = 0;
+    const UA_String *names = (const UA_String*)param->data;
+    for(size_t i = 0; i < param->arrayLength; i++) {
+        size_t j = 0;
+        for(; j < UA_GDSRECEIVER_PRIVATEKEYFORMATS; j++) {
+            if(UA_String_equal(&names[i], &knownPrivateKeyFormats[j]))
+                break;
+        }
+        if(j == UA_GDSRECEIVER_PRIVATEKEYFORMATS)
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        formats |= (UA_Byte)(1u << j);
+    }
+    ctx->privateKeyFormats = formats;
+    return UA_STATUSCODE_GOOD;
+}
+
+size_t
+UA_GDSReceiver_getPrivateKeyFormats(const UA_GDSReceiverContext *ctx,
+                                    UA_String *formats) {
+    size_t formatsSize = 0;
+    for(size_t i = 0; i < UA_GDSRECEIVER_PRIVATEKEYFORMATS; i++) {
+        if(ctx->privateKeyFormats & (1u << i))
+            formats[formatsSize++] = knownPrivateKeyFormats[i];
+    }
+    return formatsSize;
+}
+
+static UA_Boolean
+privateKeyFormatSupported(const UA_GDSReceiverContext *ctx,
+                          const UA_String *format) {
+    for(size_t i = 0; i < UA_GDSRECEIVER_PRIVATEKEYFORMATS; i++) {
+        if((ctx->privateKeyFormats & (1u << i)) &&
+           UA_String_equal(format, &knownPrivateKeyFormats[i]))
+            return true;
+    }
+    return false;
+}
+
 UA_StatusCode
 UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
                                 const UA_NodeId *sessionId,
@@ -731,15 +787,11 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
        UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* The PrivateKey must be in a supported format */
+    /* The PrivateKey must be in a supported format. Without supported formats,
+     * a PrivateKey cannot be pushed (Part 12, 7.10.4). */
     const UA_Boolean hasPrivateKey = (privateKey && privateKey->length > 0);
-    if(hasPrivateKey) {
-        const UA_String pemFormat = UA_STRING("PEM");
-        const UA_String pkcs8Format = UA_STRING("PKCS8");
-        if(!UA_String_equal(&pemFormat, privateKeyFormat) &&
-           !UA_String_equal(&pkcs8Format, privateKeyFormat))
-            return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
+    if(hasPrivateKey && !privateKeyFormatSupported(ctx, privateKeyFormat))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     /* The transaction is discarded once the queued ApplyChanges has run.
      * Refuse new changes instead of silently dropping them. */
@@ -1742,7 +1794,15 @@ UA_GDSReceiver_start(UA_Driver *drv) {
 
     /* Initialize ns0 entries only once */
     if(!ctx->initialized) {
-        UA_StatusCode res = initNS0PushManagement(ctx);
+        UA_StatusCode res = readPrivateKeyFormats(ctx);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_ServerConfig *sc = UA_Server_getConfig(drv->server);
+            UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SERVER,
+                         "GDS Receiver: The private-key-formats parameter must "
+                         "be a String array of PEM and PKCS8");
+            return res;
+        }
+        res = initNS0PushManagement(ctx);
         if(res != UA_STATUSCODE_GOOD)
             return res;
         res = UA_GDSReceiver_startTrustLists(ctx);
