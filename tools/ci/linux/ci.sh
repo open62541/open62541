@@ -618,6 +618,7 @@ function unit_tests_alarms_memcheck {
     sudo -E bash -c "make test ARGS=\"${args}\""
 }
 
+# RBAC=ON also runs the RBAC tests and the GDS tests with role permissions
 function unit_tests_encryption {
     rm -rf build; mkdir -p build; cd build
     cmake -DCMAKE_BUILD_TYPE=Debug \
@@ -626,6 +627,7 @@ function unit_tests_encryption {
           -DUA_BUILD_UNIT_TESTS=ON \
           -DUA_ENABLE_COVERAGE=ON \
           -DUA_ENABLE_ENCRYPTION=$1 \
+          -DUA_ENABLE_RBAC=${RBAC:-OFF} \
           -DUA_FORCE_WERROR=ON \
           -DUA_NAMESPACE_ZERO=FULL \
           ..
