@@ -1038,9 +1038,9 @@ UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId groupIdentifier) 
     lockServer(server);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && psm->notifyingState) {
+    if(!psm || psm->notifyingState) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
     }
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupIdentifier);
     if(rg)

@@ -694,9 +694,9 @@ UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId readerId) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && psm->notifyingState) {
+    if(!psm || psm->notifyingState) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
     }
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, readerId);
     UA_StatusCode res = (dsr) ?

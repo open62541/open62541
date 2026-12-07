@@ -874,9 +874,9 @@ UA_Server_removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
         return UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && psm->notifyingState) {
+    if(!psm || psm->notifyingState) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
     }
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
     if(!c) {

@@ -1337,9 +1337,9 @@ UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId writerGroup) {
     lockServer(server);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && psm->notifyingState) {
+    if(!psm || psm->notifyingState) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
     }
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
     if(wg)

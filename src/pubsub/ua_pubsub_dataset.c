@@ -847,9 +847,9 @@ UA_Server_removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && psm->notifyingState) {
+    if(!psm || psm->notifyingState) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
     }
     UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, pdsId);
     UA_StatusCode res = (pds) ?
@@ -876,9 +876,9 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && psm->notifyingState) {
+    if(!psm || psm->notifyingState) {
         unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
     }
     UA_SubscribedDataSet *sds = UA_SubscribedDataSet_find(psm, sdsId);
     UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
