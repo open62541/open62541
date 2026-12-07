@@ -88,6 +88,9 @@ typedef struct {
 #define UA_GDSRECEIVER_TRUSTLISTS 2
 #define UA_GDSRECEIVER_METHODS 12
 
+/* PrivateKey formats that UpdateCertificate can accept: PEM and PKCS8 */
+#define UA_GDSRECEIVER_PRIVATEKEYFORMATS 2
+
 struct UA_GDSReceiverContext {
     UA_Driver drv;
     UA_Boolean initialized;
@@ -99,6 +102,9 @@ struct UA_GDSReceiverContext {
     LIST_HEAD(, ChannelMetadata) secureChannels;
     LIST_HEAD(, UA_GDSPendingCsr) pendingCsrs;
     size_t pendingDelayedCallbacks;
+    /* The PrivateKey formats that UpdateCertificate accepts. Bit i stands for
+     * the i-th known format. Set from the private-key-formats parameter. */
+    UA_Byte privateKeyFormats;
 };
 
 UA_StatusCode
@@ -141,6 +147,13 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx);
  * initNS0PushManagement wrote */
 UA_StatusCode
 clearNS0PushManagement(UA_GDSReceiverContext *ctx);
+
+/* Writes the PrivateKey formats that UpdateCertificate accepts to `formats`
+ * (UA_GDSRECEIVER_PRIVATEKEYFORMATS entries) and returns their number. The
+ * strings are static and must not be cleared. */
+size_t
+UA_GDSReceiver_getPrivateKeyFormats(const UA_GDSReceiverContext *ctx,
+                                    UA_String *formats);
 
 #ifdef UA_ENABLE_RBAC
 /* Restrict the GDS PushManagement methods to the SecurityAdmin role

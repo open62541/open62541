@@ -93,7 +93,8 @@ returnServerVariable(UA_GDSReceiverContext *ctx, UA_NodeId id, UA_Variant value)
 static UA_StatusCode
 setGroupVariables(UA_GDSReceiverContext *ctx, UA_Boolean install) {
     UA_Server *server = ctx->drv.server;
-    UA_String formats[] = {UA_STRING("PEM"), UA_STRING("PKCS8")};
+    UA_String formats[UA_GDSRECEIVER_PRIVATEKEYFORMATS];
+    size_t formatsSize = install ? UA_GDSReceiver_getPrivateKeyFormats(ctx, formats) : 0;
     UA_NodeId types[2];
     size_t typesSize = 0;
     /* Advertise only certificate types that can be updated. */
@@ -107,7 +108,7 @@ setGroupVariables(UA_GDSReceiverContext *ctx, UA_Boolean install) {
 
     /* Without a receiver the arrays are empty and both timestamps unknown. */
     UA_Variant values[2 + UA_GDSRECEIVER_TRUSTLISTS];
-    UA_Variant_setArray(&values[0], formats, install ? 2 : 0, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setArray(&values[0], formats, formatsSize, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setArray(&values[1], types, typesSize, &UA_TYPES[UA_TYPES_NODEID]);
     UA_UtcTime zero = 0;
     for(size_t i = 0; i < UA_GDSRECEIVER_TRUSTLISTS; i++)
