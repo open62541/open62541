@@ -377,9 +377,11 @@ UA_CreateCertificate(const UA_Logger *logger, const UA_String *subject,
     }
 
     /* See https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.3 for
-     * possible values. ECC certificates need keyAgreement for ECDH. */
+     * possible values. Part 6, 6.2.2 recommends only digitalSignature for ECC
+     * keys. The key agreement uses EphemeralKeys (Part 6, 6.8.1). Self-signed
+     * certificates also include keyCertSign. */
     const char *keyUsageStr = keyTypeEC
-        ? "digitalSignature,nonRepudiation,keyAgreement,keyCertSign"
+        ? "digitalSignature,keyCertSign"
         : "digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment,keyCertSign";
     errRet = add_x509V3ext(logger, x509, NID_key_usage, (char*)(uintptr_t)keyUsageStr);
     if(errRet != UA_STATUSCODE_GOOD) {
