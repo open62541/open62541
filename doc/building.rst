@@ -303,6 +303,11 @@ require an attached mDNS driver.
 **UA_ENABLE_DISCOVERY_SEMAPHORE**
    Enable Discovery Semaphore support
 
+**UA_ENABLE_IPV6**
+   Enable IPv6 in the POSIX networking (default ``ON``). When disabled, sockets
+   are only opened for IPv4. For example, a server then does not try to listen
+   on ``::`` on hosts where IPv6 is turned off.
+
 **UA_ENABLE_ENCRYPTION**
    Enable encryption support and specify the used encryption backend. The possible
    options are:

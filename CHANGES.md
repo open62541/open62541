@@ -3,6 +3,11 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Build option to disable IPv6
+
+The CMake option `UA_ENABLE_IPV6` (default `ON`) controls IPv6 in the POSIX
+networking. With `-DUA_ENABLE_IPV6=OFF` only IPv4 sockets are opened.
+
 ### Optional Nodestore callbacks for editing and browsing references
 
 `UA_Nodestore` has a new optional callback. `editReference` adds or removes

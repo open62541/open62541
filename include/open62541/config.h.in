@@ -77,6 +77,7 @@
 #cmakedefine UA_ENABLE_LWS
 #cmakedefine UA_ENABLE_HTTP_COMPRESSION
 #cmakedefine UA_ENABLE_EVENTLOOP_GLIB
+#cmakedefine UA_ENABLE_IPV6
 #cmakedefine UA_ENABLE_QUERY
 #cmakedefine UA_ENABLE_DISCOVERY_SEMAPHORE
 #cmakedefine UA_NAMESPACE_ZERO_MINIMAL
