@@ -286,7 +286,10 @@ typedef enum {
      * 0:request-id [UInt32]
      *    Identifier of the RequestId for the Request/Response pair.
      * 0:service-type [NodeId]
-     *    DataType identifier for the Request (server) or Response (client). */
+     *    DataType identifier for the Request (server) or Response (client). 
+     * 0:status-code [StatusCode]
+     *    ServiceResult of the Response header. Only set for client-side
+     *    notifications. */
     UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN,
     UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_ASYNC,
     UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_END,
