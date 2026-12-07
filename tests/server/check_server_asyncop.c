@@ -565,7 +565,7 @@ START_TEST(Async_abandonedResponseStillNotifiesServiceEnd) {
         client, UA_NODEID_STRING(1, "asyncVar"), clientReadCallback, NULL, NULL),
         UA_STATUSCODE_GOOD);
     for(size_t i = 0; i < 20 && abandonedServiceStage < 2; i++) {
-        UA_Server_run_iterate(server, false);
+        UA_Server_run_iterate(server, true);
         UA_Client_run_iterate(client, 0);
     }
     ck_assert_uint_eq(abandonedServiceStage, 2);
