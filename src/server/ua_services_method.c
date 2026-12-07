@@ -16,6 +16,7 @@
 
 #include "ua_services.h"
 #include "ua_server_internal.h"
+#include "ua_server_rbac.h"
 
 
 #define UA_MAX_METHOD_ARGUMENTS 64
@@ -228,8 +229,13 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
     if(!executable)
         return UA_STATUSCODE_BADNOTEXECUTABLE;
 
+    /* Call needs the permission on the Object and on the Method */
     if(session != &server->adminSession) {
-        executable = server->config.accessControl.
+        executable =
+            rbacAllowsNode(server, session, callContext, UA_PERMISSIONTYPE_CALL) &&
+            rbacAllowsNode(server, session, (const UA_Node*)resolvedMethod,
+                           UA_PERMISSIONTYPE_CALL) &&
+            server->config.accessControl.
             getUserExecutableOnObject(server, &server->config.accessControl,
                                       &session->sessionId, session->context,
                                       &resolvedMethod->head.nodeId,
