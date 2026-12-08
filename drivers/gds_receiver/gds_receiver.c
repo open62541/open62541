@@ -15,7 +15,6 @@
 #include <open62541/driver/file_transfer.h>
 
 #define UA_SHA1_LENGTH 20
-#define GDS_RECEIVER_MAX_ENDPOINTS 32
 #define STATIC_NS0ID(ID) {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_##ID}}
 
 typedef enum UA_GDSTransactionChanges {
@@ -503,6 +502,25 @@ verifyIssuedCertificate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
     return res;
 }
 
+/* The certificate must decode and its key must fit the certificate type (Part
+ * 12, 7.8.4). Otherwise every handshake of the SecurityPolicies with that type
+ * fails after the update. If the crypto backend cannot check the type, the
+ * certificate is only decoded. */
+static UA_StatusCode
+checkCertificateType(const UA_NodeId *certificateTypeId,
+                     UA_ByteString *certificate) {
+    UA_StatusCode res =
+        UA_CertificateUtils_checkCertificateType(certificate, certificateTypeId);
+    if(res == UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD;
+    if(res != UA_STATUSCODE_BADNOTSUPPORTED)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    size_t keySize = 0;
+    if(UA_CertificateUtils_getKeySize(certificate, &keySize) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_GDSPendingCsr *
 findPendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId) {
     UA_GDSPendingCsr *pc;
@@ -566,7 +584,7 @@ setPendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId,
 static UA_StatusCode
 checkKeylessCertificate(UA_GDSReceiverContext *ctx, UA_ServerConfig *sc,
                         const UA_NodeId *certificateTypeId,
-                        const UA_ByteString *certificate) {
+                        const UA_ByteString *certificate, const char *method) {
     UA_GDSPendingCsr *pc = findPendingCsr(ctx, certificateTypeId);
     if(pc && UA_CertificateUtils_comparePublicKeys(certificate, &pc->csr) ==
        UA_STATUSCODE_GOOD)
@@ -581,8 +599,8 @@ checkKeylessCertificate(UA_GDSReceiverContext *ctx, UA_ServerConfig *sc,
             return UA_STATUSCODE_GOOD;
     }
     UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SERVER,
-                 "UpdateCertificate: The certificate matches neither the private "
-                 "key of the Server nor the key of the last CSR");
+                 "%s: The certificate matches neither the private key of the "
+                 "Server nor the key of the last CSR", method);
     return UA_STATUSCODE_BADCERTIFICATEINVALID;
 }
 
@@ -606,7 +624,8 @@ checkCertificateKey(UA_GDSReceiverContext *ctx, UA_ServerConfig *sc,
                     const UA_ByteString *certificate,
                     const UA_ByteString *privateKey) {
     if(!privateKey)
-        return checkKeylessCertificate(ctx, sc, certificateTypeId, certificate);
+        return checkKeylessCertificate(ctx, sc, certificateTypeId, certificate,
+                                       "UpdateCertificate");
     if(UA_CertificateUtils_checkPrivateKey(privateKey) != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SERVER,
                      "UpdateCertificate: The PrivateKey is invalid or encrypted");
@@ -724,12 +743,12 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
     if(leafCertificate.length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* A certificate that does not parse is invalid. Reject it before the state
-     * of the transaction is checked. */
-    size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
-       UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A certificate that does not parse or whose key does not fit the
+     * certificate type is invalid. Reject it before the state of the
+     * transaction is checked. */
+    UA_StatusCode retval = checkCertificateType(certificateTypeId, &leafCertificate);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* The PrivateKey must be in a supported format */
     const UA_Boolean hasPrivateKey = (privateKey && privateKey->length > 0);
@@ -762,8 +781,8 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
                            certificateGroupId))
             certGroup = &transaction->certGroups[i];
     }
-    UA_StatusCode retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                   "UpdateCertificate");
+    retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
+                                     "UpdateCertificate");
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     retval = checkCertificateKey(ctx, sc, certificateTypeId, &leafCertificate,
@@ -1125,145 +1144,190 @@ getSecPolicyByUri(UA_ServerConfig *sc, const UA_String *securityPolicyUri) {
     return NULL;
 }
 
-/* The receiver updates the RSA application certificates of the
- * DefaultApplicationGroup. A certificate type is supported only if an endpoint
- * uses a SecurityPolicy with that type, so that an update takes effect. The
- * supported types are the CertificateTypes of the group (Part 12 §7.10.5). */
+/* A cert type is only supported if there exists an endpoint of that type. */
 UA_Boolean
 UA_GDSReceiver_certificateTypeSupported(UA_ServerConfig *sc,
                                         const UA_NodeId *certificateTypeId) {
     static UA_NodeId defaultApplicationGroup =
         STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    static UA_NodeId certTypRsaMin = STATIC_NS0ID(RSAMINAPPLICATIONCERTIFICATETYPE);
-    static UA_NodeId certTypRsaSha256 = STATIC_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_equal(certificateTypeId, &certTypRsaSha256) &&
-       !UA_NodeId_equal(certificateTypeId, &certTypRsaMin))
+    if(UA_NodeId_isNull(certificateTypeId))
         return false;
 
     for(size_t i = 0; i < sc->endpointsSize; i++) {
         UA_SecurityPolicy *sp =
             getSecPolicyByUri(sc, &sc->endpoints[i].securityPolicyUri);
-        if(sp && UA_NodeId_equal(&sp->certificateTypeId, certificateTypeId) &&
+        if(sp && sp->policyType != UA_SECURITYPOLICYTYPE_NONE &&
+           UA_NodeId_equal(&sp->certificateTypeId, certificateTypeId) &&
            UA_NodeId_equal(&sp->certificateGroupId, &defaultApplicationGroup))
             return true;
     }
     return false;
 }
 
-/* Update every SecurityPolicy and endpoint that uses the certificate type.
- * First resolve all endpoint policies and allocate the replacement endpoint
- * certificates. This ensures configuration and allocation errors are reported
- * before any live policy is changed. A SecurityPolicy referenced by multiple
- * endpoints is updated only once. After all policy updates succeed, commit the
- * preallocated endpoint certificates without further fallible operations.
- *
- * SecurityPolicy implementations update their private state directly and do
- * not expose the previous private key for rollback. An unexpected failure from
- * a policy after an earlier policy succeeded is therefore logged explicitly. */
-static UA_StatusCode
-applyCertificateToPolicies(UA_ServerConfig *sc,
-                           const UA_NodeId *certificateTypeId,
-                           const UA_ByteString certificate,
-                           const UA_ByteString privateKey) {
-    if(sc->endpointsSize > GDS_RECEIVER_MAX_ENDPOINTS) {
-        UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SECURITYPOLICY,
-                     "Cannot update the certificate for more than %u endpoints",
-                     (unsigned)GDS_RECEIVER_MAX_ENDPOINTS);
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
+/* The SecurityPolicies and endpoints that a certificate update changes */
+typedef struct {
+    size_t policiesSize;
+    UA_SecurityPolicy **policies;
+    size_t endpointsSize;
+    UA_ByteString *endpointCertificates; /* Empty for unchanged endpoints */
+} CertificateUpdate;
 
-    UA_SecurityPolicy *policies[GDS_RECEIVER_MAX_ENDPOINTS];
-    size_t policiesSize = 0;
-    UA_ByteString endpointCertificates[GDS_RECEIVER_MAX_ENDPOINTS] = {0};
-    UA_Boolean updateEndpoint[GDS_RECEIVER_MAX_ENDPOINTS] = {0};
+static void
+CertificateUpdate_clear(CertificateUpdate *update) {
+    if(update->endpointCertificates) {
+        for(size_t i = 0; i < update->endpointsSize; i++)
+            UA_ByteString_clear(&update->endpointCertificates[i]);
+    }
+    UA_free(update->endpointCertificates);
+    UA_free(update->policies);
+    memset(update, 0, sizeof(CertificateUpdate));
+}
+
+/* Is the SecurityPolicy changed by one of the updates? */
+static UA_Boolean
+policyInUpdates(const CertificateUpdate *updates, size_t updatesSize,
+                const UA_SecurityPolicy *sp) {
+    for(size_t i = 0; i < updatesSize; i++) {
+        for(size_t j = 0; j < updates[i].policiesSize; j++) {
+            if(updates[i].policies[j] == sp)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Resolve every SecurityPolicy and endpoint that uses the certificate type and
+ * allocate the replacement endpoint certificates. Nothing is changed, so
+ * configuration and allocation errors are reported before any live policy is
+ * changed. A SecurityPolicy referenced by multiple endpoints is updated only
+ * once. A SecurityPolicy#None that an earlier update of the same ApplyChanges
+ * changes is left to that update. The update is cleared by the caller, also
+ * after an error. */
+static UA_StatusCode
+prepareCertificateUpdate(UA_ServerConfig *sc,
+                         const UA_NodeId *certificateTypeId,
+                         const UA_ByteString *certificate,
+                         const CertificateUpdate *earlier, size_t earlierSize,
+                         CertificateUpdate *update) {
+    memset(update, 0, sizeof(CertificateUpdate));
+
+    /* No endpoint uses the certificate type */
+    if(sc->endpointsSize == 0)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    update->policies = (UA_SecurityPolicy**)
+        UA_calloc(sc->endpointsSize, sizeof(UA_SecurityPolicy*));
+    update->endpointCertificates = (UA_ByteString*)
+        UA_calloc(sc->endpointsSize, sizeof(UA_ByteString));
+    if(!update->policies || !update->endpointCertificates)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    update->endpointsSize = sc->endpointsSize;
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < sc->endpointsSize; i++) {
         UA_EndpointDescription *ed = &sc->endpoints[i];
         UA_SecurityPolicy *sp = getSecPolicyByUri(sc, &ed->securityPolicyUri);
-        if(!sp) {
-            res = UA_STATUSCODE_BADINTERNALERROR;
-            goto cleanup;
-        }
+        if(!sp)
+            return UA_STATUSCODE_BADINTERNALERROR;
         if(!UA_NodeId_equal(&sp->certificateTypeId, certificateTypeId))
             continue;
 
-        res = UA_ByteString_copy(&certificate, &endpointCertificates[i]);
+        res = UA_ByteString_copy(certificate, &update->endpointCertificates[i]);
         if(res != UA_STATUSCODE_GOOD)
-            goto cleanup;
-        updateEndpoint[i] = true;
+            return res;
 
         size_t j = 0;
-        for(; j < policiesSize; j++) {
-            if(policies[j] == sp)
+        for(; j < update->policiesSize; j++) {
+            if(update->policies[j] == sp)
                 break;
         }
-        if(j == policiesSize)
-            policies[policiesSize++] = sp;
+        if(j == update->policiesSize)
+            update->policies[update->policiesSize++] = sp;
     }
 
     /* No endpoint uses the certificate type. The update would have no
      * effect. */
-    if(policiesSize == 0)
+    if(update->policiesSize == 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     /* A SecurityPolicy#None endpoint presents the certificate of the None
      * SecurityPolicy, which is usually the replaced certificate. Update it as
      * well, so that all endpoints present the same certificate. */
     for(size_t i = 0; i < sc->endpointsSize; i++) {
-        if(updateEndpoint[i])
+        if(update->endpointCertificates[i].length > 0)
             continue;
         UA_SecurityPolicy *sp =
             getSecPolicyByUri(sc, &sc->endpoints[i].securityPolicyUri);
         if(!sp || sp->policyType != UA_SECURITYPOLICYTYPE_NONE ||
-           sp->localCertificate.length == 0)
+           sp->localCertificate.length == 0 ||
+           policyInUpdates(earlier, earlierSize, sp))
             continue;
 
         UA_Boolean replaced = false;
         size_t j = 0;
-        for(; j < policiesSize; j++) {
-            if(policies[j] == sp)
+        for(; j < update->policiesSize; j++) {
+            if(update->policies[j] == sp)
                 break;
             if(UA_ByteString_equal(&sp->localCertificate,
-                                   &policies[j]->localCertificate))
+                                   &update->policies[j]->localCertificate))
                 replaced = true;
         }
-        if(j == policiesSize && !replaced)
+        if(j == update->policiesSize && !replaced)
             continue;
 
-        res = UA_ByteString_copy(&certificate, &endpointCertificates[i]);
+        res = UA_ByteString_copy(certificate, &update->endpointCertificates[i]);
         if(res != UA_STATUSCODE_GOOD)
-            goto cleanup;
-        updateEndpoint[i] = true;
-        if(j == policiesSize)
-            policies[policiesSize++] = sp;
+            return res;
+        if(j == update->policiesSize)
+            update->policies[update->policiesSize++] = sp;
     }
+    return UA_STATUSCODE_GOOD;
+}
 
-    /* Endpoint resolution and allocations cannot fail from here onwards. */
-    for(size_t i = 0; i < policiesSize; i++) {
-        res = policies[i]->updateCertificate(policies[i], certificate,
-                                              privateKey);
+/* Update the SecurityPolicies and commit the prepared endpoint certificates.
+ * SecurityPolicy implementations update their private state directly and do
+ * not expose the previous private key for rollback. An unexpected failure from
+ * a policy after an earlier policy succeeded is therefore logged explicitly. */
+static UA_StatusCode
+commitCertificateUpdate(UA_ServerConfig *sc, CertificateUpdate *update,
+                        const UA_ByteString certificate,
+                        const UA_ByteString privateKey) {
+    for(size_t i = 0; i < update->policiesSize; i++) {
+        UA_StatusCode res =
+            update->policies[i]->updateCertificate(update->policies[i],
+                                                   certificate, privateKey);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SECURITYPOLICY,
                          "Updating the certificate failed after %u of %u "
                          "SecurityPolicies were updated",
-                         (unsigned)i, (unsigned)policiesSize);
-            goto cleanup;
+                         (unsigned)i, (unsigned)update->policiesSize);
+            return res;
         }
     }
 
-    /* Commit the preallocated endpoint certificates without further errors. */
-    for(size_t i = 0; i < sc->endpointsSize; i++) {
-        if(!updateEndpoint[i])
+    /* Commit the preallocated endpoint certificates without further errors */
+    for(size_t i = 0; i < update->endpointsSize; i++) {
+        if(update->endpointCertificates[i].length == 0)
             continue;
         UA_ByteString_clear(&sc->endpoints[i].serverCertificate);
-        sc->endpoints[i].serverCertificate = endpointCertificates[i];
-        endpointCertificates[i] = UA_BYTESTRING_NULL;
+        sc->endpoints[i].serverCertificate = update->endpointCertificates[i];
+        UA_ByteString_init(&update->endpointCertificates[i]);
     }
+    return UA_STATUSCODE_GOOD;
+}
 
-cleanup:
-    for(size_t i = 0; i < sc->endpointsSize; i++)
-        UA_ByteString_clear(&endpointCertificates[i]);
+/* Update every SecurityPolicy and endpoint that uses the certificate type */
+static UA_StatusCode
+applyCertificateToPolicies(UA_ServerConfig *sc,
+                           const UA_NodeId *certificateTypeId,
+                           const UA_ByteString certificate,
+                           const UA_ByteString privateKey) {
+    CertificateUpdate update;
+    UA_StatusCode res = prepareCertificateUpdate(sc, certificateTypeId,
+                                                 &certificate, NULL, 0, &update);
+    if(res == UA_STATUSCODE_GOOD)
+        res = commitCertificateUpdate(sc, &update, certificate, privateKey);
+    CertificateUpdate_clear(&update);
     return res;
 }
 
@@ -1313,9 +1377,9 @@ updateCertificateLocked(UA_GDSReceiver *receiver,
     if(!UA_NodeId_equal(&certGroupId, &defaultApplicationGroup))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    static UA_NodeId certTypRsaSha256 =
-        STATIC_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
-    if(!UA_NodeId_equal(&certificateTypeId, &certTypRsaSha256))
+    UA_Server *server = receiver->drv.server;
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    if(!UA_GDSReceiver_certificateTypeSupported(sc, &certificateTypeId))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     /* The Server uses the leaf only. Issuers appended to the certificate are
@@ -1324,19 +1388,17 @@ updateCertificateLocked(UA_GDSReceiver *receiver,
     if(leafCertificate.length == 0)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* A certificate that does not parse is invalid */
-    size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
-       UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A certificate that does not parse or whose key does not fit the
+     * certificate type is invalid */
+    UA_StatusCode res = checkCertificateType(&certificateTypeId, &leafCertificate);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    UA_Server *server = receiver->drv.server;
-    UA_ServerConfig *sc = UA_Server_getConfig(server);
     UA_CertificateGroup *certGroup = getCertGroup(server, &certGroupId);
     if(!certGroup)
         return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                "UpdateCertificate");
+    res = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
+                                  "UpdateCertificate");
     if(res != UA_STATUSCODE_GOOD)
         return res;
     res = checkCertificateKey(ctx, sc, &certificateTypeId, &leafCertificate,
@@ -1544,6 +1606,39 @@ UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
     UA_CertificateGroup **groups = NULL;
     UA_TrustListDataType *newTrustLists = NULL;
     UA_TrustListDataType *oldTrustLists = NULL;
+    size_t updatesSize = transaction->certificateInfosSize;
+    CertificateUpdate *updates = NULL;
+
+    /* Check and prepare all certificate updates before anything is changed.
+     * The SecurityPolicies cannot roll back a certificate update. A failing
+     * certificate type would otherwise leave the types before it applied. */
+    if(updatesSize > 0) {
+        updates = (CertificateUpdate*)
+            UA_calloc(updatesSize, sizeof(CertificateUpdate));
+        if(!updates) {
+            retval = UA_STATUSCODE_BADOUTOFMEMORY;
+            goto cleanup;
+        }
+    }
+    for(size_t i = 0; i < updatesSize; i++) {
+        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
+        /* A certificate without a PrivateKey was checked against the keys of
+         * the Server when it was staged. A later CreateSigningRequest can
+         * discard the key of the CSR it belongs to. */
+        if(certInfo->privateKey.length == 0) {
+            retval = checkKeylessCertificate(ctx, sc, &certInfo->certificateType,
+                                             &certInfo->certificate,
+                                             "ApplyChanges");
+            if(retval != UA_STATUSCODE_GOOD)
+                goto cleanup;
+        }
+        retval = prepareCertificateUpdate(sc, &certInfo->certificateType,
+                                          &certInfo->certificate, updates, i,
+                                          &updates[i]);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
+
     if(groupsSize > 0) {
         groups = (UA_CertificateGroup**)UA_calloc(groupsSize, sizeof(void*));
         newTrustLists = (UA_TrustListDataType*)
@@ -1585,18 +1680,21 @@ UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
             goto rollback;
     }
 
-    /* Apply Server certificate changes */
-    for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-        UA_GDSCertificateInfo certInfo = transaction->certificateInfos[i];
-        UA_NodeId certTypeId = certInfo.certificateType;
-        UA_ByteString certificate = certInfo.certificate;
-        UA_ByteString privateKey = certInfo.privateKey;
-
-        retval = applyCertificateToPolicies(sc, &certTypeId, certificate,
-                                            privateKey);
-        if(retval != UA_STATUSCODE_GOOD)
+    /* Apply the prepared Server certificate changes */
+    for(size_t i = 0; i < updatesSize; i++) {
+        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
+        retval = commitCertificateUpdate(sc, &updates[i], certInfo->certificate,
+                                         certInfo->privateKey);
+        if(retval != UA_STATUSCODE_GOOD) {
+            if(i > 0)
+                UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SERVER,
+                             "ApplyChanges: %u of %u certificates were updated "
+                             "and cannot be rolled back", (unsigned)i,
+                             (unsigned)updatesSize);
             goto rollback;
-        consumePendingCsr(ctx, &certTypeId, &certificate, &privateKey);
+        }
+        consumePendingCsr(ctx, &certInfo->certificateType, &certInfo->certificate,
+                          &certInfo->privateKey);
     }
 
     if(groupsSize > 0 && transaction->certificateInfosSize > 0)
@@ -1634,6 +1732,9 @@ UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
     UA_free(groups);
     UA_free(newTrustLists);
     UA_free(oldTrustLists);
+    for(size_t i = 0; i < updatesSize; i++)
+        CertificateUpdate_clear(&updates[i]);
+    UA_free(updates);
     return UA_STATUSCODE_GOOD;
 
 rollback:
@@ -1658,6 +1759,11 @@ cleanup:
     UA_free(groups);
     UA_free(newTrustLists);
     UA_free(oldTrustLists);
+    if(updates) {
+        for(size_t i = 0; i < updatesSize; i++)
+            CertificateUpdate_clear(&updates[i]);
+        UA_free(updates);
+    }
     UA_GDSTransaction_clear(transaction);
     UA_free(changes);
     return retval;

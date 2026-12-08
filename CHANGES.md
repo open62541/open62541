@@ -3,6 +3,26 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### ECC certificate types in the GDS Receiver
+
+The GDS Receiver updates the application certificates of every certificate
+type that an endpoint of the DefaultApplicationGroup uses, including the ECC
+types (`EccNistP256`, `EccNistP384`, `EccBrainpoolP256r1`,
+`EccBrainpoolP384r1`, `EccCurve25519` and `EccCurve448`). The CertificateTypes
+Property of the DefaultApplicationGroup lists these types.
+`UA_GDSReceiver_updateCertificate` and `UA_GDSReceiver_createSigningRequest`
+accept every listed type and return `Bad_InvalidArgument` for other types.
+Before, they accepted only the RSA types, and `UA_GDSReceiver_updateCertificate`
+only `RsaSha256`. A certificate whose key does not fit the certificate type is
+rejected with `Bad_CertificateInvalid`.
+
+The new `UA_CertificateUtils_checkCertificateType` checks that the public key
+of a certificate fits an ApplicationCertificateType.
+
+For ECC keys, `UA_CreateCertificate` sets only the key usage `digitalSignature`
+and `keyCertSign`, and the CSRs of the SecurityPolicies request only
+`digitalSignature`. `nonRepudiation` and `keyAgreement` are no longer set.
+
 ### Optional Nodestore callbacks for editing and browsing references
 
 `UA_Nodestore` has a new optional callback. `editReference` adds or removes
