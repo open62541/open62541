@@ -736,8 +736,10 @@ UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
     UA_StatusCode res = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    if(!info.hasTrustList || !info.writable)
+    if(!info.hasTrustList)
         return UA_STATUSCODE_BADNOTSUPPORTED;
+    if(!info.writable)
+        return UA_STATUSCODE_BADNOTWRITABLE;
     UA_Server *server = ctx->drv.server;
     UA_ServerConfig *sc = UA_Server_getConfig(server);
 
@@ -1005,8 +1007,10 @@ UA_GDSReceiver_removeCertificate(UA_GDSReceiverContext *ctx,
     UA_StatusCode retval = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
-    if(!info.hasTrustList || !info.writable)
+    if(!info.hasTrustList)
         return UA_STATUSCODE_BADNOTSUPPORTED;
+    if(!info.writable)
+        return UA_STATUSCODE_BADNOTWRITABLE;
     UA_Server *server = ctx->drv.server;
     UA_ServerConfig *sc = UA_Server_getConfig(server);
 

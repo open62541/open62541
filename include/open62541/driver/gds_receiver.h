@@ -338,8 +338,9 @@ typedef struct UA_ManagedApplication {
      * no changes. If the callback fails, the receiver returns its error to the
      * Client. The transaction ends in both cases. AddCertificate and
      * RemoveCertificate call it right away with the changed TrustList. If
-     * NULL, the TrustLists are read-only, and AddCertificate,
-     * RemoveCertificate and UpdateCertificate return Bad_NotSupported.
+     * NULL, the TrustLists are read-only. Then AddCertificate and
+     * RemoveCertificate return Bad_NotWritable (Part 12, 7.8.2.6 and
+     * 7.8.2.7), and UpdateCertificate returns Bad_NotSupported.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.

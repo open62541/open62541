@@ -2586,6 +2586,8 @@ START_TEST(gds_callback_argument_counts) {
     UA_Variant output[2];
     memset(input, 0, sizeof(input));
     memset(output, 0, sizeof(output));
+    /* The admin Session passes the SecurityMode check of the callbacks */
+    const UA_NodeId *sessionId = &server->adminSession.sessionId;
     for(size_t i = 0; i < sizeof(contracts) / sizeof(contracts[0]); i++) {
         UA_NodeId methodId = UA_NODEID_NUMERIC(0, contracts[i].methodId);
         UA_NodeId objectId = UA_NODEID_NUMERIC(0, contracts[i].objectId);
@@ -2601,11 +2603,11 @@ START_TEST(gds_callback_argument_counts) {
         size_t outputCounts[2] = {contracts[i].outputSize + 1,
                                  contracts[i].outputSize ? contracts[i].outputSize - 1 : 1};
         for(size_t j = 0; j < 2; j++) {
-            retval = callback(server, &UA_NODEID_NULL, NULL, &methodId, NULL,
+            retval = callback(server, sessionId, NULL, &methodId, NULL,
                               &objectId, NULL, inputCounts[j], input,
                               contracts[i].outputSize, output);
             ck_assert_uint_eq(retval, UA_STATUSCODE_BADTYPEMISMATCH);
-            retval = callback(server, &UA_NODEID_NULL, NULL, &methodId, NULL,
+            retval = callback(server, sessionId, NULL, &methodId, NULL,
                               &objectId, NULL, contracts[i].inputSize, input,
                               outputCounts[j], output);
             UA_StatusCode expectedOutputStatus =

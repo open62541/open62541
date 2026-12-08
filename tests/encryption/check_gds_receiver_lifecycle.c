@@ -1322,9 +1322,12 @@ initCsrArguments(CsrArguments *args) {
     args->certificateTypeId = rsaSha256CertificateType;
 }
 
+/* CreateSigningRequest from the Session. Without a Session, the call comes
+ * from the administrator Session. */
 static UA_StatusCode
-callCreateSigningRequest(const UA_NodeId objectId, const UA_NodeId methodId,
-                         CsrArguments *args, UA_ByteString *csr) {
+callCreateSigningRequestFrom(UA_Session *session, const UA_NodeId objectId,
+                             const UA_NodeId methodId, CsrArguments *args,
+                             UA_ByteString *csr) {
     UA_Variant input[5];
     UA_Variant_setScalar(&input[0], &args->certificateGroupId,
                          &UA_TYPES[UA_TYPES_NODEID]);
@@ -1344,7 +1347,15 @@ callCreateSigningRequest(const UA_NodeId objectId, const UA_NodeId methodId,
     request.inputArgumentsSize = 5;
     request.inputArguments = input;
 
-    UA_CallMethodResult result = UA_Server_call(server, &request);
+    UA_CallMethodResult result;
+    if(session) {
+        UA_CallMethodResult_init(&result);
+        lockServer(server);
+        Operation_CallMethod(server, session, &request, &result);
+        unlockServer(server);
+    } else {
+        result = UA_Server_call(server, &request);
+    }
     UA_StatusCode res = result.statusCode;
     if(res == UA_STATUSCODE_GOOD) {
         ck_assert_uint_eq(result.outputArgumentsSize, 1);
@@ -1356,6 +1367,12 @@ callCreateSigningRequest(const UA_NodeId objectId, const UA_NodeId methodId,
     }
     UA_CallMethodResult_clear(&result);
     return res;
+}
+
+static UA_StatusCode
+callCreateSigningRequest(const UA_NodeId objectId, const UA_NodeId methodId,
+                         CsrArguments *args, UA_ByteString *csr) {
+    return callCreateSigningRequestFrom(NULL, objectId, methodId, args, csr);
 }
 
 static void
@@ -2573,7 +2590,8 @@ START_TEST(managedApplicationRemoveCertificate) {
     clearApplyCallback();
 } END_TEST
 
-/* Without the applyChanges callback, the TrustLists cannot be changed */
+/* Without the applyChanges callback, the TrustLists are read-only (Part 12,
+ * 7.8.2.6 and 7.8.2.7) */
 START_TEST(managedApplicationTrustListReadOnly) {
     UA_ManagedApplication app;
     initWritableApplication(&app, "App");
@@ -2589,9 +2607,9 @@ START_TEST(managedApplicationTrustListReadOnly) {
     ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
                       UA_STATUSCODE_BADNOTWRITABLE);
     ck_assert_uint_eq(callAddCertificate(&fileId, &certificate),
-                      UA_STATUSCODE_BADNOTSUPPORTED);
+                      UA_STATUSCODE_BADNOTWRITABLE);
     ck_assert_uint_eq(callRemoveCertificate(&fileId, &certificate),
-                      UA_STATUSCODE_BADNOTSUPPORTED);
+                      UA_STATUSCODE_BADNOTWRITABLE);
     UA_NodeId_clear(&fileId);
     clearTrustListCallback();
 } END_TEST
@@ -3598,12 +3616,33 @@ START_TEST(trustListReadersHaveIndependentHandles) {
     assertTrustListOpenCount(0);
 } END_TEST
 
+/* The PushManagement Methods require an encrypted SecureChannel (Part 12,
+ * 7.4). The local Sessions are on this SecureChannel. */
+static UA_SecureChannel localChannel;
+
+static void
+initLocalChannel(void) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_SecureChannel_init(&localChannel);
+    localChannel.state = UA_SECURECHANNELSTATE_OPEN;
+    localChannel.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    for(size_t i = 0; i < config->securityPoliciesSize; i++) {
+        if(config->securityPolicies[i].policyType != UA_SECURITYPOLICYTYPE_NONE) {
+            localChannel.securityPolicy = &config->securityPolicies[i];
+            break;
+        }
+    }
+    ck_assert_ptr_nonnull(localChannel.securityPolicy);
+}
+
 static void
 setupSessionCleanup(void) {
     setupLocalTrustLists();
     /* Real Sessions require a running server, even for local file methods. */
-    UA_Server_getConfig(server)->tcpEnabled = false;
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->tcpEnabled = false;
     startup();
+    initLocalChannel();
 }
 
 static UA_Session *
@@ -3613,7 +3652,7 @@ newLocalSession(void) {
     request.requestedSessionTimeout = 120000;
     UA_Session *session = NULL;
     lockServer(server);
-    UA_StatusCode res = UA_Session_create(server, NULL, &request, &session);
+    UA_StatusCode res = UA_Session_create(server, &localChannel, &request, &session);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_ptr_ne(session, NULL);
@@ -4009,6 +4048,118 @@ START_TEST(signingRequestMethodReturnsMatchingPublicKey) {
         UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL), UA_STATUSCODE_BADNOTHINGTODO);
 } END_TEST
 
+/* A Session on the encrypted local SecureChannel that may call the
+ * PushManagement Methods of a managed application */
+static UA_Session *
+newSecurityAdminSession(void) {
+    UA_Session *session = newLocalSession();
+#ifdef UA_ENABLE_RBAC
+    UA_NodeId securityAdmin = UA_NS0ID(WELLKNOWNROLE_SECURITYADMIN);
+    UA_Variant roles;
+    UA_Variant_setArray(&roles, &securityAdmin, 1, &UA_TYPES[UA_TYPES_NODEID]);
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(
+                          server, &session->sessionId,
+                          UA_QUALIFIEDNAME(0, "roles"), &roles),
+                      UA_STATUSCODE_GOOD);
+#endif
+    return session;
+}
+
+/* CreateSigningRequest of a managed application returns Bad_TransactionPending
+ * while a transaction is active for another Session (Part 12, 7.10.10). The
+ * callback is not called, so the application keeps its private key. The
+ * administrator Session stages the transaction on the application (variant
+ * 0), on another managed application (variant 1) or on the
+ * ServerConfiguration (variant 2). The Session of the transaction can call
+ * CreateSigningRequest. */
+START_TEST(managedApplicationCreateSigningRequestTransaction) {
+    UA_ManagedApplication app, other;
+    initWritableApplication(&app, "App");
+    app.createSigningRequest = createSigningRequestCallback;
+    initWritableApplication(&other, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &other,
+                                                           &other.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+    initLocalChannel();
+    UA_Session *session = newSecurityAdminSession();
+
+    /* The transaction of the administrator Session */
+    UA_QualifiedName defaultGroup = testGroupName(0);
+    const UA_NodeId *owner = (_i == 1) ? &other.nodeId : &app.nodeId;
+    UA_NodeId fileId = UA_NODEID_NULL;
+    if(_i < 2) {
+        fileId = findManagedTrustList(owner, &defaultGroup);
+        ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
+                          UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
+                                                &rsaSha256CertificateType),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    /* A new private key, from the other Session */
+    CsrArguments args;
+    initCsrArguments(&args);
+    UA_Byte nonce[32];
+    memset(nonce, 0x2a, sizeof(nonce));
+    args.regeneratePrivateKey = true;
+    args.nonce.data = nonce;
+    args.nonce.length = sizeof(nonce);
+    UA_QualifiedName methodName = UA_QUALIFIEDNAME(0, "CreateSigningRequest");
+    UA_NodeId methodId = findChildNodeId(&app.nodeId, 1, &methodName);
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(callCreateSigningRequestFrom(session, app.nodeId, methodId,
+                                                   &args, &csr),
+                      UA_STATUSCODE_BADTRANSACTIONPENDING);
+    ck_assert_uint_eq(csr.length, 0);
+    ck_assert_uint_eq(csrCallback.calls, 0);
+
+    /* The Session of the transaction */
+    ck_assert_uint_eq(callCreateSigningRequest(app.nodeId, methodId, &args,
+                                               &csr), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&csr);
+    ck_assert_uint_eq(csrCallback.calls, 1);
+
+    /* ApplyChanges ends the transaction. The ServerConfiguration queues
+     * ApplyChanges until the next iteration of the EventLoop. The queued
+     * transaction is still active. */
+    if(_i < 2) {
+        ck_assert_uint_eq(callApplyChanges(owner), UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(callServerConfigurationMethod(
+                              UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(callCreateSigningRequestFrom(session, app.nodeId,
+                                                       methodId, &args, &csr),
+                          UA_STATUSCODE_BADTRANSACTIONPENDING);
+        ck_assert_uint_eq(csr.length, 0);
+        ck_assert_uint_eq(csrCallback.calls, 1);
+        UA_Server_run_iterate(server, false);
+    }
+
+    /* Without a transaction, the other Session gets the new private key */
+    ck_assert_uint_eq(callCreateSigningRequestFrom(session, app.nodeId, methodId,
+                                                   &args, &csr),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_ByteString_equal(&csr, &testCsr));
+    UA_ByteString_clear(&csr);
+    ck_assert_uint_eq(csrCallback.calls, 2);
+    ck_assert(csrCallback.regeneratePrivateKey);
+
+    closeLocalSession(session);
+    UA_NodeId_clear(&methodId);
+    UA_NodeId_clear(&fileId);
+    UA_NodeId_clear(&app.nodeId);
+    UA_NodeId_clear(&other.nodeId);
+    clearCsrCallback();
+    clearTrustListCallback();
+    clearApplyCallback();
+} END_TEST
+
 #ifdef UA_ENABLE_RBAC
 /* The Session of the access checks has only this role */
 static void
@@ -4153,6 +4304,7 @@ main(void) {
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequest, 0, 2);
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequestFails, 0, 6);
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequestGroups, 0, 6);
+    tcase_add_loop_test(tc, managedApplicationCreateSigningRequestTransaction, 0, 3);
     tcase_add_loop_test(tc, managedApplicationTrustListRead, 0, 4);
     tcase_add_loop_test(tc, managedApplicationTrustListUnavailable, 0, 2);
     tcase_add_test(tc, managedApplicationTrustListLimits);

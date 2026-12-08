@@ -440,6 +440,14 @@ UA_GDSReceiver_createSigningRequestForSession(UA_GDSReceiver *receiver,
                        const UA_Variant *input, size_t outputSize,      \
                        UA_Variant *output)
 
+/* The PushManagement Methods require an encrypted SecureChannel (Part 12,
+ * 7.4). Returns Bad_SecurityModeInsufficient for a Session on another
+ * SecureChannel, for a Session without a SecureChannel and for an unknown
+ * Session. The admin Session of local calls has no SecureChannel and is
+ * trusted, as in checkRBACMethodAccess. */
+UA_StatusCode
+UA_GDSReceiver_checkSecurityMode(UA_Server *server, const UA_NodeId *sessionId);
+
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_openWithMasksAction);
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_closeAndUpdateAction);
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_addCertificateAction);
