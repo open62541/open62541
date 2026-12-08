@@ -824,8 +824,8 @@ endChildInstantiation(UA_Server *server) {
 }
 
 static UA_StatusCode
-copyAllChildren(UA_Server *server,
-                const UA_NodeId *source, const UA_NodeId *destination);
+copyChildren(UA_Server *server,
+             const UA_NodeId *source, UA_NodeClass sourceClass, const UA_NodeId *destination);
 
 static void
 addReferenceItem(UA_Server *server, UA_Session *session,
@@ -866,7 +866,7 @@ addInterfaceChildren(UA_Server *server, const UA_NodeId *nodeId) {
 
     /* Copy members of the type and supertypes (and instantiate them) */
     for(size_t i = 0; i < hierarchySize; ++i) {
-        retval = copyAllChildren(server, &hierarchy[i], nodeId);
+        retval = copyChildren(server, &hierarchy[i], UA_NODECLASS_OBJECTTYPE, nodeId);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_Array_delete(hierarchy, hierarchySize, &UA_TYPES[UA_TYPES_NODEID]);
             return retval;
@@ -971,13 +971,6 @@ copyChildNode(UA_Server *server,
         UA_REFTYPESET(UA_REFERENCETYPEINDEX_AGGREGATES);
     UA_ReferenceTypeSet reftypes_skipped =
         UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASINTERFACE);
-    if(node->head.nodeClass == UA_NODECLASS_METHOD) {
-        /* InputArguments and OutputArguments describe the copied Method's
-         * signature. Keep those HasProperty references; the immutable
-         * argument metadata can remain shared with the declaration. */
-        UA_ReferenceTypeSet_add(&reftypes_skipped,
-                                UA_REFERENCETYPEINDEX_HASPROPERTY);
-    }
     if(server->config.modellingRulesOnInstances ||
        isNodeInTree(server, destinationNodeId,
                     &nodeId_typesFolder, &reftypes_aggregates)) {
@@ -1014,7 +1007,7 @@ copyChildNode(UA_Server *server,
     /* For the new child, recursively copy the members of the original. No
      * typechecking is performed here. Assuming that the original is
      * consistent. */
-    res = copyAllChildren(server, &rd->nodeId.nodeId, &newNodeId);
+    res = copyChildren(server, &rd->nodeId.nodeId, rd->nodeClass, &newNodeId);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
 
@@ -1033,42 +1026,21 @@ copyChildNode(UA_Server *server,
 }
 
 static UA_StatusCode
-copyChild(UA_Server *server,
-          const UA_NodeId *destinationNodeId,
-          const UA_ReferenceDescription *rd) {
+instantiateNewChild(UA_Server *server, const UA_NodeId *parent,
+                    const UA_ReferenceDescription *child) {
+    UA_StatusCode res = beginChildInstantiation(server, parent, &child->nodeId.nodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = copyChildNode(server, parent, child);
+    endChildInstantiation(server);
+    return res;
+}
+
+static UA_StatusCode
+instantiateDeclaredChild(UA_Server *server,
+                         const UA_NodeId *destinationNodeId,
+                         const UA_ReferenceDescription *rd) {
     UA_Session *session = currentSession(server);
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    /* Is there an existing child with the browsename? */
-    UA_NodeId existingChild = UA_NODEID_NULL;
-    UA_NodeClass childNodeClass = (UA_NodeClass)
-        (UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE | UA_NODECLASS_METHOD);
-    UA_StatusCode retval = findChildByBrowsename(server,
-                                                 *destinationNodeId, childNodeClass,
-                                                 UA_REFERENCETYPEINDEX_AGGREGATES,
-                                                 UA_NS0ID(AGGREGATES), &rd->browseName,
-                                                 &existingChild);
-
-    /* Existing child with that browseName. Deep-copy missing members. */
-    if(retval == UA_STATUSCODE_GOOD) {
-        if(rd->nodeClass == UA_NODECLASS_VARIABLE ||
-           rd->nodeClass == UA_NODECLASS_OBJECT) {
-            retval = beginChildInstantiation(server, destinationNodeId,
-                                             &rd->nodeId.nodeId);
-            if(retval == UA_STATUSCODE_GOOD) {
-                retval = copyAllChildren(server, &rd->nodeId.nodeId,
-                                         &existingChild);
-                endChildInstantiation(server);
-            }
-        }
-        UA_NodeId_clear(&existingChild);
-        return retval;
-    }
-
-    /* An error occurred (besides not finding an existing child) */
-    if(retval != UA_STATUSCODE_BADNOTFOUND)
-        return retval;
-
     /* Is the child mandatory? If not, ask callback whether child should be instantiated.
      * If not, skip. */
     if(!isMandatoryChild(server, &rd->nodeId.nodeId)) {
@@ -1096,29 +1068,44 @@ copyChild(UA_Server *server,
         newItem.isForward = true;
         newItem.targetNodeId = rd->nodeId;
         newItem.targetNodeClass = UA_NODECLASS_METHOD;
+        UA_StatusCode retval;
         addReferenceItem(server, session, &newItem, &retval);
         return retval;
     }
-
-    /* Copy the child node into the instance. */
-    if(rd->nodeClass == UA_NODECLASS_VARIABLE ||
-       rd->nodeClass == UA_NODECLASS_OBJECT ||
-       rd->nodeClass == UA_NODECLASS_METHOD) {
-        retval = beginChildInstantiation(server, destinationNodeId,
-                                         &rd->nodeId.nodeId);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-        retval = copyChildNode(server, destinationNodeId, rd);
-        endChildInstantiation(server);
-    }
-
-    return retval;
+    return instantiateNewChild(server, destinationNodeId, rd);
 }
 
-/* Copy any children of Node sourceNodeId to another node destinationNodeId. */
 static UA_StatusCode
-copyAllChildren(UA_Server *server,
-                const UA_NodeId *source, const UA_NodeId *destination) {
+instantiateMethodChild(UA_Server *server, const UA_NodeId *parent,
+                       const UA_ReferenceDescription *child) {
+    if(child->nodeClass == UA_NODECLASS_VARIABLE) {
+        const UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
+        if(UA_NodeId_equal(&child->referenceTypeId, &hasProperty)) {
+            const UA_QualifiedName input = UA_QUALIFIEDNAME(0, "InputArguments");
+            const UA_QualifiedName output = UA_QUALIFIEDNAME(0, "OutputArguments");
+            /* The signature is copied even when it has no ModellingRule. */
+            if(UA_QualifiedName_equal(&child->browseName, &input) ||
+               UA_QualifiedName_equal(&child->browseName, &output))
+                return instantiateNewChild(server, parent, child);
+
+            /* Other properties are shared with the Method declaration. */
+            return addRefWithSession(server, currentSession(server), parent, &child->referenceTypeId,
+                                     &child->nodeId.nodeId, true);
+        }
+
+        /* Includes HasOptionalInputArgumentDescription and its subtypes. */
+        const UA_NodeId description = UA_NS0ID(HASARGUMENTDESCRIPTION);
+        if(isNodeInTree_singleRef(server, &child->referenceTypeId, &description,
+                                  UA_REFERENCETYPEINDEX_HASSUBTYPE))
+            return instantiateNewChild(server, parent, child);
+    }
+    return instantiateDeclaredChild(server, parent, child);
+}
+
+/* Instantiate missing children and complete those already present on the destination. */
+static UA_StatusCode
+copyChildren(UA_Server *server,
+             const UA_NodeId *source, UA_NodeClass sourceClass, const UA_NodeId *destination) {
     /* Browse to get all children of the source */
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
@@ -1137,7 +1124,26 @@ copyAllChildren(UA_Server *server,
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < br.referencesSize; ++i) {
         UA_ReferenceDescription *rd = &br.references[i];
-        retval = copyChild(server, destination, rd);
+        UA_NodeId existing = UA_NODEID_NULL;
+        retval = findChildByBrowsename(server, *destination,
+                                       (UA_NodeClass)bd.nodeClassMask,
+                                       UA_REFERENCETYPEINDEX_AGGREGATES, bd.referenceTypeId,
+                                       &rd->browseName, &existing);
+        if(retval == UA_STATUSCODE_BADNOTFOUND) {
+            if(sourceClass == UA_NODECLASS_METHOD)
+                retval = instantiateMethodChild(server, destination, rd);
+            else
+                retval = instantiateDeclaredChild(server, destination, rd);
+        } else if(retval == UA_STATUSCODE_GOOD &&
+                  (rd->nodeClass == UA_NODECLASS_VARIABLE ||
+                   rd->nodeClass == UA_NODECLASS_OBJECT)) {
+            retval = beginChildInstantiation(server, destination, &rd->nodeId.nodeId);
+            if(retval == UA_STATUSCODE_GOOD) {
+                retval = copyChildren(server, &rd->nodeId.nodeId, rd->nodeClass, &existing);
+                endChildInstantiation(server);
+            }
+        }
+        UA_NodeId_clear(&existing);
         if(retval != UA_STATUSCODE_GOOD)
             break;
     }
@@ -1160,7 +1166,8 @@ addTypeChildren(UA_Server *server,
 
     /* Copy members of the type and supertypes (and instantiate them) */
     for(size_t i = 0; i < hierarchySize; ++i) {
-        retval = copyAllChildren(server, &hierarchy[i], nodeId);
+        /* The hierarchy contains type and interface declarations. */
+        retval = copyChildren(server, &hierarchy[i], UA_NODECLASS_UNSPECIFIED, nodeId);
         if(retval != UA_STATUSCODE_GOOD)
             break;
     }

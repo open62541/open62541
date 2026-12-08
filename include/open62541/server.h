@@ -2672,8 +2672,8 @@ struct UA_ServerConfig {
      * ModellingRule of their InstanceDeclaration */
     UA_Boolean modellingRulesOnInstances;
 
-    /* Copy Method instance declarations into each Object instance instead of
-     * adding a reference to the Method on the ObjectType. Default is false. */
+    /* Copy Method declarations and their argument definitions into each Object
+     * instance. By default instances reference the Method on the ObjectType. */
     UA_Boolean copyMethodsOnInstances;
 
     /* Limits
