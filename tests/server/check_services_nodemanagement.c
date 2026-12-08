@@ -1410,6 +1410,25 @@ START_TEST(EarlyConstructorCanPrecreateMandatoryChild) {
 #endif
 } END_TEST
 
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+static UA_NodeId
+browseMethodChild(UA_NodeId parent, UA_NodeId refType, UA_QualifiedName name) {
+    UA_RelativePathElement element;
+    UA_RelativePathElement_init(&element);
+    element.referenceTypeId = refType;
+    element.targetName = name;
+    UA_BrowsePath path = {parent, {1, &element}};
+    UA_BrowsePathResult result = UA_Server_translateBrowsePathToNodeIds(server, &path);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.targetsSize, 1);
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_NodeId_copy(&result.targets[0].targetId.nodeId, &id),
+                      UA_STATUSCODE_GOOD);
+    UA_BrowsePathResult_clear(&result);
+    return id;
+}
+#endif
+
 START_TEST(CopyMethodsOnInstancesIsConfigurable) {
 #ifdef UA_GENERATED_NAMESPACE_ZERO
     UA_NodeId typeId = UA_NODEID_NUMERIC(1, 80801);
@@ -1428,16 +1447,31 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
     methodAttr.displayName = UA_LOCALIZEDTEXT("en-US", "Run");
     methodAttr.executable = true;
     methodAttr.userExecutable = true;
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.name = UA_STRING("value");
+    arg.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    arg.valueRank = UA_VALUERANK_SCALAR;
     retval = UA_Server_addMethodNode(
         server, methodId, typeId,
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
         UA_QUALIFIEDNAME(1, "Run"), methodAttr, NULL,
-        0, NULL, 0, NULL, NULL, NULL);
+        1, &arg, 1, &arg, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = UA_Server_addReference(
         server, methodId,
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASMODELLINGRULE),
         UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_MODELLINGRULE_MANDATORY), true);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_QualifiedName optionalName = UA_QUALIFIEDNAME(1, "value");
+    UA_VariableAttributes var = UA_VariableAttributes_default;
+    var.dataType = arg.dataType;
+    UA_UInt32 initial = 1;
+    UA_Variant_setScalar(&var.value, &initial, &UA_TYPES[UA_TYPES_UINT32]);
+    retval = UA_Server_addVariableNode(
+        server, UA_NODEID_NULL, methodId, UA_NS0ID(HASOPTIONALINPUTARGUMENTDESCRIPTION),
+        optionalName, UA_NS0ID(BASEDATAVARIABLETYPE), var, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_ObjectAttributes objectAttr = UA_ObjectAttributes_default;
@@ -1451,26 +1485,61 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
         UA_QUALIFIEDNAME(1, "SharedOwner"), typeId,
         objectAttr, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    UA_BrowsePathResult result =
-        UA_Server_browseSimplifiedBrowsePath(server, sharedOwner, 1, &path);
-    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(result.targetsSize, 1);
-    ck_assert(UA_NodeId_equal(&result.targets[0].targetId.nodeId, &methodId));
-    UA_BrowsePathResult_clear(&result);
+    UA_NodeId sharedMethod = browseMethodChild(sharedOwner, UA_NS0ID(HASCOMPONENT), path);
+    ck_assert(UA_NodeId_equal(&sharedMethod, &methodId));
+    UA_NodeId_clear(&sharedMethod);
 
     UA_Server_getConfig(server)->copyMethodsOnInstances = true;
-    UA_NodeId copiedOwner = UA_NODEID_NUMERIC(1, 80804);
-    retval = UA_Server_addObjectNode(
-        server, copiedOwner, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-        UA_QUALIFIEDNAME(1, "CopiedOwner"), typeId,
-        objectAttr, NULL, NULL);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    result = UA_Server_browseSimplifiedBrowsePath(server, copiedOwner, 1, &path);
-    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(result.targetsSize, 1);
-    ck_assert(!UA_NodeId_equal(&result.targets[0].targetId.nodeId, &methodId));
-    UA_BrowsePathResult_clear(&result);
+    UA_NodeId methods[3] = {methodId, UA_NODEID_NULL, UA_NODEID_NULL};
+    for(size_t i = 1; i < 3; i++) {
+        UA_NodeId owner = UA_NODEID_NUMERIC(1, 80803 + (UA_UInt32)i);
+        retval = UA_Server_addObjectNode(
+            server, owner, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
+            UA_QUALIFIEDNAME(1, "CopiedOwner"), typeId, objectAttr, NULL, NULL);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+        methods[i] = browseMethodChild(owner, UA_NS0ID(HASCOMPONENT), path);
+        ck_assert(!UA_NodeId_equal(&methods[i], &methodId));
+    }
+
+    UA_QualifiedName names[3] = {UA_QUALIFIEDNAME(0, "InputArguments"),
+                                 UA_QUALIFIEDNAME(0, "OutputArguments"), optionalName};
+    for(size_t n = 0; n < 3; n++) {
+        UA_NodeId children[3];
+        UA_NodeId refType = n < 2 ? UA_NS0ID(HASPROPERTY) :
+            UA_NS0ID(HASOPTIONALINPUTARGUMENTDESCRIPTION);
+        for(size_t i = 0; i < 3; i++)
+            children[i] = browseMethodChild(methods[i], refType, names[n]);
+        ck_assert(!UA_NodeId_equal(&children[0], &children[1]));
+        ck_assert(!UA_NodeId_equal(&children[0], &children[2]));
+        ck_assert(!UA_NodeId_equal(&children[1], &children[2]));
+
+        /* Editing either signature array on the first instance must leave the
+         * declaration and the second instance's argument definitions intact. */
+        if(n < 2) {
+            UA_Argument replacement = arg;
+            replacement.dataType = UA_TYPES[UA_TYPES_STRING].typeId;
+            UA_Variant v;
+            UA_Variant_setArray(&v, &replacement, 1, &UA_TYPES[UA_TYPES_ARGUMENT]);
+            ck_assert_uint_eq(UA_Server_writeValue(server, children[1], v),
+                              UA_STATUSCODE_GOOD);
+            for(size_t i = 0; i < 3; i++) {
+                UA_Variant value;
+                ck_assert_uint_eq(UA_Server_readValue(server, children[i], &value),
+                                  UA_STATUSCODE_GOOD);
+                ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_ARGUMENT]));
+                ck_assert_uint_eq(value.arrayLength, 1);
+                const UA_Argument *actual = (const UA_Argument*)value.data;
+                ck_assert(UA_NodeId_equal(&actual->dataType,
+                                          i == 1 ? &replacement.dataType : &arg.dataType));
+                ck_assert(UA_String_equal(&actual->name, &arg.name));
+                UA_Variant_clear(&value);
+            }
+        }
+        for(size_t i = 0; i < 3; i++)
+            UA_NodeId_clear(&children[i]);
+    }
+    UA_NodeId_clear(&methods[1]);
+    UA_NodeId_clear(&methods[2]);
 #endif
 } END_TEST
 
