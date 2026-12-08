@@ -704,9 +704,88 @@ clearNS0PushManagement(UA_GDSReceiverContext *ctx) {
 }
 
 #ifdef UA_ENABLE_RBAC
+/* A node of a type. All instances of the type share it: without
+ * copyMethodsOnInstances, the instances reference the Methods of the type.
+ * With copyMethodsOnInstances, the copied Methods reference the
+ * InputArguments and OutputArguments of the Methods of the type. */
+static UA_Boolean
+isTypeNode(UA_Server *server, const UA_NodeId *nodeId,
+           const UA_ReferenceTypeSet *hierarchicalRefs) {
+    const UA_NodeId typesFolder = UA_NS0ID(TYPESFOLDER);
+    lockServer(server);
+    UA_Boolean res = isNodeInTree(server, nodeId, &typesFolder,
+                                  hierarchicalRefs);
+    unlockServer(server);
+    return res;
+}
+
+/* Browse for everyone, and ReadRolePermissions for the SecurityAdmin */
+static UA_StatusCode
+setPublicVisible(UA_Server *server, const UA_NodeId *nodeId) {
+    const UA_NodeId secAdmin =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
+    const UA_NodeId publicRoles[] = {
+        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_ANONYMOUS),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER)
+    };
+
+    /* StatusCodes are not bit flags, so they are checked individually
+     * instead of OR-ed */
+    UA_StatusCode res =
+        UA_Server_addRolePermissions(server, *nodeId, secAdmin,
+                                     UA_PERMISSIONTYPE_BROWSE |
+                                     UA_PERMISSIONTYPE_READROLEPERMISSIONS,
+                                     false, false);
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD &&
+            i < sizeof(publicRoles) / sizeof(publicRoles[0]); i++)
+        res = UA_Server_addRolePermissions(server, *nodeId, publicRoles[i],
+                                           UA_PERMISSIONTYPE_BROWSE,
+                                           false, false);
+    return res;
+}
+
+/* Browse and Read for the SecurityAdmin only, for the node and its
+ * hierarchical children. The nodes of the types and their children are left
+ * out. Other instances share them, so they stay visible to everyone. */
+static UA_StatusCode
+protectSubtree(UA_Server *server, const UA_NodeId *nodeId,
+               const UA_ReferenceTypeSet *hierarchicalRefs) {
+    const UA_NodeId secAdmin =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
+    UA_StatusCode res =
+        UA_Server_addRolePermissions(server, *nodeId, secAdmin,
+                                     UA_PERMISSIONTYPE_BROWSE |
+                                     UA_PERMISSIONTYPE_READ |
+                                     UA_PERMISSIONTYPE_READROLEPERMISSIONS,
+                                     false, false);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *nodeId;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    lockServer(server);
+    UA_BrowseResult br = browseAll(server, &server->adminSession, &bd);
+    unlockServer(server);
+    res = br.statusCode;
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < br.referencesSize; i++) {
+        const UA_ExpandedNodeId *child = &br.references[i].nodeId;
+        if(!UA_ExpandedNodeId_isLocal(child) ||
+           isTypeNode(server, &child->nodeId, hierarchicalRefs))
+            continue;
+        res = protectSubtree(server, &child->nodeId, hierarchicalRefs);
+    }
+    UA_BrowseResult_clear(&br);
+    return res;
+}
+
 /* OPC UA Part 12 v1.05 §7.2 and §7.10.4: PushManagement is restricted to
  * SecurityAdmin. The configuration Object and its immediate children stay
- * visible, the CertificateGroups children only to SecurityAdmin. */
+ * visible, the CertificateGroups children only to SecurityAdmin. The nodes of
+ * the types stay visible to everyone. */
 UA_StatusCode
 UA_GDSReceiver_setRolePermissions(UA_Server *server,
                                   size_t publicVisibleNodesSize,
@@ -719,64 +798,38 @@ UA_GDSReceiver_setRolePermissions(UA_Server *server,
                                   const UA_NodeId *methodIds) {
     const UA_NodeId secAdmin =
         UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
-    const UA_NodeId publicRoles[] = {
-        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_ANONYMOUS),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER)
-    };
+    const UA_NodeId hierarchicalRefsId = UA_NS0ID(HIERARCHICALREFERENCES);
+    UA_ReferenceTypeSet hierarchicalRefs;
+    lockServer(server);
+    UA_StatusCode retval = referenceTypeIndices(server, &hierarchicalRefsId,
+                                                &hierarchicalRefs, true);
+    unlockServer(server);
 
-    /* Apply the permissions, aborting on the first failure. StatusCodes are
-     * not bit flags, so they are checked individually instead of OR-ed. */
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < publicVisibleNodesSize; i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              publicVisibleNodes[i],
-                                              secAdmin,
-                                              UA_PERMISSIONTYPE_BROWSE |
-                                              UA_PERMISSIONTYPE_READROLEPERMISSIONS,
-                                              false, false);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-        for(size_t j = 0; j < sizeof(publicRoles) / sizeof(publicRoles[0]); j++) {
-            retval = UA_Server_addRolePermissions(server,
-                                                  publicVisibleNodes[i],
-                                                  publicRoles[j],
-                                                  UA_PERMISSIONTYPE_BROWSE,
-                                                  false, false);
-            if(retval != UA_STATUSCODE_GOOD)
-                return retval;
-        }
-    }
+    /* Apply the permissions, aborting on the first failure */
+    for(size_t i = 0; retval == UA_STATUSCODE_GOOD &&
+            i < publicVisibleNodesSize; i++)
+        retval = setPublicVisible(server, &publicVisibleNodes[i]);
 
-    for(size_t i = 0; i < protectedSubtreesSize; i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              protectedSubtrees[i],
-                                              secAdmin,
-                                              UA_PERMISSIONTYPE_BROWSE |
-                                              UA_PERMISSIONTYPE_READ |
-                                              UA_PERMISSIONTYPE_READROLEPERMISSIONS,
-                                              false, true);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-    }
+    for(size_t i = 0; retval == UA_STATUSCODE_GOOD &&
+            i < protectedSubtreesSize; i++)
+        retval = protectSubtree(server, &protectedSubtrees[i],
+                                &hierarchicalRefs);
 
-    for(size_t i = 0; i < callObjectIdsSize; i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              callObjectIds[i],
-                                              secAdmin,
+    for(size_t i = 0; retval == UA_STATUSCODE_GOOD && i < callObjectIdsSize; i++)
+        retval = UA_Server_addRolePermissions(server, callObjectIds[i], secAdmin,
                                               UA_PERMISSIONTYPE_CALL,
                                               false, false);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-    }
 
-    for(size_t i = 0; i < methodIdsSize; i++) {
-        retval = UA_Server_addRolePermissions(server,
-                                              methodIds[i],
-                                              secAdmin,
+    /* protectSubtree leaves out the Methods of the types. With the Call
+     * permission, they get RolePermissions of their own. Thus they need the
+     * Browse permission for everyone. */
+    for(size_t i = 0; retval == UA_STATUSCODE_GOOD && i < methodIdsSize; i++) {
+        retval = UA_Server_addRolePermissions(server, methodIds[i], secAdmin,
                                               UA_PERMISSIONTYPE_CALL,
                                               false, false);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
+        if(retval == UA_STATUSCODE_GOOD &&
+           isTypeNode(server, &methodIds[i], &hierarchicalRefs))
+            retval = setPublicVisible(server, &methodIds[i]);
     }
     return retval;
 }

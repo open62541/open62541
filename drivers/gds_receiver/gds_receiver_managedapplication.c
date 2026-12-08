@@ -278,8 +278,8 @@ hasOnlyCapabilities(const UA_ManagedApplication *app,
 
 /* The conditions of the ApplicationConfigurationType (Part 12, 7.10.14,
  * Table 98 and 99) and of its CertificateGroups (Part 12, 7.8.3.3) that need
- * no server. addManagedApplicationNode checks the CertificateTypes and the
- * Purposes. */
+ * no server. certificateTypesValid checks the CertificateTypes and the
+ * Purposes with the server. */
 static UA_Boolean
 ManagedApplication_valid(const UA_ManagedApplication *app) {
     if(!certificateGroupsValid(app))
@@ -455,6 +455,16 @@ findManagedApplication(UA_GDSReceiverContext *ctx, const UA_NodeId *nodeId) {
             return ma;
     }
     return NULL;
+}
+
+/* The application of the Object of a Method call. The start leaves out the
+ * Object of an application if another node has its NodeId. That node can be
+ * an Object of the type with the same Methods. */
+static UA_GDSManagedApplication *
+findServedManagedApplication(UA_GDSReceiverContext *ctx,
+                             const UA_NodeId *objectId) {
+    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
+    return (ma && ma->nodeAdded) ? ma : NULL;
 }
 
 static void
@@ -864,7 +874,7 @@ UA_GDSManagedApplication_getCertificateGroupInfo(UA_GDSReceiverContext *ctx,
     info->privateKeyFormatsSize = app->supportedPrivateKeyFormatsSize;
     info->privateKeyFormats = app->supportedPrivateKeyFormats;
     info->hasTrustList = (app->getTrustList != NULL);
-    info->application = app;
+    info->application = ma;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -891,14 +901,17 @@ getLists(UA_TrustListDataType *trustList, UA_UInt32 masks[TRUSTLIST_LISTS],
 
 UA_StatusCode
 UA_GDSManagedApplication_getTrustList(UA_Server *server,
-                                      const UA_ManagedApplication *app,
+                                      UA_GDSManagedApplication *ma,
                                       const UA_ManagedCertificateGroup *group,
                                       UA_TrustListDataType *trustList) {
+    const UA_ManagedApplication *app = &ma->app;
     if(!app->getTrustList)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     UA_UInt32 specifiedLists = trustList->specifiedLists;
+    ma->callbacksRunning++;
     UA_StatusCode res = app->getTrustList(server, &app->nodeId, app->context,
                                           &group->browseName, trustList);
+    ma->callbacksRunning--;
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -961,7 +974,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppUpdateCertificateAction) {
 
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
+    UA_GDSManagedApplication *ma = findServedManagedApplication(ctx, objectId);
     if(!ma || !ma->certificateGroupIds)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
 
@@ -1010,7 +1023,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction) {
 
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
+    UA_GDSManagedApplication *ma = findServedManagedApplication(ctx, objectId);
     if(!ma)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     UA_ManagedApplication *app = &ma->app;
@@ -1045,12 +1058,14 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction) {
     UA_ByteString *csr = UA_ByteString_new();
     if(!csr)
         return UA_STATUSCODE_BADOUTOFMEMORY;
+    ma->callbacksRunning++;
     res = app->createSigningRequest(server, &app->nodeId, app->context,
                                     &group.browseName, certificateTypeId,
                                     subjectName->length > 0 ?
                                     subjectName : NULL,
                                     regeneratePrivateKey,
                                     nonce->length >= 32 ? nonce : NULL, csr);
+    ma->callbacksRunning--;
     if(res != UA_STATUSCODE_GOOD) {
         UA_ByteString_delete(csr);
         return res;
@@ -1111,7 +1126,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetCertificatesAction) {
 
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
+    UA_GDSManagedApplication *ma = findServedManagedApplication(ctx, objectId);
     if(!ma || !ma->certificateGroupIds)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     UA_ManagedApplication *app = &ma->app;
@@ -1127,9 +1142,11 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetCertificatesAction) {
     if(group.certificateTypesSize > 0) {
         if(!app->getCertificates)
             return UA_STATUSCODE_BADNOTSUPPORTED;
+        ma->callbacksRunning++;
         res = app->getCertificates(server, &app->nodeId, app->context,
                                    &group.browseName, &size,
                                    &certificateTypeIds, &certificates);
+        ma->callbacksRunning--;
         if(res == UA_STATUSCODE_GOOD && size > 0 &&
            (!certificateTypeIds || !certificates))
             res = UA_STATUSCODE_BADINTERNALERROR;
@@ -1163,15 +1180,17 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetRejectedListAction) {
         return res;
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
+    UA_GDSManagedApplication *ma = findServedManagedApplication(ctx, objectId);
     if(!ma)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     UA_ManagedApplication *app = &ma->app;
     size_t size = 0;
     UA_ByteString *rejectedList = NULL;
     if(app->getRejectedList) {
+        ma->callbacksRunning++;
         res = app->getRejectedList(server, &app->nodeId, app->context, &size,
                                    &rejectedList);
+        ma->callbacksRunning--;
         if(res == UA_STATUSCODE_GOOD && size > 0 && !rejectedList)
             res = UA_STATUSCODE_BADINTERNALERROR;
         if(res != UA_STATUSCODE_GOOD) {
@@ -1197,7 +1216,7 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppApplyChangesAction) {
         return res;
     /* Another Object of the type that the receiver does not manage */
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
-    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
+    UA_GDSManagedApplication *ma = findServedManagedApplication(ctx, objectId);
     if(!ma)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     return UA_GDSReceiver_applyChangesForSession(ctx, &ma->app.nodeId,
@@ -1287,8 +1306,10 @@ UA_GDSManagedApplication_applyChanges(UA_GDSReceiverContext *ctx) {
     changes.trustLists = trustLists;
     changes.certificatesSize = certificatesSize;
     changes.certificates = certificates;
+    ma->callbacksRunning++;
     res = app->applyChanges(ctx->drv.server, &app->nodeId, app->context,
                             &changes);
+    ma->callbacksRunning--;
     if(res == UA_STATUSCODE_GOOD) {
         UA_UtcTime now = UA_DateTime_now();
         for(size_t i = 0; i < trustListsSize; i++) {
@@ -1403,9 +1424,6 @@ addManagedApplicationNode(UA_GDSReceiverContext *ctx,
                           UA_GDSManagedApplication *ma) {
     UA_Server *server = ctx->drv.server;
     UA_ManagedApplication *app = &ma->app;
-    if(!certificateTypesValid(server, app))
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
     UA_ObjectAttributes attr = UA_ObjectAttributes_default;
     attr.displayName.text = app->browseName.name;
     UA_StatusCode res =
@@ -1469,21 +1487,24 @@ removeManagedApplicationNode(UA_GDSReceiverContext *ctx,
     }
 }
 
-UA_StatusCode
+/* An application added before the receiver was attached to a server has
+ * unchecked CertificateTypes */
+void
 UA_GDSReceiver_addManagedApplicationNodes(UA_GDSReceiverContext *ctx) {
+    UA_Server *server = ctx->drv.server;
     UA_GDSManagedApplication *ma;
     LIST_FOREACH(ma, &ctx->managedApplications, pointers) {
-        UA_StatusCode res = addManagedApplicationNode(ctx, ma);
+        UA_StatusCode res = UA_STATUSCODE_BADINVALIDARGUMENT;
+        if(certificateTypesValid(server, &ma->app))
+            res = addManagedApplicationNode(ctx, ma);
         if(res != UA_STATUSCODE_GOOD) {
-            UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
+            UA_ServerConfig *sc = UA_Server_getConfig(server);
             UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SERVER,
-                         "Could not add the managed application %N (%s)",
+                         "Could not add the managed application %N (%s). "
+                         "It is left out until the next start.",
                          ma->app.nodeId, UA_StatusCode_name(res));
-            UA_GDSReceiver_removeManagedApplicationNodes(ctx);
-            return res;
         }
     }
-    return UA_STATUSCODE_GOOD;
 }
 
 void
@@ -1516,6 +1537,11 @@ static UA_StatusCode
 addManagedApplicationLocked(UA_GDSReceiverContext *ctx,
                             const UA_ManagedApplication *app,
                             UA_NodeId *outNodeId) {
+    /* The CertificateTypes need the type hierarchy of the server. Without a
+     * server, the start checks them. */
+    if(ctx->drv.server && !certificateTypesValid(ctx->drv.server, app))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
     UA_GDSManagedApplication *ma = (UA_GDSManagedApplication*)
         UA_calloc(1, sizeof(UA_GDSManagedApplication));
     if(!ma)
@@ -1526,8 +1552,15 @@ addManagedApplicationLocked(UA_GDSReceiverContext *ctx,
         return res;
     }
 
-    if(UA_NodeId_isNull(&ma->app.nodeId))
-        ma->app.nodeId = UA_NODEID_GUID(1, UA_Guid_random());
+    /* The nodestore gives a new NodeId to a numeric NodeId with the identifier
+     * 0 in each namespace. The receiver must know the NodeId of the Object, so
+     * it sets a random NodeId first. A numeric NodeId keeps its namespace. */
+    UA_NodeId *nodeId = &ma->app.nodeId;
+    if(UA_NodeId_isNull(nodeId))
+        *nodeId = UA_NODEID_GUID(1, UA_Guid_random());
+    else if(nodeId->identifierType == UA_NODEIDTYPE_NUMERIC &&
+            nodeId->identifier.numeric == 0)
+        *nodeId = UA_NODEID_GUID(nodeId->namespaceIndex, UA_Guid_random());
     if(findManagedApplication(ctx, &ma->app.nodeId)) {
         freeManagedApplication(ma);
         return UA_STATUSCODE_BADNODEIDEXISTS;
@@ -1573,24 +1606,48 @@ UA_GDSReceiver_addManagedApplication(UA_GDSReceiver *receiver,
     return res;
 }
 
+/* Finishes the removal of an application that removed itself in a callback */
+static void
+delayedRemoveManagedApplication(void *application, void *context) {
+    UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)application;
+    UA_GDSManagedApplication *ma = (UA_GDSManagedApplication*)context;
+    removeManagedApplicationNode(ctx, ma);
+    freeManagedApplication(ma);
+    UA_assert(ctx->pendingDelayedCallbacks > 0);
+    ctx->pendingDelayedCallbacks--;
+    if(ctx->pendingDelayedCallbacks == 0 &&
+       ctx->drv.state == UA_LIFECYCLESTATE_STOPPING)
+        ctx->drv.state = UA_LIFECYCLESTATE_STOPPED;
+}
+
 UA_StatusCode
 UA_GDSReceiver_removeManagedApplication(UA_GDSReceiver *receiver,
                                         const UA_NodeId nodeId) {
     if(!receiver)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
+    UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)receiver;
     UA_EventLoop *el = lockReceiver(receiver);
-    UA_StatusCode res = UA_STATUSCODE_BADNODEIDUNKNOWN;
-    UA_GDSManagedApplication *ma =
-        findManagedApplication((UA_GDSReceiverContext*)receiver, &nodeId);
-    if(ma) {
-        LIST_REMOVE(ma, pointers);
-        removeManagedApplicationNode((UA_GDSReceiverContext*)receiver, ma);
+    UA_GDSManagedApplication *ma = findManagedApplication(ctx, &nodeId);
+    if(!ma) {
+        unlockReceiver(el);
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    }
+    LIST_REMOVE(ma, pointers);
+    if(ma->callbacksRunning > 0) {
+        /* The callers up the stack still use the application */
+        UA_assert(el);
+        ma->dc.callback = delayedRemoveManagedApplication;
+        ma->dc.application = ctx;
+        ma->dc.context = ma;
+        ctx->pendingDelayedCallbacks++;
+        el->addDelayedCallback(el, &ma->dc);
+    } else {
+        removeManagedApplicationNode(ctx, ma);
         freeManagedApplication(ma);
-        res = UA_STATUSCODE_GOOD;
     }
     unlockReceiver(el);
-    return res;
+    return UA_STATUSCODE_GOOD;
 }
 
 void

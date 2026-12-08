@@ -1943,12 +1943,7 @@ gdsReceiverStart(UA_Driver *drv) {
             clearNS0PushManagement(ctx);
             return res;
         }
-        res = UA_GDSReceiver_addManagedApplicationNodes(ctx);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_GDSReceiver_stopTrustLists(ctx);
-            clearNS0PushManagement(ctx);
-            return res;
-        }
+        UA_GDSReceiver_addManagedApplicationNodes(ctx);
 #ifdef UA_ENABLE_RBAC
         /* Restrict the GDS methods to the SecurityAdmin role. Runs after the
          * ns0 GDS nodes have been created so the permissions can be applied.

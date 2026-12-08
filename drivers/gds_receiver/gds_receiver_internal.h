@@ -120,6 +120,10 @@ struct UA_GDSManagedApplication {
     UA_ManagedApplication app;
     UA_Boolean nodeAdded; /* The receiver added the Object */
 
+    /* A removal while a callback runs is deferred to dc */
+    size_t callbacksRunning;
+    UA_DelayedCallback dc;
+
     /* The NodeIds of the CertificateGroup Objects: the
      * DefaultApplicationGroup, then app.additionalCertificateGroups in their
      * order. NULL while the Object is not added. Their TrustLists are in the
@@ -159,7 +163,7 @@ typedef struct {
      * TrustList. Use UA_GDSCertificateGroupInfo_getTrustList. */
     UA_Boolean hasTrustList;
     UA_CertificateGroup *certGroup;
-    const UA_ManagedApplication *application;
+    UA_GDSManagedApplication *application;
 } UA_GDSCertificateGroupInfo;
 
 /* ServerConfiguration Variables that the started receiver writes */
@@ -286,7 +290,7 @@ UA_GDSReceiver_hasCertificateType(const UA_ManagedCertificateGroup *group,
  * getTrustList callback */
 UA_StatusCode
 UA_GDSManagedApplication_getTrustList(UA_Server *server,
-                                      const UA_ManagedApplication *app,
+                                      UA_GDSManagedApplication *ma,
                                       const UA_ManagedCertificateGroup *group,
                                       UA_TrustListDataType *trustList);
 
@@ -327,8 +331,10 @@ void
 UA_GDSReceiver_clearSavedVariables(UA_GDSReceiverContext *ctx);
 
 /* Add the Objects of the managed applications to the ManagedApplications
- * Folder. If one fails, the Objects added so far are removed again. */
-UA_StatusCode
+ * Folder. An application whose Object cannot be added is left out until the
+ * next start, so that the ServerConfiguration and the other applications are
+ * served. */
+void
 UA_GDSReceiver_addManagedApplicationNodes(UA_GDSReceiverContext *ctx);
 
 /* Remove the Objects that the receiver added and the callbacks from the
@@ -346,10 +352,11 @@ UA_GDSReceiver_clearManagedApplications(UA_GDSReceiverContext *ctx);
  * - publicVisibleNodes: Browse for everyone (the Object, its Methods and the
  *   CertificateGroups Folder)
  * - protectedSubtrees: Browse and Read for SecurityAdmin only, with all
- *   children (the CertificateGroups)
+ *   children (the CertificateGroups). The nodes of the types and their
+ *   children are left out. All instances of the types share them.
  * - callObjectIds: Call for SecurityAdmin (the Object and its TrustLists)
  * - methodIds: Call for SecurityAdmin (the Methods of the Object and of its
- *   TrustLists) */
+ *   TrustLists). Everyone still browses the Methods of the types. */
 UA_StatusCode
 UA_GDSReceiver_setRolePermissions(UA_Server *server,
                                   size_t publicVisibleNodesSize,

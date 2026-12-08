@@ -577,8 +577,11 @@ START_TEST(managedApplicationViolatesConditions) {
 } END_TEST
 
 /* The receiver keeps its own copy. The sanitizer reports a shallow copy when
- * the description of the caller is freed. */
+ * the description of the caller is freed. The receiver is not attached to a
+ * server, so it does not check the CertificateTypes, which do not exist. */
 START_TEST(managedApplicationCopiesDescription) {
+    UA_GDSReceiver *detached = UA_GDSReceiver_new();
+    ck_assert_ptr_nonnull(detached);
     UA_ManagedApplication app;
     memset(&app, 0, sizeof(UA_ManagedApplication));
     app.nodeId = UA_NODEID_STRING_ALLOC(1, "managed-app");
@@ -627,23 +630,24 @@ START_TEST(managedApplicationCopiesDescription) {
     group->certificateTypesSize = 1;
 
     UA_NodeId outNodeId;
-    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(detached, &app,
                                                            &outNodeId),
                       UA_STATUSCODE_GOOD);
     ck_assert(UA_NodeId_equal(&outNodeId, &app.nodeId));
 
     /* A second application with the NodeId is rejected */
-    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(detached, &app, NULL),
                       UA_STATUSCODE_BADNODEIDEXISTS);
 
     clearManagedApplication(&app);
-    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(detached,
                                                               outNodeId),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(detached,
                                                               outNodeId),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_NodeId_clear(&outNodeId);
+    ck_assert_uint_eq(detached->drv.free(&detached->drv), UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(managedApplicationRandomNodeIds) {
@@ -983,6 +987,69 @@ START_TEST(managedApplicationNodesAtRuntime) {
     ck_assert(!nodeExists(app.nodeId));
 } END_TEST
 
+/* The Objects that the ManagedApplications Folder organizes */
+static size_t
+countManagedApplicationObjects(void) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NS0ID(MANAGEDAPPLICATIONS);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NS0ID(ORGANIZES);
+    bd.nodeClassMask = UA_NODECLASS_OBJECT;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    size_t count = br.referencesSize;
+    UA_BrowseResult_clear(&br);
+    return count;
+}
+
+/* The nodestore gives a new NodeId to a numeric NodeId with the identifier 0.
+ * The receiver replaces such a NodeId with a random NodeId in the same
+ * namespace. Thus it adds, writes and removes the Object with the NodeId that
+ * it knows, and no Object stays in the Folder. */
+START_TEST(managedApplicationNumericNodeIdZero) {
+    UA_UInt16 nsIndex = UA_Server_addNamespace(server, "urn:open62541:test:ns");
+    ck_assert_uint_gt(nsIndex, 1);
+
+    /* Before the start */
+    UA_ManagedApplication first;
+    initManagedApplication(&first);
+    first.nodeId = UA_NODEID_NUMERIC(1, 0);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &first,
+                                                           &first.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(first.nodeId.namespaceIndex, 1);
+    ck_assert_int_eq(first.nodeId.identifierType, UA_NODEIDTYPE_GUID);
+
+    startup();
+    assertManagedApplicationNode(&first);
+    ck_assert_uint_eq(countManagedApplicationObjects(), 1);
+
+    /* While started, in another namespace */
+    UA_ManagedApplication second;
+    initManagedApplication(&second);
+    second.nodeId = UA_NODEID_NUMERIC(nsIndex, 0);
+    second.browseName = UA_QUALIFIEDNAME(1, "Second");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &second,
+                                                           &second.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(second.nodeId.namespaceIndex, nsIndex);
+    ck_assert_int_eq(second.nodeId.identifierType, UA_NODEIDTYPE_GUID);
+    assertManagedApplicationNode(&second);
+    ck_assert_uint_eq(countManagedApplicationObjects(), 2);
+
+    /* The receiver removes the Objects that it added */
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              first.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              second.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!nodeExists(first.nodeId));
+    ck_assert(!nodeExists(second.nodeId));
+    ck_assert_uint_eq(countManagedApplicationObjects(), 0);
+} END_TEST
+
 /* Each OPC UA application type that meets the conditions */
 static void
 initValidManagedApplication(UA_ManagedApplication *app, int variant) {
@@ -1147,44 +1214,78 @@ initInvalidCertificateTypes(UA_ManagedApplication *app, int variant) {
     }
 }
 
-/* The server checks the CertificateTypes and the Purposes when the receiver
- * adds the Object */
+/* The attached receiver checks the CertificateTypes and the Purposes with the
+ * type hierarchy of the server and does not store the application */
+static void
+assertCertificateTypesRejected(const UA_ManagedApplication *app) {
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, app, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert(!nodeExists(app->nodeId));
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app->nodeId),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+}
+
+/* Before the start, while started and after the stop */
 START_TEST(managedApplicationInvalidCertificateTypes) {
+    UA_ManagedApplication app;
+    initInvalidCertificateTypes(&app, _i);
+    assertCertificateTypesRejected(&app);
     startup();
+    assertCertificateTypesRejected(&app);
     lockServer(server);
     receiver->drv.stop(&receiver->drv);
     unlockServer(server);
-
-    UA_ManagedApplication app;
-    initInvalidCertificateTypes(&app, _i);
-    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
-                      UA_STATUSCODE_GOOD);
-    lockServer(server);
-    UA_StatusCode res = receiver->drv.start(&receiver->drv);
-    unlockServer(server);
-    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDARGUMENT);
-    ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
-    ck_assert(!nodeExists(app.nodeId));
-
-    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
-                                                              app.nodeId),
-                      UA_STATUSCODE_GOOD);
-    lockServer(server);
-    res = receiver->drv.start(&receiver->drv);
-    unlockServer(server);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    /* The started receiver rejects the application and does not store it */
-    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app, NULL),
-                      UA_STATUSCODE_BADINVALIDARGUMENT);
-    ck_assert(!nodeExists(app.nodeId));
-    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
-                                                              app.nodeId),
-                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    assertCertificateTypesRejected(&app);
 } END_TEST
 
-/* An Object that cannot be added fails the start completely. The receiver
- * does not remove the node that has the NodeId. */
+/* A receiver without a server cannot check the CertificateTypes and the
+ * Purposes. The start leaves out the Object of the application and serves
+ * the ServerConfiguration and the other applications. */
+START_TEST(managedApplicationInvalidCertificateTypesOnStart) {
+    /* Replace the receiver with one that is not attached yet */
+    ck_assert_uint_eq(UA_Server_removeDriver(server, &receiver->drv),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(receiver->drv.free(&receiver->drv), UA_STATUSCODE_GOOD);
+    receiver = UA_GDSReceiver_new();
+    ck_assert_ptr_nonnull(receiver);
+
+    UA_ManagedApplication invalid;
+    initInvalidCertificateTypes(&invalid, _i);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &invalid,
+                                                           NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    app.browseName = UA_QUALIFIEDNAME(1, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDriver(server, &receiver->drv),
+                      UA_STATUSCODE_GOOD);
+
+    startup();
+    ck_assert(!nodeExists(invalid.nodeId));
+    assertManagedApplicationNode(&app);
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+
+    /* The receiver keeps the application and leaves it out at every start */
+    lockServer(server);
+    receiver->drv.stop(&receiver->drv);
+    UA_StatusCode res = receiver->drv.start(&receiver->drv);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(!nodeExists(invalid.nodeId));
+    assertManagedApplicationNode(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              invalid.nodeId),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* The start leaves out an Object that cannot be added and serves the other
+ * applications. The receiver does not remove the node that has the NodeId. */
 START_TEST(managedApplicationNodeIdConflict) {
     startup();
     lockServer(server);
@@ -1204,20 +1305,21 @@ START_TEST(managedApplicationNodeIdConflict) {
                       UA_STATUSCODE_GOOD);
 
     lockServer(server);
-    ck_assert_uint_eq(receiver->drv.start(&receiver->drv),
-                      UA_STATUSCODE_BADNODEIDEXISTS);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_GOOD);
     unlockServer(server);
-    ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
-    ck_assert(!nodeExists(app.nodeId));
-    ck_assert(nodeExists(UA_NS0ID(SERVER)));
+    ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STARTED);
+    assertManagedApplicationNode(&app);
+    UA_NodeId typeId;
+    ck_assert_uint_eq(UA_Server_getNodeType(server, UA_NS0ID(SERVER), &typeId),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId serverType = UA_NS0ID(SERVERTYPE);
+    ck_assert(UA_NodeId_equal(&typeId, &serverType));
 
+    /* The receiver keeps the application */
     ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(
                           receiver, conflicting.nodeId),
                       UA_STATUSCODE_GOOD);
-    lockServer(server);
-    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_GOOD);
-    unlockServer(server);
-    assertManagedApplicationNode(&app);
+    ck_assert(nodeExists(UA_NS0ID(SERVER)));
 
     /* The started receiver rejects the application and does not store it */
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver,
@@ -2182,6 +2284,23 @@ initWritableApplication(UA_ManagedApplication *app, char *name) {
     trustListCallback.trustList = &emptyTrustList;
 }
 
+/* Write the TrustList to the TrustList open for writing */
+static UA_StatusCode
+writeOpenTrustListFile(const UA_NodeId *fileId, UA_UInt32 handle,
+                       const UA_TrustListDataType *trustList) {
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_encodeBinary(trustList,
+                                      &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE],
+                                      &encoded, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&input[1], &encoded, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_StatusCode res = callObjectMethod(fileId, "Write", 2, input, NULL);
+    UA_ByteString_clear(&encoded);
+    return res;
+}
+
 /* Open, write and CloseAndUpdate. A failed CloseAndUpdate keeps the handle,
  * so it is closed. */
 static UA_StatusCode
@@ -2192,19 +2311,12 @@ writeTrustListFile(const UA_NodeId *fileId,
                                  UA_OPENFILEMODE_ERASEEXISTING, &handle);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    UA_ByteString encoded = UA_BYTESTRING_NULL;
-    ck_assert_uint_eq(UA_encodeBinary(trustList,
-                                      &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE],
-                                      &encoded, NULL),
-                      UA_STATUSCODE_GOOD);
-    UA_Variant input[2], output;
-    UA_Variant_setScalar(&input[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
-    UA_Variant_setScalar(&input[1], &encoded, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    res = callObjectMethod(fileId, "Write", 2, input, NULL);
-    UA_ByteString_clear(&encoded);
+    res = writeOpenTrustListFile(fileId, handle, trustList);
+    UA_Variant input, output;
+    UA_Variant_setScalar(&input, &handle, &UA_TYPES[UA_TYPES_UINT32]);
     UA_Variant_init(&output);
     if(res == UA_STATUSCODE_GOOD)
-        res = callObjectMethod(fileId, "CloseAndUpdate", 1, input, &output);
+        res = callObjectMethod(fileId, "CloseAndUpdate", 1, &input, &output);
     if(res == UA_STATUSCODE_GOOD) {
         /* ApplyChanges is required */
         ck_assert(UA_Variant_hasScalarType(&output,
@@ -2212,7 +2324,7 @@ writeTrustListFile(const UA_NodeId *fileId,
         ck_assert(*(UA_Boolean*)output.data);
         UA_Variant_clear(&output);
     } else {
-        callObjectMethod(fileId, "Close", 1, input, NULL);
+        callObjectMethod(fileId, "Close", 1, &input, NULL);
     }
     return res;
 }
@@ -3170,6 +3282,220 @@ START_TEST(managedApplicationGetRejectedList) {
     UA_Variant_clear(&output);
     clearTrustListCallback();
     clearCertificatesCallback();
+} END_TEST
+
+/* Another Object of the type has the NodeId of an application, so the start
+ * leaves out the Object of the application. The Methods of the type that the
+ * other Object references do not call the application. */
+START_TEST(managedApplicationNodeIdConflictMethods) {
+    const UA_NodeId objectId = UA_NODEID_STRING(1, "managed-app");
+    ck_assert_uint_eq(UA_Server_addObjectNode(
+                          server, objectId, UA_NS0ID(OBJECTSFOLDER),
+                          UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Unmanaged"),
+                          UA_NS0ID(APPLICATIONCONFIGURATIONTYPE),
+                          UA_ObjectAttributes_default, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ManagedApplication conflicting;
+    initManagedApplication(&conflicting);
+    conflicting.nodeId = objectId;
+    conflicting.createSigningRequest = createSigningRequestCallback;
+    conflicting.getRejectedList = getRejectedListCallback;
+    conflicting.applyChanges = applyChangesCallback;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver,
+                                                           &conflicting, NULL),
+                      UA_STATUSCODE_GOOD);
+
+    /* The Object of another application sets the callbacks of the Methods of
+     * the type */
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    app.browseName = UA_QUALIFIEDNAME(1, "Other");
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+    assertManagedApplicationNode(&app);
+
+    CsrArguments args;
+    initCsrArguments(&args);
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(callCreateSigningRequest(
+                          objectId,
+                          UA_NS0ID(SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST),
+                          &args, &csr),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    ck_assert_uint_eq(csr.length, 0);
+    UA_Variant output;
+    UA_Variant_init(&output);
+    ck_assert_uint_eq(callObjectMethodOutputs(&objectId, "GetRejectedList",
+                                              0, NULL, 1, &output),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    ck_assert_uint_eq(callObjectMethodOutputs(&objectId, "ApplyChanges",
+                                              0, NULL, 0, NULL),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    ck_assert_uint_eq(csrCallback.calls, 0);
+    ck_assert_uint_eq(certificatesCallback.calls, 0);
+    ck_assert_uint_eq(applyCallback.calls, 0);
+    clearCsrCallback();
+    clearCertificatesCallback();
+    clearApplyCallback();
+} END_TEST
+
+/* A managed application that removes itself in one of its callbacks */
+static struct {
+    UA_Boolean armed; /* Remove at the next callback */
+    size_t calls;
+    UA_StatusCode result; /* Of UA_GDSReceiver_removeManagedApplication */
+} selfRemoval;
+
+static void
+removeSelf(const UA_NodeId *applicationId) {
+    if(!selfRemoval.armed)
+        return;
+    selfRemoval.armed = false;
+    selfRemoval.calls++;
+    /* The removal can free the memory of applicationId */
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_NodeId_copy(applicationId, &id), UA_STATUSCODE_GOOD);
+    selfRemoval.result = UA_GDSReceiver_removeManagedApplication(receiver, id);
+    UA_NodeId_clear(&id);
+}
+
+static UA_StatusCode
+applyChangesRemovesSelf(UA_Server *s, const UA_NodeId *applicationId,
+                        void *applicationContext,
+                        const UA_ManagedApplicationChanges *changes) {
+    removeSelf(applicationId);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Returns the test certificate as the certificate of the
+ * RsaSha256ApplicationCertificateType */
+static UA_StatusCode
+getCertificatesRemovesSelf(UA_Server *s, const UA_NodeId *applicationId,
+                           void *applicationContext,
+                           const UA_QualifiedName *certificateGroup,
+                           size_t *certificatesSize,
+                           UA_NodeId **certificateTypeIds,
+                           UA_ByteString **certificates) {
+    removeSelf(applicationId);
+    ck_assert_uint_eq(UA_Array_copy(&rsaSha256CertificateType, 1,
+                                    (void**)certificateTypeIds,
+                                    &UA_TYPES[UA_TYPES_NODEID]),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Array_copy(&testCertificates[0], 1,
+                                    (void**)certificates,
+                                    &UA_TYPES[UA_TYPES_BYTESTRING]),
+                      UA_STATUSCODE_GOOD);
+    *certificatesSize = 1;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Returns the empty TrustList */
+static UA_StatusCode
+getTrustListRemovesSelf(UA_Server *s, const UA_NodeId *applicationId,
+                        void *applicationContext,
+                        const UA_QualifiedName *certificateGroup,
+                        UA_TrustListDataType *trustList) {
+    removeSelf(applicationId);
+    return UA_TrustListDataType_copy(&emptyTrustList, trustList);
+}
+
+/* A managed application removes itself in a callback. The Method that called
+ * the callback must not use the freed application: the receiver refuses the
+ * removal or finishes it after the callback. The Method can fail. The
+ * variants remove the application in the callback of:
+ * 0: ApplyChanges (applyChanges)
+ * 1: AddCertificate (applyChanges)
+ * 2: GetCertificates (getCertificates)
+ * 3: Open for reading (getTrustList)
+ * 4: CloseAndUpdate of the DefaultApplicationGroup (getTrustList to verify
+ *    the update)
+ * 5: CloseAndUpdate of the DefaultHttpsGroup (getTrustList to stage the
+ *    TrustList) */
+START_TEST(managedApplicationRemovedInCallback) {
+    memset(&selfRemoval, 0, sizeof(selfRemoval));
+    UA_ManagedApplication app;
+    initWritableApplication(&app, "App");
+    if(_i <= 1)
+        app.applyChanges = applyChangesRemovesSelf;
+    else if(_i == 2)
+        app.getCertificates = getCertificatesRemovesSelf;
+    else
+        app.getTrustList = getTrustListRemovesSelf;
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_QualifiedName groupName = testGroupName(_i == 5 ? 1 : 0);
+    UA_NodeId fileId = findManagedTrustList(&app.nodeId, &groupName);
+    if(_i == 0)
+        ck_assert_uint_eq(writeTrustListFile(&fileId, &emptyTrustList),
+                          UA_STATUSCODE_GOOD);
+
+    /* CloseAndUpdate is called without writeTrustListFile. Its Close after a
+     * failure would not find the TrustList of the removed application. */
+    UA_UInt32 handle = 0;
+    if(_i >= 4) {
+        ck_assert_uint_eq(openFile(&fileId, UA_OPENFILEMODE_WRITE |
+                                   UA_OPENFILEMODE_ERASEEXISTING, &handle),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(writeOpenTrustListFile(&fileId, handle,
+                                                 &emptyTrustList),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    selfRemoval.armed = true;
+    switch(_i) {
+    case 0:
+        callApplyChanges(&app.nodeId);
+        break;
+    case 1: {
+        UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+        callAddCertificate(&fileId, &certificate);
+        break;
+    }
+    case 2: {
+        /* The null CertificateGroupId selects the DefaultApplicationGroup */
+        UA_NodeId groupId = UA_NODEID_NULL;
+        UA_Variant input, output[2];
+        UA_Variant_setScalar(&input, &groupId, &UA_TYPES[UA_TYPES_NODEID]);
+        memset(output, 0, sizeof(output));
+        callObjectMethodOutputs(&app.nodeId, "GetCertificates", 1, &input,
+                                2, output);
+        UA_Variant_clear(&output[0]);
+        UA_Variant_clear(&output[1]);
+        break;
+    }
+    case 3:
+        openFile(&fileId, UA_OPENFILEMODE_READ, &handle);
+        break;
+    default: {
+        UA_Variant input;
+        UA_Variant_setScalar(&input, &handle, &UA_TYPES[UA_TYPES_UINT32]);
+        callObjectMethod(&fileId, "CloseAndUpdate", 1, &input, NULL);
+        break;
+    }
+    }
+    ck_assert_uint_eq(selfRemoval.calls, 1);
+
+    /* Run the EventLoop for a removal after the callback */
+    UA_Server_run_iterate(server, false);
+
+    /* The application is removed once: in the callback, or now if the
+     * receiver refused the removal in the callback */
+    UA_StatusCode expected = (selfRemoval.result == UA_STATUSCODE_GOOD) ?
+        UA_STATUSCODE_BADNODEIDUNKNOWN : UA_STATUSCODE_GOOD;
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      expected);
+    ck_assert(!nodeExists(app.nodeId));
+    ck_assert(!nodeExists(fileId));
+
+    UA_NodeId_clear(&fileId);
+    clearTrustListCallback();
+    clearApplyCallback();
 } END_TEST
 
 /* Without an RSA endpoint, no certificate type can be updated. The
@@ -4276,6 +4602,151 @@ START_TEST(managedApplicationRolePermissions) {
     UA_NodeId_clear(&additionalOpen);
     UA_NodeId_clear(&additionalCloseAndUpdate);
 } END_TEST
+
+static UA_Boolean
+canRead(const UA_NodeId *nodeId) {
+    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
+    UA_Byte accessLevel =
+        ac->getUserAccessLevel(server, ac, &server->adminSession.sessionId,
+                               NULL, nodeId, NULL);
+    return (accessLevel & UA_ACCESSLEVELMASK_READ) != 0;
+}
+
+static UA_Boolean
+containsNodeId(const UA_NodeId *ids, size_t idsSize, const UA_NodeId *id) {
+    for(size_t i = 0; i < idsSize; i++) {
+        if(UA_NodeId_equal(&ids[i], id))
+            return true;
+    }
+    return false;
+}
+
+/* Add the nodes below the node to the array. The References are forward and
+ * hierarchical. */
+static void
+collectHierarchicalChildren(const UA_NodeId *nodeId, UA_NodeId **ids,
+                            size_t *idsSize) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *nodeId;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.resultMask = UA_BROWSERESULTMASK_NODECLASS;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(br.continuationPoint.length, 0);
+    for(size_t i = 0; i < br.referencesSize; i++) {
+        const UA_NodeId *childId = &br.references[i].nodeId.nodeId;
+        if(containsNodeId(*ids, *idsSize, childId))
+            continue;
+        ck_assert_uint_eq(UA_Array_appendCopy((void**)ids, idsSize, childId,
+                                              &UA_TYPES[UA_TYPES_NODEID]),
+                          UA_STATUSCODE_GOOD);
+        collectHierarchicalChildren(childId, ids, idsSize);
+    }
+    UA_BrowseResult_clear(&br);
+}
+
+/* The Anonymous and AuthenticatedUser Roles browse the node. They read the
+ * value of a Variable. */
+static void
+assertPublicNode(const UA_NodeId *nodeId) {
+    UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, *nodeId, &nodeClass),
+                      UA_STATUSCODE_GOOD);
+    UA_String id = UA_STRING_NULL;
+    ck_assert_uint_eq(UA_NodeId_print(nodeId, &id), UA_STATUSCODE_GOOD);
+    UA_UInt32 publicRoles[2] = {UA_NS0ID_WELLKNOWNROLE_ANONYMOUS,
+                                UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER};
+    for(size_t i = 0; i < 2; i++) {
+        setAdminSessionRole(publicRoles[i]);
+        ck_assert_msg(canBrowse(nodeId),
+                      "Role i=%u cannot browse the shared node %.*s",
+                      (unsigned)publicRoles[i], (int)id.length,
+                      (char*)id.data);
+        ck_assert_msg(nodeClass != UA_NODECLASS_VARIABLE || canRead(nodeId),
+                      "Role i=%u cannot read the shared node %.*s",
+                      (unsigned)publicRoles[i], (int)id.length,
+                      (char*)id.data);
+    }
+    UA_String_clear(&id);
+    UA_Server_deleteSessionAttribute(server, &server->adminSession.sessionId,
+                                     UA_QUALIFIEDNAME(0, "roles"));
+}
+
+/* The Objects of a managed application reference nodes of the types, which
+ * every instance of the types shares. Without copyMethodsOnInstances, these
+ * are the Methods and their arguments. With copyMethodsOnInstances, the copied
+ * Methods still reference the arguments of the types. The receiver restricts
+ * the CertificateGroups of the application, but not these nodes: Anonymous
+ * and AuthenticatedUser still browse the types and read the arguments of their
+ * Methods. Variants 1 and 3 copy the Methods into the Objects. Variants 2 and
+ * 3 add the application to the started receiver. */
+START_TEST(managedApplicationKeepsTypesPublic) {
+    UA_Boolean copyMethods = (_i % 2 == 1);
+    UA_Boolean atRuntime = (_i >= 2);
+    UA_Server_getConfig(server)->copyMethodsOnInstances = copyMethods;
+
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    addAllGroups(&app);
+    if(atRuntime)
+        startup();
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    if(!atRuntime)
+        startup();
+    ck_assert_uint_ne(app.nodeId.namespaceIndex, 0);
+
+    /* The nodes in namespace 0 below the Object belong to the types */
+    UA_NodeId *nodes = NULL;
+    size_t nodesSize = 0;
+    collectHierarchicalChildren(&app.nodeId, &nodes, &nodesSize);
+    UA_NodeId *shared = NULL;
+    size_t sharedSize = 0;
+    for(size_t i = 0; i < nodesSize; i++) {
+        if(nodes[i].namespaceIndex != 0)
+            continue;
+        ck_assert_uint_eq(UA_Array_appendCopy((void**)&shared, &sharedSize,
+                                              &nodes[i],
+                                              &UA_TYPES[UA_TYPES_NODEID]),
+                          UA_STATUSCODE_GOOD);
+    }
+    UA_Array_delete(nodes, nodesSize, &UA_TYPES[UA_TYPES_NODEID]);
+
+    /* The DefaultApplicationGroup and the additional CertificateGroups
+     * reference the nodes of different types */
+    const UA_NodeId expected[] = {
+        UA_NS0ID(SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS),
+        UA_NS0ID(SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS_INPUTARGUMENTS),
+        UA_NS0ID(CERTIFICATEGROUPTYPE_TRUSTLIST_OPENWITHMASKS),
+        UA_NS0ID(CERTIFICATEGROUPTYPE_TRUSTLIST_OPENWITHMASKS_INPUTARGUMENTS),
+        UA_NS0ID(SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE_INPUTARGUMENTS)
+    };
+    for(size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server, expected[i],
+                                                  &nodeClass),
+                          UA_STATUSCODE_GOOD);
+        UA_Boolean copied = copyMethods && nodeClass == UA_NODECLASS_METHOD;
+        ck_assert(containsNodeId(shared, sharedSize, &expected[i]) == !copied);
+    }
+
+    for(size_t i = 0; i < sharedSize; i++)
+        assertPublicNode(&shared[i]);
+
+    /* The types stay public after the removal */
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < sharedSize; i++)
+        assertPublicNode(&shared[i]);
+
+    UA_Array_delete(shared, sharedSize, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_NodeId_clear(&app.nodeId);
+} END_TEST
 #endif
 
 int
@@ -4297,9 +4768,11 @@ main(void) {
     tcase_add_test(tc, managedApplicationDetachedReceiver);
     tcase_add_test(tc, managedApplicationNodesOnStart);
     tcase_add_test(tc, managedApplicationNodesAtRuntime);
+    tcase_add_test(tc, managedApplicationNumericNodeIdZero);
     tcase_add_loop_test(tc, managedApplicationMeetsConditions, 0, 9);
     tcase_add_loop_test(tc, managedApplicationCertificateGroupNodes, 0, 2);
     tcase_add_loop_test(tc, managedApplicationInvalidCertificateTypes, 0, 11);
+    tcase_add_loop_test(tc, managedApplicationInvalidCertificateTypesOnStart, 0, 11);
     tcase_add_test(tc, managedApplicationNodeIdConflict);
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequest, 0, 2);
     tcase_add_loop_test(tc, managedApplicationCreateSigningRequestFails, 0, 6);
@@ -4311,6 +4784,7 @@ main(void) {
     tcase_add_test(tc, managedApplicationRemoveWithOpenTrustList);
 #ifdef UA_ENABLE_RBAC
     tcase_add_loop_test(tc, managedApplicationRolePermissions, 0, 4);
+    tcase_add_loop_test(tc, managedApplicationKeepsTypesPublic, 0, 4);
 #endif
     tcase_add_loop_test(tc, managedApplicationTrustListOpenWithMasks, 0, 8);
     tcase_add_test(tc, managedApplicationTrustListTypeMethod);
@@ -4328,6 +4802,8 @@ main(void) {
     tcase_add_loop_test(tc, trustListsReadableWithStagedCertificate, 0, 2);
     tcase_add_loop_test(tc, managedApplicationGetCertificates, 0, 8);
     tcase_add_loop_test(tc, managedApplicationGetRejectedList, 0, 3);
+    tcase_add_test(tc, managedApplicationNodeIdConflictMethods);
+    tcase_add_loop_test(tc, managedApplicationRemovedInCallback, 0, 6);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);
 #endif
