@@ -1013,7 +1013,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 
     // fill the data
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     retval = gathering->startPoll(server, gathering->context, &outNodeId);
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     for(size_t k = 0; k < 10; ++k) {
@@ -1021,11 +1025,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
         THREAD_JOIN(server_thread);
         UA_fakeSleep(setting.pollingInterval);
         UA_Server_run_iterate(server, false);
-        UA_atomic_store(&running, true);
-        THREAD_CREATE(server_thread, serverloop);
         if(k == 5) {
             gathering->stopPoll(server, gathering->context, &outNodeId);
         }
+        UA_atomic_store(&running, true);
+        THREAD_CREATE(server_thread, serverloop);
         setUInt32(client, outNodeId, (unsigned int)k);
     }
 
