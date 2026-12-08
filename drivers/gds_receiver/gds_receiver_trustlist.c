@@ -151,6 +151,10 @@ gdsTrustListOpen(UA_FileTransferFileBackend *b, const UA_String path, UA_Byte mo
     if(!context || !context->sessionId)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     const UA_NodeId *sessionId = context->sessionId;
+    UA_StatusCode res =
+        UA_GDSReceiver_checkSecurityMode(ctx->drv.server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     UA_UInt32 masks = context->openContext ?
         *(const UA_UInt32*)context->openContext : UA_TRUSTLISTMASKS_ALL;
     if(path.length > 0)
@@ -161,7 +165,7 @@ gdsTrustListOpen(UA_FileTransferFileBackend *b, const UA_String path, UA_Byte mo
     if(mode != UA_OPENFILEMODE_READ && mode != GDS_TRUSTLIST_WRITEMODE)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     UA_GDSCertificateGroupInfo info;
-    UA_StatusCode res = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
+    res = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     if(!info.hasTrustList)

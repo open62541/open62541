@@ -49,7 +49,11 @@ static const TrustListIds userList = TRUSTLISTIDS(DEFAULTUSERTOKENGROUP);
 
 static UA_Server *server;
 static UA_GDSReceiver *receiver;
-static const UA_NodeId otherSession = {1, UA_NODEIDTYPE_NUMERIC, {4711}};
+
+/* A Session besides the admin Session. The PushManagement Methods require an
+ * encrypted SecureChannel (Part 12, 7.4). */
+static UA_SecureChannel otherChannel;
+static UA_NodeId otherSession;
 
 static UA_ByteString
 intermediateCa(void) {
@@ -87,6 +91,27 @@ startServer(UA_Boolean acceptAll) {
     ck_assert_ptr_nonnull(receiver);
     ck_assert_uint_eq(UA_Server_addDriver(server, &receiver->drv), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+
+    /* The other Session. It outlasts the clock advances of the tests. */
+    UA_SecureChannel_init(&otherChannel);
+    otherChannel.state = UA_SECURECHANNELSTATE_OPEN;
+    otherChannel.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
+        if(sc->securityPolicies[i].policyType != UA_SECURITYPOLICYTYPE_NONE) {
+            otherChannel.securityPolicy = &sc->securityPolicies[i];
+            break;
+        }
+    }
+    ck_assert_ptr_nonnull(otherChannel.securityPolicy);
+    UA_CreateSessionRequest request;
+    UA_CreateSessionRequest_init(&request);
+    request.requestedSessionTimeout = sc->maxSessionTimeout;
+    UA_Session *session = NULL;
+    lockServer(server);
+    UA_StatusCode res = UA_Session_create(server, &otherChannel, &request, &session);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    otherSession = session->sessionId; /* A Guid, no copy needed */
 }
 
 static void

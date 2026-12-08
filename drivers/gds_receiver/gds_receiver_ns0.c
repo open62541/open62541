@@ -9,6 +9,9 @@
 #include "gds_receiver_internal.h"
 #include <open62541/plugin/nodestore.h>
 
+/* For the SecureChannel of a Session, which the public API does not show */
+#include "../../src/server/ua_server_internal.h"
+
 #include <stddef.h>
 
 #ifdef UA_ENABLE_DRIVER_GDS_RECEIVER
@@ -23,6 +26,21 @@ checkGDSMethodOutputArguments(size_t outputSize, size_t expectedOutputSize) {
     if(outputSize > expectedOutputSize)
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_GDSReceiver_checkSecurityMode(UA_Server *server, const UA_NodeId *sessionId) {
+    /* The Method callbacks also run without the server lock, for example
+     * from the file transfer driver. The lock is recursive. */
+    lockServer(server);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
+    UA_StatusCode res = UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+    if(session == &server->adminSession ||
+       (session && session->channel &&
+        session->channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT))
+        res = UA_STATUSCODE_GOOD;
+    unlockServer(server);
+    return res;
 }
 
 UA_StatusCode
@@ -340,7 +358,10 @@ updateCertificateAction(UA_Server *server,
                         const UA_NodeId *objectId, void *objectContext,
                         size_t inputSize, const UA_Variant *input,
                         size_t outputSize, UA_Variant *output) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 6, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 6, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -391,7 +412,10 @@ createSigningRequestAction(UA_Server *server,
                            const UA_NodeId *objectId, void *objectContext,
                            size_t inputSize, const UA_Variant *input,
                            size_t outputSize, UA_Variant *output) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -441,7 +465,10 @@ getRejectedListAction(UA_Server *server,
                       const UA_NodeId *objectId, void *objectContext,
                       size_t inputSize, const UA_Variant *input,
                       size_t outputSize, UA_Variant *output) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 0, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -456,7 +483,10 @@ applyChangesAction(UA_Server *server,
                    const UA_NodeId *objectId, void *objectContext,
                    size_t inputSize, const UA_Variant *input,
                    size_t outputSize, UA_Variant *output) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 0);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 0, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
@@ -466,7 +496,10 @@ applyChangesAction(UA_Server *server,
 }
 
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_addCertificateAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Check input types */
@@ -491,7 +524,10 @@ UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_addCertificateAction) {
 }
 
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_removeCertificateAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Check input types */
@@ -513,7 +549,10 @@ UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_removeCertificateAction) {
 }
 
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_openWithMasksAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -533,7 +572,10 @@ UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_openWithMasksAction) {
 }
 
 UA_GDSRECEIVER_METHODCALLBACK(UA_GDSReceiver_closeAndUpdateAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
