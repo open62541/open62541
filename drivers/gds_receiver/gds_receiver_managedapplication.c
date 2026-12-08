@@ -943,7 +943,10 @@ UA_GDSReceiver_hasCertificateType(const UA_ManagedCertificateGroup *group,
 /* UpdateCertificate of a managed application (Part 12, 7.10.5). The
  * certificate is staged until ApplyChanges. */
 static UA_GDSRECEIVER_METHODCALLBACK(managedAppUpdateCertificateAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 6, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 6, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]) ||
@@ -987,7 +990,10 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppUpdateCertificateAction) {
 
 /* CreateSigningRequest of a managed application (Part 12, 7.10.10) */
 static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]) ||
@@ -1003,8 +1009,8 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction) {
     const UA_ByteString *nonce = (const UA_ByteString*)input[4].data;
 
     /* Another Object of the type that the receiver does not manage */
-    UA_GDSManagedApplication *ma =
-        findManagedApplication((UA_GDSReceiverContext*)methodContext, objectId);
+    UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
+    UA_GDSManagedApplication *ma = findManagedApplication(ctx, objectId);
     if(!ma)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     UA_ManagedApplication *app = &ma->app;
@@ -1025,6 +1031,16 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppCreateSigningRequestAction) {
      * callback gets only a Nonce of at least 32 bytes. */
     if(regeneratePrivateKey && nonce->length < 32)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    /* Bad_TransactionPending if a transaction is active for another Session.
+     * The transaction is shared with the ServerConfiguration and the other
+     * applications. */
+    UA_GDSTransaction *transaction = &ctx->transaction;
+    if(transaction->applyChangesQueued)
+        return UA_STATUSCODE_BADTRANSACTIONPENDING;
+    if(transaction->state != UA_GDSTRANSACTIONSTATE_FRESH &&
+       (!sessionId || !UA_NodeId_equal(&transaction->sessionId, sessionId)))
+        return UA_STATUSCODE_BADTRANSACTIONPENDING;
 
     UA_ByteString *csr = UA_ByteString_new();
     if(!csr)
@@ -1083,7 +1099,10 @@ setArrayOutput(UA_Variant *output, void *data, size_t size,
  * only the certificates of the CertificateTypes of the CertificateGroup. A
  * CertificateGroup without CertificateTypes has no certificates. */
 static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetCertificatesAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 2);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 1, outputSize, 2);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]))
@@ -1136,7 +1155,10 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetCertificatesAction) {
 /* GetRejectedList of a managed application (Part 12, 7.10.12). The list is
  * empty without the getRejectedList callback. */
 static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetRejectedListAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 1);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 0, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Another Object of the type that the receiver does not manage */
@@ -1167,7 +1189,10 @@ static UA_GDSRECEIVER_METHODCALLBACK(managedAppGetRejectedListAction) {
 /* ApplyChanges of a managed application (Part 12, 7.10.9). It applies the
  * transaction of its Session if the transaction belongs to the Object. */
 static UA_GDSRECEIVER_METHODCALLBACK(managedAppApplyChangesAction) {
-    UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 0);
+    UA_StatusCode res = UA_GDSReceiver_checkSecurityMode(server, sessionId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = checkGDSMethodArguments(inputSize, 0, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Another Object of the type that the receiver does not manage */
