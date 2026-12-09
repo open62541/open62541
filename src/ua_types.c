@@ -123,6 +123,7 @@ UA_DataType_clear(UA_DataType *type) {
     for(size_t j = 0; j < type->membersSize; ++j) {
         const UA_DataTypeMember *m = &type->members[j];
         UA_free((void*)(uintptr_t)m->memberName);
+        UA_free((void*)(uintptr_t)m->description);
     }
 #endif
     UA_NodeId_clear(&type->typeId);
@@ -186,6 +187,7 @@ UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2) {
                 m2->memberType = t2;
 #ifdef UA_ENABLE_TYPEDESCRIPTION
             m2->memberName = NULL;
+            m2->description = NULL;
             nameLen = strlen(m1->memberName) + 1;
             char *mName = (char*)UA_malloc(nameLen);
             if(!mName) {
@@ -194,6 +196,18 @@ UA_DataType_copy(const UA_DataType *t1, UA_DataType *t2) {
             }
             memcpy(mName, m1->memberName, nameLen);
             *(void**)(uintptr_t)&m2->memberName = mName;
+
+            /* The description is optional */
+            if(m1->description) {
+                size_t descrLen = strlen(m1->description) + 1;
+                char *mDescr = (char*)UA_malloc(descrLen);
+                if(!mDescr) {
+                    res = UA_STATUSCODE_BADOUTOFMEMORY;
+                    goto errout;
+                }
+                memcpy(mDescr, m1->description, descrLen);
+                *(void**)(uintptr_t)&m2->description = mDescr;
+            }
 #endif
         }
     }

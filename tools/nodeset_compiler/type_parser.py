@@ -8,7 +8,7 @@ import re
 import logging
 from collections import OrderedDict
 
-from .datatypes import QualifiedName, NodeId
+from .datatypes import QualifiedName, NodeId, LocalizedText
 
 try:
     from .opaque_type_mapping import get_base_type_for_opaque as get_base_type_for_opaque_ns0
@@ -99,6 +99,16 @@ def get_definition_fields(definition):
             if child.nodeType == child.ELEMENT_NODE and
             child.localName == "Field"]
 
+def get_field_description(field):
+    """Return the first non-empty Description of a Field, as the runtime
+    nodeset loader does."""
+    for child in field.childNodes:
+        if child.nodeType == child.ELEMENT_NODE and child.localName == "Description":
+            text = LocalizedText(child).text
+            if text:
+                return text
+    return None
+
 
 def has_native_types(root):
     """Whether a NodeSet owns static layouts, including simple type aliases."""
@@ -160,6 +170,7 @@ class EnumerationType(Type):
         Type.__init__(self, outname, namespace, name, description)
         self.pointerfree = True
         self.elements = OrderedDict()
+        self.descriptions = {}
         self.isOptionSet = False
         self.lengthInBits = 32
 
@@ -223,6 +234,7 @@ class EnumerationType(Type):
             if result.isOptionSet:
                 value = 1 << value
             result.elements[field.getAttribute("Name")] = str(value)
+            result.descriptions[field.getAttribute("Name")] = get_field_description(field)
         return result
 
     def _set_representation(self):
@@ -284,6 +296,7 @@ class StructMember:
         self.member_type = member_type
         self.is_array = is_array
         self.is_optional = is_optional
+        self.description = None
         self.data_type_id = (data_type_id if data_type_id is not None else
                              member_type.nodeId)
 
@@ -422,6 +435,7 @@ class StructType(Type):
             member = StructMember(name, member_type, is_array, is_optional,
                                   data_type_id=memberid)
             member.original_name = original_name
+            member.description = get_field_description(f)
             self.members.append(member)
 
         self.update_pointerfree()

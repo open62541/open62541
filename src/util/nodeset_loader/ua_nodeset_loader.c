@@ -190,6 +190,7 @@ typedef enum {
     XML_SCOPE_NAMESPACE_URIS,
     XML_SCOPE_REFERENCES,
     XML_SCOPE_DEFINITION,
+    XML_SCOPE_FIELD,
     XML_SCOPE_ARRAY_DIMENSIONS
 } XmlScope;
 
@@ -344,7 +345,12 @@ processElement(NodeSet *nodeset, XmlCursor *cursor, XmlScope scope, NL_Node *nod
         if(!strcmp(name, "Field")) {
             if(!UA_NodeSet_addDataTypeField(nodeset, node, &attributes))
                 return false;
-            cursor->position = element->subtreeEnd;
+            return processChildren(nodeset, cursor, element, XML_SCOPE_FIELD, node);
+        }
+    } else if(scope == XML_SCOPE_FIELD) {
+        if(!strcmp(name, "Description")) {
+            char *content = xmlTokenLeafContent(cursor, element);
+            UA_NodeSet_setDataTypeFieldDescription(node, &attributes, content);
             return true;
         }
     } else if(scope == XML_SCOPE_ARRAY_DIMENSIONS) {
