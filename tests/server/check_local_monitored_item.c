@@ -864,6 +864,7 @@ typedef struct {
 static UA_DataTypeMember members[1] = {
     {
         UA_TYPENAME("p")           /* .memberName */
+        UA_TYPENAME(NULL)          /* .description */
         &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
         0,                         /* .padding */
         false,                     /* .isArray */

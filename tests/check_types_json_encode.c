@@ -33,12 +33,12 @@ typedef struct {
 } JsonOptionalStructure;
 
 static UA_DataTypeMember jsonOptionalStructureMembers[3] = {
-    {UA_TYPENAME("Required") &UA_TYPES[UA_TYPES_INT16], 0, false, false},
-    {UA_TYPENAME("Optional") &UA_TYPES[UA_TYPES_FLOAT],
+    {UA_TYPENAME("Required") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_INT16], 0, false, false},
+    {UA_TYPENAME("Optional") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_FLOAT],
      offsetof(JsonOptionalStructure, optional) -
          offsetof(JsonOptionalStructure, required) - sizeof(UA_Int16),
      false, true},
-    {UA_TYPENAME("OptionalValues") &UA_TYPES[UA_TYPES_INT32],
+    {UA_TYPENAME("OptionalValues") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_INT32],
      offsetof(JsonOptionalStructure, optionalValuesSize) -
          offsetof(JsonOptionalStructure, optional) - sizeof(void*),
      true, true}
@@ -57,11 +57,11 @@ typedef struct {
 } JsonUnion;
 
 static UA_DataTypeMember jsonUnionMembers[3] = {
-    {UA_TYPENAME("Number") &UA_TYPES[UA_TYPES_DOUBLE],
+    {UA_TYPENAME("Number") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_DOUBLE],
      offsetof(JsonUnion, fields.number), false, false},
-    {UA_TYPENAME("Text") &UA_TYPES[UA_TYPES_STRING],
+    {UA_TYPENAME("Text") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_STRING],
      offsetof(JsonUnion, fields.text), false, false},
-    {UA_TYPENAME("Values") &UA_TYPES[UA_TYPES_INT16],
+    {UA_TYPENAME("Values") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_INT16],
      offsetof(JsonUnion, fields.values), true, false}
 };
 

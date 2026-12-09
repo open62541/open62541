@@ -95,6 +95,7 @@ typedef struct {
 } NL_VariableNode;
 typedef struct {
     char *name;
+    UA_LocalizedText description; /* The first Description of the Field */
     UA_NodeId dataType;
     UA_Int32 valueRank;
     UA_Int64 value;
@@ -179,6 +180,8 @@ bool UA_NodeSet_addAlias(NodeSet *nodeset, const XmlAttributes *attributes, char
 UA_StatusCode UA_NodeSet_addNamespace(NodeSet *nodeset, const UA_String namespaceUri);
 bool UA_NodeSet_addDataTypeDefinition(NL_Node *node, const XmlAttributes *attributes);
 bool UA_NodeSet_addDataTypeField(NodeSet *nodeset, NL_Node *node, const XmlAttributes *attributes);
+void UA_NodeSet_setDataTypeFieldDescription(NL_Node *node, const XmlAttributes *attributes,
+                                             char *text);
 void UA_NodeSet_setLocalizedText(UA_LocalizedText *target, const XmlAttributes *attributes,
                                  char *text);
 

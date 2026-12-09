@@ -19,6 +19,28 @@
 
 #ifdef UA_TYPES_STRUCTUREDESCRIPTION
 
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+static UA_StatusCode
+fromFieldDescription(const UA_LocalizedText *descr, const char **out) {
+    *out = NULL;
+    if(descr->text.length == 0)
+        return UA_STATUSCODE_GOOD;
+    char *s = (char*)UA_malloc(descr->text.length + 1);
+    if(!s)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    memcpy(s, descr->text.data, descr->text.length);
+    s[descr->text.length] = '\0';
+    *out = s;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+toFieldDescription(const char *descr, UA_LocalizedText *out) {
+    UA_String text = UA_STRING((char*)(uintptr_t)descr);
+    return UA_String_copy(&text, &out->text);
+}
+#endif
+
 static UA_StatusCode
 fromDescription(UA_DataType *type, const UA_DataTypeDescription *descr) {
     memset(type, 0, sizeof(UA_DataType));
@@ -253,6 +275,9 @@ UA_DataType_fromStructureDescription(UA_DataType *type,
                  UA_DataType_clear(type); return UA_STATUSCODE_BADOUTOFMEMORY);
         memcpy((char*)(uintptr_t)dtm->memberName, sf->name.data, sf->name.length);
         *(char*)(uintptr_t)&dtm->memberName[sf->name.length] = '\0';
+
+        res = fromFieldDescription(&sf->description, &dtm->description);
+        UA_CHECK_STATUS(res, UA_DataType_clear(type); return res);
 #endif
 
         /* Memory size and padding for the scalar case. A supported
@@ -409,6 +434,8 @@ UA_DataType_toStructureDescription(const UA_DataType *type,
 #ifdef UA_ENABLE_TYPEDESCRIPTION
         UA_String name = UA_STRING((char*)(uintptr_t)dtm->memberName);
         res = UA_String_copy(&name, &sf->name);
+        if(res == UA_STATUSCODE_GOOD)
+            res = toFieldDescription(dtm->description, &sf->description);
         if(res != UA_STATUSCODE_GOOD) {
             UA_StructureDescription_clear(descr);
             return res;
@@ -490,6 +517,9 @@ UA_DataType_fromEnumDescription(UA_DataType *type,
                  UA_DataType_clear(type); return UA_STATUSCODE_BADOUTOFMEMORY);
         memcpy((char*)(uintptr_t)dtm->memberName, ef->name.data, ef->name.length);
         *(char*)(uintptr_t)&dtm->memberName[ef->name.length] = '\0';
+
+        res = fromFieldDescription(&ef->description, &dtm->description);
+        UA_CHECK_STATUS(res, UA_DataType_clear(type); return res);
 #endif
     }
 
@@ -528,6 +558,8 @@ UA_DataType_toEnumDescription(const UA_DataType *type,
             res = UA_String_copy(&name, &ef->name);
         if(res == UA_STATUSCODE_GOOD)
             res = UA_String_copy(&name, &ef->displayName.text);
+        if(res == UA_STATUSCODE_GOOD)
+            res = toFieldDescription(dtm->description, &ef->description);
         if(res != UA_STATUSCODE_GOOD) {
             UA_EnumDescription_clear(descr);
             return res;

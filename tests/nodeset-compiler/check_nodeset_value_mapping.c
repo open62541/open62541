@@ -17,8 +17,8 @@ START_TEST(loadValues) {
     UA_Server_addNamespace(server, "urn:unrelated:second");
     UA_UInt16 a = UA_Server_addNamespace(server, "urn:open62541:test:map-a");
     UA_DataTypeMember members[] = {
-        {UA_TYPENAME("Target") &UA_TYPES[UA_TYPES_NODEID], 0, false, false},
-        {UA_TYPENAME("Label") &UA_TYPES[UA_TYPES_QUALIFIEDNAME],
+        {UA_TYPENAME("Target") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_NODEID], 0, false, false},
+        {UA_TYPENAME("Label") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_QUALIFIEDNAME],
          offsetof(MappingRecord, label) - sizeof(UA_NodeId), false, false}};
     UA_DataType type;
     memset(&type, 0, sizeof(type));

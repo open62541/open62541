@@ -42,6 +42,7 @@ static UA_DataTypeMember members[3] = {
     /* x */
     {
         UA_TYPENAME("x")           /* .memberName */
+        UA_TYPENAME(NULL)          /* .description */
         &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
         0,                         /* .padding */
         false,                     /* .isArray */
@@ -51,6 +52,7 @@ static UA_DataTypeMember members[3] = {
     /* y */
     {
         UA_TYPENAME("y")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],
         padding_y,
         false,
@@ -60,6 +62,7 @@ static UA_DataTypeMember members[3] = {
     /* z */
     {
         UA_TYPENAME("z")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],
         padding_z,
         false,
@@ -96,6 +99,7 @@ static UA_DataTypeMember Opt_members[4] = {
         /* a */
         {
                 UA_TYPENAME("a")           /* .memberName */
+                UA_TYPENAME(NULL)          /* .description */
                 &UA_TYPES[UA_TYPES_INT16], /* .memberType */
                 0,                         /* .padding */
                 false,                     /* .isArray */
@@ -104,6 +108,7 @@ static UA_DataTypeMember Opt_members[4] = {
         /* b */
         {
                 UA_TYPENAME("b")
+                UA_TYPENAME(NULL) /* .description */
                 &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
                 offsetof(Opt,b) - offsetof(Opt,a) - sizeof(UA_Int16),
                 false,
@@ -112,6 +117,7 @@ static UA_DataTypeMember Opt_members[4] = {
         /* c */
         {
                 UA_TYPENAME("c")
+                UA_TYPENAME(NULL) /* .description */
                 &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
                 offsetof(Opt,c) - offsetof(Opt,b) - sizeof(void *),
                 false,
@@ -120,6 +126,7 @@ static UA_DataTypeMember Opt_members[4] = {
         /* d */
         {
                 UA_TYPENAME("d")
+                UA_TYPENAME(NULL) /* .description */
                 &UA_TYPES[UA_TYPES_STRING], /* .memberType */
                 offsetof(Opt,d) - offsetof(Opt,c) - sizeof(void *),
                 false,
@@ -158,6 +165,7 @@ typedef struct {
 static UA_DataTypeMember ArrayOptStruct_members[4] = {
     {
         UA_TYPENAME("Measurement description") /* .memberName */
+        UA_TYPENAME(NULL)                      /* .description */
         &UA_TYPES[UA_TYPES_STRING],            /* .memberType */
         0,                                     /* .padding */
         false,                                 /* .isArray */
@@ -165,6 +173,7 @@ static UA_DataTypeMember ArrayOptStruct_members[4] = {
     },
     {
         UA_TYPENAME("TestArray1") /* .memberName */
+        UA_TYPENAME(NULL)         /* .description */
         &UA_TYPES[UA_TYPES_STRING], /* .memberType */
         offsetof(OptArray, bSize) - offsetof(OptArray, description) - sizeof(UA_String),               /* .padding */
         true,                      /* .isArray */
@@ -172,6 +181,7 @@ static UA_DataTypeMember ArrayOptStruct_members[4] = {
     },
     {
         UA_TYPENAME("TestArray2")  /* .memberName */
+        UA_TYPENAME(NULL)          /* .description */
         &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
         offsetof(OptArray, cSize) - offsetof(OptArray, b) - sizeof(void *),               /* .padding */
         true,                      /* .isArray */
@@ -179,6 +189,7 @@ static UA_DataTypeMember ArrayOptStruct_members[4] = {
     },
     {
         UA_TYPENAME("TestArray3")  /* .memberName */
+        UA_TYPENAME(NULL)          /* .description */
         &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
         offsetof(OptArray, dSize) - offsetof(OptArray, c) - sizeof(void *),               /* .padding */
         true,                      /* .isArray */
@@ -217,6 +228,7 @@ typedef struct {
 static UA_DataTypeMember Uni_members[2] = {
         {
                 UA_TYPENAME("optionA")
+                UA_TYPENAME(NULL) /* .description */
                 &UA_TYPES[UA_TYPES_DOUBLE], /* .memberType */
                 offsetof(Uni, fields.optionA),
                 false,
@@ -224,6 +236,7 @@ static UA_DataTypeMember Uni_members[2] = {
         },
         {
                 UA_TYPENAME("optionB")
+                UA_TYPENAME(NULL) /* .description */
                 &UA_TYPES[UA_TYPES_STRING], /* .memberType */
                 offsetof(Uni, fields.optionB),
                 false,
@@ -270,6 +283,7 @@ extern UA_DataType selfContainingUnionType;
 static UA_DataTypeMember SelfContainingUnion_members[2] = {
 {
     UA_TYPENAME("_double")                            /* .memberName */
+    UA_TYPENAME(NULL)                                 /* .description */
     &UA_TYPES[UA_TYPES_DOUBLE],                       /* .memberType */
     offsetof(UA_SelfContainingUnion, fields._double), /* .padding */
     false,                                            /* .isArray */
@@ -277,6 +291,7 @@ static UA_DataTypeMember SelfContainingUnion_members[2] = {
 },
 {
     UA_TYPENAME("Array")                              /* .memberName */
+    UA_TYPENAME(NULL)                                 /* .description */
     &selfContainingUnionType,                         /* .memberType */
     offsetof(UA_SelfContainingUnion, fields.array),   /* .padding */
     true,                                             /* .isArray */

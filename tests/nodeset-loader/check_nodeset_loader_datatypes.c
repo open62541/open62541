@@ -115,6 +115,35 @@ START_TEST(importFlattenedInheritance) {
     UA_ExtensionObject_clear(&description);
 } END_TEST
 
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+/* The first Description of a Field is kept, also for inherited fields. The
+ * DataTypeDefinition attribute returns it. */
+START_TEST(importFieldDescriptions) {
+    const UA_DataType *grandchild = findType(6013);
+    ck_assert_ptr_nonnull(grandchild);
+    ck_assert_uint_eq(grandchild->membersSize, 3);
+    ck_assert_str_eq(grandchild->members[0].description, "The record identifier");
+    ck_assert_str_eq(grandchild->members[1].description, "The measured value");
+    ck_assert_ptr_null(grandchild->members[2].description);
+
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = UA_NODEID_NUMERIC(namespaceIndex, 6013);
+    rvi.attributeId = UA_ATTRIBUTEID_DATATYPEDEFINITION;
+    UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert_uint_eq(dv.status, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&dv.value, &UA_TYPES[UA_TYPES_STRUCTUREDEFINITION]));
+    const UA_StructureDefinition *sd = (const UA_StructureDefinition*)dv.value.data;
+    ck_assert_uint_eq(sd->fieldsSize, 3);
+    UA_String identifier = UA_STRING("The record identifier");
+    UA_String measurement = UA_STRING("The measured value");
+    ck_assert(UA_String_equal(&sd->fields[0].description.text, &identifier));
+    ck_assert(UA_String_equal(&sd->fields[1].description.text, &measurement));
+    ck_assert_uint_eq(sd->fields[2].description.text.length, 0);
+    UA_DataValue_clear(&dv);
+} END_TEST
+#endif
+
 START_TEST(resolveOpaqueSubtypeAncestors) {
     const UA_DataType *picture = findType(3001);
     ck_assert_ptr_nonnull(picture);
@@ -204,6 +233,9 @@ testSuite(void) {
     tcase_add_test(testCase, resolveEncodingDirections);
     tcase_add_test(testCase, importEmptyStructures);
     tcase_add_test(testCase, importFlattenedInheritance);
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    tcase_add_test(testCase, importFieldDescriptions);
+#endif
     tcase_add_test(testCase, resolveOpaqueSubtypeAncestors);
     tcase_add_test(testCase, importPolymorphicAndRecursiveFields);
     tcase_add_test(testCase, rejectMatrixFields);

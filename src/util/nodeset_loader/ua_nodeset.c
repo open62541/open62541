@@ -788,6 +788,20 @@ UA_NodeSet_addDataTypeField(NodeSet *nodeset, NL_Node *node, const XmlAttributes
     return true;
 }
 
+/* A Field can have a Description for each locale. The UA_DataType members
+ * keep one description only. Use the first one. */
+void
+UA_NodeSet_setDataTypeFieldDescription(NL_Node *node, const XmlAttributes *attributes,
+                                       char *text) {
+    NL_DataTypeDefinition *def = ((NL_DataTypeNode *)node)->definition;
+    if(!def || def->fieldsSize == 0 || !text)
+        return;
+    NL_DataTypeDefinitionField *field = &def->fields[def->fieldsSize - 1];
+    if(field->description.text.length > 0)
+        return;
+    UA_NodeSet_setLocalizedText(&field->description, attributes, text);
+}
+
 bool
 UA_NodeSet_addAlias(NodeSet *nodeset, const XmlAttributes *attributes, char *idString) {
     char *name = getAttributeValue(attributes, "Alias");
