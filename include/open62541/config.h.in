@@ -15,6 +15,11 @@
 #define UA_OPEN62541_VER_COMMIT "${OPEN62541_VER_COMMIT}"
 #define UA_OPEN62541_VERSION "${OPEN62541_VERSION}"
 
+/* Include application-provided definitions before the platform headers. */
+#ifdef UA_ARCH_HEADER
+# include UA_ARCH_HEADER
+#endif
+
 /**
  * Feature Options
  * ---------------
