@@ -65,10 +65,18 @@ markSemanticsChanged(UA_Server *server, const UA_NodeId *affected) {
 
 /* Floating-point types: the integer magnitude approach would truncate the
  * fractional part, so subtract directly in UA_Double. This is safe from
- * overflow and exact (Float widens to Double without loss). */
+ * overflow and exact (Float widens to Double without loss).
+ * Per OPC UA Part 4 Table 130, report a single notification when entering NaN
+ * and keep NaN <-> finite transitions observable; also avoid Inf - Inf = NaN. */
 #define UA_DETECT_DEADBAND_FLOAT(TYPE) do {                                 \
     TYPE v1 = *(const TYPE*)data1;                                         \
     TYPE v2 = *(const TYPE*)data2;                                         \
+    UA_Boolean v1Nan = (v1 != v1);                                         \
+    UA_Boolean v2Nan = (v2 != v2);                                         \
+    if(v1Nan || v2Nan)                                                     \
+        return (v1Nan != v2Nan);                                           \
+    if(v1 == v2)                                                           \
+        return false;                                                      \
     UA_Double diff = (v1 > v2) ? (UA_Double)v1 - (UA_Double)v2             \
                                : (UA_Double)v2 - (UA_Double)v1;            \
     return (diff > deadband);                                              \
