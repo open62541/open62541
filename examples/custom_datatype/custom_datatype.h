@@ -72,6 +72,7 @@ static void setupCustomTypes(void) {
     /* x */
     Point_members[0] = (UA_DataTypeMember){
         UA_TYPENAME("x")           /* .memberName */
+        UA_TYPENAME(NULL)          /* .description */
         &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
         0,                         /* .padding */
         false,                     /* .isArray */
@@ -81,6 +82,7 @@ static void setupCustomTypes(void) {
     /* y */
     Point_members[1] = (UA_DataTypeMember){
         UA_TYPENAME("y")               /* .memberName */
+        UA_TYPENAME(NULL)              /* .description */
             &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
             Point_padding_y,           /* .padding */
             false,                     /* .isArray */
@@ -90,6 +92,7 @@ static void setupCustomTypes(void) {
     /* z */
     Point_members[2] = (UA_DataTypeMember){
             UA_TYPENAME("z")           /* .memberName */
+            UA_TYPENAME(NULL)          /* .description */
             &UA_TYPES[UA_TYPES_FLOAT], /* .memberType */
             Point_padding_z,           /* .padding */
             false,                     /* .isArray */
@@ -114,6 +117,7 @@ static void setupCustomTypes(void) {
 
     Measurements_members[0] = (UA_DataTypeMember) {
         UA_TYPENAME("Measurement description") /* .memberName */
+        UA_TYPENAME(NULL)                      /* .description */
         &UA_TYPES[UA_TYPES_STRING],            /* .memberType */
         0,                                     /* .padding */
         false,                                 /* .isArray */
@@ -122,6 +126,7 @@ static void setupCustomTypes(void) {
 
     Measurements_members[1] = (UA_DataTypeMember) {
         UA_TYPENAME("Measurements")            /* .memberName */
+        UA_TYPENAME(NULL)                      /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],             /* .memberType */
         0,                                     /* .padding */
         true,                                  /* .isArray */
@@ -147,6 +152,7 @@ static void setupCustomTypes(void) {
     /* a */
     Opt_members[0] = (UA_DataTypeMember) {
         UA_TYPENAME("a")                                      /* .memberName */
+        UA_TYPENAME(NULL)                                     /* .description */
         &UA_TYPES[UA_TYPES_INT16],                            /* .memberType */
         0,                                                    /* .padding */
         false,                                                /* .isArray */
@@ -156,6 +162,7 @@ static void setupCustomTypes(void) {
     /* b */
     Opt_members[1] = (UA_DataTypeMember) {
         UA_TYPENAME("b")                                      /* .memberName */
+        UA_TYPENAME(NULL)                                     /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],                            /* .memberType */
         offsetof(Opt, b) - offsetof(Opt, a) - sizeof(UA_Int16), /* .padding */
         false,                                                /* .isArray */
@@ -165,6 +172,7 @@ static void setupCustomTypes(void) {
     /* c */
     Opt_members[2] = (UA_DataTypeMember) {
         UA_TYPENAME("c")                                      /* .memberName */
+        UA_TYPENAME(NULL)                                     /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],                            /* .memberType */
         offsetof(Opt, c) - offsetof(Opt, b) - sizeof(void *),   /* .padding */
         false,                                                /* .isArray */
@@ -189,6 +197,7 @@ static void setupCustomTypes(void) {
 
     Uni_members[0] = (UA_DataTypeMember) {
         UA_TYPENAME("optionA")         /* .memberName */
+        UA_TYPENAME(NULL)              /* .description */
         &UA_TYPES[UA_TYPES_DOUBLE],    /* .memberType */
         (UA_Byte)(offsetof(Uni, fields.optionA) - 0), /* .padding */
         false,                         /* .isArray */
@@ -197,6 +206,7 @@ static void setupCustomTypes(void) {
 
     Uni_members[1] = (UA_DataTypeMember) {
         UA_TYPENAME("optionB")         /* .memberName */
+        UA_TYPENAME(NULL)              /* .description */
         &UA_TYPES[UA_TYPES_STRING],    /* .memberType */
         (UA_Byte)(offsetof(Uni, fields.optionB) - 0), /* .padding */
         false,                         /* .isArray */

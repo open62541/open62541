@@ -33,12 +33,12 @@ START_TEST(binaryQualifiedName) {
 START_TEST(xmlBinaryBody) {
     typedef struct { UA_NodeId id; } Child;
     typedef struct { UA_NodeId id; UA_QualifiedName name; UA_ExtensionObject child; } Parent;
-    UA_DataTypeMember childMember = {UA_TYPENAME("Id") &UA_TYPES[UA_TYPES_NODEID], 0, false, false};
+    UA_DataTypeMember childMember = {UA_TYPENAME("Id") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_NODEID], 0, false, false};
     UA_DataTypeMember parentMembers[] = {
-        {UA_TYPENAME("Id") &UA_TYPES[UA_TYPES_NODEID], 0, false, false},
-        {UA_TYPENAME("Name") &UA_TYPES[UA_TYPES_QUALIFIEDNAME],
+        {UA_TYPENAME("Id") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_NODEID], 0, false, false},
+        {UA_TYPENAME("Name") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_QUALIFIEDNAME],
          offsetof(Parent, name) - sizeof(UA_NodeId), false, false},
-        {UA_TYPENAME("Child") &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
+        {UA_TYPENAME("Child") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
          offsetof(Parent, child) - offsetof(Parent, name) - sizeof(UA_QualifiedName), false, false}};
     UA_DataType types[2];
     memset(types, 0, sizeof(types));

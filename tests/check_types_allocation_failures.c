@@ -130,8 +130,8 @@ static UA_StatusCode
 operation(int mode) {
     typedef struct { UA_UInt32 number; UA_String text; } Record;
     UA_DataTypeMember members[] = {
-        {UA_TYPENAME("Number") &UA_TYPES[UA_TYPES_UINT32], 0, false, false},
-        {UA_TYPENAME("Text") &UA_TYPES[UA_TYPES_STRING],
+        {UA_TYPENAME("Number") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_UINT32], 0, false, false},
+        {UA_TYPENAME("Text") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_STRING],
          offsetof(Record, text) - sizeof(UA_UInt32), false, false}};
     UA_DataType type;
     memset(&type, 0, sizeof(type));

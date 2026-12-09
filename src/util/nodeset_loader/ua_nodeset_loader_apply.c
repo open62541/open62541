@@ -730,6 +730,7 @@ addEnumDataType(NodeSet *nodeset, const NL_DataTypeNode *node, UA_NodeId parent)
     for(size_t i = 0; i < fieldsSize; i++) {
         const NL_DataTypeDefinitionField *src = &node->definition->fields[i];
         fields[i].name = UA_STRING(src->name);
+        fields[i].description = src->description;
         fields[i].value = src->value;
     }
 
@@ -770,6 +771,7 @@ addStructureDataType(NodeSet *nodeset, const NL_DataTypeNode *node, UA_NodeId pa
         const UA_DataTypeMember *src = &parentType->members[i];
 #ifdef UA_ENABLE_TYPEDESCRIPTION
         fields[i].name = UA_STRING((char *)(uintptr_t)src->memberName);
+        fields[i].description.text = UA_STRING((char *)(uintptr_t)src->description);
 #endif
         fields[i].dataType = src->memberType->typeId;
         fields[i].valueRank = src->isArray ? UA_VALUERANK_ONE_DIMENSION : UA_VALUERANK_SCALAR;
@@ -782,6 +784,7 @@ addStructureDataType(NodeSet *nodeset, const NL_DataTypeNode *node, UA_NodeId pa
         const NL_DataTypeDefinitionField *src = &node->definition->fields[i];
         UA_StructureField *dst = &fields[inheritedFieldsSize + i];
         dst->name = UA_STRING(src->name);
+        dst->description = src->description;
 
         /* A field is a scalar or an array of a fixed rank (OPC UA Part 3
          * v1.05, 8.51). A UA_DataType member is at most one-dimensional.

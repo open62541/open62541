@@ -27,6 +27,7 @@ typedef struct {
 static UA_DataTypeMember Opt_members[4] = {
     {
         UA_TYPENAME("a")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_INT16],
         0,
         false, /* isArray */
@@ -34,6 +35,7 @@ static UA_DataTypeMember Opt_members[4] = {
     },
     {
         UA_TYPENAME("b")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],
         offsetof(Opt,b) - offsetof(Opt,a) - sizeof(UA_Int16),
         false,
@@ -41,6 +43,7 @@ static UA_DataTypeMember Opt_members[4] = {
     },
     {
         UA_TYPENAME("c")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],
         offsetof(Opt,c) - offsetof(Opt,b) - sizeof(void *),
         false,
@@ -48,6 +51,7 @@ static UA_DataTypeMember Opt_members[4] = {
     },
     {
         UA_TYPENAME("d")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_STRING],
         offsetof(Opt,d) - offsetof(Opt,c) - sizeof(void *),
         false,
@@ -80,6 +84,7 @@ typedef struct {
 static UA_DataTypeMember OptArray_members[3] = {
     {
         UA_TYPENAME("description")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_STRING],
         0,
         false,
@@ -87,6 +92,7 @@ static UA_DataTypeMember OptArray_members[3] = {
     },
     {
         UA_TYPENAME("b")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_STRING],
         offsetof(OptArray, bSize) - offsetof(OptArray, description) - sizeof(UA_String),
         true,   /* isArray */
@@ -94,6 +100,7 @@ static UA_DataTypeMember OptArray_members[3] = {
     },
     {
         UA_TYPENAME("c")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_FLOAT],
         offsetof(OptArray, cSize) - offsetof(OptArray, b) - sizeof(void *),
         true,   /* isArray */
@@ -137,6 +144,7 @@ typedef struct {
 static UA_DataTypeMember Uni_members[3] = {
     {
         UA_TYPENAME("optionA")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_DOUBLE],
         offsetof(Uni, fields.optionA),
         false,
@@ -144,6 +152,7 @@ static UA_DataTypeMember Uni_members[3] = {
     },
     {
         UA_TYPENAME("optionB")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_STRING],
         offsetof(Uni, fields.optionB),
         false,
@@ -151,6 +160,7 @@ static UA_DataTypeMember Uni_members[3] = {
     },
     {
         UA_TYPENAME("optionC")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_STRING],
         offsetof(Uni, fields.optionC.valuesSize),
         true,

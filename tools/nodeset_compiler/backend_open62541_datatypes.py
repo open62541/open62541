@@ -431,6 +431,7 @@ class CGenerator:
             for i, (name, value) in enumerate(datatype.elements.items()):
                 m = "\n{\n"
                 m += "    UA_TYPENAME(\"%s\") /* .memberName */\n" % name
+                m += "    UA_TYPENAME(NULL) /* .description */\n"
                 m += "    (const UA_DataType *)(uintptr_t)({}), /* .memberType */\n".format(value)
                 m += "    0, /* .padding */\n"
                 m += "    false, /* .isArray */\n"
@@ -463,6 +464,7 @@ class CGenerator:
                     member_name_capital = member_name[0].upper() + member_name[1:]
                 m = "\n{\n"
                 m += "    UA_TYPENAME(\"%s\") /* .memberName */\n" % makeCLiteral(getattr(member, "original_name", member_name_capital))
+                m += "    UA_TYPENAME(NULL) /* .description */\n"
                 m += "    &UA_{}[UA_{}_{}], /* .memberType */\n".format(
                     member.member_type.outname.upper(), member.member_type.outname.upper(),
                     re.sub(r"[^\w]", "", type_name.upper()))

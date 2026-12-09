@@ -986,6 +986,7 @@ typedef struct UA_DiagnosticInfo {
 typedef struct UA_DataTypeMember {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
     const char *memberName;       /* Human-readable member name */
+    const char *description;      /* Human-readable description */
 #endif
     const UA_DataType *memberType;/* The member data type description */
     UA_Byte padding    : 6;       /* How much padding is there before this
