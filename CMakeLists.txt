@@ -202,6 +202,9 @@ endif()
 option(UA_ENABLE_EVENTLOOP_GLIB "Enable the GLib-based EventLoop implementation (requires glib-2.0)" OFF)
 mark_as_advanced(UA_ENABLE_EVENTLOOP_GLIB)
 
+option(UA_ENABLE_IPV6 "Enable IPv6 in the POSIX networking" ON)
+mark_as_advanced(UA_ENABLE_IPV6)
+
 if(UA_ENABLE_EVENTLOOP_GLIB)
     if(NOT UA_ARCHITECTURE_POSIX)
         message(FATAL_ERROR "The GLib EventLoop cannot be used without posix")

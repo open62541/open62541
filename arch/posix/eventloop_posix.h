@@ -68,7 +68,11 @@ _UA_BEGIN_DECLS
 typedef int SOCKET;
 #endif
 
-#define UA_IPV6 1
+#ifdef UA_ENABLE_IPV6
+# define UA_IPV6 1
+#else
+# define UA_IPV6 0
+#endif
 #define UA_SOCKET int
 #define UA_INVALID_SOCKET -1
 #define UA_RESET_ERRNO do { errno = 0; } while(0)
