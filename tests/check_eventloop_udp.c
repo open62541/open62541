@@ -23,6 +23,11 @@
 #if defined(UA_ARCHITECTURE_LWIP)
 #include <lwip/netif.h>
 #include <lwip/tcpip.h>
+/* The embedded resolver does not read the host's /etc/hosts. DNS candidate
+ * behavior is covered separately; these tests exercise UDP sockets. */
+#define TEST_HOST "127.0.0.1"
+#else
+#define TEST_HOST "localhost"
 #endif
 
 static UA_EventLoop *el;
@@ -234,7 +239,7 @@ START_TEST(connectUDPValidationSucceeds) {
     /* Open a client connection */
     clientId = 0;
     listen = false;
-    UA_String targetHost = UA_STRING("localhost");
+    UA_String targetHost = UA_STRING(TEST_HOST);
     UA_Variant_setScalar(&params[1].value, &targetHost, &UA_TYPES[UA_TYPES_STRING]);
 
     retval = cm->openConnection(cm, &paramsMap, NULL, &testContext, connectionCallback);
@@ -405,7 +410,7 @@ START_TEST(connectUDP) {
 
     UA_UInt16 port = 30000;
     UA_Boolean listen = true;
-    UA_String targetHost = UA_STRING("localhost");
+    UA_String targetHost = UA_STRING(TEST_HOST);
 
     UA_KeyValuePair params[3];
     params[0].key = UA_QUALIFIEDNAME(0, "port");
@@ -507,7 +512,7 @@ START_TEST(udpTalkerAndListener) {
     clientId = 0;
     listen = false;
 
-    UA_String targetHost = UA_STRING("localhost");
+    UA_String targetHost = UA_STRING(TEST_HOST);
     params[2].key = UA_QUALIFIEDNAME(0, "address");
     UA_Variant_setScalar(&params[2].value, &targetHost, &UA_TYPES[UA_TYPES_STRING]);
     paramsMap.mapSize = 3;
@@ -612,7 +617,7 @@ START_TEST(udpTalkerAndListenerDifferentDestination) {
     clientId = 0;
     listen = false;
 
-    UA_String connectionTargetHost = UA_STRING("localhost");
+    UA_String connectionTargetHost = UA_STRING(TEST_HOST);
     params[2].key = UA_QUALIFIEDNAME(0, "address");
     UA_Variant_setScalar(&params[2].value, &connectionTargetHost, &UA_TYPES[UA_TYPES_STRING]);
     paramsMap.mapSize = 3;

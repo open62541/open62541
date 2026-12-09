@@ -1,5 +1,11 @@
 tests:
-  open62541.eventloop.wakeup:
-    tags: eventloop
+  libraries.open62541.eventloop:
     platform_allow:
       - mps2/an385
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    tags:
+      - net
+      - socket
+    timeout: 60

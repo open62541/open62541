@@ -229,6 +229,19 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
         if(params->filter.content.decoded.type == &UA_TYPES[UA_TYPES_DATACHANGEFILTER]) {
             UA_DataChangeFilter *filter = (UA_DataChangeFilter *)
                 params->filter.content.decoded.data;
+
+            /* The trigger is a closed enumeration. Reject unknown values here;
+             * otherwise the value is stored and the sampling code cannot
+             * evaluate the filter. */
+            switch(filter->trigger) {
+            case UA_DATACHANGETRIGGER_STATUS:
+            case UA_DATACHANGETRIGGER_STATUSVALUE:
+            case UA_DATACHANGETRIGGER_STATUSVALUETIMESTAMP:
+                break;
+            default:
+                return UA_STATUSCODE_BADMONITOREDITEMFILTERINVALID;
+            }
+
             switch(filter->deadbandType) {
             case UA_DEADBANDTYPE_NONE:
                 break;

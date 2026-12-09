@@ -98,6 +98,7 @@ struct UA_RegisteredSocketIOCP {
 
     UA_ConnectionManagerIOCP *manager;
     SOCKET socket;
+    uintptr_t connectionId; /* Stable across TCP candidate sockets. */
     UA_IOCPSocketState state;
 
     UA_ConnectionManager_connectionCallback callback;
@@ -111,13 +112,13 @@ struct UA_RegisteredSocketIOCP {
 };
 
 enum ZIP_CMP
-UA_IOCP_compareSocket(const SOCKET *a, const SOCKET *b);
+UA_IOCP_compareSocket(const uintptr_t *a, const uintptr_t *b);
 
 typedef ZIP_HEAD(UA_IOCPSocketTree, UA_RegisteredSocketIOCP)
     UA_IOCPSocketTree;
 
 ZIP_FUNCTIONS(UA_IOCPSocketTree, UA_RegisteredSocketIOCP, treeEntry,
-              SOCKET, socket, UA_IOCP_compareSocket)
+              uintptr_t, connectionId, UA_IOCP_compareSocket)
 
 typedef struct UA_IOCPSendBuffer {
     struct UA_IOCPSendBuffer *next;
@@ -141,6 +142,7 @@ struct UA_ConnectionManagerIOCP {
     UA_EventLoopWIN32 *eventLoop;
 
     UA_IOCPSocketTree sockets;
+    uintptr_t connectionIdCounter;
     size_t socketCount;
     size_t connectionCount;
     size_t maxConnections;
@@ -292,6 +294,12 @@ UA_IOCP_maybeQueueClose(UA_RegisteredSocketIOCP *registeredSocket);
 /* Implemented by the interrupt manager. */
 void
 UA_InterruptManagerIOCP_dispatch(void *interruptManager, DWORD signal);
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error);
+
 _UA_END_DECLS
 
 #endif /* UA_ARCHITECTURE_WIN32 */

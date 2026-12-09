@@ -416,7 +416,7 @@ ENCODE_JSON(Float) {
         return writeChars(ctx, "\"-Infinity\"", 11);
     if(*src == 0.0f && signbit(*src))
         return writeChars(ctx, "-0.0", 4);
-    len = dtoa((UA_Double)*src, buffer);
+    len = ftoa(*src, buffer);
     if(ctx->pos + len > ctx->end)
         return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
     if(!ctx->calcOnly)

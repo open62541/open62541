@@ -34,16 +34,15 @@ THREAD_CALLBACK(serverloop) {
 
 static
 void teardown(void) {
-    for(size_t i = 0; i < tc.numberOfWorkers; i++)
-        THREAD_JOIN(tc.workerContext[i].handle);
-
-    for(size_t i = 0; i < tc.numberofClients; i++)
-        THREAD_JOIN(tc.clientContext[i].handle);
+    for(size_t i = 0; i < tc.numberofClients; i++) {
+        if(tc.clients[i]) {
+            UA_Client_delete(tc.clients[i]);
+            tc.clients[i] = NULL;
+        }
+    }
 
     UA_atomic_store(&tc.running, false);
     THREAD_JOIN(server_thread);
-    if(tc.checkServerNodes)
-        tc.checkServerNodes();
     UA_Server_run_shutdown(tc.server);
     UA_Server_delete(tc.server);
 }
@@ -57,20 +56,10 @@ THREAD_CALLBACK_PARAM(workerLoop, val) {
     return 0;
 }
 
-THREAD_CALLBACK_PARAM(clientLoop, val) {
-    ThreadContext tmp = (*(ThreadContext *) val);
-    tc.clients[tmp.index] = UA_Client_newForUnitTest();
-    UA_ClientConfig_setDefault(UA_Client_getConfig(tc.clients[tmp.index]));
-    UA_StatusCode retval = UA_Client_connect(tc.clients[tmp.index], "opc.tcp://localhost:4840");
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    for(size_t i = 0; i < tmp.upperBound; i++) {
-        tmp.counter = i;
-        tmp.func(&tmp);
-    }
-    UA_Client_disconnect(tc.clients[tmp.index]);
-    UA_Client_delete(tc.clients[tmp.index]);
-    return 0;
+/* These threads use real sockets and never advance the unit-test clock. */
+static UA_DateTime
+clientMonotonicClock(UA_EventLoop *el) {
+    return UA_DateTime_nowMonotonic();
 }
 
 static UA_INLINE void
@@ -105,11 +94,29 @@ setThreadContext(ThreadContext *workerContext, size_t index, size_t upperBound,
 
 static UA_INLINE void
 startMultithreading(void) {
+    /* Establish the sessions before starting the concurrent node operations. */
+    for(size_t i = 0; i < tc.numberofClients; i++) {
+        UA_Client *client = UA_Client_newForUnitTest();
+        tc.clients[i] = client;
+        ck_assert_ptr_nonnull(client);
+        UA_Client_getConfig(client)->eventLoop->dateTime_nowMonotonic = clientMonotonicClock;
+        UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+
     for(size_t i = 0; i < tc.numberOfWorkers; i++)
         THREAD_CREATE_PARAM(tc.workerContext[i].handle, workerLoop, tc.workerContext[i]);
 
     for(size_t i = 0; i < tc.numberofClients; i++)
-        THREAD_CREATE_PARAM(tc.clientContext[i].handle, clientLoop, tc.clientContext[i]);
+        THREAD_CREATE_PARAM(tc.clientContext[i].handle, workerLoop, tc.clientContext[i]);
+
+    for(size_t i = 0; i < tc.numberOfWorkers; i++)
+        THREAD_JOIN(tc.workerContext[i].handle);
+    for(size_t i = 0; i < tc.numberofClients; i++)
+        THREAD_JOIN(tc.clientContext[i].handle);
+
+    if(tc.checkServerNodes)
+        tc.checkServerNodes();
 }
 
 #endif /* OPEN62541_MT_TESTING_H */

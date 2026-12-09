@@ -6,6 +6,7 @@
 #include "dtoa.h"
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include <float.h>
@@ -186,9 +187,63 @@ START_TEST(dtoaRoundtrip) {
     }
 } END_TEST
 
+static void
+checkFloatRoundtrip(uint32_t bits) {
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    if(!isfinite(value))
+        return;
+    char text[32];
+    text[ftoa(value, text)] = 0;
+    char *end;
+    float decoded = strtof(text, &end);
+    ck_assert_str_eq(end, "");
+    uint32_t decodedBits;
+    memcpy(&decodedBits, &decoded, sizeof(decodedBits));
+    ck_assert_uint_eq(bits, decodedBits);
+}
+
+START_TEST(ftoaShortDecimals) {
+    const float values[] = {0.1f, -0.1f, 1.2f, -1.2f, 0.0f, -0.0f, 1.0f};
+    const char *expected[] = {"0.1", "-0.1", "1.2", "-1.2", "0.0", "-0.0", "1.0"};
+    for(size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char text[32];
+        text[ftoa(values[i], text)] = 0;
+        ck_assert_str_eq(text, expected[i]);
+    }
+} END_TEST
+
+START_TEST(ftoaRoundtrip) {
+    /* Deterministic coverage of positive/negative normals and subnormals. */
+    uint32_t bits = 1;
+    for(unsigned i = 0; i < 100000; i++) {
+        bits = bits * 1664525u + 1013904223u;
+        checkFloatRoundtrip(bits);
+    }
+} END_TEST
+
+START_TEST(ftoaBoundaries) {
+    const uint32_t edges[] = {0, 1, 0x7fffffu, 0x800000u, 0x7f7fffffu};
+    for(unsigned sign = 0; sign < 2; sign++) {
+        uint32_t signBit = (uint32_t)sign << 31;
+        for(size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++)
+            checkFloatRoundtrip(signBit | edges[i]);
+        /* Powers of two and their immediate neighbors, including FLT_MIN. */
+        for(uint32_t exponent = 1; exponent < 255; exponent++) {
+            uint32_t power = exponent << 23;
+            checkFloatRoundtrip(signBit | (power - 1));
+            checkFloatRoundtrip(signBit | power);
+            checkFloatRoundtrip(signBit | (power + 1));
+        }
+    }
+} END_TEST
+
 static Suite *testSuite_dtoa(void) {
     TCase *tc = tcase_create("dtoa");
     tcase_add_test(tc, dtoaZero);
+    tcase_add_test(tc, ftoaShortDecimals);
+    tcase_add_test(tc, ftoaRoundtrip);
+    tcase_add_test(tc, ftoaBoundaries);
     tcase_add_test(tc, dtoaOne);
     tcase_add_test(tc, dtoaNegOne);
     tcase_add_test(tc, dtoaFortyTwo);

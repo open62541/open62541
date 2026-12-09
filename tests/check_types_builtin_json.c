@@ -968,6 +968,34 @@ START_TEST(UA_Float_json_encode) {
 }
 END_TEST
 
+START_TEST(UA_Float_short_json_encode) {
+    const UA_Float values[] = {0.1f, -0.1f, 1.2f, -1.2f};
+    const char *expectedText[] = {"0.1", "-0.1", "1.2", "-1.2"};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_FLOAT];
+    for(size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        UA_String expected = UA_STRING((char*)(uintptr_t)expectedText[i]);
+        size_t size = UA_calcSizeJson(&values[i], type, NULL);
+        ck_assert_uint_eq(size, expected.length);
+
+        /* An exactly-sized caller buffer must suffice. */
+        UA_ByteString json = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(UA_ByteString_allocBuffer(&json, size), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL), UA_STATUSCODE_GOOD);
+        ck_assert(UA_ByteString_equal(&json, &expected));
+        UA_Float decoded = 0.0f;
+        ck_assert_uint_eq(UA_decodeJson(&json, &decoded, type, NULL), UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(memcmp(&values[i], &decoded, sizeof(decoded)), 0);
+        UA_ByteString_clear(&json);
+
+        UA_Byte tooSmall[2];
+        json.length = sizeof(tooSmall);
+        json.data = tooSmall;
+        ck_assert_uint_eq(UA_encodeJson(&values[i], type, &json, NULL),
+                          UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    }
+}
+END_TEST
+
 /* -------------------------LocalizedText------------------------- */
 START_TEST(UA_LocText_json_encode) {
     UA_LocalizedText *src = UA_LocalizedText_new();
@@ -4582,6 +4610,45 @@ START_TEST(UA_ExpandedNodeId_String_Namespace_json_decode) {
 }
 END_TEST
 
+START_TEST(UA_ExpandedNodeId_EscapedUris_json_roundtrip) {
+    UA_String serverUris[2] = {UA_STRING("urn:s0"), UA_STRING("urn:s v")};
+
+    UA_ExpandedNodeId src;
+    UA_ExpandedNodeId_init(&src);
+    src.nodeId = UA_NODEID_NUMERIC(0, 1);
+    src.namespaceUri = UA_STRING_ALLOC("urn:a b\n");
+    src.serverIndex = 1;
+
+    UA_EncodeJsonOptions encOptions;
+    memset(&encOptions, 0, sizeof(UA_EncodeJsonOptions));
+    encOptions.serverUris = serverUris;
+    encOptions.serverUrisSize = 2;
+
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode retval =
+        UA_encodeJson(&src, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &buf, &encOptions);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_DecodeJsonOptions decOptions;
+    memset(&decOptions, 0, sizeof(UA_DecodeJsonOptions));
+    decOptions.serverUris = serverUris;
+    decOptions.serverUrisSize = 2;
+
+    UA_ExpandedNodeId out;
+    UA_ExpandedNodeId_init(&out);
+    retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_EXPANDEDNODEID], &decOptions);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&out.namespaceUri, &src.namespaceUri));
+    ck_assert_uint_eq(out.serverIndex, 1);
+    ck_assert_int_eq(out.nodeId.identifierType, UA_NODEIDTYPE_NUMERIC);
+    ck_assert_uint_eq(out.nodeId.identifier.numeric, 1);
+
+    UA_ExpandedNodeId_clear(&out);
+    UA_ByteString_clear(&buf);
+    UA_ExpandedNodeId_clear(&src);
+}
+END_TEST
+
 START_TEST(UA_ExpandedNodeId_String_NamespaceAsIndex_json_decode) {
     // given
     UA_ExpandedNodeId out;
@@ -5500,6 +5567,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_encode, UA_Double_minusInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Double_nan_json_encode);
     tcase_add_test(tc_json_encode, UA_Float_json_encode);
+    tcase_add_test(tc_json_encode, UA_Float_short_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_Float_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleInf_json_encode);
     tcase_add_test(tc_json_encode, UA_Variant_DoubleNan_json_encode);
@@ -5733,6 +5801,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_Nummeric_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_Namespace_json_decode);
+    tcase_add_test(tc_json_decode, UA_ExpandedNodeId_EscapedUris_json_roundtrip);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_NamespaceAsIndex_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_String_Namespace_ServerUri_json_decode);
     tcase_add_test(tc_json_decode, UA_ExpandedNodeId_ByteString_json_decode);

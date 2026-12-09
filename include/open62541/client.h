@@ -651,7 +651,8 @@ struct UA_ClientConfig {
      * its own. Any other status is final: the connection is closed and nothing
      * is retried until UA_Client_connect* or a synchronous service call
      * connects again. The status becomes final when the handshake, discovery
-     * or Session setup fails, the transport connection is refused on connect,
+     * or Session setup fails, the transport connection is refused or the peer
+     * closes it before the initial SecureChannel opens,
      * a synchronous connect times out (BadTimeout), or the connection is lost
      * with noReconnect set.
      *

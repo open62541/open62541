@@ -203,7 +203,7 @@ sock_accept_custom(struct lws *wsi) {
     UA_EventLoopPOSIX *el = priv->io_loop;
     UA_LOCK(&el->elMutex);
 
-    lws_sockfd_type fd =  lws_get_socket_fd(wsi);
+    uintptr_t fd = (uintptr_t)lws_get_socket_fd(wsi);
     LWS_FD *conn = (LWS_FD*)ZIP_FIND(UA_FDTree, &priv->cm.fds, &fd);
     if(conn) { /* File descriptor may already be registered. */
         UA_UNLOCK(&el->elMutex);
@@ -228,6 +228,7 @@ sock_accept_custom(struct lws *wsi) {
 
     UA_StatusCode retval = UA_EventLoopPOSIX_registerFD(el, &newConn->rfd);
     if(retval == UA_STATUSCODE_GOOD) {
+        newConn->rfd.connectionId = (uintptr_t)newConn->rfd.fd;
         ZIP_INSERT(UA_FDTree, &priv->cm.fds, &newConn->rfd);
         priv->cm.fdsSize++;
     } else {
@@ -245,7 +246,7 @@ io_custom(struct lws *wsi, unsigned int flags) {
     UA_EventLoopPOSIX *el = priv->io_loop;
     UA_LOCK(&el->elMutex);
 
-    lws_sockfd_type fd = lws_get_socket_fd(wsi);
+    uintptr_t fd = (uintptr_t)lws_get_socket_fd(wsi);
     LWS_FD *conn = (LWS_FD*)ZIP_FIND(UA_FDTree, &priv->cm.fds, &fd);
     if(!conn) {
         /* Logical streams have no fd of their own. Apply their event changes

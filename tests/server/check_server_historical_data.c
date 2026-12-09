@@ -608,6 +608,31 @@ testResult(UA_DateTime *resultData, UA_HistoryData * historyData) {
     UA_HistoryReadResponse_clear(&localResponse);
 }
 
+START_TEST(Server_HistorizingUpdateEmptyRequest)
+{
+    /* Part 4: a HistoryUpdate with no details yields Bad_NothingToDo.
+     * UA_Array_new(0) returns the non-NULL empty-array sentinel, so the
+     * missing guard used to answer Good with an empty result list. */
+    UA_HistoryUpdateRequest request;
+    UA_HistoryUpdateRequest_init(&request);
+    request.historyUpdateDetailsSize = 0;
+    request.historyUpdateDetails = NULL;
+
+    UA_HistoryUpdateResponse response;
+    UA_HistoryUpdateResponse_init(&response);
+    lockServer(server);
+    UA_Boolean ok = Service_HistoryUpdate(server, &server->adminSession,
+                                          &request, &response);
+    unlockServer(server);
+
+    ck_assert(ok);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADNOTHINGTODO);
+    ck_assert_uint_eq(response.resultsSize, 0);
+    UA_HistoryUpdateResponse_clear(&response);
+}
+END_TEST
+
 START_TEST(Server_HistorizingUpdateDelete)
 {
     UA_HistoryDataBackend backend = UA_HistoryDataBackend_Memory(1, 1);
@@ -988,7 +1013,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 
     // fill the data
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     retval = gathering->startPoll(server, gathering->context, &outNodeId);
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     for(size_t k = 0; k < 10; ++k) {
@@ -996,11 +1025,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
         THREAD_JOIN(server_thread);
         UA_fakeSleep(setting.pollingInterval);
         UA_Server_run_iterate(server, false);
-        UA_atomic_store(&running, true);
-        THREAD_CREATE(server_thread, serverloop);
         if(k == 5) {
             gathering->stopPoll(server, gathering->context, &outNodeId);
         }
+        UA_atomic_store(&running, true);
+        THREAD_CREATE(server_thread, serverloop);
         setUInt32(client, outNodeId, (unsigned int)k);
     }
 
@@ -1527,6 +1556,7 @@ testSuite_Client(void) {
     tcase_add_test(tc_server, Server_HistorizingUnspecifiedTimeIsZero);
     tcase_add_test(tc_server, Server_HistorizingRandomIndexBackend);
     tcase_add_test(tc_server, Server_HistorizingUpdateDelete);
+    tcase_add_test(tc_server, Server_HistorizingUpdateEmptyRequest);
     tcase_add_test(tc_server, Server_HistorizingUpdateInsert);
     tcase_add_test(tc_server, Server_HistorizingUpdateReplace);
     tcase_add_test(tc_server, Server_HistorizingUpdateUpdate);
