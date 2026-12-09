@@ -23,6 +23,21 @@
     return ((UA_Double)diff > deadband);                        \
 } while(false);
 
+/* Report entry into and recovery from NaN, but suppress repeated NaNs
+ * (OPC UA Part 4, Table 130). */
+#define UA_DETECT_DEADBAND_FLOAT(TYPE) do {                     \
+    TYPE v1 = *(const TYPE*)data1;                              \
+    TYPE v2 = *(const TYPE*)data2;                              \
+    UA_Boolean v1Nan = (v1 != v1);                              \
+    UA_Boolean v2Nan = (v2 != v2);                              \
+    if(v1Nan || v2Nan)                                          \
+        return (v1Nan != v2Nan);                                \
+    if(v1 == v2)                                                \
+        return false; /* Includes equal infinities */           \
+    TYPE diff = (v1 > v2) ? (TYPE)(v1 - v2) : (TYPE)(v2 - v1);  \
+    return ((UA_Double)diff > deadband);                        \
+} while(false);
+
 static UA_Boolean
 detectScalarDeadBand(const void *data1, const void *data2,
                      const UA_DataType *type, const UA_Double deadband) {
@@ -43,9 +58,9 @@ detectScalarDeadBand(const void *data1, const void *data2,
     } else if(type->typeKind == UA_DATATYPEKIND_UINT64) {
         UA_DETECT_DEADBAND(UA_UInt64);
     } else if(type->typeKind == UA_DATATYPEKIND_FLOAT) {
-        UA_DETECT_DEADBAND(UA_Float);
+        UA_DETECT_DEADBAND_FLOAT(UA_Float);
     } else if(type->typeKind == UA_DATATYPEKIND_DOUBLE) {
-        UA_DETECT_DEADBAND(UA_Double);
+        UA_DETECT_DEADBAND_FLOAT(UA_Double);
     } else {
         return false; /* Not a known numerical type */
     }
