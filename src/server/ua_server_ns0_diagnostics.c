@@ -229,8 +229,10 @@ createSubscriptionObject(UA_Server *server, UA_Subscription *sub) {
 
     /* Add the callback to all variables  */
     for(size_t i = 0; i < childrenSize; i++) {
-        setVariableNode_callbackValueSource(server, children[i].nodeId, subDiagSource);
-        setNodeContext(server, children[i].nodeId, sub);
+        res = setVariableNode_callbackValueSourceEx(server, children[i].nodeId,
+                                                    subDiagSource, sub, true);
+        if(res != UA_STATUSCODE_GOOD)
+            break;
     }
 
     UA_Array_delete(children, childrenSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
@@ -528,7 +530,9 @@ createSessionObject(UA_Server *server, UA_Session *session) {
 
     /* Add the callback to all variables  */
     for(size_t i = 0; i < childrenSize; i++) {
-        setVariableNode_callbackValueSource(server, children[i].nodeId, sessionDiagSource);
+        res = setServerCallbackValueSource(server, children[i].nodeId, sessionDiagSource);
+        if(res != UA_STATUSCODE_GOOD)
+            break;
     }
 
  cleanup:

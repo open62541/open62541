@@ -118,7 +118,7 @@ setRoleIdentitiesSource(UA_Server *server, UA_NodeId roleId, UA_Boolean required
         for(size_t i = 0; i < br.referencesSize; i++) {
             UA_ReferenceDescription *ref = &br.references[i];
             if(UA_QualifiedName_equal(&ref->browseName, &name)) {
-                res = setVariableNode_callbackValueSource(server, ref->nodeId.nodeId, source);
+                res = setServerCallbackValueSource(server, ref->nodeId.nodeId, source);
                 break;
             }
         }
@@ -135,7 +135,7 @@ addRoleProperty(UA_Server *server, UA_NodeId roleId, char *name,
     attr.dataType = type->typeId;
     attr.valueRank = UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
     attr.accessLevel = UA_ACCESSLEVELMASK_READ;
-    return addCallbackValueSourceVariableNode(server, UA_NODEID_NULL, roleId,
+    return addCallbackValueSourceVariableNode(server, true, UA_NODEID_NULL, roleId,
                                                UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, name),
                                                UA_NS0ID(PROPERTYTYPE), attr, source, NULL, NULL);
 }
@@ -710,8 +710,8 @@ initNS0RBAC(UA_Server *server) {
         {UA_NS0ID_ROLETYPE_REMOVEENDPOINT, removeEndpointMethodCallback}
     };
     for(size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
-        retval |= setMethodNode_callback(server, UA_NODEID_NUMERIC(0, methods[i].id),
-                                            methods[i].callback);
+        retval |= setMethodNode_callbackEx(server, UA_NODEID_NUMERIC(0, methods[i].id),
+                                            methods[i].callback, true);
     return retval;
 }
 
