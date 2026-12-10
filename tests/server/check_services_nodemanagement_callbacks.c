@@ -318,6 +318,59 @@ START_TEST(nodeOwnership) {
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
 
+START_TEST(deleteNodeRespectsOwnership) {
+    UA_Driver driver;
+    memset(&driver, 0, sizeof(driver));
+    ck_assert_uint_eq(UA_Server_addDriver(server, &driver), UA_STATUSCODE_GOOD);
+    UA_NodeId parent, child;
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Parent"), UA_NS0ID(FOLDERTYPE),
+        UA_ObjectAttributes_default, NULL, &parent), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, &child), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    /* Crossing this ownership boundary must preserve the application's subtree. */
+    UA_NodeId app;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Application child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, &app), UA_STATUSCODE_GOOD);
+    /* The application's second reference to child does not keep it alive. */
+    ck_assert_uint_eq(UA_Server_addReference(server, app, UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(child), true), UA_STATUSCODE_GOOD);
+
+    /* A second parent with the same owner keeps shared alive. */
+    UA_NodeId otherParent, shared;
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Other parent"), UA_NS0ID(FOLDERTYPE),
+        UA_ObjectAttributes_default, NULL, &otherParent), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Shared child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, &shared), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server, otherParent, UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(shared), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_GOOD);
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, parent, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, child, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, app, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(owner);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, app, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, shared, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, &driver);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, otherParent, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, shared, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_removeDriver(server, &driver), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&otherParent);
+    UA_NodeId_clear(&shared);
+    UA_NodeId_clear(&app);
+    UA_NodeId_clear(&parent);
+    UA_NodeId_clear(&child);
+} END_TEST
+
 START_TEST(ownershipOfMethodArguments) {
     UA_NodeId method;
     UA_MethodAttributes attr = UA_MethodAttributes_default;
@@ -805,6 +858,7 @@ static Suite *testSuite_nodeManagement(void) {
     tcase_add_test(tc_ctx, nodeOwnership);
     tcase_add_test(tc_ctx, nodeOwnerStack);
     tcase_add_test(tc_ctx, driverOwnerSlots);
+    tcase_add_test(tc_ctx, deleteNodeRespectsOwnership);
     tcase_add_test(tc_ctx, ownershipOfMethodArguments);
     tcase_add_test(tc_ctx, nodeContext_getSet);
     tcase_add_test(tc_ctx, nodeContext_badNode);

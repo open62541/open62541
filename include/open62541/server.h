@@ -1716,7 +1716,11 @@ UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,
                          size_t outputArgumentsSize, const UA_Argument *outputArguments);
 
 
-/* Deletes a node and optionally all references leading to the node. */
+/* Delete the node and optionally all references leading to it. DeleteNodes and
+ * this function recursively delete hierarchical children with the same owner
+ * as the requested node. A child survives if it has another hierarchical
+ * parent with that same owner outside the deletion set. Children with a
+ * different owner keep their subtrees. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
                      UA_Boolean deleteReferences);
@@ -2174,7 +2178,14 @@ UA_Server_deregisterServerOnNetwork(UA_Server *server,
  *
  * Drivers can use the server's public API to the full extent. For example
  * add/remove nodes, or register connections and timers in the server's
- * EventLoop. */
+ * EventLoop.
+ *
+ * A stopped driver may retain nodes for restart. Before freeing itself, the
+ * driver deletes every node it still owns in the order its resources require.
+ * Each driver keeps its own cleanup roots and starts recursive deletion there.
+ * If it detaches an owned subtree, it keeps that root as well. On surviving
+ * nodes the driver releases callbacks and contexts that depend on it, and
+ * removes references it added between surviving nodes. */
 
 /* GENERIC permits multiple instances. Other driver types
  * can be added only once to a server. */
@@ -2229,9 +2240,8 @@ struct UA_Driver {
 
     /* Stopping is asynchronous and might need a few iterations of the eventloop
      * to succeed. All Drivers are stopped during the shutdown of the server.
-     * Once fully stopped, the Driver must no longer rely on the server
-     * backpointer. So it can be detached and _free'd at runtime of the
-     * server. */
+     * A fully stopped driver can be detached. The server must remain available
+     * until the driver has finished cleaning up its address-space resources. */
     void (*stop)(UA_Driver *sc);
 
     /* Clean up and delete the Driver. Can fail if it is not fully stopped. When
