@@ -304,9 +304,12 @@ START_TEST(nodeOwnership) {
 
     UA_Driver *driver = UA_Server_getDrivers(server);
     ck_assert_ptr_nonnull(driver);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, app, UA_NODELOCK_CONTEXT),
+                      UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_pushNodeOwner(server, driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, app, NULL), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, app, 0), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, app, NULL),
                       UA_STATUSCODE_BADINVALIDSTATE);
@@ -314,6 +317,9 @@ START_TEST(nodeOwnership) {
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, app, &owner), UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(owner, driver);
     ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, app, driver), UA_STATUSCODE_GOOD);
+    UA_NodeLockMask mask;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, app, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, UA_NODELOCK_CONTEXT);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, UA_NODEID_NUMERIC(1, 99999), &owner),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
@@ -336,6 +342,20 @@ START_TEST(deleteNodeRespectsOwnership) {
     ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
         UA_QUALIFIEDNAME(1, "Application child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
         NULL, &app), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, child, UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    UA_Client *client = connectClient();
+    ck_assert_uint_eq(UA_Client_deleteNode(client, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
+    UA_Client_delete(client);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, child, false), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, child, 0), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, child, true), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, child, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     /* The application's second reference to child does not keep it alive. */
     ck_assert_uint_eq(UA_Server_addReference(server, app, UA_NS0ID(ORGANIZES),
         UA_EXPANDEDNODEID_NODEID(child), true), UA_STATUSCODE_GOOD);
@@ -352,12 +372,14 @@ START_TEST(deleteNodeRespectsOwnership) {
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addReference(server, otherParent, UA_NS0ID(ORGANIZES),
         UA_EXPANDEDNODEID_NODEID(shared), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, app, UA_NODELOCK_DELETE), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_GOOD);
     const void *owner;
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, parent, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, child, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, app, &owner), UA_STATUSCODE_GOOD);
     ck_assert_ptr_null(owner);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, app, 0), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_deleteNode(server, app, true), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, shared, &owner), UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(owner, &driver);
@@ -379,7 +401,9 @@ START_TEST(ownershipOfMethodArguments) {
         UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "OwnedMethod"),
         UA_NODEID_NULL, &attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES], NULL, &method),
         UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, method, UA_NODELOCK_DELETE), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, method, true), UA_STATUSCODE_BADNODELETERIGHTS);
     UA_Argument arg;
     UA_Argument_init(&arg);
     arg.dataType = UA_NS0ID(UINT32);
@@ -399,6 +423,68 @@ START_TEST(ownershipOfMethodArguments) {
     ck_assert_ptr_eq(owner, server);
     UA_BrowsePathResult_clear(&br);
     UA_NodeId_clear(&method);
+} END_TEST
+
+START_TEST(nodeLocks) {
+    UA_NodeId var = UA_NODEID_NUMERIC(1, 80001);
+    UA_NodeId method = UA_NODEID_NUMERIC(1, 80002);
+    UA_NodeLockMask both = UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS;
+    UA_NodeLockMask mask = 0xff;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, var, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, 0);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, var, both), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, var, 0x80), UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, var, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, both);
+
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_DataValue *external = &dv;
+    UA_CallbackValueSource source = {0};
+    ck_assert_uint_eq(UA_Server_setVariableNode_callbackValueSource(server, var, source),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setVariableNode_externalValueSource(server, var, &external, NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, var, NULL, NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, var, &dv), UA_STATUSCODE_BADNOTWRITABLE);
+    UA_Int32 number = 42;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, var, value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, var, UA_NODELOCK_CONTEXT),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, var, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, var, &dv), UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, var, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, var, NULL), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, method, UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, method, NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_addMethodNode_finish(server, method, NULL, 0, NULL, 0, NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    UA_MethodCallback installed;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, method, &installed), UA_STATUSCODE_GOOD);
+    ck_assert(installed == myTestMethod);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    UA_NodeId types[2] = {UA_NS0ID(BASEOBJECTTYPE), UA_NS0ID(BASEVARIABLETYPE)};
+    UA_NodeTypeLifecycle lifecycle = {0};
+    for(size_t i = 0; i < 2; i++) {
+        ck_assert_uint_eq(UA_Server_setNodeLocks(server, types[i], both), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, types[i], lifecycle),
+                          UA_STATUSCODE_BADNOTWRITABLE);
+    }
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, UA_NS0ID(OBJECTSFOLDER), both),
+                      UA_STATUSCODE_BADNODECLASSINVALID);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, UA_NS0ID(OBJECTSFOLDER), &mask),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, 0);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, UA_NODEID_NULL, both),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
 
 /* === addMethodNodeEx === */
@@ -860,6 +946,7 @@ static Suite *testSuite_nodeManagement(void) {
     tcase_add_test(tc_ctx, driverOwnerSlots);
     tcase_add_test(tc_ctx, deleteNodeRespectsOwnership);
     tcase_add_test(tc_ctx, ownershipOfMethodArguments);
+    tcase_add_test(tc_ctx, nodeLocks);
     tcase_add_test(tc_ctx, nodeContext_getSet);
     tcase_add_test(tc_ctx, nodeContext_badNode);
     tcase_add_test(tc_ctx, setDynamic);
