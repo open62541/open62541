@@ -657,8 +657,11 @@ endif()
 
 if(UA_ENABLE_DRIVER_MDNS_MDNSD OR UA_ENABLE_DRIVER_MDNS_AVAHI)
     ua_add_test(server/check_discovery_mdnsd.c)
+    ua_add_test(server/check_discovery_mdnsd_coverage.c)
     if(NOT MSVC)
         target_compile_options(check_discovery_mdnsd PRIVATE
+            -Wno-variadic-macros)
+        target_compile_options(check_discovery_mdnsd_coverage PRIVATE
             -Wno-variadic-macros)
     endif()
 endif()

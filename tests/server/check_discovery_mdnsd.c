@@ -1979,7 +1979,8 @@ END_TEST
 
 START_TEST(MdnsStartupOpensReceiveAndSendConnections) {
     ck_assert_uint_eq(testUdpIntercept->openedListenConnections, 1);
-    ck_assert_uint_eq(testUdpIntercept->openedSendConnections, 1);
+    /* With no interface configured, each usable interface can send. */
+    ck_assert_uint_gt(testUdpIntercept->openedSendConnections, 0);
 }
 END_TEST
 
