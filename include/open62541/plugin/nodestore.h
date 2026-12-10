@@ -317,6 +317,7 @@ struct UA_NodeHead {
     void *context;
     UA_Byte ownerIndex; /* Index into the server's owner table */
     UA_Boolean constructed; /* Constructors were called */
+    UA_NodeLockMask lockMask;
 #ifdef UA_ENABLE_RBAC
     UA_PermissionIndex permissionIndex; /* Index into server's rolePermissions array.
                                          * UA_PERMISSION_INDEX_INVALID means no specific

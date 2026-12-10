@@ -1034,6 +1034,11 @@ UA_BrowsePathResult
 browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath);
 
+static UA_INLINE UA_Boolean
+nodeHasAnyLock(const UA_NodeHead *head, UA_NodeLockMask locks) {
+    return (head->lockMask & locks) != 0;
+}
+
 UA_StatusCode
 getNodeContext(UA_Server *server, UA_NodeId nodeId, void **nodeContext);
 

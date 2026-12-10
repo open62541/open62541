@@ -1616,8 +1616,8 @@ UA_Server_setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                                UA_NodeTypeLifecycle lifecycle);
 
 /**
- * Node Ownership
- * ~~~~~~~~~~~~~~
+ * Node Ownership and Locking
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~
  * Every node has an owner responsible for its lifetime. The application
  * (``NULL``) is the default owner. The server uses its ``UA_Server`` pointer
  * and registered drivers use their ``UA_Driver`` pointer. Ownership is
@@ -1659,6 +1659,44 @@ UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwne
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
                                 const void *expectedOwner);
+
+/**
+ * Nodes start unlocked. Only the current owner can change a node's locks.
+ * The check and the update are atomic. An owner mismatch returns
+ * ``BadInvalidState``. Transferring ownership preserves the locks.
+ *
+ * ``UA_NODELOCK_CONTEXT`` protects the context pointer.
+ * ``UA_NODELOCK_CALLBACKS`` protects a Method's callback, a Variable's value
+ * source and notifications, or an ObjectType's or VariableType's lifecycle
+ * callbacks. Attempts to replace a protected field return ``BadNotWritable``.
+ * These locks do not prevent value writes or Method calls.
+ *
+ * ``UA_NODELOCK_DELETE`` protects a node from deletion through DeleteNodes
+ * and UA_Server_deleteNode. If any node to be
+ * removed has this lock, the operation returns BadNoDeleteRights before
+ * running destructors. Local deletion during server shutdown ignores this bit.
+ *
+ * ``UA_Server_getNodeLocks`` reads the mask. ``UA_Server_setNodeLocks`` replaces
+ * the full mask.
+ * To unlock only the callbacks, clear ``UA_NODELOCK_CALLBACKS`` in the
+ * current mask. Passing zero clears all locks. An invalid mask leaves the
+ * previous settings intact.
+ *
+ * The server and its drivers lock the callbacks they install. A driver that
+ * also supplies the node context locks that pointer. When releasing a callback
+ * on a node with an application-supplied context, the driver preserves the
+ * context and its lock. An application replacing either field must keep the
+ * callback and context compatible. */
+typedef UA_Byte UA_NodeLockMask;
+#define UA_NODELOCK_CONTEXT   0x01u
+#define UA_NODELOCK_CALLBACKS 0x02u
+#define UA_NODELOCK_DELETE    0x04u
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask locks);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *outLocks);
 
 /**
  * Detailed Node Construction
