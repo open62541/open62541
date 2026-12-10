@@ -2383,6 +2383,373 @@ START_TEST(ReferenceHooks_DuplicateKeepsReference) {
                            UA_BROWSEDIRECTION_INVERSE));
 } END_TEST
 
+/* Reference-edit checkpoint. The test callbacks log every begin, finish and
+ * editReference call in order. The nodestore decides if a rollback happens:
+ * with a token it restores the checkpoint (simulated by deleting the source
+ * reference), without a token the server uses the inverse operation. */
+typedef enum {
+    LOG_BEGIN, LOG_FINISH_COMMIT, LOG_FINISH_ROLLBACK, LOG_ADD, LOG_DELETE
+} CheckpointLogKind;
+
+static CheckpointLogKind checkpointLog[16];
+static size_t checkpointLogSize;
+static UA_NodeId checkpointBeginNode;
+static UA_StatusCode checkpointBeginResult;
+static UA_Boolean checkpointGiveToken;
+static UA_Boolean checkpointUndoOnRollback;
+static int checkpointTokenStorage;
+static void *checkpointFinishToken;
+static UA_Byte checkpointRefIndex;
+
+static void
+checkpointLogAppend(CheckpointLogKind kind) {
+    ck_assert_uint_lt(checkpointLogSize,
+                      sizeof(checkpointLog) / sizeof(checkpointLog[0]));
+    checkpointLog[checkpointLogSize++] = kind;
+}
+
+static size_t
+checkpointCount(CheckpointLogKind kind) {
+    size_t count = 0;
+    for(size_t i = 0; i < checkpointLogSize; i++) {
+        if(checkpointLog[i] == kind)
+            count++;
+    }
+    return count;
+}
+
+static UA_StatusCode
+checkpointBegin(UA_Nodestore *ns, const UA_NodeId *nodeId, void **token) {
+    (void)ns;
+    checkpointLogAppend(LOG_BEGIN);
+    UA_NodeId_clear(&checkpointBeginNode);
+    UA_NodeId_copy(nodeId, &checkpointBeginNode);
+    ck_assert_ptr_eq(*token, NULL); /* Initialized by the caller */
+    if(checkpointBeginResult != UA_STATUSCODE_GOOD)
+        return checkpointBeginResult;
+    if(checkpointGiveToken)
+        *token = &checkpointTokenStorage;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+checkpointFinish(UA_Nodestore *ns, void *token, UA_Boolean rollback) {
+    checkpointLogAppend(rollback ? LOG_FINISH_ROLLBACK : LOG_FINISH_COMMIT);
+    checkpointFinishToken = token;
+    if(rollback && checkpointUndoOnRollback)
+        (void)hooksEditNode(ns, &hooksSource, checkpointRefIndex, true,
+                            &hooksTargetExp, 0, false);
+}
+
+static UA_StatusCode
+checkpointEdit(UA_Nodestore *ns, const UA_NodeId *nodeId, UA_Byte refTypeIndex,
+               UA_Boolean isForward, const UA_ExpandedNodeId *target,
+               UA_UInt32 targetNameHash, UA_Boolean add) {
+    checkpointLogAppend(add ? LOG_ADD : LOG_DELETE);
+    checkpointRefIndex = refTypeIndex;
+    return hooksEditReference(ns, nodeId, refTypeIndex, isForward, target,
+                              targetNameHash, add);
+}
+
+static void
+setupCheckpoint(void) {
+    setupReferenceHooks();
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = checkpointEdit;
+    ns->beginReferenceEdit = checkpointBegin;
+    ns->finishReferenceEdit = checkpointFinish;
+    checkpointLogSize = 0;
+    UA_NodeId_clear(&checkpointBeginNode);
+    checkpointBeginResult = UA_STATUSCODE_GOOD;
+    checkpointGiveToken = true;
+    checkpointUndoOnRollback = false;
+    checkpointFinishToken = NULL;
+}
+
+/* A successful add brackets both directions with begin and finish(commit) */
+START_TEST(ReferenceCheckpoint_CommitBracketsBothDirections) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(checkpointLogSize, 4);
+    ck_assert_int_eq(checkpointLog[0], LOG_BEGIN);
+    ck_assert_int_eq(checkpointLog[1], LOG_ADD);
+    ck_assert_int_eq(checkpointLog[2], LOG_ADD);
+    ck_assert_int_eq(checkpointLog[3], LOG_FINISH_COMMIT);
+    ck_assert_ptr_eq(checkpointFinishToken, &checkpointTokenStorage);
+    ck_assert(UA_NodeId_equal(&checkpointBeginNode, &hooksSource));
+    ck_assert(hasReference(hooksSource, hooksRefType, hooksTarget,
+                           UA_BROWSEDIRECTION_FORWARD));
+    ck_assert(hasReference(hooksTarget, hooksRefType, hooksSource,
+                           UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* The checkpoint covers the source node also for an inverse reference */
+START_TEST(ReferenceCheckpoint_InverseReferenceUsesSourceNode) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, false);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&checkpointBeginNode, &hooksSource));
+    ck_assert_uint_eq(checkpointCount(LOG_BEGIN), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT), 1);
+    ck_assert(hasReference(hooksSource, hooksRefType, hooksTarget,
+                           UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* With a token the server leaves the rollback of the first direction to the
+ * nodestore: no inverse delete, finish(rollback) instead */
+START_TEST(ReferenceCheckpoint_TokenRollbackReplacesInverseDelete) {
+    setupCheckpoint();
+    checkpointUndoOnRollback = true;
+    hooksFailNode = hooksTarget;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(checkpointCount(LOG_DELETE), 0);
+    ck_assert_uint_eq(hooksDeletes, 0);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_ROLLBACK), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT), 0);
+    ck_assert_int_eq(checkpointLog[checkpointLogSize - 1], LOG_FINISH_ROLLBACK);
+    ck_assert_ptr_eq(checkpointFinishToken, &checkpointTokenStorage);
+    ck_assert(!hasReference(hooksSource, hooksRefType, hooksTarget,
+                            UA_BROWSEDIRECTION_FORWARD));
+    ck_assert(!hasReference(hooksTarget, hooksRefType, hooksSource,
+                            UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* A NULL token requests the ordinary inverse-operation rollback. finish is
+ * not called as there is no checkpoint to finish. */
+START_TEST(ReferenceCheckpoint_NullTokenUsesInverseRollback) {
+    setupCheckpoint();
+    checkpointGiveToken = false;
+    hooksFailNode = hooksTarget;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(checkpointCount(LOG_BEGIN), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_DELETE), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT) +
+                      checkpointCount(LOG_FINISH_ROLLBACK), 0);
+    ck_assert(!hasReference(hooksSource, hooksRefType, hooksTarget,
+                            UA_BROWSEDIRECTION_FORWARD));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* A NULL token and success: nothing to finish */
+START_TEST(ReferenceCheckpoint_NullTokenSuccessSkipsFinish) {
+    setupCheckpoint();
+    checkpointGiveToken = false;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(checkpointCount(LOG_BEGIN), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT) +
+                      checkpointCount(LOG_FINISH_ROLLBACK), 0);
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* begin fails: the add is aborted before any reference is edited and finish
+ * is not called */
+START_TEST(ReferenceCheckpoint_BeginFailureAbortsAdd) {
+    setupCheckpoint();
+    checkpointBeginResult = UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(checkpointLogSize, 1);
+    ck_assert_int_eq(checkpointLog[0], LOG_BEGIN);
+    ck_assert(!hasReference(hooksSource, hooksRefType, hooksTarget,
+                            UA_BROWSEDIRECTION_FORWARD));
+    ck_assert(!hasReference(hooksTarget, hooksRefType, hooksSource,
+                            UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* The source holds the reference already, the target does not have the
+ * inverse. The add succeeds and commits. */
+START_TEST(ReferenceCheckpoint_FirstExistedSecondAddedCommits) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    UA_ExpandedNodeId sourceExpId;
+    UA_ExpandedNodeId_init(&sourceExpId);
+    sourceExpId.nodeId = hooksSource;
+    st = UA_Server_deleteReference(server, hooksTarget, hooksRefType, false,
+                                   sourceExpId, false);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+
+    checkpointLogSize = 0;
+    st = UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_ROLLBACK), 0);
+    ck_assert(hasReference(hooksTarget, hooksRefType, hooksSource,
+                           UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* Only the target holds the inverse reference. The add of the source succeeds
+ * and the duplicate of the second direction is not an error. */
+START_TEST(ReferenceCheckpoint_SecondExistedCommits) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = UA_Server_deleteReference(server, hooksSource, hooksRefType, true,
+                                   hooksTargetExp, false);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert(!hasReference(hooksSource, hooksRefType, hooksTarget,
+                            UA_BROWSEDIRECTION_FORWARD));
+
+    checkpointLogSize = 0;
+    st = UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_ROLLBACK), 0);
+    ck_assert(hasReference(hooksSource, hooksRefType, hooksTarget,
+                           UA_BROWSEDIRECTION_FORWARD));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* Both directions exist: the duplicate is reported and finish is told to roll
+ * back. The server itself edits nothing but the failed adds. */
+START_TEST(ReferenceCheckpoint_DuplicateRollsBack) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+
+    checkpointLogSize = 0;
+    st = UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED);
+    ck_assert_uint_eq(checkpointCount(LOG_DELETE), 0);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_ROLLBACK), 1);
+    ck_assert_int_eq(checkpointLog[checkpointLogSize - 1], LOG_FINISH_ROLLBACK);
+    ck_assert(hasReference(hooksSource, hooksRefType, hooksTarget,
+                           UA_BROWSEDIRECTION_FORWARD));
+    ck_assert(hasReference(hooksTarget, hooksRefType, hooksSource,
+                           UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* The source node fails the first direction: finish(rollback) and no edit of
+ * the target */
+START_TEST(ReferenceCheckpoint_FirstDirectionFailureRollsBack) {
+    setupCheckpoint();
+    hooksFailNode = hooksSource;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(checkpointCount(LOG_ADD), 1);
+    ck_assert_uint_eq(checkpointCount(LOG_DELETE), 0);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_ROLLBACK), 1);
+    ck_assert(!hasReference(hooksTarget, hooksRefType, hooksSource,
+                            UA_BROWSEDIRECTION_INVERSE));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* A remote target has no inverse reference: one edit inside the checkpoint */
+START_TEST(ReferenceCheckpoint_RemoteTargetSingleEdit) {
+    setupCheckpoint();
+    UA_ExpandedNodeId remote = UA_EXPANDEDNODEID_NUMERIC(0, 4711);
+    remote.serverIndex = 1;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, remote, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(checkpointLogSize, 3);
+    ck_assert_int_eq(checkpointLog[0], LOG_BEGIN);
+    ck_assert_int_eq(checkpointLog[1], LOG_ADD);
+    ck_assert_int_eq(checkpointLog[2], LOG_FINISH_COMMIT);
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* Requests that fail validation never open a checkpoint */
+START_TEST(ReferenceCheckpoint_NotOpenedForInvalidRequests) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType,
+                               UA_EXPANDEDNODEID_NUMERIC(1, 999999), true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADTARGETNODEIDINVALID);
+    st = UA_Server_addReference(server, UA_NODEID_NUMERIC(1, 999999), hooksRefType,
+                                hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADSOURCENODEIDINVALID);
+    UA_ExpandedNodeId selfId = {0};
+    selfId.nodeId = hooksSource;
+    st = UA_Server_addReference(server, hooksSource, hooksRefType, selfId, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADINVALIDSELFREFERENCE);
+    st = UA_Server_addReference(server, hooksSource, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADREFERENCETYPEIDINVALID);
+    ck_assert_uint_eq(checkpointLogSize, 0);
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* Every add gets its own balanced begin/finish pair */
+START_TEST(ReferenceCheckpoint_PerOperationPairing) {
+    setupCheckpoint();
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    st = UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED);
+    UA_ExpandedNodeId viewsFolder = UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_VIEWSFOLDER);
+    st = UA_Server_addReference(server, hooksSource, hooksRefType, viewsFolder, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(checkpointCount(LOG_BEGIN), 3);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT), 2);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_ROLLBACK), 1);
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* The callbacks must be supplied together. A lone callback is ignored and the
+ * ordinary rollback applies. */
+START_TEST(ReferenceCheckpoint_OnlyBeginIsIgnored) {
+    setupCheckpoint();
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->finishReferenceEdit = NULL;
+    hooksFailNode = hooksTarget;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(checkpointCount(LOG_BEGIN), 0);
+    ck_assert_uint_eq(checkpointCount(LOG_DELETE), 1);
+    ck_assert(!hasReference(hooksSource, hooksRefType, hooksTarget,
+                            UA_BROWSEDIRECTION_FORWARD));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+START_TEST(ReferenceCheckpoint_OnlyFinishIsIgnored) {
+    setupCheckpoint();
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->beginReferenceEdit = NULL;
+    hooksFailNode = hooksTarget;
+    UA_StatusCode st =
+        UA_Server_addReference(server, hooksSource, hooksRefType, hooksTargetExp, true);
+    ck_assert_uint_eq(st, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(checkpointCount(LOG_FINISH_COMMIT) +
+                      checkpointCount(LOG_FINISH_ROLLBACK), 0);
+    ck_assert_uint_eq(checkpointCount(LOG_DELETE), 1);
+    ck_assert(!hasReference(hooksSource, hooksRefType, hooksTarget,
+                            UA_BROWSEDIRECTION_FORWARD));
+    UA_NodeId_clear(&checkpointBeginNode);
+} END_TEST
+
+/* The default nodestore has no checkpoint callbacks */
+START_TEST(ReferenceCheckpoint_DefaultNodestoreHasNone) {
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ck_assert(ns->beginReferenceEdit == NULL);
+    ck_assert(ns->finishReferenceEdit == NULL);
+#ifndef UA_NODESTORE_HAS_EDITREFERENCE
+    ck_abort_msg("UA_NODESTORE_HAS_EDITREFERENCE is not defined");
+#endif
+} END_TEST
+
 /* A separate list for the test ReferenceType. All its endpoints are Objects
  * with local numeric ids. Deleted entries leave a hole so outstanding indices
  * remain valid. Neither direction of a shadow edit is added to the node. */
@@ -3201,6 +3568,22 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ReferenceHooks_DeleteDispatchesToEditReference);
     tcase_add_test(tc_referencehooks, ReferenceHooks_DuplicateKeepsReference);
     tcase_add_test(tc_referencehooks, ReferenceHooks_FailedAddKeepsExistingReference);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_CommitBracketsBothDirections);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_InverseReferenceUsesSourceNode);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_TokenRollbackReplacesInverseDelete);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_NullTokenUsesInverseRollback);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_NullTokenSuccessSkipsFinish);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_BeginFailureAbortsAdd);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_FirstExistedSecondAddedCommits);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_SecondExistedCommits);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_DuplicateRollsBack);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_FirstDirectionFailureRollsBack);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_RemoteTargetSingleEdit);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_NotOpenedForInvalidRequests);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_PerOperationPairing);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_OnlyBeginIsIgnored);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_OnlyFinishIsIgnored);
+    tcase_add_test(tc_referencehooks, ReferenceCheckpoint_DefaultNodestoreHasNone);
     tcase_add_test(tc_referencehooks, ShadowBrowse_NativeThenShadow);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);
