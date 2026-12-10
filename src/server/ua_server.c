@@ -184,6 +184,113 @@ cleanup:
 /* Drivers */
 /***********/
 
+static size_t
+findOwnerSlot(UA_Server *server, const void *driver) {
+    for(size_t i = UA_NODEOWNER_FIRSTDRIVER; i < UA_MAX_NODE_OWNERS; i++) {
+        if(server->nodeOwners[i].owner == driver)
+            return i;
+    }
+    return UA_MAX_NODE_OWNERS;
+}
+
+UA_StatusCode
+UA_Server_pushNodeOwner(UA_Server *server, const void *owner) {
+    lockServer(server);
+    if(server->ownerStackDepth >= UA_NODEOWNERSTACK_MAX) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                       "Cannot push node owner: stack limit of %u reached",
+                       (unsigned)UA_NODEOWNERSTACK_MAX);
+        unlockServer(server);
+        return UA_STATUSCODE_BADTOOMANYOPERATIONS;
+    }
+
+    /* Detached drivers can still unlock their nodes. Acquisition is checked
+     * separately at insertion and transfer. Pin the slot until pop. */
+    size_t index = UA_NODEOWNER_APPLICATION;
+    if(owner) {
+        index = (owner == server) ? UA_NODEOWNER_SERVER : findOwnerSlot(server, owner);
+        if(index == UA_MAX_NODE_OWNERS) {
+            UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                           "Cannot push node owner: unknown driver");
+            unlockServer(server);
+            return UA_STATUSCODE_BADINVALIDSTATE;
+        }
+    }
+    retainNodeOwner(server, (UA_Byte)index);
+    server->ownerStack[server->ownerStackDepth++] = server->currentOwner;
+    server->currentOwner = (UA_Byte)index;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+popNodeOwner(UA_Server *server) {
+    releaseNodeOwner(server, server->currentOwner);
+    server->currentOwner = server->ownerStack[--server->ownerStackDepth];
+    unlockServer(server); /* Release the matching public push */
+}
+
+void
+unwindNodeOwners(UA_Server *server) {
+    while(server->ownerStackDepth > server->ownerPopLimit)
+        popNodeOwner(server);
+}
+
+UA_StatusCode
+UA_Server_popNodeOwner(UA_Server *server) {
+    lockServer(server);
+    if(server->ownerStackDepth <= server->ownerPopLimit) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                       "Cannot pop node owner: no push in this scope");
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    popNodeOwner(server);
+    unlockServer(server);
+    return UA_STATUSCODE_GOOD;
+}
+
+const void *
+UA_Server_getCurrentNodeOwner(UA_Server *server) {
+    lockServer(server);
+    const void *owner = nodeOwnerPointer(server, server->currentOwner);
+    unlockServer(server);
+    return owner;
+}
+
+static UA_StatusCode
+registerOwner(UA_Server *server, UA_Driver *drv) {
+    size_t i = findOwnerSlot(server, drv);
+    if(i == UA_MAX_NODE_OWNERS)
+        i = findOwnerSlot(server, NULL);
+    if(i == UA_MAX_NODE_OWNERS) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Cannot add the driver \"%S\". All %u driver owner slots are in use "
+                     "(UA_MAX_NODE_OWNERS=%u)", drv->name,
+                     (unsigned)(UA_MAX_NODE_OWNERS - UA_NODEOWNER_FIRSTDRIVER),
+                     (unsigned)UA_MAX_NODE_OWNERS);
+        return UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+    }
+    server->nodeOwners[i].owner = drv;
+    server->nodeOwners[i].registered = true;
+    retainNodeOwner(server, (UA_Byte)i);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* A start callback may have registered other drivers or detached itself. */
+static UA_StatusCode
+detachDriver(UA_Server *server, UA_Driver *drv) {
+    UA_Driver **link = &server->drivers;
+    while(*link && *link != drv)
+        link = &(*link)->next;
+    if(!*link)
+        return UA_STATUSCODE_BADNOTFOUND;
+    *link = drv->next;
+    UA_Byte index = (UA_Byte)findOwnerSlot(server, drv);
+    server->nodeOwners[index].registered = false;
+    releaseNodeOwner(server, index);
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode
 addDriver(UA_Server *server, UA_Driver *drv) {
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -225,32 +332,40 @@ addDriver(UA_Server *server, UA_Driver *drv) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    UA_StatusCode res = registerOwner(server, drv);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
     /* Add to the linked list */
     drv->next = server->drivers;
     server->drivers = drv;
 
     /* Start the component if the server is started */
     if(server->state == UA_LIFECYCLESTATE_STARTED && drv->start) {
-        UA_StatusCode res;
         UA_SESSION_CALLBACK(server, res = drv->start(drv));
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                          "Cannot add the driver \"%S\". Its start callback returned %s (0x%08x)",
                          drv->name, UA_StatusCode_name(res), (unsigned)res);
-            /* Leave ownership with the caller. The start callback may have
-             * registered other drivers, so find this entry again. Keep the
-             * server backpointer available for cleanup after a partial start. */
-            UA_Driver **prev = &server->drivers;
-            while(*prev && *prev != drv)
-                prev = &(*prev)->next;
-            if(*prev)
-                *prev = drv->next;
+            /* Keep the server backpointer for cleanup after partial startup. */
+            detachDriver(server, drv);
             drv->next = NULL;
             return res;
         }
     }
 
     return UA_STATUSCODE_GOOD;
+}
+
+/* The server owns its freshly allocated built-ins even if registration fails. */
+static UA_StatusCode
+addBuiltInDriver(UA_Server *server, UA_Driver **field) {
+    UA_StatusCode res = addDriver(server, *field);
+    if(res != UA_STATUSCODE_GOOD && *field) {
+        (*field)->free(*field);
+        *field = NULL;
+    }
+    return res;
 }
 
 UA_StatusCode
@@ -273,17 +388,7 @@ UA_Server_removeDriver(UA_Server *server, UA_Driver *drv) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
-    UA_Driver **prev = &server->drivers;
-    for(UA_Driver *drv2 = server->drivers; drv2;
-        prev = &drv2->next, drv2 = drv2->next) {
-        if(drv2 == drv) {
-            *prev = drv->next;
-            res = UA_STATUSCODE_GOOD;
-            break;
-        }
-    }
-
+    UA_StatusCode res = detachDriver(server, drv);
     unlockServer(server);
     return res;
 }
@@ -371,9 +476,9 @@ UA_Server_delete(UA_Server *server) {
         return UA_STATUSCODE_BADINTERNALERROR;
 
     lockServer(server);
-    if(server->sessionPopLimit || server->sessionStackDepth > 0) {
+    if(server->sessionPopLimit || server->sessionStackDepth > 0 || server->ownerStackDepth > 0) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
-                       "Cannot delete the server inside a session scope");
+                       "Cannot delete the server inside a session or owner scope");
         unlockServer(server);
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
@@ -423,7 +528,9 @@ UA_Server_delete(UA_Server *server) {
     while((top = server->drivers)) {
         server->drivers = top->next;
         UA_assert(top->state == UA_LIFECYCLESTATE_STOPPED);
+        UA_Byte index = (UA_Byte)findOwnerSlot(server, top);
         UA_SESSION_CALLBACK(server, top->free(top));
+        releaseNodeOwner(server, index);
     }
     UA_assert(TAILQ_EMPTY(&server->channels));
 
@@ -563,11 +670,11 @@ UA_Server_init(UA_Server *server) {
     /* Initialize namespace 0 */
 #if defined(UA_GENERATED_NAMESPACE_ZERO) || defined(UA_NAMESPACE_ZERO_MINIMAL)
     /* Generate NS0 nodes at runtime or create the minimal NS0 */
-    res = initNS0(server);
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, res = initNS0(server));
 #else
     /* NONE configuration: NS0 pre-loaded by external nodestore (e.g., ROM).
      * Only connect data sources for dynamic values like ServerTime, ServerStatus, etc. */
-    res = initNS0_dataSources(server);
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, res = initNS0_dataSources(server));
 #endif
     UA_CHECK_STATUS(res, goto cleanup);
 
@@ -580,7 +687,7 @@ UA_Server_init(UA_Server *server) {
     UA_CHECK_STATUS(res, goto cleanup);
 
 #ifdef UA_ENABLE_RBAC
-    res = initNS0RBAC(server);
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, res = initNS0RBAC(server));
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Initialize RBAC: copy config presets into internal array */
@@ -590,26 +697,26 @@ UA_Server_init(UA_Server *server) {
 
     /* Initialize the binary protocol support */
     server->binaryDriver = UA_BinaryProtocolManager_new();
-    res = addDriver(server, server->binaryDriver);
+    res = addBuiltInDriver(server, &server->binaryDriver);
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Initialize OPC UA Binary over WebSockets */
     server->webSocketDriver = UA_WebSocketProtocolManager_new();
-    res = addDriver(server, server->webSocketDriver);
+    res = addBuiltInDriver(server, &server->webSocketDriver);
     UA_CHECK_STATUS(res, goto cleanup);
 
     server->httpDriver = UA_HttpProtocolManager_new();
-    res = addDriver(server, server->httpDriver);
+    res = addBuiltInDriver(server, &server->httpDriver);
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Initialize the reverse connect binary protocol support */
     server->reverseBinaryDriver = UA_ReverseBinaryProtocolManager_new();
-    res = addDriver(server, server->reverseBinaryDriver);
+    res = addBuiltInDriver(server, &server->reverseBinaryDriver);
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Initialized Discovery */
     server->discoveryDriver = UA_DiscoveryManager_new();
-    res = addDriver(server, server->discoveryDriver);
+    res = addBuiltInDriver(server, &server->discoveryDriver);
     UA_CHECK_STATUS(res, goto cleanup);
 
     UA_EventLoop *el = server->config.eventLoop;
@@ -622,7 +729,7 @@ UA_Server_init(UA_Server *server) {
 #ifdef UA_ENABLE_PUBSUB
     if(server->config.pubsubEnabled) {
         server->pubSubDriver = UA_PubSubManager_new(server);
-        res = addDriver(server, server->pubSubDriver);
+        res = addBuiltInDriver(server, &server->pubSubDriver);
         UA_CHECK_STATUS(res, goto cleanup);
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
         initPubSubNS0(server);
@@ -654,9 +761,10 @@ UA_Server_init(UA_Server *server) {
                 {type->typeId.namespaceIndex, UA_STRING((char*)(uintptr_t)type->typeName)};
             UA_DataTypeAttributes dta = UA_DataTypeAttributes_default;
             dta.displayName.text = UA_STRING((char*)(uintptr_t)type->typeName);
-            res = addNode(server, UA_NODECLASS_DATATYPE, type->typeId, UA_NS0ID(STRUCTURE),
-                          UA_NS0ID(HASSUBTYPE), dataTypeBrowseName, UA_NODEID_NULL,
-                          &dta, &UA_TYPES[UA_TYPES_DATATYPEATTRIBUTES], NULL, NULL);
+            UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER,
+                res = addNode(server, UA_NODECLASS_DATATYPE, type->typeId, UA_NS0ID(STRUCTURE),
+                              UA_NS0ID(HASSUBTYPE), dataTypeBrowseName, UA_NODEID_NULL,
+                              &dta, &UA_TYPES[UA_TYPES_DATATYPEATTRIBUTES], NULL, NULL));
             if(res != UA_STATUSCODE_GOOD) {
                 UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                                "Could not add DataTypeNode for %s (%N)",
@@ -687,6 +795,10 @@ UA_Server_newWithConfig(UA_ServerConfig *config) {
 
     server->sessionStack[0] = &server->adminSession;
     UA_Session_init(&server->nullSession);
+    server->nodeOwners[UA_NODEOWNER_SERVER].owner = server;
+    server->nodeOwners[UA_NODEOWNER_SERVER].registered = true;
+    server->nodeOwners[UA_NODEOWNER_APPLICATION].registered = true;
+    server->currentOwner = UA_NODEOWNER_APPLICATION;
     server->config = *config;
     server->maxRegisteredServers = 1000;
 
@@ -1457,9 +1569,9 @@ UA_Server_run_shutdown(UA_Server *server) {
     /* Never wait for dispatch frames on our own call stack. */
     lockServer(server);
     if(server->asyncManager.activeDispatch != 0 || server->sessionPopLimit ||
-       server->sessionStackDepth > 0) {
+       server->sessionStackDepth > 0 || server->ownerStackDepth > 0) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
-                       "Cannot wait for shutdown inside an active operation or session scope");
+                       "Cannot wait for shutdown inside an active operation or scope");
         unlockServer(server);
         return UA_STATUSCODE_BADINVALIDSTATE;
     }

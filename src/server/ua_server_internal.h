@@ -145,6 +145,23 @@ typedef struct {
     UA_UInt32 uacpRequestId;
 } UA_RequestContext;
 
+/* Driver slots remain valid through detach while nodes still refer to them. */
+typedef struct {
+    const void *owner;
+    size_t uses; /* Registration, live nodes and in-progress operations */
+    UA_Boolean registered;
+} UA_NodeOwnerSlot;
+
+#ifndef UA_MAX_NODE_OWNERS
+# define UA_MAX_NODE_OWNERS 64
+#endif
+#if UA_MAX_NODE_OWNERS < 2 || UA_MAX_NODE_OWNERS > 256
+# error UA_MAX_NODE_OWNERS must be between 2 and 256
+#endif
+#define UA_NODEOWNER_SERVER      0
+#define UA_NODEOWNER_APPLICATION 1
+#define UA_NODEOWNER_FIRSTDRIVER 2
+
 struct UA_Server {
     /* Config */
     UA_ServerConfig config;
@@ -177,6 +194,14 @@ struct UA_Server {
      * we can use customTypes_internal as the universal entry. */
     UA_DataTypeArray *customTypes_internal;
     size_t customTypes_internalSize;
+
+    /* Node ownership. Internal scopes save the previous index locally. */
+#define UA_NODEOWNERSTACK_MAX 16
+    UA_NodeOwnerSlot nodeOwners[UA_MAX_NODE_OWNERS];
+    UA_Byte currentOwner;
+    UA_Byte ownerStack[UA_NODEOWNERSTACK_MAX];
+    UA_Byte ownerStackDepth;
+    UA_Byte ownerPopLimit;
 
     /* Session Management */
     LIST_HEAD(session_list, session_list_entry) sessions; /* Live sessions, newest first */
@@ -761,29 +786,52 @@ currentSession(UA_Server *server) {
 UA_StatusCode pushSession(UA_Server *server, UA_Session *session);
 void popSession(UA_Server *server);
 
-/* Invoke one application callback with the server locked. Hide the caller's
- * pushes from public pop, then unwind any pushes the callback left behind. */
-void unwindSessionCallback(UA_Server *server);
+/* Internal owner scopes use the C stack. Pin the slot across callbacks. */
+#define UA_WITH_NODEOWNER(server, index, call) do {                  \
+    UA_Byte savedOwner = (server)->currentOwner;                     \
+    (server)->currentOwner = (index);                                \
+    retainNodeOwner(server, (server)->currentOwner);                 \
+    (void)(call);                                                    \
+    releaseNodeOwner(server, (server)->currentOwner);                \
+    (server)->currentOwner = savedOwner;                             \
+} while(0)
 
-static UA_INLINE UA_Byte
+/* Hide both stacks from public pop and unwind pushes left by a callback. */
+void unwindSessionCallback(UA_Server *server);
+void unwindNodeOwners(UA_Server *server);
+
+typedef struct {
+    UA_Byte sessionLimit;
+    UA_Byte ownerLimit;
+    UA_Byte owner;
+} UA_CallbackContext;
+
+static UA_INLINE UA_CallbackContext
 enterSessionCallback(UA_Server *server) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_Byte limit = server->sessionPopLimit;
+    UA_CallbackContext saved = {server->sessionPopLimit, server->ownerPopLimit,
+                                server->currentOwner};
     server->sessionPopLimit = (UA_Byte)(server->sessionStackDepth + 1);
-    return limit;
+    server->ownerPopLimit = server->ownerStackDepth;
+    server->currentOwner = UA_NODEOWNER_APPLICATION;
+    return saved;
 }
 
 static UA_INLINE void
-leaveSessionCallback(UA_Server *server, UA_Byte limit) {
+leaveSessionCallback(UA_Server *server, UA_CallbackContext saved) {
+    if(server->ownerStackDepth > server->ownerPopLimit)
+        unwindNodeOwners(server);
     if(server->sessionStackDepth >= server->sessionPopLimit)
         unwindSessionCallback(server);
-    server->sessionPopLimit = limit;
+    server->currentOwner = saved.owner;
+    server->ownerPopLimit = saved.ownerLimit;
+    server->sessionPopLimit = saved.sessionLimit;
 }
 
 #define UA_SESSION_CALLBACK(server, call) do {                       \
-    UA_Byte savedLimit = enterSessionCallback(server);               \
+    UA_CallbackContext savedContext = enterSessionCallback(server);  \
     (void)(call);                                                    \
-    leaveSessionCallback(server, savedLimit);                        \
+    leaveSessionCallback(server, savedContext);                      \
 } while(0)
 
 /* Return the active caller, or NULL with the session error in status. */
@@ -820,6 +868,7 @@ UA_StatusCode
 addRefWithSession(UA_Server *server, UA_Session *session, const UA_NodeId *sourceId,
                   const UA_NodeId *referenceTypeId, const UA_NodeId *targetId,
                   UA_Boolean forward);
+
 
 UA_StatusCode
 addCallbackValueSourceVariableNode(UA_Server *server,
@@ -1417,14 +1466,32 @@ UA_NODESTORE_GETFROMREF(UA_Server *server, UA_NodePointer target) {
 #define UA_NODESTORE_GETCOPY(server, nodeid, outnode)                      \
     server->config.nodestore->getNodeCopy(server->config.nodestore, nodeid, outnode)
 
-#define UA_NODESTORE_INSERT(server, node, addedNodeId)                    \
-    server->config.nodestore->insertNode(server->config.nodestore, node, addedNodeId)
+static UA_INLINE const void *
+nodeOwnerPointer(UA_Server *server, UA_Byte index) {
+    return server->nodeOwners[index].owner;
+}
+
+static UA_INLINE void
+retainNodeOwner(UA_Server *server, UA_Byte index) {
+    if(index >= UA_NODEOWNER_FIRSTDRIVER)
+        server->nodeOwners[index].uses++;
+}
+
+static UA_INLINE void
+releaseNodeOwner(UA_Server *server, UA_Byte index) {
+    if(index < UA_NODEOWNER_FIRSTDRIVER)
+        return;
+    UA_NodeOwnerSlot *slot = &server->nodeOwners[index];
+    UA_assert(slot->uses > 0);
+    if(--slot->uses == 0)
+        slot->owner = NULL;
+}
 
 #define UA_NODESTORE_REPLACE(server, node)                              \
     server->config.nodestore->replaceNode(server->config.nodestore, node)
 
-#define UA_NODESTORE_REMOVE(server, nodeId)                             \
-    server->config.nodestore->removeNode(server->config.nodestore, nodeId)
+UA_StatusCode
+UA_NODESTORE_REMOVE(UA_Server *server, const UA_NodeId *nodeId);
 
 #define UA_NODESTORE_GETREFERENCETYPEID(server, index)                  \
     server->config.nodestore->getReferenceTypeId(server->config.nodestore, index)

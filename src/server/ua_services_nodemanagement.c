@@ -53,6 +53,86 @@ getNodeContext(UA_Server *server, UA_NodeId nodeId,
 }
 
 static UA_StatusCode
+getNodeOwnerIndex(UA_Server *server, const UA_NodeId *id, UA_Byte *index) {
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, id, UA_NODEATTRIBUTESMASK_NONE,
+                                                     UA_REFERENCETYPESET_NONE,
+                                                     UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    *index = node->head.ownerIndex;
+    UA_NODESTORE_RELEASE(server, node);
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+insertNode(UA_Server *server, UA_Node *node, UA_NodeId *addedNodeId) {
+    UA_Byte index = node->head.ownerIndex;
+    if(!server->nodeOwners[index].registered) {
+        UA_NODESTORE_DELETE(server, node);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    retainNodeOwner(server, index);
+    UA_Nodestore *ns = server->config.nodestore;
+    UA_StatusCode res = ns->insertNode(ns, node, addedNodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        releaseNodeOwner(server, index);
+    return res;
+}
+
+UA_StatusCode
+UA_NODESTORE_REMOVE(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_Byte index;
+    UA_StatusCode res = getNodeOwnerIndex(server, nodeId, &index);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_Nodestore *ns = server->config.nodestore;
+    res = ns->removeNode(ns, nodeId);
+    if(res == UA_STATUSCODE_GOOD)
+        releaseNodeOwner(server, index);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwner) {
+    if(!server || !outOwner)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Byte index;
+    UA_StatusCode res = getNodeOwnerIndex(server, &nodeId, &index);
+    if(res == UA_STATUSCODE_GOOD)
+        *outOwner = nodeOwnerPointer(server, index);
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
+                                const void *expectedOwner) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &nodeId, UA_NODEATTRIBUTESMASK_NONE,
+                                                    UA_REFERENCETYPESET_NONE,
+                                                    UA_BROWSEDIRECTION_INVALID);
+    UA_StatusCode res = UA_STATUSCODE_BADNODEIDUNKNOWN;
+    if(node) {
+        res = UA_STATUSCODE_BADINVALIDSTATE;
+        UA_Byte old = node->head.ownerIndex;
+        UA_Byte next = server->currentOwner;
+        if(nodeOwnerPointer(server, old) == expectedOwner &&
+           (old == next || server->nodeOwners[next].registered)) {
+            retainNodeOwner(server, next);
+            releaseNodeOwner(server, old);
+            node->head.ownerIndex = next;
+            res = UA_STATUSCODE_GOOD;
+        }
+        UA_NODESTORE_RELEASE(server, node);
+    }
+    unlockServer(server);
+    return res;
+}
+
+static UA_StatusCode
 setDeconstructedNode(UA_Node *node, void *context /* unused */) {
     node->head.constructed = false;
     return UA_STATUSCODE_GOOD;
@@ -982,8 +1062,14 @@ copyChildNode(UA_Server *server,
     UA_Node_deleteReferencesSubset(node, &reftypes_skipped);
 
     /* Add the node to the nodestore */
+    res = getNodeOwnerIndex(server, destinationNodeId, &node->head.ownerIndex);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_NODESTORE_DELETE(server, node);
+        return res;
+    }
+
     UA_NodeId newNodeId = UA_NODEID_NULL;
-    res = UA_NODESTORE_INSERT(server, node, &newNodeId);
+    res = insertNode(server, node, &newNodeId);
     /* node = NULL; The pointer is no longer valid */
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1471,10 +1557,12 @@ addNode_raw(UA_Server *server, void *nodeContext,
         }
     }
 
+    node->head.ownerIndex = server->currentOwner;
+
     /* Add the node to the Nodestore */
     if(!outNewNodeId)
         outNewNodeId = &tmpOutId;
-    retval = UA_NODESTORE_INSERT(server, node, outNewNodeId);
+    retval = insertNode(server, node, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
                             "AddNode (%N): Could not add the new node "
@@ -3289,6 +3377,31 @@ static const UA_NodeId hasproperty = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASPRO
 static const UA_NodeId propertytype = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_PROPERTYTYPE}};
 
 static UA_StatusCode
+addArgumentProperty(UA_Server *server, UA_NodeId methodId, const char *name,
+                    size_t size, const UA_Argument *arguments,
+                    UA_NodeId requestedId, UA_NodeId *outId) {
+    UA_Byte index;
+    UA_StatusCode res = getNodeOwnerIndex(server, &methodId, &index);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)name);
+    attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
+    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    UA_UInt32 dimension = (UA_UInt32)size;
+    attr.arrayDimensions = &dimension;
+    attr.arrayDimensionsSize = 1;
+    UA_Variant_setArray(&attr.value, (void*)(uintptr_t)arguments,
+                        size, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    UA_WITH_NODEOWNER(server, index,
+        res = addNode(server, UA_NODECLASS_VARIABLE, requestedId, methodId,
+                      hasproperty, UA_QUALIFIEDNAME(0, (char*)(uintptr_t)name),
+                      propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
+                      NULL, outId));
+    return res;
+}
+
+static UA_StatusCode
 addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
                                  UA_MethodCallback method,
                                  const size_t inputArgumentsSize,
@@ -3335,42 +3448,17 @@ addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
             outputArgsId = &rd->nodeId.nodeId;
     }
 
-    /* Add the Input Arguments VariableNode */
     if(inputArgumentsSize > 0 && UA_NodeId_isNull(inputArgsId)) {
-        UA_VariableAttributes attr = UA_VariableAttributes_default;
-        char *name = "InputArguments";
-        attr.displayName = UA_LOCALIZEDTEXT("", name);
-        attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
-        attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
-        UA_UInt32 inputArgsSize32 = (UA_UInt32)inputArgumentsSize;
-        attr.arrayDimensions = &inputArgsSize32;
-        attr.arrayDimensionsSize = 1;
-        UA_Variant_setArray(&attr.value, (void *)(uintptr_t)inputArguments,
-                            inputArgumentsSize, &UA_TYPES[UA_TYPES_ARGUMENT]);
-        retval = addNode(server, UA_NODECLASS_VARIABLE, inputArgumentsRequestedNewNodeId,
-                         nodeId, hasproperty, UA_QUALIFIEDNAME(0, name),
-                         propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                         NULL, &newInputId);
+        retval = addArgumentProperty(server, nodeId, "InputArguments",
+                                     inputArgumentsSize, inputArguments,
+                                     inputArgumentsRequestedNewNodeId, &newInputId);
         if(retval != UA_STATUSCODE_GOOD)
             goto cleanup;
     }
-
-    /* Add the Output Arguments VariableNode */
     if(outputArgumentsSize > 0 && UA_NodeId_isNull(outputArgsId)) {
-        UA_VariableAttributes attr = UA_VariableAttributes_default;
-        char *name = "OutputArguments";
-        attr.displayName = UA_LOCALIZEDTEXT("", name);
-        attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
-        attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
-        UA_UInt32 outputArgsSize32 = (UA_UInt32)outputArgumentsSize;
-        attr.arrayDimensions = &outputArgsSize32;
-        attr.arrayDimensionsSize = 1;
-        UA_Variant_setArray(&attr.value, (void *)(uintptr_t)outputArguments,
-                            outputArgumentsSize, &UA_TYPES[UA_TYPES_ARGUMENT]);
-        retval = addNode(server, UA_NODECLASS_VARIABLE, outputArgumentsRequestedNewNodeId,
-                         nodeId, hasproperty, UA_QUALIFIEDNAME(0, name),
-                         propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                         NULL, &newOutputId);
+        retval = addArgumentProperty(server, nodeId, "OutputArguments",
+                                     outputArgumentsSize, outputArguments,
+                                     outputArgumentsRequestedNewNodeId, &newOutputId);
         if(retval != UA_STATUSCODE_GOOD)
             goto cleanup;
     }
@@ -3437,23 +3525,15 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
               const UA_NodeId outputArgumentsRequestedNewNodeId,
               UA_NodeId *outputArgumentsOutNewNodeId,
               void *nodeContext, UA_NodeId *outNewNodeId) {
-    UA_AddNodesItem item;
-    UA_AddNodesItem_init(&item);
-    item.nodeClass = UA_NODECLASS_METHOD;
-    item.requestedNewNodeId.nodeId = requestedNewNodeId;
-    item.browseName = browseName;
-    UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)attr,
-                                        &UA_TYPES[UA_TYPES_METHODATTRIBUTES]);
     UA_NodeId newId;
     if(!outNewNodeId) {
         UA_NodeId_init(&newId);
         outNewNodeId = &newId;
     }
-    UA_StatusCode retval;
-    if(!getServiceSession(server, &retval))
-        return retval;
-    retval = Operation_addNode_begin(server, nodeContext, &item,
-                                     &parentNodeId, &referenceTypeId, outNewNodeId);
+    UA_StatusCode retval = addNode_begin(server, UA_NODECLASS_METHOD, requestedNewNodeId,
+                                       parentNodeId, referenceTypeId, browseName,
+                                       UA_NODEID_NULL, attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES],
+                                       nodeContext, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 

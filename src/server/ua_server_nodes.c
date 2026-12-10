@@ -590,6 +590,7 @@ UA_Node_copy(const UA_Node *src, UA_Node *dst) {
 
     dsthead->writeMask = srchead->writeMask;
     dsthead->context = srchead->context;
+    dsthead->ownerIndex = srchead->ownerIndex;
     dsthead->constructed = srchead->constructed;
 #ifdef UA_ENABLE_RBAC
     dsthead->permissionIndex = srchead->permissionIndex;
