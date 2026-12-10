@@ -191,8 +191,8 @@ UA_Server_run_shutdown_async(UA_Server *server);
  * Timed Callbacks
  * ---------------
  * The EventLoop invokes timed callbacks directly, either once or at a cyclic
- * interval. A timer callback that pushes a session must pop it before
- * returning. */
+ * interval. A timer callback that pushes a session or node owner must pop
+ * it before returning. */
 
 typedef void (*UA_ServerCallback)(UA_Server *server, void *data);
 
@@ -1616,6 +1616,51 @@ UA_Server_setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                                UA_NodeTypeLifecycle lifecycle);
 
 /**
+ * Node Ownership
+ * ~~~~~~~~~~~~~~
+ * Every node has an owner responsible for its lifetime. The application
+ * (``NULL``) is the default owner. The server uses its ``UA_Server`` pointer
+ * and registered drivers use their ``UA_Driver`` pointer. Ownership is
+ * independent of the current session and its access rights.
+ *
+ * The server keeps a stack of node owners. Node constructors use the current
+ * owner, even below a parent with a different owner. Network requests and
+ * callbacks invoked by the server start with application ownership.
+ * Children instantiated from a type and Method argument properties take
+ * the owner of the instance or Method. Referencing an existing node leaves
+ * its owner unchanged.
+ *
+ * Push the owner before creating or capturing nodes. A successful push holds
+ * the server lock until the matching pop on the same thread. Keep the scope
+ * short and pop on every exit. The server restores both stacks on return
+ * from a server-dispatched callback. A callback cannot pop its caller's
+ * owner. Functions invoked directly share their caller's scope.
+ *
+ * Pushing an unknown driver or popping an empty scope returns
+ * ``BadInvalidState``. A full stack returns ``BadTooManyOperations``.
+ *
+ * ``UA_Server_transferNodeOwnership`` transfers a single node to the current
+ * owner. The server compares the node's owner with ``expectedOwner`` and
+ * updates it atomically. A mismatch returns ``BadInvalidState``. Children
+ * keep their owners. Delete or transfer all owned nodes before freeing a
+ * driver. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_pushNodeOwner(UA_Server *server, const void *owner);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_popNodeOwner(UA_Server *server);
+
+const void * UA_EXPORT UA_THREADSAFE
+UA_Server_getCurrentNodeOwner(UA_Server *server);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwner);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
+                                const void *expectedOwner);
+
+/**
  * Detailed Node Construction
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~
  * The method pair UA_Server_addNode_begin and _finish splits the AddNodes
@@ -1663,7 +1708,6 @@ UA_Server_addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId);
-
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,

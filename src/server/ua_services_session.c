@@ -1026,7 +1026,7 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
 
     /* Create the object in the information model */
     if(pushSession(server, &server->adminSession) == UA_STATUSCODE_GOOD) {
-        createSessionObject(server, newSession);
+        UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, createSessionObject(server, newSession));
         popSession(server);
     }
 #endif

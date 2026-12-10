@@ -742,7 +742,7 @@ addRoleToServer(UA_Server *server, const UA_Role *role, UA_NodeId *outRoleNodeId
            UA_STATUSCODE_GOOD) {
             UA_QualifiedName_clear(&probe); /* node already exists -> keep it */
         } else {
-            res = addRoleRepresentation(server, newRole);
+            UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, res = addRoleRepresentation(server, newRole));
             if(res != UA_STATUSCODE_GOOD) {
                 UA_Role_clear(newRole);
                 server->rolesSize--;

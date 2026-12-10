@@ -151,7 +151,7 @@ Service_CreateSubscription(UA_Server *server,
 
     /* Create representation in the Session object */
 #ifdef UA_ENABLE_DIAGNOSTICS
-    createSubscriptionObject(server, sub);
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, createSubscriptionObject(server, sub));
 #endif
 
     /* Set the subscription state. This also registers the callback.

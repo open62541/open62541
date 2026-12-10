@@ -315,6 +315,7 @@ struct UA_NodeHead {
 
     /* Members specific to open62541 */
     void *context;
+    UA_Byte ownerIndex; /* Index into the server's owner table */
     UA_Boolean constructed; /* Constructors were called */
 #ifdef UA_ENABLE_RBAC
     UA_PermissionIndex permissionIndex; /* Index into server's rolePermissions array.

@@ -397,7 +397,9 @@ processRequest(UA_Server *server, UA_SecureChannel *channel,
     server->currentRequest = (UA_RequestContext){
         &request->requestHeader, channel, responseToken, uacpRequestId};
 
-    UA_Boolean done = processServiceInternal(server, sd, request, response);
+    UA_Boolean done;
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_APPLICATION,
+                      done = processServiceInternal(server, sd, request, response));
 
     /* Unwind audit events handling */
     endModelChange(server);
