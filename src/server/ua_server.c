@@ -499,8 +499,6 @@ UA_Server_delete(UA_Server *server) {
     session_list_entry *entry;
     while((entry = LIST_FIRST(&server->sessions)))
         UA_Session_remove(server, &entry->session, UA_SHUTDOWNREASON_CLOSE);
-    UA_Array_delete(server->namespaces, server->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
-
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     /* Remove subscriptions without a session */
     UA_Subscription *sub, *sub_tmp;
@@ -509,6 +507,28 @@ UA_Server_delete(UA_Server *server) {
     }
 
 #endif
+
+    /* Drivers can still access the address space and admin session during free. */
+    while(server->drivers) {
+        UA_Driver *top = server->drivers;
+        server->drivers = top->next;
+        UA_assert(top->state == UA_LIFECYCLESTATE_STOPPED);
+        UA_Byte index = (UA_Byte)findOwnerSlot(server, top);
+        server->nodeOwners[index].registered = false;
+        UA_StatusCode res;
+        UA_SESSION_CALLBACK(server, res = top->free(top));
+        if(res != UA_STATUSCODE_GOOD) {
+            server->nodeOwners[index].registered = true;
+            top->next = server->drivers;
+            server->drivers = top;
+            server->state = UA_LIFECYCLESTATE_STOPPED;
+            unlockServer(server);
+            return res;
+        }
+        releaseNodeOwner(server, index);
+    }
+
+    UA_Array_delete(server->namespaces, server->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     UA_assert(server->modelChangeDepth == 0);
@@ -523,15 +543,6 @@ UA_Server_delete(UA_Server *server) {
     UA_assert(server->subscriptionsSize == 0);
 #endif
 
-    /* Remove all drivers (all stopped by now) */
-    UA_Driver *top;
-    while((top = server->drivers)) {
-        server->drivers = top->next;
-        UA_assert(top->state == UA_LIFECYCLESTATE_STOPPED);
-        UA_Byte index = (UA_Byte)findOwnerSlot(server, top);
-        UA_SESSION_CALLBACK(server, top->free(top));
-        releaseNodeOwner(server, index);
-    }
     UA_assert(TAILQ_EMPTY(&server->channels));
 
     unlockServer(server); /* The timer has its own mutex */
