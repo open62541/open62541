@@ -2781,6 +2781,14 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
         return;
     }
 
+    void *referenceUndo = NULL;
+    UA_Nodestore *store = server->config.nodestore;
+    if(store->beginReferenceEdit && store->finishReferenceEdit) {
+        *retval = store->beginReferenceEdit(store, &item->sourceNodeId, &referenceUndo);
+        if(*retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
+
     /* Add the first direction. Use hash 0 for non-local targets where
      * targetNode is NULL (their browse name is not available locally). */
     UA_UInt32 targetNameHash = targetNode ?
@@ -2818,7 +2826,7 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
 
         /* Remove the first direction if the second direction failed. Only if
          * it was added here: a reference that existed before stays. */
-        if(*retval != UA_STATUSCODE_GOOD && firstChanged) {
+        if(*retval != UA_STATUSCODE_GOOD && firstChanged && !referenceUndo) {
             (void)editSingleReference(server, &item->sourceNodeId, refTypeIndex,
                                       item->isForward, &item->targetNodeId, 0, false);
             firstChanged = false;
@@ -2826,6 +2834,8 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
     }
 
  cleanup:
+    if(referenceUndo)
+        store->finishReferenceEdit(store, referenceUndo, *retval != UA_STATUSCODE_GOOD);
     if(*retval == UA_STATUSCODE_GOOD) {
         if(firstChanged)
             recordModelChangeEvent(server, &item->sourceNodeId,
