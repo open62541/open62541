@@ -26,7 +26,7 @@ typedef enum UA_GDSTransactionChanges {
 } UA_GDSTransactionChanges;
 
 static UA_StatusCode
-UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx);
+applyChanges(UA_GDSReceiverContext *ctx);
 
 /* AddCertificate and RemoveCertificate cannot be called while the TrustList is
  * open (Part 12, 7.8.2.6 and 7.8.2.7) */
@@ -37,7 +37,7 @@ checkTrustListClosed(UA_GDSTrustList *tl) {
         if(h->mode == (UA_OPENFILEMODE_WRITE | UA_OPENFILEMODE_ERASEEXISTING))
             return UA_STATUSCODE_BADINVALIDSTATE;
     }
-    if(tl->handlesSize > 0)
+    if(!LIST_EMPTY(&tl->handles))
         return UA_STATUSCODE_BADNOTWRITABLE;
     return UA_STATUSCODE_GOOD;
 }
@@ -49,23 +49,39 @@ UA_GDSReceiver_hasTrustList(const UA_CertificateGroup *certGroup) {
         certGroup->getCertificateCrls;
 }
 
+UA_StatusCode
+UA_GDSCertificateGroupInfo_getTrustList(const UA_GDSCertificateGroupInfo *info,
+                                        UA_Server *server,
+                                        UA_TrustListDataType *trustList) {
+    if(!info->hasTrustList)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    if(info->certGroup)
+        return info->certGroup->getTrustList(info->certGroup, trustList);
+    return UA_GDSManagedApplication_getTrustList(server, info->application,
+                                                 &info->group, trustList);
+}
+
 /********************/
 /* GDS Transaction  */
 /********************/
 
 UA_StatusCode
-UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
-                       const UA_NodeId sessionId) {
-    if(!transaction || !server)
+UA_GDSTransaction_init(UA_GDSTransaction *transaction,
+                       const UA_NodeId sessionId,
+                       const UA_NodeId *configurationId) {
+    if(!transaction || !configurationId)
         return UA_STATUSCODE_BADINTERNALERROR;
 
     memset(transaction, 0, sizeof(UA_GDSTransaction));
 
     UA_StatusCode res = UA_NodeId_copy(&sessionId, &transaction->sessionId);
-    if(res != UA_STATUSCODE_GOOD)
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NodeId_copy(configurationId, &transaction->configurationId);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_NodeId_clear(&transaction->sessionId);
         return res;
+    }
     transaction->state = UA_GDSTRANSACTIONSTATE_PENDING;
-    transaction->server = server;
     transaction->applyChangesQueued = false;
 
     return UA_STATUSCODE_GOOD;
@@ -84,12 +100,15 @@ UA_GDSTransaction_findCertificateGroup(UA_GDSTransaction *transaction,
     return NULL;
 }
 
-/* Returns the appropriate CertificateGroup from the transaction.
- * If the CertificateGroup does not exist in the transaction, it will be created. */
+/* Returns the staged CertificateGroup from the transaction. If the
+ * transaction does not have it yet, it is created with a copy of the current
+ * TrustList. */
 static UA_CertificateGroup*
 UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
-                                      const UA_CertificateGroup *certGroup) {
-    if(!transaction || !certGroup || !UA_GDSReceiver_hasTrustList(certGroup))
+                                      UA_Server *server,
+                                      const UA_NodeId *certificateGroupId,
+                                      const UA_GDSCertificateGroupInfo *info) {
+    if(!transaction || !info->hasTrustList)
         return NULL;
 
     /* Check if transaction was initialized */
@@ -97,7 +116,7 @@ UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
         return NULL;
 
     UA_CertificateGroup *group =
-        UA_GDSTransaction_findCertificateGroup(transaction, &certGroup->certificateGroupId);
+        UA_GDSTransaction_findCertificateGroup(transaction, certificateGroupId);
     if(group)
         return group;
 
@@ -118,8 +137,8 @@ UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
     UA_TrustListDataType trustList;
     UA_TrustListDataType_init(&trustList);
     trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
-    UA_StatusCode res = certGroup->getTrustList(
-        (UA_CertificateGroup*)(uintptr_t)certGroup, &trustList);
+    UA_StatusCode res =
+        UA_GDSCertificateGroupInfo_getTrustList(info, server, &trustList);
     if(res != UA_STATUSCODE_GOOD) {
         UA_TrustListDataType_clear(&trustList);
         transaction->certGroupSize--;
@@ -129,14 +148,13 @@ UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
     /* Set up the parameters */
     UA_KeyValuePair params[1] = {{{0, UA_STRING_STATIC("max-trust-listsize")}, {0}}};
     UA_KeyValueMap paramsMap = {1, params};
-    UA_ServerConfig *config = UA_Server_getConfig(transaction->server);
-    UA_Variant_setScalar(&params[0].value, &config->maxTrustListSize,
-                         &UA_TYPES[UA_TYPES_UINT32]);
+    UA_UInt32 maxSize = info->maxTrustListSize;
+    UA_Variant_setScalar(&params[0].value, &maxSize, &UA_TYPES[UA_TYPES_UINT32]);
 
     /* Initialize the CertificateGroup */
     res = UA_CertificateGroup_Memorystore(
-        newGroup, (UA_NodeId*)(uintptr_t)&certGroup->certificateGroupId,
-        &trustList, certGroup->logging, &paramsMap);
+        newGroup, (UA_NodeId*)(uintptr_t)certificateGroupId, &trustList,
+        UA_Server_getConfig(server)->logging, &paramsMap);
 
     UA_TrustListDataType_clear(&trustList);
     if(res != UA_STATUSCODE_GOOD) {
@@ -146,78 +164,69 @@ UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
     return newGroup;
 }
 
+static void
+UA_GDSCertificateInfo_clear(UA_GDSCertificateInfo *info) {
+    UA_ByteString_clear(&info->certificate);
+    UA_Array_delete(info->issuerCertificates, info->issuerCertificatesSize,
+                    &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_String_clear(&info->privateKeyFormat);
+    UA_ByteString_memZero(&info->privateKey);
+    UA_ByteString_clear(&info->privateKey);
+    UA_NodeId_clear(&info->certificateGroup);
+    UA_NodeId_clear(&info->certificateType);
+    memset(info, 0, sizeof(UA_GDSCertificateInfo));
+}
+
+/* Stage a copy of the certificate in the pending transaction. It replaces
+ * the staged certificate of the same CertificateGroup and CertificateType. */
 static UA_StatusCode
 UA_GDSTransaction_addCertificateInfo(UA_GDSTransaction *transaction,
-                                     const UA_NodeId certificateGroupId,
-                                     const UA_NodeId certificateTypeId,
-                                     const UA_ByteString *certificate,
-                                     const UA_ByteString *privateKey) {
-    if(!transaction || !certificate)
+                                     const UA_GDSCertificateInfo *info) {
+    if(!transaction || !info)
         return UA_STATUSCODE_BADINTERNALERROR;
 
     /* Check if transaction was initialized */
     if(transaction->state != UA_GDSTRANSACTIONSTATE_PENDING)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
-    /* Check if an entry with certificateGroupId and certificateTypeId already exists */
-    for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
-        if(!UA_NodeId_equal(&certInfo->certificateGroup, &certificateGroupId) ||
-           !UA_NodeId_equal(&certInfo->certificateType, &certificateTypeId))
-            continue;
-
-        UA_ByteString newCertificate = UA_BYTESTRING_NULL;
-        UA_ByteString newPrivateKey = UA_BYTESTRING_NULL;
-        UA_StatusCode res = UA_ByteString_copy(certificate, &newCertificate);
-        if(privateKey)
-            res |= UA_ByteString_copy(privateKey, &newPrivateKey);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_ByteString_clear(&newCertificate);
-            UA_ByteString_memZero(&newPrivateKey);
-            UA_ByteString_clear(&newPrivateKey);
-            return res;
-        }
-        UA_ByteString_clear(&certInfo->certificate);
-        UA_ByteString_memZero(&certInfo->privateKey);
-        UA_ByteString_clear(&certInfo->privateKey);
-        certInfo->certificate = newCertificate;
-        certInfo->privateKey = newPrivateKey;
-        return UA_STATUSCODE_GOOD;
+    UA_GDSCertificateInfo staged;
+    memset(&staged, 0, sizeof(UA_GDSCertificateInfo));
+    UA_StatusCode res = UA_ByteString_copy(&info->certificate, &staged.certificate);
+    res |= UA_Array_copy(info->issuerCertificates, info->issuerCertificatesSize,
+                         (void**)&staged.issuerCertificates,
+                         &UA_TYPES[UA_TYPES_BYTESTRING]);
+    if(res == UA_STATUSCODE_GOOD)
+        staged.issuerCertificatesSize = info->issuerCertificatesSize;
+    res |= UA_String_copy(&info->privateKeyFormat, &staged.privateKeyFormat);
+    res |= UA_ByteString_copy(&info->privateKey, &staged.privateKey);
+    res |= UA_NodeId_copy(&info->certificateGroup, &staged.certificateGroup);
+    res |= UA_NodeId_copy(&info->certificateType, &staged.certificateType);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_GDSCertificateInfo_clear(&staged);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
-    UA_GDSCertificateInfo stagedInfo;
-    memset(&stagedInfo, 0, sizeof(stagedInfo));
-    UA_StatusCode res = UA_ByteString_copy(certificate, &stagedInfo.certificate);
-    res |= UA_NodeId_copy(&certificateGroupId, &stagedInfo.certificateGroup);
-    res |= UA_NodeId_copy(&certificateTypeId, &stagedInfo.certificateType);
-    if(privateKey)
-        res |= UA_ByteString_copy(privateKey, &stagedInfo.privateKey);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_ByteString_clear(&stagedInfo.certificate);
-        UA_ByteString_memZero(&stagedInfo.privateKey);
-        UA_ByteString_clear(&stagedInfo.privateKey);
-        UA_NodeId_clear(&stagedInfo.certificateGroup);
-        UA_NodeId_clear(&stagedInfo.certificateType);
-        return res;
+    /* Replace the entry with the same certificateGroupId and certificateTypeId */
+    for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
+        UA_GDSCertificateInfo *certInfo = &transaction->certificateInfos[i];
+        if(!UA_NodeId_equal(&certInfo->certificateGroup, &staged.certificateGroup) ||
+           !UA_NodeId_equal(&certInfo->certificateType, &staged.certificateType))
+            continue;
+        UA_GDSCertificateInfo_clear(certInfo);
+        *certInfo = staged;
+        return UA_STATUSCODE_GOOD;
     }
 
     UA_GDSCertificateInfo *newCertInfos = (UA_GDSCertificateInfo *)
         UA_realloc(transaction->certificateInfos,
                    (transaction->certificateInfosSize + 1) * sizeof(UA_GDSCertificateInfo));
     if(!newCertInfos) {
-        UA_ByteString_clear(&stagedInfo.certificate);
-        UA_ByteString_memZero(&stagedInfo.privateKey);
-        UA_ByteString_clear(&stagedInfo.privateKey);
-        UA_NodeId_clear(&stagedInfo.certificateGroup);
-        UA_NodeId_clear(&stagedInfo.certificateType);
+        UA_GDSCertificateInfo_clear(&staged);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
-
     transaction->certificateInfos = newCertInfos;
-
-    transaction->certificateInfos[transaction->certificateInfosSize] = stagedInfo;
+    transaction->certificateInfos[transaction->certificateInfosSize] = staged;
     transaction->certificateInfosSize++;
-
     return UA_STATUSCODE_GOOD;
 }
 
@@ -227,8 +236,8 @@ UA_GDSTransaction_clear(UA_GDSTransaction *transaction) {
         return;
 
     transaction->state = UA_GDSTRANSACTIONSTATE_FRESH;
-    transaction->server = NULL;
     UA_NodeId_clear(&transaction->sessionId);
+    UA_NodeId_clear(&transaction->configurationId);
 
     if(transaction->certGroups) {
         for(size_t i = 0; i < transaction->certGroupSize; i++) {
@@ -240,13 +249,8 @@ UA_GDSTransaction_clear(UA_GDSTransaction *transaction) {
     }
 
     if(transaction->certificateInfos) {
-        for(size_t i = 0; i < transaction->certificateInfosSize; i++) {
-            UA_ByteString_clear(&transaction->certificateInfos[i].certificate);
-            UA_ByteString_memZero(&transaction->certificateInfos[i].privateKey);
-            UA_ByteString_clear(&transaction->certificateInfos[i].privateKey);
-            UA_NodeId_clear(&transaction->certificateInfos[i].certificateGroup);
-            UA_NodeId_clear(&transaction->certificateInfos[i].certificateType);
-        }
+        for(size_t i = 0; i < transaction->certificateInfosSize; i++)
+            UA_GDSCertificateInfo_clear(&transaction->certificateInfos[i]);
         UA_free(transaction->certificateInfos);
         transaction->certificateInfosSize = 0;
         transaction->certificateInfos = NULL;
@@ -257,22 +261,25 @@ UA_GDSTransaction_clear(UA_GDSTransaction *transaction) {
 /*   GDS Manager    */
 /********************/
 
-UA_Boolean
-UA_GDSReceiver_transactionPending(UA_GDSReceiverContext *ctx) {
+static UA_Boolean
+transactionPending(UA_GDSReceiverContext *ctx) {
     return ctx->transaction.state != UA_GDSTRANSACTIONSTATE_FRESH;
 }
 
 UA_StatusCode
 UA_GDSReceiver_applyChangesForSession(UA_GDSReceiverContext *ctx,
+                                     const UA_NodeId *configurationId,
                                      const UA_NodeId *sessionId) {
     UA_GDSTransaction *transaction = &ctx->transaction;
     /* A fresh transaction has no owning session. Check the state first, so
-     * that the session comparison does not hide Bad_NothingToDo. */
-    if(transaction->state == UA_GDSTRANSACTIONSTATE_FRESH)
+     * that the session comparison does not hide Bad_NothingToDo. The
+     * transaction of another Object has no changes for this Object. */
+    if(transaction->state == UA_GDSTRANSACTIONSTATE_FRESH ||
+       !UA_NodeId_equal(&transaction->configurationId, configurationId))
         return UA_STATUSCODE_BADNOTHINGTODO;
     if(!UA_NodeId_equal(&transaction->sessionId, sessionId))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    return UA_GDSReceiver_applyChanges(ctx);
+    return applyChanges(ctx);
 }
 
 /* Is the result of the validation process of Part 4 accepted for a certificate
@@ -310,19 +317,17 @@ checkVerificationResult(UA_ServerConfig *sc, UA_StatusCode res, const char *meth
     return res;
 }
 
-/* Check the KeyUsage of an application certificate of the
- * DefaultApplicationGroup (Part 6, 6.2.2). The validation rules of other
- * Purposes are not defined (Part 12, 7.8.2.5). Part 4, 6.1.3 allows to suppress
- * the Certificate Usage error unless the certificate indicates that the usage
- * is mandatory. The KeyUsage required by Part 6 counts as mandatory, so the
- * error is not suppressed, also if the extension is not critical. Called after
- * the validation of Part 4 to keep the order of its steps. */
+/* Check the KeyUsage of an application certificate of a CertificateGroup
+ * with the Purpose ApplicationCertificateType (Part 6, 6.2.2). The validation
+ * rules of other Purposes are not defined (Part 12, 7.8.2.5). Part 4, 6.1.3
+ * allows to suppress the Certificate Usage error unless the certificate
+ * indicates that the usage is mandatory. The KeyUsage required by Part 6
+ * counts as mandatory, so the error is not suppressed, also if the extension
+ * is not critical. Called after the validation of Part 4 to keep the order of
+ * its steps. */
 static UA_StatusCode
-checkApplicationKeyUsage(UA_ServerConfig *sc, const UA_CertificateGroup *certGroup,
-                         const UA_ByteString *certificate, const char *method) {
-    if(!UA_NodeId_equal(&certGroup->certificateGroupId,
-                        &sc->secureChannelPKI.certificateGroupId))
-        return UA_STATUSCODE_GOOD;
+checkApplicationKeyUsage(UA_ServerConfig *sc, const UA_ByteString *certificate,
+                         const char *method) {
     UA_StatusCode res = UA_CertificateUtils_checkApplicationKeyUsage(certificate);
     if(res != UA_STATUSCODE_GOOD)
         UA_LOG_ERROR(sc->logging, UA_LOGCATEGORY_SERVER,
@@ -332,16 +337,36 @@ checkApplicationKeyUsage(UA_ServerConfig *sc, const UA_CertificateGroup *certGro
     return res;
 }
 
+/* The TrustList that applies after ApplyChanges: the TrustList in the
+ * transaction or the current TrustList */
+static UA_StatusCode
+getStagedTrustList(UA_GDSReceiverContext *ctx,
+                   const UA_NodeId *certificateGroupId,
+                   const UA_GDSCertificateGroupInfo *info,
+                   UA_TrustListDataType *trustList) {
+    UA_TrustListDataType_init(trustList);
+    trustList->specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    UA_CertificateGroup *staged =
+        UA_GDSTransaction_findCertificateGroup(&ctx->transaction,
+                                               certificateGroupId);
+    if(staged)
+        return staged->getTrustList(staged, trustList);
+    return UA_GDSCertificateGroupInfo_getTrustList(info, ctx->drv.server,
+                                                   trustList);
+}
+
 /* Verify every certificate of the TrustList after the update with the
  * validation process of Part 4 (Part 12, 7.8.2.5). The update replaces the
- * specified lists of the TrustList of the CertificateGroup. */
+ * specified lists of the staged or the current TrustList. */
 static UA_StatusCode
-verifyTrustListUpdate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
+verifyTrustListUpdate(UA_GDSReceiverContext *ctx,
+                      const UA_NodeId *certificateGroupId,
+                      const UA_GDSCertificateGroupInfo *info,
                       const UA_TrustListDataType *update) {
+    UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
     UA_TrustListDataType trustList;
-    UA_TrustListDataType_init(&trustList);
-    trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
-    UA_StatusCode res = certGroup->getTrustList(certGroup, &trustList);
+    UA_StatusCode res =
+        getStagedTrustList(ctx, certificateGroupId, info, &trustList);
     if(res == UA_STATUSCODE_GOOD)
         res = UA_TrustListDataType_set(update, &trustList);
 
@@ -371,8 +396,7 @@ verifyTrustListUpdate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
              * issuer list contains CA certificates only. */
             if(res == UA_STATUSCODE_GOOD && i == 0 &&
                UA_CertificateUtils_checkCA(cert) != UA_STATUSCODE_GOOD)
-                res = checkApplicationKeyUsage(sc, certGroup, cert,
-                                               "CloseAndUpdate");
+                res = checkApplicationKeyUsage(sc, cert, "CloseAndUpdate");
         }
     }
     UA_TrustListDataType_clear(&trustList);
@@ -401,9 +425,12 @@ UA_GDSReceiver_closeAndUpdateTrustList(UA_GDSReceiverContext *ctx,
        !UA_NodeId_equal(&ctx->transaction.sessionId, sessionId))
         return UA_STATUSCODE_BADINVALIDSTATE;
     UA_GDSTrustListHandle *h = UA_GDSTrustList_findHandle(tl, backendHandle);
-    UA_CertificateGroup *certGroup = getCertGroup(ctx->drv.server, &tl->objectId);
-    if(!h || !certGroup)
+    if(!h)
         return UA_STATUSCODE_BADINTERNALERROR;
+    UA_GDSCertificateGroupInfo info;
+    retval = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* Decode first, a failure stages nothing in the transaction */
     UA_TrustListDataType trustList;
@@ -414,16 +441,12 @@ UA_GDSReceiver_closeAndUpdateTrustList(UA_GDSReceiverContext *ctx,
         return UA_STATUSCODE_BADDECODINGERROR;
     }
 
-    /* Verify the new TrustList before it is staged. The update replaces the
-     * lists of the staged or the current TrustList. Only the
-     * DefaultApplicationGroup has the Purpose ApplicationCertificateType. The
-     * validation rules of other Purposes are not defined (Part 12, 7.8.2.5). */
-    UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
-    if(certGroup == &sc->secureChannelPKI) {
-        UA_CertificateGroup *current =
-            UA_GDSTransaction_findCertificateGroup(&ctx->transaction,
-                                                   &certGroup->certificateGroupId);
-        retval = verifyTrustListUpdate(sc, current ? current : certGroup, &trustList);
+    /* Verify the new TrustList before it is staged. The validation rules of
+     * Purposes other than the ApplicationCertificateType are not defined
+     * (Part 12, 7.8.2.5). */
+    if(UA_GDSCertificateGroupInfo_hasApplicationPurpose(&info, ctx->drv.server)) {
+        retval = verifyTrustListUpdate(ctx, &tl->certificateGroupId, &info,
+                                       &trustList);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_TrustListDataType_clear(&trustList);
             return retval;
@@ -431,7 +454,8 @@ UA_GDSReceiver_closeAndUpdateTrustList(UA_GDSReceiverContext *ctx,
     }
 
     UA_CertificateGroup *transactionCertGroup =
-        UA_GDSTransaction_getCertificateGroup(&ctx->transaction, certGroup);
+        UA_GDSTransaction_getCertificateGroup(&ctx->transaction, ctx->drv.server,
+                                              &tl->certificateGroupId, &info);
     if(!transactionCertGroup) {
         UA_TrustListDataType_clear(&trustList);
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -455,10 +479,30 @@ UA_GDSReceiver_closeAndUpdateTrustList(UA_GDSReceiverContext *ctx,
                                     &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
-/* Verify the certificate in a copy of the CertificateGroup. The copy keeps
- * failed certificates out of the rejected list of the CertificateGroup. */
+/* Verify the certificate in a new CertificateGroup with the TrustList. The
+ * new CertificateGroup keeps failed certificates out of the rejected list of
+ * the CertificateGroup. */
 static UA_StatusCode
-verifyInTrustListCopy(UA_CertificateGroup *certGroup,
+verifyWithTrustList(const UA_NodeId *certificateGroupId,
+                    const UA_TrustListDataType *trustList,
+                    const UA_Logger *logging,
+                    const UA_ByteString *certificate) {
+    UA_CertificateGroup copy;
+    memset(&copy, 0, sizeof(UA_CertificateGroup));
+    UA_StatusCode res =
+        UA_CertificateGroup_Memorystore(&copy,
+                                        (UA_NodeId*)(uintptr_t)certificateGroupId,
+                                        trustList, logging, NULL);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = copy.verifyCertificate(&copy, certificate);
+    copy.clear(&copy);
+    return res;
+}
+
+/* Verify the certificate in a copy of the CertificateGroup */
+static UA_StatusCode
+verifyInTrustListCopy(UA_CertificateGroup *certGroup, const UA_Logger *logging,
                       const UA_ByteString *certificate) {
     /* Without a TrustList, the CertificateGroup verifies the certificate
      * itself. UA_CertificateGroup_AcceptAll accepts every certificate. */
@@ -470,37 +514,59 @@ verifyInTrustListCopy(UA_CertificateGroup *certGroup,
     UA_TrustListDataType_init(&trustList);
     trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
     UA_StatusCode res = certGroup->getTrustList(certGroup, &trustList);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_TrustListDataType_clear(&trustList);
-        return res;
-    }
-
-    UA_CertificateGroup copy;
-    memset(&copy, 0, sizeof(UA_CertificateGroup));
-    res = UA_CertificateGroup_Memorystore(&copy, &certGroup->certificateGroupId,
-                                          &trustList, certGroup->logging, NULL);
+    if(res == UA_STATUSCODE_GOOD)
+        res = verifyWithTrustList(&certGroup->certificateGroupId, &trustList,
+                                  logging, certificate);
     UA_TrustListDataType_clear(&trustList);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    res = copy.verifyCertificate(&copy, certificate);
-    copy.clear(&copy);
     return res;
 }
 
-/* Verify an AIC that is added to the TrustList or that the Server uses
- * with the validation process of Part 4. Its issuers must already be in the
+/* Verify the certificate with the current TrustList of the CertificateGroup.
+ * A CertificateGroup of the Server without a TrustList verifies the
+ * certificate itself. */
+static UA_StatusCode
+verifyWithCurrentTrustList(UA_Server *server,
+                           const UA_NodeId *certificateGroupId,
+                           const UA_GDSCertificateGroupInfo *info,
+                           const UA_ByteString *certificate) {
+    const UA_Logger *logging = UA_Server_getConfig(server)->logging;
+    if(info->certGroup)
+        return verifyInTrustListCopy(info->certGroup, logging, certificate);
+    UA_TrustListDataType trustList;
+    UA_TrustListDataType_init(&trustList);
+    trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    UA_StatusCode res =
+        UA_GDSCertificateGroupInfo_getTrustList(info, server, &trustList);
+    if(res == UA_STATUSCODE_GOOD)
+        res = verifyWithTrustList(certificateGroupId, &trustList, logging,
+                                  certificate);
+    UA_TrustListDataType_clear(&trustList);
+    return res;
+}
+
+/* Evaluate the validation process of Part 4 for an AIC that is added to the
+ * TrustList or that the Server uses. Its issuers must already be in the
  * TrustList (Part 12, 7.8.2.6 and 7.10.5). Otherwise building the chain fails
- * with Bad_CertificateChainIncomplete. */
+ * with Bad_CertificateChainIncomplete. The KeyUsage is checked for the
+ * Purpose ApplicationCertificateType. */
+static UA_StatusCode
+checkIssuedCertificate(UA_ServerConfig *sc, UA_StatusCode verification,
+                       UA_Boolean applicationPurpose,
+                       const UA_ByteString *certificate, const char *method) {
+    UA_StatusCode res = checkVerificationResult(sc, verification, method);
+    if(res == UA_STATUSCODE_GOOD && applicationPurpose)
+        res = checkApplicationKeyUsage(sc, certificate, method);
+    return res;
+}
+
+/* Verify an AIC for the DefaultApplicationGroup of the Server or its copy in
+ * the transaction. Its Purpose is the ApplicationCertificateType. */
 static UA_StatusCode
 verifyIssuedCertificate(UA_ServerConfig *sc, UA_CertificateGroup *certGroup,
                         const UA_ByteString *certificate, const char *method) {
-    UA_StatusCode res =
-        checkVerificationResult(sc, verifyInTrustListCopy(certGroup, certificate),
-                                method);
-    if(res == UA_STATUSCODE_GOOD)
-        res = checkApplicationKeyUsage(sc, certGroup, certificate, method);
-    return res;
+    return checkIssuedCertificate(sc, verifyInTrustListCopy(certGroup, sc->logging,
+                                                            certificate),
+                                  true, certificate, method);
 }
 
 static UA_GDSPendingCsr *
@@ -635,28 +701,54 @@ consumePendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId
         removePendingCsr(ctx, certificateTypeId);
 }
 
+/* A TrustList of a managed application is changed by applying a transaction
+ * with the change right away. The application gets the complete new
+ * TrustList. */
+static UA_StatusCode
+applyManagedTrustListChange(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
+                            const UA_GDSCertificateGroupInfo *info,
+                            const UA_NodeId *sessionId,
+                            const UA_TrustListDataType *add) {
+    UA_GDSTransaction *transaction = &ctx->transaction;
+    UA_StatusCode res = UA_GDSTransaction_init(transaction, *sessionId,
+                                               &tl->configurationId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_CertificateGroup *staged =
+        UA_GDSTransaction_getCertificateGroup(transaction, ctx->drv.server,
+                                              &tl->certificateGroupId, info);
+    res = staged ? staged->addToTrustList(staged, add) :
+        UA_STATUSCODE_BADINTERNALERROR;
+    if(res == UA_STATUSCODE_GOOD)
+        res = applyChanges(ctx);
+    if(transaction->state != UA_GDSTRANSACTIONSTATE_FRESH)
+        UA_GDSTransaction_clear(transaction);
+    return res;
+}
+
 /* TODO: Handle isTrustedCertificate */
 UA_StatusCode
-UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx,
-                             UA_CertificateGroup *certGroup,
+UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl,
+                             const UA_NodeId *sessionId,
                              UA_ByteString *certificate,
                              const UA_Boolean *isTrustedCertificate) {
-    UA_assert(certGroup != NULL);
-    if(!UA_GDSReceiver_hasTrustList(certGroup))
+    UA_GDSCertificateGroupInfo info;
+    UA_StatusCode res = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(!info.hasTrustList)
         return UA_STATUSCODE_BADNOTSUPPORTED;
+    if(!info.writable)
+        return UA_STATUSCODE_BADNOTWRITABLE;
     UA_Server *server = ctx->drv.server;
     UA_ServerConfig *sc = UA_Server_getConfig(server);
 
     /* This method cannot be called if the containing TrustList Object is open */
-    UA_GDSTrustList *tl =
-        UA_GDSReceiver_getTrustList(ctx, &certGroup->certificateGroupId);
-    if(!tl)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = checkTrustListClosed(tl);
+    res = checkTrustListClosed(tl);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    if(UA_GDSReceiver_transactionPending(ctx))
+    if(transactionPending(ctx))
         return UA_STATUSCODE_BADTRANSACTIONPENDING;
 
     /* `certificate` might contain its own issuer as a concatenated DER or PEM
@@ -675,7 +767,11 @@ UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
-    res = verifyIssuedCertificate(sc, certGroup, &leafCertificate, "AddCertificate");
+    res = verifyWithCurrentTrustList(server, &tl->certificateGroupId, &info,
+                                     &leafCertificate);
+    res = checkIssuedCertificate(sc, res,
+                                 UA_GDSCertificateGroupInfo_hasApplicationPurpose(&info, server),
+                                 &leafCertificate, "AddCertificate");
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -685,7 +781,12 @@ UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx,
     trustList.trustedCertificates = &leafCertificate;
     trustList.trustedCertificatesSize = 1;
 
-    res = certGroup->addToTrustList(certGroup, &trustList);
+    /* A managed application applies a transaction with the change. Its
+     * ApplyChanges sets LastUpdateTime. The Server changes its
+     * CertificateGroup right away. */
+    if(info.application)
+        return applyManagedTrustListChange(ctx, tl, &info, sessionId, &trustList);
+    res = info.certGroup->addToTrustList(info.certGroup, &trustList);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -695,91 +796,152 @@ UA_GDSReceiver_addCertificate(UA_GDSReceiverContext *ctx,
     return UA_STATUSCODE_GOOD;
 }
 
+/* A PrivateKey that the receiver can decode and compare with the
+ * certificate */
+const UA_String
+UA_GDSReceiver_privateKeyFormats[UA_GDSRECEIVER_PRIVATEKEYFORMATS] = {
+    UA_STRING_STATIC("PEM"), UA_STRING_STATIC("PKCS8")
+};
+
+static UA_Boolean
+containsString(size_t stringsSize, const UA_String *strings,
+               const UA_String *s) {
+    for(size_t i = 0; i < stringsSize; i++) {
+        if(UA_String_equal(&strings[i], s))
+            return true;
+    }
+    return false;
+}
+
+static UA_Boolean
+privateKeyDecodable(const UA_String *privateKeyFormat) {
+    return containsString(UA_GDSRECEIVER_PRIVATEKEYFORMATS,
+                          UA_GDSReceiver_privateKeyFormats, privateKeyFormat);
+}
+
+/* Verify the certificate with the TrustList of the CertificateGroup that
+ * applies after ApplyChanges: the TrustList in the transaction or the current
+ * TrustList */
+static UA_StatusCode
+verifyWithStagedTrustList(UA_GDSReceiverContext *ctx,
+                          const UA_NodeId *certificateGroupId,
+                          const UA_GDSCertificateGroupInfo *info,
+                          const UA_ByteString *certificate) {
+    UA_CertificateGroup *staged =
+        UA_GDSTransaction_findCertificateGroup(&ctx->transaction,
+                                               certificateGroupId);
+    if(staged) {
+        UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
+        return verifyInTrustListCopy(staged, sc->logging, certificate);
+    }
+    return verifyWithCurrentTrustList(ctx->drv.server, certificateGroupId,
+                                      info, certificate);
+}
+
 UA_StatusCode
 UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
-                                const UA_NodeId *sessionId,
-                                const UA_NodeId *certificateGroupId,
-                                const UA_NodeId *certificateTypeId,
-                                const UA_ByteString *certificate,
-                                const UA_String *privateKeyFormat,
-                                const UA_ByteString *privateKey) {
-    /* The server currently only supports the DefaultApplicationGroup. A null
-     * CertificateGroupId selects it (Part 12, 7.10.5). */
-    static UA_NodeId defaultApplicationGroup =
-        STATIC_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    if(UA_NodeId_isNull(certificateGroupId))
-        certificateGroupId = &defaultApplicationGroup;
-    if(!UA_NodeId_equal(certificateGroupId, &defaultApplicationGroup))
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+                                      UA_GDSTrustList *tl,
+                                      const UA_NodeId *sessionId,
+                                      const UA_NodeId *certificateTypeId,
+                                      const UA_ByteString *certificate,
+                                      size_t issuerCertificatesSize,
+                                      const UA_ByteString *issuerCertificates,
+                                      const UA_String *privateKeyFormat,
+                                      const UA_ByteString *privateKey) {
+    UA_GDSCertificateGroupInfo groupInfo;
+    UA_StatusCode res = UA_GDSTrustList_getCertificateGroupInfo(tl, &groupInfo);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* The certificate type must be one of the CertificateTypes of the group */
-    UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
-    if(!UA_GDSReceiver_certificateTypeSupported(sc, certificateTypeId))
+    if(!UA_GDSReceiver_hasCertificateType(&groupInfo.group, certificateTypeId))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    /* `certificate` might contain its issuers as concatenated DER or PEM
-     * certificates. The Server uses the leaf only, so only the leaf is checked
-     * and staged. */
-    UA_ByteString leafCertificate = UA_GDSReceiver_getLeafCertificate(*certificate);
-    if(leafCertificate.length == 0)
-        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    /* A managed application applies the certificate with its applyChanges
+     * callback */
+    if(!groupInfo.writable)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
-    /* A certificate that does not parse is invalid. Reject it before the state
-     * of the transaction is checked. */
+    /* `certificate` might contain its issuers as concatenated DER or PEM
+     * certificates. Only the leaf is checked and staged. The issuers come
+     * from the IssuerCertificates. A certificate that does not parse is
+     * invalid. Reject it before the state of the transaction is checked. */
+    UA_ByteString leafCertificate = UA_GDSReceiver_getLeafCertificate(*certificate);
     size_t keySize = 0;
-    if(UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
+    if(leafCertificate.length == 0 ||
+       UA_CertificateUtils_getKeySize(&leafCertificate, &keySize) !=
        UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
-    /* The PrivateKey must be in a supported format */
-    const UA_Boolean hasPrivateKey = (privateKey && privateKey->length > 0);
-    if(hasPrivateKey) {
-        const UA_String pemFormat = UA_STRING("PEM");
-        const UA_String pkcs8Format = UA_STRING("PKCS8");
-        if(!UA_String_equal(&pemFormat, privateKeyFormat) &&
-           !UA_String_equal(&pkcs8Format, privateKeyFormat))
-            return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
+    /* The PrivateKey must be in one of the SupportedPrivateKeyFormats of the
+     * Object of the CertificateGroup */
+    const UA_Boolean hasPrivateKey = (privateKey->length > 0);
+    if(hasPrivateKey &&
+       !containsString(groupInfo.privateKeyFormatsSize,
+                       groupInfo.privateKeyFormats, privateKeyFormat))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     /* The transaction is discarded once the queued ApplyChanges has run.
-     * Refuse new changes instead of silently dropping them. */
+     * Refuse new changes instead of silently dropping them. The transaction
+     * must belong to the Session and to the Object of the CertificateGroup. */
     UA_GDSTransaction *transaction = &ctx->transaction;
     if(transaction->applyChangesQueued)
         return UA_STATUSCODE_BADTRANSACTIONPENDING;
     if(transaction->state != UA_GDSTRANSACTIONSTATE_FRESH &&
-       !UA_NodeId_equal(&transaction->sessionId, sessionId))
+       (!UA_NodeId_equal(&transaction->sessionId, sessionId) ||
+        !UA_NodeId_equal(&transaction->configurationId, &tl->configurationId)))
         return UA_STATUSCODE_BADTRANSACTIONPENDING;
 
-    /* Verify the certificate with the TrustList that applies after
-     * ApplyChanges. If the transaction changes the TrustList of the
-     * CertificateGroup, this is the TrustList in the transaction. The
-     * transaction is started only for a valid certificate. */
-    UA_CertificateGroup *certGroup = getCertGroup(ctx->drv.server, certificateGroupId);
-    if(!certGroup)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    for(size_t i = 0; i < transaction->certGroupSize; i++) {
-        if(UA_NodeId_equal(&transaction->certGroups[i].certificateGroupId,
-                           certificateGroupId))
-            certGroup = &transaction->certGroups[i];
+    /* Verify the certificate with the TrustList of its CertificateGroup that
+     * applies after ApplyChanges (Part 12, 7.10.5). The transaction is
+     * started only for a valid certificate. The validation rules of other
+     * Purposes than the ApplicationCertificateType are not defined (Part 12,
+     * 7.8.2.5). */
+    UA_ServerConfig *sc = UA_Server_getConfig(ctx->drv.server);
+    if(UA_GDSCertificateGroupInfo_hasApplicationPurpose(&groupInfo,
+                                                        ctx->drv.server)) {
+        res = verifyWithStagedTrustList(ctx, &tl->certificateGroupId,
+                                        &groupInfo, &leafCertificate);
+        if(res == UA_STATUSCODE_BADNOTSUPPORTED)
+            return res;
+        res = checkIssuedCertificate(sc, res, true, &leafCertificate,
+                                     "UpdateCertificate");
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
-    UA_StatusCode retval = verifyIssuedCertificate(sc, certGroup, &leafCertificate,
-                                                   "UpdateCertificate");
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-    retval = checkCertificateKey(ctx, sc, certificateTypeId, &leafCertificate,
-                                 hasPrivateKey ? privateKey : NULL);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
+
+    /* Without a PrivateKey, the certificate must match a key of the Server.
+     * A managed application keeps the private key of a CSR, so its
+     * certificate without a PrivateKey is not checked. The application checks
+     * a PrivateKey in a format that the receiver cannot decode. */
+    UA_Boolean checkKey = hasPrivateKey ?
+        privateKeyDecodable(privateKeyFormat) : groupInfo.receiverHoldsKeys;
+    if(checkKey) {
+        res = checkCertificateKey(ctx, sc, certificateTypeId, &leafCertificate,
+                                  hasPrivateKey ? privateKey : NULL);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
 
     if(transaction->state == UA_GDSTRANSACTIONSTATE_FRESH) {
-        retval = UA_GDSTransaction_init(transaction, ctx->drv.server, *sessionId);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
+        res = UA_GDSTransaction_init(transaction, *sessionId,
+                                     &tl->configurationId);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
-    return UA_GDSTransaction_addCertificateInfo(transaction, *certificateGroupId,
-                                                *certificateTypeId, &leafCertificate,
-                                                privateKey);
+    UA_GDSCertificateInfo info;
+    memset(&info, 0, sizeof(UA_GDSCertificateInfo));
+    info.certificate = leafCertificate;
+    info.issuerCertificatesSize = issuerCertificatesSize;
+    info.issuerCertificates = (UA_ByteString*)(uintptr_t)issuerCertificates;
+    if(hasPrivateKey) {
+        info.privateKeyFormat = *privateKeyFormat;
+        info.privateKey = *privateKey;
+    }
+    info.certificateGroup = tl->certificateGroupId;
+    info.certificateType = *certificateTypeId;
+    return UA_GDSTransaction_addCertificateInfo(transaction, &info);
 }
 
 /* TODO: Expose implementation in core open62541 */
@@ -837,22 +999,23 @@ verifyTrustListRemoval(UA_ServerConfig *sc, const UA_TrustListDataType *before,
 
 UA_StatusCode
 UA_GDSReceiver_removeCertificate(UA_GDSReceiverContext *ctx,
-                                UA_CertificateGroup *certGroup,
+                                UA_GDSTrustList *tl,
                                 const UA_NodeId *sessionId,
                                 const UA_String *thumbprint,
                                 const UA_Boolean *isTrustedCertificate) {
-    UA_assert(certGroup != NULL);
-    if(!UA_GDSReceiver_hasTrustList(certGroup))
+    UA_GDSCertificateGroupInfo info;
+    UA_StatusCode retval = UA_GDSTrustList_getCertificateGroupInfo(tl, &info);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+    if(!info.hasTrustList)
         return UA_STATUSCODE_BADNOTSUPPORTED;
+    if(!info.writable)
+        return UA_STATUSCODE_BADNOTWRITABLE;
     UA_Server *server = ctx->drv.server;
     UA_ServerConfig *sc = UA_Server_getConfig(server);
 
     /* This Method cannot be called if the containing TrustList Object is open */
-    UA_GDSTrustList *tl =
-        UA_GDSReceiver_getTrustList(ctx, &certGroup->certificateGroupId);
-    if(!tl)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode retval = checkTrustListClosed(tl);
+    retval = checkTrustListClosed(tl);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
@@ -862,24 +1025,28 @@ UA_GDSReceiver_removeCertificate(UA_GDSReceiverContext *ctx,
 
     /* When a certificate is removed, a transaction is created which is then
      * executed directly. No apply changes is required */
-    retval = UA_GDSTransaction_init(transaction, server, *sessionId);
+    retval = UA_GDSTransaction_init(transaction, *sessionId,
+                                    &tl->configurationId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_CertificateGroup *transactionCG =
-        UA_GDSTransaction_getCertificateGroup(transaction, certGroup);
+        UA_GDSTransaction_getCertificateGroup(transaction, server,
+                                              &tl->certificateGroupId, &info);
     if(!transactionCG) {
         UA_GDSTransaction_clear(transaction);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    /* The certificate and its CRLs are looked up in the copy of the current
+     * TrustList in the transaction */
     UA_TrustListDataType trustList;
     UA_TrustListDataType_init(&trustList);
     trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
 
     UA_ByteString *certificates;
     size_t certificatesSize = 0;
-    retval = certGroup->getTrustList(certGroup, &trustList);
+    retval = transactionCG->getTrustList(transactionCG, &trustList);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_TrustListDataType_clear(&trustList);
         UA_GDSTransaction_clear(transaction);
@@ -912,9 +1079,9 @@ UA_GDSReceiver_removeCertificate(UA_GDSReceiverContext *ctx,
         if(!String_equal_ignorecase(thumbprint, &thumbpr))
             continue;
 
-        retval = certGroup->getCertificateCrls(certGroup, &certificate,
-                                               *isTrustedCertificate,
-                                               &crls, &crlsSize);
+        retval = transactionCG->getCertificateCrls(transactionCG, &certificate,
+                                                   *isTrustedCertificate,
+                                                   &crls, &crlsSize);
 
         /* Tolerate "Bad_NoMatch" to support removing CA certificates that do
          * not have an associated CRL. */
@@ -966,7 +1133,7 @@ UA_GDSReceiver_removeCertificate(UA_GDSReceiverContext *ctx,
     }
 
     /* Apply */
-    retval = UA_GDSReceiver_applyChanges(ctx);
+    retval = applyChanges(ctx);
 
 cleanup:
     UA_TrustListDataType_clear(&trustList);
@@ -1510,8 +1677,29 @@ UA_GDSReceiver_createSigningRequest(UA_GDSReceiver *receiver,
         regenerateKey, nonce, csr);
 }
 
+/* Is the configuration Object the ServerConfiguration */
+static UA_Boolean
+isServerConfiguration(const UA_NodeId *configurationId) {
+    const UA_NodeId serverConfigurationId = UA_NS0ID(SERVERCONFIGURATION);
+    return UA_NodeId_equal(configurationId, &serverConfigurationId);
+}
+
+UA_StatusCode
+UA_GDSReceiver_getCertificateGroupInfo(UA_GDSReceiverContext *ctx,
+                                       const UA_NodeId *configurationId,
+                                       const UA_NodeId *certificateGroupId,
+                                       UA_GDSCertificateGroupInfo *info) {
+    memset(info, 0, sizeof(UA_GDSCertificateGroupInfo));
+    if(isServerConfiguration(configurationId))
+        return UA_GDSReceiver_getServerCertificateGroupInfo(ctx, certificateGroupId,
+                                                            info);
+    return UA_GDSManagedApplication_getCertificateGroupInfo(ctx, configurationId,
+                                                            certificateGroupId,
+                                                            info);
+}
+
 static UA_StatusCode
-UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
+applyChanges(UA_GDSReceiverContext *ctx) {
     UA_Server *server = ctx->drv.server;
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     UA_GDSTransaction *transaction = &ctx->transaction;
@@ -1525,7 +1713,7 @@ UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
             UA_GDSReceiver_getTrustList(ctx, &certGroup->certificateGroupId);
         if(!tl)
             return UA_STATUSCODE_BADINTERNALERROR;
-        if(tl->handlesSize > 0)
+        if(!LIST_EMPTY(&tl->handles))
             return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
@@ -1533,6 +1721,11 @@ UA_GDSReceiver_applyChanges(UA_GDSReceiverContext *ctx) {
      * §7.10.9). The transaction may also hold a certificate update only. */
     if(UA_GDSReceiver_trustListOpenForWrite(ctx))
         return UA_STATUSCODE_BADINVALIDSTATE;
+
+    /* A managed application applies the changes itself. No SecureChannel of
+     * the Server is affected. */
+    if(!isServerConfiguration(&transaction->configurationId))
+        return UA_GDSManagedApplication_applyChanges(ctx);
 
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     UA_GDSTransactionChanges *changes = (UA_GDSTransactionChanges*)
@@ -1737,7 +1930,7 @@ receiverNotificationCallback(UA_Driver *drv,
 }
 
 static UA_StatusCode
-UA_GDSReceiver_start(UA_Driver *drv) {
+gdsReceiverStart(UA_Driver *drv) {
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
 
     /* Initialize ns0 entries only once */
@@ -1750,6 +1943,7 @@ UA_GDSReceiver_start(UA_Driver *drv) {
             clearNS0PushManagement(ctx);
             return res;
         }
+        UA_GDSReceiver_addManagedApplicationNodes(ctx);
 #ifdef UA_ENABLE_RBAC
         /* Restrict the GDS methods to the SecurityAdmin role. Runs after the
          * ns0 GDS nodes have been created so the permissions can be applied.
@@ -1773,9 +1967,10 @@ UA_GDSReceiver_start(UA_Driver *drv) {
 }
 
 static void
-UA_GDSReceiver_stop(UA_Driver *drv) {
+gdsReceiverStop(UA_Driver *drv) {
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
     if(ctx->initialized) {
+        UA_GDSReceiver_removeManagedApplicationNodes(ctx);
         UA_GDSReceiver_stopTrustLists(ctx);
         clearNS0PushManagement(ctx);
         ctx->initialized = false;
@@ -1787,7 +1982,7 @@ UA_GDSReceiver_stop(UA_Driver *drv) {
 }
 
 static UA_StatusCode
-UA_GDSReceiver_free(UA_Driver *drv) {
+gdsReceiverFree(UA_Driver *drv) {
     if(drv->state != UA_LIFECYCLESTATE_STOPPED) {
         if(drv->server) {
             UA_ServerConfig *sc = UA_Server_getConfig(drv->server);
@@ -1799,8 +1994,9 @@ UA_GDSReceiver_free(UA_Driver *drv) {
     }
 
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
-    UA_GDSReceiver_stopTrustLists(ctx);
+    UA_GDSReceiver_deleteTrustLists(ctx, NULL);
     UA_GDSReceiver_clearSavedVariables(ctx);
+    UA_GDSReceiver_clearManagedApplications(ctx);
     UA_GDSTransaction_clear(&ctx->transaction);
     UA_KeyValueMap_clear(&drv->params);
 
@@ -1833,14 +2029,17 @@ UA_GDSReceiver_new(void) {
 
     ctx->drv.driverType = UA_DRIVERTYPE_GDS_RECEIVER;
     ctx->drv.name = UA_STRING("gds-receiver");
-    ctx->drv.start = UA_GDSReceiver_start;
-    ctx->drv.stop = UA_GDSReceiver_stop;
-    ctx->drv.free = UA_GDSReceiver_free;
+    ctx->drv.start = gdsReceiverStart;
+    ctx->drv.stop = gdsReceiverStop;
+    ctx->drv.free = gdsReceiverFree;
 
     ctx->drv.notificationCallback = receiverNotificationCallback;
     ctx->drv.notificationFilter = UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL |
         UA_APPLICATIONNOTIFICATIONTYPE_SESSION;
-    UA_GDSReceiver_initTrustLists(ctx);
+    LIST_INIT(&ctx->trustLists);
+    UA_UtcTime now = UA_DateTime_now();
+    for(size_t i = 0; i < UA_GDSRECEIVER_SERVERTRUSTLISTS; i++)
+        ctx->serverLastUpdateTimes[i] = now;
 
     return (UA_GDSReceiver*)ctx;
 }

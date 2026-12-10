@@ -2358,8 +2358,11 @@ END_TEST
 START_TEST(add_certificate_replaced_input_metadata) {
     UA_Client *client = createSecureClient();
 
-    UA_StatusCode retval = UA_Client_deleteNode(
-        client,
+    /* Replace the InputArguments on the server. With RBAC the CertificateGroup
+     * subtree grants SecurityAdmin no DeleteNode and AddNode permissions, so
+     * a client could not replace them. */
+    UA_StatusCode retval = UA_Server_deleteNode(
+        server,
         UA_NODEID_NUMERIC(0,
             UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE_INPUTARGUMENTS),
         true);
@@ -2381,15 +2384,15 @@ START_TEST(add_certificate_replaced_input_metadata) {
     UA_Variant_setArray(&attr.value, &argument, 1,
                         &UA_TYPES[UA_TYPES_ARGUMENT]);
 
-    retval = UA_Client_addVariableNode(
-        client,
+    retval = UA_Server_addVariableNode(
+        server,
         UA_NODEID_NUMERIC(0,
             UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE_INPUTARGUMENTS),
         UA_NODEID_NUMERIC(0,
             UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE),
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
         UA_QUALIFIEDNAME(0, "InputArguments"),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE), attr, NULL);
+        UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE), attr, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Prime the method-call stack with a Boolean as the second argument. The
@@ -2583,6 +2586,8 @@ START_TEST(gds_callback_argument_counts) {
     UA_Variant output[2];
     memset(input, 0, sizeof(input));
     memset(output, 0, sizeof(output));
+    /* The admin Session passes the SecurityMode check of the callbacks */
+    const UA_NodeId *sessionId = &server->adminSession.sessionId;
     for(size_t i = 0; i < sizeof(contracts) / sizeof(contracts[0]); i++) {
         UA_NodeId methodId = UA_NODEID_NUMERIC(0, contracts[i].methodId);
         UA_NodeId objectId = UA_NODEID_NUMERIC(0, contracts[i].objectId);
@@ -2598,11 +2603,11 @@ START_TEST(gds_callback_argument_counts) {
         size_t outputCounts[2] = {contracts[i].outputSize + 1,
                                  contracts[i].outputSize ? contracts[i].outputSize - 1 : 1};
         for(size_t j = 0; j < 2; j++) {
-            retval = callback(server, &UA_NODEID_NULL, NULL, &methodId, NULL,
+            retval = callback(server, sessionId, NULL, &methodId, NULL,
                               &objectId, NULL, inputCounts[j], input,
                               contracts[i].outputSize, output);
             ck_assert_uint_eq(retval, UA_STATUSCODE_BADTYPEMISMATCH);
-            retval = callback(server, &UA_NODEID_NULL, NULL, &methodId, NULL,
+            retval = callback(server, sessionId, NULL, &methodId, NULL,
                               &objectId, NULL, contracts[i].inputSize, input,
                               outputCounts[j], output);
             UA_StatusCode expectedOutputStatus =
