@@ -875,21 +875,30 @@ addRefWithSession(UA_Server *server, UA_Session *session, const UA_NodeId *sourc
                   const UA_NodeId *referenceTypeId, const UA_NodeId *targetId,
                   UA_Boolean forward);
 
-
 UA_StatusCode
-addCallbackValueSourceVariableNode(UA_Server *server,
-                                   const UA_NodeId requestedNewNodeId,
-                                   const UA_NodeId parentNodeId,
-                                   const UA_NodeId referenceTypeId,
-                                   const UA_QualifiedName browseName,
-                                   const UA_NodeId typeDefinition,
-                                   const UA_VariableAttributes attr,
-                                   const UA_CallbackValueSource evs,
-                                   void *nodeContext, UA_NodeId *outNewNodeId);
+addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
+                                   UA_NodeId requestedNewNodeId, UA_NodeId parentNodeId,
+                                   UA_NodeId referenceTypeId, UA_QualifiedName browseName,
+                                   UA_NodeId typeDefinition, UA_VariableAttributes attr,
+                                   UA_CallbackValueSource evs, void *nodeContext,
+                                   UA_NodeId *outNewNodeId);
 
+/* If requested, lock the callback and any supplied context in the same edit. */
 UA_StatusCode
+setVariableNode_callbackValueSourceEx(UA_Server *server, const UA_NodeId nodeId,
+                                      UA_CallbackValueSource evs, void *nodeContext,
+                                      UA_Boolean lock);
+
+static UA_INLINE UA_StatusCode
 setVariableNode_callbackValueSource(UA_Server *server, const UA_NodeId nodeId,
-                                    const UA_CallbackValueSource evs);
+                                    UA_CallbackValueSource evs) {
+    return setVariableNode_callbackValueSourceEx(server, nodeId, evs, NULL, false);
+}
+
+static UA_INLINE UA_StatusCode
+setServerCallbackValueSource(UA_Server *server, UA_NodeId id, UA_CallbackValueSource source) {
+    return setVariableNode_callbackValueSourceEx(server, id, source, NULL, true);
+}
 
 UA_StatusCode
 setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
@@ -897,8 +906,14 @@ setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
                                     const UA_ValueSourceNotifications *notifications);
 
 UA_StatusCode
+setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
+                         UA_MethodCallback methodCallback, UA_Boolean lock);
+
+static UA_INLINE UA_StatusCode
 setMethodNode_callback(UA_Server *server, const UA_NodeId methodNodeId,
-                       UA_MethodCallback methodCallback);
+                       UA_MethodCallback methodCallback) {
+    return setMethodNode_callbackEx(server, methodNodeId, methodCallback, false);
+}
 
 /* OutputArguments metadata is resolved dynamically and may have changed. */
 static UA_INLINE UA_StatusCode
@@ -1320,7 +1335,8 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass,
         void *nodeContext, UA_NodeId *outNewNodeId);
 
 UA_StatusCode
-addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
+addMethodNode(UA_Server *server, UA_Boolean lock,
+              const UA_NodeId requestedNewNodeId,
               const UA_NodeId parentNodeId, const UA_NodeId referenceTypeId,
               const UA_QualifiedName browseName,
               const UA_MethodAttributes *attr, UA_MethodCallback method,

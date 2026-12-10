@@ -2679,7 +2679,7 @@ initPubSubNS0(UA_Server *server) {
         configAttr.displayName = UA_LOCALIZEDTEXT("","LoadPubSubConfigurationFile");
         configAttr.executable = true;
         configAttr.userExecutable = true;
-        retVal |= addMethodNode(server, UA_NODEID_NULL,
+        retVal |= addMethodNode(server, false, UA_NODEID_NULL,
                                 UA_NS0ID(PUBLISHSUBSCRIBE), UA_NS0ID(HASORDEREDCOMPONENT),
                                 UA_QUALIFIEDNAME(1, "PubSub configuration"),
                                 &configAttr, UA_loadPubSubConfigMethodCallback,
@@ -2693,7 +2693,7 @@ initPubSubNS0(UA_Server *server) {
         configAttr.displayName = UA_LOCALIZEDTEXT("","DeletePubSubConfiguration");
         configAttr.executable = true;
         configAttr.userExecutable = true;
-        retVal |= addMethodNode(server, UA_NODEID_NULL,
+        retVal |= addMethodNode(server, false, UA_NODEID_NULL,
                                 UA_NS0ID(PUBLISHSUBSCRIBE), UA_NS0ID(HASORDEREDCOMPONENT),
                                 UA_QUALIFIEDNAME(1, "Delete PubSub config"),
                                 &configAttr, UA_deletePubSubConfigMethodCallback,
