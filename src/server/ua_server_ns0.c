@@ -706,29 +706,20 @@ resendData(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
     UA_UInt32 subscriptionId = *((UA_UInt32*)(input[0].data));
 
     /* Get the Session */
-    lockServer(server);
-    UA_Session *session = getSessionById(server, sessionId);
-    if(!session) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
 
     /* Get the Subscription */
     UA_Subscription *subscription = getSubscriptionById(server, subscriptionId);
-    if(!subscription) {
-        unlockServer(server);
+    if(!subscription)
         return UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
-    }
 
     /* The Subscription is not attached to this Session */
-    if(subscription->session != session) {
-        unlockServer(server);
+    if(subscription->session != session)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    }
 
     UA_Subscription_resendData(server, subscription);
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -765,46 +756,33 @@ readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
     UA_Variant_setArray(&output[1], UA_Array_new(0, &UA_TYPES[UA_TYPES_UINT32]),
                         0, &UA_TYPES[UA_TYPES_UINT32]);
 
-    lockServer(server);
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Get the Session */
-    UA_Session *session = getSessionById(server, sessionId);
-    if(!session) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    UA_Session *session = currentSession(server);
     /* Get the Subscription */
     UA_UInt32 subscriptionId = *((UA_UInt32*)(input[0].data));
     UA_Subscription *subscription = getSubscriptionById(server, subscriptionId);
-    if(!subscription) {
-        unlockServer(server);
+    if(!subscription)
         return UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
-    }
 
     /* The Subscription is not attached to this Session */
-    if(subscription->session != session) {
-        unlockServer(server);
+    if(subscription->session != session)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    }
 
     /* Count the MonitoredItems */
     UA_UInt32 sizeOfOutput = subscription->monitoredItemsSize;
-    if(sizeOfOutput == 0) {
-        unlockServer(server);
+    if(sizeOfOutput == 0)
         return UA_STATUSCODE_GOOD;
-    }
 
     /* Allocate the output arrays */
     UA_UInt32 *clientHandles = (UA_UInt32*)
         UA_Array_new(sizeOfOutput, &UA_TYPES[UA_TYPES_UINT32]);
-    if(!clientHandles) {
-        unlockServer(server);
+    if(!clientHandles)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
     UA_UInt32 *serverHandles = (UA_UInt32*)
         UA_Array_new(sizeOfOutput, &UA_TYPES[UA_TYPES_UINT32]);
     if(!serverHandles) {
-        unlockServer(server);
         UA_free(clientHandles);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
@@ -817,7 +795,6 @@ readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
     UA_Variant_setArray(&output[0], serverHandles, sizeOfOutput, &UA_TYPES[UA_TYPES_UINT32]);
     UA_Variant_setArray(&output[1], clientHandles, sizeOfOutput, &UA_TYPES[UA_TYPES_UINT32]);
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 #endif /* UA_GENERATED_NAMESPACE_ZERO && UA_ENABLE_SUBSCRIPTIONS */

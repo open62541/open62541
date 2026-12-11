@@ -707,21 +707,17 @@ sendResponse(UA_Server *server, UA_SecureChannel *channel,
              UA_UInt64 responseToken, UA_Response *response,
              const UA_DataType *responseType);
 
-typedef void (*UA_ServiceOperation)(UA_Server *server, UA_Session *session,
-                                    const void *context,
-                                    const void *requestOperation,
-                                    void *responseOperation);
+typedef void (*UA_ServiceOperation)(UA_Server *server, const void *context,
+                                    const void *request, void *response);
 
-/* Many services come as an array of operations. This function generalizes the
- * processing of the operations. */
 UA_StatusCode
-allocProcessServiceOperations(UA_Server *server, UA_Session *session,
-                              UA_ServiceOperation operationCallback,
-                              const void *context,
-                              const size_t *requestOperations,
-                              const UA_DataType *requestOperationsType,
-                              size_t *responseOperations,
-                              const UA_DataType *responseOperationsType)
+processServiceOperations(UA_Server *server,
+                         UA_ServiceOperation operationCallback,
+                         const void *context,
+                         const size_t *requestOperations,
+                         const UA_DataType *requestOperationsType,
+                         size_t *responseOperations,
+                         const UA_DataType *responseOperationsType)
     UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT;
 
 /*********************/
@@ -1264,8 +1260,7 @@ UA_StatusCode writeNs0MaxTrustListSize(UA_Server *server);
 #ifdef UA_ENABLE_DIAGNOSTICS
 void createSessionObject(UA_Server *server, UA_Session *session);
 
-void createSubscriptionObject(UA_Server *server, UA_Session *session,
-                              UA_Subscription *sub);
+void createSubscriptionObject(UA_Server *server, UA_Subscription *sub);
 
 UA_StatusCode
 readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,

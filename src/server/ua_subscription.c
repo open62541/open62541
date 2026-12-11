@@ -694,6 +694,12 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
     UA_Server *server = (UA_Server*)application;
     UA_Subscription *sub = (UA_Subscription*)context;
     lockServer(server);
+    if(pushSession(server, sub->session) != UA_STATUSCODE_GOOD) {
+        UA_EventLoop *el = server->config.eventLoop;
+        el->addDelayedCallback(el, &sub->delayedMoreNotifications);
+        unlockServer(server);
+        return;
+    }
     sub->delayedCallbackRegistered = false;
 
     while(!TAILQ_EMPTY(&sub->notificationQueue)) {
@@ -746,6 +752,7 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
             break;
     }
 
+    popSession(server);
     unlockServer(server);
 }
 
@@ -762,8 +769,8 @@ delayedPublishNotifications(void *application /* UA_Server */,
 
 /* Try to publish now. Enqueue a "next publish" as a delayed callback if not
  * done. */
-void
-UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
+static void
+publishSubscription(UA_Server *server, UA_Subscription *sub) {
     UA_EventLoop *el = server->config.eventLoop;
 
     /* Get a response */
@@ -1006,6 +1013,16 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
         el = server->config.eventLoop;
         el->addDelayedCallback(el, &sub->delayedMoreNotifications);
     }
+}
+
+/* A timer or a transfer can publish outside the subscription's session.
+ * A detached subscription has no session. */
+void
+UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
+    if(pushSession(server, sub->session) != UA_STATUSCODE_GOOD)
+        return; /* The publishing timer will retry. */
+    publishSubscription(server, sub);
+    popSession(server);
 }
 
 static void *
@@ -1741,8 +1758,7 @@ UA_MonitoredItem_registerSampling(UA_Server *server, UA_MonitoredItem *mon) {
 
     /* Index every MonitoredItem at its node. Besides event dispatch and
      * zero-interval sampling, this permits targeted status notifications. */
-    UA_StatusCode res = editNode(server,
-                                 &mon->itemToMonitor.nodeId, 0,
+    UA_StatusCode res = editNode(server, &mon->itemToMonitor.nodeId, 0,
                                  UA_REFERENCETYPESET_NONE,
                                  UA_BROWSEDIRECTION_INVALID,
                                  addMonitoredItemBackpointer, mon);

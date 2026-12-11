@@ -1963,7 +1963,7 @@ addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
 }
 
 static void
-Operation_addNode(UA_Server *server, UA_Session *session,
+Operation_addNode(UA_Server *server,
                   const void *context /* void *nodeContext */,
                   const void *request /* UA_AddNodesItem */,
                   void *response /* UA_AddNodesResult */) {
@@ -2003,7 +2003,7 @@ Service_AddNodes(UA_Server *server,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, Operation_addNode, NULL,
+        processServiceOperations(server, Operation_addNode, NULL,
                                  &request->nodesToAddSize,
                                  &UA_TYPES[UA_TYPES_ADDNODESITEM],
                                  &response->resultsSize,
@@ -2040,7 +2040,7 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass, const UA_NodeId request
     UA_AddNodesResult result;
     UA_AddNodesResult_init(&result);
     if(getServiceSession(server, &result.statusCode))
-        Operation_addNode(server, currentSession(server), nodeContext, &item, &result);
+        Operation_addNode(server, nodeContext, &item, &result);
     if(outNewNodeId)
         *outNewNodeId = result.addedNodeId;
     else
@@ -2520,7 +2520,7 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
 }
 
 static void
-deleteNodeOperation(UA_Server *server, UA_Session *session,
+deleteNodeOperation(UA_Server *server,
                     const void *context /* unused */,
                     const void *request /* UA_DeleteNodesItem */,
                     void *response /* UA_StatusCode */) {
@@ -2550,7 +2550,7 @@ Service_DeleteNodes(UA_Server *server,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, deleteNodeOperation, NULL,
+        processServiceOperations(server, deleteNodeOperation, NULL,
                                  &request->nodesToDeleteSize,
                                  &UA_TYPES[UA_TYPES_DELETENODESITEM],
                                  &response->resultsSize,
@@ -2573,7 +2573,7 @@ UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
     item.nodeId = nodeId;
     UA_StatusCode retval;
     if(getServiceSession(server, &retval))
-        deleteNodeOperation(server, currentSession(server), NULL, &item, &retval);
+        deleteNodeOperation(server, NULL, &item, &retval);
     unlockServer(server);
     return retval;
 }
@@ -2809,7 +2809,7 @@ addReferenceItem(UA_Server *server, UA_Session *session,
 }
 
 static void
-Operation_addReference(UA_Server *server, UA_Session *session, const void *context,
+Operation_addReference(UA_Server *server, const void *context,
                        const void *request, void *response) {
     addReferenceItem(server, currentSession(server),
                      (const UA_AddReferencesItem*)request, (UA_StatusCode*)response);
@@ -2833,7 +2833,7 @@ Service_AddReferences(UA_Server *server,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, Operation_addReference, NULL,
+        processServiceOperations(server, Operation_addReference, NULL,
                                  &request->referencesToAddSize,
                                  &UA_TYPES[UA_TYPES_ADDREFERENCESITEM],
                                  &response->resultsSize,
@@ -2940,7 +2940,7 @@ deleteReferenceItem(UA_Server *server, UA_Session *session,
 }
 
 static void
-Operation_deleteReference(UA_Server *server, UA_Session *session, const void *context,
+Operation_deleteReference(UA_Server *server, const void *context,
                           const void *request, void *response) {
     deleteReferenceItem(server, currentSession(server),
                         (const UA_DeleteReferencesItem*)request, (UA_StatusCode*)response);
@@ -2964,7 +2964,7 @@ Service_DeleteReferences(UA_Server *server,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, Operation_deleteReference, NULL,
+        processServiceOperations(server, Operation_deleteReference, NULL,
                                  &request->referencesToDeleteSize,
                                  &UA_TYPES[UA_TYPES_DELETEREFERENCESITEM],
                                  &response->resultsSize,

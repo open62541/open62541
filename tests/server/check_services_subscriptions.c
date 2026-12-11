@@ -65,13 +65,15 @@ monitoredItemNotificationCallback(UA_Server *server,
                                   UA_ApplicationNotificationType type,
                                   UA_KeyValueMap data) {
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_CREATED) {
+        const UA_Variant *sessionId = UA_KeyValueMap_get(
+            &data, UA_QUALIFIEDNAME(0, "session-id"));
+        ck_assert_ptr_ne(sessionId, NULL);
+        ck_assert_ptr_ne(sessionId->data, NULL);
+        ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId,
+                                  (const UA_NodeId*)sessionId->data));
         monitored++;
         if(closeSessionAtMonitoredItemCreated) {
             closeSessionAtMonitoredItemCreated = false;
-            const UA_Variant *sessionId = UA_KeyValueMap_get(
-                &data, UA_QUALIFIEDNAME(0, "session-id"));
-            ck_assert_ptr_ne(sessionId, NULL);
-            ck_assert_ptr_ne(sessionId->data, NULL);
             closeSessionAtMonitoredItemCreatedResult =
                 UA_Server_closeSession(server,
                                        (const UA_NodeId*)sessionId->data);
@@ -468,6 +470,36 @@ START_TEST(Server_deleteSubscription_callbackSeesConsistentIndex) {
     UA_DeleteSubscriptionsResponse_clear(&response);
 }
 END_TEST
+
+static void
+checkExpiredSubscriptionSession(UA_Server *s, UA_ApplicationNotificationType type,
+                                UA_KeyValueMap data) {
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_DELETED) {
+        ck_assert_ptr_eq(currentSession(s), session);
+        subscriptionNotificationCalled = true;
+    }
+}
+
+START_TEST(Server_publishTimerUsesSubscriptionSession) {
+    createSubscription();
+    lockServer(server);
+    UA_Subscription *sub = UA_Session_getSubscriptionById(session, subscriptionId);
+    ck_assert_ptr_ne(sub, NULL);
+    sub->currentLifetimeCount = sub->lifeTimeCount;
+    UA_UInt32 interval = (UA_UInt32)sub->publishingInterval;
+    unlockServer(server);
+
+    /* Expiration invokes the deletion callback from the publishing timer. */
+    subscriptionNotificationCalled = false;
+    UA_Server_getConfig(server)->subscriptionNotificationCallback = checkExpiredSubscriptionSession;
+    UA_fakeSleep(interval + 1);
+    UA_Server_run_iterate(server, false);
+    ck_assert(subscriptionNotificationCalled);
+    UA_Server_getConfig(server)->subscriptionNotificationCallback = NULL;
+    lockServer(server);
+    ck_assert_ptr_eq(currentSession(server), &server->adminSession);
+    unlockServer(server);
+} END_TEST
 
 START_TEST(Server_publishCallback) {
     /* Create a subscription */
@@ -1377,15 +1409,8 @@ START_TEST(Server_transferSubscription_anonymous) {
     createMonitoredItem();
     
     /* Create second anonymous session */
-    UA_Session *session2 = NULL;
-    UA_CreateSessionRequest request;
-    UA_CreateSessionRequest_init(&request);
-    request.requestedSessionTimeout = UA_UINT32_MAX;
-    lockServer(server);
-    UA_StatusCode retval = UA_Session_create(server, NULL, &request, &session2);
-    unlockServer(server);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    
+    UA_Session *session2 = createSecondSession();
+
     /* Attempt to transfer subscription from session to session2 */
     UA_TransferSubscriptionsRequest transferRequest;
     UA_TransferSubscriptionsRequest_init(&transferRequest);
@@ -1924,6 +1949,7 @@ allowTransferSubscription_recoverOverride(UA_Server *server, UA_AccessControl *a
                                          void *oldSessionContext,
                                          const UA_NodeId *newSessionId,
                                          void *newSessionContext) {
+    ck_assert(UA_NodeId_equal(newSessionId, &currentSession(server)->sessionId));
     /* Detached subscription: oldSessionId is null/zero after session timeout. */
     if(oldSessionId && oldSessionId->identifierType != UA_NODEIDTYPE_NUMERIC)
         return false;
@@ -3013,6 +3039,7 @@ static Suite* testSuite_Client(void) {
                    Server_deleteSubscription_closeSessionFromMonitoredItemCallback);
     tcase_add_test(tc_server, Server_deleteSubscription_callbackSeesConsistentIndex);
     tcase_add_test(tc_server, Server_publishCallback);
+    tcase_add_test(tc_server, Server_publishTimerUsesSubscriptionSession);
     tcase_add_test(tc_server, Server_lifeTimeCount);
     tcase_add_test(tc_server, Server_invalidPublishingInterval);
     tcase_add_test(tc_server, Server_transferSubscriptionDiagnostics);

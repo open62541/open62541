@@ -123,6 +123,7 @@ monitoredItemLifecycleCallback(UA_Server *thisServer,
 
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_DELETED &&
        deleteAtMonitoredItemDelete) {
+        ck_assert_ptr_eq(currentSession(thisServer), &thisServer->adminSession);
         deleteAtMonitoredItemDelete = false;
         const UA_UInt32 *monitoredItemId =
             (const UA_UInt32*)payload.map[2].value.data;
@@ -135,6 +136,7 @@ monitoredItemLifecycleCallback(UA_Server *thisServer,
        !deleteAtMonitoredItemCreated)
         return;
 
+    ck_assert_ptr_eq(currentSession(thisServer), &thisServer->adminSession);
     deleteAtMonitoredItemCreated = false;
     const UA_UInt32 *monitoredItemId =
         (const UA_UInt32*)payload.map[2].value.data;
@@ -156,10 +158,12 @@ START_TEST(Server_LocalMonitoredItem_deleteFromCreatedNotification) {
     request.monitoringMode = UA_MONITORINGMODE_REPORTING;
     request.requestedParameters.samplingInterval = 0.0;
 
+    ASSERT_STATUSCODE(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
     UA_MonitoredItemCreateResult result =
         UA_Server_createDataChangeMonitoredItem(
             server, UA_TIMESTAMPSTORETURN_BOTH, request, NULL,
             dataChangeNotificationCallback);
+    ASSERT_STATUSCODE(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(result.statusCode, UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(deleteAtMonitoredItemCreatedResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(callbackCount, 0);
@@ -189,8 +193,10 @@ START_TEST(Server_LocalMonitoredItem_deleteFromDeleteNotification) {
     deleteAtMonitoredItemDelete = true;
     deleteAtMonitoredItemDeleteResult = UA_STATUSCODE_BADINTERNALERROR;
 
+    ASSERT_STATUSCODE(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(UA_Server_deleteMonitoredItem(
         server, result.monitoredItemId), UA_STATUSCODE_GOOD);
+    ASSERT_STATUSCODE(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(deleteAtMonitoredItemDeleteResult,
                       UA_STATUSCODE_BADMONITOREDITEMIDINVALID);
 

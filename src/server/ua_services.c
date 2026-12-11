@@ -208,12 +208,12 @@ decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
 /* Allocates the results array and iterates over it to execute the operations
  * within a request */
 UA_StatusCode
-allocProcessServiceOperations(UA_Server *server, UA_Session *session,
-                              UA_ServiceOperation operationCallback,
-                              const void *context, const size_t *requestOperations,
-                              const UA_DataType *requestOperationsType,
-                              size_t *responseOperations,
-                              const UA_DataType *responseOperationsType) {
+processServiceOperations(UA_Server *server, UA_ServiceOperation operation,
+                         const void *context, const size_t *requestOperations,
+                         const UA_DataType *requestOperationsType,
+                         size_t *responseOperations,
+                         const UA_DataType *responseOperationsType) {
+    UA_Session *session = currentSession(server);
     size_t ops = *requestOperations;
     if(ops == 0)
         return UA_STATUSCODE_BADNOTHINGTODO;
@@ -229,8 +229,8 @@ allocProcessServiceOperations(UA_Server *server, UA_Session *session,
     /* No padding after size_t */
     uintptr_t reqOp = *(uintptr_t*)((uintptr_t)requestOperations + sizeof(size_t));
     for(size_t i = 0; i < ops; i++) {
-        operationCallback(server, session, context, (void*)reqOp, (void*)respOp);
-        if(session && session->state == UA_SESSIONSTATE_CLOSED)
+        operation(server, context, (void*)reqOp, (void*)respOp);
+        if(session->state == UA_SESSIONSTATE_CLOSED)
             return UA_STATUSCODE_BADSESSIONCLOSED;
         reqOp += requestOperationsType->memSize;
         respOp += responseOperationsType->memSize;

@@ -176,8 +176,8 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
 }
 
 void
-createSubscriptionObject(UA_Server *server, UA_Session *session,
-                         UA_Subscription *sub) {
+createSubscriptionObject(UA_Server *server, UA_Subscription *sub) {
+    UA_Session *session = currentSession(server);
     UA_ExpandedNodeId *children = NULL;
     size_t childrenSize = 0;
     UA_ReferenceTypeSet refTypes;
@@ -222,7 +222,7 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Add a second reference from the overall SubscriptionDiagnosticsArray variable */
-    res = addRefWithSession(server, session,  &subDiagArray, &refId, &sub->ns0Id, true);
+    res = addRefWithSession(server, session, &subDiagArray, &refId, &sub->ns0Id, true);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 

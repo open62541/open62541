@@ -844,9 +844,10 @@ UA_Server_forEachChildNodeCall(UA_Server *server, UA_NodeId parentNodeId,
  * MonitoredItem Service Set
  * -------------------------
  * MonitoredItems are used with the Subscription mechanism of OPC UA to
- * transported notifications for data changes and events. MonitoredItems can
+ * transport notifications for data changes and events. MonitoredItems can
  * also be registered locally. Notifications are then forwarded to a
- * user-defined callback instead of a remote client.
+ * user-defined callback instead of a remote client. The local creation and
+ * deletion functions use the admin session, even inside another session scope.
  *
  * Local notifications are delivered asynchronously when control next returns
  * to the EventLoop. */

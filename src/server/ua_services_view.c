@@ -1100,7 +1100,7 @@ Operation_BrowseWithContextAndNode(UA_Server *server,
 }
 
 static void
-Operation_BrowseWithContext(UA_Server *server, UA_Session *session,
+Operation_BrowseWithContext(UA_Server *server,
                             const void *context /* BrowseOperationContext */,
                             const void *request /* UA_BrowseDescription */,
                             void *response /* UA_BrowseResult */) {
@@ -1114,7 +1114,7 @@ browseAll(UA_Server *server, const UA_BrowseDescription *bd) {
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
     BrowseOperationContext context = {0, NULL};
-    Operation_BrowseWithContext(server, currentSession(server), &context, bd, &result);
+    Operation_BrowseWithContext(server, &context, bd, &result);
     return result;
 }
 
@@ -1171,7 +1171,8 @@ Service_Browse(UA_Server *server,
         browsePageContext(server, request->requestedMaxReferencesPerNode);
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, Operation_BrowseWithContext,
+        processServiceOperations(server,
+                                 Operation_BrowseWithContext,
                                  &context,
                                  &request->nodesToBrowseSize,
                                  &UA_TYPES[UA_TYPES_BROWSEDESCRIPTION],
@@ -1200,10 +1201,11 @@ UA_Server_browse(UA_Server *server, UA_UInt32 maxReferences,
 }
 
 static void
-Operation_BrowseNext(UA_Server *server, UA_Session *session,
+Operation_BrowseNext(UA_Server *server,
                      const void *context /* UA_Boolean */,
                      const void *request /* UA_ByteString */,
                      void *response /* UA_BrowseResult */) {
+    UA_Session *session = currentSession(server);
     const UA_Boolean *releaseContinuationPoints = (const UA_Boolean*)context;
     const UA_ByteString *continuationPoint = (const UA_ByteString*)request;
     UA_BrowseResult *result = (UA_BrowseResult*)response;
@@ -1273,7 +1275,8 @@ Service_BrowseNext(UA_Server *server,
     UA_Boolean releaseContinuationPoints =
         request->releaseContinuationPoints; /* request is const */
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, Operation_BrowseNext,
+        processServiceOperations(server,
+                                 Operation_BrowseNext,
                                  &releaseContinuationPoints,
                                  &request->continuationPointsSize,
                                  &UA_TYPES[UA_TYPES_BYTESTRING],
@@ -1289,7 +1292,7 @@ UA_Server_browseNext(UA_Server *server, UA_Boolean releaseContinuationPoint,
     UA_BrowseResult_init(&result);
     lockServer(server);
     if(getServiceSession(server, &result.statusCode))
-        Operation_BrowseNext(server, currentSession(server), &releaseContinuationPoint,
+        Operation_BrowseNext(server, &releaseContinuationPoint,
                              continuationPoint, &result);
     unlockServer(server);
     return result;
@@ -1585,7 +1588,7 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
 }
 
 static void
-Operation_TranslateBrowsePathToNodeIds(UA_Server *server, UA_Session *session,
+Operation_TranslateBrowsePathToNodeIds(UA_Server *server,
                                        const void *context /* UA_UInt32 */,
                                        const void *request /* UA_BrowsePath */,
                                        void *response /* UA_BrowsePathResult */) {
@@ -1648,7 +1651,8 @@ Service_TranslateBrowsePathsToNodeIds(UA_Server *server,
 
     UA_UInt32 nodeClassMask = 0; /* All node classes */
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session, Operation_TranslateBrowsePathToNodeIds,
+        processServiceOperations(server,
+                                 Operation_TranslateBrowsePathToNodeIds,
                                  &nodeClassMask, &request->browsePathsSize,
                                  &UA_TYPES[UA_TYPES_BROWSEPATH], &response->resultsSize,
                                  &UA_TYPES[UA_TYPES_BROWSEPATHRESULT]);

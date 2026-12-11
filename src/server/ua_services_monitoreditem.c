@@ -29,7 +29,7 @@
 /* Translate a percentage deadband into an absolute deadband based on the
  * UARange property of the variable */
 static UA_StatusCode
-setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
+setAbsoluteFromPercentageDeadband(UA_Server *server,
                                   const UA_MonitoredItem *mon,
                                   UA_DataChangeFilter *filter) {
     /* A valid deadband? */
@@ -50,8 +50,9 @@ setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
     UA_ReadValueId_init(&rvi);
     rvi.nodeId = bpr.targets->targetId.nodeId;
     rvi.attributeId = UA_ATTRIBUTEID_VALUE;
-    UA_DataValue rangeVal = readWithSession(server, session, &rvi,
-                                            UA_TIMESTAMPSTORETURN_NEITHER);
+    UA_DataValue rangeVal;
+    UA_DataValue_init(&rangeVal);
+    readNoAsync(server, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &rangeVal);
     UA_BrowsePathResult_clear(&bpr);
     if(!UA_Variant_isScalar(&rangeVal.value) ||
        rangeVal.value.type != &UA_TYPES[UA_TYPES_RANGE]) {
@@ -82,9 +83,11 @@ setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
 UA_Boolean
 Service_SetTriggering(UA_Server *server,
                       const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_SetTriggeringRequest *request = (const UA_SetTriggeringRequest*)request_;
     UA_SetTriggeringResponse *response = (UA_SetTriggeringResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     /* Nothing to do? */
     if(request->linksToRemoveSize == 0 &&
        request->linksToAddSize == 0) {
@@ -165,7 +168,7 @@ Service_SetTriggering(UA_Server *server,
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 static UA_StatusCode
-checkEventFilterParam(UA_Server *server, UA_Session *session,
+checkEventFilterParam(UA_Server *server,
                       const UA_MonitoredItem *mon,
                       const UA_MonitoringParameters *params,
                       UA_ExtensionObject *filterResult) {
@@ -194,7 +197,7 @@ VariableNode_externalDataSource(const UA_VariableNode *vn) {
 
 /* Verify and adjust the parameters of a MonitoredItem */
 static UA_StatusCode
-checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
+checkAdjustMonitoredItemParams(UA_Server *server,
                                const UA_MonitoredItem *mon,
                                const UA_DataType* valueType,
                                UA_MonitoringParameters *params,
@@ -208,7 +211,7 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
         return UA_STATUSCODE_BADNOTSUPPORTED;
 #else
         UA_StatusCode res =
-            checkEventFilterParam(server, session, mon, params, filterResult);
+            checkEventFilterParam(server, mon, params, filterResult);
         if(res != UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_BADEVENTFILTERINVALID;
 #endif
@@ -258,7 +261,7 @@ checkAdjustMonitoredItemParams(UA_Server *server, UA_Session *session,
                 /* If percentage deadband is supported, look up the range values
                  * and precompute as if it was an absolute deadband. */
                 UA_StatusCode res =
-                    setAbsoluteFromPercentageDeadband(server, session, mon, filter);
+                    setAbsoluteFromPercentageDeadband(server, mon, filter);
                 if(res != UA_STATUSCODE_GOOD)
                     return res;
                 break;
@@ -406,7 +409,7 @@ notifyMonitoredItem(UA_Server *server, UA_MonitoredItem *mon,
 }
 
 static void
-Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
+Operation_CreateMonitoredItem(UA_Server *server,
                               const void *context /* struct createMonContext */,
                               const void *request_ /* UA_MonitoredItemCreateRequest */,
                               void *response /* UA_MonitoredItemCreateResult */) {
@@ -427,7 +430,7 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
     if(!cmc->localMon && (serverLimitReached || subscriptionLimitReached)) {
         if(serverLimitReached) {
             UA_LOG_WARNING_SESSION(
-                server->config.logging, session,
+                server->config.logging, currentSession(server),
                 "CreateMonitoredItems: Rejecting MonitoredItem creation because "
                 "the configured server-wide MonitoredItem resource limit has been "
                 "reached (%lu active, limit %u)",
@@ -435,7 +438,7 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
                 (unsigned)server->config.maxMonitoredItems);
         } else {
             UA_LOG_WARNING_SESSION(
-                server->config.logging, session,
+                server->config.logging, currentSession(server),
                 "CreateMonitoredItems: Rejecting MonitoredItem creation for "
                 "Subscription %u because the configured per-Subscription "
                 "MonitoredItem resource limit has been reached (%u active, "
@@ -471,8 +474,9 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
      * - The AttributeId does not match the NodeClass
      * - The Session does not have sufficient access rights
      * - The indicated encoding is not supported or not valid */
-    UA_DataValue v = readWithSession(server, session, &request->itemToMonitor,
-                                     cmc->timestampsToReturn);
+    UA_DataValue v;
+    UA_DataValue_init(&v);
+    readNoAsync(server, cmc->timestampsToReturn, &request->itemToMonitor, &v);
     if(v.hasStatus &&
        (v.status == UA_STATUSCODE_BADNODEIDUNKNOWN ||
         v.status == UA_STATUSCODE_BADATTRIBUTEIDINVALID ||
@@ -543,7 +547,7 @@ Operation_CreateMonitoredItem(UA_Server *server, UA_Session *session,
                                               &newMon->itemToMonitor);
     result->statusCode |= UA_MonitoringParameters_copy(&request->requestedParameters,
                                                        &newMon->parameters);
-    result->statusCode |= checkAdjustMonitoredItemParams(server, session, newMon,
+    result->statusCode |= checkAdjustMonitoredItemParams(server, newMon,
                                                          valueType, &newMon->parameters,
                                                          &result->filterResult);
 
@@ -605,12 +609,13 @@ prepareResponse:
 UA_Boolean
 Service_CreateMonitoredItems(UA_Server *server,
                              const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_CreateMonitoredItemsRequest *request = (const UA_CreateMonitoredItemsRequest*)request_;
     UA_CreateMonitoredItemsResponse *response = (UA_CreateMonitoredItemsResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing CreateMonitoredItemsRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Check the upper bound for the number of items */
     if(server->config.maxMonitoredItemsPerCall != 0 &&
@@ -643,14 +648,36 @@ Service_CreateMonitoredItems(UA_Server *server,
     cmc.localMon = NULL;
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_CreateMonitoredItem,
-                                      &cmc, &request->itemsToCreateSize,
-                                      &UA_TYPES[UA_TYPES_MONITOREDITEMCREATEREQUEST],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_MONITOREDITEMCREATERESULT]);
+        processServiceOperations(server, Operation_CreateMonitoredItem,
+                                 &cmc, &request->itemsToCreateSize,
+                                 &UA_TYPES[UA_TYPES_MONITOREDITEMCREATEREQUEST],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_MONITOREDITEMCREATERESULT]);
 
     return true;
+}
+
+static UA_MonitoredItemCreateResult
+createLocalMonitoredItem(UA_Server *server, UA_TimestampsToReturn timestampsToReturn,
+                         const UA_MonitoredItemCreateRequest *item,
+                         UA_LocalMonitoredItem *localMon) {
+    UA_MonitoredItemCreateResult result;
+    UA_MonitoredItemCreateResult_init(&result);
+    lockServer(server);
+    struct createMonContext cmc = {server->adminSubscription, timestampsToReturn, localMon};
+    result.statusCode = pushSession(server, &server->adminSession);
+    if(result.statusCode == UA_STATUSCODE_GOOD) {
+        Operation_CreateMonitoredItem(server, &cmc, item, &result);
+        popSession(server);
+    }
+    unlockServer(server);
+
+    /* The operation clears cmc.localMon when it takes ownership. */
+    if(cmc.localMon) {
+        UA_KeyValueMap_clear(&localMon->eventFields);
+        UA_free(localMon);
+    }
+    return result;
 }
 
 UA_MonitoredItemCreateResult
@@ -681,21 +708,7 @@ UA_Server_createDataChangeMonitoredItem(UA_Server *server,
     localMon->context = monitoredItemContext;
     localMon->callback.dataChangeCallback = callback;
 
-    /* Call the service */
-    struct createMonContext cmc;
-    cmc.sub = server->adminSubscription;
-    cmc.localMon = localMon;
-    cmc.timestampsToReturn = timestampsToReturn;
-
-    lockServer(server);
-    Operation_CreateMonitoredItem(server, &server->adminSession, &cmc, &item, &result);
-    unlockServer(server);
-
-    /* If this failed, clean up the local MonitoredItem structure */
-    if(result.statusCode != UA_STATUSCODE_GOOD && cmc.localMon)
-        UA_free(localMon);
-
-    return result;
+    return createLocalMonitoredItem(server, timestampsToReturn, &item, localMon);
 }
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
@@ -764,22 +777,7 @@ UA_Server_createEventMonitoredItemEx(UA_Server *server,
         return result;
     }
 
-    /* Call the service */
-    struct createMonContext cmc;
-    cmc.sub = server->adminSubscription;
-    cmc.localMon = localMon;
-    cmc.timestampsToReturn = UA_TIMESTAMPSTORETURN_NEITHER;
-
-    lockServer(server);
-    Operation_CreateMonitoredItem(server, &server->adminSession, &cmc, &item, &result);
-    unlockServer(server);
-
-    /* If the service failed, clean up the local MonitoredItem structure */
-    if(result.statusCode != UA_STATUSCODE_GOOD && cmc.localMon) {
-        UA_KeyValueMap_clear(&localMon->eventFields);
-        UA_free(localMon);
-    }
-    return result;
+    return createLocalMonitoredItem(server, UA_TIMESTAMPSTORETURN_NEITHER, &item, localMon);
 }
 
 UA_MonitoredItemCreateResult
@@ -799,7 +797,7 @@ UA_Server_createEventMonitoredItem(UA_Server *server, const UA_NodeId nodeId,
 #endif
 
 static void
-Operation_ModifyMonitoredItem(UA_Server *server, UA_Session *session,
+Operation_ModifyMonitoredItem(UA_Server *server,
                               const void *context /* UA_Subscription */,
                               const void *request_ /* UA_MonitoredItemModifyRequest */,
                               void *response /* UA_MonitoredItemModifyResult */) {
@@ -823,13 +821,14 @@ Operation_ModifyMonitoredItem(UA_Server *server, UA_Session *session,
 
     /* Read the current value to test if filters are possible.
      * Can return an empty value (v.value.type == NULL). */
-    UA_DataValue v = readWithSession(server, session, &mon->itemToMonitor,
-                                     mon->timestampsToReturn);
+    UA_DataValue v;
+    UA_DataValue_init(&v);
+    readNoAsync(server, mon->timestampsToReturn, &mon->itemToMonitor, &v);
 
     /* Verify and adjust the new parameters. This still leaves the original
      * MonitoredItem untouched. */
     result->statusCode =
-        checkAdjustMonitoredItemParams(server, session, mon, v.value.type,
+        checkAdjustMonitoredItemParams(server, mon, v.value.type,
                                        &params, &result->filterResult);
     UA_DataValue_clear(&v);
     if(result->statusCode != UA_STATUSCODE_GOOD) {
@@ -890,12 +889,13 @@ Operation_ModifyMonitoredItem(UA_Server *server, UA_Session *session,
 UA_Boolean
 Service_ModifyMonitoredItems(UA_Server *server,
                              const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_ModifyMonitoredItemsRequest *request = (const UA_ModifyMonitoredItemsRequest*)request_;
     UA_ModifyMonitoredItemsResponse *response = (UA_ModifyMonitoredItemsResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing ModifyMonitoredItemsRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(server->config.maxMonitoredItemsPerCall != 0 &&
        request->itemsToModifySize > server->config.maxMonitoredItemsPerCall) {
@@ -920,12 +920,11 @@ Service_ModifyMonitoredItems(UA_Server *server,
     Subscription_resetLifetime(sub);
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_ModifyMonitoredItem,
-                                      sub, &request->itemsToModifySize,
-                                      &UA_TYPES[UA_TYPES_MONITOREDITEMMODIFYREQUEST],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_MONITOREDITEMMODIFYRESULT]);
+        processServiceOperations(server, Operation_ModifyMonitoredItem,
+                                 sub, &request->itemsToModifySize,
+                                 &UA_TYPES[UA_TYPES_MONITOREDITEMMODIFYREQUEST],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_MONITOREDITEMMODIFYRESULT]);
 
     return true;
 }
@@ -936,7 +935,7 @@ struct setMonitoringContext {
 };
 
 static void
-Operation_SetMonitoringMode(UA_Server *server, UA_Session *session,
+Operation_SetMonitoringMode(UA_Server *server,
                             const void *context /* struct setMonitoringContext */,
                             const void *request /* UA_UInt32 */,
                             void *response /* UA_StatusCode */) {
@@ -957,11 +956,12 @@ Operation_SetMonitoringMode(UA_Server *server, UA_Session *session,
 UA_Boolean
 Service_SetMonitoringMode(UA_Server *server,
                           const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_SetMonitoringModeRequest *request = (const UA_SetMonitoringModeRequest*)request_;
     UA_SetMonitoringModeResponse *response = (UA_SetMonitoringModeResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing SetMonitoringMode");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Check the max number if items */
     if(server->config.maxMonitoredItemsPerCall != 0 &&
@@ -986,18 +986,17 @@ Service_SetMonitoringMode(UA_Server *server,
     smc.monitoringMode = request->monitoringMode;
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_SetMonitoringMode,
-                                      &smc, &request->monitoredItemIdsSize,
-                                      &UA_TYPES[UA_TYPES_UINT32],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, Operation_SetMonitoringMode,
+                                 &smc, &request->monitoredItemIdsSize,
+                                 &UA_TYPES[UA_TYPES_UINT32],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
 
     return true;
 }
 
 static void
-Operation_DeleteMonitoredItem(UA_Server *server, UA_Session *session,
+Operation_DeleteMonitoredItem(UA_Server *server,
                               const void *context /* UA_Subscription */,
                               const void *request /* UA_UInt32 */,
                               void *response /* UA_StatusCode */) {
@@ -1017,12 +1016,13 @@ Operation_DeleteMonitoredItem(UA_Server *server, UA_Session *session,
 UA_Boolean
 Service_DeleteMonitoredItems(UA_Server *server,
                              const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_DeleteMonitoredItemsRequest *request = (const UA_DeleteMonitoredItemsRequest*)request_;
     UA_DeleteMonitoredItemsResponse *response = (UA_DeleteMonitoredItemsResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing DeleteMonitoredItemsRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(server->config.maxMonitoredItemsPerCall != 0 &&
        request->monitoredItemIdsSize > server->config.maxMonitoredItemsPerCall) {
@@ -1041,12 +1041,11 @@ Service_DeleteMonitoredItems(UA_Server *server,
     Subscription_resetLifetime(sub);
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_DeleteMonitoredItem,
-                                      sub, &request->monitoredItemIdsSize,
-                                      &UA_TYPES[UA_TYPES_UINT32],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, Operation_DeleteMonitoredItem,
+                                 sub, &request->monitoredItemIdsSize,
+                                 &UA_TYPES[UA_TYPES_UINT32],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
 
     return true;
 }
@@ -1061,8 +1060,11 @@ UA_Server_deleteMonitoredItem(UA_Server *server, UA_UInt32 monitoredItemId) {
 
     UA_StatusCode res = UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
     if(mon) {
-        UA_MonitoredItem_delete(server, mon, true);
-        res = UA_STATUSCODE_GOOD;
+        res = pushSession(server, &server->adminSession);
+        if(res == UA_STATUSCODE_GOOD) {
+            UA_MonitoredItem_delete(server, mon, true);
+            popSession(server);
+        }
     }
 
     unlockServer(server);

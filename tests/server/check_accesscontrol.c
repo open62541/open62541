@@ -275,8 +275,7 @@ START_TEST(Server_denyCreateSubscription) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server,
-                               &request, &response);
+    Service_CreateSubscription(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -307,8 +306,7 @@ START_TEST(Server_nullCreateSubscriptionCallback) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server,
-                               &request, &response);
+    Service_CreateSubscription(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -337,8 +335,7 @@ START_TEST(Server_allowCreateSubscription) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server,
-                               &request, &response);
+    Service_CreateSubscription(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
