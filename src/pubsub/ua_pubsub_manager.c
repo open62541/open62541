@@ -992,11 +992,6 @@ UA_PubSubManager_new(UA_Server *server) {
     TAILQ_INIT(&psm->securityGroups);
 #endif
 
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    /* Build PubSub information model */
-    initPubSubNS0(server);
-#endif
-
     return &psm->drv;
 }
 

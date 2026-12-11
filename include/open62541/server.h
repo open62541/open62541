@@ -2199,7 +2199,8 @@ struct UA_Driver {
     UA_StatusCode (*free)(UA_Driver *sc);
 };
 
-/* Adds the Driver to the server. Starts the driver if the server is already
+/* Register the driver before it creates or captures address-space nodes.
+ * Adds the Driver to the server. Starts the driver if the server is already
  * started and returns the start result. A failed start rolls back registration
  * and leaves ownership with the caller. The server backpointer is retained
  * for cleanup; stop the driver if needed before freeing it. */

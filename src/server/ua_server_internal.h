@@ -1100,6 +1100,9 @@ deleteServerSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 #ifdef UA_ENABLE_PUBSUB
 UA_Driver * UA_PubSubManager_new(UA_Server *server);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode initPubSubNS0(UA_Server *server);
+#endif
 #endif
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION

@@ -2493,12 +2493,12 @@ START_TEST(localFileMount) {
     UA_NodeId nodeId;
     ck_assert_uint_eq(UA_FileTransferDriver_newFile(server_ft, &backend, UA_STRING_NULL,
         NULL, &nodeId, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     UA_QualifiedName name;
     ck_assert_uint_eq(UA_Server_readBrowseName(server_ft, nodeId, &name), UA_STATUSCODE_GOOD);
     UA_String expectedName = UA_STRING("single.txt");
     ck_assert(UA_String_equal(&name.name, &expectedName));
     UA_QualifiedName_clear(&name);
-    registerTestDriver(driver);
     handle = callOpen(nodeId, UA_OPENFILEMODE_WRITE, UA_STATUSCODE_GOOD);
     callWrite(nodeId, handle, "single file", UA_STATUSCODE_GOOD);
     callClose(nodeId, handle, UA_STATUSCODE_GOOD);
@@ -3981,12 +3981,12 @@ START_TEST(copiedMethodsServedAfterStart) {
     config->copyMethodsOnInstances = true;
     UA_NodeId fileId = addTestFile("CopiedFile", "copied", NULL);
     UA_NodeId fsId = mountTree(NULL);
-    config->copyMethodsOnInstances = false;
     for(UA_Driver *drv = UA_Server_getDrivers(server_ft); drv; drv = drv->next) {
         if(isFileTransferDriver(drv))
             ck_assert_uint_eq(drv->start(drv), UA_STATUSCODE_GOOD);
     }
 
+    config->copyMethodsOnInstances = false;
     UA_NodeId openId = resolveChild(server_ft, fileId, "Open");
     UA_NodeId typeOpenId = UA_NS0ID(FILETYPE_OPEN);
     ck_assert(!UA_NodeId_equal(&openId, &typeOpenId));
@@ -4910,7 +4910,9 @@ START_TEST(backendLivesUntilDriverFree) {
             .browseName = UA_QUALIFIEDNAME(1, "File"),
             .typeDefinition = UA_NS0ID(FILETYPE),
             .attributes = attr}, NULL, &driver), UA_STATUSCODE_GOOD);
-    /* The Object already exists before the driver is registered. */
+    ck_assert_uint_eq(driver->start(driver), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    registerTestDriver(driver);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
     void *actualContext = NULL;
     ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, root, &actualContext), UA_STATUSCODE_GOOD);
@@ -4919,7 +4921,6 @@ START_TEST(backendLivesUntilDriverFree) {
     ck_assert_uint_eq(UA_Server_readDisplayName(server_ft, root, &actual), UA_STATUSCODE_GOOD);
     ck_assert(UA_LocalizedText_equal(&actual, &attr.displayName));
     UA_LocalizedText_clear(&actual);
-    registerTestDriver(driver);
     UA_UInt32 handle = callOpen(root, UA_OPENFILEMODE_READ, UA_STATUSCODE_GOOD);
     driver->stop(driver);
     ck_assert_uint_eq(readOpenCount(root), 0);
@@ -5341,17 +5342,17 @@ START_TEST(constructorFailureLeavesBackendAndOutputs) {
             .browseName = UA_QUALIFIEDNAME(1, "BadParent"),
             .typeDefinition = UA_NS0ID(FILETYPE),
             .attributes = UA_ObjectAttributes_default}, &out, &driver);
-    ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
-    ck_assert_ptr_null(driver);
-    ck_assert_uint_eq(out.identifier.numeric, 54323);
-    ck_assert_uint_eq(backendClearCount, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&out, &root));
+    ck_assert_uint_eq(UA_Server_addDriver(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(driver->start(driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
-    driver = newTestFile(server_ft, &backend.file, "Retry", NULL);
+    ck_assert_uint_eq(UA_Server_removeDriver(server_ft, driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(backendClearCount, 1);
 } END_TEST
 
-START_TEST(failedRegistrationRetainsObjects) {
+START_TEST(failedRegistrationCanRetry) {
     UA_Server_getConfig(server_ft)->tcpEnabled = false;
     ck_assert_uint_eq(UA_Server_run_startup(server_ft), UA_STATUSCODE_GOOD);
     backendClearCount = 0;
@@ -5367,8 +5368,8 @@ START_TEST(failedRegistrationRetainsObjects) {
     ck_assert_uint_eq(driver->state, UA_LIFECYCLESTATE_STOPPED);
     ck_assert_uint_eq(backendClearCount, 0);
     UA_NodeClass cls;
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
-    /* Configure the constructed driver and retry without recreating its Object. */
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    /* Configure the constructed driver and retry registration. */
     UA_Boolean readOnly = true;
     ck_assert_uint_eq(UA_KeyValueMap_setScalar(&driver->params,
         UA_QUALIFIEDNAME(0, "read-only"), &readOnly, &UA_TYPES[UA_TYPES_BOOLEAN]), UA_STATUSCODE_GOOD);
@@ -5394,8 +5395,7 @@ START_TEST(directoryLifetimeAndAutomaticRefresh) {
     ck_assert_uint_eq(UA_KeyValueMap_setScalar(&driver->params,
         UA_QUALIFIEDNAME(0, "refresh-interval"), &interval, &UA_TYPES[UA_TYPES_DOUBLE]), UA_STATUSCODE_GOOD);
     UA_NodeClass cls;
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
-    ck_assert(!tryResolveChild(server_ft, root, "readme.txt", NULL));
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     /* Adding to a running server performs the first scan. */
     ck_assert_uint_eq(UA_Server_addDriver(server_ft, driver), UA_STATUSCODE_GOOD);
     UA_NodeId file = resolveChild(server_ft, root, "readme.txt");
@@ -5662,6 +5662,7 @@ START_TEST(defaultNodeDescriptions) {
     UA_NodeId file;
     ck_assert_uint_eq(UA_FileTransferDriver_newFile(server_ft, &backend.file,
         UA_STRING("docs/a.txt"), NULL, &file, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     UA_QualifiedName name;
     ck_assert_uint_eq(UA_Server_readBrowseName(server_ft, file, &name), UA_STATUSCODE_GOOD);
     UA_QualifiedName expected = UA_QUALIFIEDNAME(1, "a.txt");
@@ -5672,7 +5673,6 @@ START_TEST(defaultNodeDescriptions) {
     ck_assert_uint_eq(UA_Server_readDisplayName(server_ft, file, &display), UA_STATUSCODE_GOOD);
     ck_assert(UA_String_equal(&display.text, &expected.name));
     UA_LocalizedText_clear(&display);
-    registerTestDriver(driver);
     UA_ByteString data = readFileContent(file);
     ck_assert_uint_eq(data.length, 9);
     UA_ByteString_clear(&data);
@@ -5683,11 +5683,12 @@ START_TEST(defaultNodeDescriptions) {
     UA_NodeId root;
     ck_assert_uint_eq(UA_FileTransferDriver_newDirectory(server_ft, &backend,
         NULL, &root, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     ck_assert_uint_eq(UA_Server_readBrowseName(server_ft, root, &name), UA_STATUSCODE_GOOD);
     expected = UA_QUALIFIEDNAME(0, "FileSystem");
     ck_assert(UA_QualifiedName_equal(&name, &expected));
     UA_QualifiedName_clear(&name);
-    ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&root);
 } END_TEST
 
@@ -8090,7 +8091,7 @@ int main(void) {
     tcase_add_test(tc_lifecycle, backendLivesUntilDriverFree);
     tcase_add_test(tc_lifecycle, constructorServesSharedSubtypeMethods);
     tcase_add_test(tc_lifecycle, constructorFailureLeavesBackendAndOutputs);
-    tcase_add_test(tc_lifecycle, failedRegistrationRetainsObjects);
+    tcase_add_test(tc_lifecycle, failedRegistrationCanRetry);
     tcase_add_test(tc_lifecycle, directoryLifetimeAndAutomaticRefresh);
     tcase_add_test(tc_lifecycle, disabledPeriodicRefresh);
     tcase_add_test(tc_lifecycle, activityTimeoutClosesIdleHandles);

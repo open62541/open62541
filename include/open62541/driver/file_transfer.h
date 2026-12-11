@@ -305,9 +305,14 @@ typedef struct {
  * application serves without a driver need Method nodes of their own.
  *
  * On success, the backend struct is copied and the driver owns its context. On
- * failure, the created nodes are removed, *outDriver is NULL and the backend
+ * failure, *outDriver is NULL and the backend
  * stays with the caller. outDriver is required; outNodeId is optional and
  * receives an owned NodeId only on success.
+ *
+ * The constructor selects the root NodeId. The first start after registration
+ * creates the root or attaches to the existing Object. Creation errors are
+ * returned by start. The root NodeId can be used to configure the driver before
+ * the Object exists.
  *
  * Registering is a separate step. Before UA_Server_addDriver() succeeded, the
  * caller frees the driver before deleting the server; afterwards, the server
