@@ -51,7 +51,6 @@ checkResult(UA_ContentFilterElement *element, unsigned expected) {
         UA_FilterEvalContext ctx;
         UA_FilterEvalContext_init(&ctx);
         ctx.server = server;
-        ctx.session = &server->adminSession;
         ctx.ed.eventInstance = &eventNode;
         ctx.filter.whereClause = filter;
         lockServer(server);

@@ -34,18 +34,11 @@ readSAOfromEventInstance(UA_FilterEvalContext *ctx,
     rvi.attributeId = sao->attributeId;
 
     /* Read the value */
-    UA_DataValue v;
-    if(sao->browsePathSize == 0) {
-        /* If this list (browsePath) is empty, the Node is the instance of the
-         * TypeDefinition. (Part 4, 7.4.4.5) */
-        rvi.nodeId = *ei;
-
-        v = readWithSession(ctx->server, ctx->session, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
-    } else {
-        /* Resolve the browse path, starting from the event-source (and not the
-         * typeDefinitionId). */
-        UA_BrowsePathResult bpr =
-            browseSimplifiedBrowsePath(ctx->server, *ei, sao->browsePathSize, sao->browsePath);
+    UA_BrowsePathResult bpr;
+    UA_BrowsePathResult_init(&bpr);
+    rvi.nodeId = *ei;
+    if(sao->browsePathSize > 0) {
+        bpr = browseSimplifiedBrowsePath(ctx->server, *ei, sao->browsePathSize, sao->browsePath);
         if(bpr.targetsSize == 0 && bpr.statusCode == UA_STATUSCODE_GOOD)
             bpr.statusCode = UA_STATUSCODE_BADNOTFOUND;
         if(bpr.statusCode != UA_STATUSCODE_GOOD) {
@@ -53,12 +46,13 @@ readSAOfromEventInstance(UA_FilterEvalContext *ctx,
             UA_BrowsePathResult_clear(&bpr);
             return res;
         }
-
-        /* Use the first match */
         rvi.nodeId = bpr.targets[0].targetId.nodeId;
-        v = readWithSession(ctx->server, ctx->session, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
-        UA_BrowsePathResult_clear(&bpr);
     }
+
+    UA_DataValue v;
+    UA_DataValue_init(&v);
+    readNoAsync(ctx->server, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &v);
+    UA_BrowsePathResult_clear(&bpr);
 
     /* Validate the result */
     if(v.status != UA_STATUSCODE_GOOD) {
@@ -287,8 +281,9 @@ resolveSAO(UA_FilterEvalContext *ctx, const UA_SimpleAttributeOperand *sao,
         UA_ReadValueId_init(&rvi);
         rvi.nodeId = ed->sourceNode;
         rvi.attributeId = UA_ATTRIBUTEID_DISPLAYNAME;
-        UA_DataValue dv = readWithSession(ctx->server, ctx->session, &rvi,
-                                          UA_TIMESTAMPSTORETURN_NEITHER);
+        UA_DataValue dv;
+        UA_DataValue_init(&dv);
+        readNoAsync(ctx->server, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &dv);
         if(dv.status != UA_STATUSCODE_GOOD) {
             res = dv.status;
             UA_DataValue_clear(&dv);
@@ -1283,7 +1278,7 @@ UA_SimpleAttributeOperandValidation(UA_Server *server,
             UA_ExpandedNodeId *childTypeNodes = NULL;
             size_t childTypeNodesSize = 0;
             UA_StatusCode res =
-                browseRecursive(server, 1, &sao->typeDefinitionId, UA_BROWSEDIRECTION_FORWARD,
+                browseRecursiveInternal(server, true, 1, &sao->typeDefinitionId, UA_BROWSEDIRECTION_FORWARD,
                                 &reftypes_interface, UA_NODECLASS_OBJECTTYPE, true,
                                 &childTypeNodesSize, &childTypeNodes);
             if(res != UA_STATUSCODE_GOOD)
@@ -1547,6 +1542,26 @@ evaluateSelectClause(UA_FilterEvalContext *ctx, UA_EventFieldList *efl) {
  * mons notification queue */
 static UA_StatusCode
 UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
+#ifdef UA_ENABLE_RBAC
+    /* OPC UA Part 3 v1.05 §8.55, bit 11 (ReceiveEvents):
+     * "A Client only receives an Event if this bit is set on the
+     *  Node identified by the EventTypeId field and on the Node
+     *  identified by the SourceNode field."
+     *
+     * Skip MonitoredItems if the session lacks RECEIVEEVENTS on
+     * either EventType or SourceNode. AdminSession is exempt.
+     * UA_PERMISSIONTYPE_ALL means no RBAC entries for that node
+     * and is treated as permissive for compatibility. */
+    UA_Server *server = ctx->server;
+    UA_Session *session = currentSession(server);
+    if(session != &server->adminSession) {
+        if(!(getEffectivePermissions(server, &ctx->ed.eventType) & UA_PERMISSIONTYPE_RECEIVEEVENTS) ||
+           !(getEffectivePermissions(server, &ctx->ed.sourceNode) & UA_PERMISSIONTYPE_RECEIVEEVENTS)) {
+            return UA_STATUSCODE_GOOD;
+        }
+    }
+#endif
+
     if(UA_MonitoredItem_isDeleting(mon))
         return UA_STATUSCODE_GOOD;
 
@@ -1590,20 +1605,23 @@ UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
 static void
 setHistoricalEvent(UA_Server *server, const UA_NodeId *emitNode,
                    const UA_EventDescription *ed) {
+    if(pushSession(server, &server->adminSession) != UA_STATUSCODE_GOOD)
+        return;
+
     UA_Variant historicalEventFilterValue;
     UA_Variant_init(&historicalEventFilterValue);
 
     /* A HistoricalEventNode that has event history available will provide this property */
     UA_StatusCode retval =
         readObjectProperty(server, *emitNode,
-                           UA_QUALIFIEDNAME(0, "HistoricalEventFilter"),
-                           &historicalEventFilterValue);
+                           UA_QUALIFIEDNAME(0, "HistoricalEventFilter"), &historicalEventFilterValue);
     if(retval != UA_STATUSCODE_GOOD) {
         if(retval != UA_STATUSCODE_BADNOMATCH)
             UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                            "Cannot read the HistoricalEventFilter property of a "
                            "listening node. StatusCode %s",
                            UA_StatusCode_name(retval));
+        popSession(server);
         return;
     }
 
@@ -1614,40 +1632,30 @@ setHistoricalEvent(UA_Server *server, const UA_NodeId *emitNode,
                        "HistoricalEventFilter property of a listening node "
                        "does not have a valid value");
         UA_Variant_clear(&historicalEventFilterValue);
+        popSession(server);
         return;
     }
     UA_EventFilter *ef = (UA_EventFilter*)historicalEventFilterValue.data;
 
-    /* The property can change between events, including through a data source.
-     * Apply the same static validation as for Create/ModifyMonitoredItems. */
-    retval = UA_EventFilterValidation(server, ef, NULL);
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_Variant_clear(&historicalEventFilterValue);
-        return;
-    }
-
     UA_FilterEvalContext ctx;
     UA_FilterEvalContext_init(&ctx);
     ctx.server = server;
-    ctx.session = &server->adminSession;
     ctx.filter = *ef;
     ctx.ed = *ed;
 
-    /* Evaluate the where clause */
-    UA_StatusCode res = evaluateWhereClause(&ctx);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_FilterEvalContext_reset(&ctx);
-        UA_Variant_clear(&historicalEventFilterValue);
-        return;
-    }
-
-    /* Get the event fields for the select clause */
+    /* Evaluate both clauses under the admin session. Restore the emitter's
+     * session before invoking the history backend. */
     UA_EventFieldList efl;
     UA_EventFieldList_init(&efl);
-    res = evaluateSelectClause(&ctx, &efl);
+    retval = UA_EventFilterValidation(server, ef, NULL);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = evaluateWhereClause(&ctx);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = evaluateSelectClause(&ctx, &efl);
+    popSession(server);
 
     /* Call the history database backend */
-    if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
+    if(UA_LIKELY(retval == UA_STATUSCODE_GOOD)) {
         server->config.historyDatabase.
             setEvent(server, server->config.historyDatabase.context,
                      &ed->sourceNode, emitNode, ef, &efl);
@@ -1757,18 +1765,22 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
     UA_FilterEvalContext_init(&ctx);
     ctx.server = server;
     ctx.ed = *ed;
-    /* ctx.session is set below for each MonitoredItem */
     /* ctx.filter is set below for each MonitoredItem */
 
     /* Create / resolve the EventId and copy into outEventId */
     if(outEventId) {
-        ctx.session = &server->adminSession;
-        res = cacheEventId(&ctx);
+        res = pushSession(server, &server->adminSession);
+        if(res == UA_STATUSCODE_GOOD) {
+            res = cacheEventId(&ctx);
+            popSession(server);
+        }
         if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
             res = UA_ByteString_copy(&ctx.eventId, outEventId);
         UA_FilterEvalContext_reset(&ctx);
-        if(res != UA_STATUSCODE_GOOD)
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_Array_delete(emitNodes, emitNodesSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
             return res;
+        }
     }
 
     /* Loop over all nodes that emit this event instance */
@@ -1795,10 +1807,10 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             if(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_EVENTNOTIFIER)
                 continue;
 
-            /* Filter on the Session. If a subscription is not attached to a
-             * session, then this filter never matches. */
+            /* Only attached subscriptions can receive events. */
             UA_Subscription *sub = mon->subscription;
-            if(ed->sessionId && (!sub->session || !UA_NodeId_equal(ed->sessionId, &sub->session->sessionId)))
+            if(!sub->session || (ed->sessionId &&
+               !UA_NodeId_equal(ed->sessionId, &sub->session->sessionId)))
                 continue;
 
             /* Filter on the SubscriptionId */
@@ -1819,40 +1831,12 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             }
             ctx.filter = *(UA_EventFilter*)mon->parameters.filter.content.decoded.data;
 
-            /* Do not evaluate event fields for detached subscriptions.
-             * Using adminSession would bypass per-session access control. */
-            if(!sub->session)
-                continue;
-            ctx.session = sub->session;
-
-#ifdef UA_ENABLE_RBAC
-            /* OPC UA Part 3 v1.05 §8.55, bit 11 (ReceiveEvents):
-             * "A Client only receives an Event if this bit is set on the
-             *  Node identified by the EventTypeId field and on the Node
-             *  identified by the SourceNode field."
-             *
-             * Skip MonitoredItems if the session lacks RECEIVEEVENTS on
-             * either EventType or SourceNode. AdminSession is exempt.
-             * UA_PERMISSIONTYPE_ALL means no RBAC entries for that node
-             * and is treated as permissive for compatibility. */
-            if(ctx.session != &server->adminSession) {
-                UA_PermissionType evtPerms = UA_PERMISSIONTYPE_ALL;
-                UA_PermissionType srcPerms = UA_PERMISSIONTYPE_ALL;
-                (void)getEffectivePermissions(server, ctx.session,
-                                              &ed->eventType, &evtPerms);
-                (void)getEffectivePermissions(server, ctx.session,
-                                              &ed->sourceNode, &srcPerms);
-                if((evtPerms != UA_PERMISSIONTYPE_ALL &&
-                    !(evtPerms & UA_PERMISSIONTYPE_RECEIVEEVENTS)) ||
-                   (srcPerms != UA_PERMISSIONTYPE_ALL &&
-                    !(srcPerms & UA_PERMISSIONTYPE_RECEIVEEVENTS))) {
-                    continue;
-                }
-            }
-#endif
-
             /* Evaluate the where-clause and create a notification */
-            res = UA_MonitoredItem_addEvent(mon, &ctx);
+            res = pushSession(server, sub->session);
+            if(res == UA_STATUSCODE_GOOD) {
+                res = UA_MonitoredItem_addEvent(mon, &ctx);
+                popSession(server);
+            }
             UA_FilterEvalContext_reset(&ctx);
             if(res != UA_STATUSCODE_GOOD) {
                 UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,

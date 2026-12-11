@@ -1212,11 +1212,6 @@ createEventOverflowNotification(UA_Server *server, UA_Subscription *sub,
     n->mon = mon;
     n->data.event.clientHandle = mon->parameters.clientHandle;
 
-    /* The session is needed to evaluate the select-clause. But used only for
-     * limited reads on the source node. So we can use the admin-session here if
-     * the subscription is detached. */
-    UA_Session *session = (sub->session) ? sub->session : &server->adminSession;
-
     /* Set up the context for the filter evaluation */
     static UA_String sourceName = UA_STRING_STATIC("Internal/EventQueueOverflow");
     UA_KeyValuePair fields[1];
@@ -1227,7 +1222,6 @@ createEventOverflowNotification(UA_Server *server, UA_Subscription *sub,
     UA_FilterEvalContext ctx;
     UA_FilterEvalContext_init(&ctx);
     ctx.server = server;
-    ctx.session = session;
     ctx.filter = *ef;
     ctx.ed.sourceNode = UA_NS0ID(SERVER);
     ctx.ed.eventType = UA_NS0ID(EVENTQUEUEOVERFLOWEVENTTYPE);
@@ -1236,9 +1230,14 @@ createEventOverflowNotification(UA_Server *server, UA_Subscription *sub,
     ctx.ed.eventFields = &fieldMap;
 
     /* Evaluate the select clause to populate the notification */
-    UA_StatusCode res = evaluateSelectClause(&ctx, &n->data.event);
+    UA_StatusCode res = pushSession(server, sub->session);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = evaluateSelectClause(&ctx, &n->data.event);
+        popSession(server);
+    }
     UA_FilterEvalContext_reset(&ctx);
     if(res != UA_STATUSCODE_GOOD) {
+        UA_EventFieldList_clear(&n->data.event);
         UA_free(n);
         return res;
     }

@@ -988,33 +988,6 @@ Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr,
     return done;
 }
 
-UA_DataValue
-readWithSession(UA_Server *server, UA_Session *session,
-                const UA_ReadValueId *item,
-                UA_TimestampsToReturn ttr) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_DataValue dv;
-    UA_DataValue_init(&dv);
-
-    /* No Session defined. This can happen for example when a Subscription is
-     * detached from its Session. */
-    if(!session) {
-        dv.hasStatus = true;
-        dv.status = UA_STATUSCODE_BADUSERACCESSDENIED;
-        return dv;
-    }
-
-    dv.status = pushSession(server, session);
-    if(dv.status == UA_STATUSCODE_GOOD) {
-        readNoAsync(server, ttr, item, &dv);
-        popSession(server);
-    } else {
-        dv.hasStatus = true;
-    }
-    return dv;
-}
-
 UA_StatusCode
 readAttribute(UA_Server *server, const UA_NodeId *nodeId,
               const UA_AttributeId attributeId, void *v) {

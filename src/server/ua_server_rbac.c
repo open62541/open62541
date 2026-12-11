@@ -2264,31 +2264,17 @@ UA_Server_getEffectivePermissions(UA_Server *server, const UA_NodeId *sessionId,
     return UA_STATUSCODE_GOOD;
 }
 
-/* Internal helper. Caller holds the lock.
- * Missing node -> UA_PERMISSIONTYPE_ALL (permissive sentinel). */
-UA_StatusCode
-getEffectivePermissions(UA_Server *server,
-                        const UA_Session *session,
-                        const UA_NodeId *nodeId,
-                        UA_PermissionType *effectivePermissions) {
-    if(!server || !nodeId || !effectivePermissions)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    if(!session || session == &server->nullSession) {
-        *effectivePermissions = 0;
-        return UA_STATUSCODE_GOOD;
-    }
-
-
+UA_PermissionType
+getEffectivePermissions(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_Session *session = currentSession(server);
+    if(session == &server->nullSession)
+        return 0;
     const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
-    if(!node) {
-        *effectivePermissions = UA_PERMISSIONTYPE_ALL;
-        return UA_STATUSCODE_GOOD;
-    }
-
-    *effectivePermissions = computeEffectivePermissions(server, node, session);
+    if(!node)
+        return UA_PERMISSIONTYPE_ALL;
+    UA_PermissionType permissions = computeEffectivePermissions(server, node, session);
     UA_NODESTORE_RELEASE(server, node);
-    return UA_STATUSCODE_GOOD;
+    return permissions;
 }
 
 UA_StatusCode

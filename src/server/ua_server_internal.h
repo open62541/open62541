@@ -793,11 +793,6 @@ UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle);
 
-UA_DataValue
-readWithSession(UA_Server *server, UA_Session *session,
-                const UA_ReadValueId *item,
-                UA_TimestampsToReturn timestampsToReturn);
-
 UA_Boolean
 Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
                UA_DataValue *dv, UA_Boolean *nonNullable);
