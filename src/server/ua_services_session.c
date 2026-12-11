@@ -82,6 +82,129 @@ cleanupSessionEntry(UA_Server *server, session_list_entry *entry) {
     UA_free(entry);
 }
 
+static void
+finishSessionCleanup(UA_Server *server, session_list_entry *entry) {
+    /* A delayed response may have yielded because all stack slots were in use. */
+    UA_AsyncResponse *ar;
+    TAILQ_FOREACH(ar, &server->asyncManager.responses, pointers) {
+        if(ar->session == &entry->session) {
+            entry->cleanupAfterPop = true;
+            return;
+        }
+    }
+    for(size_t i = 1; i <= server->sessionStackDepth; i++) {
+        if(server->sessionStack[i] == &entry->session) {
+            entry->cleanupAfterPop = true;
+            return;
+        }
+    }
+    cleanupSessionEntry(server, entry);
+    UA_assert(server->sessionCleanupPending > 0);
+    server->sessionCleanupPending--;
+}
+
+static UA_StatusCode
+appendSession(UA_Server *server, UA_Session *session) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    if(server->sessionStackDepth == UA_SESSIONSTACK_MAX) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
+                       "Cannot push session: stack limit of %u reached", (unsigned)UA_SESSIONSTACK_MAX);
+        return UA_STATUSCODE_BADTOOMANYOPERATIONS;
+    }
+    server->savedPopLimits[server->sessionStackDepth] = server->sessionPopLimit;
+    server->sessionStack[++server->sessionStackDepth] = session ? session : &server->nullSession;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+pushSession(UA_Server *server, UA_Session *session) {
+    UA_StatusCode res = appendSession(server, session);
+    if(res == UA_STATUSCODE_GOOD)
+        server->sessionPopLimit = (UA_Byte)(server->sessionStackDepth + 1);
+    return res;
+}
+
+void
+popSession(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_assert(server->sessionStackDepth > 0);
+    UA_Session *session = server->sessionStack[server->sessionStackDepth--];
+    server->sessionPopLimit = server->savedPopLimits[server->sessionStackDepth];
+    if(session->state == UA_SESSIONSTATE_CLOSED) {
+        session_list_entry *entry = container_of(session, session_list_entry, session);
+        if(entry->cleanupAfterPop)
+            finishSessionCleanup(server, entry);
+    }
+}
+
+UA_StatusCode
+getServiceSession(UA_Server *server, UA_Session **session) {
+    *session = currentSession(server);
+    if((*session)->state == UA_SESSIONSTATE_ACTIVATED)
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res = UA_STATUSCODE_BADSESSIONIDINVALID;
+    if(*session != &server->nullSession)
+        res = ((*session)->state == UA_SESSIONSTATE_CLOSED) ?
+            UA_STATUSCODE_BADSESSIONCLOSED : UA_STATUSCODE_BADSESSIONNOTACTIVATED;
+    UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
+                   "Cannot execute local service in session %N: %s",
+                   (*session)->sessionId, UA_StatusCode_name(res));
+    return res;
+}
+
+UA_StatusCode
+UA_Server_pushSession(UA_Server *server, const UA_NodeId *sessionId) {
+    lockServer(server);
+    UA_Session *session;
+    if(!sessionId)
+        session = &server->adminSession;
+    else if(UA_NodeId_isNull(sessionId))
+        session = &server->nullSession;
+    else {
+        session = getSessionById(server, sessionId);
+        if(!session) {
+            UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
+                           "Cannot push session %N: no live session with that id", *sessionId);
+            unlockServer(server);
+            return UA_STATUSCODE_BADSESSIONIDINVALID;
+        }
+    }
+    UA_StatusCode res = appendSession(server, session);
+    if(res != UA_STATUSCODE_GOOD)
+        unlockServer(server);
+    return res;
+}
+
+static void
+popPublicSession(UA_Server *server) {
+    popSession(server);
+    unlockServer(server); /* Release the matching public push */
+}
+
+UA_StatusCode
+UA_Server_popSession(UA_Server *server) {
+    lockServer(server);
+    if(server->sessionStackDepth == 0 ||
+       server->sessionStackDepth < server->sessionPopLimit) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
+                       "Cannot pop session: no public push in this scope");
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    popPublicSession(server);
+    unlockServer(server);
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_getCurrentSessionId(UA_Server *server, UA_NodeId *outSessionId) {
+    lockServer(server);
+    UA_Session *session = currentSession(server);
+    UA_StatusCode res = UA_NodeId_copy(&session->sessionId, outSessionId);
+    unlockServer(server);
+    return res;
+}
+
 /* Queued after the Session's async responses. Their SERVICE_END notifications
  * run before SESSION_CLOSED and before the Session context is released. */
 static void
@@ -90,9 +213,7 @@ cleanupSessionEntryCallback(void *application /* UA_Server */,
     UA_Server *server = (UA_Server*)application;
     session_list_entry *entry = (session_list_entry*)context;
     lockServer(server);
-    cleanupSessionEntry(server, entry);
-    UA_assert(server->sessionCleanupPending > 0);
-    server->sessionCleanupPending--;
+    finishSessionCleanup(server, entry);
     unlockServer(server);
 }
 
@@ -165,15 +286,15 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
     /* Final deletion disables the drained async manager before callbacks run.
      * Reclaim inline even though the reentrancy guard sets the server STOPPING;
      * an external EventLoop can outlive the server. */
+    server->sessionCleanupPending++;
     if(server->state == UA_LIFECYCLESTATE_STOPPED || !server->asyncManager.driver.server) {
-        cleanupSessionEntry(server, sentry);
+        finishSessionCleanup(server, sentry);
         return;
     }
 
     /* Destructively tear down and free the Session after the currently
      * scheduled jobs have completed. Shutdown waits for this callback before
      * stopping the EventLoop. */
-    server->sessionCleanupPending++;
     sentry->cleanupCallback.callback = cleanupSessionEntryCallback;
     sentry->cleanupCallback.application = server;
     sentry->cleanupCallback.context = sentry;
@@ -493,7 +614,7 @@ UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
     }
 
     session_list_entry *newentry = (session_list_entry*)
-        UA_malloc(sizeof(session_list_entry));
+        UA_calloc(1, sizeof(session_list_entry));
     if(!newentry)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 

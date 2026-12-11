@@ -358,6 +358,12 @@ UA_Server_delete(UA_Server *server) {
         return UA_STATUSCODE_BADINTERNALERROR;
 
     lockServer(server);
+    if(server->sessionStackDepth > 0) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                       "Cannot delete the server inside a session scope");
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     if(server->state != UA_LIFECYCLESTATE_STOPPED ||
        !testStoppedCondition(server)) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
@@ -665,6 +671,8 @@ UA_Server_newWithConfig(UA_ServerConfig *config) {
     UA_Server *server = (UA_Server *)UA_calloc(1, sizeof(UA_Server));
     UA_CHECK_MEM(server, UA_ServerConfig_clear(config); return NULL);
 
+    server->sessionStack[0] = &server->adminSession;
+    UA_Session_init(&server->nullSession);
     server->config = *config;
     server->maxRegisteredServers = 1000;
 
@@ -1433,7 +1441,9 @@ UA_Server_run_shutdown(UA_Server *server) {
 
     /* Never wait for dispatch frames on our own call stack. */
     lockServer(server);
-    if(server->asyncManager.activeDispatch != 0) {
+    if(server->asyncManager.activeDispatch != 0 || server->sessionStackDepth > 0) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                       "Cannot wait for shutdown inside an active operation or session scope");
         unlockServer(server);
         return UA_STATUSCODE_BADINVALIDSTATE;
     }

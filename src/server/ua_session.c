@@ -317,6 +317,12 @@ UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId) {
         unlockServer(server);
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     }
+    if(session == &server->adminSession) {
+        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
+                       "Cannot close the server admin session");
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     UA_Session_remove(server, session, UA_SHUTDOWNREASON_CLOSE);
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
@@ -348,14 +354,14 @@ protectedAttribute(const UA_QualifiedName key) {
 UA_StatusCode
 UA_Server_setSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                               const UA_QualifiedName key, const UA_Variant *value) {
+    if(sessionId && UA_NodeId_isNull(sessionId))
+        return UA_STATUSCODE_BADSESSIONIDINVALID;
     if(protectedAttribute(key))
         return UA_STATUSCODE_BADNOTWRITABLE;
-    if(!sessionId)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
 #ifdef UA_ENABLE_RBAC
     if(UA_QualifiedName_equal(&key, &rbacRolesKey)) {
         lockServer(server);
-        UA_Session *session = getSessionById(server, sessionId);
+        UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
         if(!session) {
             unlockServer(server);
             return UA_STATUSCODE_BADSESSIONIDINVALID;
@@ -375,7 +381,7 @@ UA_Server_setSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
     }
 #endif
     lockServer(server);
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
     UA_StatusCode res = UA_STATUSCODE_BADSESSIONIDINVALID;
     if(session)
         res = UA_KeyValueMap_set(&session->attributes, key, value);
@@ -386,14 +392,14 @@ UA_Server_setSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
 UA_StatusCode
 UA_Server_deleteSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                                  const UA_QualifiedName key) {
+    if(sessionId && UA_NodeId_isNull(sessionId))
+        return UA_STATUSCODE_BADSESSIONIDINVALID;
     if(protectedAttribute(key))
         return UA_STATUSCODE_BADNOTWRITABLE;
-    if(!sessionId)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
 #ifdef UA_ENABLE_RBAC
     if(UA_QualifiedName_equal(&key, &rbacRolesKey)) {
         lockServer(server);
-        UA_Session *session = getSessionById(server, sessionId);
+        UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
         if(!session) {
             unlockServer(server);
             return UA_STATUSCODE_BADSESSIONIDINVALID;
@@ -404,7 +410,7 @@ UA_Server_deleteSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
     }
 #endif
     lockServer(server);
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
     if(!session) {
         unlockServer(server);
         return UA_STATUSCODE_BADSESSIONIDINVALID;
@@ -420,10 +426,8 @@ getSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                     UA_Boolean copy) {
     if(!outValue)
         return UA_STATUSCODE_BADINTERNALERROR;
-    if(!sessionId)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
     if(!session)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
 

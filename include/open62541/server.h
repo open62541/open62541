@@ -85,8 +85,8 @@ UA_Server_new(void);
 UA_EXPORT UA_Server *
 UA_Server_newWithConfig(UA_ServerConfig *config);
 
-/* Delete the server and its configuration. Requires a fully stopped server;
- * otherwise, return an error without deleting it. See the shutdown APIs below. */
+/* Delete the server and its configuration. Requires a fully stopped server.
+ * End any current session scope first. See the shutdown APIs below. */
 UA_EXPORT UA_StatusCode
 UA_Server_delete(UA_Server *server);
 
@@ -175,7 +175,8 @@ UA_Server_run_iterate(UA_Server *server, UA_Boolean waitInternal);
  * @param server The server object.
  * @return GOOD once fully stopped, or an EventLoop error if shutdown could not
  *         complete. Returns BADINVALIDARGUMENT for NULL and BADINVALIDSTATE
- *         from an initiating callback, cancellation notification or result callback. */
+ *         from an initiating callback, cancellation notification or result
+ *         callback, or while a session scope is active. */
 UA_EXPORT UA_StatusCode
 UA_Server_run_shutdown(UA_Server *server);
 
@@ -352,22 +353,63 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * Sessions are managed via the OPC UA Session Service Set (CreateSession,
  * ActivateSession, CloseSession). Session identifiers are Guid-NodeIds.
  *
- * The creation of sessions is passed to the :ref:`access-control`. There, the
- * authentication information is evaluated and a context-pointer is attached to
- * the new session. The context pointer (and the session identifier) are then
- * forwarded to all user-defined callbacks that can be triggere by a session.
+ * During activation the :ref:`access-control` plugin authenticates the user
+ * and can attach an application context pointer to the session. Callbacks
+ * such as Method and Variable callbacks receive the session id and context.
  *
- * When the operations from the OPC UA Services are invoked locally via the
- * C-API, this implies that the operations are executed with the access rights
- * of the "admin-session" that is always present in a server. Any AccessControl
- * checks are omitted for the admin-session.
+ * Current session
+ * ~~~~~~~~~~~~~~~
+ * The current session identifies the caller for local service operations.
  *
- * The admin-session has the identifier
- * ``g=00000001-0000-0000-0000-000000000000``. Its session context pointer needs
- * to be manually set (NULL by default). */
+ * The **null session** has the null NodeId and
+ * no access rights. A local service requiring an activated session returns
+ * ``BadSessionIdInvalid`` in that scope.
+ *
+ * Outside a session scope, local operations run in the **admin session**,
+ * which bypasses user access checks. Its id is
+ * ``g=00000001-0000-0000-0000-000000000000``. Its application context pointer
+ * defaults to NULL. Use ``UA_Server_getCurrentSessionId`` to obtain the
+ * current caller, including inside lifecycle notifications where the session
+ * being created or closed can differ from the caller.
+ *
+ * To queue work on behalf of a client, copy its session id in the callback.
+ * On the worker thread, push that id and check the result before doing the
+ * work. Pop the session on the same thread when the work finishes. A push
+ * fails if the session has closed or expired.
+ *
+ * A successful push holds the server lock until the matching pop. Keep the
+ * scope short and finish it on the same thread before returning from a
+ * callback or waiting for another thread that needs the server. Popping
+ * restores the previous caller. */
 
 void UA_EXPORT
 UA_Server_setAdminSessionContext(UA_Server *server, void *context);
+
+/* Push a session by id. Pass NULL for admin or &UA_NODEID_NULL for the null
+ * session. A successful push holds the server lock until its matching pop.
+ * Pair calls on the same thread, in reverse order, before returning from
+ * a callback or waiting for work on another thread. Returns BadSessionIdInvalid for an
+ * unknown, closed or expired session, or BadTooManyOperations when the stack
+ * is full. Pushing a session leaves its activation state unchanged. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_pushSession(UA_Server *server, const UA_NodeId *sessionId);
+
+/* Pop the most recent session pushed by the application on this thread.
+ * Returns BadInvalidState if the stack is empty or the top frame belongs to
+ * the server. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_popSession(UA_Server *server);
+
+#define UA_Server_pushAdminSession(server) \
+    UA_Server_pushSession((server), NULL)
+
+#define UA_Server_pushNullSession(server) \
+    UA_Server_pushSession((server), &UA_NODEID_NULL)
+
+/* Copy the current session id into outSessionId. The null session yields
+ * UA_NODEID_NULL. Outside a session scope this returns the admin session id. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getCurrentSessionId(UA_Server *server, UA_NodeId *outSessionId);
 
 /* Close a session and reject new requests immediately. While the server is
  * running, final notifications and session-context cleanup occur asynchronously,
@@ -385,6 +427,7 @@ UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId);
  * - ``0:sessionName`` (``String``): Client-defined name of the session
  * - ``0:clientUserId`` (``String``): User identifier used to activate the session
  *
+ * Pass NULL as the session ID to access admin session attributes.
  * Additional attributes can be set manually with the API below. */
 
 /* Returns a shallow copy of the attribute (don't _clear or _delete manually).

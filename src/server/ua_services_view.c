@@ -311,6 +311,7 @@ RefTree_containsNodeId(RefTree *rt, const UA_NodeId *target) {
 
 struct BrowseRecursiveContext {
     UA_Server *server;
+    UA_Session *session;
     RefTree *rt;
     UA_UInt16 depth;
     UA_BrowseDirection browseDirection;
@@ -343,6 +344,17 @@ browseRecursiveCallback(void *context, UA_ReferenceTarget *t) {
                                           brc->refTypes, brc->browseDirection);
     if(!node)
         return NULL;
+
+    if(brc->session != &brc->server->adminSession &&
+       !brc->server->config.accessControl.allowBrowseNode(
+           brc->server, &brc->server->config.accessControl, &brc->session->sessionId,
+           brc->session->context, &node->head.nodeId, node->head.context)) {
+        UA_NODESTORE_RELEASE(brc->server, node);
+        if(brc->depth > 0)
+            return NULL;
+        brc->status = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return (void*)0x01;
+    }
 
     /* Add the current node if we don't want to skip it as a start node and it
      * matches the nodeClassMask filter. Recurse into the children in any
@@ -381,8 +393,9 @@ browseRecursiveCallback(void *context, UA_ReferenceTarget *t) {
     return (brc->status == UA_STATUSCODE_GOOD) ? NULL : (void*)0x01;
 }
 
-UA_StatusCode
-browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *startNodes,
+static UA_StatusCode
+browseRecursiveWithSession(UA_Server *server, UA_Session *session,
+                size_t startNodesSize, const UA_NodeId *startNodes,
                 UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
                 UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
                 size_t *resultsSize, UA_ExpandedNodeId **results) {
@@ -393,6 +406,7 @@ browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *start
 
     struct BrowseRecursiveContext brc;
     brc.server = server;
+    brc.session = session;
     brc.rt = &rt;
     brc.depth = 0;
     brc.refTypes = *refTypes;
@@ -430,10 +444,21 @@ browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *start
 }
 
 UA_StatusCode
+browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *startNodes,
+                UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
+                UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
+                size_t *resultsSize, UA_ExpandedNodeId **results) {
+    return browseRecursiveWithSession(server, &server->adminSession, startNodesSize,
+                                      startNodes, browseDirection, refTypes, nodeClassMask,
+                                      includeStartNodes, resultsSize, results);
+}
+
+UA_StatusCode
 browseRecursiveRefTree(UA_Server *server, RefTree *rt, UA_BrowseDirection browseDirection,
                        const UA_ReferenceTypeSet *refTypes, UA_UInt32 nodeClassMask) {
     struct BrowseRecursiveContext brc;
     brc.server = server;
+    brc.session = &server->adminSession;
     brc.rt = rt;
     brc.depth = 0;
     brc.refTypes = *refTypes;
@@ -480,8 +505,11 @@ UA_Server_browseRecursive(UA_Server *server, const UA_BrowseDescription *bd,
     }
 
     /* Browse */
-    retval = browseRecursive(server, 1, &bd->nodeId, bd->browseDirection,
-                             &refTypes, bd->nodeClassMask, false, resultsSize, results);
+    UA_Session *session;
+    retval = getServiceSession(server, &session);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = browseRecursiveWithSession(server, session, 1, &bd->nodeId, bd->browseDirection,
+                                            &refTypes, bd->nodeClassMask, false, resultsSize, results);
 
     unlockServer(server);
     return retval;
@@ -1183,7 +1211,10 @@ UA_Server_browse(UA_Server *server, UA_UInt32 maxReferences,
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
     lockServer(server);
-    Operation_BrowseWithNode(server, &server->adminSession, NULL, &maxReferences, bd, &result);
+    UA_Session *session;
+    result.statusCode = getServiceSession(server, &session);
+    if(result.statusCode == UA_STATUSCODE_GOOD)
+        Operation_BrowseWithNode(server, session, NULL, &maxReferences, bd, &result);
     unlockServer(server);
     return result;
 }
@@ -1277,8 +1308,11 @@ UA_Server_browseNext(UA_Server *server, UA_Boolean releaseContinuationPoint,
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
     lockServer(server);
-    Operation_BrowseNext(server, &server->adminSession, &releaseContinuationPoint,
-                         continuationPoint, &result);
+    UA_Session *session;
+    result.statusCode = getServiceSession(server, &session);
+    if(result.statusCode == UA_STATUSCODE_GOOD)
+        Operation_BrowseNext(server, session, &releaseContinuationPoint,
+                             continuationPoint, &result);
     unlockServer(server);
     return result;
 }
@@ -1604,15 +1638,19 @@ Operation_TranslateBrowsePathToNodeIds(UA_Server *server, UA_Session *session,
 }
 
 UA_BrowsePathResult
-translateBrowsePathToNodeIds(UA_Server *server,
-                             const UA_BrowsePath *browsePath) {
+translateBrowsePathWithSession(UA_Server *server, UA_Session *session,
+                               const UA_BrowsePath *browsePath) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_BrowsePathResult result;
     UA_BrowsePathResult_init(&result);
     UA_UInt32 nodeClassMask = 0; /* All node classes */
-    Operation_TranslateBrowsePathToNodeIds(server, &server->adminSession, &nodeClassMask,
-                                           browsePath, &result);
+    Operation_TranslateBrowsePathToNodeIds(server, session, &nodeClassMask, browsePath, &result);
     return result;
+}
+
+UA_BrowsePathResult
+translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath) {
+    return translateBrowsePathWithSession(server, &server->adminSession, browsePath);
 }
 
 UA_BrowsePathResult
@@ -1633,7 +1671,12 @@ UA_BrowsePathResult
 UA_Server_translateBrowsePathToNodeIds(UA_Server *server,
                                        const UA_BrowsePath *browsePath) {
     lockServer(server);
-    UA_BrowsePathResult result = translateBrowsePathToNodeIds(server, browsePath);
+    UA_BrowsePathResult result;
+    UA_BrowsePathResult_init(&result);
+    UA_Session *session;
+    result.statusCode = getServiceSession(server, &session);
+    if(result.statusCode == UA_STATUSCODE_GOOD)
+        result = translateBrowsePathWithSession(server, session, browsePath);
     unlockServer(server);
     return result;
 }
@@ -1666,8 +1709,8 @@ Service_TranslateBrowsePathsToNodeIds(UA_Server *server, UA_Session *session,
     return true;
 }
 
-UA_BrowsePathResult
-browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
+static UA_BrowsePathResult
+browseSimplifiedWithSession(UA_Server *server, UA_Session *session, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
@@ -1698,15 +1741,26 @@ browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
     /* Browse */
     UA_UInt32 nodeClassMask = UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE | UA_NODECLASS_OBJECTTYPE;
 
-    Operation_TranslateBrowsePathToNodeIds(server, &server->adminSession, &nodeClassMask, &bp, &bpr);
+    Operation_TranslateBrowsePathToNodeIds(server, session, &nodeClassMask, &bp, &bpr);
     return bpr;
+}
+
+UA_BrowsePathResult
+browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
+                           size_t browsePathSize, const UA_QualifiedName *browsePath) {
+    return browseSimplifiedWithSession(server, &server->adminSession, origin, browsePathSize, browsePath);
 }
 
 UA_BrowsePathResult
 UA_Server_browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath) {
     lockServer(server);
-    UA_BrowsePathResult bpr = browseSimplifiedBrowsePath(server, origin, browsePathSize, browsePath);
+    UA_BrowsePathResult bpr;
+    UA_BrowsePathResult_init(&bpr);
+    UA_Session *session;
+    bpr.statusCode = getServiceSession(server, &session);
+    if(bpr.statusCode == UA_STATUSCODE_GOOD)
+        bpr = browseSimplifiedWithSession(server, session, origin, browsePathSize, browsePath);
     unlockServer(server);
     return bpr;
 }

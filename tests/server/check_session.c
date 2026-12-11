@@ -211,6 +211,65 @@ START_TEST(Session_updateLifetime_ShallWork) {
 }
 END_TEST
 
+START_TEST(Session_nestedContext) {
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_NodeId adminId, current;
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &adminId), UA_STATUSCODE_GOOD);
+    ck_assert(!UA_NodeId_isNull(&adminId));
+    {
+        UA_QualifiedName attr = UA_QUALIFIEDNAME(1, "adminValue");
+        UA_UInt32 number = 42, result = 0;
+        UA_Variant value;
+        UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+        ck_assert_uint_eq(UA_Server_setSessionAttribute(server, NULL, attr, &value),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_getSessionAttribute_scalar(server, &adminId, attr,
+                                                              value.type, &result),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(result, number);
+        UA_Variant copy;
+        ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, NULL, attr, &copy),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(UA_Variant_hasScalarType(&copy, value.type));
+        ck_assert_uint_eq(*(UA_UInt32*)copy.data, number);
+        UA_Variant_clear(&copy);
+        ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, NULL, attr),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_getSessionAttribute(server, &adminId, attr, &copy),
+                          UA_STATUSCODE_BADNOTFOUND);
+    }
+    ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &current), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_isNull(&current));
+    ck_assert_ptr_eq(currentSession(server), &server->nullSession);
+    ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(server), &server->adminSession);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(server), &server->nullSession);
+    /* The all-zero Guid is another OPC UA encoding of a null NodeId. */
+    UA_NodeId nullGuid = UA_NODEID_GUID(0, UA_GUID_NULL);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &nullGuid), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NS0ID(SERVER), &nc),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NS0ID(SERVER), &nc), UA_STATUSCODE_GOOD);
+    for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(server), &server->nullSession);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_BADINVALIDSTATE);
+    UA_NodeId_clear(&current);
+    UA_NodeId_clear(&adminId);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+}
+END_TEST
+
 /* Check that the service-notification-callback is correctly set */
 static void
 serverNotificationCallback(UA_Server *server, UA_ApplicationNotificationType type,
@@ -1092,6 +1151,7 @@ static Suite* testSuite_Session(void) {
     tcase_add_test(tc_session, Session_close_before_activate);
     tcase_add_test(tc_session, Session_init_ShallWork);
     tcase_add_test(tc_session, Session_updateLifetime_ShallWork);
+    tcase_add_test(tc_session, Session_nestedContext);
     tcase_add_test(tc_session, Session_notificationCallback);
     tcase_add_test(tc_session,
                    Session_shutdownCleansSessionBeforeStopped);

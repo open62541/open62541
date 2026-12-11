@@ -277,28 +277,6 @@ directOpCallback(UA_Server *server, UA_AsyncOperation *op) {
     }
 }
 
-/* A canceled operation stays indexed until ownership returns, even during its
- * result callback. The queued/executing callback keeps the storage alive. */
-static void
-finishDirectOp(void *application, void *context) {
-    UA_Server *server = (UA_Server*)application;
-    UA_AsyncOperation *op = (UA_AsyncOperation*)context;
-    lockServer(server);
-    UA_AsyncManager *am = &server->asyncManager;
-    am->activeDispatch++;
-    /* Leave the delayed callback installed as a lifetime pin until both
-     * application callbacks have returned. */
-    directOpCallback(server, op);
-    notifyCanceledOperation(server, op);
-    op->handling.callback.dc.callback = NULL;
-    if(!op->id) {
-        am->trackedOpsCount--;
-        releaseOperation(am, op, NULL);
-    }
-    finishDispatch(am);
-    unlockServer(server);
-}
-
 static void
 scheduleCallback(UA_Server *server, UA_DelayedCallback *dc,
                   UA_Callback callback, void *context) {
@@ -309,6 +287,35 @@ scheduleCallback(UA_Server *server, UA_DelayedCallback *dc,
     UA_EventLoop *el = server->config.eventLoop;
     el->addDelayedCallback(el, dc);
     el->cancel(el);
+}
+
+/* A canceled operation stays indexed until ownership returns, even during its
+ * result callback. The queued/executing callback keeps the storage alive. */
+static void
+finishDirectOp(void *application, void *context) {
+    UA_Server *server = (UA_Server*)application;
+    UA_AsyncOperation *op = (UA_AsyncOperation*)context;
+    lockServer(server);
+    UA_AsyncManager *am = &server->asyncManager;
+    UA_Session *session = getSessionById(server, &op->handling.callback.sessionId);
+    if(pushSession(server, session) != UA_STATUSCODE_GOOD) {
+        scheduleCallback(server, &op->handling.callback.dc, finishDirectOp, op);
+        unlockServer(server);
+        return;
+    }
+    am->activeDispatch++;
+    /* Leave the delayed callback installed as a lifetime pin until both
+     * application callbacks have returned. */
+    directOpCallback(server, op);
+    notifyCanceledOperation(server, op);
+    op->handling.callback.dc.callback = NULL;
+    if(!op->id) {
+        am->trackedOpsCount--;
+        releaseOperation(am, op, NULL);
+    }
+    popSession(server);
+    finishDispatch(am);
+    unlockServer(server);
 }
 
 static void
@@ -336,9 +343,15 @@ processResponse(void *application, void *context) {
     UA_AsyncResponse *ar = (UA_AsyncResponse*)context;
     lockServer(server);
     UA_AsyncManager *am = &server->asyncManager;
+    if(pushSession(server, ar->session) != UA_STATUSCODE_GOOD) {
+        scheduleCallback(server, &ar->dc, processResponse, ar);
+        unlockServer(server);
+        return;
+    }
     am->activeDispatch++;
     finishResponse(server, ar);
     releaseResponse(am, ar);
+    popSession(server);
     finishDispatch(am);
     unlockServer(server);
 }
@@ -767,7 +780,7 @@ UA_AsyncManager_abandon(UA_Server *server, UA_SecureChannel *channel,
 }
 
 static UA_StatusCode
-prepareDirectOperation(UA_Server *server, UA_AsyncOperationType type,
+prepareDirectOperation(UA_Server *server, UA_Session *session, UA_AsyncOperationType type,
                         void *context, UA_UInt32 timeout, UA_AsyncOperation **out) {
     UA_StatusCode res = asyncAdmissionStatus(server);
     if(res != UA_STATUSCODE_GOOD)
@@ -776,6 +789,9 @@ prepareDirectOperation(UA_Server *server, UA_AsyncOperationType type,
     res = acquireOperation(server, type, &op);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    /* Server-created session ids are Guids and can be copied by value. */
+    UA_assert(!session || session->sessionId.identifierType == UA_NODEIDTYPE_GUID);
+    op->handling.callback.sessionId = session ? session->sessionId : UA_NODEID_NULL;
     op->handling.callback.context = context;
     op->handling.callback.timeout = UA_INT64_MAX;
     if(timeout > 0) {
@@ -878,6 +894,7 @@ serviceOperations(UA_Server *server, UA_Session *session, UA_AsyncOperationType 
             releaseResponse(am, ar);
         } else {
             /* Notify after the caller has sent the synchronous response. */
+            ar->session = session;
             scheduleResponse(server, ar);
         }
     } else {
@@ -939,7 +956,7 @@ read_async(UA_Server *server, UA_Session *session, const UA_ReadValueId *operati
            UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
            void *context, UA_UInt32 timeout) {
     UA_AsyncOperation *op = NULL;
-    UA_StatusCode res = prepareDirectOperation(server, UA_ASYNCOPERATIONTYPE_READ_DIRECT,
+    UA_StatusCode res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_READ_DIRECT,
                                                context, timeout, &op);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -955,8 +972,10 @@ UA_Server_read_async(UA_Server *server, const UA_ReadValueId *operation,
                      UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
                      void *context, UA_UInt32 timeout) {
     lockServer(server);
-    UA_StatusCode res = read_async(server, &server->adminSession, operation,
-                                   ttr, callback, context, timeout);
+    UA_Session *session;
+    UA_StatusCode res = getServiceSession(server, &session);
+    if(res == UA_STATUSCODE_GOOD)
+        res = read_async(server, session, operation, ttr, callback, context, timeout);
     unlockServer(server);
     return res;
 }
@@ -1003,12 +1022,15 @@ UA_Server_write_async(UA_Server *server, const UA_WriteValue *operation,
                       void *context, UA_UInt32 timeout) {
     lockServer(server);
     UA_AsyncOperation *op = NULL;
-    UA_StatusCode res = prepareDirectOperation(server, UA_ASYNCOPERATIONTYPE_WRITE_DIRECT,
-                                               context, timeout, &op);
+    UA_Session *session;
+    UA_StatusCode res = getServiceSession(server, &session);
+    if(res == UA_STATUSCODE_GOOD)
+        res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_WRITE_DIRECT,
+                                     context, timeout, &op);
     if(res == UA_STATUSCODE_GOOD) {
         op->handling.callback.method.write = callback;
         op->context.writeValue = *operation;
-        UA_Boolean done = Operation_Write(server, &server->adminSession,
+        UA_Boolean done = Operation_Write(server, session,
                                           &op->context.writeValue, &op->output.write);
         res = finishLocalOperation(server, op, done);
     }
@@ -1059,11 +1081,14 @@ UA_Server_call_async(UA_Server *server, const UA_CallMethodRequest *operation,
                      void *context, UA_UInt32 timeout) {
     lockServer(server);
     UA_AsyncOperation *op = NULL;
-    UA_StatusCode res = prepareDirectOperation(server, UA_ASYNCOPERATIONTYPE_CALL_DIRECT,
-                                               context, timeout, &op);
+    UA_Session *session;
+    UA_StatusCode res = getServiceSession(server, &session);
+    if(res == UA_STATUSCODE_GOOD)
+        res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_CALL_DIRECT,
+                                     context, timeout, &op);
     if(res == UA_STATUSCODE_GOOD) {
         op->handling.callback.method.call = callback;
-        UA_Boolean done = Operation_CallMethod(server, &server->adminSession,
+        UA_Boolean done = Operation_CallMethod(server, session,
                                                operation, &op->output.call);
         res = finishLocalOperation(server, op, done);
     }

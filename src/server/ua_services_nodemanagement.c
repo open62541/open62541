@@ -2057,7 +2057,10 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass, const UA_NodeId request
     /* Call the normal addnodes service */
     UA_AddNodesResult result;
     UA_AddNodesResult_init(&result);
-    Operation_addNode(server, &server->adminSession, nodeContext, &item, &result);
+    UA_Session *session;
+    result.statusCode = getServiceSession(server, &session);
+    if(result.statusCode == UA_STATUSCODE_GOOD)
+        Operation_addNode(server, session, nodeContext, &item, &result);
     if(outNewNodeId)
         *outNewNodeId = result.addedNodeId;
     else
@@ -2189,7 +2192,11 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
     item.typeDefinition.nodeId = typeDefinition;
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         (void*)(uintptr_t)attr, attributeType);
-    return Operation_addNode_begin(server, &server->adminSession, nodeContext, &item,
+    UA_Session *session;
+    UA_StatusCode res = getServiceSession(server, &session);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return Operation_addNode_begin(server, session, nodeContext, &item,
                                    &parentNodeId, &referenceTypeId, outNewNodeId);
 }
 
@@ -2213,7 +2220,10 @@ UA_StatusCode
 UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId) {
     lockServer(server);
     beginModelChange(server);
-    UA_StatusCode retval = addNode_finish(server, &server->adminSession, &nodeId);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addNode_finish(server, session, &nodeId);
     if(retval == UA_STATUSCODE_GOOD)
         recordModelChangeEvent(server, &nodeId,
                           UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
@@ -2605,8 +2615,10 @@ UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
     UA_DeleteNodesItem item;
     item.deleteTargetReferences = deleteReferences;
     item.nodeId = nodeId;
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    deleteNodeOperation(server, &server->adminSession, NULL, &item, &retval);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval == UA_STATUSCODE_GOOD)
+        deleteNodeOperation(server, session, NULL, &item, &retval);
     unlockServer(server);
     return retval;
 }
@@ -2895,9 +2907,11 @@ UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
     item.isForward = isForward;
     item.targetNodeId = targetId;
 
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     lockServer(server);
-    Operation_addReference(server, &server->adminSession, NULL, &item, &retval);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval == UA_STATUSCODE_GOOD)
+        Operation_addReference(server, session, NULL, &item, &retval);
     unlockServer(server);
     return retval;
 }
@@ -3027,8 +3041,10 @@ deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
     item.targetNodeId = targetNodeId;
     item.deleteBidirectional = deleteBidirectional;
 
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    Operation_deleteReference(server, &server->adminSession, NULL, &item, &retval);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval == UA_STATUSCODE_GOOD)
+        Operation_deleteReference(server, session, NULL, &item, &retval);
     return retval;
 }
 
@@ -3251,8 +3267,11 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
     beginModelChange(server);
 
     /* Create the node and add it to the nodestore */
-    UA_StatusCode retval = addNode_raw(server, &server->adminSession, nodeContext,
-                                       &item, outNewNodeId);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    retval = addNode_raw(server, session, nodeContext, &item, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -3262,19 +3281,19 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
         goto cleanup;
 
     /* Typecheck and add references to parent and type definition */
-    retval = addNode_addRefs(server, &server->adminSession, outNewNodeId, &parentNodeId,
+    retval = addNode_addRefs(server, session, outNewNodeId, &parentNodeId,
                              &referenceTypeId, &typeDefinition);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    retval = callEarlyConstructors(server, &server->adminSession, outNewNodeId);
+    retval = callEarlyConstructors(server, session, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD) {
         deleteNode(server, *outNewNodeId, true);
         goto cleanup;
     }
 
     /* Call the constructors */
-    retval = addNode_finish(server, &server->adminSession, outNewNodeId);
+    retval = addNode_finish(server, session, outNewNodeId);
     if(retval == UA_STATUSCODE_GOOD)
         recordModelChangeEvent(server, outNewNodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
@@ -3317,9 +3336,13 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
     bd.nodeClassMask = UA_NODECLASS_VARIABLE;
     bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
 
-    UA_BrowseResult br = browseAll(server, &server->adminSession, &bd);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+    UA_BrowseResult br = browseAll(server, session, &bd);
 
-    UA_StatusCode retval = br.statusCode;
+    retval = br.statusCode;
     if(retval != UA_STATUSCODE_GOOD) {
         deleteNode(server, nodeId, true);
         UA_BrowseResult_clear(&br);
@@ -3386,7 +3409,7 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
         goto error;
 
     /* Call finish to add the parent reference */
-    retval = addNode_finish(server, &server->adminSession, &nodeId);
+    retval = addNode_finish(server, session, &nodeId);
     if(retval != UA_STATUSCODE_GOOD)
         goto error;
     recordModelChangeEvent(server, &nodeId,
@@ -3453,9 +3476,12 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
         UA_NodeId_init(&newId);
         outNewNodeId = &newId;
     }
-    UA_StatusCode retval = Operation_addNode_begin(server, &server->adminSession,
-                                                   nodeContext, &item, &parentNodeId,
-                                                   &referenceTypeId, outNewNodeId);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+    retval = Operation_addNode_begin(server, session, nodeContext, &item,
+                                     &parentNodeId, &referenceTypeId, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 

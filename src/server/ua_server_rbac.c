@@ -2179,11 +2179,12 @@ UA_Server_updateRolePermissionConfig(UA_Server *server, UA_PermissionIndex index
 /* Effective Permission Queries     */
 /************************************/
 
-/* Compute effective permissions for a set of roles on a node.
+/* Compute effective permissions for a session on a node.
  * Falls back to namespace DefaultRolePermissions if none are set. */
-static UA_PermissionType
-computeEffectivePermissions(UA_Server *server, const UA_Node *node,
-                            size_t rolesSize, const UA_NodeId *roles) {
+UA_PermissionType
+computeEffectivePermissions(UA_Server *server, const UA_Node *node, const UA_Session *session) {
+    if(session == &server->nullSession)
+        return 0;
     UA_PermissionIndex permIdx = node->head.permissionIndex;
     const UA_RolePermission *entries = NULL;
     size_t entriesSize = 0;
@@ -2216,9 +2217,9 @@ computeEffectivePermissions(UA_Server *server, const UA_Node *node,
     /* Compute logical OR of permissions for all session roles */
     UA_PermissionType effectivePerms = 0;
 
-    for(size_t i = 0; i < rolesSize; i++) {
+    for(size_t i = 0; i < session->rolesSize; i++) {
         for(size_t j = 0; j < entriesSize; j++) {
-            if(UA_NodeId_equal(&roles[i], &entries[j].roleId)) {
+            if(UA_NodeId_equal(&session->roles[i], &entries[j].roleId)) {
                 effectivePerms |= entries[j].permissions;
                 break;
             }
@@ -2226,6 +2227,18 @@ computeEffectivePermissions(UA_Server *server, const UA_Node *node,
     }
 
     return effectivePerms;
+}
+
+/* Access-control callbacks normally query the caller already on the stack. */
+static const UA_Session *
+getSessionForPermissions(UA_Server *server, const UA_NodeId *id) {
+    if(!id || UA_NodeId_isNull(id))
+        return &server->nullSession;
+    const UA_Session *session = currentSession(server);
+    if(session->state == UA_SESSIONSTATE_ACTIVATED && UA_NodeId_equal(&session->sessionId, id))
+        return session;
+    session = getSessionById(server, id);
+    return session ? session : &server->nullSession;
 }
 
 UA_StatusCode
@@ -2243,20 +2256,8 @@ UA_Server_getEffectivePermissions(UA_Server *server, const UA_NodeId *sessionId,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     }
 
-    /* Get session roles */
-    size_t rolesSize = 0;
-    UA_NodeId *roles = NULL;
-
-    if(sessionId) {
-        UA_Session *session = getSessionById(server, sessionId);
-        if(session && session->rolesSize > 0) {
-            rolesSize = session->rolesSize;
-            roles = session->roles;
-        }
-    }
-
-    *effectivePermissions = computeEffectivePermissions(server, node, rolesSize, roles);
-
+    const UA_Session *session = getSessionForPermissions(server, sessionId);
+    *effectivePermissions = computeEffectivePermissions(server, node, session);
     UA_NODESTORE_RELEASE(server, node);
 
     unlockServer(server);
@@ -2273,6 +2274,11 @@ getEffectivePermissions(UA_Server *server,
     if(!server || !nodeId || !effectivePermissions)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_LOCK_ASSERT(&server->serviceMutex);
+    if(!session || session == &server->nullSession) {
+        *effectivePermissions = 0;
+        return UA_STATUSCODE_GOOD;
+    }
+
 
     const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
     if(!node) {
@@ -2280,14 +2286,7 @@ getEffectivePermissions(UA_Server *server,
         return UA_STATUSCODE_GOOD;
     }
 
-    size_t rolesSize = 0;
-    const UA_NodeId *roles = NULL;
-    if(session && session->rolesSize > 0) {
-        rolesSize = session->rolesSize;
-        roles = session->roles;
-    }
-
-    *effectivePermissions = computeEffectivePermissions(server, node, rolesSize, roles);
+    *effectivePermissions = computeEffectivePermissions(server, node, session);
     UA_NODESTORE_RELEASE(server, node);
     return UA_STATUSCODE_GOOD;
 }
@@ -2326,23 +2325,18 @@ UA_Server_getUserRolePermissions(UA_Server *server, const UA_NodeId *sessionId,
         return UA_STATUSCODE_GOOD;
     }
 
-    /* Get session roles */
-    size_t rolesSize = 0;
-    UA_NodeId *roles = NULL;
-
-    if(sessionId) {
-        UA_Session *session = getSessionById(server, sessionId);
-        if(session && session->rolesSize > 0) {
-            rolesSize = session->rolesSize;
-            roles = session->roles;
-        }
+    const UA_Session *session = getSessionForPermissions(server, sessionId);
+    if(session->rolesSize == 0) {
+        UA_NODESTORE_RELEASE(server, node);
+        unlockServer(server);
+        return UA_STATUSCODE_GOOD;
     }
 
     /* Count how many roles the session has that also have permissions on this node */
     size_t matchCount = 0;
-    for(size_t i = 0; i < rolesSize; i++) {
+    for(size_t i = 0; i < session->rolesSize; i++) {
         for(size_t j = 0; j < rp->rolePermissionsSize; j++) {
-            if(UA_NodeId_equal(&roles[i], &rp->rolePermissions[j].roleId)) {
+            if(UA_NodeId_equal(&session->roles[i], &rp->rolePermissions[j].roleId)) {
                 matchCount++;
                 break;
             }
@@ -2367,10 +2361,10 @@ UA_Server_getUserRolePermissions(UA_Server *server, const UA_NodeId *sessionId,
     /* Fill result array */
     size_t resultIdx = 0;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < rolesSize && resultIdx < matchCount; i++) {
+    for(size_t i = 0; i < session->rolesSize && resultIdx < matchCount; i++) {
         for(size_t j = 0; j < rp->rolePermissionsSize; j++) {
-            if(UA_NodeId_equal(&roles[i], &rp->rolePermissions[j].roleId)) {
-                res = UA_NodeId_copy(&roles[i], &result[resultIdx].roleId);
+            if(UA_NodeId_equal(&session->roles[i], &rp->rolePermissions[j].roleId)) {
+                res = UA_NodeId_copy(&session->roles[i], &result[resultIdx].roleId);
                 if(res != UA_STATUSCODE_GOOD) {
                     UA_Array_delete(result, resultIdx, &UA_TYPES[UA_TYPES_ROLEPERMISSIONTYPE]);
                     UA_NODESTORE_RELEASE(server, node);

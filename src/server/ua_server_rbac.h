@@ -90,6 +90,9 @@ UA_StatusCode
 initRoleSetRolePermissions(UA_Server *server);
 
 /* Effective permission queries (internal, used by attribute service and tests) */
+UA_PermissionType
+computeEffectivePermissions(UA_Server *server, const UA_Node *node, const UA_Session *session);
+
 UA_StatusCode
 UA_Server_getEffectivePermissions(UA_Server *server,
                                   const UA_NodeId *sessionId,

@@ -328,8 +328,12 @@ UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon) {
     /* Read the value possibly asynchronous */
     UA_StatusCode res = UA_STATUSCODE_BADTOOMANYOPERATIONS;
     if(UA_LIKELY(mon->outstandingAsyncReads <= UA_MONITOREDITEM_ASYNC_MAX)) {
-        res = read_async(server, session, &mon->itemToMonitor, mon->timestampsToReturn,
-                         processMonitoredItemAsyncRead, mon, 0);
+        res = pushSession(server, session);
+        if(res == UA_STATUSCODE_GOOD) {
+            res = read_async(server, session, &mon->itemToMonitor, mon->timestampsToReturn,
+                             processMonitoredItemAsyncRead, mon, 0);
+            popSession(server);
+        }
         if(res == UA_STATUSCODE_GOOD)
             return;
     }

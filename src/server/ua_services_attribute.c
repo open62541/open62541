@@ -1029,8 +1029,8 @@ readWithSession(UA_Server *server, UA_Session *session,
     return dv;
 }
 
-UA_StatusCode
-readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
+static UA_StatusCode
+readAttribute(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                   const UA_AttributeId attributeId, void *v) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
@@ -1039,7 +1039,7 @@ readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
     UA_ReadValueId_init(&item);
     item.nodeId = *nodeId;
     item.attributeId = attributeId;
-    UA_DataValue dv = readWithSession(server, &server->adminSession,
+    UA_DataValue dv = readWithSession(server, session,
                                       &item, UA_TIMESTAMPSTORETURN_NEITHER);
 
     /* Check the return value */
@@ -1068,12 +1068,25 @@ readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
     return retval;
 }
 
+UA_StatusCode
+readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
+                  const UA_AttributeId attributeId, void *v) {
+    return readAttribute(server, &server->adminSession, nodeId, attributeId, v);
+}
+
 /* Exposes the Read service to local users */
 UA_DataValue
 UA_Server_read(UA_Server *server, const UA_ReadValueId *item,
                UA_TimestampsToReturn timestamps) {
     lockServer(server);
-    UA_DataValue dv = readWithSession(server, &server->adminSession, item, timestamps);
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_Session *session;
+    dv.status = getServiceSession(server, &session);
+    if(dv.status == UA_STATUSCODE_GOOD)
+        dv = readWithSession(server, session, item, timestamps);
+    else
+        dv.hasStatus = true;
     unlockServer(server);
     return dv;
 }
@@ -1084,7 +1097,10 @@ static UA_StatusCode
 __Server_read(UA_Server *server, const UA_NodeId *nodeId,
                  const UA_AttributeId attributeId, void *v) {
    lockServer(server);
-   UA_StatusCode retval = readWithReadValue(server, nodeId, attributeId, v);
+   UA_Session *session;
+   UA_StatusCode retval = getServiceSession(server, &session);
+   if(retval == UA_STATUSCODE_GOOD)
+       retval = readAttribute(server, session, nodeId, attributeId, v);
    unlockServer(server);
    return retval;
 }
@@ -1207,10 +1223,10 @@ UA_Server_readAccessRestrictions(UA_Server *server, const UA_NodeId nodeId,
     return __Server_read(server, &nodeId, UA_ATTRIBUTEID_ACCESSRESTRICTIONS, out);
 }
 
-UA_StatusCode
-readObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                   const UA_QualifiedName propertyName,
-                   UA_Variant *value) {
+static UA_StatusCode
+accessObjectProperty(UA_Server *server, UA_Session *session, const UA_NodeId objectId,
+                     const UA_QualifiedName propertyName, UA_Variant *readValue,
+                     const UA_Variant *writeValue) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Create a BrowsePath to get the target NodeId */
@@ -1228,7 +1244,7 @@ readObjectProperty(UA_Server *server, const UA_NodeId objectId,
     bp.relativePath.elements = &rpe;
 
     UA_StatusCode retval;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
+    UA_BrowsePathResult bpr = translateBrowsePathWithSession(server, session, &bp);
     if(bpr.statusCode != UA_STATUSCODE_GOOD || bpr.targetsSize < 1) {
         retval = bpr.statusCode;
         UA_BrowsePathResult_clear(&bpr);
@@ -1236,20 +1252,32 @@ readObjectProperty(UA_Server *server, const UA_NodeId objectId,
     }
 
     /* Use the first result from the BrowsePath */
-    retval = readWithReadValue(server, &bpr.targets[0].targetId.nodeId,
-                               UA_ATTRIBUTEID_VALUE, value);
+    const UA_NodeId *id = &bpr.targets[0].targetId.nodeId;
+    if(writeValue)
+        retval = writeAttribute(server, session, id, UA_ATTRIBUTEID_VALUE,
+                                writeValue, &UA_TYPES[UA_TYPES_VARIANT]);
+    else
+        retval = readAttribute(server, session, id, UA_ATTRIBUTEID_VALUE, readValue);
 
     UA_BrowsePathResult_clear(&bpr);
     return retval;
 }
 
+UA_StatusCode
+readObjectProperty(UA_Server *server, const UA_NodeId objectId,
+                   const UA_QualifiedName propertyName, UA_Variant *value) {
+    return accessObjectProperty(server, &server->adminSession, objectId, propertyName, value, NULL);
+}
 
 UA_StatusCode
 UA_Server_readObjectProperty(UA_Server *server, const UA_NodeId objectId,
                              const UA_QualifiedName propertyName,
                              UA_Variant *value) {
     lockServer(server);
-    UA_StatusCode retval = readObjectProperty(server, objectId, propertyName, value);
+    UA_Session *session;
+    UA_StatusCode retval = getServiceSession(server, &session);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = accessObjectProperty(server, session, objectId, propertyName, value, NULL);
     unlockServer(server);
     return retval;
 }
@@ -2491,7 +2519,10 @@ Operation_Write(UA_Server *server, UA_Session *session,
 UA_StatusCode
 UA_Server_write(UA_Server *server, const UA_WriteValue *value) {
     lockServer(server);
-    UA_StatusCode res = writeNoAsync(server, &server->adminSession, value);
+    UA_Session *session;
+    UA_StatusCode res = getServiceSession(server, &session);
+    if(res == UA_STATUSCODE_GOOD)
+        res = writeNoAsync(server, session, value);
     unlockServer(server);
     return res;
 }
@@ -2502,8 +2533,10 @@ __Server_write(UA_Server *server, const UA_NodeId *nodeId,
                const UA_AttributeId attributeId,
                const UA_DataType *attr_type, const void *attr) {
     lockServer(server);
-    UA_StatusCode res = writeAttribute(server, &server->adminSession,
-                                       nodeId, attributeId, attr, attr_type);
+    UA_Session *session;
+    UA_StatusCode res = getServiceSession(server, &session);
+    if(res == UA_STATUSCODE_GOOD)
+        res = writeAttribute(server, session, nodeId, attributeId, attr, attr_type);
     unlockServer(server);
     return res;
 }
@@ -2902,7 +2935,10 @@ UA_Server_writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
                               const UA_QualifiedName propertyName,
                               const UA_Variant value) {
     lockServer(server);
-    UA_StatusCode retVal = writeObjectProperty(server, objectId, propertyName, value);
+    UA_Session *session;
+    UA_StatusCode retVal = getServiceSession(server, &session);
+    if(retVal == UA_STATUSCODE_GOOD)
+        retVal = accessObjectProperty(server, session, objectId, propertyName, NULL, &value);
     unlockServer(server);
     return retVal;
 }
@@ -2911,32 +2947,7 @@ UA_StatusCode
 writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
                     const UA_QualifiedName propertyName,
                     const UA_Variant value) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_RelativePathElement rpe;
-    UA_RelativePathElement_init(&rpe);
-    rpe.referenceTypeId = UA_NS0ID(HASPROPERTY);
-    rpe.isInverse = false;
-    rpe.includeSubtypes = false;
-    rpe.targetName = propertyName;
-
-    UA_BrowsePath bp;
-    UA_BrowsePath_init(&bp);
-    bp.startingNode = objectId;
-    bp.relativePath.elementsSize = 1;
-    bp.relativePath.elements = &rpe;
-
-    UA_StatusCode retval;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    if(bpr.statusCode != UA_STATUSCODE_GOOD || bpr.targetsSize < 1) {
-        retval = bpr.statusCode;
-        UA_BrowsePathResult_clear(&bpr);
-        return retval;
-    }
-
-    retval = writeValueAttribute(server, bpr.targets[0].targetId.nodeId, &value);
-
-    UA_BrowsePathResult_clear(&bpr);
-    return retval;
+    return accessObjectProperty(server, &server->adminSession, objectId, propertyName, NULL, &value);
 }
 
 UA_StatusCode
@@ -2953,11 +2964,10 @@ UA_StatusCode UA_EXPORT
 UA_Server_writeObjectProperty_scalar(UA_Server *server, const UA_NodeId objectId,
                                      const UA_QualifiedName propertyName,
                                      const void *value, const UA_DataType *type) {
-    lockServer(server);
-    UA_StatusCode retval = 
-        writeObjectProperty_scalar(server, objectId, propertyName, value, type);
-    unlockServer(server);
-    return retval;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_Variant_setScalar(&v, (void*)(uintptr_t)value, type);
+    return UA_Server_writeObjectProperty(server, objectId, propertyName, v);
 }
 
 static UA_LocalizedText

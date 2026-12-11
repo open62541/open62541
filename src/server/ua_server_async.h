@@ -66,6 +66,7 @@ typedef struct UA_AsyncOperation {
         /* The operation was called directly */
         struct {
             UA_DelayedCallback dc;
+            UA_NodeId sessionId; /* Resolve when the delayed result is delivered */
             UA_StatusCode cancellationStatus; /* Local result while the application owns output */
             UA_DateTime timeout;
             void *context;

@@ -469,7 +469,10 @@ UA_Server_call(UA_Server *server, const UA_CallMethodRequest *request) {
     UA_CallMethodResult result;
     UA_CallMethodResult_init(&result);
     lockServer(server);
-    callNoAsync(server, &server->adminSession, request, &result);
+    UA_Session *session;
+    result.statusCode = getServiceSession(server, &session);
+    if(result.statusCode == UA_STATUSCODE_GOOD)
+        callNoAsync(server, session, request, &result);
     unlockServer(server);
     return result;
 }

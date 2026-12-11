@@ -104,6 +104,7 @@ typedef struct RegisteredServerRecord {
 
 typedef struct session_list_entry {
     UA_DelayedCallback cleanupCallback;
+    UA_Boolean cleanupAfterPop;
     LIST_ENTRY(session_list_entry) pointers;
     UA_Session session;
 } session_list_entry;
@@ -171,6 +172,16 @@ struct UA_Server {
     /* Session for local access to the services for upkeep and the C API. Comes
      * equipped with all possible access rights (Session Id: 1). */
     UA_Session adminSession;
+    UA_Session nullSession; /* Unregistered, never activated, with a null NodeId */
+
+#define UA_SESSIONSTACK_MAX 16
+    /* Slot zero holds admin. Depth counts only pushed frames. */
+    UA_Session *sessionStack[UA_SESSIONSTACK_MAX + 1];
+    UA_Byte sessionStackDepth;
+    /* First depth public pop can remove. Zero is the unscoped base.
+     * Each push saves the enclosing limit for restoration on pop. */
+    UA_Byte sessionPopLimit;
+    UA_Byte savedPopLimits[UA_SESSIONSTACK_MAX];
 
     /* Non-NULL during the processing of a request */
     const UA_RequestHeader *currentRequest;
@@ -440,6 +451,12 @@ findSessionByToken(UA_Server *server, const UA_NodeId *token);
 UA_Session *
 getSessionById(UA_Server *server, const UA_NodeId *sessionId);
 
+/* Session management in the public C API accepts NULL for the admin session. */
+static UA_INLINE UA_Session *
+getSessionByIdOrAdmin(UA_Server *server, const UA_NodeId *sessionId) {
+    return sessionId ? getSessionById(server, sessionId) : &server->adminSession;
+}
+
 /*****************/
 /* Node Handling */
 /*****************/
@@ -700,6 +717,19 @@ allocProcessServiceOperations(UA_Server *server, UA_Session *session,
 void lockServer(UA_Server *server);
 void unlockServer(UA_Server *server);
 
+/* All stack operations require the server lock. Pushing NULL masks the caller with nullSession. */
+static UA_INLINE UA_Session *
+currentSession(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    return server->sessionStack[server->sessionStackDepth];
+}
+
+UA_StatusCode pushSession(UA_Server *server, UA_Session *session);
+void popSession(UA_Server *server);
+
+/* Resolve the caller of a local service operation. */
+UA_StatusCode getServiceSession(UA_Server *server, UA_Session **session);
+
 /******************************************/
 /* Internal function calls, without locks */
 /******************************************/
@@ -833,6 +863,9 @@ UA_StatusCode
 readObjectProperty(UA_Server *server, const UA_NodeId objectId,
                    const UA_QualifiedName propertyName,
                    UA_Variant *value);
+
+UA_BrowsePathResult
+translateBrowsePathWithSession(UA_Server *server, UA_Session *session, const UA_BrowsePath *browsePath);
 
 UA_BrowsePathResult
 translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath);

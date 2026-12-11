@@ -321,7 +321,9 @@ checkDispatchGuard(UA_Server *server) {
     ck_assert_uint_gt(server->asyncManager.activeDispatch, 0);
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_BADINVALIDSTATE);
-    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINTERNALERROR);
+    UA_StatusCode expected = server->sessionStackDepth ?
+        UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADINTERNALERROR;
+    ck_assert_uint_eq(UA_Server_delete(server), expected);
 }
 
 static UA_StatusCode
@@ -1236,7 +1238,7 @@ earlyCancellation(UA_Server *server, const void *operation) {
     UA_AsyncResponse *ar = TAILQ_FIRST(&server->asyncManager.responses);
     ck_assert_ptr_ne(ar, NULL);
     ck_assert_uint_eq(ar->response.readResponse.resultsSize, 0);
-    ck_assert_ptr_null(ar->session);
+    ck_assert_ptr_eq(ar->session, earlySecondAsync ? NULL : &server->adminSession);
     ck_assert(ar->dc.callback != NULL);
 }
 
@@ -1352,7 +1354,7 @@ START_TEST(completion_before_response_registration) {
             ck_assert(ar->dc.callback != NULL);
             ck_assert_ptr_eq(ar->response.readResponse.results, NULL);
             ck_assert_uint_eq(ar->response.readResponse.resultsSize, 0);
-            ck_assert_ptr_null(ar->session);
+            ck_assert_ptr_eq(ar->session, &server->adminSession);
         }
     }
     ck_assert_uint_eq(server->asyncManager.activeDispatch, 0);
