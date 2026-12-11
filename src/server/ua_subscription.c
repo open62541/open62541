@@ -341,9 +341,7 @@ UA_Subscription_delete(UA_Server *server, UA_Subscription *sub, UA_Boolean notif
 
     /* Remove the diagnostics object for the subscription */
 #ifdef UA_ENABLE_DIAGNOSTICS
-    if(!UA_NodeId_isNull(&sub->ns0Id))
-        deleteNode(server, sub->ns0Id, true);
-    UA_NodeId_clear(&sub->ns0Id);
+    removeSubscriptionObject(server, &sub->diagnostics);
 #endif
 
     /* Detach from the session if necessary */
