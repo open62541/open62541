@@ -119,6 +119,7 @@ struct FileTransferDriver {
     UA_FileTransferBackend backend;
     FTConfig config;
     FTEntry *root;
+    UA_AddNodesItem *pendingRoot; /* Creation attributes until the first start */
     UA_UInt64 refreshCallbackId;
     UA_UInt64 sweepCallbackId;   /* Closes idle handles */
     UA_StatusCode refreshResult; /* Of the last periodic refresh */

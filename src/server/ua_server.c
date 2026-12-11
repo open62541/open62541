@@ -188,16 +188,21 @@ static UA_StatusCode
 addDriver(UA_Server *server, UA_Driver *drv) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Did the allocation of the driver fail? */
-    if(!drv)
+    if(!drv) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                     "Cannot register a NULL driver");
         return UA_STATUSCODE_BADINTERNALERROR;
+    }
 
     /* Generic drivers may have multiple instances; other types are singletons.
      * Never link an instance twice, which would create a cycle in the list. */
     for(UA_Driver *registered = server->drivers; registered;
         registered = registered->next) {
-        if(registered == drv)
+        if(registered == drv) {
+            UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                         "Cannot add the driver \"%S\". It is already registered", drv->name);
             return UA_STATUSCODE_BADALREADYEXISTS;
+        }
         if(drv->driverType == UA_DRIVERTYPE_GENERIC ||
            registered->driverType != drv->driverType)
             continue;
@@ -229,6 +234,9 @@ addDriver(UA_Server *server, UA_Driver *drv) {
         UA_StatusCode res;
         UA_SESSION_CALLBACK(server, res = drv->start(drv));
         if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
+                         "Cannot add the driver \"%S\". Its start callback returned %s (0x%08x)",
+                         drv->name, UA_StatusCode_name(res), (unsigned)res);
             /* Leave ownership with the caller. The start callback may have
              * registered other drivers, so find this entry again. Keep the
              * server backpointer available for cleanup after a partial start. */
@@ -616,6 +624,9 @@ UA_Server_init(UA_Server *server) {
         server->pubSubDriver = UA_PubSubManager_new(server);
         res = addDriver(server, server->pubSubDriver);
         UA_CHECK_STATUS(res, goto cleanup);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+        initPubSubNS0(server);
+#endif
     }
 #endif
 
