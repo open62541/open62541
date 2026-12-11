@@ -937,6 +937,7 @@ set(exported_headers ${PROJECT_BINARY_DIR}/src_generated/open62541/config.h
 # Main Library
 
 set(lib_headers ${PROJECT_SOURCE_DIR}/deps/open62541_queue.h
+                ${PROJECT_SOURCE_DIR}/drivers/driver_util.h
                 ${PROJECT_SOURCE_DIR}/deps/pcg_basic.h
                 ${PROJECT_SOURCE_DIR}/deps/libc_time.h
                 ${PROJECT_SOURCE_DIR}/deps/base64.h
@@ -995,6 +996,7 @@ set(lib_sources ${PROJECT_SOURCE_DIR}/src/ua_types.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_subscription.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_subscription_datachange.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_subscription_event.c
+                ${PROJECT_SOURCE_DIR}/drivers/driver_util.c
                 ${PROJECT_SOURCE_DIR}/drivers/alarms_conditions.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_services.c
                 ${PROJECT_SOURCE_DIR}/src/server/ua_services_view.c
