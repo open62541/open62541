@@ -126,8 +126,7 @@ isOptionalInput(UA_Server *server, const UA_NodeHead *method,
 
 /* inputArgumentResults has the length request->inputArgumentsSize */
 static UA_StatusCode
-checkAdjustArguments(UA_Server *server, UA_Session *session,
-                     const UA_NodeHead *method,
+checkAdjustArguments(UA_Server *server, const UA_NodeHead *method,
                      const UA_VariableNode *argRequirements, size_t argsSize,
                      UA_Variant *args, UA_StatusCode *inputArgumentResults) {
     /* Verify that we have a Variant containing UA_Argument (scalar or array) in
@@ -164,7 +163,7 @@ checkAdjustArguments(UA_Server *server, UA_Session *session,
 
         /* compatibleValue accepts empty arrays for any ValueRank. Method
          * callbacks rely on scalar arguments pointing to a value. */
-        if(!compatibleValue(server, session, &argReqs[i].dataType, argReqs[i].valueRank,
+        if(!compatibleValue(server, &argReqs[i].dataType, argReqs[i].valueRank,
                             argReqs[i].arrayDimensionsSize, argReqs[i].arrayDimensions,
                             &args[i], NULL, &reason) ||
            (argReqs[i].valueRank == UA_VALUERANK_SCALAR &&
@@ -177,7 +176,7 @@ checkAdjustArguments(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-checkMethodInTypeHierarchy(UA_Server *server, UA_Session *session,
+checkMethodInTypeHierarchy(UA_Server *server,
                            const UA_NodeId *contextId, const UA_NodeId *methodId,
                            const UA_QualifiedName *methodBrowseName) {
     /* Get the type hierarchy "upwards" from the context */
@@ -192,7 +191,7 @@ checkMethodInTypeHierarchy(UA_Server *server, UA_Session *session,
     /* Check if the method is in the type hierarchy */
     for(size_t i = 0; i < typeHierarchySize; i++) {
         UA_NodeId contained;
-        res = findChildByBrowsename(server, session, typeHierarchy[i],
+        res = findChildByBrowsename(server, typeHierarchy[i],
                                     UA_NODECLASS_METHOD,
                                     UA_REFERENCETYPEINDEX_HASCOMPONENT,
                                     UA_NS0ID(HASCOMPONENT),
@@ -214,7 +213,7 @@ checkMethodInTypeHierarchy(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
+callWithResolvedMethodAndObject(UA_Server *server,
                                 const UA_CallMethodRequest *request,
                                 UA_CallMethodResult *result,
                                 const UA_MethodNode *resolvedMethod,
@@ -228,6 +227,7 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
     if(!executable)
         return UA_STATUSCODE_BADNOTEXECUTABLE;
 
+    UA_Session *session = currentSession(server);
     if(session != &server->adminSession) {
         executable = server->config.accessControl.
             getUserExecutableOnObject(server, &server->config.accessControl,
@@ -266,8 +266,7 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
         getArgumentsVariableNode(server, &resolvedMethod->head,
                                  UA_STRING("InputArguments"));
     if(inputArguments) {
-        res = checkAdjustArguments(server, session,
-                                   &resolvedMethod->head, inputArguments,
+        res = checkAdjustArguments(server, &resolvedMethod->head, inputArguments,
                                    request->inputArgumentsSize,
                                    mutableInputArgs, result->inputArgumentResults);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)inputArguments);
@@ -336,7 +335,7 @@ callWithResolvedMethodAndObject(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-callWithMethodAndObject(UA_Server *server, UA_Session *session,
+callWithMethodAndObject(UA_Server *server,
                         const UA_CallMethodRequest *request,
                         UA_CallMethodResult *result,
                         const UA_Node *callMethod,
@@ -363,7 +362,7 @@ callWithMethodAndObject(UA_Server *server, UA_Session *session,
      * the calling object */
     UA_NodeId resolvedMethodId;
     UA_StatusCode res =
-        findChildByBrowsename(server, session, callObject->head.nodeId,
+        findChildByBrowsename(server, callObject->head.nodeId,
                               UA_NODECLASS_METHOD, UA_REFERENCETYPEINDEX_HASCOMPONENT,
                               UA_NS0ID(HASCOMPONENT), &callMethod->head.browseName,
                               &resolvedMethodId);
@@ -377,8 +376,7 @@ callWithMethodAndObject(UA_Server *server, UA_Session *session,
         /* Check whether the original MethodId comes from an ObjectType that is
          * upwards in the type hierarchy. Downwards in the type hierarchy (or
          * even completely unrelated) is not allowed. */
-        res = checkMethodInTypeHierarchy(server, session,
-                                         &callObject->head.nodeId,
+        res = checkMethodInTypeHierarchy(server, &callObject->head.nodeId,
                                          &callMethod->head.nodeId,
                                          &callMethod->head.browseName);
         if(res != UA_STATUSCODE_GOOD) {
@@ -405,7 +403,7 @@ callWithMethodAndObject(UA_Server *server, UA_Session *session,
     }
 
     /* Run the main call logic */
-    res = callWithResolvedMethodAndObject(server, session, request, result,
+    res = callWithResolvedMethodAndObject(server, request, result,
                                           resolvedMethod, callObject);
 
  errout:
@@ -417,10 +415,14 @@ callWithMethodAndObject(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Operation_CallMethod(UA_Server *server, UA_Session *session,
-                     const UA_CallMethodRequest *request,
+Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
                      UA_CallMethodResult *result) {
     UA_LOCK_ASSERT(&server->serviceMutex);
+
+    if(currentSession(server) == &server->nullSession) {
+        result->statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return true;
+    }
 
     /* A directly referenced method is executed using this node. */
     const UA_Node *method =
@@ -453,8 +455,7 @@ Operation_CallMethod(UA_Server *server, UA_Session *session,
     /* Continue with method and object (which can be an ObjectType) as
      * context */
     result->statusCode =
-        callWithMethodAndObject(server, session, request,
-                                result, method, object);
+        callWithMethodAndObject(server, request, result, method, object);
     clearCallOutputIfBad(result);
 
     /* Release the method and object node */
@@ -469,9 +470,7 @@ UA_Server_call(UA_Server *server, const UA_CallMethodRequest *request) {
     UA_CallMethodResult result;
     UA_CallMethodResult_init(&result);
     lockServer(server);
-    UA_Session *session = getServiceSession(server, &result.statusCode);
-    if(result.statusCode == UA_STATUSCODE_GOOD)
-        callNoAsync(server, session, request, &result);
+    callNoAsync(server, request, &result);
     unlockServer(server);
     return result;
 }

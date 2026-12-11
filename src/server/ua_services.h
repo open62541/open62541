@@ -163,17 +163,21 @@ Service_Read(UA_Server *server,
              const void *request /* UA_ReadRequest */, void *response /* UA_ReadResponse */);
 
 UA_Boolean
-Operation_Read(UA_Server *server, UA_Session *session,
-               UA_TimestampsToReturn ttr,
-               const UA_ReadValueId *rvi, UA_DataValue *dv, UA_Boolean *nonNullable);
-
-UA_Boolean
 Service_Write(UA_Server *server,
               const void *request /* UA_WriteRequest */, void *response /* UA_WriteResponse */);
 
+/* A service write uses the current session's permissions. AddNodes may
+ * initialize an unfinished node. The server may maintain its own properties.
+ * All three run callbacks in the current session. */
+typedef enum {
+    UA_WRITE_SERVICE,
+    UA_WRITE_ADDNODE,
+    UA_WRITE_SERVER_PROPERTY
+} UA_WriteOrigin;
+
 UA_Boolean
-Operation_Write(UA_Server *server, UA_Session *session,
-                const UA_WriteValue *wv, UA_StatusCode *result);
+Operation_Write(UA_Server *server, const UA_WriteValue *wv, UA_StatusCode *result,
+                UA_WriteOrigin origin);
 
 #ifdef UA_ENABLE_HISTORIZING
 UA_Boolean
@@ -193,8 +197,7 @@ Service_Call(UA_Server *server,
              const void *request /* UA_CallRequest */, void *response /* UA_CallResponse */);
 
 UA_Boolean
-Operation_CallMethod(UA_Server *server, UA_Session *session,
-                     const UA_CallMethodRequest *request,
+Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
                      UA_CallMethodResult *result);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS

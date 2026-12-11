@@ -46,35 +46,32 @@ updateSecurityGroupProperties(UA_Server *server, UA_NodeId *securityGroupNodeId,
     UA_Variant_init(&value);
     UA_Variant_setScalar(&value, &config->securityGroupName, &UA_TYPES[UA_TYPES_STRING]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "SecurityGroupId"), value);
+                                  UA_QUALIFIEDNAME(0, "SecurityGroupId"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     /* Publish the security policy, key lifetime and retained key counts. */
     UA_Variant_setScalar(&value, &config->securityPolicyUri, &UA_TYPES[UA_TYPES_STRING]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "SecurityPolicyUri"), value);
+                                  UA_QUALIFIEDNAME(0, "SecurityPolicyUri"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_Variant_setScalar(&value, &config->keyLifeTime, &UA_TYPES[UA_TYPES_DURATION]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "KeyLifetime"), value);
+                                  UA_QUALIFIEDNAME(0, "KeyLifetime"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_Variant_setScalar(&value, &config->maxFutureKeyCount, &UA_TYPES[UA_TYPES_UINT32]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "MaxFutureKeyCount"), value);
+                                  UA_QUALIFIEDNAME(0, "MaxFutureKeyCount"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_Variant_setScalar(&value, &config->maxPastKeyCount, &UA_TYPES[UA_TYPES_UINT32]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "MaxPastKeyCount"), value);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
+                                  UA_QUALIFIEDNAME(0, "MaxPastKeyCount"), &value, UA_WRITE_SERVER_PROPERTY);
     return retval;
 }
 
@@ -113,8 +110,7 @@ addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGrou
 
     /* Populate the group properties and remove the node if initialization
      * fails. */
-    retval = updateSecurityGroupProperties(server,
-                                           &securityGroup->securityGroupNodeId,
+    retval = updateSecurityGroupProperties(server, &securityGroup->securityGroupNodeId,
                                            securityGroupConfig);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,

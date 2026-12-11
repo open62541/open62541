@@ -2541,8 +2541,10 @@ callMethod(UA_Session *session, const UA_NodeId objectId, UA_UInt32 methodId,
     UA_CallMethodResult result;
     UA_CallMethodResult_init(&result);
     lockServer(server_ac);
-    Operation_CallMethod(server_ac, session ? session : &server_ac->adminSession,
-                         &request, &result);
+    ck_assert_uint_eq(pushSession(server_ac, session ? session : &server_ac->adminSession),
+                      UA_STATUSCODE_GOOD);
+    Operation_CallMethod(server_ac, &request, &result);
+    popSession(server_ac);
     unlockServer(server_ac);
     UA_StatusCode retval = result.statusCode;
     UA_CallMethodResult_clear(&result);

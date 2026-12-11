@@ -305,7 +305,7 @@ release:
 }
 
 void
-UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon) {
+UA_MonitoredItem_sampleWithNode(UA_Server *server, UA_MonitoredItem *mon, const UA_Node *node) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_assert(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_EVENTNOTIFIER);
 
@@ -317,33 +317,33 @@ UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon) {
     UA_LOG_DEBUG_SUBSCRIPTION(server->config.logging, sub, "MonitoredItem %" PRIi32
                               " | Sample callback called", mon->monitoredItemId);
 
-    /* Sample the current value.
-     * sub->session can be NULL when the subscription is detached. Then
-     * readWithSession returns the error-code BADUSERACCESSDENIED. */
-    UA_Session *session = (sub) ? sub->session : &server->adminSession;
+    /* A detached subscription has a NULL session. Local items use admin. */
+    UA_StatusCode res = pushSession(server, sub ? sub->session : &server->adminSession);
+    if(res != UA_STATUSCODE_GOOD)
+        return;
 
-    /* Retain the item and its read description before application code runs. */
-    mon->outstandingAsyncReads++;
-
-    /* Read the value possibly asynchronous */
-    UA_StatusCode res = UA_STATUSCODE_BADTOOMANYOPERATIONS;
-    if(UA_LIKELY(mon->outstandingAsyncReads <= UA_MONITOREDITEM_ASYNC_MAX)) {
-        res = pushSession(server, session);
-        if(res == UA_STATUSCODE_GOOD) {
-            res = read_async(server, session, &mon->itemToMonitor, mon->timestampsToReturn,
-                             processMonitoredItemAsyncRead, mon, 0);
-            popSession(server);
-        }
-        if(res == UA_STATUSCODE_GOOD)
-            return;
-    }
-    /* Rejected reads do not invoke the result callback. */
     UA_DataValue dv;
     UA_DataValue_init(&dv);
-    dv.hasStatus = true;
-    dv.status = res;
-    UA_MonitoredItem_processSampledValue(server, mon, &dv);
-    UA_MonitoredItem_release(server, mon);
+    if(node) {
+        /* The writer already retained the item and borrowed the node. */
+        readNoAsyncWithNode(server, node, mon->timestampsToReturn, &mon->itemToMonitor, &dv);
+        UA_MonitoredItem_processSampledValue(server, mon, &dv);
+    } else {
+        /* The result callback releases this reference, including for a
+         * synchronous completion. Rejected reads have no result callback. */
+        mon->outstandingAsyncReads++;
+        res = UA_STATUSCODE_BADTOOMANYOPERATIONS;
+        if(mon->outstandingAsyncReads <= UA_MONITOREDITEM_ASYNC_MAX)
+            res = read_async(server, &mon->itemToMonitor, mon->timestampsToReturn,
+                             processMonitoredItemAsyncRead, mon, 0);
+        if(res != UA_STATUSCODE_GOOD) {
+            dv.hasStatus = true;
+            dv.status = res;
+            UA_MonitoredItem_processSampledValue(server, mon, &dv);
+            UA_MonitoredItem_release(server, mon);
+        }
+    }
+    popSession(server);
 }
 
 #endif /* UA_ENABLE_SUBSCRIPTIONS */

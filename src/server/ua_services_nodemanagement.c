@@ -398,11 +398,24 @@ setDefaultValue(UA_Server *server, const UA_VariableNode *node) {
     }
 
     /* Write the value */
-    res = writeAttribute(server, &server->adminSession, &node->head.nodeId,
-                         UA_ATTRIBUTEID_VALUE, &val, &UA_TYPES[UA_TYPES_VARIANT]);
+    res = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                         &val, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
 
     /* Clean up */
     UA_Variant_clear(&val);
+    return res;
+}
+
+static UA_StatusCode
+readValueAttributeWithSession(UA_Server *server, UA_Session *session,
+                              const UA_VariableNode *node, UA_DataValue *value) {
+    if(currentSession(server) == session)
+        return readValueAttribute(server, node, value);
+    UA_StatusCode res = pushSession(server, session);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = readValueAttribute(server, node, value);
+        popSession(server);
+    }
     return res;
 }
 
@@ -422,7 +435,7 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
     }
 
     /* Check valueRank against array dimensions */
-    if(!compatibleValueRankArrayDimensions(server, session, node->valueRank,
+    if(!compatibleValueRankArrayDimensions(server, node->valueRank,
                                            node->arrayDimensionsSize)) {
         logAddNode(server->config.logging, session, &node->head.nodeId,
                    "The value rank of is incompatible with its array dimensions");
@@ -461,14 +474,14 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
      * regular read. */
     UA_DataValue value;
     UA_DataValue_init(&value);
-    UA_StatusCode retval = readValueAttribute(server, session, node, &value);
+    UA_StatusCode retval = readValueAttributeWithSession(server, session, node, &value);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     /* We have a value. Write it back to perform checks and adjustments. */
     const char *reason;
     if(node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL && value.hasValue) {
-        if(!compatibleValue(server, session, &node->dataType, node->valueRank,
+        if(!compatibleValue(server, &node->dataType, node->valueRank,
                             node->arrayDimensionsSize, node->arrayDimensions,
                             &value.value, NULL, &reason)) {
             /* This completes the AddNodes operation after its access check.
@@ -476,10 +489,8 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
              * Int32 to an enum and then performs the final type check. Do not
              * apply the new node's own write permissions while it is still
              * being initialized. */
-            retval = writeAttribute(server, &server->adminSession,
-                                    &node->head.nodeId,
-                                    UA_ATTRIBUTEID_VALUE, &value.value,
-                                    &UA_TYPES[UA_TYPES_VARIANT]);
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &value.value, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
         }
         UA_DataValue_clear(&value);
         return retval;
@@ -515,7 +526,7 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
 
     /* Type-check the value */
     UA_Boolean compatible =
-        compatibleValue(server, session, &node->dataType,
+        compatibleValue(server, &node->dataType,
             node->valueRank, node->arrayDimensionsSize,
             node->arrayDimensions, &value.value, NULL, &reason);
     if(!compatible) {
@@ -558,7 +569,7 @@ compatibleVariableTypeValue(UA_Server *server, UA_Session *session,
     }
 
     const char *reason;
-    return compatibleValue(server, session, dataType, node->valueRank,
+    return compatibleValue(server, dataType, node->valueRank,
                            arrayDimensionsSize, arrayDimensions, value,
                            NULL, &reason);
 }
@@ -586,7 +597,7 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
      * triggers a typecheck. */
     UA_DataValue origDv;
     UA_DataValue_init(&origDv);
-    UA_StatusCode retval = readValueAttribute(server, session, node, &origDv);
+    UA_StatusCode retval = readValueAttributeWithSession(server, session, node, &origDv);
 
     /* A callback value source may complete the read asynchronously. AddNodes
      * cannot wait for the result. The application still completes the read
@@ -608,9 +619,8 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         if(node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL &&
            UA_NodeId_isNull(&node->dataType) &&
            adjustInitialEnumValue(server, &origDv.value, &vt->dataType))
-            retval = writeAttribute(server, &server->adminSession, &node->head.nodeId,
-                                    UA_ATTRIBUTEID_VALUE, &origDv,
-                                    &UA_TYPES[UA_TYPES_DATAVALUE]);
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &origDv, &UA_TYPES[UA_TYPES_DATAVALUE], UA_WRITE_ADDNODE);
         UA_DataValue_clear(&origDv);
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
@@ -618,15 +628,13 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         UA_DataValue_clear(&origDv);
         UA_DataValue v;
         UA_DataValue_init(&v);
-        retval = readValueAttribute(server, session, (const UA_VariableNode*)vt, &v);
+        retval = readValueAttributeWithSession(server, session, (const UA_VariableNode*)vt, &v);
         if(retval == UA_STATUSCODE_GOOD && v.hasValue &&
            compatibleVariableTypeValue(server, session, node, vt, &v.value)) {
             /* Let the write path adjust equivalent wire types before it
              * performs the final compatibility check. */
-            retval = writeAttribute(server, &server->adminSession,
-                                    &node->head.nodeId,
-                                    UA_ATTRIBUTEID_VALUE, &v.value,
-                                    &UA_TYPES[UA_TYPES_VARIANT]);
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &v.value, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
         }
         UA_DataValue_clear(&v);
 
@@ -644,10 +652,8 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         logAddNode(server->config.logging, session, &node->head.nodeId,
                    "No datatype given; Copy the datatype attribute "
                    "from the TypeDefinition");
-        retval = writeAttribute(server, &server->adminSession,
-                                &node->head.nodeId,
-                                UA_ATTRIBUTEID_DATATYPE, &vt->dataType,
-                                &UA_TYPES[UA_TYPES_NODEID]);
+        retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_DATATYPE,
+                                &vt->dataType, &UA_TYPES[UA_TYPES_NODEID], UA_WRITE_ADDNODE);
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }
@@ -658,10 +664,8 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         UA_Variant_init(&v);
         UA_Variant_setArray(&v, vt->arrayDimensions, vt->arrayDimensionsSize,
                             &UA_TYPES[UA_TYPES_UINT32]);
-        retval = writeAttribute(server, &server->adminSession,
-                                &node->head.nodeId,
-                                UA_ATTRIBUTEID_ARRAYDIMENSIONS, &v,
-                                &UA_TYPES[UA_TYPES_VARIANT]);
+        retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_ARRAYDIMENSIONS,
+                                &v, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
     }
 
     return retval;
@@ -712,8 +716,8 @@ findChildCallback(void *context, UA_ReferenceTarget *t) {
 }
 
 UA_StatusCode
-findChildByBrowsename(UA_Server *server, UA_Session *session,
-                      const UA_NodeId parentId, UA_NodeClass nodeClassMask,
+findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
+                      UA_NodeClass nodeClassMask,
                       const UA_Byte refType, const UA_NodeId refTypeId,
                       const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId) {
@@ -1051,7 +1055,7 @@ copyChild(UA_Server *server, UA_Session *session,
     UA_NodeId existingChild = UA_NODEID_NULL;
     UA_NodeClass childNodeClass = (UA_NodeClass)
         (UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE | UA_NODECLASS_METHOD);
-    UA_StatusCode retval = findChildByBrowsename(server, session,
+    UA_StatusCode retval = findChildByBrowsename(server,
                                                  *destinationNodeId, childNodeClass,
                                                  UA_REFERENCETYPEINDEX_AGGREGATES,
                                                  UA_NS0ID(AGGREGATES), &rd->browseName,
@@ -1532,8 +1536,7 @@ checkSetBrowseName(UA_Server *server, UA_Session *session, UA_AddNodesItem *item
         return UA_STATUSCODE_BADBROWSENAMEINVALID;
 
     UA_Variant defaultBrowseName;
-    retval = readWithReadValue(server, &defaultBrowseNameNode,
-                               UA_ATTRIBUTEID_VALUE, &defaultBrowseName);
+    retval = readAttribute(server, &defaultBrowseNameNode, UA_ATTRIBUTEID_VALUE, &defaultBrowseName);
     UA_NodeId_clear(&defaultBrowseNameNode);
     if(retval != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADBROWSENAMEINVALID;

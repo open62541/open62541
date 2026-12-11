@@ -677,9 +677,12 @@ finishNoAsync(UA_Server *server, UA_AsyncOperation *op,
 
 /* node may be NULL to resolve the NodeId through the nodestore. */
 void
-readNoAsync(UA_Server *server, UA_Session *session, const UA_Node *node,
-            UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
-            UA_DataValue *result) {
+readNoAsyncWithNode(UA_Server *server, const UA_Node *node, UA_TimestampsToReturn ttr,
+                    const UA_ReadValueId *rvi, UA_DataValue *result) {
+    if(!getServiceSession(server, &result->status)) {
+        result->hasStatus = true;
+        return;
+    }
     UA_AsyncOperation *op = beginNoAsync(server, UA_ASYNCOPERATIONTYPE_READ_DIRECT,
                                         &result->status);
     if(!op) {
@@ -687,45 +690,49 @@ readNoAsync(UA_Server *server, UA_Session *session, const UA_Node *node,
         return;
     }
     UA_Boolean done = node ?
-        Operation_ReadWithNode(server, session, node, ttr, rvi, &op->output.read, NULL) :
-        Operation_Read(server, session, ttr, rvi, &op->output.read, NULL);
+        Operation_ReadWithNode(server, node, ttr, rvi, &op->output.read, NULL) :
+        Operation_Read(server, ttr, rvi, &op->output.read, NULL);
     finishNoAsync(server, op, done, result, &UA_TYPES[UA_TYPES_DATAVALUE]);
 }
 
 /* Internal value reads intentionally bypass attribute access checks. */
 UA_StatusCode
-readValueAttribute(UA_Server *server, UA_Session *session,
+readValueAttribute(UA_Server *server,
                    const UA_VariableNode *node, UA_DataValue *result) {
     UA_StatusCode res;
     UA_AsyncOperation *op = beginNoAsync(server, UA_ASYNCOPERATIONTYPE_READ_DIRECT, &res);
     if(!op)
         return res;
-    res = readValueAttributeRaw(server, session, node, &op->output.read);
+    res = readValueAttributeRaw(server, node, &op->output.read);
     UA_Boolean done = (res != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY);
     finishNoAsync(server, op, done, result, &UA_TYPES[UA_TYPES_DATAVALUE]);
     return done ? res : UA_STATUSCODE_BADWAITINGFORRESPONSE;
 }
 
 UA_StatusCode
-writeNoAsync(UA_Server *server, UA_Session *session, const UA_WriteValue *value) {
+writeNoAsync(UA_Server *server, const UA_WriteValue *value, UA_WriteOrigin origin) {
     UA_StatusCode res;
+    if(!getServiceSession(server, &res))
+        return res;
     UA_AsyncOperation *op = beginNoAsync(server, UA_ASYNCOPERATIONTYPE_WRITE_DIRECT, &res);
     if(!op)
         return res;
     op->context.writeValue = *value;
-    UA_Boolean done = Operation_Write(server, session, &op->context.writeValue, &op->output.write);
+    UA_Boolean done = Operation_Write(server, &op->context.writeValue, &op->output.write, origin);
     finishNoAsync(server, op, done, &res, &UA_TYPES[UA_TYPES_STATUSCODE]);
     return res;
 }
 
 void
-callNoAsync(UA_Server *server, UA_Session *session,
-            const UA_CallMethodRequest *request, UA_CallMethodResult *result) {
+callNoAsync(UA_Server *server, const UA_CallMethodRequest *request,
+            UA_CallMethodResult *result) {
+    if(!getServiceSession(server, &result->statusCode))
+        return;
     UA_AsyncOperation *op = beginNoAsync(server, UA_ASYNCOPERATIONTYPE_CALL_DIRECT,
                                         &result->statusCode);
     if(!op)
         return;
-    UA_Boolean done = Operation_CallMethod(server, session, request, &op->output.call);
+    UA_Boolean done = Operation_CallMethod(server, request, &op->output.call);
     finishNoAsync(server, op, done, result, &UA_TYPES[UA_TYPES_CALLMETHODRESULT]);
 }
 
@@ -780,9 +787,13 @@ UA_AsyncManager_abandon(UA_Server *server, UA_SecureChannel *channel,
 }
 
 static UA_StatusCode
-prepareDirectOperation(UA_Server *server, UA_Session *session, UA_AsyncOperationType type,
+prepareDirectOperation(UA_Server *server, UA_AsyncOperationType type,
                         void *context, UA_UInt32 timeout, UA_AsyncOperation **out) {
-    UA_StatusCode res = asyncAdmissionStatus(server);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = asyncAdmissionStatus(server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_AsyncOperation *op = NULL;
@@ -790,8 +801,8 @@ prepareDirectOperation(UA_Server *server, UA_Session *session, UA_AsyncOperation
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Server-created session ids are Guids and can be copied by value. */
-    UA_assert(!session || session->sessionId.identifierType == UA_NODEIDTYPE_GUID);
-    op->handling.callback.sessionId = session ? session->sessionId : UA_NODEID_NULL;
+    UA_assert(session->sessionId.identifierType == UA_NODEIDTYPE_GUID);
+    op->handling.callback.sessionId = session->sessionId;
     op->handling.callback.context = context;
     op->handling.callback.timeout = UA_INT64_MAX;
     if(timeout > 0) {
@@ -818,6 +829,22 @@ finishLocalOperation(UA_Server *server, UA_AsyncOperation *op, UA_Boolean done) 
     return res;
 }
 
+static UA_Boolean
+beginAsyncService(UA_Server *server, UA_UInt32 requestHandle,
+                  UA_ResponseHeader *header, const char *serviceName) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    header->requestHandle = requestHandle;
+    UA_Session *session = getServiceSession(server, &header->serviceResult);
+    if(!session)
+        return false;
+    UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing %s", serviceName);
+    if(!acceptsAsyncRequests(server)) {
+        header->serviceResult = UA_STATUSCODE_BADSHUTDOWN;
+        return false;
+    }
+    return true;
+}
+
 static UA_StatusCode
 checkOperationCount(size_t size, UA_UInt32 limit) {
     if(limit != 0 && size > limit)
@@ -828,10 +855,11 @@ checkOperationCount(size_t size, UA_UInt32 limit) {
 /* The service owns validation and result allocation; this iterator only
  * dispatches operations and retains the response when completion is deferred. */
 static UA_Boolean
-serviceOperations(UA_Server *server, UA_Session *session, UA_AsyncOperationType kind,
-                   size_t size, const void *requests,
-                   UA_TimestampsToReturn ttr, UA_Response *response) {
+serviceOperations(UA_Server *server, UA_AsyncOperationType kind,
+                  size_t size, const void *requests,
+                  UA_TimestampsToReturn ttr, UA_Response *response) {
     UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
     UA_ResponseHeader *header = &response->responseHeader;
     UA_AsyncManager *am = &server->asyncManager;
     UA_AsyncResponse *ar = acquireResponse(am);
@@ -861,15 +889,15 @@ serviceOperations(UA_Server *server, UA_Session *session, UA_AsyncOperationType 
         switch(kind) {
         case UA_ASYNCOPERATIONTYPE_READ_REQUEST:
             op->context.read.timestamps = ttr;
-            done = Operation_Read(server, session, ttr, (const UA_ReadValueId*)request,
+            done = Operation_Read(server, ttr, (const UA_ReadValueId*)request,
                                   &op->output.read, &op->context.read.nonNullable);
             break;
         case UA_ASYNCOPERATIONTYPE_WRITE_REQUEST:
             op->context.writeValue = *(const UA_WriteValue*)request;
-            done = Operation_Write(server, session, &op->context.writeValue, &op->output.write);
+            done = Operation_Write(server, &op->context.writeValue, &op->output.write, UA_WRITE_SERVICE);
             break;
         case UA_ASYNCOPERATIONTYPE_CALL_REQUEST:
-            done = Operation_CallMethod(server, session, (const UA_CallMethodRequest*)request,
+            done = Operation_CallMethod(server, (const UA_CallMethodRequest*)request,
                                         &op->output.call);
             break;
         default: UA_assert(false); done = true; break;
@@ -918,16 +946,11 @@ serviceOperations(UA_Server *server, UA_Session *session, UA_AsyncOperationType 
 
 UA_Boolean
 Service_Read(UA_Server *server, const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_ReadRequest *request = (const UA_ReadRequest*)request_;
     UA_ReadResponse *response = (UA_ReadResponse*)response_;
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing ReadRequest");
-    response->responseHeader.requestHandle = request->requestHeader.requestHandle;
-    if(!acceptsAsyncRequests(server)) {
-        response->responseHeader.serviceResult = UA_STATUSCODE_BADSHUTDOWN;
+    if(!beginAsyncService(server, request->requestHeader.requestHandle,
+                          &response->responseHeader, "ReadRequest"))
         return true;
-    }
     if(request->timestampsToReturn > UA_TIMESTAMPSTORETURN_NEITHER) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADTIMESTAMPSTORETURNINVALID;
         return true;
@@ -947,23 +970,23 @@ Service_Read(UA_Server *server, const void *request_, void *response_) {
         return true;
     }
     response->resultsSize = request->nodesToReadSize;
-    return serviceOperations(server, session, UA_ASYNCOPERATIONTYPE_READ_REQUEST,
+    return serviceOperations(server, UA_ASYNCOPERATIONTYPE_READ_REQUEST,
                              request->nodesToReadSize, request->nodesToRead,
                              request->timestampsToReturn, (UA_Response*)response);
 }
 
 UA_StatusCode
-read_async(UA_Server *server, UA_Session *session, const UA_ReadValueId *operation,
+read_async(UA_Server *server, const UA_ReadValueId *operation,
            UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
            void *context, UA_UInt32 timeout) {
     UA_AsyncOperation *op = NULL;
-    UA_StatusCode res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_READ_DIRECT,
+    UA_StatusCode res = prepareDirectOperation(server, UA_ASYNCOPERATIONTYPE_READ_DIRECT,
                                                context, timeout, &op);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     op->handling.callback.method.read = callback;
     op->context.read.timestamps = ttr;
-    UA_Boolean done = Operation_Read(server, session, ttr, operation, &op->output.read,
+    UA_Boolean done = Operation_Read(server, ttr, operation, &op->output.read,
                                      &op->context.read.nonNullable);
     return finishLocalOperation(server, op, done);
 }
@@ -973,10 +996,7 @@ UA_Server_read_async(UA_Server *server, const UA_ReadValueId *operation,
                      UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
                      void *context, UA_UInt32 timeout) {
     lockServer(server);
-    UA_StatusCode res;
-    UA_Session *session = getServiceSession(server, &res);
-    if(res == UA_STATUSCODE_GOOD)
-        res = read_async(server, session, operation, ttr, callback, context, timeout);
+    UA_StatusCode res = read_async(server, operation, ttr, callback, context, timeout);
     unlockServer(server);
     return res;
 }
@@ -992,16 +1012,11 @@ UA_Server_setAsyncReadResult(UA_Server *server, UA_DataValue *result) {
 
 UA_Boolean
 Service_Write(UA_Server *server, const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_WriteRequest *request = (const UA_WriteRequest*)request_;
     UA_WriteResponse *response = (UA_WriteResponse*)response_;
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing WriteRequest");
-    response->responseHeader.requestHandle = request->requestHeader.requestHandle;
-    if(!acceptsAsyncRequests(server)) {
-        response->responseHeader.serviceResult = UA_STATUSCODE_BADSHUTDOWN;
+    if(!beginAsyncService(server, request->requestHeader.requestHandle,
+                          &response->responseHeader, "WriteRequest"))
         return true;
-    }
     response->responseHeader.serviceResult =
         checkOperationCount(request->nodesToWriteSize, server->config.maxNodesPerWrite);
     if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD)
@@ -1013,7 +1028,7 @@ Service_Write(UA_Server *server, const void *request_, void *response_) {
         return true;
     }
     response->resultsSize = request->nodesToWriteSize;
-    return serviceOperations(server, session, UA_ASYNCOPERATIONTYPE_WRITE_REQUEST,
+    return serviceOperations(server, UA_ASYNCOPERATIONTYPE_WRITE_REQUEST,
                              request->nodesToWriteSize, request->nodesToWrite,
                              UA_TIMESTAMPSTORETURN_NEITHER, (UA_Response*)response);
 }
@@ -1024,16 +1039,12 @@ UA_Server_write_async(UA_Server *server, const UA_WriteValue *operation,
                       void *context, UA_UInt32 timeout) {
     lockServer(server);
     UA_AsyncOperation *op = NULL;
-    UA_StatusCode res;
-    UA_Session *session = getServiceSession(server, &res);
-    if(res == UA_STATUSCODE_GOOD)
-        res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_WRITE_DIRECT,
-                                     context, timeout, &op);
+    UA_StatusCode res = prepareDirectOperation(server, UA_ASYNCOPERATIONTYPE_WRITE_DIRECT,
+                                               context, timeout, &op);
     if(res == UA_STATUSCODE_GOOD) {
         op->handling.callback.method.write = callback;
         op->context.writeValue = *operation;
-        UA_Boolean done = Operation_Write(server, session,
-                                          &op->context.writeValue, &op->output.write);
+        UA_Boolean done = Operation_Write(server, &op->context.writeValue, &op->output.write, UA_WRITE_SERVICE);
         res = finishLocalOperation(server, op, done);
     }
     unlockServer(server);
@@ -1052,16 +1063,11 @@ UA_Server_setAsyncWriteResult(UA_Server *server, const UA_DataValue *value,
 
 UA_Boolean
 Service_Call(UA_Server *server, const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_CallRequest *request = (const UA_CallRequest*)request_;
     UA_CallResponse *response = (UA_CallResponse*)response_;
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing CallRequest");
-    response->responseHeader.requestHandle = request->requestHeader.requestHandle;
-    if(!acceptsAsyncRequests(server)) {
-        response->responseHeader.serviceResult = UA_STATUSCODE_BADSHUTDOWN;
+    if(!beginAsyncService(server, request->requestHeader.requestHandle,
+                          &response->responseHeader, "CallRequest"))
         return true;
-    }
     response->responseHeader.serviceResult =
         checkOperationCount(request->methodsToCallSize, server->config.maxNodesPerMethodCall);
     if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD)
@@ -1073,7 +1079,7 @@ Service_Call(UA_Server *server, const void *request_, void *response_) {
         return true;
     }
     response->resultsSize = request->methodsToCallSize;
-    return serviceOperations(server, session, UA_ASYNCOPERATIONTYPE_CALL_REQUEST,
+    return serviceOperations(server, UA_ASYNCOPERATIONTYPE_CALL_REQUEST,
                              request->methodsToCallSize, request->methodsToCall,
                              UA_TIMESTAMPSTORETURN_NEITHER, (UA_Response*)response);
 }
@@ -1084,15 +1090,11 @@ UA_Server_call_async(UA_Server *server, const UA_CallMethodRequest *operation,
                      void *context, UA_UInt32 timeout) {
     lockServer(server);
     UA_AsyncOperation *op = NULL;
-    UA_StatusCode res;
-    UA_Session *session = getServiceSession(server, &res);
-    if(res == UA_STATUSCODE_GOOD)
-        res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_CALL_DIRECT,
-                                     context, timeout, &op);
+    UA_StatusCode res = prepareDirectOperation(server, UA_ASYNCOPERATIONTYPE_CALL_DIRECT,
+                                               context, timeout, &op);
     if(res == UA_STATUSCODE_GOOD) {
         op->handling.callback.method.call = callback;
-        UA_Boolean done = Operation_CallMethod(server, session,
-                                               operation, &op->output.call);
+        UA_Boolean done = Operation_CallMethod(server, operation, &op->output.call);
         res = finishLocalOperation(server, op, done);
     }
     unlockServer(server);

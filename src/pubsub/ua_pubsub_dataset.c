@@ -138,8 +138,8 @@ generateFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
         fmd->fieldFlags = UA_DATASETFIELDFLAGS_NONE;
 
     /* DataType */
-    res = readWithReadValue(psm->drv.server, &var->publishParameters.publishedVariable,
-                            UA_ATTRIBUTEID_DATATYPE, &fmd->dataType);
+    res = readAttribute(psm->drv.server, &var->publishParameters.publishedVariable,
+                        UA_ATTRIBUTEID_DATATYPE, &fmd->dataType);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, pds,
                             "PubSub meta data generation: Reading the DataType failed");
@@ -176,8 +176,8 @@ generateFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
     fmd->builtInType++; /* Go from UA_DataTypeKind to the builtin type index from Part 6 */
 
     /* ValueRank */
-    res = readWithReadValue(psm->drv.server, &var->publishParameters.publishedVariable,
-                            UA_ATTRIBUTEID_VALUERANK, &fmd->valueRank);
+    res = readAttribute(psm->drv.server, &var->publishParameters.publishedVariable,
+                        UA_ATTRIBUTEID_VALUERANK, &fmd->valueRank);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, pds,
                             "PubSub meta data generation: Reading the ValueRank failed");
@@ -187,8 +187,8 @@ generateFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
     /* ArrayDimensions */
     UA_Variant value;
     UA_Variant_init(&value);
-    res = readWithReadValue(psm->drv.server, &var->publishParameters.publishedVariable,
-                            UA_ATTRIBUTEID_ARRAYDIMENSIONS, &value);
+    res = readAttribute(psm->drv.server, &var->publishParameters.publishedVariable,
+                        UA_ATTRIBUTEID_ARRAYDIMENSIONS, &value);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, pds,
                             "PubSub meta data generation: Reading the ArrayDimensions failed");
@@ -443,8 +443,8 @@ UA_PubSubDataSetField_sampleValue(UA_PubSubManager *psm, UA_DataSetField *field,
     rvid.nodeId = params->publishedVariable;
     rvid.attributeId = params->attributeId;
     rvid.indexRange = params->indexRange;
-    *value = readWithSession(psm->drv.server, &psm->drv.server->adminSession,
-                             &rvid, UA_TIMESTAMPSTORETURN_BOTH);
+    UA_DataValue_init(value);
+    readNoAsync(psm->drv.server, UA_TIMESTAMPSTORETURN_BOTH, &rvid, value);
 
     /* Table 79: a configured SubstituteValue replaces a Bad source value and
      * is explicitly marked UncertainSubstituteValue. */

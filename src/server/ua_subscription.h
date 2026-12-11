@@ -224,7 +224,12 @@ UA_MonitoredItem_setMonitoringMode(UA_Server *server, UA_MonitoredItem *mon,
                                    UA_MonitoringMode monitoringMode);
 
 void
-UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon);
+UA_MonitoredItem_sampleWithNode(UA_Server *server, UA_MonitoredItem *mon, const UA_Node *node);
+
+static UA_INLINE void
+UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon) {
+    UA_MonitoredItem_sampleWithNode(server, mon, NULL);
+}
 
 /* Do not use the value after calling this. It will be moved to mon or freed. */
 void

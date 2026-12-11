@@ -395,7 +395,7 @@ readSessionDiagnostics(UA_Server *server,
 
     /* Read the BrowseName */
     UA_QualifiedName bn;
-    UA_StatusCode res = readWithReadValue(server, nodeId, UA_ATTRIBUTEID_BROWSENAME, &bn);
+    UA_StatusCode res = readAttribute(server, nodeId, UA_ATTRIBUTEID_BROWSENAME, &bn);
     if(res != UA_STATUSCODE_GOOD) {
         unlockServer(server);
         return res;

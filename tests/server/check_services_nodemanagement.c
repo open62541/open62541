@@ -2800,7 +2800,7 @@ START_TEST(FindChildByBrowsename_NotFound) {
     UA_NodeId outChildId;
     UA_QualifiedName nonExistentName = UA_QUALIFIEDNAME(0, "NonExistentChild_XYZ_123");
     UA_StatusCode retval =
-        findChildByBrowsename(server, NULL,
+        findChildByBrowsename(server,
                               UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                               UA_NODECLASS_OBJECT,
                               UA_REFERENCETYPEINDEX_ORGANIZES,

@@ -164,7 +164,7 @@ UA_AsyncManager_abandon(UA_Server *server, struct UA_SecureChannel *channel,
 
 /* Internal async API */
 UA_StatusCode
-read_async(UA_Server *server, struct UA_Session *session, const UA_ReadValueId *operation,
+read_async(UA_Server *server, const UA_ReadValueId *operation,
            UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
            void *context, UA_UInt32 timeout);
 

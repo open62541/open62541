@@ -567,6 +567,12 @@ static void
 checkImmediateReferences(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
                          const UA_NodeId *nodeId, void *nodeContext,
                          const UA_NumericRange *range, const UA_DataValue *value) {
+    ck_assert_ptr_nonnull(sessionId);
+    ck_assert(UA_NodeId_equal(sessionId, &s->adminSession.sessionId));
+    UA_NodeId current;
+    ASSERT_STATUSCODE(UA_Server_getCurrentSessionId(s, &current), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(sessionId, &current));
+    UA_NodeId_clear(&current);
     for(size_t i = 0; i < 20; i++)
         ck_assert_uint_gt(immediateItems[i]->outstandingAsyncReads, 0);
     immediateReads++;
@@ -593,7 +599,18 @@ START_TEST(Server_LocalMonitoredItem_immediateBatch) {
     UA_UInt32 number = 42;
     UA_Variant value;
     UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    /* The writer differs from the session of all twenty local items. */
+    UA_Session writer;
+    UA_Session_init(&writer);
+    writer.sessionId = UA_NODEID_GUID(1, UA_Guid_random());
+    writer.state = UA_SESSIONSTATE_ACTIVATED;
+    lockServer(server);
+    ASSERT_STATUSCODE(pushSession(server, &writer), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(UA_Server_writeValue(server, outNodeId, value), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(server), &writer);
+    popSession(server);
+    UA_Session_clear(&writer, server);
+    unlockServer(server);
     ck_assert_uint_eq(immediateReads, 20);
     for(size_t i = 0; i < 20; i++)
         ck_assert_uint_eq(immediateItems[i]->outstandingAsyncReads, 0);

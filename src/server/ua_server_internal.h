@@ -483,8 +483,8 @@ editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
 /* Search for a child with a given browseNamee. Returns the first match. Does
  * not touch outChildNodeId if no child is found. */
 UA_StatusCode
-findChildByBrowsename(UA_Server *server, UA_Session *session,
-                      const UA_NodeId parentId, UA_NodeClass nodeClassMask,
+findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
+                      UA_NodeClass nodeClassMask,
                       const UA_Byte refType, const UA_NodeId refTypeId,
                       const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId);
@@ -788,89 +788,89 @@ UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle);
 
-UA_StatusCode
-writeAttribute(UA_Server *server, UA_Session *session,
-               const UA_NodeId *nodeId, const UA_AttributeId attributeId,
-               const void *attr, const UA_DataType *attr_type);
-
-#define UA_WRITEATTRIBUTEFUNCS(ATTR, ATTRID, TYPE, TYPENAME)            \
-    static UA_INLINE UA_StatusCode                                      \
-    write##ATTR##Attribute(UA_Server *server, const UA_NodeId nodeId,   \
-                           const TYPE value) {                          \
-        return writeAttribute(server, &server->adminSession, &nodeId,   \
-                              ATTRID, &value, &UA_TYPES[UA_TYPES_##TYPENAME]); \
-    }                                                                   \
-    static UA_INLINE UA_StatusCode                                      \
-    write##ATTR##AttributeWithSession(UA_Server *server, UA_Session *session, \
-                                      const UA_NodeId nodeId, const TYPE value) { \
-        return writeAttribute(server, session, &nodeId, ATTRID, &value, \
-                              &UA_TYPES[UA_TYPES_##TYPENAME]);          \
-    }
-
-static UA_INLINE UA_StatusCode
-writeValueAttribute(UA_Server *server, const UA_NodeId nodeId,
-                    const UA_Variant *value) {
-    return writeAttribute(server, &server->adminSession, &nodeId,
-                          UA_ATTRIBUTEID_VALUE, value, &UA_TYPES[UA_TYPES_VARIANT]);
-}
-
-UA_WRITEATTRIBUTEFUNCS(IsAbstract, UA_ATTRIBUTEID_ISABSTRACT, UA_Boolean, BOOLEAN)
-UA_WRITEATTRIBUTEFUNCS(ValueRank, UA_ATTRIBUTEID_VALUERANK, UA_Int32, INT32)
-UA_WRITEATTRIBUTEFUNCS(AccessLevel, UA_ATTRIBUTEID_ACCESSLEVEL, UA_Byte, BYTE)
-UA_WRITEATTRIBUTEFUNCS(MinimumSamplingInterval, UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
-                       UA_Double, DOUBLE)
-
 UA_DataValue
 readWithSession(UA_Server *server, UA_Session *session,
                 const UA_ReadValueId *item,
                 UA_TimestampsToReturn timestampsToReturn);
 
-/* Execute attribute operations for a node that is already borrowed from the
- * nodestore. These are the pointer-based cores of Operation_Read and
- * Operation_Write. The caller must hold the service mutex and keep the node
- * alive for the duration of the call. */
 UA_Boolean
-Operation_ReadWithNode(UA_Server *server, UA_Session *session,
-                       const UA_Node *node, UA_TimestampsToReturn ttr,
-                       const UA_ReadValueId *rvi, UA_DataValue *dv,
-                       UA_Boolean *nonNullable);
+Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
+               UA_DataValue *dv, UA_Boolean *nonNullable);
 
 UA_Boolean
-Operation_WriteWithNode(UA_Server *server, UA_Session *session,
-                        UA_Node *node, const UA_WriteValue *wv,
-                        UA_StatusCode *result);
+Operation_ReadWithNode(UA_Server *server, const UA_Node *node, UA_TimestampsToReturn ttr,
+                       const UA_ReadValueId *rvi, UA_DataValue *dv, UA_Boolean *nonNullable);
 
-/* Synchronous facades. Results must be initialized. The optional node is
- * borrowed for the duration of the read. All require the service mutex. */
+/* Synchronous facades. Initialize the result before calling. The caller holds
+ * the service mutex and keeps any supplied node alive for the entire read. */
 void
-readNoAsync(UA_Server *server, UA_Session *session, const UA_Node *node,
-            UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
-            UA_DataValue *result);
+readNoAsyncWithNode(UA_Server *server, const UA_Node *node, UA_TimestampsToReturn ttr,
+                    const UA_ReadValueId *rvi, UA_DataValue *result);
+
+static UA_INLINE void
+readNoAsync(UA_Server *server, UA_TimestampsToReturn ttr,
+            const UA_ReadValueId *rvi, UA_DataValue *result) {
+    readNoAsyncWithNode(server, NULL, ttr, rvi, result);
+}
+
+/* Attribute service entry points for callers holding the service mutex.
+ * They use the current session, just like the public API. */
+UA_StatusCode
+readAttribute(UA_Server *server, const UA_NodeId *id, UA_AttributeId attrId, void *out);
 
 UA_StatusCode
-writeNoAsync(UA_Server *server, UA_Session *session, const UA_WriteValue *value);
+writeAttribute(UA_Server *server, const UA_NodeId *id, UA_AttributeId attrId,
+               const void *value, const UA_DataType *type, UA_WriteOrigin origin);
 
-void
-callNoAsync(UA_Server *server, UA_Session *session,
-            const UA_CallMethodRequest *request, UA_CallMethodResult *result);
+static UA_INLINE UA_StatusCode
+writeValueAttribute(UA_Server *server, UA_NodeId id, const UA_Variant *value) {
+    return writeAttribute(server, &id, UA_ATTRIBUTEID_VALUE, value,
+                          &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_SERVICE);
+}
+
+#define UA_WRITEATTRIBUTEFUNC(ATTR, ATTRID, TYPE, TYPENAME)             \
+    static UA_INLINE UA_StatusCode                                      \
+    write##ATTR##Attribute(UA_Server *server, UA_NodeId id, TYPE value) { \
+        return writeAttribute(server, &id, ATTRID, &value,               \
+                              &UA_TYPES[UA_TYPES_##TYPENAME], UA_WRITE_SERVICE); \
+    }
+
+UA_WRITEATTRIBUTEFUNC(ValueRank, UA_ATTRIBUTEID_VALUERANK, UA_Int32, INT32)
+UA_WRITEATTRIBUTEFUNC(AccessLevel, UA_ATTRIBUTEID_ACCESSLEVEL, UA_Byte, BYTE)
+UA_WRITEATTRIBUTEFUNC(MinimumSamplingInterval, UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
+                      UA_Double, DOUBLE)
+#undef UA_WRITEATTRIBUTEFUNC
 
 UA_StatusCode
-readValueAttributeRaw(UA_Server *server, UA_Session *session,
+readObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                   UA_Variant *value);
+
+UA_StatusCode
+writeObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                    const UA_Variant *value, UA_WriteOrigin origin);
+
+UA_StatusCode
+writeNoAsync(UA_Server *server, const UA_WriteValue *value, UA_WriteOrigin origin);
+
+/* Only for values maintained by the server, including read-only properties. */
+static UA_INLINE UA_StatusCode
+writeServerProperty(UA_Server *server, UA_NodeId id, const UA_Variant *value) {
+    return writeAttribute(server, &id, UA_ATTRIBUTEID_VALUE, value,
+                          &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_SERVER_PROPERTY);
+}
+
+void
+callNoAsync(UA_Server *server, const UA_CallMethodRequest *request,
+            UA_CallMethodResult *result);
+
+UA_StatusCode
+readValueAttributeRaw(UA_Server *server,
                       const UA_VariableNode *node, UA_DataValue *result);
 
 void
 Operation_Read_complete(UA_Server *server, UA_DataValue *value,
                         UA_TimestampsToReturn ttr, UA_UInt32 attributeId,
                         UA_Boolean nonNullable);
-
-UA_StatusCode
-readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
-                  const UA_AttributeId attributeId, void *v);
-
-UA_StatusCode
-readObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                   const UA_QualifiedName propertyName,
-                   UA_Variant *value);
 
 UA_BrowsePathResult
 translateBrowsePathWithSession(UA_Server *server, UA_Session *session, const UA_BrowsePath *browsePath);
@@ -908,15 +908,6 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
 UA_BrowsePathResult
 browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath);
-
-UA_StatusCode
-writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                    const UA_QualifiedName propertyName, const UA_Variant value);
-
-UA_StatusCode
-writeObjectProperty_scalar(UA_Server *server, const UA_NodeId objectId,
-                                     const UA_QualifiedName propertyName,
-                                     const void *value, const UA_DataType *type);
 
 UA_StatusCode
 getNodeContext(UA_Server *server, UA_NodeId nodeId, void **nodeContext);
@@ -1102,8 +1093,7 @@ browseRecursiveRefTree(UA_Server *server, RefTree *rt,
 /***************************************/
 
 UA_StatusCode
-readValueAttribute(UA_Server *server, UA_Session *session,
-                   const UA_VariableNode *vn, UA_DataValue *v);
+readValueAttribute(UA_Server *server, const UA_VariableNode *vn, UA_DataValue *v);
 
 /* Test whether the value matches a variable definition given by
  * - datatype
@@ -1115,7 +1105,7 @@ readValueAttribute(UA_Server *server, UA_Session *session,
  *
  * The reason is set whenever the return value is false */
 UA_Boolean
-compatibleValue(UA_Server *server, UA_Session *session, const UA_NodeId *targetDataTypeId,
+compatibleValue(UA_Server *server, const UA_NodeId *targetDataTypeId,
                 UA_Int32 targetValueRank, size_t targetArrayDimensionsSize,
                 const UA_UInt32 *targetArrayDimensions, const UA_Variant *value,
                 const UA_NumericRange *range, const char **reason);
@@ -1148,7 +1138,7 @@ compatibleValueArrayDimensions(const UA_Variant *value, size_t targetArrayDimens
                                const UA_UInt32 *targetArrayDimensions);
 
 UA_Boolean
-compatibleValueRankArrayDimensions(UA_Server *server, UA_Session *session,
+compatibleValueRankArrayDimensions(UA_Server *server,
                                    UA_Int32 valueRank, size_t arrayDimensionsSize);
 
 UA_Boolean

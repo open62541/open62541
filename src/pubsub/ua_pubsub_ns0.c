@@ -33,13 +33,19 @@ typedef struct {
 } UA_NodePropertyContext;
 
 static UA_StatusCode
+setPubSubAccessLevel(UA_Server *server, UA_NodeId id, UA_Byte level) {
+    return writeAttribute(server, &id, UA_ATTRIBUTEID_ACCESSLEVEL, &level,
+                          &UA_TYPES[UA_TYPES_BYTE], UA_WRITE_SERVER_PROPERTY);
+}
+
+static UA_StatusCode
 writePubSubNs0VariableArray(UA_Server *server, const UA_NodeId id, void *v,
                             size_t length, const UA_DataType *type) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_Variant var;
     UA_Variant_init(&var);
     UA_Variant_setArray(&var, v, length, type);
-    return writeValueAttribute(server, id, &var);
+    return writeServerProperty(server, id, &var);
 }
 
 static UA_NodeId
@@ -964,13 +970,13 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
     UA_Variant_init(&value);
 
     UA_Variant_setScalar(&value, &networkAddressUrl->url, &UA_TYPES[UA_TYPES_STRING]);
-    writeValueAttribute(server, urlNode, &value);
+    writeServerProperty(server, urlNode, &value);
 
     UA_Variant_setScalar(&value, &networkAddressUrl->networkInterface, &UA_TYPES[UA_TYPES_STRING]);
-    writeValueAttribute(server, interfaceNode, &value);
+    writeServerProperty(server, interfaceNode, &value);
 
     UA_Variant_setScalar(&value, &connection->config.transportProfileUri, &UA_TYPES[UA_TYPES_STRING]);
-    writeValueAttribute(server, transportProfileUri, &value);
+    writeServerProperty(server, transportProfileUri, &value);
 
     /* Bind PublisherId and State to runtime reads so clients see current
      * values. */
@@ -1248,10 +1254,10 @@ addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReade
     UA_Variant_init(&value);
     UA_Variant_setScalar(&value, &dataSetReader->config.writerGroupId,
                          &UA_TYPES[UA_TYPES_UINT16]);
-    writeValueAttribute(server, writerGroupIdNode, &value);
+    writeServerProperty(server, writerGroupIdNode, &value);
     UA_Variant_setScalar(&value, &dataSetReader->config.dataSetWriterId,
                          &UA_TYPES[UA_TYPES_UINT16]);
-    writeValueAttribute(server, dataSetwriterIdNode, &value);
+    writeServerProperty(server, dataSetwriterIdNode, &value);
 
     if(server->config.pubSubConfig.enableInformationModelMethods) {
         retVal |= addRef(server, statusIdNode, UA_NS0ID(HASCOMPONENT), 
@@ -2000,8 +2006,8 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
     valueCallback.write = WriteCallback;
     retVal |= setVariableValueSource(server, valueCallback,
                                      publishingIntervalNode, publishingIntervalContext);
-    writeAccessLevelAttribute(server, publishingIntervalNode,
-                              UA_ACCESSLEVELMASK_READ ^ UA_ACCESSLEVELMASK_WRITE);
+    setPubSubAccessLevel(server, publishingIntervalNode,
+                              UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
 
     UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
                                                UA_NS0ID(HASCOMPONENT), statusIdNode);
@@ -2021,14 +2027,12 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
 
     UA_Variant value;
     UA_Variant_init(&value);
-    UA_Variant_setScalar(&value, &writerGroup->config.publishingInterval, &UA_TYPES[UA_TYPES_DURATION]);
-    writeValueAttribute(server, publishingIntervalNode, &value);
     UA_Variant_setScalar(&value, &writerGroup->config.keepAliveTime, &UA_TYPES[UA_TYPES_DURATION]);
-    writeValueAttribute(server, keepAliveNode, &value);
+    writeServerProperty(server, keepAliveNode, &value);
     UA_Variant_setScalar(&value, &writerGroup->config.priority, &UA_TYPES[UA_TYPES_BYTE]);
-    writeValueAttribute(server, priorityNode, &value);
+    writeServerProperty(server, priorityNode, &value);
     UA_Variant_setScalar(&value, &writerGroup->config.writerGroupId, &UA_TYPES[UA_TYPES_UINT16]);
-    writeValueAttribute(server, writerGroupIdNode, &value);
+    writeServerProperty(server, writerGroupIdNode, &value);
 
     object_attr.displayName = UA_LOCALIZEDTEXT("", "MessageSettings");
     retVal |= addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
@@ -2055,7 +2059,7 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
         setNodeContext(server, contentMaskId, writerGroup);
 
         /* Make writable */
-        writeAccessLevelAttribute(server, contentMaskId,
+        setPubSubAccessLevel(server, contentMaskId,
                                   UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_READ);
 
     }
@@ -2071,7 +2075,7 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
         setNodeContext(server, groupVersionId, writerGroup);
 
         /* Read only */
-        writeAccessLevelAttribute(server, groupVersionId,
+        setPubSubAccessLevel(server, groupVersionId,
                                   UA_ACCESSLEVELMASK_READ);
 
     }
@@ -2394,11 +2398,11 @@ addDataSetWriterRepresentation(UA_Server *server, UA_DataSetWriter *dataSetWrite
     /* DataSetWriterId is provided by the read-only callback above. */
     UA_Variant_setScalar(&value, &dataSetWriter->config.keyFrameCount,
                          &UA_TYPES[UA_TYPES_UINT32]);
-    writeValueAttribute(server, keyFrameNode, &value);
+    writeServerProperty(server, keyFrameNode, &value);
 
     UA_Variant_setScalar(&value, &dataSetWriter->config.dataSetFieldContentMask,
                          &UA_TYPES[UA_TYPES_DATASETFIELDCONTENTMASK]);
-    writeValueAttribute(server, dataSetFieldContentMaskNode, &value);
+    writeServerProperty(server, dataSetFieldContentMaskNode, &value);
 
     object_attr.displayName = UA_LOCALIZEDTEXT("", "MessageSettings");
     retVal |= addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),

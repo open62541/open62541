@@ -2243,13 +2243,12 @@ START_TEST(Async_internal_read_trampolines_and_shutdown) {
     lockServer(server);
     const UA_Node *node = UA_NODESTORE_GET(server, &rvi.nodeId);
     ck_assert_ptr_nonnull(node);
-    readNoAsync(server, &server->adminSession, node,
+    readNoAsyncWithNode(server, node,
                 UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &value);
     ck_assert_uint_eq(value.status, UA_STATUSCODE_BADWAITINGFORRESPONSE);
     UA_DataValue *first = (UA_DataValue*)(uintptr_t)canceledCallRequest;
     UA_DataValue_clear(&value);
-    ck_assert_uint_eq(readValueAttribute(server, &server->adminSession,
-                                         (const UA_VariableNode*)node, &value),
+    ck_assert_uint_eq(readValueAttribute(server, (const UA_VariableNode*)node, &value),
                       UA_STATUSCODE_BADWAITINGFORRESPONSE);
     UA_DataValue *second = (UA_DataValue*)(uintptr_t)canceledCallRequest;
     ck_assert_ptr_ne(first, second);

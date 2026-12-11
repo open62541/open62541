@@ -391,8 +391,9 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         UA_ReadValueId_init(&rvi);
         rvi.nodeId = UA_NS0ID(SERVER_SERVERSTATUS_SHUTDOWNREASON);
         rvi.attributeId = UA_ATTRIBUTEID_VALUE;
-        UA_DataValue reason = readWithSession(server, &server->adminSession, &rvi,
-                                              UA_TIMESTAMPSTORETURN_NEITHER);
+        UA_DataValue reason;
+        UA_DataValue_init(&reason);
+        readNoAsync(server, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &reason);
         if(UA_Variant_hasScalarType(&reason.value, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT])) {
             statustype->shutdownReason = *(UA_LocalizedText*)reason.value.data;
             UA_LocalizedText_init((UA_LocalizedText*)reason.value.data);
@@ -958,9 +959,8 @@ writeNs0CertificateGroups(UA_Server *server) {
                                         UA_EMPTY_ARRAY_SENTINEL, 0,
                                         &UA_TYPES[UA_TYPES_NODEID]);
         UA_NodeId sizeId = UA_NODEID_NUMERIC(0, groups[i].size);
-        retVal |= writeAttribute(server, &server->adminSession, &sizeId,
-                                 UA_ATTRIBUTEID_VALUE, &size,
-                                 &UA_TYPES[UA_TYPES_DATAVALUE]);
+        retVal |= writeAttribute(server, &sizeId, UA_ATTRIBUTEID_VALUE, &size,
+                                 &UA_TYPES[UA_TYPES_DATAVALUE], UA_WRITE_SERVICE);
         retVal |= writeNs0Variable(server, groups[i].writable,
                                    &writable, &UA_TYPES[UA_TYPES_BOOLEAN]);
         retVal |= writeNs0Variable(server, groups[i].userWritable,

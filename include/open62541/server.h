@@ -1749,7 +1749,9 @@ UA_Server_cancelAsyncCall(UA_Server *server, UA_Variant *output,
  *
  * Drive the EventLoop while requests are pending. For synchronous completion,
  * the result callback may run before the API returns; otherwise it runs on the
- * EventLoop.
+ * EventLoop. A deferred result callback runs with the session that submitted
+ * the request if it is still live, or with the null session if it has closed
+ * or expired. See :ref:`server-session-handling`.
  *
  * Result data is borrowed for the result callback's duration; copy it to keep it.
  * Keep ``asyncOpContext`` valid until the result callback finishes, or longer if

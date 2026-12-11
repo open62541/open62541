@@ -211,6 +211,15 @@ START_TEST(Session_updateLifetime_ShallWork) {
 }
 END_TEST
 
+static UA_Boolean nullSessionAccessChecked;
+
+static UA_Byte
+allowReadForTest(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                 void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    nullSessionAccessChecked = true;
+    return 0xff;
+}
+
 START_TEST(Session_nestedContext) {
     (void)MUTEX_LOCK(fixtureMutex);
     UA_NodeId adminId, current;
@@ -251,14 +260,52 @@ START_TEST(Session_nestedContext) {
     ck_assert_uint_eq(UA_Server_pushSession(server, &nullGuid), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
 
+    /* Exercise the operation below the service-level activation check. */
+    nullSessionAccessChecked = false;
+    UA_AccessControl saved = server->config.accessControl;
+    server->config.accessControl.getUserAccessLevel = allowReadForTest;
+    UA_ReadValueId read;
+    UA_ReadValueId_init(&read);
+    read.nodeId = UA_NS0ID(SERVER_SERVERSTATUS_STATE);
+    read.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    ck_assert(Operation_Read(server, UA_TIMESTAMPSTORETURN_NEITHER, &read, &value, NULL));
+    ck_assert_uint_eq(value.status, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert(!nullSessionAccessChecked);
+    UA_DataValue_clear(&value);
+    server->config.accessControl.getUserAccessLevel = saved.getUserAccessLevel;
+
     UA_NodeClass nc;
     ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NS0ID(SERVER), &nc),
                       UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(UA_Server_writeWriteMask(server, UA_NODEID_NULL, 0),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    UA_CallMethodRequest call;
+    UA_CallMethodRequest_init(&call);
+    UA_CallMethodResult result = UA_Server_call(server, &call);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADSESSIONIDINVALID);
+    UA_CallMethodResult_clear(&result);
     for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
         ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_BADTOOMANYOPERATIONS);
     ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_BADTOOMANYOPERATIONS);
     ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NS0ID(SERVER), &nc), UA_STATUSCODE_GOOD);
+#ifdef UA_GENERATED_NAMESPACE_ZERO
+    /* Both the write and the nested read of ShutdownReason fit on a full stack. */
+    UA_LocalizedText reason = UA_LOCALIZEDTEXT("en", "Planned maintenance");
+    UA_Variant valueToWrite;
+    UA_Variant_setScalar(&valueToWrite, &reason, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, UA_NS0ID(SERVER_SERVERSTATUS_SHUTDOWNREASON),
+                                          valueToWrite), UA_STATUSCODE_GOOD);
+    UA_Variant status;
+    ck_assert_uint_eq(UA_Server_readValue(server, UA_NS0ID(SERVER_SERVERSTATUS), &status),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&status, &UA_TYPES[UA_TYPES_SERVERSTATUSDATATYPE]));
+    UA_ServerStatusDataType *data = (UA_ServerStatusDataType*)status.data;
+    ck_assert(UA_LocalizedText_equal(&reason, &data->shutdownReason));
+    UA_Variant_clear(&status);
+#endif
     for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
         ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(currentSession(server), &server->nullSession);

@@ -731,7 +731,7 @@ updateTargetsForState(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
             wv.nodeId = tvs->targetVariables[i].targetNodeId;
             wv.attributeId = tvs->targetVariables[i].attributeId;
             wv.indexRange = tvs->targetVariables[i].writeIndexRange;
-            res = writeNoAsync(psm->drv.server, &psm->drv.server->adminSession, &wv);
+            res = writeNoAsync(psm->drv.server, &wv, UA_WRITE_SERVICE);
         }
         UA_DataValue_clear(&wv.value);
         if(res != UA_STATUSCODE_GOOD)
@@ -1105,7 +1105,7 @@ UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         writeVal.indexRange = tv->writeIndexRange;
         writeVal.nodeId = tv->targetNodeId;
         writeVal.value = writeValue;
-        res = writeNoAsync(psm->drv.server, &psm->drv.server->adminSession, &writeVal);
+        res = writeNoAsync(psm->drv.server, &writeVal, UA_WRITE_SERVICE);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_INFO_PUBSUB(psm->logging, dsr,
                                "Error writing KeyFrame field %u: %s",
@@ -1387,8 +1387,7 @@ UA_PubSubDataSetReader_generateKeyFrameMessage(UA_Server *server,
             rvi.nodeId = ftv->targetNodeId;
             rvi.attributeId = ftv->attributeId;
             rvi.indexRange = ftv->writeIndexRange;
-            *dfv = readWithSession(server, &server->adminSession, &rvi,
-                                   UA_TIMESTAMPSTORETURN_NEITHER);
+            readNoAsync(server, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, dfv);
         }
 
         /* Deactivate statuscode? */

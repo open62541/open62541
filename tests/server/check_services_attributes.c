@@ -256,7 +256,9 @@ static UA_StatusCode
 writeAsPermissionSession(UA_WriteValue *value) {
     UA_StatusCode result = UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
-    UA_Boolean done = Operation_Write(server, permissionSession, value, &result);
+    ck_assert_uint_eq(pushSession(server, permissionSession), UA_STATUSCODE_GOOD);
+    UA_Boolean done = Operation_Write(server, value, &result, UA_WRITE_SERVICE);
+    popSession(server);
     unlockServer(server);
     ck_assert(done);
     return result;
@@ -1939,8 +1941,7 @@ START_TEST(WriteDataValue) {
 } END_TEST
 
 START_TEST(WriteDataValueUncertainStatus) {
-    /* Write a value with uncertain status and verify it can be read back.
-     * Previously, readWithReadValue treated any non-good status as error. */
+    /* An uncertain status still carries a value. */
     UA_NodeId nodeId = UA_NODEID_STRING(1, "the.answer");
     UA_DataValue dv;
     UA_DataValue_init(&dv);
@@ -2150,10 +2151,6 @@ START_TEST(ReadUnknownAttribute_returnsError) {
 } END_TEST
 
 START_TEST(ReadAccessLevel_adminSession_isFull) {
-    /* The public UA_Server_readAccessLevel goes through readWithSession,
-     * which calls getAccessLevel. The exact value returned depends on the
-     * node's accessLevel attribute. We just confirm the read succeeds and
-     * covers the getAccessLevel path. */
     UA_Byte al = 0;
     UA_StatusCode retval = UA_Server_readAccessLevel(
         server, UA_NODEID_STRING(1, "the.answer"), &al);
@@ -2367,13 +2364,15 @@ static UA_StatusCode
 readValueAsUser(void) {
     UA_Session session;
     UA_Session_init(&session);
+    session.state = UA_SESSIONSTATE_ACTIVATED;
     UA_ReadValueId rvi;
     UA_ReadValueId_init(&rvi);
     rvi.nodeId = accessLevelNodeId;
     rvi.attributeId = UA_ATTRIBUTEID_VALUE;
     lockServer(server);
-    UA_DataValue dv = readWithSession(server, &session, &rvi,
-                                      UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert_uint_eq(pushSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    popSession(server);
     UA_Session_clear(&session, server);
     unlockServer(server);
     UA_StatusCode res = dv.hasStatus ? dv.status : UA_STATUSCODE_GOOD;
@@ -2404,7 +2403,9 @@ writeValueAsUser(UA_StatusCode status, UA_DateTime sourceTimestamp) {
     }
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     lockServer(server);
-    Operation_Write(server, &session, &wv, &res);
+    ck_assert_uint_eq(pushSession(server, &session), UA_STATUSCODE_GOOD);
+    Operation_Write(server, &wv, &res, UA_WRITE_SERVICE);
+    popSession(server);
     UA_Session_clear(&session, server);
     unlockServer(server);
     return res;

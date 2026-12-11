@@ -78,53 +78,44 @@ attributeId2AttributeMask(UA_AttributeId id) {
 /* Access Control */
 /******************/
 
-/* Session for read operations can be NULL. For example for a MonitoredItem
- * where the underlying Subscription was detached during CloseSession. */
-
 static UA_UInt32
-getUserWriteMask(UA_Server *server, const UA_Session *session,
-                 const UA_NodeHead *head) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+getUserWriteMask(UA_Server *server, const UA_NodeHead *head) {
+    const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return 0xFFFFFFFF; /* the local admin user has all rights */
     return head->writeMask & server->config.accessControl.
         getUserRightsMask(server, &server->config.accessControl,
-                          session ? &session->sessionId : NULL,
-                          session ? session->context : NULL,
+                          &session->sessionId, session->context,
                           &head->nodeId, head->context);
 }
 
 static UA_Byte
-getAccessLevel(UA_Server *server, const UA_Session *session,
-               const UA_VariableNode *node) {
+getAccessLevel(UA_Server *server, const UA_VariableNode *node) {
+    const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return 0xFF; /* the local admin user has all rights */
     return node->accessLevel;
 }
 
 static UA_Byte
-getUserAccessLevel(UA_Server *server, const UA_Session *session,
-                   const UA_VariableNode *node) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+getUserAccessLevel(UA_Server *server, const UA_VariableNode *node) {
+    const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return 0xFF; /* the local admin user has all rights */
     return node->accessLevel & server->config.accessControl.
         getUserAccessLevel(server, &server->config.accessControl,
-                           session ? &session->sessionId : NULL,
-                           session ? session->context : NULL,
+                           &session->sessionId, session->context,
                            &node->head.nodeId, node->head.context);
 }
 
 static UA_Boolean
-getUserExecutable(UA_Server *server, const UA_Session *session,
-                  const UA_MethodNode *node) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+getUserExecutable(UA_Server *server, const UA_MethodNode *node) {
+    const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return true; /* the local admin user has all rights */
     return node->executable & server->config.accessControl.
         getUserExecutable(server, &server->config.accessControl,
-                          session ? &session->sessionId : NULL,
-                          session ? session->context : NULL,
+                          &session->sessionId, session->context,
                           &node->head.nodeId, node->head.context);
 }
 
@@ -134,15 +125,11 @@ getUserExecutable(UA_Server *server, const UA_Session *session,
 
 #ifdef UA_ENABLE_RBAC
 static UA_StatusCode
-readRolePermissions(UA_Server *server, UA_Session *session,
+readRolePermissions(UA_Server *server,
                     const UA_Node *node, UA_DataValue *v) {
+    UA_Session *session = currentSession(server);
     /* Check if the user has ReadRolePermissions permission on this node */
-    UA_UInt32 effectivePerms = 0;
-    UA_StatusCode retval = UA_Server_getEffectivePermissions(
-        server, &session->sessionId, &node->head.nodeId, &effectivePerms);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
+    UA_PermissionType effectivePerms = computeEffectivePermissions(server, node, session);
     if(!(effectivePerms & UA_PERMISSIONTYPE_READROLEPERMISSIONS))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
@@ -168,7 +155,7 @@ readRolePermissions(UA_Server *server, UA_Session *session,
     if(!permissions)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    retval = UA_STATUSCODE_GOOD;
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < rp->rolePermissionsSize; i++) {
         retval = UA_NodeId_copy(&rp->rolePermissions[i].roleId, &permissions[i].roleId);
         if(retval != UA_STATUSCODE_GOOD) {
@@ -184,8 +171,9 @@ readRolePermissions(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-readUserRolePermissions(UA_Server *server, UA_Session *session,
+readUserRolePermissions(UA_Server *server,
                         const UA_Node *node, UA_DataValue *v) {
+    UA_Session *session = currentSession(server);
     /* Return only the roles that the current session has been granted */
     size_t entriesSize = 0;
     UA_RolePermissionType *entries = NULL;
@@ -227,16 +215,15 @@ readIsAbstractAttribute(const UA_Node *node, UA_Variant *v) {
 }
 
 static UA_StatusCode
-readInternalValueAttribute(UA_Server *server, UA_Session *session,
+readInternalValueAttribute(UA_Server *server,
                            const UA_VariableNode *vn, UA_DataValue *v,
                            UA_NumericRange *rangeptr) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
 
     /* Update the value by the user callback */
     if(vn->valueSource.internal.notifications.onRead) {
         vn->valueSource.internal.notifications.
-            onRead(server, session ? &session->sessionId : NULL,
-                   session ? session->context : NULL, &vn->head.nodeId,
+            onRead(server, &session->sessionId, session->context, &vn->head.nodeId,
                    vn->head.context, rangeptr, &vn->valueSource.internal.value);
         vn = (const UA_VariableNode*)
             UA_NODESTORE_GET_SELECTIVE(server, &vn->head.nodeId,
@@ -259,16 +246,15 @@ readInternalValueAttribute(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-readExternalValueAttribute(UA_Server *server, UA_Session *session,
+readExternalValueAttribute(UA_Server *server,
                            const UA_VariableNode *vn, UA_DataValue *v,
                            UA_NumericRange *rangeptr) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
 
     /* Update the value by the user callback */
     if(vn->valueSource.external.notifications.onRead)
         vn->valueSource.external.notifications.
-            onRead(server, session ? &session->sessionId : NULL,
-                   session ? session->context : NULL, &vn->head.nodeId,
+            onRead(server, &session->sessionId, session->context, &vn->head.nodeId,
                    vn->head.context, rangeptr, *vn->valueSource.external.value);
 
     /* Reload the value pointer */
@@ -279,11 +265,11 @@ readExternalValueAttribute(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-readCallbackValueAttribute(UA_Server *server, UA_Session *session,
+readCallbackValueAttribute(UA_Server *server,
                            const UA_VariableNode *vn, UA_DataValue *v,
                            UA_TimestampsToReturn timestamps,
                            UA_NumericRange *rangeptr) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
 
     if(!vn->valueSource.callback.read)
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -291,8 +277,7 @@ readCallbackValueAttribute(UA_Server *server, UA_Session *session,
                                   timestamps == UA_TIMESTAMPSTORETURN_BOTH);
     UA_StatusCode retval = vn->valueSource.callback.
         read(server,
-             session ? &session->sessionId : NULL,
-             session ? session->context : NULL,
+             &session->sessionId, session->context,
              &vn->head.nodeId, vn->head.context,
              sourceTimeStamp, rangeptr, v);
     if(retval == UA_STATUSCODE_GOOD && v->hasValue &&
@@ -325,7 +310,7 @@ isNullableDataType(UA_Server *server, const UA_NodeId *dataType) {
 }
 
 static UA_StatusCode
-readValueAttributeComplete(UA_Server *server, UA_Session *session,
+readValueAttributeComplete(UA_Server *server,
                            const UA_VariableNode *vn, UA_TimestampsToReturn timestamps,
                            const UA_String *indexRange, UA_DataValue *v) {
     UA_EventLoop *el = server->config.eventLoop;
@@ -344,13 +329,13 @@ readValueAttributeComplete(UA_Server *server, UA_Session *session,
     /* Read from the value source */
     switch(vn->valueSourceType) {
     case UA_VALUESOURCETYPE_INTERNAL:
-        retval = readInternalValueAttribute(server, session, vn, v, rangeptr);
+        retval = readInternalValueAttribute(server, vn, v, rangeptr);
         break;
     case UA_VALUESOURCETYPE_EXTERNAL:
-        retval = readExternalValueAttribute(server, session, vn, v, rangeptr);
+        retval = readExternalValueAttribute(server, vn, v, rangeptr);
         break;
     case UA_VALUESOURCETYPE_CALLBACK:
-        retval = readCallbackValueAttribute(server, session, vn, v, timestamps, rangeptr);
+        retval = readCallbackValueAttribute(server, vn, v, timestamps, rangeptr);
         break;
     default:
         retval = UA_STATUSCODE_BADINTERNALERROR;
@@ -372,9 +357,11 @@ readValueAttributeComplete(UA_Server *server, UA_Session *session,
 }
 
 UA_StatusCode
-readValueAttributeRaw(UA_Server *server, UA_Session *session,
+readValueAttributeRaw(UA_Server *server,
                       const UA_VariableNode *vn, UA_DataValue *v) {
-    return readValueAttributeComplete(server, session, vn,
+    if(currentSession(server) == &server->nullSession)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    return readValueAttributeComplete(server, vn,
                                       UA_TIMESTAMPSTORETURN_NEITHER, NULL, v);
 }
 
@@ -450,7 +437,7 @@ enumPropertyMissing(UA_StatusCode s) {
 
 /* Build the EnumDefinition of a member-less Enumeration DataType from its
  * EnumValues or EnumStrings property (OPC UA Part 3 v1.05, 5.8.3). BadNotFound
- * if neither exists. Reads via adminSession, like the compiled-enum path. */
+ * if neither exists. */
 static UA_StatusCode
 buildEnumDefinitionFromProperties(UA_Server *server, const UA_NodeId *dataTypeId,
                                   UA_EnumDefinition *def) {
@@ -494,7 +481,7 @@ buildEnumDefinitionFromProperties(UA_Server *server, const UA_NodeId *dataTypeId
     /* Fall back to the EnumStrings property (implicit values 0..n-1) */
     UA_Variant_clear(&v);
     found = readObjectProperty(server, *dataTypeId,
-                               UA_QUALIFIEDNAME(0, "EnumStrings"), &v);
+                           UA_QUALIFIEDNAME(0, "EnumStrings"), &v);
     if(!enumPropertyMissing(found) && found != UA_STATUSCODE_GOOD) {
         res = found; /* Genuine read error, propagate */
         goto out;
@@ -625,12 +612,10 @@ buildEnumDefinitionFromOptionSetValues(UA_Server *server, const UA_NodeId *dataT
 /* Returns whether the operation is done or an async operation has been
  * triggered. */
 UA_Boolean
-Operation_ReadWithNode(UA_Server *server, UA_Session *session,
-                       const UA_Node *node,
-                       UA_TimestampsToReturn timestampsToReturn,
-                       const UA_ReadValueId *id, UA_DataValue *v,
-                       UA_Boolean *nonNullable) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+Operation_ReadWithNode(UA_Server *server, const UA_Node *node,
+                       UA_TimestampsToReturn timestampsToReturn, const UA_ReadValueId *id,
+                       UA_DataValue *v, UA_Boolean *nonNullable) {
+    UA_Session *session = currentSession(server);
     UA_assert(node != NULL);
     UA_LOG_TRACE_SESSION(server->config.logging, session,
                          "Read attribute %"PRIi32 " of Node %N",
@@ -659,13 +644,13 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
 
     /* Browse permits reading every attribute except Value and
      * RolePermissions, which have dedicated permission bits. */
-    if(session != &server->adminSession &&
-       id->attributeId != UA_ATTRIBUTEID_VALUE &&
-       id->attributeId != UA_ATTRIBUTEID_ROLEPERMISSIONS &&
-       (!session || !server->config.accessControl.allowBrowseNode(
-            server, &server->config.accessControl,
-            &session->sessionId, session->context,
-            &node->head.nodeId, node->head.context))) {
+    if(session == &server->nullSession ||
+       (session != &server->adminSession &&
+        id->attributeId != UA_ATTRIBUTEID_VALUE &&
+        id->attributeId != UA_ATTRIBUTEID_ROLEPERMISSIONS &&
+        !server->config.accessControl.allowBrowseNode(
+            server, &server->config.accessControl, &session->sessionId,
+            session->context, &node->head.nodeId, node->head.context))) {
         v->hasStatus = true;
         v->status = UA_STATUSCODE_BADUSERACCESSDENIED;
         addMissingTimestamps(server, v, timestampsToReturn, id->attributeId);
@@ -704,7 +689,7 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
                                           &UA_TYPES[UA_TYPES_UINT32]);
         break;
     case UA_ATTRIBUTEID_USERWRITEMASK: {
-        UA_UInt32 userWriteMask = getUserWriteMask(server, session, &node->head);
+        UA_UInt32 userWriteMask = getUserWriteMask(server, &node->head);
         retval = UA_Variant_setScalarCopy(&v->value, &userWriteMask,
                                           &UA_TYPES[UA_TYPES_UINT32]);
         break;
@@ -750,18 +735,18 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
             /* The access to a value variable is granted via the UserAccessLevel
              * attribute (masked with the AccessLevel attribute). Bad_NotReadable
              * if the AccessLevel itself does not allow reading. */
-            UA_Byte accessLevel = getAccessLevel(server, session, &node->variableNode);
+            UA_Byte accessLevel = getAccessLevel(server, &node->variableNode);
             if(!(accessLevel & (UA_ACCESSLEVELMASK_READ))) {
                 retval = UA_STATUSCODE_BADNOTREADABLE;
                 break;
             }
-            accessLevel = getUserAccessLevel(server, session, &node->variableNode);
+            accessLevel = getUserAccessLevel(server, &node->variableNode);
             if(!(accessLevel & (UA_ACCESSLEVELMASK_READ))) {
                 retval = UA_STATUSCODE_BADUSERACCESSDENIED;
                 break;
             }
         }
-        retval = readValueAttributeComplete(server, session, &node->variableNode,
+        retval = readValueAttributeComplete(server, &node->variableNode,
                                             timestampsToReturn, &id->indexRange, v);
         break;
     }
@@ -799,7 +784,7 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
     }
     case UA_ATTRIBUTEID_USERACCESSLEVEL: {
         CHECK_NODECLASS(UA_NODECLASS_VARIABLE);
-        UA_Byte userAccessLevel = getUserAccessLevel(server, session, &node->variableNode);
+        UA_Byte userAccessLevel = getUserAccessLevel(server, &node->variableNode);
         retval = UA_Variant_setScalarCopy(&v->value, &userAccessLevel,
                                           &UA_TYPES[UA_TYPES_BYTE]);
         break;
@@ -823,7 +808,7 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
     case UA_ATTRIBUTEID_USEREXECUTABLE: {
         CHECK_NODECLASS(UA_NODECLASS_METHOD);
         UA_Boolean userExecutable =
-            getUserExecutable(server, session, &node->methodNode);
+            getUserExecutable(server, &node->methodNode);
         retval = UA_Variant_setScalarCopy(&v->value, &userExecutable,
                                           &UA_TYPES[UA_TYPES_BOOLEAN]);
         break;
@@ -932,14 +917,14 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
     }
     case UA_ATTRIBUTEID_ROLEPERMISSIONS:
 #ifdef UA_ENABLE_RBAC
-        retval = readRolePermissions(server, session, node, v);
+        retval = readRolePermissions(server, node, v);
 #else
         retval = UA_STATUSCODE_BADATTRIBUTEIDINVALID;
 #endif
         break;
     case UA_ATTRIBUTEID_USERROLEPERMISSIONS:
 #ifdef UA_ENABLE_RBAC
-        retval = readUserRolePermissions(server, session, node, v);
+        retval = readUserRolePermissions(server, node, v);
 #else
         /* Without RBAC, return empty array */
         UA_Variant_setArray(&v->value, NULL, 0,
@@ -988,8 +973,7 @@ Operation_ReadWithNode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Operation_Read(UA_Server *server, UA_Session *session,
-               UA_TimestampsToReturn ttr,
+Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr,
                const UA_ReadValueId *rvi, UA_DataValue *dv, UA_Boolean *nonNullable) {
     /* Get the node (with only the selected attribute if the NodeStore supports that) */
     UA_UInt32 attrMask = attributeId2AttributeMask((UA_AttributeId)rvi->attributeId);
@@ -1003,7 +987,7 @@ Operation_Read(UA_Server *server, UA_Session *session,
     }
 
     /* Perform the read operation */
-    UA_Boolean done = Operation_ReadWithNode(server, session, node, ttr, rvi, dv, nonNullable);
+    UA_Boolean done = Operation_ReadWithNode(server, node, ttr, rvi, dv, nonNullable);
     UA_NODESTORE_RELEASE(server, node);
     return done;
 }
@@ -1025,13 +1009,19 @@ readWithSession(UA_Server *server, UA_Session *session,
         return dv;
     }
 
-    readNoAsync(server, session, NULL, ttr, item, &dv);
+    dv.status = pushSession(server, session);
+    if(dv.status == UA_STATUSCODE_GOOD) {
+        readNoAsync(server, ttr, item, &dv);
+        popSession(server);
+    } else {
+        dv.hasStatus = true;
+    }
     return dv;
 }
 
-static UA_StatusCode
-readAttribute(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
-                  const UA_AttributeId attributeId, void *v) {
+UA_StatusCode
+readAttribute(UA_Server *server, const UA_NodeId *nodeId,
+              const UA_AttributeId attributeId, void *v) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Call the read service */
@@ -1039,8 +1029,9 @@ readAttribute(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     UA_ReadValueId_init(&item);
     item.nodeId = *nodeId;
     item.attributeId = attributeId;
-    UA_DataValue dv = readWithSession(server, session,
-                                      &item, UA_TIMESTAMPSTORETURN_NEITHER);
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    readNoAsync(server, UA_TIMESTAMPSTORETURN_NEITHER, &item, &dv);
 
     /* Check the return value */
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
@@ -1068,12 +1059,6 @@ readAttribute(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     return retval;
 }
 
-UA_StatusCode
-readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
-                  const UA_AttributeId attributeId, void *v) {
-    return readAttribute(server, &server->adminSession, nodeId, attributeId, v);
-}
-
 /* Exposes the Read service to local users */
 UA_DataValue
 UA_Server_read(UA_Server *server, const UA_ReadValueId *item,
@@ -1081,11 +1066,7 @@ UA_Server_read(UA_Server *server, const UA_ReadValueId *item,
     lockServer(server);
     UA_DataValue dv;
     UA_DataValue_init(&dv);
-    UA_Session *session = getServiceSession(server, &dv.status);
-    if(dv.status == UA_STATUSCODE_GOOD)
-        dv = readWithSession(server, session, item, timestamps);
-    else
-        dv.hasStatus = true;
+    readNoAsync(server, timestamps, item, &dv);
     unlockServer(server);
     return dv;
 }
@@ -1095,13 +1076,10 @@ UA_Server_read(UA_Server *server, const UA_ReadValueId *item,
 static UA_StatusCode
 __Server_read(UA_Server *server, const UA_NodeId *nodeId,
                  const UA_AttributeId attributeId, void *v) {
-   lockServer(server);
-   UA_StatusCode retval;
-   UA_Session *session = getServiceSession(server, &retval);
-   if(retval == UA_STATUSCODE_GOOD)
-       retval = readAttribute(server, session, nodeId, attributeId, v);
-   unlockServer(server);
-   return retval;
+    lockServer(server);
+    UA_StatusCode retval = readAttribute(server, nodeId, attributeId, v);
+    unlockServer(server);
+    return retval;
 }
 
 UA_StatusCode
@@ -1222,10 +1200,41 @@ UA_Server_readAccessRestrictions(UA_Server *server, const UA_NodeId nodeId,
     return __Server_read(server, &nodeId, UA_ATTRIBUTEID_ACCESSRESTRICTIONS, out);
 }
 
+static UA_WriteValue
+attributeWriteValue(const UA_NodeId *nodeId, UA_AttributeId attributeId,
+                    const void *attr, const UA_DataType *attr_type) {
+    UA_WriteValue wvalue;
+    UA_WriteValue_init(&wvalue);
+    wvalue.nodeId = *nodeId;
+    wvalue.attributeId = attributeId;
+    wvalue.value.hasValue = true;
+    if(attr_type == &UA_TYPES[UA_TYPES_VARIANT]) {
+        wvalue.value.value = *(const UA_Variant*)attr;
+    } else if(attr_type == &UA_TYPES[UA_TYPES_DATAVALUE]) {
+        wvalue.value = *(const UA_DataValue*)attr;
+    } else {
+        /* The write operation borrows the attribute value. */
+        UA_Variant_setScalar(&wvalue.value.value,
+                             (void*)(uintptr_t)attr, attr_type);
+    }
+    return wvalue;
+}
+
+UA_StatusCode
+writeAttribute(UA_Server *server, const UA_NodeId *nodeId, UA_AttributeId attributeId,
+               const void *value, const UA_DataType *type, UA_WriteOrigin origin) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_assert(origin != UA_WRITE_ADDNODE || attributeId == UA_ATTRIBUTEID_VALUE ||
+              attributeId == UA_ATTRIBUTEID_DATATYPE || attributeId == UA_ATTRIBUTEID_ARRAYDIMENSIONS);
+    UA_assert(origin != UA_WRITE_SERVER_PROPERTY || attributeId == UA_ATTRIBUTEID_VALUE ||
+              attributeId == UA_ATTRIBUTEID_ACCESSLEVEL);
+    UA_WriteValue wv = attributeWriteValue(nodeId, attributeId, value, type);
+    return writeNoAsync(server, &wv, origin);
+}
+
 static UA_StatusCode
-accessObjectProperty(UA_Server *server, UA_Session *session, const UA_NodeId objectId,
-                     const UA_QualifiedName propertyName, UA_Variant *readValue,
-                     const UA_Variant *writeValue) {
+findObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                   UA_NodeId *propertyId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Create a BrowsePath to get the target NodeId */
@@ -1243,29 +1252,45 @@ accessObjectProperty(UA_Server *server, UA_Session *session, const UA_NodeId obj
     bp.relativePath.elements = &rpe;
 
     UA_StatusCode retval;
-    UA_BrowsePathResult bpr = translateBrowsePathWithSession(server, session, &bp);
-    if(bpr.statusCode != UA_STATUSCODE_GOOD || bpr.targetsSize < 1) {
-        retval = bpr.statusCode;
-        UA_BrowsePathResult_clear(&bpr);
+    if(!getServiceSession(server, &retval))
         return retval;
+    UA_BrowsePathResult bpr = translateBrowsePathWithSession(server, currentSession(server), &bp);
+    retval = bpr.statusCode;
+    if(retval == UA_STATUSCODE_GOOD) {
+        if(bpr.targetsSize == 0) {
+            retval = UA_STATUSCODE_BADNOMATCH;
+        } else {
+            *propertyId = bpr.targets[0].targetId.nodeId;
+            UA_NodeId_init(&bpr.targets[0].targetId.nodeId);
+        }
     }
-
-    /* Use the first result from the BrowsePath */
-    const UA_NodeId *id = &bpr.targets[0].targetId.nodeId;
-    if(writeValue)
-        retval = writeAttribute(server, session, id, UA_ATTRIBUTEID_VALUE,
-                                writeValue, &UA_TYPES[UA_TYPES_VARIANT]);
-    else
-        retval = readAttribute(server, session, id, UA_ATTRIBUTEID_VALUE, readValue);
-
     UA_BrowsePathResult_clear(&bpr);
     return retval;
 }
 
 UA_StatusCode
-readObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                   const UA_QualifiedName propertyName, UA_Variant *value) {
-    return accessObjectProperty(server, &server->adminSession, objectId, propertyName, value, NULL);
+readObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                   UA_Variant *value) {
+    UA_NodeId id;
+    UA_StatusCode res = findObjectProperty(server, objectId, propertyName, &id);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = readAttribute(server, &id, UA_ATTRIBUTEID_VALUE, value);
+        UA_NodeId_clear(&id);
+    }
+    return res;
+}
+
+UA_StatusCode
+writeObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                    const UA_Variant *value, UA_WriteOrigin origin) {
+    UA_NodeId id;
+    UA_StatusCode res = findObjectProperty(server, objectId, propertyName, &id);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = writeAttribute(server, &id, UA_ATTRIBUTEID_VALUE, value,
+                             &UA_TYPES[UA_TYPES_VARIANT], origin);
+        UA_NodeId_clear(&id);
+    }
+    return res;
 }
 
 UA_StatusCode
@@ -1273,10 +1298,7 @@ UA_Server_readObjectProperty(UA_Server *server, const UA_NodeId objectId,
                              const UA_QualifiedName propertyName,
                              UA_Variant *value) {
     lockServer(server);
-    UA_StatusCode retval;
-    UA_Session *session = getServiceSession(server, &retval);
-    if(retval == UA_STATUSCODE_GOOD)
-        retval = accessObjectProperty(server, session, objectId, propertyName, value, NULL);
+    UA_StatusCode retval = readObjectProperty(server, objectId, propertyName, value);
     unlockServer(server);
     return retval;
 }
@@ -1334,8 +1356,9 @@ compatibleDataTypes(UA_Server *server, const UA_NodeId *dataType,
  * number of elements shall be equal to the value of the ValueRank Attribute.
  * This Attribute shall be null if ValueRank <= 0. */
 UA_Boolean
-compatibleValueRankArrayDimensions(UA_Server *server, UA_Session *session,
+compatibleValueRankArrayDimensions(UA_Server *server,
                                    UA_Int32 valueRank, size_t arrayDimensionsSize) {
+    UA_Session *session = currentSession(server);
     /* ValueRank invalid */
     if(valueRank < UA_VALUERANK_SCALAR_OR_ONE_DIMENSION) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
@@ -1494,10 +1517,11 @@ static const char *reason_ValueArrayDimensions = "ArrayDimensions of the value a
 static const char *reason_ValueValueRank = "ValueRank of the value is incompatible";
 
 UA_Boolean
-compatibleValue(UA_Server *server, UA_Session *session, const UA_NodeId *targetDataTypeId,
+compatibleValue(UA_Server *server, const UA_NodeId *targetDataTypeId,
                 UA_Int32 targetValueRank, size_t targetArrayDimensionsSize,
                 const UA_UInt32 *targetArrayDimensions, const UA_Variant *value,
                 const UA_NumericRange *range, const char **reason) {
+    UA_Session *session = currentSession(server);
     /* Empty value */
     if(UA_Variant_isEmpty(value)) {
         /* Empty value is allowed for BaseDataType */
@@ -1639,7 +1663,7 @@ adjustValueType(UA_Server *server, UA_Variant *value,
 }
 
 static UA_StatusCode
-writeArrayDimensionsAttribute(UA_Server *server, UA_Session *session,
+writeArrayDimensionsAttribute(UA_Server *server,
                               UA_VariableNode *node, const UA_VariableTypeNode *type,
                               size_t arrayDimensionsSize, UA_UInt32 *arrayDimensions) {
     UA_assert(node != NULL);
@@ -1655,7 +1679,7 @@ writeArrayDimensionsAttribute(UA_Server *server, UA_Session *session,
     }
 
     /* Check that the array dimensions match with the valuerank */
-    if(!compatibleValueRankArrayDimensions(server, session, node->valueRank,
+    if(!compatibleValueRankArrayDimensions(server, node->valueRank,
                                            arrayDimensionsSize)) {
         UA_LOG_DEBUG(server->config.logging, UA_LOGCATEGORY_SERVER,
                      "Cannot write the ArrayDimensions. The ValueRank does not match.");
@@ -1675,7 +1699,7 @@ writeArrayDimensionsAttribute(UA_Server *server, UA_Session *session,
     /* Check if the current value is compatible with the array dimensions */
     UA_DataValue value;
     UA_DataValue_init(&value);
-    UA_StatusCode retval = readValueAttribute(server, session, node, &value);
+    UA_StatusCode retval = readValueAttribute(server, node, &value);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     if(value.hasValue) {
@@ -1705,7 +1729,7 @@ writeArrayDimensionsAttribute(UA_Server *server, UA_Session *session,
 
 /* Stack layout: ... | node | type */
 static UA_StatusCode
-writeValueRank(UA_Server *server, UA_Session *session,
+writeValueRank(UA_Server *server,
                UA_VariableNode *node, const UA_VariableTypeNode *type,
                UA_Int32 valueRank) {
     UA_assert(node != NULL);
@@ -1738,7 +1762,7 @@ writeValueRank(UA_Server *server, UA_Session *session,
            dimensions zero indicate a scalar for compatibleValueRankArrayDimensions. */
         UA_DataValue value;
         UA_DataValue_init(&value);
-        UA_StatusCode retval = readValueAttribute(server, session, node, &value);
+        UA_StatusCode retval = readValueAttribute(server, node, &value);
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
         if(!value.hasValue || !value.value.type) {
@@ -1750,7 +1774,7 @@ writeValueRank(UA_Server *server, UA_Session *session,
             arrayDims = 1;
         UA_DataValue_clear(&value);
     }
-    if(!compatibleValueRankArrayDimensions(server, session, valueRank, arrayDims))
+    if(!compatibleValueRankArrayDimensions(server, valueRank, arrayDims))
         return UA_STATUSCODE_BADTYPEMISMATCH;
 
     /* All good, apply the change */
@@ -1759,7 +1783,7 @@ writeValueRank(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-writeDataTypeAttribute(UA_Server *server, UA_Session *session,
+writeDataTypeAttribute(UA_Server *server,
                        UA_VariableNode *node, const UA_VariableTypeNode *type,
                        const UA_NodeId *dataType) {
     UA_assert(node != NULL);
@@ -1778,12 +1802,12 @@ writeDataTypeAttribute(UA_Server *server, UA_Session *session,
     /* Check if the current value would match the new type */
     UA_DataValue value;
     UA_DataValue_init(&value);
-    UA_StatusCode retval = readValueAttribute(server, session, node, &value);
+    UA_StatusCode retval = readValueAttribute(server, node, &value);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     if(value.hasValue) {
         const char *reason; /* temp value */
-        if(!compatibleValue(server, session, dataType, node->valueRank,
+        if(!compatibleValue(server, dataType, node->valueRank,
                             node->arrayDimensionsSize, node->arrayDimensions,
                             &value.value, NULL, &reason))
             retval = UA_STATUSCODE_BADTYPEMISMATCH;
@@ -1850,11 +1874,11 @@ writeInternalValueAttribute(UA_DataValue *oldValue,
 }
 
 static UA_StatusCode
-writeNodeValueAttribute(UA_Server *server, UA_Session *session,
+writeNodeValueAttribute(UA_Server *server,
                         UA_VariableNode *node, const UA_DataValue *value,
                         const UA_String *indexRange) {
+    UA_Session *session = currentSession(server);
     UA_assert(node != NULL);
-    UA_assert(session != NULL);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Parse the range */
@@ -1879,7 +1903,7 @@ writeNodeValueAttribute(UA_Server *server, UA_Session *session,
         adjustValueType(server, &adjustedValue.value, &node->dataType);
 
         /* Check the type */
-        if(!compatibleValue(server, session, &node->dataType, node->valueRank,
+        if(!compatibleValue(server, &node->dataType, node->valueRank,
                             node->arrayDimensionsSize, node->arrayDimensions,
                             &adjustedValue.value, rangeptr, &reason)) {
             if(session == &server->adminSession) {
@@ -2037,7 +2061,7 @@ writeIsAbstract(UA_Node *node, UA_Boolean value) {
  * (Bad_UserAccessDenied). The local admin session (UA_Server_write) is not
  * restricted by the WriteMask. */
 #define CHECK_USERWRITEMASK(mask)                                       \
-    if(session != &server->adminSession &&                              \
+    if(!initializing && session != &server->adminSession &&             \
        !(node->head.writeMask & (mask))) {                              \
         retval = UA_STATUSCODE_BADNOTWRITABLE;                          \
         break;                                                          \
@@ -2090,7 +2114,7 @@ updateLocalizedText(const UA_LocalizedText *source, UA_LocalizedText *target) {
  * calls. Async writes enter here when Operation_Write is resumed. */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
 static void
-triggerImmediateDataChange(UA_Server *server, UA_Session *session,
+triggerImmediateDataChange(UA_Server *server,
                            UA_Node *node, const UA_WriteValue *wvalue) {
     if(server->state != UA_LIFECYCLESTATE_STARTED)
         return;
@@ -2142,12 +2166,7 @@ triggerImmediateDataChange(UA_Server *server, UA_Session *session,
         }
         if(mon->itemToMonitor.attributeId != wvalue->attributeId)
             continue;
-        /* TODO: Allow async read for datachanges */
-        UA_DataValue value;
-        UA_DataValue_init(&value);
-        readNoAsync(server, session, node, mon->timestampsToReturn,
-                    &mon->itemToMonitor, &value);
-        UA_MonitoredItem_processSampledValue(server, mon, &value);
+        UA_MonitoredItem_sampleWithNode(server, mon, node);
     }
     for(size_t i = 0; i < count; i++)
         UA_MonitoredItem_release(server, items[i]);
@@ -2160,12 +2179,12 @@ triggerImmediateDataChange(UA_Server *server, UA_Session *session,
  * &wvalue->value is used as the key to find async operation entries when they
  * are registered. So that pointer needs to be stable. */
 static UA_StatusCode
-copyAttributeIntoNode(UA_Server *server, UA_Session *session,
-                      UA_Node *node, void *context /* UA_WriteValue */) {
-    const UA_WriteValue *wvalue = (const UA_WriteValue*)context;
-    UA_assert(session != NULL);
+copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wvalue,
+                      UA_Boolean initializing) {
+    UA_Session *session = currentSession(server);
     const void *value = wvalue->value.value.data;
-    UA_UInt32 userWriteMask = getUserWriteMask(server, session, &node->head);
+    UA_UInt32 userWriteMask = initializing ? UA_UINT32_MAX :
+        getUserWriteMask(server, &node->head);
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
 
     UA_LOG_TRACE_SESSION(server->config.logging, session,
@@ -2246,12 +2265,13 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
             /* The access to a value variable is granted via the UserAccessLevel
              * attribute (masked with the AccessLevel attribute). Bad_NotWritable
              * if the AccessLevel itself does not allow writing. */
-            UA_Byte accessLevel = getAccessLevel(server, session, &node->variableNode);
+            UA_Byte accessLevel = initializing ? 0xff : getAccessLevel(server, &node->variableNode);
             if(!(accessLevel & (UA_ACCESSLEVELMASK_WRITE))) {
                 retval = UA_STATUSCODE_BADNOTWRITABLE;
                 break;
             }
-            UA_Byte userAccessLevel = getUserAccessLevel(server, session, &node->variableNode);
+            UA_Byte userAccessLevel = initializing ? 0xff :
+                getUserAccessLevel(server, &node->variableNode);
             if(!(userAccessLevel & (UA_ACCESSLEVELMASK_WRITE))) {
                 retval = UA_STATUSCODE_BADUSERACCESSDENIED;
                 break;
@@ -2312,7 +2332,7 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
         } else { /* UA_NODECLASS_VARIABLETYPE */
             CHECK_USERWRITEMASK(UA_WRITEMASK_VALUEFORVARIABLETYPE);
         }
-        retval = writeNodeValueAttribute(server, session, &node->variableNode,
+        retval = writeNodeValueAttribute(server, &node->variableNode,
                                          &wvalue->value, &wvalue->indexRange);
         if(retval == UA_STATUSCODE_GOOD && semanticChange)
             recordSemanticPropertyChange(server, &node->head);
@@ -2322,7 +2342,7 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
         CHECK_USERWRITEMASK(UA_WRITEMASK_DATATYPE);
         CHECK_DATATYPE_SCALAR(NODEID);
         GET_NODETYPE;
-        retval = writeDataTypeAttribute(server, session, &node->variableNode,
+        retval = writeDataTypeAttribute(server, &node->variableNode,
                                         type, (const UA_NodeId*)value);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)type);
         break;
@@ -2331,7 +2351,7 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
         CHECK_USERWRITEMASK(UA_WRITEMASK_VALUERANK);
         CHECK_DATATYPE_SCALAR(INT32);
         GET_NODETYPE;
-        retval = writeValueRank(server, session, &node->variableNode,
+        retval = writeValueRank(server, &node->variableNode,
                                 type, *(const UA_Int32*)value);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)type);
         break;
@@ -2340,7 +2360,7 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
         CHECK_USERWRITEMASK(UA_WRITEMASK_ARRAYDIMENSIONS);
         CHECK_DATATYPE_ARRAY(UINT32);
         GET_NODETYPE;
-        retval = writeArrayDimensionsAttribute(server, session, &node->variableNode,
+        retval = writeArrayDimensionsAttribute(server, &node->variableNode,
                                                type, wvalue->value.value.arrayLength,
                                                (UA_UInt32 *)wvalue->value.value.data);
         UA_NODESTORE_RELEASE(server, (const UA_Node*)type);
@@ -2399,18 +2419,16 @@ copyAttributeIntoNode(UA_Server *server, UA_Session *session,
 
     /* Trigger MonitoredItems with no SamplingInterval */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
-    triggerImmediateDataChange(server, session, node, wvalue);
+    triggerImmediateDataChange(server, node, wvalue);
 #endif
 
     return UA_STATUSCODE_GOOD;
 }
 
-UA_Boolean
-Operation_WriteWithNode(UA_Server *server, UA_Session *session,
-                        UA_Node *node, const UA_WriteValue *wv,
-                        UA_StatusCode *result) {
+static UA_Boolean
+Operation_WriteWithNode(UA_Server *server, UA_Node *node,
+                        const UA_WriteValue *wv, UA_StatusCode *result, UA_WriteOrigin origin) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_assert(session != NULL);
     UA_assert(node != NULL);
     UA_assert(UA_NodeId_equal(&node->head.nodeId, &wv->nodeId));
     beginModelChange(server);
@@ -2435,6 +2453,7 @@ Operation_WriteWithNode(UA_Server *server, UA_Session *session,
     /* Get the old value for the audit event */
 #ifdef UA_ENABLE_AUDITING
     UA_DataValue oldValue;
+    UA_DataValue_init(&oldValue);
     if(!server->preventAuditEventRecursion && server->config.auditingEnabled &&
        server->config.auditWriteUpdateEnabled) {
         server->preventAuditEventRecursion = true;
@@ -2443,17 +2462,14 @@ Operation_WriteWithNode(UA_Server *server, UA_Session *session,
         rvi.nodeId = wv->nodeId;
         rvi.attributeId = wv->attributeId;
         rvi.indexRange = wv->indexRange;
-        UA_DataValue_init(&oldValue);
-        readNoAsync(server, session, node, UA_TIMESTAMPSTORETURN_NEITHER,
-                    &rvi, &oldValue);
+        readNoAsyncWithNode(server, node, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &oldValue);
         server->preventAuditEventRecursion = false;
-    } else {
-        UA_DataValue_init(&oldValue);
     }
 #endif
 
-    *result = copyAttributeIntoNode(server, session, node,
-                                    (void*)(uintptr_t)wv);
+    UA_Boolean initializing = origin == UA_WRITE_SERVER_PROPERTY ||
+        (origin == UA_WRITE_ADDNODE && !node->head.constructed);
+    *result = copyAttributeIntoNode(server, node, wv, initializing);
     UA_Boolean done = (*result != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY);
 
     /* Only DataType changes are structural model changes. ValueRank and
@@ -2469,6 +2485,7 @@ Operation_WriteWithNode(UA_Server *server, UA_Session *session,
      * TODO: Audit events for async writes. */
 #ifdef UA_ENABLE_AUDITING
     if(done && server->config.auditingEnabled && server->config.auditWriteUpdateEnabled) {
+        UA_Session *session = currentSession(server);
         auditWriteUpdateEvent(server, session->channel, session,
                               (*result == UA_STATUSCODE_GOOD),
                               &wv->nodeId, wv->attributeId, wv->indexRange,
@@ -2482,8 +2499,13 @@ Operation_WriteWithNode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Operation_Write(UA_Server *server, UA_Session *session,
-                const UA_WriteValue *wv, UA_StatusCode *result) {
+Operation_Write(UA_Server *server, const UA_WriteValue *wv, UA_StatusCode *result,
+                UA_WriteOrigin origin) {
+    if(currentSession(server) == &server->nullSession) {
+        *result = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return true;
+    }
+
     /* Validation uses attributes beyond the one being written. Changes to the
      * variable definition also check the type, its subtypes and its instances. */
     UA_ReferenceTypeSet refs = UA_REFERENCETYPESET_NONE;
@@ -2510,7 +2532,7 @@ Operation_Write(UA_Server *server, UA_Session *session,
         return true;
     }
 
-    UA_Boolean done = Operation_WriteWithNode(server, session, node, wv, result);
+    UA_Boolean done = Operation_WriteWithNode(server, node, wv, result, origin);
     UA_NODESTORE_RELEASE(server, node);
     return done;
 }
@@ -2518,51 +2540,18 @@ Operation_Write(UA_Server *server, UA_Session *session,
 UA_StatusCode
 UA_Server_write(UA_Server *server, const UA_WriteValue *value) {
     lockServer(server);
-    UA_StatusCode res;
-    UA_Session *session = getServiceSession(server, &res);
-    if(res == UA_STATUSCODE_GOOD)
-        res = writeNoAsync(server, session, value);
+    UA_StatusCode res = writeNoAsync(server, value, UA_WRITE_SERVICE);
     unlockServer(server);
     return res;
 }
 
-/* Convenience function to be wrapped into inline functions */
 static UA_StatusCode
-__Server_write(UA_Server *server, const UA_NodeId *nodeId,
-               const UA_AttributeId attributeId,
+__Server_write(UA_Server *server, const UA_NodeId *nodeId, UA_AttributeId attributeId,
                const UA_DataType *attr_type, const void *attr) {
     lockServer(server);
-    UA_StatusCode res;
-    UA_Session *session = getServiceSession(server, &res);
-    if(res == UA_STATUSCODE_GOOD)
-        res = writeAttribute(server, session, nodeId, attributeId, attr, attr_type);
+    UA_StatusCode res = writeAttribute(server, nodeId, attributeId, attr, attr_type, UA_WRITE_SERVICE);
     unlockServer(server);
     return res;
-}
-
-/* Internal convenience function */
-UA_StatusCode
-writeAttribute(UA_Server *server, UA_Session *session,
-               const UA_NodeId *nodeId, const UA_AttributeId attributeId,
-               const void *attr, const UA_DataType *attr_type) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_WriteValue wvalue;
-    UA_WriteValue_init(&wvalue);
-    wvalue.nodeId = *nodeId;
-    wvalue.attributeId = attributeId;
-    wvalue.value.hasValue = true;
-    if(attr_type == &UA_TYPES[UA_TYPES_VARIANT]) {
-        wvalue.value.value = *(const UA_Variant*)attr;
-    } else if(attr_type == &UA_TYPES[UA_TYPES_DATAVALUE]) {
-        wvalue.value = *(const UA_DataValue*)attr;
-    } else {
-        /* hacked cast. the target WriteValue is used as const anyway */
-        UA_Variant_setScalar(&wvalue.value.value,
-                             (void*)(uintptr_t)attr, attr_type);
-    }
-
-    return writeNoAsync(server, session, &wvalue);
 }
 
 UA_StatusCode
@@ -2703,11 +2692,11 @@ UA_Server_writeAccessRestrictions(UA_Server *server, const UA_NodeId nodeId,
 UA_Boolean
 Service_HistoryRead(UA_Server *server,
                     const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_HistoryReadRequest *request = (const UA_HistoryReadRequest*)request_;
     UA_HistoryReadResponse *response = (UA_HistoryReadResponse*)response_;
-    UA_assert(session != NULL);
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     if(server->config.historyDatabase.context == NULL) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADNOTSUPPORTED;
         return true;
@@ -2847,11 +2836,11 @@ Service_HistoryRead(UA_Server *server,
 UA_Boolean
 Service_HistoryUpdate(UA_Server *server,
                       const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_HistoryUpdateRequest *request = (const UA_HistoryUpdateRequest*)request_;
     UA_HistoryUpdateResponse *response = (UA_HistoryUpdateResponse*)response_;
-    UA_assert(session != NULL);
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
 
     /* Nothing to do if the request carries no update details. UA_Array_new(0)
      * returns the non-NULL empty-array sentinel, so without this check the
@@ -2936,29 +2925,10 @@ UA_Server_writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
                               const UA_QualifiedName propertyName,
                               const UA_Variant value) {
     lockServer(server);
-    UA_StatusCode retVal;
-    UA_Session *session = getServiceSession(server, &retVal);
-    if(retVal == UA_STATUSCODE_GOOD)
-        retVal = accessObjectProperty(server, session, objectId, propertyName, NULL, &value);
+    UA_StatusCode retVal = writeObjectProperty(server, objectId, propertyName,
+                                               &value, UA_WRITE_SERVICE);
     unlockServer(server);
     return retVal;
-}
-
-UA_StatusCode
-writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                    const UA_QualifiedName propertyName,
-                    const UA_Variant value) {
-    return accessObjectProperty(server, &server->adminSession, objectId, propertyName, NULL, &value);
-}
-
-UA_StatusCode
-writeObjectProperty_scalar(UA_Server *server, const UA_NodeId objectId,
-                                     const UA_QualifiedName propertyName,
-                                     const void *value, const UA_DataType *type) {
-    UA_Variant var;
-    UA_Variant_init(&var);
-    UA_Variant_setScalar(&var, (void*)(uintptr_t)value, type);
-    return writeObjectProperty(server, objectId, propertyName, var);
 }
 
 UA_StatusCode UA_EXPORT
