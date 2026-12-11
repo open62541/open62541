@@ -239,10 +239,12 @@ ValidatePublishSubscribe(
         UA_Variant_clear(&writeValue);
     }
 
-    /* Advance once for the expected publication. */
+    /* Trigger the first publication, then give the receiver time to drain
+     * queued datagrams between subsequent publishing intervals. */
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
     UA_fakeSleep(Sleep_ms);
     for(size_t attempt = 0; attempt < 1000; attempt++) {
-        UA_Server_run_iterate(server, false);
+        ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
         UA_Boolean done = true;
         for(UA_UInt32 i = 0; i < NoOfTestVars; i++) {
             tmpValue = TestValue + (UA_Int32)i;
@@ -259,6 +261,7 @@ ValidatePublishSubscribe(
         }
         if(done)
             return;
+        UA_fakeSleep(1);
     }
 
     ck_abort_msg("The subscriber values did not converge after 1000 iterations");
