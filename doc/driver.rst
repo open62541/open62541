@@ -10,6 +10,12 @@ Drivers are created separately and added to a server after the server has been
 initialized. See the :ref:`drivers` for the
 generic ``UA_Driver`` interface and lifecycle hooks.
 
+When a client invokes a driver Method, local service calls made by the driver
+inherit the client's :ref:`current session <server-session-handling>`. For
+example, a client may have permission to delete a file through a Method while
+its session lacks permission to delete the corresponding address-space node.
+Check the result of the node operation before discarding the driver's record.
+
 .. toctree::
 
    driver_mdns

@@ -900,7 +900,6 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
 
 UA_StatusCode
 addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connection) {
-    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     if(connection->config.name.length > 512)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     char connectionName[513];
@@ -909,15 +908,18 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
 
     UA_ObjectAttributes attr = UA_ObjectAttributes_default;
     attr.displayName = UA_LOCALIZEDTEXT("", connectionName);
-    retVal |= addNode_begin(server, UA_NODECLASS_OBJECT,
-                            UA_NODEID_NUMERIC(1, 0), /* Generate a new id */
-                            UA_NS0ID(PUBLISHSUBSCRIBE),
-                            UA_NS0ID(HASPUBSUBCONNECTION),
-                            UA_QUALIFIEDNAME(0, connectionName),
-                            UA_NS0ID(PUBSUBCONNECTIONTYPE),
-                            (const UA_NodeAttributes*)&attr,
-                            &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
-                            NULL, &connection->head.identifier);
+    UA_StatusCode retVal =
+        addNode_begin(server, UA_NODECLASS_OBJECT,
+                      UA_NODEID_NUMERIC(1, 0), /* Generate a new id */
+                      UA_NS0ID(PUBLISHSUBSCRIBE),
+                      UA_NS0ID(HASPUBSUBCONNECTION),
+                      UA_QUALIFIEDNAME(0, connectionName),
+                      UA_NS0ID(PUBSUBCONNECTIONTYPE),
+                      (const UA_NodeAttributes*)&attr,
+                      &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                      NULL, &connection->head.identifier);
+    if(retVal != UA_STATUSCODE_GOOD)
+        return retVal;
 
     attr.displayName = UA_LOCALIZEDTEXT("", "Address");
     retVal |= addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
@@ -925,7 +927,11 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
                       UA_QUALIFIEDNAME(0, "Address"), UA_NS0ID(NETWORKADDRESSURLTYPE),
                       &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
 
-    retVal |= addNode_finish(server, &server->adminSession, &connection->head.identifier);
+    UA_StatusCode res = addNode_finish(server, &connection->head.identifier);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_NodeId_clear(&connection->head.identifier);
+        return res;
+    }
 
     /* Locate the instantiated address and configuration properties before
      * populating them from the runtime connection. */

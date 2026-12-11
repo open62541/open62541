@@ -472,10 +472,9 @@ getSessionByIdOrAdmin(UA_Server *server, const UA_NodeId *sessionId) {
 /* Calls the callback with the node retrieved from the nodestore on top of the
  * stack. Either a copy or the original node for in-situ editing. Depends on
  * multithreading and the nodestore.*/
-typedef UA_StatusCode (*UA_EditNodeCallback)(UA_Server*, UA_Session*,
-                                             UA_Node *node, void*);
+typedef UA_StatusCode (*UA_EditNodeCallback)(UA_Node *node, void *data);
 UA_StatusCode
-editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+editNode(UA_Server *server, const UA_NodeId *nodeId,
          UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
          UA_BrowseDirection referenceDirections,
          UA_EditNodeCallback callback, void *data);
@@ -1161,7 +1160,7 @@ struct BrowseOpts {
 
 /* Return all matching references without creating a continuation point. */
 UA_BrowseResult
-browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd);
+browseAll(UA_Server *server, const UA_BrowseDescription *bd);
 
 /* Browse a node already borrowed from the nodestore. The caller must hold the
  * service mutex and keep the node alive for the duration of the operation. */
@@ -1213,12 +1212,12 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
 
 /* Creates a new node in the nodestore. */
 UA_StatusCode
-addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
+addNode_raw(UA_Server *server, void *nodeContext,
             const UA_AddNodesItem *item, UA_NodeId *outNewNodeId);
 
 /* Check the reference to the parent node; Add references. */
 UA_StatusCode
-addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId);
 
@@ -1226,19 +1225,18 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
  * defining references and runs the early constructors. Deletes the raw node
  * on failure. */
 UA_StatusCode
-addNode_prepare(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId);
 
 /* Type-check type-definition; Run the constructors */
 UA_StatusCode
-addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId);
+addNode_finish(UA_Server *server, const UA_NodeId *nodeId);
 
 /* Call the global early constructor after the defining references have been
  * added and before automatic child instantiation. */
 UA_StatusCode
-callEarlyConstructors(UA_Server *server, UA_Session *session,
-                      const UA_NodeId *nodeId);
+callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId);
 
 /**********************/
 /* Create Namespace 0 */

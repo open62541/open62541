@@ -951,7 +951,7 @@ getAllInterfaces(UA_Server *server, const UA_NodeId *objectNode,
 
 /* Get the node, make the changes and release */
 UA_StatusCode
-editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+editNode(UA_Server *server, const UA_NodeId *nodeId,
          UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
          UA_BrowseDirection referenceDirections,
          UA_EditNodeCallback callback, void *data) {
@@ -960,7 +960,7 @@ editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                                         references, referenceDirections);
     if(!node)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    UA_StatusCode retval = callback(server, session, node, data);
+    UA_StatusCode retval = callback(node, data);
     UA_NODESTORE_RELEASE(server, node);
     return retval;
 }

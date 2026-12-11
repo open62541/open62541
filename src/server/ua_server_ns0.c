@@ -39,7 +39,7 @@ ns0_addNode_raw(UA_Server *server, UA_NodeClass nodeClass,
     item.browseName = UA_QUALIFIEDNAME(0, name);
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         attributes, attributesType);
-    return addNode_raw(server, &server->adminSession, NULL, &item, NULL);
+    return addNode_raw(server, NULL, &item, NULL);
 }
 
 static UA_StatusCode
@@ -51,10 +51,10 @@ ns0_addNode_finish(UA_Server *server, UA_UInt32 nodeId,
     UA_StatusCode retval = addRef(server, sourceId, refTypeId, targetId, false);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
-    retval = callEarlyConstructors(server, &server->adminSession, &sourceId);
+    retval = callEarlyConstructors(server, &sourceId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
-    return addNode_finish(server, &server->adminSession, &sourceId);
+    return addNode_finish(server, &sourceId);
 }
 
 static UA_StatusCode

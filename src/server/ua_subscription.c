@@ -1332,8 +1332,7 @@ UA_MonitoredItem_init(UA_MonitoredItem *mon) {
 }
 
 static UA_StatusCode
-addMonitoredItemBackpointer(UA_Server *server, UA_Session *session,
-                            UA_Node *node, void *data) {
+addMonitoredItemBackpointer(UA_Node *node, void *data) {
     UA_MonitoredItem *mon = (UA_MonitoredItem*)data;
     UA_assert(mon != (UA_MonitoredItem*)~0);
 
@@ -1350,8 +1349,7 @@ addMonitoredItemBackpointer(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-removeMonitoredItemBackPointer(UA_Server *server, UA_Session *session,
-                               UA_Node *node, void *data) {
+removeMonitoredItemBackPointer(UA_Node *node, void *data) {
     UA_MonitoredItem *remove = (UA_MonitoredItem*)data;
     UA_MonitoredItem **pos = &node->head.monitoredItems;
     while(*pos && *pos != remove)
@@ -1743,7 +1741,7 @@ UA_MonitoredItem_registerSampling(UA_Server *server, UA_MonitoredItem *mon) {
 
     /* Index every MonitoredItem at its node. Besides event dispatch and
      * zero-interval sampling, this permits targeted status notifications. */
-    UA_StatusCode res = editNode(server, sub->session,
+    UA_StatusCode res = editNode(server,
                                  &mon->itemToMonitor.nodeId, 0,
                                  UA_REFERENCETYPESET_NONE,
                                  UA_BROWSEDIRECTION_INVALID,
@@ -1804,7 +1802,7 @@ UA_MonitoredItem_unregisterSampling(UA_Server *server, UA_MonitoredItem *mon) {
 
     /* Removing is always done with the AdminSession. So it also works when
      * the Subscription has been detached from its Session. */
-    editNode(server, &server->adminSession, &mon->itemToMonitor.nodeId, 0,
+    editNode(server, &mon->itemToMonitor.nodeId, 0,
              UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
              removeMonitoredItemBackPointer, mon);
 

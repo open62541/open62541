@@ -1109,20 +1109,12 @@ Operation_BrowseWithContext(UA_Server *server, UA_Session *session,
 
 /* Node management needs every match under the caller's access rights. */
 UA_BrowseResult
-browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd) {
+browseAll(UA_Server *server, const UA_BrowseDescription *bd) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
-    UA_Boolean pushed = (session != currentSession(server));
-    if(pushed) {
-        result.statusCode = pushSession(server, session);
-        if(result.statusCode != UA_STATUSCODE_GOOD)
-            return result;
-    }
     BrowseOperationContext context = {0, NULL};
     Operation_BrowseWithContext(server, currentSession(server), &context, bd, &result);
-    if(pushed)
-        popSession(server);
     return result;
 }
 

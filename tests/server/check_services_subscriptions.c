@@ -1286,8 +1286,7 @@ START_TEST(Server_rollBackSubscriptionDiagnostics) {
 } END_TEST
 
 static UA_StatusCode
-setBrowseName(UA_Server *server, UA_Session *adminSession,
-              UA_Node *node, void *data) {
+setBrowseName(UA_Node *node, void *data) {
     UA_QualifiedName_clear(&node->head.browseName);
     return UA_QualifiedName_copy((UA_QualifiedName*)data,
                                  &node->head.browseName);
@@ -1337,10 +1336,10 @@ START_TEST(Server_diagnosticsRejectLongBrowseNames) {
     longName.name.length = sizeof(longNameData);
     longName.name.data = (UA_Byte*)(uintptr_t)longNameData;
     lockServer(server);
-    res = editNode(server, &server->adminSession, &diagnosticNode,
+    res = editNode(server, &diagnosticNode,
                    UA_NODEATTRIBUTESMASK_BROWSENAME, UA_REFERENCETYPESET_NONE,
                    UA_BROWSEDIRECTION_BOTH, setBrowseName, &longName);
-    res |= editNode(server, &server->adminSession, &sessionDiagnosticNode,
+    res |= editNode(server, &sessionDiagnosticNode,
                     UA_NODEATTRIBUTESMASK_BROWSENAME, UA_REFERENCETYPESET_NONE,
                     UA_BROWSEDIRECTION_BOTH, setBrowseName, &longName);
     unlockServer(server);

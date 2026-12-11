@@ -96,7 +96,12 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     /* Assign the connection identifier */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     /* Internally create a unique id */
-    addPubSubConnectionRepresentation(psm->drv.server, c);
+    ret = addPubSubConnectionRepresentation(psm->drv.server, c);
+    if(ret != UA_STATUSCODE_GOOD && UA_NodeId_isNull(&c->head.identifier)) {
+        UA_PubSubConnectionConfig_clear(&c->config);
+        UA_free(c);
+        return ret;
+    }
 #else
     /* Create a unique NodeId that does not correspond to a Node */
     UA_PubSubManager_generateUniqueNodeId(psm, &c->head.identifier);
