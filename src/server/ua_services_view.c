@@ -309,9 +309,20 @@ RefTree_containsNodeId(RefTree *rt, const UA_NodeId *target) {
 /* Browse Recursive */
 /********************/
 
+UA_Boolean
+canBrowseNode(UA_Server *server, const UA_Node *node) {
+    UA_Session *session = currentSession(server);
+    if(session == &server->nullSession)
+        return false;
+    return session == &server->adminSession ||
+        server->config.accessControl.allowBrowseNode(server, &server->config.accessControl,
+                                                     &session->sessionId, session->context,
+                                                     &node->head.nodeId, node->head.context);
+}
+
 struct BrowseRecursiveContext {
     UA_Server *server;
-    UA_Session *session;
+    UA_Boolean checkAccess;
     RefTree *rt;
     UA_UInt16 depth;
     UA_BrowseDirection browseDirection;
@@ -345,10 +356,7 @@ browseRecursiveCallback(void *context, UA_ReferenceTarget *t) {
     if(!node)
         return NULL;
 
-    if(brc->session != &brc->server->adminSession &&
-       !brc->server->config.accessControl.allowBrowseNode(
-           brc->server, &brc->server->config.accessControl, &brc->session->sessionId,
-           brc->session->context, &node->head.nodeId, node->head.context)) {
+    if(brc->checkAccess && !canBrowseNode(brc->server, node)) {
         UA_NODESTORE_RELEASE(brc->server, node);
         if(brc->depth > 0)
             return NULL;
@@ -393,46 +401,42 @@ browseRecursiveCallback(void *context, UA_ReferenceTarget *t) {
     return (brc->status == UA_STATUSCODE_GOOD) ? NULL : (void*)0x01;
 }
 
-static UA_StatusCode
-browseRecursiveWithSession(UA_Server *server, UA_Session *session,
-                size_t startNodesSize, const UA_NodeId *startNodes,
-                UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
-                UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
-                size_t *resultsSize, UA_ExpandedNodeId **results) {
+/* Walk each direction separately so a path cannot turn back at a child. */
+static void
+browseRecursiveFrom(struct BrowseRecursiveContext *brc, UA_NodePointer start,
+                    UA_BrowseDirection direction) {
+    UA_ReferenceTarget target = {start, 0};
+    if(direction == UA_BROWSEDIRECTION_FORWARD || direction == UA_BROWSEDIRECTION_BOTH) {
+        brc->browseDirection = UA_BROWSEDIRECTION_FORWARD;
+        if(browseRecursiveCallback(brc, &target))
+            return;
+    }
+    if(direction == UA_BROWSEDIRECTION_INVERSE || direction == UA_BROWSEDIRECTION_BOTH) {
+        brc->browseDirection = UA_BROWSEDIRECTION_INVERSE;
+        browseRecursiveCallback(brc, &target);
+    }
+}
+
+UA_StatusCode
+browseRecursiveInternal(UA_Server *server, UA_Boolean checkAccess,
+                        size_t startNodesSize, const UA_NodeId *startNodes,
+                        UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
+                        UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
+                        size_t *resultsSize, UA_ExpandedNodeId **results) {
     RefTree rt;
     UA_StatusCode retval = RefTree_init(&rt);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    struct BrowseRecursiveContext brc;
+    struct BrowseRecursiveContext brc = {0};
     brc.server = server;
-    brc.session = session;
     brc.rt = &rt;
-    brc.depth = 0;
     brc.refTypes = *refTypes;
     brc.nodeClassMask = nodeClassMask;
-    brc.status = UA_STATUSCODE_GOOD;
+    brc.checkAccess = checkAccess;
     brc.includeStartNodes = includeStartNodes;
-
-    for(size_t i = 0; i < startNodesSize && brc.status == UA_STATUSCODE_GOOD; i++) {
-        UA_ReferenceTarget target;
-        target.targetId = UA_NodePointer_fromNodeId(&startNodes[i]);
-
-        /* Call the inner recursive browse separately for the search direction.
-         * Otherwise we might take one step up and another step down in the
-         * search tree. */
-        if(browseDirection == UA_BROWSEDIRECTION_FORWARD ||
-           browseDirection == UA_BROWSEDIRECTION_BOTH) {
-            brc.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-            browseRecursiveCallback(&brc, &target);
-        }
-
-        if(browseDirection == UA_BROWSEDIRECTION_INVERSE ||
-           browseDirection == UA_BROWSEDIRECTION_BOTH) {
-            brc.browseDirection = UA_BROWSEDIRECTION_INVERSE;
-            browseRecursiveCallback(&brc, &target);
-        }
-    }
+    for(size_t i = 0; i < startNodesSize && brc.status == UA_STATUSCODE_GOOD; i++)
+        browseRecursiveFrom(&brc, UA_NodePointer_fromNodeId(&startNodes[i]), browseDirection);
 
     if(rt.size > 0 && brc.status == UA_STATUSCODE_GOOD) {
         *results = rt.targets;
@@ -448,45 +452,23 @@ browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *start
                 UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
                 UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
                 size_t *resultsSize, UA_ExpandedNodeId **results) {
-    return browseRecursiveWithSession(server, &server->adminSession, startNodesSize,
-                                      startNodes, browseDirection, refTypes, nodeClassMask,
-                                      includeStartNodes, resultsSize, results);
+    return browseRecursiveInternal(server, false, startNodesSize, startNodes, browseDirection,
+                                   refTypes, nodeClassMask, includeStartNodes, resultsSize, results);
 }
 
 UA_StatusCode
 browseRecursiveRefTree(UA_Server *server, RefTree *rt, UA_BrowseDirection browseDirection,
                        const UA_ReferenceTypeSet *refTypes, UA_UInt32 nodeClassMask) {
-    struct BrowseRecursiveContext brc;
+    struct BrowseRecursiveContext brc = {0};
     brc.server = server;
-    brc.session = &server->adminSession;
     brc.rt = rt;
-    brc.depth = 0;
     brc.refTypes = *refTypes;
     brc.nodeClassMask = nodeClassMask;
-    brc.status = UA_STATUSCODE_GOOD;
-    brc.includeStartNodes = false;
-
     for(size_t i = 0; i < rt->size && brc.status == UA_STATUSCODE_GOOD; i++) {
-        UA_ReferenceTarget target;
+        /* Traversal can reallocate rt->targets. */
         UA_ExpandedNodeId current = rt->targets[i];
-        target.targetId = UA_NodePointer_fromExpandedNodeId(&current);
-
-        /* Call the inner recursive browse separately for the search direction.
-         * Otherwise we might take one step up and another step down in the
-         * search tree. */
-        if(browseDirection == UA_BROWSEDIRECTION_FORWARD ||
-           browseDirection == UA_BROWSEDIRECTION_BOTH) {
-            brc.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-            browseRecursiveCallback(&brc, &target);
-        }
-
-        if(browseDirection == UA_BROWSEDIRECTION_INVERSE ||
-           browseDirection == UA_BROWSEDIRECTION_BOTH) {
-            brc.browseDirection = UA_BROWSEDIRECTION_INVERSE;
-            browseRecursiveCallback(&brc, &target);
-        }
+        browseRecursiveFrom(&brc, UA_NodePointer_fromExpandedNodeId(&current), browseDirection);
     }
-
     return brc.status;
 }
 
@@ -505,10 +487,9 @@ UA_Server_browseRecursive(UA_Server *server, const UA_BrowseDescription *bd,
     }
 
     /* Browse */
-    UA_Session *session = getServiceSession(server, &retval);
-    if(retval == UA_STATUSCODE_GOOD)
-        retval = browseRecursiveWithSession(server, session, 1, &bd->nodeId, bd->browseDirection,
-                                            &refTypes, bd->nodeClassMask, false, resultsSize, results);
+    if(getServiceSession(server, &retval))
+        retval = browseRecursiveInternal(server, true, 1, &bd->nodeId, bd->browseDirection,
+                                         &refTypes, bd->nodeClassMask, false, resultsSize, results);
 
     unlockServer(server);
     return retval;
@@ -601,7 +582,6 @@ struct BrowseContext {
     /* Context */
     ContinuationPoint *cp;
     UA_Server *server;
-    UA_Session *session;
     UA_NodeReferenceKind *rk;
     UA_Boolean activeCP; /* true during "forwarding" to the position of the last
                           * reference target */
@@ -653,7 +633,7 @@ addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
 
     if(bd->resultMask & UA_BROWSERESULTMASK_DISPLAYNAME) {
         UA_LocalizedText displayname =
-            UA_Session_getNodeDisplayName(bc->session, &curr->head);
+            UA_Session_getNodeDisplayName(currentSession(bc->server), &curr->head);
         res |= UA_LocalizedText_copy(&displayname, &descr->displayName);
     }
 
@@ -865,15 +845,9 @@ browseResolvedNode(struct BrowseContext *bc, const UA_Node *node) {
     UA_assert(UA_NodeId_equal(&node->head.nodeId, &descr->nodeId));
 
     /* Check AccessControl rights */
-    if(bc->session != &bc->server->adminSession) {
-        UA_LOCK_ASSERT(&bc->server->serviceMutex);
-        if(!bc->server->config.accessControl.
-           allowBrowseNode(bc->server, &bc->server->config.accessControl,
-                           &bc->session->sessionId, bc->session->context,
-                           &descr->nodeId, node->head.context)) {
-            bc->status = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
-        }
+    if(!canBrowseNode(bc->server, node)) {
+        bc->status = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
     }
 
     /* BrowseNext still checks source access after the node phase ends. */
@@ -916,8 +890,9 @@ browseNodestore(struct BrowseContext *bc) {
     UA_Nodestore *ns = bc->server->config.nodestore;
     UA_BrowseResult page;
     UA_BrowseResult_init(&page);
+    UA_Session *session = currentSession(bc->server);
     ns->browseReferences(ns, &cp->browseDescription, &cp->relevantReferences,
-                         bc->session->localeIdsSize, bc->session->localeIds,
+                         session->localeIdsSize, session->localeIds,
                          &cp->nodestoreContinuationPoint, slots, &page);
     bc->status = page.statusCode;
     if(bc->status != UA_STATUSCODE_GOOD)
@@ -1006,11 +981,12 @@ typedef struct {
 
 /* Start to browse with no previous cp */
 static void
-Operation_BrowseWithContextAndNode(UA_Server *server, UA_Session *session,
+Operation_BrowseWithContextAndNode(UA_Server *server,
                                    const UA_Node *node,
                                    const void *context_ /* BrowseOperationContext */,
                                    const void *request /* UA_BrowseDescription */,
                                    void *response /* UA_BrowseResult */) {
+    UA_Session *session = currentSession(server);
     BrowseOperationContext *context =
         (BrowseOperationContext*)(uintptr_t)context_;
     const UA_BrowseDescription *descr = (const UA_BrowseDescription*)request;
@@ -1032,7 +1008,6 @@ Operation_BrowseWithContextAndNode(UA_Server *server, UA_Session *session,
     struct BrowseContext bc;
     bc.cp = &cp;
     bc.server = server;
-    bc.session = session;
     bc.status = UA_STATUSCODE_GOOD;
     bc.done = false;
     bc.activeCP = false;
@@ -1129,8 +1104,7 @@ Operation_BrowseWithContext(UA_Server *server, UA_Session *session,
                             const void *context /* BrowseOperationContext */,
                             const void *request /* UA_BrowseDescription */,
                             void *response /* UA_BrowseResult */) {
-    Operation_BrowseWithContextAndNode(server, session, NULL, context,
-                                       request, response);
+    Operation_BrowseWithContextAndNode(server, NULL, context, request, response);
 }
 
 /* Node management needs every match under the caller's access rights. */
@@ -1139,14 +1113,23 @@ browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
+    UA_Boolean pushed = (session != currentSession(server));
+    if(pushed) {
+        result.statusCode = pushSession(server, session);
+        if(result.statusCode != UA_STATUSCODE_GOOD)
+            return result;
+    }
     BrowseOperationContext context = {0, NULL};
-    Operation_BrowseWithContext(server, session, &context, bd, &result);
+    Operation_BrowseWithContext(server, currentSession(server), &context, bd, &result);
+    if(pushed)
+        popSession(server);
     return result;
 }
 
 /* Apply the server's page limit to public Browse operations. */
 static BrowseOperationContext
-browsePageContext(UA_Server *server, UA_Session *session, UA_UInt32 requested) {
+browsePageContext(UA_Server *server, UA_UInt32 requested) {
+    UA_Session *session = currentSession(server);
     UA_UInt32 limit = server->config.maxReferencesPerNode;
     if(limit != 0 && (requested == 0 || requested > limit))
         requested = limit;
@@ -1157,26 +1140,27 @@ browsePageContext(UA_Server *server, UA_Session *session, UA_UInt32 requested) {
 }
 
 void
-Operation_BrowseWithNode(UA_Server *server, UA_Session *session,
+Operation_BrowseWithNode(UA_Server *server,
                          const UA_Node *node,
                          const void *context /* UA_UInt32 */,
                          const void *request /* UA_BrowseDescription */,
                          void *response /* UA_BrowseResult */) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     const UA_UInt32 *maxrefs = (const UA_UInt32*)context;
-    BrowseOperationContext browseContext = browsePageContext(server, session, *maxrefs);
-    Operation_BrowseWithContextAndNode(server, session, node, &browseContext,
+    BrowseOperationContext browseContext = browsePageContext(server, *maxrefs);
+    Operation_BrowseWithContextAndNode(server, node, &browseContext,
                                        request, response);
 }
 
 UA_Boolean
 Service_Browse(UA_Server *server,
                const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_BrowseRequest *request = (const UA_BrowseRequest*)request_;
     UA_BrowseResponse *response = (UA_BrowseResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing BrowseRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Test the number of operations in the request */
     if(server->config.maxNodesPerBrowse != 0 &&
@@ -1192,28 +1176,33 @@ Service_Browse(UA_Server *server,
     }
 
     BrowseOperationContext context =
-        browsePageContext(server, session, request->requestedMaxReferencesPerNode);
+        browsePageContext(server, request->requestedMaxReferencesPerNode);
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_BrowseWithContext,
-                                      &context,
-                                      &request->nodesToBrowseSize,
-                                      &UA_TYPES[UA_TYPES_BROWSEDESCRIPTION],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_BROWSERESULT]);
+        allocProcessServiceOperations(server, session, Operation_BrowseWithContext,
+                                 &context,
+                                 &request->nodesToBrowseSize,
+                                 &UA_TYPES[UA_TYPES_BROWSEDESCRIPTION],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_BROWSERESULT]);
     return true;
+}
+
+UA_BrowseResult
+browse(UA_Server *server, UA_UInt32 maxReferences, const UA_BrowseDescription *bd) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_BrowseResult result;
+    UA_BrowseResult_init(&result);
+    if(getServiceSession(server, &result.statusCode))
+        Operation_BrowseWithNode(server, NULL, &maxReferences, bd, &result);
+    return result;
 }
 
 UA_BrowseResult
 UA_Server_browse(UA_Server *server, UA_UInt32 maxReferences,
                  const UA_BrowseDescription *bd) {
-    UA_BrowseResult result;
-    UA_BrowseResult_init(&result);
     lockServer(server);
-    UA_Session *session = getServiceSession(server, &result.statusCode);
-    if(result.statusCode == UA_STATUSCODE_GOOD)
-        Operation_BrowseWithNode(server, session, NULL, &maxReferences, bd, &result);
+    UA_BrowseResult result = browse(server, maxReferences, bd);
     unlockServer(server);
     return result;
 }
@@ -1250,7 +1239,6 @@ Operation_BrowseNext(UA_Server *server, UA_Session *session,
     struct BrowseContext bc;
     bc.cp = cp;
     bc.server = server;
-    bc.session = session;
     bc.status = UA_STATUSCODE_GOOD;
     bc.done = false;
     bc.activeCP = true;
@@ -1282,23 +1270,23 @@ Operation_BrowseNext(UA_Server *server, UA_Session *session,
 UA_Boolean
 Service_BrowseNext(UA_Server *server,
                    const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_BrowseNextRequest *request = (const UA_BrowseNextRequest*)request_;
     UA_BrowseNextResponse *response = (UA_BrowseNextResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing BrowseNextRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_Boolean releaseContinuationPoints =
         request->releaseContinuationPoints; /* request is const */
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_BrowseNext,
-                                      &releaseContinuationPoints,
-                                      &request->continuationPointsSize,
-                                      &UA_TYPES[UA_TYPES_BYTESTRING],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_BROWSERESULT]);
+        allocProcessServiceOperations(server, session, Operation_BrowseNext,
+                                 &releaseContinuationPoints,
+                                 &request->continuationPointsSize,
+                                 &UA_TYPES[UA_TYPES_BYTESTRING],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_BROWSERESULT]);
     return true;
 }
 
@@ -1308,9 +1296,8 @@ UA_Server_browseNext(UA_Server *server, UA_Boolean releaseContinuationPoint,
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
     lockServer(server);
-    UA_Session *session = getServiceSession(server, &result.statusCode);
-    if(result.statusCode == UA_STATUSCODE_GOOD)
-        Operation_BrowseNext(server, session, &releaseContinuationPoint,
+    if(getServiceSession(server, &result.statusCode))
+        Operation_BrowseNext(server, currentSession(server), &releaseContinuationPoint,
                              continuationPoint, &result);
     unlockServer(server);
     return result;
@@ -1329,7 +1316,7 @@ addBrowseHashTarget(void *context, UA_ReferenceTargetTreeElem *elem) {
 }
 
 static UA_StatusCode
-walkBrowsePathElement(UA_Server *server, UA_Session *session,
+walkBrowsePathElement(UA_Server *server,
                       const UA_RelativePath *path, const size_t pathIndex,
                       UA_UInt32 nodeClassMask, const UA_QualifiedName *lastBrowseName,
                       UA_BrowsePathResult *result, RefTree *current, RefTree *next,
@@ -1391,22 +1378,11 @@ walkBrowsePathElement(UA_Server *server, UA_Session *session,
         if(!node)
             continue;
 
-        /* Check whether the session is allowed to browse this node.
-         * Mirrors the access-control gate applied in browseWithContinuation().
-         * Without this check, a client denied direct Browse on a node can
-         * still use it as a waypoint in TranslateBrowsePathsToNodeIds,
-         * disclosing hidden intermediate nodes and their children. */
-        if(session != &server->adminSession) {
-            UA_Boolean canBrowse =
-                server->config.accessControl.allowBrowseNode(
-                    server, &server->config.accessControl,
-                    &session->sessionId, session->context,
-                    &current->targets[i].nodeId, node->head.context);
-            if(!canBrowse) {
-                if(releaseNode)
-                    UA_NODESTORE_RELEASE(server, node);
-                continue;
-            }
+        /* Check intermediate nodes as well as the final target. */
+        if(!canBrowseNode(server, node)) {
+            if(releaseNode)
+                UA_NODESTORE_RELEASE(server, node);
+            continue;
         }
 
         /* Test whether the node fits the class mask */
@@ -1473,7 +1449,7 @@ walkBrowsePathElement(UA_Server *server, UA_Session *session,
 
 static void
 Operation_TranslateBrowsePathToNodeIdsWithNode(
-    UA_Server *server, UA_Session *session, const UA_Node *startingNode,
+    UA_Server *server, const UA_Node *startingNode,
     const void *context /* UA_UInt32 */,
     const void *request /* UA_BrowsePath */,
     void *response /* UA_BrowsePathResult */) {
@@ -1551,7 +1527,7 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
         /* Walk element for all NodeIds in the "current" tree.
          * Puts new results in the "next" tree. */
         result->statusCode =
-            walkBrowsePathElement(server, session, &path->relativePath, i,
+            walkBrowsePathElement(server, &path->relativePath, i,
                                   *nodeClassMask, browseNameFilter, result,
                                   current, next, i == 0 ? startingNode : NULL);
         if(result->statusCode != UA_STATUSCODE_GOOD)
@@ -1581,20 +1557,9 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
         if(!node)
             continue;
 
-        /* Check whether the session is allowed to browse the resolved target.
-         * Without this check, a client denied direct Browse on a terminal node
-         * can still have its NodeId disclosed as the result of path
-         * translation. */
-        if(session != &server->adminSession) {
-            UA_Boolean canBrowse =
-                server->config.accessControl.allowBrowseNode(
-                    server, &server->config.accessControl,
-                    &session->sessionId, session->context,
-                    &next->targets[k].nodeId, node->head.context);
-            if(!canBrowse) {
-                UA_NODESTORE_RELEASE(server, node);
-                continue;
-            }
+        if(!canBrowseNode(server, node)) {
+            UA_NODESTORE_RELEASE(server, node);
+            continue;
         }
 
         UA_Boolean match = UA_QualifiedName_equal(browseNameFilter, &node->head.browseName);
@@ -1633,37 +1598,28 @@ Operation_TranslateBrowsePathToNodeIds(UA_Server *server, UA_Session *session,
                                        const void *request /* UA_BrowsePath */,
                                        void *response /* UA_BrowsePathResult */) {
     Operation_TranslateBrowsePathToNodeIdsWithNode(
-        server, session, NULL, context, request, response);
+        server, NULL, context, request, response);
 }
 
-UA_BrowsePathResult
-translateBrowsePathWithSession(UA_Server *server, UA_Session *session,
-                               const UA_BrowsePath *browsePath) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+static UA_BrowsePathResult
+translateBrowsePath(UA_Server *server, const UA_Node *startingNode, UA_UInt32 nodeClassMask,
+                    const UA_BrowsePath *path) {
     UA_BrowsePathResult result;
     UA_BrowsePathResult_init(&result);
-    UA_UInt32 nodeClassMask = 0; /* All node classes */
-    Operation_TranslateBrowsePathToNodeIds(server, session, &nodeClassMask, browsePath, &result);
+    Operation_TranslateBrowsePathToNodeIdsWithNode(server, startingNode, &nodeClassMask,
+                                                   path, &result);
     return result;
 }
 
 UA_BrowsePathResult
-translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath) {
-    return translateBrowsePathWithSession(server, &server->adminSession, browsePath);
+translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *path) {
+    return translateBrowsePath(server, NULL, 0, path);
 }
 
 UA_BrowsePathResult
-translateBrowsePathToNodeIdsWithNode(UA_Server *server,
-                                     const UA_Node *startingNode,
-                                     const UA_BrowsePath *browsePath) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_BrowsePathResult result;
-    UA_BrowsePathResult_init(&result);
-    UA_UInt32 nodeClassMask = 0;
-    Operation_TranslateBrowsePathToNodeIdsWithNode(
-        server, &server->adminSession, startingNode, &nodeClassMask,
-        browsePath, &result);
-    return result;
+translateBrowsePathToNodeIdsWithNode(UA_Server *server, const UA_Node *node,
+                                     const UA_BrowsePath *path) {
+    return translateBrowsePath(server, node, 0, path);
 }
 
 UA_BrowsePathResult
@@ -1672,9 +1628,8 @@ UA_Server_translateBrowsePathToNodeIds(UA_Server *server,
     lockServer(server);
     UA_BrowsePathResult result;
     UA_BrowsePathResult_init(&result);
-    UA_Session *session = getServiceSession(server, &result.statusCode);
-    if(result.statusCode == UA_STATUSCODE_GOOD)
-        result = translateBrowsePathWithSession(server, session, browsePath);
+    if(getServiceSession(server, &result.statusCode))
+        result = translateBrowsePathToNodeIds(server, browsePath);
     unlockServer(server);
     return result;
 }
@@ -1682,14 +1637,15 @@ UA_Server_translateBrowsePathToNodeIds(UA_Server *server,
 UA_Boolean
 Service_TranslateBrowsePathsToNodeIds(UA_Server *server,
                                       const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_TranslateBrowsePathsToNodeIdsRequest *request =
         (const UA_TranslateBrowsePathsToNodeIdsRequest*)request_;
     UA_TranslateBrowsePathsToNodeIdsResponse *response =
         (UA_TranslateBrowsePathsToNodeIdsResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing TranslateBrowsePathsToNodeIdsRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Test the number of operations in the request */
     if(server->config.maxNodesPerTranslateBrowsePathsToNodeIds != 0 &&
@@ -1700,16 +1656,15 @@ Service_TranslateBrowsePathsToNodeIds(UA_Server *server,
 
     UA_UInt32 nodeClassMask = 0; /* All node classes */
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_TranslateBrowsePathToNodeIds,
-                                      &nodeClassMask, &request->browsePathsSize,
-                                      &UA_TYPES[UA_TYPES_BROWSEPATH], &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_BROWSEPATHRESULT]);
+        allocProcessServiceOperations(server, session, Operation_TranslateBrowsePathToNodeIds,
+                                 &nodeClassMask, &request->browsePathsSize,
+                                 &UA_TYPES[UA_TYPES_BROWSEPATH], &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_BROWSEPATHRESULT]);
     return true;
 }
 
-static UA_BrowsePathResult
-browseSimplifiedWithSession(UA_Server *server, UA_Session *session, const UA_NodeId origin,
+UA_BrowsePathResult
+browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
@@ -1740,14 +1695,7 @@ browseSimplifiedWithSession(UA_Server *server, UA_Session *session, const UA_Nod
     /* Browse */
     UA_UInt32 nodeClassMask = UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE | UA_NODECLASS_OBJECTTYPE;
 
-    Operation_TranslateBrowsePathToNodeIds(server, session, &nodeClassMask, &bp, &bpr);
-    return bpr;
-}
-
-UA_BrowsePathResult
-browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
-                           size_t browsePathSize, const UA_QualifiedName *browsePath) {
-    return browseSimplifiedWithSession(server, &server->adminSession, origin, browsePathSize, browsePath);
+    return translateBrowsePath(server, NULL, nodeClassMask, &bp);
 }
 
 UA_BrowsePathResult
@@ -1756,9 +1704,8 @@ UA_Server_browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
     lockServer(server);
     UA_BrowsePathResult bpr;
     UA_BrowsePathResult_init(&bpr);
-    UA_Session *session = getServiceSession(server, &bpr.statusCode);
-    if(bpr.statusCode == UA_STATUSCODE_GOOD)
-        bpr = browseSimplifiedWithSession(server, session, origin, browsePathSize, browsePath);
+    if(getServiceSession(server, &bpr.statusCode))
+        bpr = browseSimplifiedBrowsePath(server, origin, browsePathSize, browsePath);
     unlockServer(server);
     return bpr;
 }
@@ -1770,12 +1717,13 @@ UA_Server_browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
 UA_Boolean
 Service_RegisterNodes(UA_Server *server,
                       const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_RegisterNodesRequest *request = (const UA_RegisterNodesRequest*)request_;
     UA_RegisterNodesResponse *response = (UA_RegisterNodesResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing RegisterNodesRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     //TODO: hang the nodeids to the session if really needed
     if(request->nodesToRegisterSize == 0) {
@@ -1802,12 +1750,13 @@ Service_RegisterNodes(UA_Server *server,
 UA_Boolean
 Service_UnregisterNodes(UA_Server *server,
                         const void *request_, void *response_) {
-    UA_Session *session = currentSession(server);
     const UA_UnregisterNodesRequest *request = (const UA_UnregisterNodesRequest*)request_;
     UA_UnregisterNodesResponse *response = (UA_UnregisterNodesResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing UnRegisterNodesRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(request->nodesToUnregisterSize == 0) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADNOTHINGTODO;

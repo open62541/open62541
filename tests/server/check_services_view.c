@@ -201,6 +201,20 @@ START_TEST(Service_Browse_ReclaimsOldestContinuationPoint) {
     ck_assert_int_eq(next.statusCode, UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
     UA_BrowseResult_clear(&next);
 
+    /* A different session cannot release the owner's point. */
+    UA_Session other;
+    UA_Session_init(&other);
+    other.state = UA_SESSIONSTATE_ACTIVATED;
+    other.sessionId = UA_NODEID_NUMERIC(1, 12345);
+    lockServer(server);
+    ck_assert_uint_eq(pushSession(server, &other), UA_STATUSCODE_GOOD);
+    next = UA_Server_browseNext(server, true, &continuationPoints[1]);
+    popSession(server);
+    UA_Session_clear(&other, server);
+    unlockServer(server);
+    ck_assert_uint_eq(next.statusCode, UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+    UA_BrowseResult_clear(&next);
+
     /* A newer point was not reclaimed. */
     next = UA_Server_browseNext(server, false, &continuationPoints[1]);
     ck_assert_int_eq(next.statusCode, UA_STATUSCODE_GOOD);
@@ -351,6 +365,45 @@ START_TEST(Service_Browse_ReferenceTypes) {
     ck_assert_uint_eq(br.referencesSize, hierarch_refs);
     UA_BrowseResult_clear(&br);
 
+    UA_Server_delete(server);
+}
+END_TEST
+
+static UA_Boolean
+denyRecursiveBrowse(UA_Server *server, UA_AccessControl *ac,
+                    const UA_NodeId *sessionId, void *sessionContext,
+                    const UA_NodeId *nodeId, void *nodeContext) {
+    (*(size_t*)sessionContext)++;
+    return false;
+}
+
+START_TEST(Service_Browse_RecursiveDeniedStart) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    server->config.accessControl.allowBrowseNode = denyRecursiveBrowse;
+    size_t checks = 0;
+    UA_Session session;
+    UA_Session_init(&session);
+    session.state = UA_SESSIONSTATE_ACTIVATED;
+    session.sessionId = UA_NODEID_NUMERIC(1, 12345);
+    session.context = &checks;
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NS0ID(SERVER);
+    bd.browseDirection = UA_BROWSEDIRECTION_BOTH;
+    size_t size = 0;
+    UA_ExpandedNodeId *results = NULL;
+    lockServer(server);
+    ck_assert_uint_eq(pushSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_StatusCode res = UA_Server_browseRecursive(server, &bd, &size, &results);
+    popSession(server);
+    UA_Session_clear(&session, server);
+    unlockServer(server);
+
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(checks, 1);
+    ck_assert_uint_eq(size, 0);
+    ck_assert_ptr_null(results);
     UA_Server_delete(server);
 }
 END_TEST
@@ -757,7 +810,7 @@ START_TEST(View_BrowseWithNode_usesBorrowedNode) {
     lockServer(server);
     const UA_Node *node = UA_NODESTORE_GET(server, &bd.nodeId);
     ck_assert_ptr_nonnull(node);
-    Operation_BrowseWithNode(server, currentSession(server), node,
+    Operation_BrowseWithNode(server, node,
                              &maxReferences, &bd, &result);
     UA_NODESTORE_RELEASE(server, node);
     unlockServer(server);
@@ -1171,6 +1224,7 @@ static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     tcase_add_test(tc_browse, Service_Browse_ServerPageLimit);
     tcase_add_test(tc_browse, Service_Browse_ReclaimsOldestContinuationPoint);
     tcase_add_test(tc_browse, Service_Browse_Recursive);
+    tcase_add_test(tc_browse, Service_Browse_RecursiveDeniedStart);
     tcase_add_test(tc_browse, Service_Browse_Localization);
     tcase_add_test(tc_browse, Service_Browse_EmptyRefType);
     tcase_add_test(tc_browse, Service_Browse_InvalidRefTypeId);

@@ -585,7 +585,7 @@ START_TEST(ReadSingleAttributeDisplayNameWithoutTimestamp) {
     ck_assert(&UA_TYPES[UA_TYPES_LOCALIZEDTEXT] == resp.value.type);
     ck_assert(UA_String_equal(&comp.text, &respval->text));
     UA_LocalizedText displayName =
-        UA_Session_getNodeDisplayName(NULL, &compNode->head);
+        UA_Session_getNodeDisplayName(&server->nullSession, &compNode->head);
     ck_assert(UA_String_equal(&displayName.locale, &respval->locale));
     UA_DataValue_clear(&resp);
     UA_NODESTORE_DELETE(server, (UA_Node*)compNode);
@@ -628,7 +628,7 @@ START_TEST(ReadSingleAttributeDescriptionWithoutTimestamp) {
     ck_assert_uint_eq(0, resp.value.arrayLength);
     ck_assert(&UA_TYPES[UA_TYPES_LOCALIZEDTEXT] == resp.value.type);
     UA_LocalizedText description =
-        UA_Session_getNodeDescription(NULL, &compNode->head);
+        UA_Session_getNodeDescription(&server->nullSession, &compNode->head);
     ck_assert(UA_String_equal(&description.locale, &respval->locale));
     ck_assert(UA_String_equal(&description.text, &respval->text));
     UA_DataValue_clear(&resp);

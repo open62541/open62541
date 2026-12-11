@@ -645,12 +645,8 @@ Operation_ReadWithNode(UA_Server *server, const UA_Node *node,
     /* Browse permits reading every attribute except Value and
      * RolePermissions, which have dedicated permission bits. */
     if(session == &server->nullSession ||
-       (session != &server->adminSession &&
-        id->attributeId != UA_ATTRIBUTEID_VALUE &&
-        id->attributeId != UA_ATTRIBUTEID_ROLEPERMISSIONS &&
-        !server->config.accessControl.allowBrowseNode(
-            server, &server->config.accessControl, &session->sessionId,
-            session->context, &node->head.nodeId, node->head.context))) {
+       (id->attributeId != UA_ATTRIBUTEID_VALUE &&
+        id->attributeId != UA_ATTRIBUTEID_ROLEPERMISSIONS && !canBrowseNode(server, node))) {
         v->hasStatus = true;
         v->status = UA_STATUSCODE_BADUSERACCESSDENIED;
         addMissingTimestamps(server, v, timestampsToReturn, id->attributeId);
@@ -1254,7 +1250,7 @@ findObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName prope
     UA_StatusCode retval;
     if(!getServiceSession(server, &retval))
         return retval;
-    UA_BrowsePathResult bpr = translateBrowsePathWithSession(server, currentSession(server), &bp);
+    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
     retval = bpr.statusCode;
     if(retval == UA_STATUSCODE_GOOD) {
         if(bpr.targetsSize == 0) {
@@ -2948,10 +2944,6 @@ getLocalizedForSession(const UA_Session *session,
     UA_LocalizedText result;
     UA_LocalizedText_init(&result);
 
-    /* No session. Return the first  */
-    if(!session)
-        goto not_found;
-
     /* Exact match? */
     for(size_t i = 0; i < session->localeIdsSize; ++i) {
         for(lt = root; lt != NULL; lt = lt->next) {
@@ -2988,7 +2980,6 @@ getLocalizedForSession(const UA_Session *session,
 
     /* Not found. Return the first localized text that was added (last in the
      * linked list). Return an empty result if the list is empty. */
- not_found:
     if(!root)
         return result;
     while(root->next)

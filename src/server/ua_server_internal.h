@@ -639,6 +639,16 @@ isNodeInTree_singleRef(UA_Server *server, const UA_NodeId *leafNode,
 /* Returns an array with the hierarchy of nodes. The start nodes can be returned
  * as well. The returned array starts at the leaf and continues "upwards" or
  * "downwards". Duplicate entries are removed. */
+UA_BrowseResult
+browse(UA_Server *server, UA_UInt32 maxReferences, const UA_BrowseDescription *bd);
+
+UA_StatusCode
+browseRecursiveInternal(UA_Server *server, UA_Boolean checkAccess,
+                        size_t startNodesSize, const UA_NodeId *startNodes,
+                        UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
+                        UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
+                        size_t *resultsSize, UA_ExpandedNodeId **results);
+
 UA_StatusCode
 browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *startNodes,
                 UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
@@ -872,8 +882,8 @@ Operation_Read_complete(UA_Server *server, UA_DataValue *value,
                         UA_TimestampsToReturn ttr, UA_UInt32 attributeId,
                         UA_Boolean nonNullable);
 
-UA_BrowsePathResult
-translateBrowsePathWithSession(UA_Server *server, UA_Session *session, const UA_BrowsePath *browsePath);
+UA_Boolean
+canBrowseNode(UA_Server *server, const UA_Node *node);
 
 UA_BrowsePathResult
 translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath);
@@ -1156,8 +1166,7 @@ browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd
 /* Browse a node already borrowed from the nodestore. The caller must hold the
  * service mutex and keep the node alive for the duration of the operation. */
 void
-Operation_BrowseWithNode(UA_Server *server, UA_Session *session,
-                         const UA_Node *node,
+Operation_BrowseWithNode(UA_Server *server, const UA_Node *node,
                          const void *context /* UA_UInt32 */,
                          const void *request /* UA_BrowseDescription */,
                          void *response /* UA_BrowseResult */);
