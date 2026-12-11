@@ -204,7 +204,7 @@ readCertificates(UA_ByteString **list, size_t *listSize, const UA_String path) {
     size_t numCerts = 0;
     UA_DIR *dir = UA_opendir(listPath);
     if(!dir) {
-        if(mkpath(listPath, 0777) != 0)
+        if(mkpath(listPath, UA_PKI_FOLDER_MODE) != 0)
             return UA_STATUSCODE_BADINTERNALERROR;
         dir = UA_opendir(listPath);
         if(!dir)
@@ -434,7 +434,7 @@ FileCertStore_setupStorePath(char *directory, char *rootDirectory,
     if(out->data == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    if(mkpath(path, 0777) != 0) {
+    if(mkpath(path, UA_PKI_FOLDER_MODE) != 0) {
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_APPLICATION,
                      "Could not create PKI directory %s (errno %i)", path, errno);
         return UA_STATUSCODE_BADINTERNALERROR;
