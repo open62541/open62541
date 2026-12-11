@@ -137,19 +137,21 @@ popSession(UA_Server *server) {
     }
 }
 
-UA_StatusCode
-getServiceSession(UA_Server *server, UA_Session **session) {
-    *session = currentSession(server);
-    if((*session)->state == UA_SESSIONSTATE_ACTIVATED)
-        return UA_STATUSCODE_GOOD;
-    UA_StatusCode res = UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(*session != &server->nullSession)
-        res = ((*session)->state == UA_SESSIONSTATE_CLOSED) ?
+UA_Session *
+getServiceSession(UA_Server *server, UA_StatusCode *status) {
+    UA_Session *session = currentSession(server);
+    if(session->state == UA_SESSIONSTATE_ACTIVATED) {
+        *status = UA_STATUSCODE_GOOD;
+        return session;
+    }
+    *status = UA_STATUSCODE_BADSESSIONIDINVALID;
+    if(session != &server->nullSession)
+        *status = (session->state == UA_SESSIONSTATE_CLOSED) ?
             UA_STATUSCODE_BADSESSIONCLOSED : UA_STATUSCODE_BADSESSIONNOTACTIVATED;
     UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
                    "Cannot execute local service in session %N: %s",
-                   (*session)->sessionId, UA_StatusCode_name(res));
-    return res;
+                   session->sessionId, UA_StatusCode_name(*status));
+    return NULL;
 }
 
 UA_StatusCode
@@ -924,7 +926,10 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
         newSession->diagnostics.clientConnectionTime;
 
     /* Create the object in the information model */
-    createSessionObject(server, newSession);
+    if(pushSession(server, &server->adminSession) == UA_STATUSCODE_GOOD) {
+        createSessionObject(server, newSession);
+        popSession(server);
+    }
 #endif
 
     UA_LOG_INFO_SESSION(server->config.logging, newSession, "Session created");
@@ -933,9 +938,10 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
     *outSession = newSession;
 }
 
-void
-Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
+UA_Boolean
+Service_CreateSession(UA_Server *server,
                       const void *request_, void *response_) {
+    UA_SecureChannel *channel = server->currentRequest.channel;
     const UA_CreateSessionRequest *request = (const UA_CreateSessionRequest*)request_;
     UA_CreateSessionResponse *response = (UA_CreateSessionResponse*)response_;
     /* Call the inner implementation */
@@ -946,6 +952,7 @@ Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
 #ifdef UA_ENABLE_AUDITING
     auditCreateSessionEvent(server, channel, session, request, response);
 #endif
+    return true;
 }
 
 static UA_StatusCode
@@ -1325,29 +1332,20 @@ getClientUserId(const UA_ExtensionObject *userIdentityToken,
 
 static void
 Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
+                              UA_Session *session,
                               const UA_ActivateSessionRequest *req,
-                              UA_ActivateSessionResponse *resp,
-                              UA_Session **outSession) {
+                              UA_ActivateSessionResponse *resp) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_ResponseHeader *rh = &resp->responseHeader;
     UA_String clientUserId = UA_STRING_NULL;
     UA_ByteString userCertificate = UA_BYTESTRING_NULL;
 
-    /* Get the session */
-    UA_Session *session =
-        getSessionByToken(server, &req->requestHeader.authenticationToken);
     if(!session) {
         UA_LOG_ERROR_CHANNEL(server->config.logging, channel,
                              "ActivateSession: Session not found");
         rh->serviceResult = UA_STATUSCODE_BADSESSIONIDINVALID;
         UA_SESSION_REJECT;
     }
-
-    /* Return the Session the request was issued on, also if the activation is
-     * rejected below. The ActivateSession audit event refers to it: Part 5,
-     * 6.4.7 requires the SessionId of the Session the Service call was issued
-     * on and allows a null SessionId only when no Session context exists. */
-    *outSession = session;
 
     /* Part 4, §5.6.3: When the ActivateSession Service is called for the
      * first time then the Server shall reject the request if the
@@ -1671,52 +1669,56 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
                         session->clientUserIdOfSession);
 }
 
-void
-Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
+UA_Boolean
+Service_ActivateSession(UA_Server *server,
                         const void *request_, void *response_) {
+    UA_SecureChannel *channel = server->currentRequest.channel;
     const UA_ActivateSessionRequest *request = (const UA_ActivateSessionRequest*)request_;
     UA_ActivateSessionResponse *response = (UA_ActivateSessionResponse*)response_;
-    /* Call the inner implementation */
-    UA_Session *session = NULL;
-    Service_ActivateSession_inner(server, channel, request, response, &session);
+    /* A client can reactivate an existing Session on a new SecureChannel.
+     * In that case the target is distinct from the sessionless caller. */
+    UA_Session *session = currentSession(server);
+    if(session == &server->nullSession)
+        session = getSessionByToken(server, &request->requestHeader.authenticationToken);
+    Service_ActivateSession_inner(server, channel, session, request, response);
 
     /* Create the Audit Event */
 #ifdef UA_ENABLE_AUDITING
     auditActivateSessionEvent(server, channel, session, request, response);
 #endif
+    return true;
 }
 
-void
-Service_CloseSession(UA_Server *server, UA_SecureChannel *channel,
+UA_Boolean
+Service_CloseSession(UA_Server *server,
                      const void *request_, void *response_) {
-    const UA_CloseSessionRequest *request = (const UA_CloseSessionRequest*)request_;
+    UA_SecureChannel *channel = server->currentRequest.channel;
     UA_CloseSessionResponse *response = (UA_CloseSessionResponse*)response_;
-    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_ResponseHeader *rh = &response->responseHeader;
 
-    /* Part 4, 5.6.4: When the CloseSession Service is called before the Session
-     * is successfully activated, the Server shall reject the request if the
-     * SecureChannel is not the same as the one associated with the
-     * CreateSession request.
-     *
-     * A non-activated Session is already bound to the SecureChannel that
-     * created the Session. */
-    UA_Session *session = NULL;
-    const UA_NodeId *authToken = &request->requestHeader.authenticationToken;
-    rh->serviceResult = getBoundSession(server, channel, authToken, &session);
-    if(!session && rh->serviceResult == UA_STATUSCODE_GOOD)
+    /* CloseSession also accepts an unactivated Session. Recheck the channel
+     * and lifetime after the service-begin notification. */
+    UA_Session *session = currentSession(server);
+    if(session == &server->nullSession || session->channel != channel) {
         rh->serviceResult = UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(rh->serviceResult != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING_CHANNEL(server->config.logging, channel,
-                               "CloseSession: No Session activated to the SecureChannel");
-        return;
+                               "CloseSession: No Session bound to the SecureChannel");
+        return true;
+    }
+    UA_EventLoop *el = server->config.eventLoop;
+    if(session->state == UA_SESSIONSTATE_CLOSED ||
+       session->validTill < el->dateTime_nowMonotonic(el)) {
+        rh->serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
+        UA_LOG_WARNING_SESSION(server->config.logging, session,
+                               "CloseSession: Session closed or timed out");
+        return true;
     }
 
-    UA_assert(session); /* Assured by the previous section */
     UA_LOG_INFO_SESSION(server->config.logging, session, "Closing the Session");
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     /* If Subscriptions are not deleted, detach them from the Session */
+    const UA_CloseSessionRequest *request = (const UA_CloseSessionRequest*)request_;
     if(!request->deleteSubscriptions) {
         UA_Subscription *sub, *sub_tmp;
         TAILQ_FOREACH_SAFE(sub, &session->subscriptions, sessionListEntry, sub_tmp) {
@@ -1727,20 +1729,20 @@ Service_CloseSession(UA_Server *server, UA_SecureChannel *channel,
     }
 #endif
 
-    /* Remove the sesison */
     UA_Session_remove(server, session, UA_SHUTDOWNREASON_CLOSE);
+    return true;
 }
 
 UA_Boolean
-Service_Cancel(UA_Server *server, UA_Session *session,
+Service_Cancel(UA_Server *server,
                const void *request_, void *response_) {
     const UA_CancelRequest *request = (const UA_CancelRequest*)request_;
     UA_CancelResponse *response = (UA_CancelResponse*)response_;
-    /* If multithreading is disabled, then there are no async services. If all
-     * services are answered "right away", then there are no services that can
-     * be cancelled. */
-    response->cancelCount = UA_AsyncManager_cancel(server, session,
-                                                   request->requestHandle);
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
+
+    response->cancelCount = UA_AsyncManager_cancel(server, request->requestHandle);
 
     /* Publish requests for Subscriptions are stored separately */
 #ifdef UA_ENABLE_SUBSCRIPTIONS

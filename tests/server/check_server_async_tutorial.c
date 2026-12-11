@@ -291,7 +291,11 @@ START_TEST(session_close_releases_response) {
     request.methodsToCall = &method;
     UA_CallResponse response;
     UA_CallResponse_init(&response);
-    ck_assert(!Service_Call(server, session, &request, &response));
+    session->state = UA_SESSIONSTATE_ACTIVATED;
+    server->activeSessionCount++;
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    ck_assert(!Service_Call(server, &request, &response));
+    popSession(server);
     UA_AsyncResponse *ar = TAILQ_FIRST(&server->asyncManager.responses);
     ck_assert_ptr_ne(ar, NULL);
     ck_assert_ptr_eq(ar->session, session);
@@ -334,6 +338,7 @@ guardedMethod(UA_Server *server,
               size_t inputSize, const UA_Variant *input,
               size_t outputSize, UA_Variant *output) {
     checkDispatchGuard(server);
+    ck_assert(UA_NodeId_equal(sessionId, &currentSession(server)->sessionId));
     return helloWorldMethodCallback1(server, sessionId, sessionHandle, methodId,
                                     methodContext, objectId, objectContext,
                                     inputSize, input, outputSize, output);
@@ -405,7 +410,11 @@ START_TEST(service_dispatch_notification) {
     request.methodsToCall = methods;
     UA_CallResponse response;
     UA_CallResponse_init(&response);
-    ck_assert(!Service_Call(server, session, &request, &response));
+    session->state = UA_SESSIONSTATE_ACTIVATED;
+    server->activeSessionCount++;
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    ck_assert(!Service_Call(server, &request, &response));
+    popSession(server);
     unlockServer(server);
     serviceEnds = 0;
     server->config.globalNotificationCallback = closeAtServiceEnd;
@@ -647,7 +656,7 @@ START_TEST(async_driver_lifecycle) {
         UA_ReadResponse response;
         UA_ReadResponse_init(&response);
         lockServer(server);
-        ck_assert(Service_Read(server, &server->adminSession, &request, &response));
+        ck_assert(Service_Read(server, &request, &response));
         unlockServer(server);
         ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_BADSHUTDOWN);
         for(size_t i = 0; i < 2; i++)
@@ -831,6 +840,8 @@ START_TEST(session_close_finishes_services) {
     UA_SecureChannel channel;
     UA_SecureChannel_init(&channel);
     channel.securityToken.channelId = 123;
+    closingSession->state = UA_SESSIONSTATE_ACTIVATED;
+    server->activeSessionCount++;
     UA_Session_attachToSecureChannel(server, closingSession, &channel);
     UA_ReadValueId read;
     UA_ReadValueId_init(&read);
@@ -845,7 +856,9 @@ START_TEST(session_close_finishes_services) {
     for(size_t i = 0; i < 2; i++) {
         UA_ReadResponse response;
         UA_ReadResponse_init(&response);
-        ck_assert(!Service_Read(server, closingSession, &request, &response));
+        ck_assert_uint_eq(pushSession(server, closingSession), UA_STATUSCODE_GOOD);
+        ck_assert(!Service_Read(server, &request, &response));
+        popSession(server);
         outputs[i] = emptyReadOutput;
         UA_ReadResponse_clear(&response);
     }
@@ -969,7 +982,7 @@ START_TEST(response_callback_pool) {
     UA_DataValue *outputs[32];
     lockServer(server);
     for(size_t i = 0; i < 32; i++) {
-        ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+        ck_assert(!Service_Read(server, &request, &response));
         records[i] = (i == 0) ? TAILQ_FIRST(&am->responses) :
             TAILQ_NEXT(records[i - 1], pointers);
         outputs[i] = emptyReadOutput;
@@ -998,16 +1011,16 @@ START_TEST(response_callback_pool) {
     /* Cancellation releases the response independently of outstanding output. */
     UA_AsyncResponse *reused = am->freeResponses;
     lockServer(server);
-    ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+    ck_assert(!Service_Read(server, &request, &response));
     ck_assert_ptr_eq(TAILQ_FIRST(&am->responses), reused);
     UA_DataValue *late = emptyReadOutput;
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 0), 1);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 0), 1);
     unlockServer(server);
     UA_Server_run_iterate(server, false);
     ck_assert_ptr_eq(am->freeResponses, reused);
     ck_assert_uint_eq(am->trackedOpsCount, 1);
     lockServer(server);
-    ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+    ck_assert(!Service_Read(server, &request, &response));
     ck_assert_ptr_eq(TAILQ_FIRST(&am->responses), reused);
     ck_assert_uint_eq(UA_Server_setAsyncReadResult(server, late), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(reused->pendingResults, 1);
@@ -1020,7 +1033,7 @@ START_TEST(response_callback_pool) {
     /* Synchronous dispatch returns the payload, but immediately recycles metadata. */
     read.attributeId = UA_ATTRIBUTEID_BROWSENAME;
     lockServer(server);
-    ck_assert(Service_Read(server, &server->adminSession, &request, &response));
+    ck_assert(Service_Read(server, &request, &response));
     unlockServer(server);
     ck_assert_uint_eq(response.resultsSize, 1);
     ck_assert(response.results[0].hasValue);
@@ -1081,7 +1094,7 @@ START_TEST(service_and_local_operation_pool) {
     UA_ReadResponse response;
     UA_ReadResponse_init(&response);
     lockServer(server);
-    ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+    ck_assert(!Service_Read(server, &request, &response));
     ck_assert_ptr_eq(emptyReadOutput, firstOutput); /* Local -> service */
     ck_assert_uint_eq(UA_Server_setAsyncReadResult(server, emptyReadOutput), UA_STATUSCODE_GOOD);
     ck_assert(!TAILQ_EMPTY(&server->asyncManager.responses));
@@ -1096,8 +1109,8 @@ START_TEST(service_and_local_operation_pool) {
     server->config.asyncOperationCancelCallback = recycleCanceledServiceOperation;
     request.nodesToReadSize = 2;
     lockServer(server);
-    ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 0), 1);
+    ck_assert(!Service_Read(server, &request, &response));
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 0), 1);
     unlockServer(server);
     for(size_t i = 0; i < 3; i++)
         UA_Server_run_iterate(server, false);
@@ -1109,7 +1122,7 @@ START_TEST(service_and_local_operation_pool) {
     /* Completed service operations obey the same bounded warm-pool policy. */
     request.nodesToReadSize = 32;
     lockServer(server);
-    ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+    ck_assert(!Service_Read(server, &request, &response));
     UA_AsyncOperation *op;
     while((op = ZIP_ROOT(&server->asyncManager.operations)))
         ck_assert_uint_eq(UA_Server_setAsyncReadResult(server, &op->output.read), UA_STATUSCODE_GOOD);
@@ -1152,7 +1165,7 @@ START_TEST(indexed_response_operations) {
         request.requestHeader.requestHandle = (UA_UInt32)(10 + batch % 2);
         UA_ReadResponse response;
         UA_ReadResponse_init(&response);
-        ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+        ck_assert(!Service_Read(server, &request, &response));
         UA_AsyncResponse *ar = TAILQ_FIRST(&server->asyncManager.responses);
         for(size_t i = 0; i < batch; i++)
             ar = TAILQ_NEXT(ar, pointers);
@@ -1173,7 +1186,7 @@ START_TEST(indexed_response_operations) {
     for(size_t i = 32; i > 0; i--)
         ck_assert_uint_eq(UA_Server_setAsyncReadResult(server, outputs[1][i - 1]),
                           UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 10), 2);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 10), 2);
     unlockServer(server);
     UA_Server_run_iterate(server, false);
     ck_assert(TAILQ_EMPTY(&server->asyncManager.responses));
@@ -1319,7 +1332,7 @@ START_TEST(completion_before_response_registration) {
     UA_ReadResponse response;
     UA_ReadResponse_init(&response);
     lockServer(server);
-    ck_assert_int_eq(Service_Read(server, &server->adminSession, &request, &response),
+    ck_assert_int_eq(Service_Read(server, &request, &response),
                      !earlySecondAsync);
     if(earlySecondAsync) {
         UA_AsyncResponse *ar = TAILQ_FIRST(&server->asyncManager.responses);
@@ -1379,10 +1392,12 @@ nestedServiceNotification(UA_Server *server, UA_ApplicationNotificationType type
                            const UA_KeyValueMap payload) {
     nestedNotifications++;
     UA_Boolean outer = (type == UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN);
-    if(outer)
+    if(outer) {
+        ck_assert_uint_eq(pushSession(server, NULL), UA_STATUSCODE_GOOD);
         notifyService(server, UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_ASYNC,
-                      8, UA_NODEID_NUMERIC(1, 2), 44, UA_NS0ID(WRITEREQUEST));
-    else
+                      8, 44, UA_NS0ID(WRITEREQUEST));
+        popSession(server);
+    } else
         ck_assert(type == UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_ASYNC);
 
     /* Re-read the outer map after the nested call, not cached value pointers. */
@@ -1400,7 +1415,7 @@ nestedServiceNotification(UA_Server *server, UA_ApplicationNotificationType type
     ck_assert_ptr_ne(serviceId, NULL);
     ck_assert_uint_eq(*channelId, outer ? 7 : 8);
     ck_assert_uint_eq(*requestId, outer ? 43 : 44);
-    UA_NodeId expectedSession = UA_NODEID_NUMERIC(1, outer ? 1 : 2);
+    UA_NodeId expectedSession = outer ? server->adminSession.sessionId : UA_NODEID_NULL;
     UA_NodeId expectedService = outer ? UA_NS0ID(READREQUEST) : UA_NS0ID(WRITEREQUEST);
     ck_assert(UA_NodeId_equal(sessionId, &expectedSession));
     ck_assert(UA_NodeId_equal(serviceId, &expectedService));
@@ -1411,8 +1426,10 @@ START_TEST(service_notification_reentrancy) {
     ck_assert_ptr_ne(server, NULL);
     server->config.serviceNotificationCallback = nestedServiceNotification;
     nestedNotifications = 0;
+    lockServer(server);
     notifyService(server, UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN,
-                  7, UA_NODEID_NUMERIC(1, 1), 43, UA_NS0ID(READREQUEST));
+                  7, 43, UA_NS0ID(READREQUEST));
+    unlockServer(server);
     ck_assert_uint_eq(nestedNotifications, 2);
     ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 } END_TEST

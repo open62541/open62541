@@ -2006,8 +2006,9 @@ Operation_addNode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_AddNodes(UA_Server *server, UA_Session *session,
+Service_AddNodes(UA_Server *server,
                  const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_AddNodesRequest *request = (const UA_AddNodesRequest*)request_;
     UA_AddNodesResponse *response = (UA_AddNodesResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing AddNodesRequest");
@@ -2057,8 +2058,7 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass, const UA_NodeId request
     /* Call the normal addnodes service */
     UA_AddNodesResult result;
     UA_AddNodesResult_init(&result);
-    UA_Session *session;
-    result.statusCode = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &result.statusCode);
     if(result.statusCode == UA_STATUSCODE_GOOD)
         Operation_addNode(server, session, nodeContext, &item, &result);
     if(outNewNodeId)
@@ -2192,8 +2192,8 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
     item.typeDefinition.nodeId = typeDefinition;
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         (void*)(uintptr_t)attr, attributeType);
-    UA_Session *session;
-    UA_StatusCode res = getServiceSession(server, &session);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     return Operation_addNode_begin(server, session, nodeContext, &item,
@@ -2220,8 +2220,8 @@ UA_StatusCode
 UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId) {
     lockServer(server);
     beginModelChange(server);
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval == UA_STATUSCODE_GOOD)
         retval = addNode_finish(server, session, &nodeId);
     if(retval == UA_STATUSCODE_GOOD)
@@ -2577,8 +2577,9 @@ deleteNodeOperation(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_DeleteNodes(UA_Server *server, UA_Session *session,
+Service_DeleteNodes(UA_Server *server,
                     const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_DeleteNodesRequest *request = (const UA_DeleteNodesRequest*)request_;
     UA_DeleteNodesResponse *response = (UA_DeleteNodesResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -2615,8 +2616,8 @@ UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
     UA_DeleteNodesItem item;
     item.deleteTargetReferences = deleteReferences;
     item.nodeId = nodeId;
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval == UA_STATUSCODE_GOOD)
         deleteNodeOperation(server, session, NULL, &item, &retval);
     unlockServer(server);
@@ -2865,8 +2866,9 @@ Operation_addReference(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_AddReferences(UA_Server *server, UA_Session *session,
+Service_AddReferences(UA_Server *server,
                       const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_AddReferencesRequest *request = (const UA_AddReferencesRequest*)request_;
     UA_AddReferencesResponse *response = (UA_AddReferencesResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -2908,8 +2910,8 @@ UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
     item.targetNodeId = targetId;
 
     lockServer(server);
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval == UA_STATUSCODE_GOOD)
         Operation_addReference(server, session, NULL, &item, &retval);
     unlockServer(server);
@@ -3000,8 +3002,9 @@ Operation_deleteReference(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_DeleteReferences(UA_Server *server, UA_Session *session,
+Service_DeleteReferences(UA_Server *server,
                          const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_DeleteReferencesRequest *request = (const UA_DeleteReferencesRequest*)request_;
     UA_DeleteReferencesResponse *response = (UA_DeleteReferencesResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -3041,8 +3044,8 @@ deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
     item.targetNodeId = targetNodeId;
     item.deleteBidirectional = deleteBidirectional;
 
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval == UA_STATUSCODE_GOOD)
         Operation_deleteReference(server, session, NULL, &item, &retval);
     return retval;
@@ -3267,8 +3270,8 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
     beginModelChange(server);
 
     /* Create the node and add it to the nodestore */
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
     retval = addNode_raw(server, session, nodeContext, &item, outNewNodeId);
@@ -3336,8 +3339,8 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
     bd.nodeClassMask = UA_NODECLASS_VARIABLE;
     bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
 
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     UA_BrowseResult br = browseAll(server, session, &bd);
@@ -3476,8 +3479,8 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
         UA_NodeId_init(&newId);
         outNewNodeId = &newId;
     }
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     retval = Operation_addNode_begin(server, session, nodeContext, &item,

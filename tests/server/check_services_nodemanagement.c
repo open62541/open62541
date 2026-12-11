@@ -1930,7 +1930,7 @@ START_TEST(AddReference_InvalidTargetNodeClass) {
     UA_AddReferencesResponse_init(&response);
 
     lockServer(server);
-    Service_AddReferences(server, &server->adminSession, &request, &response);
+    Service_AddReferences(server, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -2079,7 +2079,7 @@ START_TEST(AddReferences_SelfReferences_batch) {
     UA_AddReferencesResponse_init(&response);
 
     lockServer(server);
-    Service_AddReferences(server, &server->adminSession, &request, &response);
+    Service_AddReferences(server, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -2836,8 +2836,7 @@ START_TEST(Service_AddNodes_maxNodesPerNodeManagement_exceeded) {
     UA_AddNodesResponse_init(&response);
 
     lockServer(server);
-    UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
-                                     &request, &response);
+    UA_Boolean ok = Service_AddNodes(server, &request, &response);
     unlockServer(server);
 
     ck_assert(ok);
@@ -2872,8 +2871,7 @@ START_TEST(Service_AddNodes_maxNodesPerNodeManagement_atLimit) {
     UA_AddNodesResponse_init(&response);
 
     lockServer(server);
-    UA_Boolean ok = Service_AddNodes(server, &server->adminSession,
-                                     &request, &response);
+    UA_Boolean ok = Service_AddNodes(server, &request, &response);
     unlockServer(server);
 
     ck_assert(ok);
@@ -2905,8 +2903,7 @@ START_TEST(Service_DeleteNodes_maxNodesPerNodeManagement_exceeded) {
     UA_DeleteNodesResponse_init(&response);
 
     lockServer(server);
-    UA_Boolean ok = Service_DeleteNodes(server, &server->adminSession,
-                                        &request, &response);
+    UA_Boolean ok = Service_DeleteNodes(server, &request, &response);
     unlockServer(server);
 
     ck_assert(ok);

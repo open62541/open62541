@@ -804,7 +804,7 @@ START_TEST(Async_request_handles_are_per_response) {
         request.requestHeader.requestHandle = handle;
         UA_ReadResponse response;
         UA_ReadResponse_init(&response);
-        ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+        ck_assert(!Service_Read(server, &request, &response));
         UA_ReadResponse_clear(&response);
     }
     UA_AsyncResponse *first = TAILQ_FIRST(&server->asyncManager.responses);
@@ -812,11 +812,11 @@ START_TEST(Async_request_handles_are_per_response) {
     ck_assert_ptr_nonnull(second);
     ck_assert_uint_eq(first->response.readResponse.responseHeader.requestHandle, 0);
     ck_assert_uint_eq(second->response.readResponse.responseHeader.requestHandle, 1);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 0), 1);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 0), 1);
     ck_assert_uint_eq(first->pendingResults, 0);
     ck_assert_uint_eq(second->pendingResults, 1);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 0), 0);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 1), 1);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 0), 0);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 1), 1);
     unlockServer(server);
 
     UA_fakeSleep(2000);
@@ -1136,7 +1136,7 @@ START_TEST(Async_service_read_allocation_size_overflow) {
     UA_ServerConfig *config = UA_Server_getConfig(server);
     UA_UInt32 oldMaxNodesPerRead = config->maxNodesPerRead;
     config->maxNodesPerRead = 0;
-    UA_Boolean done = Service_Read(server, &server->adminSession,
+    UA_Boolean done = Service_Read(server,
                                    &request, &response);
     config->maxNodesPerRead = oldMaxNodesPerRead;
     unlockServer(server);
@@ -2039,7 +2039,7 @@ acknowledgeAllReads(UA_Server *serverArg, const void *out) {
         ck_assert_uint_eq(localResultCount, 1);
         ck_assert_uint_eq(response->pendingResults, 0);
         ck_assert_ptr_eq(TAILQ_FIRST(&serverArg->asyncManager.responses), response);
-        UA_AsyncManager_cancel(serverArg, &serverArg->adminSession, 0);
+        UA_AsyncManager_cancel(serverArg, 0);
     }
 }
 
@@ -2077,7 +2077,7 @@ START_TEST(Async_cancel_callback_acknowledges_entire_request) {
     if(_i % 2 == 1)
         server->config.maxAsyncOperationQueueSize = driveDuringBatchCancel ? 2 : 1;
     lockServer(server);
-    UA_Boolean done = Service_Read(server, &server->adminSession, &request, &response);
+    UA_Boolean done = Service_Read(server, &request, &response);
     ck_assert(!done);
     ck_assert_uint_eq(batchCancelNotifications, 0);
     if(_i % 2 == 0) {
@@ -2085,9 +2085,9 @@ START_TEST(Async_cancel_callback_acknowledges_entire_request) {
          * Each response stays alive until its notification pass ends. */
         if(_i == 4) {
             for(size_t i = 0; i < 2; i++)
-                ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+                ck_assert(!Service_Read(server, &request, &response));
         }
-        UA_AsyncManager_cancel(server, &server->adminSession, 0);
+        UA_AsyncManager_cancel(server, 0);
     } else {
         UA_AsyncResponse *ar = TAILQ_FIRST(&server->asyncManager.responses);
         ck_assert_ptr_nonnull(ar);

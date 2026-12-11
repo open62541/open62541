@@ -359,10 +359,18 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  *
  * Current session
  * ~~~~~~~~~~~~~~~
- * The current session identifies the caller for local service operations.
+ * The current session determines whose access rights apply to local Read,
+ * Write, Call, Browse and node-management operations. For example, when a
+ * client calls a Method and its callback calls ``UA_Server_writeValue``, the
+ * write checks the client's permissions on the Variable. Permission to call
+ * the Method alone does not grant permission to write the Variable.
  *
- * The **null session** has the null NodeId and
- * no access rights. A local service requiring an activated session returns
+ * A network request sets its bound session as current during dispatch,
+ * including service notifications and nested calls. A Method or Variable
+ * callback can call ``UA_Server_readValue`` directly using the caller's
+ * session. A request without a bound session runs in the **null session**,
+ * which has the null NodeId and no access rights. A local service requiring
+ * an activated session returns
  * ``BadSessionIdInvalid`` in that scope.
  *
  * Outside a session scope, local operations run in the **admin session**,
@@ -372,6 +380,13 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * current caller, including inside lifecycle notifications where the session
  * being created or closed can differ from the caller.
  *
+ * A callback running in a client or null session only needs
+ * ``UA_Server_pushAdminSession`` when it must perform server administration,
+ * such as maintaining the address space after an authorized Method call.
+ * Check the push result and pair each successful push with
+ * ``UA_Server_popSession`` before returning from the callback.
+ *
+ * An application thread enters the server in the admin session by default.
  * To queue work on behalf of a client, copy its session id in the callback.
  * On the worker thread, push that id and check the result before doing the
  * work. Pop the session on the same thread when the work finishes. A push

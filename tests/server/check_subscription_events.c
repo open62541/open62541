@@ -187,7 +187,7 @@ removeSubscription(void) {
     UA_DeleteSubscriptionsResponse deleteSubscriptionsResponse;
     UA_DeleteSubscriptionsResponse_init(&deleteSubscriptionsResponse);
     lockServer(server);
-    Service_DeleteSubscriptions(server, &server->adminSession, &deleteSubscriptionsRequest,
+    Service_DeleteSubscriptions(server, &deleteSubscriptionsRequest,
                                 &deleteSubscriptionsResponse);
     unlockServer(server);
     UA_DeleteSubscriptionsResponse_clear(&deleteSubscriptionsResponse);

@@ -338,11 +338,12 @@ sendResponse(UA_Server *server, UA_SecureChannel *channel,
  * one SecureChannel. A Session can only be closed from the SecureChannel to
  * which it is bound.
  *
- * Returns Good if the AuthenticationToken exists nowhere (for CTT). */
+ * On failure, return the sessionless context and the session lookup error. */
 UA_StatusCode
 getBoundSession(UA_Server *server, const UA_SecureChannel *channel,
                 const UA_NodeId *token, UA_Session **session) {
     UA_LOCK_ASSERT(&server->serviceMutex);
+    *session = &server->nullSession;
     UA_EventLoop *el = server->config.eventLoop;
     UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
 
@@ -439,7 +440,14 @@ processSecureChannelMessage(UA_Server *server, UA_SecureChannel *channel,
                             UA_ByteString *message) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* MSG resolves the request token in the shared service dispatcher.
+     * Channel-level messages carry no session identity. */
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    if(messagetype != UA_MESSAGETYPE_MSG) {
+        retval = pushSession(server, NULL);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
     switch(messagetype) {
     case UA_MESSAGETYPE_HEL:
         UA_LOG_TRACE_CHANNEL(server->config.logging, channel, "Process a HEL message");
@@ -462,6 +470,8 @@ processSecureChannelMessage(UA_Server *server, UA_SecureChannel *channel,
         retval = UA_STATUSCODE_BADTCPMESSAGETYPEINVALID;
         break;
     }
+    if(messagetype != UA_MESSAGETYPE_MSG)
+        popSession(server);
     if(retval != UA_STATUSCODE_GOOD) {
         if(!UA_SecureChannel_isConnected(channel)) {
             UA_LOG_INFO_CHANNEL(server->config.logging, channel,

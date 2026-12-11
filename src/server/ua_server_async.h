@@ -126,11 +126,6 @@ typedef struct {
      * and callbacks; STOPPED means completely drained. */
     UA_Driver driver;
 
-    /* Forward the transport response token here as the "UA_Service" method
-     * signature does not contain it. */
-    UA_UInt64 currentResponseToken;
-    UA_UInt32 currentUacpRequestId;
-
     /* Responses remain listed through dispatch and delivery. */
     TAILQ_HEAD(, UA_AsyncResponse) responses;
 
@@ -158,10 +153,9 @@ void UA_AsyncManager_init(UA_AsyncManager *am, UA_Server *server);
 void
 UA_AsyncManager_cancelSession(UA_Server *server, struct UA_Session *session);
 
-/* Cancel all outstanding operations for matching session+requestHandle.
- * Then sends out the responses with a StatusCode. */
+/* Cancel outstanding requests with this handle in the current Session. */
 UA_UInt32
-UA_AsyncManager_cancel(UA_Server *server, struct UA_Session *session, UA_UInt32 requestHandle);
+UA_AsyncManager_cancel(UA_Server *server, UA_UInt32 requestHandle);
 
 /* Abandon an asynchronous response whose transport carrier has closed. */
 void

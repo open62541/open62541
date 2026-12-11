@@ -44,8 +44,8 @@ auditEvent(UA_Server *server, UA_ApplicationNotificationType type,
      * pointer to the current RequestHeader is set in processRequest. */
     UA_Byte entryIdBuf[521];
     UA_String auditEntryId;
-    if(server->currentRequest && server->currentRequest->auditEntryId.length > 0) {
-        auditEntryId = server->currentRequest->auditEntryId;
+    if(server->currentRequest.header && server->currentRequest.header->auditEntryId.length > 0) {
+        auditEntryId = server->currentRequest.header->auditEntryId;
     } else {
         auditEntryId.length = 512;
         auditEntryId.data = entryIdBuf;

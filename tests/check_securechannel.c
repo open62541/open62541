@@ -10,6 +10,7 @@
 #include <open62541/server_config_default.h>
 
 #include "ua_securechannel.h"
+#include "server/ua_server_internal.h"
 #include "util/ua_util_internal.h"
 #include "ua_services.h"
 
@@ -305,7 +306,9 @@ START_TEST(SecureChannel_open_invalidSecurityMode) {
     UA_OpenSecureChannelResponse response;
     UA_OpenSecureChannelResponse_init(&response);
 
+    lockServer(server);
     Service_OpenSecureChannel(server, &testChannel, &request, &response);
+    unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult,
                       UA_STATUSCODE_BADSECURITYMODEREJECTED);
     ck_assert_int_eq(testChannel.state, UA_SECURECHANNELSTATE_ACK_SENT);
@@ -339,7 +342,9 @@ START_TEST(SecureChannel_open_validSecurityMode) {
     UA_OpenSecureChannelResponse response;
     UA_OpenSecureChannelResponse_init(&response);
 
+    lockServer(server);
     Service_OpenSecureChannel(server, &testChannel, &request, &response);
+    unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_int_eq(testChannel.state, UA_SECURECHANNELSTATE_OPEN);
     ck_assert_int_eq(testChannel.securityMode, request.securityMode);

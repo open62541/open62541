@@ -211,11 +211,14 @@ createSubscriptionObject(UA_Server *server, UA_Session *session,
     UA_CallbackValueSource subDiagSource = {readSubscriptionDiagnostics, NULL};
 
     /* Assign a random free NodeId */
-    UA_StatusCode res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NUMERIC(1, 0),
-                                bpr.targets[0].targetId.nodeId,
-                                refId, browseName, typeId, &var_attr,
-                                &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
-                                &sub->ns0Id);
+    UA_StatusCode res = pushSession(server, &server->adminSession);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NUMERIC(1, 0),
+                      bpr.targets[0].targetId.nodeId, refId, browseName, typeId,
+                      &var_attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
+                      &sub->ns0Id);
+        popSession(server);
+    }
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Add a second reference from the overall SubscriptionDiagnosticsArray variable */

@@ -210,7 +210,7 @@ sendAsyncResponse(UA_Server *server, UA_AsyncResponse *ar) {
 
     /* Notify that processing the service has ended */
     notifyService(server, UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_END,
-                  channel ? channel->securityToken.channelId : 0, session->sessionId,
+                  channel ? channel->securityToken.channelId : 0,
                   ar->uacpRequestId, UA_TYPES[operationTypes[ar->kind].serviceType].typeId);
 
     /* Session cleanup follows response delivery, but the Session may already
@@ -742,8 +742,8 @@ UA_AsyncManager_cancelSession(UA_Server *server, UA_Session *session) {
 }
 
 UA_UInt32
-UA_AsyncManager_cancel(UA_Server *server, UA_Session *session, UA_UInt32 requestHandle) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+UA_AsyncManager_cancel(UA_Server *server, UA_UInt32 requestHandle) {
+    UA_Session *session = currentSession(server);
 
     /* Cancel matching requests, not individual operations. */
     UA_UInt32 count = 0;
@@ -899,8 +899,8 @@ serviceOperations(UA_Server *server, UA_Session *session, UA_AsyncOperationType 
         }
     } else {
         /* Retain delivery and the transport correlation supplied at dispatch. */
-        ar->responseToken = am->currentResponseToken;
-        ar->uacpRequestId = am->currentUacpRequestId;
+        ar->responseToken = server->currentRequest.responseToken;
+        ar->uacpRequestId = server->currentRequest.uacpRequestId;
         ar->session = session;
         ar->timeout = UA_INT64_MAX;
         UA_EventLoop *el = server->config.eventLoop;
@@ -917,7 +917,8 @@ serviceOperations(UA_Server *server, UA_Session *session, UA_AsyncOperationType 
 /********/
 
 UA_Boolean
-Service_Read(UA_Server *server, UA_Session *session, const void *request_, void *response_) {
+Service_Read(UA_Server *server, const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_ReadRequest *request = (const UA_ReadRequest*)request_;
     UA_ReadResponse *response = (UA_ReadResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -972,8 +973,8 @@ UA_Server_read_async(UA_Server *server, const UA_ReadValueId *operation,
                      UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
                      void *context, UA_UInt32 timeout) {
     lockServer(server);
-    UA_Session *session;
-    UA_StatusCode res = getServiceSession(server, &session);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
     if(res == UA_STATUSCODE_GOOD)
         res = read_async(server, session, operation, ttr, callback, context, timeout);
     unlockServer(server);
@@ -990,7 +991,8 @@ UA_Server_setAsyncReadResult(UA_Server *server, UA_DataValue *result) {
 /*********/
 
 UA_Boolean
-Service_Write(UA_Server *server, UA_Session *session, const void *request_, void *response_) {
+Service_Write(UA_Server *server, const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_WriteRequest *request = (const UA_WriteRequest*)request_;
     UA_WriteResponse *response = (UA_WriteResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -1022,8 +1024,8 @@ UA_Server_write_async(UA_Server *server, const UA_WriteValue *operation,
                       void *context, UA_UInt32 timeout) {
     lockServer(server);
     UA_AsyncOperation *op = NULL;
-    UA_Session *session;
-    UA_StatusCode res = getServiceSession(server, &session);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
     if(res == UA_STATUSCODE_GOOD)
         res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_WRITE_DIRECT,
                                      context, timeout, &op);
@@ -1049,7 +1051,8 @@ UA_Server_setAsyncWriteResult(UA_Server *server, const UA_DataValue *value,
 /********/
 
 UA_Boolean
-Service_Call(UA_Server *server, UA_Session *session, const void *request_, void *response_) {
+Service_Call(UA_Server *server, const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_CallRequest *request = (const UA_CallRequest*)request_;
     UA_CallResponse *response = (UA_CallResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -1081,8 +1084,8 @@ UA_Server_call_async(UA_Server *server, const UA_CallMethodRequest *operation,
                      void *context, UA_UInt32 timeout) {
     lockServer(server);
     UA_AsyncOperation *op = NULL;
-    UA_Session *session;
-    UA_StatusCode res = getServiceSession(server, &session);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
     if(res == UA_STATUSCODE_GOOD)
         res = prepareDirectOperation(server, session, UA_ASYNCOPERATIONTYPE_CALL_DIRECT,
                                      context, timeout, &op);

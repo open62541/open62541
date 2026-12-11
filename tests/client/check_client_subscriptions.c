@@ -1929,6 +1929,9 @@ START_TEST(Client_cancelQueuedPublish) {
     UA_Client_getConfig(client)->outStandingPublishRequests = 0;
     ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
                       UA_STATUSCODE_GOOD);
+    UA_Client *other = UA_Client_newForUnitTest();
+    ck_assert_uint_eq(UA_Client_connect(other, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
 
     UA_CreateSubscriptionRequest request = UA_CreateSubscriptionRequest_default();
     UA_CreateSubscriptionResponse response =
@@ -1951,6 +1954,11 @@ START_TEST(Client_cancelQueuedPublish) {
     }
 
     UA_UInt32 count = 0;
+    /* A second Session cannot cancel the first Session's Publish requests. */
+    ck_assert_uint_eq(UA_Client_cancelByRequestHandle(other, 1234, &count),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(count, 0);
+
     ck_assert_uint_eq(UA_Client_cancelByRequestHandle(client, 1234, &count),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(count, 2);
@@ -1966,6 +1974,7 @@ START_TEST(Client_cancelQueuedPublish) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(count, 0);
 
+    UA_Client_delete(other);
     UA_Client_disconnect(client);
     UA_Client_delete(client);
 } END_TEST

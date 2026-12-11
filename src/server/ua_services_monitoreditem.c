@@ -80,8 +80,9 @@ setAbsoluteFromPercentageDeadband(UA_Server *server, UA_Session *session,
 
 
 UA_Boolean
-Service_SetTriggering(UA_Server *server, UA_Session *session,
+Service_SetTriggering(UA_Server *server,
                       const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_SetTriggeringRequest *request = (const UA_SetTriggeringRequest*)request_;
     UA_SetTriggeringResponse *response = (UA_SetTriggeringResponse*)response_;
     /* Nothing to do? */
@@ -602,8 +603,9 @@ prepareResponse:
 }
 
 UA_Boolean
-Service_CreateMonitoredItems(UA_Server *server, UA_Session *session,
+Service_CreateMonitoredItems(UA_Server *server,
                              const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_CreateMonitoredItemsRequest *request = (const UA_CreateMonitoredItemsRequest*)request_;
     UA_CreateMonitoredItemsResponse *response = (UA_CreateMonitoredItemsResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -886,8 +888,9 @@ Operation_ModifyMonitoredItem(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_ModifyMonitoredItems(UA_Server *server, UA_Session *session,
+Service_ModifyMonitoredItems(UA_Server *server,
                              const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_ModifyMonitoredItemsRequest *request = (const UA_ModifyMonitoredItemsRequest*)request_;
     UA_ModifyMonitoredItemsResponse *response = (UA_ModifyMonitoredItemsResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -952,8 +955,9 @@ Operation_SetMonitoringMode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_SetMonitoringMode(UA_Server *server, UA_Session *session,
+Service_SetMonitoringMode(UA_Server *server,
                           const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_SetMonitoringModeRequest *request = (const UA_SetMonitoringModeRequest*)request_;
     UA_SetMonitoringModeResponse *response = (UA_SetMonitoringModeResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing SetMonitoringMode");
@@ -1011,8 +1015,9 @@ Operation_DeleteMonitoredItem(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_DeleteMonitoredItems(UA_Server *server, UA_Session *session,
+Service_DeleteMonitoredItems(UA_Server *server,
                              const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_DeleteMonitoredItemsRequest *request = (const UA_DeleteMonitoredItemsRequest*)request_;
     UA_DeleteMonitoredItemsResponse *response = (UA_DeleteMonitoredItemsResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,

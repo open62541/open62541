@@ -158,7 +158,7 @@ START_TEST(Service_Browse_ServerPageLimit) {
         UA_BrowseResponse response;
         UA_BrowseResponse_init(&response);
         lockServer(server);
-        Service_Browse(server, &server->adminSession, &request, &response);
+        Service_Browse(server, &request, &response);
         unlockServer(server);
         ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(response.resultsSize, 1);
@@ -757,7 +757,7 @@ START_TEST(View_BrowseWithNode_usesBorrowedNode) {
     lockServer(server);
     const UA_Node *node = UA_NODESTORE_GET(server, &bd.nodeId);
     ck_assert_ptr_nonnull(node);
-    Operation_BrowseWithNode(server, &server->adminSession, node,
+    Operation_BrowseWithNode(server, currentSession(server), node,
                              &maxReferences, &bd, &result);
     UA_NODESTORE_RELEASE(server, node);
     unlockServer(server);
@@ -903,7 +903,7 @@ START_TEST(Service_Browse_maxNodesPerBrowse_exceeded) {
     UA_BrowseResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_Browse(server, &server->adminSession, &req, &resp);
+    UA_Boolean ok = Service_Browse(server, &req, &resp);
     unlockServer(server);
 
     ck_assert(ok);
@@ -944,7 +944,7 @@ START_TEST(Service_Browse_viewIdUnknown) {
     UA_BrowseResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_Browse(server, &server->adminSession, &req, &resp);
+    UA_Boolean ok = Service_Browse(server, &req, &resp);
     unlockServer(server);
 
     ck_assert(ok);
@@ -975,7 +975,7 @@ START_TEST(Service_RegisterNodes_emptyList_returnsNothingToDo) {
     UA_RegisterNodesResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_RegisterNodes(server, &server->adminSession,
+    UA_Boolean ok = Service_RegisterNodes(server,
                                           &req, &resp);
     unlockServer(server);
 
@@ -1012,7 +1012,7 @@ START_TEST(Service_RegisterNodes_tooMany) {
     UA_RegisterNodesResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_RegisterNodes(server, &server->adminSession,
+    UA_Boolean ok = Service_RegisterNodes(server,
                                           &req, &resp);
     unlockServer(server);
 
@@ -1041,7 +1041,7 @@ START_TEST(Service_UnregisterNodes_emptyList_returnsNothingToDo) {
     UA_UnregisterNodesResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_UnregisterNodes(server, &server->adminSession,
+    UA_Boolean ok = Service_UnregisterNodes(server,
                                             &req, &resp);
     unlockServer(server);
 
@@ -1073,7 +1073,7 @@ START_TEST(Service_UnregisterNodes_tooMany) {
     UA_UnregisterNodesResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_UnregisterNodes(server, &server->adminSession,
+    UA_Boolean ok = Service_UnregisterNodes(server,
                                             &req, &resp);
     unlockServer(server);
 
@@ -1113,7 +1113,7 @@ START_TEST(Service_TranslateBrowsePathsToNodeIds_maxNodesPerTranslate) {
 
     lockServer(server);
     UA_Boolean ok = Service_TranslateBrowsePathsToNodeIds(
-        server, &server->adminSession, &req, &resp);
+        server, &req, &resp);
     unlockServer(server);
 
     ck_assert(ok);

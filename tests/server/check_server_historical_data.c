@@ -299,7 +299,7 @@ requestHistoryRange(UA_DateTime start, UA_DateTime end,
     request.nodesToRead = valueId;
 
     lockServer(server);
-    Service_HistoryRead(server, &server->adminSession, &request, response);
+    Service_HistoryRead(server, &request, response);
     unlockServer(server);
     UA_HistoryReadRequest_clear(&request);
 }
@@ -499,7 +499,7 @@ deleteHistory(UA_DateTime start, UA_DateTime end) {
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
     UA_HistoryUpdateRequest_clear(&request);
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
@@ -554,7 +554,7 @@ updateHistory(UA_PerformUpdateType updateType, UA_DateTime *updateData,
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
     UA_HistoryUpdateRequest_clear(&request);
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
@@ -621,8 +621,7 @@ START_TEST(Server_HistorizingUpdateEmptyRequest)
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    UA_Boolean ok = Service_HistoryUpdate(server, &server->adminSession,
-                                          &request, &response);
+    UA_Boolean ok = Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
 
     ck_assert(ok);
@@ -691,7 +690,7 @@ START_TEST(Server_HistorizingReadHistoryDataOutOfMemory) {
     UA_callocSingleton = historyDataTestCalloc;
     failHistoryDataAllocation = true;
     historyReadBackendCalled = false;
-    Service_HistoryRead(server, &server->adminSession, &request, &response);
+    Service_HistoryRead(server, &request, &response);
     UA_callocSingleton = callocFunc;
     config->historyDatabase.readRaw = readRaw;
     unlockServer(server);
@@ -745,7 +744,7 @@ START_TEST(Server_HistorizingUpdateResultsOutOfMemory) {
     void *(*callocFunc)(size_t, size_t) = UA_callocSingleton;
     UA_callocSingleton = historyDataTestCalloc;
     failHistoryUpdateResultsAllocation = true;
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     UA_callocSingleton = callocFunc;
     unlockServer(server);
 

@@ -752,12 +752,16 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
     UA_Session *session = NULL;
     ASSERT_STATUSCODE(UA_Session_create(server, NULL, &sessionRequest, &session),
                       UA_STATUSCODE_GOOD);
+    session->state = UA_SESSIONSTATE_ACTIVATED;
+    server->activeSessionCount++;
     UA_CreateSubscriptionRequest subRequest;
     UA_CreateSubscriptionRequest_init(&subRequest);
     subRequest.requestedPublishingInterval = 10000;
     UA_CreateSubscriptionResponse subResponse;
     UA_CreateSubscriptionResponse_init(&subResponse);
-    Service_CreateSubscription(server, session, &subRequest, &subResponse);
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    Service_CreateSubscription(server, &subRequest, &subResponse);
+    popSession(server);
     ASSERT_STATUSCODE(subResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 subscriptionId = subResponse.subscriptionId;
     UA_CreateSubscriptionResponse_clear(&subResponse);
@@ -773,7 +777,9 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
     monRequest.itemsToCreate = &item;
     UA_CreateMonitoredItemsResponse monResponse;
     UA_CreateMonitoredItemsResponse_init(&monResponse);
-    Service_CreateMonitoredItems(server, session, &monRequest, &monResponse);
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    Service_CreateMonitoredItems(server, &monRequest, &monResponse);
+    popSession(server);
     ASSERT_STATUSCODE(monResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(monResponse.resultsSize, 1);
     ASSERT_STATUSCODE(monResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
@@ -804,6 +810,8 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
         UA_Session *target = NULL;
         ASSERT_STATUSCODE(UA_Session_create(server, NULL, &sessionRequest, &target),
                           UA_STATUSCODE_GOOD);
+        target->state = UA_SESSIONSTATE_ACTIVATED;
+        server->activeSessionCount++;
         server->config.accessControl.allowTransferSubscription = allowReadSubscriptionTransfer;
         UA_TransferSubscriptionsRequest transfer;
         UA_TransferSubscriptionsRequest_init(&transfer);
@@ -811,7 +819,9 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
         transfer.subscriptionIds = &subscriptionId;
         UA_TransferSubscriptionsResponse response;
         UA_TransferSubscriptionsResponse_init(&response);
-        Service_TransferSubscriptions(server, target, &transfer, &response);
+        ck_assert_uint_eq(pushSession(server, target), UA_STATUSCODE_GOOD);
+        Service_TransferSubscriptions(server, &transfer, &response);
+        popSession(server);
         ASSERT_STATUSCODE(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(response.resultsSize, 1);
         ASSERT_STATUSCODE(response.results[0].statusCode, UA_STATUSCODE_GOOD);

@@ -21,13 +21,10 @@
 
 _UA_BEGIN_DECLS
 
-/* Services return whether they are "done". Otherwise no response is sent.
- * This then needs to be done asynchronously at a later time. */
-typedef UA_Boolean (*UA_Service)(UA_Server*, UA_Session*,
-                                 const void *request, void *response);
-
-typedef void (*UA_ChannelService)(UA_Server*, UA_SecureChannel*,
-                                  const void *request, void *response);
+/* Services use the current session on the server stack. A NULL frame denotes
+ * a sessionless request. Return true for a synchronous response, or false if
+ * the response will be sent asynchronously. */
+typedef UA_Boolean (*UA_Service)(UA_Server*, const void *request, void *response);
 
 typedef struct {
     UA_UInt32 requestTypeId;
@@ -43,8 +40,7 @@ typedef struct {
 /* Shared payload for service-begin, service-async and service-end notifications. */
 void
 notifyService(UA_Server *server, UA_ApplicationNotificationType type,
-               UA_UInt32 channelId, UA_NodeId sessionId,
-               UA_UInt32 requestId, UA_NodeId serviceTypeId);
+              UA_UInt32 channelId, UA_UInt32 requestId, UA_NodeId serviceTypeId);
 
 /* Returns NULL if none found */
 UA_ServiceDescription * getServiceDescription(UA_UInt32 requestTypeId);
@@ -58,28 +54,28 @@ decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
 
 /** Discovery Service Set **/
 UA_Boolean
-Service_FindServers(UA_Server *server, UA_Session *session,
+Service_FindServers(UA_Server *server,
                     const void *request /* UA_FindServersRequest */,
                     void *response /* UA_FindServersResponse */);
 
 UA_Boolean
-Service_GetEndpoints(UA_Server *server, UA_Session *session,
+Service_GetEndpoints(UA_Server *server,
                      const void *request /* UA_GetEndpointsRequest */,
                      void *response /* UA_GetEndpointsResponse */);
 
 
 UA_Boolean
-Service_RegisterServer(UA_Server *server, UA_Session *session,
+Service_RegisterServer(UA_Server *server,
                        const void *request /* UA_RegisterServerRequest */,
                        void *response /* UA_RegisterServerResponse */);
 
 UA_Boolean
-Service_RegisterServer2(UA_Server *server, UA_Session *session,
+Service_RegisterServer2(UA_Server *server,
                         const void *request /* UA_RegisterServer2Request */,
                         void *response /* UA_RegisterServer2Response */);
 
 UA_Boolean
-Service_FindServersOnNetwork(UA_Server *server, UA_Session *session,
+Service_FindServersOnNetwork(UA_Server *server,
                              const void *request /* UA_FindServersOnNetworkRequest */,
                              void *response /* UA_FindServersOnNetworkResponse */);
 
@@ -94,68 +90,68 @@ void
 Service_CloseSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 /** Session Service Set **/
-void
-Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
+UA_Boolean
+Service_CreateSession(UA_Server *server,
                       const void *request /* UA_CreateSessionRequest */,
                       void *response /* UA_CreateSessionResponse */);
 
-void
-Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
+UA_Boolean
+Service_ActivateSession(UA_Server *server,
                         const void *request /* UA_ActivateSessionRequest */,
                         void *response /* UA_ActivateSessionResponse */);
 
-void
-Service_CloseSession(UA_Server *server, UA_SecureChannel *channel,
+UA_Boolean
+Service_CloseSession(UA_Server *server,
                      const void *request /* UA_CloseSessionRequest */,
                      void *response /* UA_CloseSessionResponse */);
 
 UA_Boolean
-Service_Cancel(UA_Server *server, UA_Session *session,
+Service_Cancel(UA_Server *server,
                const void *request /* UA_CancelRequest */, void *response /* UA_CancelResponse */);
 
 /** NodeManagement Service Set **/
 UA_Boolean
-Service_AddNodes(UA_Server *server, UA_Session *session,
+Service_AddNodes(UA_Server *server,
                  const void *request /* UA_AddNodesRequest */,
                  void *response /* UA_AddNodesResponse */);
 
 UA_Boolean
-Service_AddReferences(UA_Server *server, UA_Session *session,
+Service_AddReferences(UA_Server *server,
                       const void *request /* UA_AddReferencesRequest */,
                       void *response /* UA_AddReferencesResponse */);
 
 UA_Boolean
-Service_DeleteNodes(UA_Server *server, UA_Session *session,
+Service_DeleteNodes(UA_Server *server,
                     const void *request /* UA_DeleteNodesRequest */,
                     void *response /* UA_DeleteNodesResponse */);
 
 UA_Boolean
-Service_DeleteReferences(UA_Server *server, UA_Session *session,
+Service_DeleteReferences(UA_Server *server,
                          const void *request /* UA_DeleteReferencesRequest */,
                          void *response /* UA_DeleteReferencesResponse */);
 
 /** View Service Set **/
 UA_Boolean
-Service_Browse(UA_Server *server, UA_Session *session,
+Service_Browse(UA_Server *server,
                const void *request /* UA_BrowseRequest */, void *response /* UA_BrowseResponse */);
 
 UA_Boolean
-Service_BrowseNext(UA_Server *server, UA_Session *session,
+Service_BrowseNext(UA_Server *server,
                    const void *request /* UA_BrowseNextRequest */,
                    void *response /* UA_BrowseNextResponse */);
 
 UA_Boolean
-Service_TranslateBrowsePathsToNodeIds(UA_Server *server, UA_Session *session,
+Service_TranslateBrowsePathsToNodeIds(UA_Server *server,
     const void *request /* UA_TranslateBrowsePathsToNodeIdsRequest */,
     void *response /* UA_TranslateBrowsePathsToNodeIdsResponse */);
 
 UA_Boolean
-Service_RegisterNodes(UA_Server *server, UA_Session *session,
+Service_RegisterNodes(UA_Server *server,
                       const void *request /* UA_RegisterNodesRequest */,
                       void *response /* UA_RegisterNodesResponse */);
 
 UA_Boolean
-Service_UnregisterNodes(UA_Server *server, UA_Session *session,
+Service_UnregisterNodes(UA_Server *server,
                         const void *request /* UA_UnregisterNodesRequest */,
                         void *response /* UA_UnregisterNodesResponse */);
 
@@ -163,7 +159,7 @@ Service_UnregisterNodes(UA_Server *server, UA_Session *session,
 
 /** Attribute Service Set **/
 UA_Boolean
-Service_Read(UA_Server *server, UA_Session *session,
+Service_Read(UA_Server *server,
              const void *request /* UA_ReadRequest */, void *response /* UA_ReadResponse */);
 
 UA_Boolean
@@ -172,7 +168,7 @@ Operation_Read(UA_Server *server, UA_Session *session,
                const UA_ReadValueId *rvi, UA_DataValue *dv, UA_Boolean *nonNullable);
 
 UA_Boolean
-Service_Write(UA_Server *server, UA_Session *session,
+Service_Write(UA_Server *server,
               const void *request /* UA_WriteRequest */, void *response /* UA_WriteResponse */);
 
 UA_Boolean
@@ -181,19 +177,19 @@ Operation_Write(UA_Server *server, UA_Session *session,
 
 #ifdef UA_ENABLE_HISTORIZING
 UA_Boolean
-Service_HistoryRead(UA_Server *server, UA_Session *session,
+Service_HistoryRead(UA_Server *server,
                     const void *request /* UA_HistoryReadRequest */,
                     void *response /* UA_HistoryReadResponse */);
 
 UA_Boolean
-Service_HistoryUpdate(UA_Server *server, UA_Session *session,
+Service_HistoryUpdate(UA_Server *server,
                       const void *request /* UA_HistoryUpdateRequest */,
                       void *response /* UA_HistoryUpdateResponse */);
 #endif
 
 /** Method Service Set **/
 UA_Boolean
-Service_Call(UA_Server *server, UA_Session *session,
+Service_Call(UA_Server *server,
              const void *request /* UA_CallRequest */, void *response /* UA_CallResponse */);
 
 UA_Boolean
@@ -205,63 +201,63 @@ Operation_CallMethod(UA_Server *server, UA_Session *session,
 
 /** MonitoredItem Service Set **/
 UA_Boolean
-Service_CreateMonitoredItems(UA_Server *server, UA_Session *session,
+Service_CreateMonitoredItems(UA_Server *server,
                              const void *request /* UA_CreateMonitoredItemsRequest */,
                              void *response /* UA_CreateMonitoredItemsResponse */);
 
 UA_Boolean
-Service_DeleteMonitoredItems(UA_Server *server, UA_Session *session,
+Service_DeleteMonitoredItems(UA_Server *server,
                              const void *request /* UA_DeleteMonitoredItemsRequest */,
                              void *response /* UA_DeleteMonitoredItemsResponse */);
 
 UA_Boolean
-Service_ModifyMonitoredItems(UA_Server *server, UA_Session *session,
+Service_ModifyMonitoredItems(UA_Server *server,
                              const void *request /* UA_ModifyMonitoredItemsRequest */,
                              void *response /* UA_ModifyMonitoredItemsResponse */);
 
 UA_Boolean
-Service_SetMonitoringMode(UA_Server *server, UA_Session *session,
+Service_SetMonitoringMode(UA_Server *server,
                           const void *request /* UA_SetMonitoringModeRequest */,
                           void *response /* UA_SetMonitoringModeResponse */);
 
 UA_Boolean
-Service_SetTriggering(UA_Server *server, UA_Session *session,
+Service_SetTriggering(UA_Server *server,
                       const void *request /* UA_SetTriggeringRequest */,
                       void *response /* UA_SetTriggeringResponse */);
 
 /** Subscription Service Set **/
 UA_Boolean
-Service_CreateSubscription(UA_Server *server, UA_Session *session,
+Service_CreateSubscription(UA_Server *server,
                            const void *request /* UA_CreateSubscriptionRequest */,
                            void *response /* UA_CreateSubscriptionResponse */);
 
 UA_Boolean
-Service_ModifySubscription(UA_Server *server, UA_Session *session,
+Service_ModifySubscription(UA_Server *server,
                            const void *request /* UA_ModifySubscriptionRequest */,
                            void *response /* UA_ModifySubscriptionResponse */);
 
 UA_Boolean
-Service_SetPublishingMode(UA_Server *server, UA_Session *session,
+Service_SetPublishingMode(UA_Server *server,
                           const void *request /* UA_SetPublishingModeRequest */,
                           void *response /* UA_SetPublishingModeResponse */);
 
 UA_Boolean
-Service_Publish(UA_Server *server, UA_Session *session,
+Service_Publish(UA_Server *server,
                 const void *request /* UA_PublishRequest */,
                 void *response /* UA_PublishResponse */);
 
 UA_Boolean
-Service_Republish(UA_Server *server, UA_Session *session,
+Service_Republish(UA_Server *server,
                   const void *request /* UA_RepublishRequest */,
                   void *response /* UA_RepublishResponse */);
 
 UA_Boolean
-Service_DeleteSubscriptions(UA_Server *server, UA_Session *session,
+Service_DeleteSubscriptions(UA_Server *server,
                             const void *request /* UA_DeleteSubscriptionsRequest */,
                             void *response /* UA_DeleteSubscriptionsResponse */);
 
 UA_Boolean
-Service_TransferSubscriptions(UA_Server *server, UA_Session *session,
+Service_TransferSubscriptions(UA_Server *server,
                               const void *request /* UA_TransferSubscriptionsRequest */,
                               void *response /* UA_TransferSubscriptionsResponse */);
 

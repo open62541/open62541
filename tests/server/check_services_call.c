@@ -137,7 +137,7 @@ START_TEST(callMethodAndObjectExistsButMethodHasWrongNodeClass) {
 
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
     lockServer(server);
-    UA_Boolean finished = Service_Call(server, &server->adminSession, &request, &response);
+    UA_Boolean finished = Service_Call(server, &request, &response);
     unlockServer(server);
 
     ck_assert(finished);

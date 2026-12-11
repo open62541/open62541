@@ -33,8 +33,7 @@ findServersOnNetworkSmallStack(void *data) {
     UA_FindServersOnNetworkResponse_init(&response);
 
     UA_LOCK(&ctx->server->serviceMutex);
-    Service_FindServersOnNetwork(ctx->server, &ctx->server->adminSession,
-                                 &request, &response);
+    Service_FindServersOnNetwork(ctx->server, &request, &response);
     UA_UNLOCK(&ctx->server->serviceMutex);
 
     ctx->serviceResult = response.responseHeader.serviceResult;
@@ -111,7 +110,7 @@ START_TEST(discovery_runtime_flags) {
     UA_FindServersResponse response;
     UA_FindServersResponse_init(&response);
     UA_LOCK(&server->serviceMutex);
-    Service_FindServers(server, &server->adminSession, &request, &response);
+    Service_FindServers(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.serversSize, 1);

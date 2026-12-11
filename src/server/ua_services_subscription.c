@@ -93,8 +93,9 @@ notifySubscription(UA_Server *server, UA_Subscription *sub,
 }
 
 UA_Boolean
-Service_CreateSubscription(UA_Server *server, UA_Session *session,
+Service_CreateSubscription(UA_Server *server,
                            const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_CreateSubscriptionRequest *request = (const UA_CreateSubscriptionRequest*)request_;
     UA_CreateSubscriptionResponse *response = (UA_CreateSubscriptionResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -203,8 +204,9 @@ updateSamplingIntervalVisitor(void *context, UA_MonitoredItem *mon) {
 }
 
 UA_Boolean
-Service_ModifySubscription(UA_Server *server, UA_Session *session,
+Service_ModifySubscription(UA_Server *server,
                            const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_ModifySubscriptionRequest *request = (const UA_ModifySubscriptionRequest*)request_;
     UA_ModifySubscriptionResponse *response = (UA_ModifySubscriptionResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -301,8 +303,9 @@ Operation_SetPublishingMode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_SetPublishingMode(UA_Server *server, UA_Session *session,
+Service_SetPublishingMode(UA_Server *server,
                           const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_SetPublishingModeRequest *request = (const UA_SetPublishingModeRequest*)request_;
     UA_SetPublishingModeResponse *response = (UA_SetPublishingModeResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -321,14 +324,15 @@ Service_SetPublishingMode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_Publish(UA_Server *server, UA_Session *session,
+Service_Publish(UA_Server *server,
                 const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_PublishRequest *request = (const UA_PublishRequest*)request_;
     UA_PublishResponse *response = (UA_PublishResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing PublishRequest with response token %"
                          PRIu64,
-                         server->asyncManager.currentResponseToken);
+                         server->currentRequest.responseToken);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Return an error if the session has no subscription */
@@ -369,7 +373,7 @@ Service_Publish(UA_Server *server, UA_Session *session,
 
     /* <--- Async response from here on ---> */
 
-    entry->responseToken = server->asyncManager.currentResponseToken;
+    entry->responseToken = server->currentRequest.responseToken;
     entry_response->responseHeader.requestHandle = request->requestHeader.requestHandle;
 
     /* Delete Acknowledged Subscription Messages */
@@ -466,8 +470,9 @@ Operation_DeleteSubscription(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_DeleteSubscriptions(UA_Server *server, UA_Session *session,
+Service_DeleteSubscriptions(UA_Server *server,
                             const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_DeleteSubscriptionsRequest *request = (const UA_DeleteSubscriptionsRequest*)request_;
     UA_DeleteSubscriptionsResponse *response = (UA_DeleteSubscriptionsResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -484,8 +489,9 @@ Service_DeleteSubscriptions(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_Republish(UA_Server *server, UA_Session *session,
+Service_Republish(UA_Server *server,
                   const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_RepublishRequest *request = (const UA_RepublishRequest*)request_;
     UA_RepublishResponse *response = (UA_RepublishResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -775,8 +781,9 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_TransferSubscriptions(UA_Server *server, UA_Session *session,
+Service_TransferSubscriptions(UA_Server *server,
                               const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_TransferSubscriptionsRequest *request =
         (const UA_TransferSubscriptionsRequest*)request_;
     UA_TransferSubscriptionsResponse *response = (UA_TransferSubscriptionsResponse*)response_;

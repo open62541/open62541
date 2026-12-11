@@ -276,18 +276,35 @@ serverNotificationCallback(UA_Server *server, UA_ApplicationNotificationType typ
                            const UA_KeyValueMap payload) {
     UA_assert(payload.mapSize > 0);
     UA_assert(UA_Variant_hasScalarType(&payload.map[1].value, &UA_TYPES[UA_TYPES_NODEID]));
+    const UA_NodeId *expected = (const UA_NodeId*)payload.map[1].value.data;
+    const UA_NodeId *service = (const UA_NodeId*)
+        UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "service-type"),
+                                 &UA_TYPES[UA_TYPES_NODEID]);
+    ck_assert_ptr_ne(service, NULL);
+    if(UA_NodeId_equal(service, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST].typeId))
+        ck_assert(UA_NodeId_isNull(expected));
+    UA_NodeId current;
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &current), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(expected, &current));
+    UA_NodeId_clear(&current);
+
+    ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &current), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(expected, &current));
+    UA_NodeId_clear(&current);
 }
 
 START_TEST(Session_notificationCallback) {
     UA_Client *client = UA_Client_newForUnitTest();
-    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
     /* Configure the notification callback */
     (void)MUTEX_LOCK(fixtureMutex);
     UA_ServerConfig *cfg = UA_Server_getConfig(server);
     cfg->serviceNotificationCallback = serverNotificationCallback;
     (void)MUTEX_UNLOCK(fixtureMutex);
+
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Call a service */
     UA_Variant val;
@@ -313,7 +330,19 @@ closeSessionServiceNotification(UA_Server *server_,
 
     closeSessionAtServiceBegin = false;
     const UA_NodeId *sessionId = (const UA_NodeId*)payload.map[1].value.data;
+    ck_assert_uint_eq(UA_Server_pushSession(server_, sessionId), UA_STATUSCODE_GOOD);
     closeSessionAtServiceBeginResult = UA_Server_closeSession(server_, sessionId);
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_, UA_NS0ID(SERVER), &nc),
+                      UA_STATUSCODE_BADSESSIONCLOSED);
+    ck_assert_uint_eq(UA_Server_writeWriteMask(server_, UA_NODEID_NULL, 0),
+                      UA_STATUSCODE_BADSESSIONCLOSED);
+    UA_CallMethodRequest call;
+    UA_CallMethodRequest_init(&call);
+    UA_CallMethodResult result = UA_Server_call(server_, &call);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADSESSIONCLOSED);
+    UA_CallMethodResult_clear(&result);
+    ck_assert_uint_eq(UA_Server_popSession(server_), UA_STATUSCODE_GOOD);
 }
 
 START_TEST(Session_serviceBeginCallbackClosesCurrentSession) {
@@ -395,6 +424,10 @@ closeFromSessionNotification(UA_Server *server_,
         return;
     closeAtSessionNotification = false;
     const UA_NodeId *sessionId = (const UA_NodeId*)payload.map[0].value.data;
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED)
+        ck_assert_ptr_eq(currentSession(server_), &server_->nullSession);
+    else
+        ck_assert(UA_NodeId_equal(&currentSession(server_)->sessionId, sessionId));
     sessionNotificationCloseResult =
         UA_Server_closeSession(server_, sessionId);
 }

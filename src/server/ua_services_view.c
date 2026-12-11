@@ -505,8 +505,7 @@ UA_Server_browseRecursive(UA_Server *server, const UA_BrowseDescription *bd,
     }
 
     /* Browse */
-    UA_Session *session;
-    retval = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval == UA_STATUSCODE_GOOD)
         retval = browseRecursiveWithSession(server, session, 1, &bd->nodeId, bd->browseDirection,
                                             &refTypes, bd->nodeClassMask, false, resultsSize, results);
@@ -1171,8 +1170,9 @@ Operation_BrowseWithNode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_Browse(UA_Server *server, UA_Session *session,
+Service_Browse(UA_Server *server,
                const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_BrowseRequest *request = (const UA_BrowseRequest*)request_;
     UA_BrowseResponse *response = (UA_BrowseResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing BrowseRequest");
@@ -1211,8 +1211,7 @@ UA_Server_browse(UA_Server *server, UA_UInt32 maxReferences,
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
     lockServer(server);
-    UA_Session *session;
-    result.statusCode = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &result.statusCode);
     if(result.statusCode == UA_STATUSCODE_GOOD)
         Operation_BrowseWithNode(server, session, NULL, &maxReferences, bd, &result);
     unlockServer(server);
@@ -1281,8 +1280,9 @@ Operation_BrowseNext(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_BrowseNext(UA_Server *server, UA_Session *session,
+Service_BrowseNext(UA_Server *server,
                    const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_BrowseNextRequest *request = (const UA_BrowseNextRequest*)request_;
     UA_BrowseNextResponse *response = (UA_BrowseNextResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -1308,8 +1308,7 @@ UA_Server_browseNext(UA_Server *server, UA_Boolean releaseContinuationPoint,
     UA_BrowseResult result;
     UA_BrowseResult_init(&result);
     lockServer(server);
-    UA_Session *session;
-    result.statusCode = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &result.statusCode);
     if(result.statusCode == UA_STATUSCODE_GOOD)
         Operation_BrowseNext(server, session, &releaseContinuationPoint,
                              continuationPoint, &result);
@@ -1673,8 +1672,7 @@ UA_Server_translateBrowsePathToNodeIds(UA_Server *server,
     lockServer(server);
     UA_BrowsePathResult result;
     UA_BrowsePathResult_init(&result);
-    UA_Session *session;
-    result.statusCode = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &result.statusCode);
     if(result.statusCode == UA_STATUSCODE_GOOD)
         result = translateBrowsePathWithSession(server, session, browsePath);
     unlockServer(server);
@@ -1682,8 +1680,9 @@ UA_Server_translateBrowsePathToNodeIds(UA_Server *server,
 }
 
 UA_Boolean
-Service_TranslateBrowsePathsToNodeIds(UA_Server *server, UA_Session *session,
+Service_TranslateBrowsePathsToNodeIds(UA_Server *server,
                                       const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_TranslateBrowsePathsToNodeIdsRequest *request =
         (const UA_TranslateBrowsePathsToNodeIdsRequest*)request_;
     UA_TranslateBrowsePathsToNodeIdsResponse *response =
@@ -1757,8 +1756,7 @@ UA_Server_browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
     lockServer(server);
     UA_BrowsePathResult bpr;
     UA_BrowsePathResult_init(&bpr);
-    UA_Session *session;
-    bpr.statusCode = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &bpr.statusCode);
     if(bpr.statusCode == UA_STATUSCODE_GOOD)
         bpr = browseSimplifiedWithSession(server, session, origin, browsePathSize, browsePath);
     unlockServer(server);
@@ -1770,8 +1768,9 @@ UA_Server_browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
 /************/
 
 UA_Boolean
-Service_RegisterNodes(UA_Server *server, UA_Session *session,
+Service_RegisterNodes(UA_Server *server,
                       const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_RegisterNodesRequest *request = (const UA_RegisterNodesRequest*)request_;
     UA_RegisterNodesResponse *response = (UA_RegisterNodesResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
@@ -1801,8 +1800,9 @@ Service_RegisterNodes(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_UnregisterNodes(UA_Server *server, UA_Session *session,
+Service_UnregisterNodes(UA_Server *server,
                         const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_UnregisterNodesRequest *request = (const UA_UnregisterNodesRequest*)request_;
     UA_UnregisterNodesResponse *response = (UA_UnregisterNodesResponse*)response_;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,

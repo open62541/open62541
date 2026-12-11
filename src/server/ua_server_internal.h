@@ -130,6 +130,15 @@ typedef struct {
 
 #endif
 
+/* Transport metadata for the request being dispatched. Local calls start with
+ * an empty context. A nested request saves and restores the entire context. */
+typedef struct {
+    const UA_RequestHeader *header;
+    UA_SecureChannel *channel;
+    UA_UInt64 responseToken;
+    UA_UInt32 uacpRequestId;
+} UA_RequestContext;
+
 struct UA_Server {
     /* Config */
     UA_ServerConfig config;
@@ -183,8 +192,7 @@ struct UA_Server {
     UA_Byte sessionPopLimit;
     UA_Byte savedPopLimits[UA_SESSIONSTACK_MAX];
 
-    /* Non-NULL during the processing of a request */
-    const UA_RequestHeader *currentRequest;
+    UA_RequestContext currentRequest;
 
     /* All server-side SecureChannels. Direct transports remain outside the
      * hard UASC token lifecycle and statistics. */
@@ -727,8 +735,8 @@ currentSession(UA_Server *server) {
 UA_StatusCode pushSession(UA_Server *server, UA_Session *session);
 void popSession(UA_Server *server);
 
-/* Resolve the caller of a local service operation. */
-UA_StatusCode getServiceSession(UA_Server *server, UA_Session **session);
+/* Return the active caller, or NULL with the session error in status. */
+UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
 
 /******************************************/
 /* Internal function calls, without locks */

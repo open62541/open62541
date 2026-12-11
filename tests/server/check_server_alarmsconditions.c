@@ -2422,6 +2422,10 @@ createTestSession(const char *userId) {
     UA_Session *session = NULL;
     lockServer(server_ac);
     UA_StatusCode retval = UA_Session_create(server_ac, NULL, &request, &session);
+    if(retval == UA_STATUSCODE_GOOD) {
+        session->state = UA_SESSIONSTATE_ACTIVATED;
+        server_ac->activeSessionCount++;
+    }
     if(retval == UA_STATUSCODE_GOOD && userId) {
         UA_String_clear(&session->clientUserIdOfSession);
         session->clientUserIdOfSession = UA_STRING_ALLOC(userId);
@@ -2442,7 +2446,9 @@ createTestSubscription(UA_Session *session, UA_Boolean eventItem) {
     UA_CreateSubscriptionResponse subResponse;
     UA_CreateSubscriptionResponse_init(&subResponse);
     lockServer(server_ac);
-    Service_CreateSubscription(server_ac, session, &subRequest, &subResponse);
+    ck_assert_uint_eq(pushSession(server_ac, session), UA_STATUSCODE_GOOD);
+    Service_CreateSubscription(server_ac, &subRequest, &subResponse);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(subResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 subscriptionId = subResponse.subscriptionId;
@@ -2483,7 +2489,9 @@ createTestSubscription(UA_Session *session, UA_Boolean eventItem) {
     UA_CreateMonitoredItemsResponse response;
     UA_CreateMonitoredItemsResponse_init(&response);
     lockServer(server_ac);
-    Service_CreateMonitoredItems(server_ac, session, &request, &response);
+    ck_assert_uint_eq(pushSession(server_ac, session), UA_STATUSCODE_GOOD);
+    Service_CreateMonitoredItems(server_ac, &request, &response);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -2616,7 +2624,9 @@ START_TEST(conditionRefresh_transferredSubscription) {
     UA_TransferSubscriptionsResponse response;
     UA_TransferSubscriptionsResponse_init(&response);
     lockServer(server_ac);
-    Service_TransferSubscriptions(server_ac, newSession, &request, &response);
+    ck_assert_uint_eq(pushSession(server_ac, newSession), UA_STATUSCODE_GOOD);
+    Service_TransferSubscriptions(server_ac, &request, &response);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -2648,7 +2658,9 @@ START_TEST(conditionRefresh_transferredSubscription) {
     UA_DeleteSubscriptionsResponse delResponse;
     UA_DeleteSubscriptionsResponse_init(&delResponse);
     lockServer(server_ac);
-    Service_DeleteSubscriptions(server_ac, newSession, &delRequest, &delResponse);
+    ck_assert_uint_eq(pushSession(server_ac, newSession), UA_STATUSCODE_GOOD);
+    Service_DeleteSubscriptions(server_ac, &delRequest, &delResponse);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(delResponse.resultsSize, 1);
     ck_assert_uint_eq(delResponse.results[0], UA_STATUSCODE_GOOD);

@@ -4,6 +4,8 @@
  *
  */
 
+#include <cstdlib>
+
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server_config_default.h>
 #include <open62541/types.h>
@@ -68,15 +70,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     UA_ByteString msg = {size, (UA_Byte *) (void *) data};
 
+    /* The channel starts without a bound Session. Use the fixture Session
+     * for the services that require activation. */
+    UA_LOCK(&server->serviceMutex);
+    UA_Session *caller = serviceChoice >= SERVICE_CANCEL ? &session : NULL;
+    if(pushSession(server, caller) != UA_STATUSCODE_GOOD)
+        std::abort();
+
+    server->currentRequest.channel = &channel;
     switch((ServiceType)serviceChoice) {
         case SERVICE_FINDSERVERS: {
             UA_FindServersRequest request;
             UA_FindServersResponse response;
             UA_FindServersResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_FINDSERVERSREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_FindServers(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_FindServers(server, &request, &response);
                 UA_FindServersRequest_clear(&request);
             }
             UA_FindServersResponse_clear(&response);
@@ -87,9 +95,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_GetEndpointsResponse response;
             UA_GetEndpointsResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_GETENDPOINTSREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_GetEndpoints(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_GetEndpoints(server, &request, &response);
                 UA_GetEndpointsRequest_clear(&request);
             }
             UA_GetEndpointsResponse_clear(&response);
@@ -100,9 +106,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_RegisterServerResponse response;
             UA_RegisterServerResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_REGISTERSERVERREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_RegisterServer(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_RegisterServer(server, &request, &response);
                 UA_RegisterServerRequest_clear(&request);
             }
             UA_RegisterServerResponse_clear(&response);
@@ -113,9 +117,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_RegisterServer2Response response;
             UA_RegisterServer2Response_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_REGISTERSERVER2REQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_RegisterServer2(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_RegisterServer2(server, &request, &response);
                 UA_RegisterServer2Request_clear(&request);
             }
             UA_RegisterServer2Response_clear(&response);
@@ -126,9 +128,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_FindServersOnNetworkResponse response;
             UA_FindServersOnNetworkResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_FINDSERVERSONNETWORKREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_FindServersOnNetwork(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_FindServersOnNetwork(server, &request, &response);
                 UA_FindServersOnNetworkRequest_clear(&request);
             }
             UA_FindServersOnNetworkResponse_clear(&response);
@@ -139,9 +139,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_CreateSessionResponse response;
             UA_CreateSessionResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_CreateSession(server, &channel, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_CreateSession(server, &request, &response);
                 UA_CreateSessionRequest_clear(&request);
             }
             UA_CreateSessionResponse_clear(&response);
@@ -152,9 +150,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_ActivateSessionResponse response;
             UA_ActivateSessionResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_ActivateSession(server, &channel, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_ActivateSession(server, &request, &response);
                 UA_ActivateSessionRequest_clear(&request);
             }
             UA_ActivateSessionResponse_clear(&response);
@@ -165,9 +161,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_CloseSessionResponse response;
             UA_CloseSessionResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_CloseSession(server, &channel, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_CloseSession(server, &request, &response);
                 UA_CloseSessionRequest_clear(&request);
             }
             UA_CloseSessionResponse_clear(&response);
@@ -178,9 +172,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_CancelResponse response;
             UA_CancelResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_CANCELREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_Cancel(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_Cancel(server, &request, &response);
                 UA_CancelRequest_clear(&request);
             }
             UA_CancelResponse_clear(&response);
@@ -192,9 +184,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_CreateSubscriptionResponse response;
             UA_CreateSubscriptionResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_CREATESUBSCRIPTIONREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_CreateSubscription(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_CreateSubscription(server, &request, &response);
                 UA_CreateSubscriptionRequest_clear(&request);
             }
             UA_CreateSubscriptionResponse_clear(&response);
@@ -205,9 +195,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_ModifySubscriptionResponse response;
             UA_ModifySubscriptionResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_MODIFYSUBSCRIPTIONREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_ModifySubscription(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_ModifySubscription(server, &request, &response);
                 UA_ModifySubscriptionRequest_clear(&request);
             }
             UA_ModifySubscriptionResponse_clear(&response);
@@ -218,9 +206,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_SetPublishingModeResponse response;
             UA_SetPublishingModeResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_SETPUBLISHINGMODEREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_SetPublishingMode(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_SetPublishingMode(server, &request, &response);
                 UA_SetPublishingModeRequest_clear(&request);
             }
             UA_SetPublishingModeResponse_clear(&response);
@@ -231,9 +217,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_DeleteSubscriptionsResponse response;
             UA_DeleteSubscriptionsResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_DELETESUBSCRIPTIONSREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_DeleteSubscriptions(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_DeleteSubscriptions(server, &request, &response);
                 UA_DeleteSubscriptionsRequest_clear(&request);
             }
             UA_DeleteSubscriptionsResponse_clear(&response);
@@ -244,9 +228,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_CreateMonitoredItemsResponse response;
             UA_CreateMonitoredItemsResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_CREATEMONITOREDITEMSREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_CreateMonitoredItems(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_CreateMonitoredItems(server, &request, &response);
                 UA_CreateMonitoredItemsRequest_clear(&request);
             }
             UA_CreateMonitoredItemsResponse_clear(&response);
@@ -257,9 +239,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_ModifyMonitoredItemsResponse response;
             UA_ModifyMonitoredItemsResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_MODIFYMONITOREDITEMSREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_ModifyMonitoredItems(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_ModifyMonitoredItems(server, &request, &response);
                 UA_ModifyMonitoredItemsRequest_clear(&request);
             }
             UA_ModifyMonitoredItemsResponse_clear(&response);
@@ -270,9 +250,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_SetMonitoringModeResponse response;
             UA_SetMonitoringModeResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_SETMONITORINGMODEREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_SetMonitoringMode(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_SetMonitoringMode(server, &request, &response);
                 UA_SetMonitoringModeRequest_clear(&request);
             }
             UA_SetMonitoringModeResponse_clear(&response);
@@ -283,9 +261,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             UA_DeleteMonitoredItemsResponse response;
             UA_DeleteMonitoredItemsResponse_init(&response);
             if(UA_decodeBinary(&msg, &request, &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSREQUEST], NULL) == UA_STATUSCODE_GOOD) {
-                UA_LOCK(&server->serviceMutex);
-                Service_DeleteMonitoredItems(server, &session, &request, &response);
-                UA_UNLOCK(&server->serviceMutex);
+                Service_DeleteMonitoredItems(server, &request, &response);
                 UA_DeleteMonitoredItemsRequest_clear(&request);
             }
             UA_DeleteMonitoredItemsResponse_clear(&response);
@@ -296,7 +272,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
     }
 
-    UA_LOCK(&server->serviceMutex);
+    server->currentRequest.channel = NULL;
+    popSession(server);
     UA_SecureChannel_clear(&channel);
     UA_Session_clear(&session, server);
     UA_UNLOCK(&server->serviceMutex);

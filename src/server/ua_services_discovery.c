@@ -85,13 +85,13 @@ setApplicationDescriptionFromRegisteredServer(size_t localeIdsSize,
 
 
 static UA_StatusCode
-process_FindServers(UA_Server *server, UA_Session *session, UA_String endpointUrl,
+process_FindServers(UA_Server *server, UA_String endpointUrl,
                     size_t localeIdsSize, UA_String *localeIds,
                     size_t serverUrisSize, UA_String *serverUris,
                     size_t *outServersSize,
                     UA_ApplicationDescription **outServers) {
     UA_ServerConfig *sc = &server->config;
-    UA_LOG_DEBUG_SESSION(sc->logging, session, "Processing FindServersRequest");
+    UA_LOG_DEBUG_SESSION(sc->logging, currentSession(server), "Processing FindServersRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Return the server itself? */
@@ -190,12 +190,12 @@ process_FindServers(UA_Server *server, UA_Session *session, UA_String endpointUr
 }
 
 UA_Boolean
-Service_FindServers(UA_Server *server, UA_Session *session,
+Service_FindServers(UA_Server *server,
                     const void *request_, void *response_) {
     const UA_FindServersRequest *request = (const UA_FindServersRequest*)request_;
     UA_FindServersResponse *response = (UA_FindServersResponse*)response_;
     response->responseHeader.serviceResult =
-        process_FindServers(server, session, request->endpointUrl,
+        process_FindServers(server, request->endpointUrl,
                             request->localeIdsSize, request->localeIds,
                             request->serverUrisSize, request->serverUris,
                             &response->serversSize, &response->servers);
@@ -210,7 +210,7 @@ UA_Server_findServers(UA_Server *server, UA_String endpointUrl,
                       UA_ApplicationDescription **outServers) {
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     lockServer(server);
-    res = process_FindServers(server, &server->adminSession, endpointUrl,
+    res = process_FindServers(server, endpointUrl,
                               localeIdsSize, localeIds,
                               serverUrisSize, serverUris,
                               outServersSize, outServers);
@@ -319,7 +319,7 @@ entryMatchesCapabilityFilter(size_t serverCapabilityFilterSize,
 }
 
 static UA_StatusCode
-process_FindServersOnNetwork(UA_Server *server, UA_Session *session,
+process_FindServersOnNetwork(UA_Server *server,
                              UA_UInt32 startingRecordId,
                              UA_UInt32 maxRecordsToReturn,
                              size_t serverCapabilityFilterSize,
@@ -400,13 +400,13 @@ process_FindServersOnNetwork(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_FindServersOnNetwork(UA_Server *server, UA_Session *session,
+Service_FindServersOnNetwork(UA_Server *server,
                              const void *request_, void *response_) {
     const UA_FindServersOnNetworkRequest *request = (const UA_FindServersOnNetworkRequest*)request_;
     UA_FindServersOnNetworkResponse *response = (UA_FindServersOnNetworkResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
     response->responseHeader.serviceResult =
-        process_FindServersOnNetwork(server, session,
+        process_FindServersOnNetwork(server,
                                      request->startingRecordId,
                                      request->maxRecordsToReturn,
                                      request->serverCapabilityFilterSize,
@@ -428,7 +428,7 @@ UA_Server_findServersOnNetwork(UA_Server *server, UA_String endpointUrl,
                                UA_ServerOnNetwork **outServers) {
     lockServer(server);
     UA_StatusCode res =
-        process_FindServersOnNetwork(server, &server->adminSession, startingRecordId,
+        process_FindServersOnNetwork(server, startingRecordId,
                                      maxRecordsToReturn, serverCapabilityFilterSize,
                                      serverCapabilityFilter, outLastCounterResetTime,
                                      outServersSize, outServers);
@@ -1012,13 +1012,13 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
 }
 
 UA_Boolean
-Service_GetEndpoints(UA_Server *server, UA_Session *session,
+Service_GetEndpoints(UA_Server *server,
                      const void *request_, void *response_) {
     const UA_GetEndpointsRequest *request = (const UA_GetEndpointsRequest*)request_;
     UA_GetEndpointsResponse *response = (UA_GetEndpointsResponse*)response_;
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    UA_LOG_DEBUG_SESSION(server->config.logging, session,
+    UA_LOG_DEBUG_SESSION(server->config.logging, currentSession(server),
                          "Processing GetEndpointsRequest with endpointUrl %S",
                          request->endpointUrl);
 
@@ -1054,7 +1054,7 @@ notifyRegisteredServer(UA_Server *server, UA_Session *session,
         {{0, UA_STRING_STATIC("session-id")}, {0}},
     };
 
-    UA_NodeId sessionId = (session) ? session->sessionId : UA_NODEID_NULL;
+    UA_NodeId sessionId = session->sessionId;
     UA_UInt32 channelId = (channel) ? channel->securityToken.channelId : 0;
 
     UA_Variant_setScalar(&kvp[0].value, (void*)(uintptr_t)requestServer,
@@ -1110,7 +1110,7 @@ removeRegisteredServerRecord(UA_Server *server, RegisteredServerRecord *rs) {
 }
 
 static UA_StatusCode
-process_RegisterServer(UA_Server *server, UA_Session *session,
+process_RegisterServer(UA_Server *server, UA_SecureChannel *channel,
                        const UA_RegisteredServer *requestServer,
                        const size_t requestDiscoveryConfigurationSize,
                        const UA_ExtensionObject *requestDiscoveryConfiguration,
@@ -1126,14 +1126,14 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
 
     /* No Session backs RegisterServer(2), so only the channel can
      * authenticate the caller. A local call without a channel is exempt. */
-    UA_SecureChannel *rsChannel = session->channel;
-    if(rsChannel && rsChannel->remoteCertificate.length == 0)
+    UA_Session *session = currentSession(server);
+    if(channel && channel->remoteCertificate.length == 0)
         return UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
 
     /* The certificate must also match the claimed serverUri, otherwise a
      * differently-identified peer could still overwrite another entry. */
-    if(rsChannel && rsChannel->remoteCertificate.length > 0 &&
-       UA_CertificateUtils_verifyApplicationUri(&rsChannel->remoteCertificate,
+    if(channel && channel->remoteCertificate.length > 0 &&
+       UA_CertificateUtils_verifyApplicationUri(&channel->remoteCertificate,
                                                 &requestServer->serverUri) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
 
@@ -1225,7 +1225,7 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
         }
 
         /* Notify the application */
-        notifyRegisteredServer(server, session, session->channel, requestServer, 
+        notifyRegisteredServer(server, session, channel, requestServer,
                                requestDiscoveryConfigurationSize,
                                requestDiscoveryConfiguration,
                                false, false, true);
@@ -1270,7 +1270,7 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
         }
 
         /* Notify the application */
-        notifyRegisteredServer(server, session, session->channel, &tmpServer,
+        notifyRegisteredServer(server, session, channel, &tmpServer,
                                requestDiscoveryConfigurationSize,
                                requestDiscoveryConfiguration,
                                true, false, false);
@@ -1296,7 +1296,7 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
         UA_RegisteredServer_clear(&rs->registeredServer);
 
         /* Notify the application about the update */
-        notifyRegisteredServer(server, session, session->channel, &tmpServer,
+        notifyRegisteredServer(server, session, channel, &tmpServer,
                                requestDiscoveryConfigurationSize,
                                requestDiscoveryConfiguration,
                                false, true, false);
@@ -1357,29 +1357,29 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_RegisterServer(UA_Server *server, UA_Session *session,
+Service_RegisterServer(UA_Server *server,
                        const void *request_, void *response_) {
     const UA_RegisterServerRequest *request = (const UA_RegisterServerRequest*)request_;
     UA_RegisterServerResponse *response = (UA_RegisterServerResponse*)response_;
-    UA_LOG_DEBUG_SESSION(server->config.logging, session,
+    UA_LOG_DEBUG_SESSION(server->config.logging, currentSession(server),
                          "Processing RegisterServerRequest");
     UA_LOCK_ASSERT(&server->serviceMutex);
     response->responseHeader.serviceResult =
-        process_RegisterServer(server, session, &request->server,
+        process_RegisterServer(server, server->currentRequest.channel, &request->server,
                                0, NULL, 0, NULL, true);
     return true;
 }
 
 UA_Boolean
-Service_RegisterServer2(UA_Server *server, UA_Session *session,
+Service_RegisterServer2(UA_Server *server,
                         const void *request_, void *response_) {
     const UA_RegisterServer2Request *request = (const UA_RegisterServer2Request*)request_;
     UA_RegisterServer2Response *response = (UA_RegisterServer2Response*)response_;
-    UA_LOG_DEBUG_SESSION(server->config.logging, session,
+    UA_LOG_DEBUG_SESSION(server->config.logging, currentSession(server),
                          "Processing RegisterServer2Request");
     UA_LOCK_ASSERT(&server->serviceMutex);
     response->responseHeader.serviceResult =
-        process_RegisterServer(server, session, &request->server,
+        process_RegisterServer(server, server->currentRequest.channel, &request->server,
                                request->discoveryConfigurationSize,
                                request->discoveryConfiguration,
                                &response->configurationResultsSize,
@@ -1395,7 +1395,7 @@ UA_Server_registerServer(UA_Server *server,
                          UA_StatusCode *configurationResults) {
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     lockServer(server);
-    res = process_RegisterServer(server, &server->adminSession,
+    res = process_RegisterServer(server, NULL,
                                  registeredServer,
                                  discoveryConfigurationSize,
                                  discoveryConfiguration,
@@ -1419,7 +1419,7 @@ UA_Server_deregisterServer(UA_Server *server, const UA_String serverUri,
     }
 
     /* Notify the application */
-    notifyRegisteredServer(server,  &server->adminSession, NULL,
+    notifyRegisteredServer(server, currentSession(server), NULL,
                            &rs->registeredServer, 0, NULL,
                            false, false, true);
 

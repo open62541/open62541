@@ -571,7 +571,7 @@ countNoneEndpointTokens(UA_UserTokenType tokenType) {
     UA_GetEndpointsResponse response;
     UA_GetEndpointsResponse_init(&response);
     lockServer(server);
-    Service_GetEndpoints(server, &server->adminSession, &request, &response);
+    Service_GetEndpoints(server, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
 

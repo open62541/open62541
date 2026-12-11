@@ -57,13 +57,13 @@ static UA_ServiceDescription serviceDescriptions[] = {
      UA_SERVICECOUNTER_OFFSET_NONE(false), Service_FindServersOnNetwork,
      &UA_TYPES[UA_TYPES_FINDSERVERSONNETWORKREQUEST], &UA_TYPES[UA_TYPES_FINDSERVERSONNETWORKRESPONSE]},
     {UA_NS0ID_CREATESESSIONREQUEST_ENCODING_DEFAULTBINARY,
-     UA_SERVICECOUNTER_OFFSET_NONE(false), NULL,
+     UA_SERVICECOUNTER_OFFSET_NONE(false), Service_CreateSession,
      &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST], &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE]},
     {UA_NS0ID_ACTIVATESESSIONREQUEST_ENCODING_DEFAULTBINARY,
-     UA_SERVICECOUNTER_OFFSET_NONE(false), NULL,
+     UA_SERVICECOUNTER_OFFSET_NONE(false), Service_ActivateSession,
      &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST],  &UA_TYPES[UA_TYPES_ACTIVATESESSIONRESPONSE]},
     {UA_NS0ID_CLOSESESSIONREQUEST_ENCODING_DEFAULTBINARY,
-     UA_SERVICECOUNTER_OFFSET_NONE(true), NULL,
+     UA_SERVICECOUNTER_OFFSET_NONE(true), Service_CloseSession,
      &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST], &UA_TYPES[UA_TYPES_CLOSESESSIONRESPONSE]},
     {UA_NS0ID_CANCELREQUEST_ENCODING_DEFAULTBINARY,
      UA_SERVICECOUNTER_OFFSET_NONE(true), Service_Cancel,
@@ -248,9 +248,9 @@ getUacpRequestId(const UA_SecureChannel *channel, UA_UInt64 responseToken) {
 
 void
 notifyService(UA_Server *server, UA_ApplicationNotificationType type,
-               UA_UInt32 channelId, UA_NodeId sessionId,
-               UA_UInt32 requestId, UA_NodeId serviceTypeId) {
+              UA_UInt32 channelId, UA_UInt32 requestId, UA_NodeId serviceTypeId) {
     /* Stack-local payload remains intact across reentrant notifications. */
+    UA_NodeId sessionId = currentSession(server)->sessionId;
     UA_KeyValuePair payload[4] = {
         {{0, UA_STRING_STATIC("securechannel-id")}, {0}},
         {{0, UA_STRING_STATIC("session-id")}, {0}},
@@ -266,13 +266,15 @@ notifyService(UA_Server *server, UA_ApplicationNotificationType type,
 }
 
 static UA_Boolean
-processServiceInternal(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
-                       UA_UInt64 responseToken, UA_ServiceDescription *sd,
+processServiceInternal(UA_Server *server, UA_ServiceDescription *sd,
                        const UA_Request *request, UA_Response *response) {
     UA_ResponseHeader *rh = &response->responseHeader;
+    UA_Session *session = currentSession(server);
+    UA_SecureChannel *channel = server->currentRequest.channel;
+    UA_assert(session != &server->nullSession || !sd->sessionRequired);
 
     /* A callback before service execution can close the resolved Session. */
-    if(session && session->state == UA_SESSIONSTATE_CLOSED) {
+    if(session->state == UA_SESSIONSTATE_CLOSED) {
         rh->serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
         return true;
     }
@@ -300,42 +302,14 @@ processServiceInternal(UA_Server *server, UA_SecureChannel *channel, UA_Session 
         return true;
     }
 
-    /* Session lifecycle services */
-    if(sd->requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST] ||
-       sd->requestType == &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST] ||
-       sd->requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST]) {
-        if(sd->requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST])
-            Service_CreateSession(server, channel, request, response);
-        else if(sd->requestType == &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST])
-            Service_ActivateSession(server, channel, request, response);
-        else
-            Service_CloseSession(server, channel, request, response);
-        /* Store the authentication token created during CreateSession to help
-         * fuzzing cover more lines */
-#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-        if(sd->requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST]) {
-            UA_CreateSessionResponse *res = &response->createSessionResponse;
-            UA_NodeId_clear(&unsafe_fuzz_authenticationToken);
-            UA_NodeId_copy(&res->authenticationToken, &unsafe_fuzz_authenticationToken);
-        }
-#endif
-        return true;
-    }
-
-    /* Set an anonymous, inactive session for services that need no session */
-    UA_Session anonymousSession;
-    if(!session) {
-        UA_assert(!sd->sessionRequired);
-        UA_Session_init(&anonymousSession);
-        anonymousSession.sessionId = UA_NODEID_GUID(0, UA_GUID_NULL);
-        anonymousSession.channel = channel;
-        session = &anonymousSession;
-    }
+    /* The lifecycle services validate their own Session state. In particular,
+     * CloseSession may succeed on an inactive Session and leaves it closed. */
+    UA_Boolean lifecycle = (sd->serviceCallback == Service_CreateSession ||
+                            sd->serviceCallback == Service_ActivateSession ||
+                            sd->serviceCallback == Service_CloseSession);
 
     /* Trying to use a non-activated session? */
-    if(sd->sessionRequired &&
-       session->state != UA_SESSIONSTATE_ACTIVATED) {
-        UA_assert(session != &anonymousSession); /* because sd->sessionRequired */
+    if(!lifecycle && sd->sessionRequired && session->state != UA_SESSIONSTATE_ACTIVATED) {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
         UA_LOG_WARNING_SESSION(server->config.logging, session,
                                "%s refused on a non-activated session",
@@ -351,21 +325,26 @@ processServiceInternal(UA_Server *server, UA_SecureChannel *channel, UA_Session 
     }
 
     /* Update the session lifetime */
-    UA_EventLoop *el = server->config.eventLoop;
-    UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
-    UA_DateTime now = el->dateTime_now(el);
-    UA_Session_updateLifetime(session, now, nowMonotonic);
-
-    /* Store the response token -- will be used to create async responses */
-    server->asyncManager.currentResponseToken = responseToken;
-    server->asyncManager.currentUacpRequestId =
-        getUacpRequestId(channel, responseToken);
+    if(session != &server->nullSession && !lifecycle) {
+        UA_EventLoop *el = server->config.eventLoop;
+        UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
+        UA_DateTime now = el->dateTime_now(el);
+        UA_Session_updateLifetime(session, now, nowMonotonic);
+    }
 
     /* Execute the service. A user callback inside the service can close the
      * Session. For synchronous services, do not return a successful response
      * for a Session that became closed during the operation. */
-    UA_Boolean done = sd->serviceCallback(server, session, request, response);
-    if(done && session->state == UA_SESSIONSTATE_CLOSED)
+    UA_Boolean done = sd->serviceCallback(server, request, response);
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    /* Reuse the token in subsequent requests from the same fuzz input. */
+    if(sd->requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST]) {
+        UA_NodeId_clear(&unsafe_fuzz_authenticationToken);
+        UA_NodeId_copy(&response->createSessionResponse.authenticationToken,
+                       &unsafe_fuzz_authenticationToken);
+    }
+#endif
+    if(done && !lifecycle && session->state == UA_SESSIONSTATE_CLOSED)
         rh->serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
     return done;
 }
@@ -388,63 +367,52 @@ processRequest(UA_Server *server, UA_SecureChannel *channel,
 #endif
 
     /* Get the session bound to the SecureChannel (not necessarily activated) */
-    UA_Session *session = NULL;
+    UA_Session *session;
     response->responseHeader.serviceResult =
         getBoundSession(server, channel, &request->requestHeader.authenticationToken, &session);
-    if(!session && sd->sessionRequired) {
+    if(sd->sessionRequired && response->responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
         /* Part 4, 5.7.4.3 lists only Bad_SessionIdInvalid for CloseSession.
          * Rewrite every other StatusCode except for the listed exceptions.
          * E.g. a Session bound to another SecureChannel is invalid from the
          * view of this (still valid) SecureChannel. */
-        if(sd->requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST]) {
-            switch(response->responseHeader.serviceResult) {
-            case UA_STATUSCODE_BADSESSIONCLOSED:
-                break;
-            default:
-                response->responseHeader.serviceResult =
-                    UA_STATUSCODE_BADSESSIONIDINVALID;
-                break;
-            }
-        }
+        if(sd->requestType == &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST] &&
+           response->responseHeader.serviceResult != UA_STATUSCODE_BADSESSIONCLOSED)
+            response->responseHeader.serviceResult = UA_STATUSCODE_BADSESSIONIDINVALID;
         return true;
     }
 
-    /* The session can be NULL if not required */
-    response->responseHeader.serviceResult = UA_STATUSCODE_GOOD;
-    UA_NodeId sessionId = (session) ? session->sessionId : UA_NODEID_NULL;
+    response->responseHeader.serviceResult = pushSession(server, session);
+    if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD)
+        return true;
+
     UA_UInt32 uacpRequestId = getUacpRequestId(channel, responseToken);
 
     UA_UInt32 channelId = channel->securityToken.channelId;
     notifyService(server, UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN,
-                  channelId, sessionId, uacpRequestId, sd->requestType->typeId);
+                  channelId, uacpRequestId, sd->requestType->typeId);
 
     /* Prepare audit events handling */
     beginModelChange(server);
-    server->currentRequest = &request->requestHeader;
+    UA_RequestContext previous = server->currentRequest;
+    server->currentRequest = (UA_RequestContext){
+        &request->requestHeader, channel, responseToken, uacpRequestId};
 
-    /* Process the service */
-    UA_Boolean done = processServiceInternal(server, channel, session,
-                                             responseToken, sd, request,
-                                             response);
+    UA_Boolean done = processServiceInternal(server, sd, request, response);
 
     /* Unwind audit events handling */
     endModelChange(server);
-    server->currentRequest = NULL;
-
-#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    UA_assert(server->modelChangeDepth == 0);
-#endif
+    server->currentRequest = previous;
 
     /* Notify with UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_END if the service was
      * completed synchronously. For async completion of a service, this gets
      * called eventually in ua_server_async.c. */
     UA_ApplicationNotificationType nt = done ? UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_END :
         UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_ASYNC;
-    notifyService(server, nt, channelId, sessionId, uacpRequestId, sd->requestType->typeId);
+    notifyService(server, nt, channelId, uacpRequestId, sd->requestType->typeId);
 
     /* Update the service statistics */
 #ifdef UA_ENABLE_DIAGNOSTICS
-    if(session && session->state != UA_SESSIONSTATE_CLOSED) {
+    if(session != &server->nullSession && session->state != UA_SESSIONSTATE_CLOSED) {
         session->diagnostics.totalRequestCount.totalCount++;
         if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD)
             session->diagnostics.totalRequestCount.errorCount++;
@@ -458,6 +426,8 @@ processRequest(UA_Server *server, UA_SecureChannel *channel,
     }
 #endif
 
+    UA_assert(currentSession(server) == session);
+    popSession(server);
     return done;
 }
 

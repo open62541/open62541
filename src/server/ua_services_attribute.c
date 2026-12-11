@@ -1081,8 +1081,7 @@ UA_Server_read(UA_Server *server, const UA_ReadValueId *item,
     lockServer(server);
     UA_DataValue dv;
     UA_DataValue_init(&dv);
-    UA_Session *session;
-    dv.status = getServiceSession(server, &session);
+    UA_Session *session = getServiceSession(server, &dv.status);
     if(dv.status == UA_STATUSCODE_GOOD)
         dv = readWithSession(server, session, item, timestamps);
     else
@@ -1097,8 +1096,8 @@ static UA_StatusCode
 __Server_read(UA_Server *server, const UA_NodeId *nodeId,
                  const UA_AttributeId attributeId, void *v) {
    lockServer(server);
-   UA_Session *session;
-   UA_StatusCode retval = getServiceSession(server, &session);
+   UA_StatusCode retval;
+   UA_Session *session = getServiceSession(server, &retval);
    if(retval == UA_STATUSCODE_GOOD)
        retval = readAttribute(server, session, nodeId, attributeId, v);
    unlockServer(server);
@@ -1274,8 +1273,8 @@ UA_Server_readObjectProperty(UA_Server *server, const UA_NodeId objectId,
                              const UA_QualifiedName propertyName,
                              UA_Variant *value) {
     lockServer(server);
-    UA_Session *session;
-    UA_StatusCode retval = getServiceSession(server, &session);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
     if(retval == UA_STATUSCODE_GOOD)
         retval = accessObjectProperty(server, session, objectId, propertyName, value, NULL);
     unlockServer(server);
@@ -2519,8 +2518,8 @@ Operation_Write(UA_Server *server, UA_Session *session,
 UA_StatusCode
 UA_Server_write(UA_Server *server, const UA_WriteValue *value) {
     lockServer(server);
-    UA_Session *session;
-    UA_StatusCode res = getServiceSession(server, &session);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
     if(res == UA_STATUSCODE_GOOD)
         res = writeNoAsync(server, session, value);
     unlockServer(server);
@@ -2533,8 +2532,8 @@ __Server_write(UA_Server *server, const UA_NodeId *nodeId,
                const UA_AttributeId attributeId,
                const UA_DataType *attr_type, const void *attr) {
     lockServer(server);
-    UA_Session *session;
-    UA_StatusCode res = getServiceSession(server, &session);
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
     if(res == UA_STATUSCODE_GOOD)
         res = writeAttribute(server, session, nodeId, attributeId, attr, attr_type);
     unlockServer(server);
@@ -2702,8 +2701,9 @@ UA_Server_writeAccessRestrictions(UA_Server *server, const UA_NodeId nodeId,
 
 #ifdef UA_ENABLE_HISTORIZING
 UA_Boolean
-Service_HistoryRead(UA_Server *server, UA_Session *session,
+Service_HistoryRead(UA_Server *server,
                     const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_HistoryReadRequest *request = (const UA_HistoryReadRequest*)request_;
     UA_HistoryReadResponse *response = (UA_HistoryReadResponse*)response_;
     UA_assert(session != NULL);
@@ -2845,8 +2845,9 @@ Service_HistoryRead(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_HistoryUpdate(UA_Server *server, UA_Session *session,
+Service_HistoryUpdate(UA_Server *server,
                       const void *request_, void *response_) {
+    UA_Session *session = currentSession(server);
     const UA_HistoryUpdateRequest *request = (const UA_HistoryUpdateRequest*)request_;
     UA_HistoryUpdateResponse *response = (UA_HistoryUpdateResponse*)response_;
     UA_assert(session != NULL);
@@ -2935,8 +2936,8 @@ UA_Server_writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
                               const UA_QualifiedName propertyName,
                               const UA_Variant value) {
     lockServer(server);
-    UA_Session *session;
-    UA_StatusCode retVal = getServiceSession(server, &session);
+    UA_StatusCode retVal;
+    UA_Session *session = getServiceSession(server, &retVal);
     if(retVal == UA_STATUSCODE_GOOD)
         retVal = accessObjectProperty(server, session, objectId, propertyName, NULL, &value);
     unlockServer(server);

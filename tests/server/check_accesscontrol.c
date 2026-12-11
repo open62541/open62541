@@ -275,7 +275,7 @@ START_TEST(Server_denyCreateSubscription) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server, &server->adminSession,
+    Service_CreateSubscription(server,
                                &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
@@ -307,7 +307,7 @@ START_TEST(Server_nullCreateSubscriptionCallback) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server, &server->adminSession,
+    Service_CreateSubscription(server,
                                &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
@@ -337,7 +337,7 @@ START_TEST(Server_allowCreateSubscription) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server, &server->adminSession,
+    Service_CreateSubscription(server,
                                &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
