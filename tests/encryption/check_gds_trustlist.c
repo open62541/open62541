@@ -1346,6 +1346,14 @@ START_TEST(receiverStartRollsBack) {
     ck_assert_uint_eq(UA_KeyValueMap_setScalar(&foreign->params,
                           UA_QUALIFIEDNAME(0, "read-only"), &readOnly,
                           &UA_TYPES[UA_TYPES_BOOLEAN]), UA_STATUSCODE_GOOD);
+    /* FileTransfer cannot capture server nodes implicitly. Explicitly
+     * release the file nodes for the application's driver first. */
+    ck_assert_uint_eq(UA_Server_addDriver(server, foreign), UA_STATUSCODE_BADINVALIDSTATE);
+    const UA_UInt32 ids[] = {userList.object, userList.size, userList.writable,
+                             userList.userWritable, userList.openCount};
+    for(size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, UA_NODEID_NUMERIC(0, ids[i]),
+                                                           server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addDriver(server, foreign), UA_STATUSCODE_GOOD);
 
     lockServer(server);
@@ -1362,6 +1370,11 @@ START_TEST(receiverStartRollsBack) {
     lockServer(server);
     foreign->stop(foreign);
     unlockServer(server);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, UA_NODEID_NUMERIC(0, ids[i]),
+                                                           foreign), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_removeDriver(server, foreign), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(foreign->free(foreign), UA_STATUSCODE_GOOD);
     lockServer(server);

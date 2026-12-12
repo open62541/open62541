@@ -34,11 +34,12 @@ findEntryOwner(UA_Server *server, const UA_NodeId *objectId) {
 }
 
 FTEntry *
-resolveFTEntry(UA_Server *server, const UA_NodeId *objectId, void *objectContext) {
-    /* Shared type Methods can be called on unmanaged Objects with arbitrary
-     * contexts. Compare pointers before inspecting any context memory. */
+resolveFTEntry(UA_Server *server, const UA_NodeId *objectId) {
+    const void *owner;
+    if(UA_Server_getNodeOwner(server, *objectId, &owner) != UA_STATUSCODE_GOOD || !owner)
+        return NULL;
     for(UA_Driver *drv = UA_Server_getDrivers(server); drv; drv = drv->next) {
-        if(drv == objectContext && isFileTransferDriver(drv) &&
+        if(owner == drv && isFileTransferDriver(drv) &&
            drv->state == UA_LIFECYCLESTATE_STARTED)
             return findFTEntry((FileTransferDriver*)drv, objectId);
     }
@@ -46,27 +47,8 @@ resolveFTEntry(UA_Server *server, const UA_NodeId *objectId, void *objectContext
 }
 
 FTEntry *
-resolveFTEntryById(UA_Server *server, const UA_NodeId *objectId) {
-    void *context = NULL;
-    if(UA_Server_getNodeContext(server, *objectId, &context) != UA_STATUSCODE_GOOD)
-        return NULL;
-    return resolveFTEntry(server, objectId, context);
-}
-
-FTEntry *
 findFTEntry(FileTransferDriver *ftd, const UA_NodeId *nodeId) {
     return ZIP_FIND(FTEntriesById, &ftd->entriesByNodeId, nodeId);
-}
-
-static void
-unbindObjectContext(UA_Server *server, FTEntry *node) {
-    if(node->contextBound) {
-        void *context = NULL;
-        if(UA_Server_getNodeContext(server, node->nodeId, &context) == UA_STATUSCODE_GOOD &&
-           context == &node->driver->driver)
-            UA_Server_setNodeContext(server, node->nodeId, node->savedObjectContext);
-        node->contextBound = false;
-    }
 }
 
 static void
@@ -77,8 +59,6 @@ removeFTEntry(FileTransferDriver *ftd, FTEntry *node) {
         ZIP_REMOVE(FTChildrenByName, &node->parent->children, node);
     ZIP_REMOVE(FTEntriesById, &ftd->entriesByNodeId, node);
     ftd->entryCount--;
-    unbindObjectContext(ftd->driver.server, node);
-    releaseFileNode(ftd->driver.server, node);
     if(node->transfer) {
         UA_NodeId_clear(&node->transfer->sessionId);
         UA_Variant_clear(&node->transfer->generateOptions);
@@ -99,76 +79,125 @@ typedef struct {
     size_t size;
 } FTMethodTable;
 
-/* The callbacks are attached to the Namespace Zero type declarations. With the
- * default configuration (copyMethodsOnInstances false) an Object instance
- * references the type's Method nodes instead of copying them, so one
- * registration serves every FileType/FileDirectoryType instance. The flip side
- * is that this is server-global state: it claims the Part 20 Methods for the
- * drivers, and is released when the last active instance stops. */
+typedef struct {
+    UA_NodeId id;
+    UA_MethodCallback callback;
+    UA_NodeLockMask locks;
+} FTMethodSnapshot;
+
+/* File Methods can be shared. Keep their context lock and leave a callback
+ * replaced by the application in place when releasing the Method. */
 static UA_StatusCode
-setMethodCallbacks(UA_Server *server, const FTMethodTable *tables,
-                   size_t tablesSize, UA_Boolean install) {
-    struct {
-        UA_UInt32 methodId;
-        UA_MethodCallback previous;
-    } changed[UA_FTMETHODS_MAX];
+setFileMethodCallback(UA_Server *server, UA_NodeId id, UA_MethodCallback callback,
+                      UA_Boolean install, FTMethodSnapshot *previous) {
+    previous->id = id;
+    UA_StatusCode res = UA_Server_getMethodNodeCallback(server, id, &previous->callback);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_Server_getNodeLocks(server, id, &previous->locks);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    if(!install) {
+        if(previous->callback != callback)
+            return UA_STATUSCODE_GOOD;
+        res = UA_Server_setNodeLocks(server, id, previous->locks & ~UA_NODELOCK_CALLBACKS);
+        if(res == UA_STATUSCODE_GOOD) {
+            res = UA_Server_setMethodNodeCallback(server, id, NULL);
+            if(res != UA_STATUSCODE_GOOD)
+                UA_Server_setNodeLocks(server, id, previous->locks);
+        }
+        return res;
+    }
+
+    if(previous->callback != callback) {
+        res = UA_Server_setMethodNodeCallback(server, id, callback);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    res = UA_Server_setNodeLocks(server, id, previous->locks | UA_NODELOCK_CALLBACKS);
+    if(res != UA_STATUSCODE_GOOD && previous->callback != callback)
+        UA_Server_setMethodNodeCallback(server, id, previous->callback);
+    return res;
+}
+
+/* Subtype declarations and copies can belong to a different owner. */
+static UA_StatusCode
+setObjectMethod(UA_Server *server, UA_NodeId id, UA_MethodCallback callback, UA_Boolean install) {
+    const void *owner;
+    UA_StatusCode res = UA_Server_getNodeOwner(server, id, &owner);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    FTMethodSnapshot previous;
+    UA_DRIVER_WITH_OWNER(server, owner, res,
+        setFileMethodCallback(server, id, callback, install, &previous));
+    return res;
+}
+
+/* File and directory declarations are shared by all started drivers.
+ * Temporary transfer declarations are shared by temporary drivers only. */
+UA_StatusCode
+setFileTransferMethods(FileTransferDriver *ftd, UA_Boolean install) {
+    if(!install && !ftd->sharedMethods)
+        return UA_STATUSCODE_GOOD;
+    UA_Server *server = ftd->driver.server;
+    static const FTMethodTable tables[] = {
+        {fileTypeMethods, UA_FTMETHODS_SIZE(fileTypeMethods)},
+        {fileDirectoryTypeMethods, UA_FTMETHODS_SIZE(fileDirectoryTypeMethods)},
+        {temporaryFileTransferTypeMethods, UA_FTMETHODS_SIZE(temporaryFileTransferTypeMethods)}
+    };
+    size_t first = 0;
+    size_t end = (ftd->root->kind == FT_ENTRY_TEMPORARY) ? 3 : 2;
+    if(!install) {
+        for(UA_Driver *other = UA_Server_getDrivers(server); other; other = other->next) {
+            if(other == &ftd->driver || !isFileTransferDriver(other) ||
+               other->state != UA_LIFECYCLESTATE_STARTED)
+                continue;
+            first = 2;
+            if(((FileTransferDriver*)other)->root->kind == FT_ENTRY_TEMPORARY) {
+                first = 3;
+                break;
+            }
+        }
+        if(first >= end) {
+            ftd->sharedMethods = false;
+            return UA_STATUSCODE_GOOD;
+        }
+    }
+
+    FTMethodSnapshot changed[UA_FTMETHODS_MAX];
     size_t changedSize = 0;
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    for(size_t t = 0; t < tablesSize && res == UA_STATUSCODE_GOOD; t++) {
+    UA_StatusCode res = UA_Server_pushNodeOwner(server, server);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    for(size_t t = first; t < end && res == UA_STATUSCODE_GOOD; t++) {
         for(size_t i = 0; i < tables[t].size; i++) {
             const FTMethod *method = &tables[t].methods[i];
             UA_NodeId id = UA_NODEID_NUMERIC(0, method->methodId);
-            UA_MethodCallback current = NULL;
-            res = UA_Server_getMethodNodeCallback(server, id, &current);
-            if(res != UA_STATUSCODE_GOOD)
-                break;
-            /* Never remove a callback replaced by the application. */
-            if(install || current == method->callback)
-                res = UA_Server_setMethodNodeCallback(server, id,
-                                                        install ? method->callback : NULL);
-            if(res != UA_STATUSCODE_GOOD)
-                break;
             UA_assert(changedSize < UA_FTMETHODS_MAX);
-            changed[changedSize].methodId = method->methodId;
-            changed[changedSize].previous = current;
+            res = setFileMethodCallback(server, id, method->callback, install, &changed[changedSize]);
+            if(!install && res == UA_STATUSCODE_BADINVALIDSTATE)
+                res = setObjectMethod(server, id, method->callback, false);
+            if(!install && res == UA_STATUSCODE_BADNODEIDUNKNOWN)
+                res = UA_STATUSCODE_GOOD;
+            if(res != UA_STATUSCODE_GOOD)
+                break;
             changedSize++;
         }
     }
     if(install && res != UA_STATUSCODE_GOOD) {
-        for(size_t i = 0; i < changedSize; i++)
-            UA_Server_setMethodNodeCallback(server,
-                UA_NODEID_NUMERIC(0, changed[i].methodId), changed[i].previous);
+        for(size_t i = 0; i < changedSize; i++) {
+            /* A locked callback was already in use by another driver. */
+            if(!(changed[i].locks & UA_NODELOCK_CALLBACKS)) {
+                UA_Server_setNodeLocks(server, changed[i].id, changed[i].locks);
+                UA_Server_setMethodNodeCallback(server, changed[i].id, changed[i].callback);
+            }
+        }
     }
+    if(res == UA_STATUSCODE_GOOD)
+        ftd->sharedMethods = install;
+    UA_Server_popNodeOwner(server);
     return res;
-}
-
-static const FTMethodTable storageMethodTables[2] = {
-    {fileTypeMethods, UA_FTMETHODS_SIZE(fileTypeMethods)},
-    {fileDirectoryTypeMethods, UA_FTMETHODS_SIZE(fileDirectoryTypeMethods)}
-};
-
-UA_StatusCode
-registerFileTransferMethodCallbacks(UA_Server *server) {
-    return setMethodCallbacks(server, storageMethodTables, 2, true);
-}
-
-void
-unregisterFileTransferMethodCallbacks(UA_Server *server) {
-    setMethodCallbacks(server, storageMethodTables, 2, false);
-}
-
-static const FTMethodTable temporaryMethodTable = {
-    temporaryFileTransferTypeMethods, UA_FTMETHODS_SIZE(temporaryFileTransferTypeMethods)
-};
-
-UA_StatusCode
-registerTemporaryMethodCallbacks(UA_Server *server) {
-    return setMethodCallbacks(server, &temporaryMethodTable, 1, true);
-}
-
-void
-unregisterTemporaryMethodCallbacks(UA_Server *server) {
-    setMethodCallbacks(server, &temporaryMethodTable, 1, false);
 }
 
 static const FTMethod *
@@ -213,23 +242,25 @@ methodInUse(UA_Server *server, const UA_NodeId *methodId) {
 }
 
 UA_StatusCode
-bindObjectContext(UA_Server *server, FTEntry *node) {
-    if(node->contextBound)
+captureFileObject(UA_Server *server, FTEntry *node) {
+    const void *owner;
+    UA_StatusCode res = UA_Server_getNodeOwner(server, node->nodeId, &owner);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(owner == &node->driver->driver)
         return UA_STATUSCODE_GOOD;
-    /* Constructors may also set a context on driver-created Objects. */
-    UA_StatusCode res =
-        UA_Server_getNodeContext(server, node->nodeId, &node->savedObjectContext);
-    if(res == UA_STATUSCODE_GOOD)
-        res = UA_Server_setNodeContext(server, node->nodeId, &node->driver->driver);
-    if(res == UA_STATUSCODE_GOOD)
-        node->contextBound = true;
-    return res;
+    return UA_Server_transferNodeOwnership(server, node->nodeId, NULL);
 }
 
 UA_StatusCode
 bindObjectMethods(UA_Server *server, FTEntry *node) {
     if(node->driver->driver.state != UA_LIFECYCLESTATE_STARTED || node->methodsBound)
         return UA_STATUSCODE_GOOD;
+    if(node->methods) {
+        UA_StatusCode res = unbindObjectMethods(server, node);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
     node->methodsBound = true;
     size_t count;
     const FTMethod *methods = entryMethods(node, &count);
@@ -247,10 +278,11 @@ bindObjectMethods(UA_Server *server, FTEntry *node) {
             if(!node->methods) {
                 res = UA_STATUSCODE_BADOUTOFMEMORY;
             } else {
-                node->methods[i] = id;
-                id = UA_NODEID_NULL;
-                res = UA_Server_setMethodNodeCallback(server, node->methods[i],
-                                                       methods[i].callback);
+                res = setObjectMethod(server, id, methods[i].callback, true);
+                if(res == UA_STATUSCODE_GOOD) {
+                    node->methods[i] = id;
+                    id = UA_NODEID_NULL;
+                }
             }
         }
         UA_NodeId_clear(&id);
@@ -262,25 +294,27 @@ bindObjectMethods(UA_Server *server, FTEntry *node) {
     return UA_STATUSCODE_GOOD;
 }
 
-void
+UA_StatusCode
 unbindObjectMethods(UA_Server *server, FTEntry *node) {
     node->methodsBound = false;
     if(!node->methods)
-        return;
+        return UA_STATUSCODE_GOOD;
     UA_NodeId *ids = node->methods;
     node->methods = NULL;
     size_t count;
     const FTMethod *methods = entryMethods(node, &count);
     for(size_t i = 0; i < count; i++) {
         if(!UA_NodeId_isNull(&ids[i]) && !methodInUse(server, &ids[i])) {
-            UA_MethodCallback current = NULL;
-            if(UA_Server_getMethodNodeCallback(server, ids[i], &current) == UA_STATUSCODE_GOOD &&
-               current == methods[i].callback)
-                UA_Server_setMethodNodeCallback(server, ids[i], NULL);
+            UA_StatusCode res = setObjectMethod(server, ids[i], methods[i].callback, false);
+            if(res != UA_STATUSCODE_GOOD && res != UA_STATUSCODE_BADNODEIDUNKNOWN) {
+                node->methods = ids;
+                return res;
+            }
         }
         UA_NodeId_clear(&ids[i]);
     }
     UA_free(ids);
+    return UA_STATUSCODE_GOOD;
 }
 
 FTEntry *
@@ -509,43 +543,11 @@ readUserWritableCallback(UA_Server *server, const UA_NodeId *sessionId,
                          includeSourceTimeStamp, value);
 }
 
-typedef enum {
-    FT_PROPERTY_SIZE,
-    FT_PROPERTY_WRITABLE,
-    FT_PROPERTY_USERWRITABLE,
-    FT_PROPERTY_OPENCOUNT,
-    FT_PROPERTY_LASTMODIFIED,
-    FT_PROPERTY_MAXLENGTH,
-    FT_PROPERTY_MIMETYPE,
-    FT_PROPERTIES_SIZE
-} FTProperty;
-
-/* Only the binding is saved, not an artificial VariableNode. Internal values
- * are copied; external values and callbacks remain application-owned. */
-typedef struct {
-    UA_Boolean saved;
-    void *context;
-    UA_ValueSourceType sourceType;
-    UA_ValueSourceNotifications notifications;
-    union {
-        UA_DataValue internal;
-        UA_atomic(UA_DataValue*) *external;
-        UA_CallbackValueSource callback;
-    } value;
-} FTPropertySnapshot;
-
-typedef struct {
+typedef struct FTProperty {
     UA_NodeId nodeId;
-    UA_Boolean created;
-} FTPropertyBinding;
-
-/* The Property tables of all entry kinds have at most FT_PROPERTIES_SIZE
- * entries */
-typedef struct FTFileBinding {
-    UA_Boolean bound; /* All snapshots completed before the first mutation */
-    FTPropertyBinding properties[FT_PROPERTIES_SIZE];
-    FTPropertySnapshot *saved; /* Allocated only for reused Objects */
-} FTFileBinding;
+    UA_Boolean added;
+    UA_NodeLockMask installed;
+} FTProperty;
 
 typedef struct {
     const char *name;
@@ -555,7 +557,7 @@ typedef struct {
     UA_Boolean checkType; /* The Variable has to accept the value type */
 } FTPropertyDesc;
 
-static const FTPropertyDesc fileProperties[FT_PROPERTIES_SIZE] = {
+static const FTPropertyDesc fileProperties[] = {
     {"Size", UA_TYPES_UINT64, {readSizeCallback, NULL}, false, false},
     {"Writable", UA_TYPES_BOOLEAN, {readWritableCallback, NULL}, false, false},
     {"UserWritable", UA_TYPES_BOOLEAN, {readUserWritableCallback, NULL}, false, false},
@@ -575,80 +577,8 @@ entryProperties(const FTEntry *node, size_t *size) {
         *size = 1;
         return temporaryProperties;
     }
-    *size = FT_PROPERTIES_SIZE;
+    *size = sizeof(fileProperties) / sizeof(fileProperties[0]);
     return fileProperties;
-}
-
-static UA_Boolean
-isDriverValueSource(const UA_CallbackValueSource *source) {
-    if(source->read == readTimeoutCallback)
-        return true;
-    for(size_t i = 0; i < FT_PROPERTIES_SIZE; i++) {
-        if(fileProperties[i].source.read && source->read == fileProperties[i].source.read)
-            return true;
-    }
-    return false;
-}
-
-static UA_StatusCode
-savePropertyBinding(UA_Server *server, const UA_NodeId nodeId,
-                     FTPropertySnapshot *binding) {
-    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
-    const UA_Node *original = ns->getNode(ns, &nodeId,
-        UA_NODEATTRIBUTESMASK_VALUE, UA_REFERENCETYPESET_NONE,
-        UA_BROWSEDIRECTION_INVALID);
-    if(!original)
-        return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(original->head.nodeClass != UA_NODECLASS_VARIABLE) {
-        res = UA_STATUSCODE_BADNODECLASSINVALID;
-    } else {
-        const UA_VariableNode *v = &original->variableNode;
-        binding->context = original->head.context;
-        binding->sourceType = v->valueSourceType;
-        switch(v->valueSourceType) {
-        case UA_VALUESOURCETYPE_INTERNAL:
-            binding->notifications = v->valueSource.internal.notifications;
-            res = UA_DataValue_copy(&v->valueSource.internal.value,
-                                     &binding->value.internal);
-            break;
-        case UA_VALUESOURCETYPE_EXTERNAL:
-            binding->notifications = v->valueSource.external.notifications;
-            binding->value.external = v->valueSource.external.value;
-            break;
-        case UA_VALUESOURCETYPE_CALLBACK:
-            binding->value.callback = v->valueSource.callback;
-            /* A snapshot must not retain another driver's entry context. */
-            if(isDriverValueSource(&v->valueSource.callback))
-                res = UA_STATUSCODE_BADNODEIDEXISTS;
-            break;
-        }
-    }
-    ns->releaseNode(ns, original);
-    binding->saved = (res == UA_STATUSCODE_GOOD);
-    return res;
-}
-
-static void
-restorePropertyBinding(UA_Server *server, const UA_NodeId nodeId,
-                        const FTPropertySnapshot *binding) {
-    UA_Server_setNodeContext(server, nodeId, binding->context);
-    switch(binding->sourceType) {
-    case UA_VALUESOURCETYPE_INTERNAL:
-        UA_Server_setVariableNode_internalValueSource(server, nodeId,
-            &binding->value.internal, &binding->notifications);
-        break;
-    case UA_VALUESOURCETYPE_EXTERNAL:
-        /* The public API omits the atomic qualification of the value slot. */
-        UA_Server_setVariableNode_externalValueSource(server, nodeId,
-            (UA_DataValue**)(uintptr_t)binding->value.external,
-            &binding->notifications);
-        break;
-    case UA_VALUESOURCETYPE_CALLBACK:
-        UA_Server_setVariableNode_callbackValueSource(server, nodeId,
-            binding->value.callback);
-        break;
-    }
 }
 
 /* Installing a callback does not validate its result against the Variable's
@@ -690,41 +620,62 @@ checkScalarProperty(UA_Server *server, const UA_NodeId *nodeId,
     return res;
 }
 
-/* Cache all Property ids and save reused bindings before changing any of them.
- * The same release path rolls back a partial setup and frees a complete one. */
+static UA_StatusCode releaseFileNode(UA_Server *server, FTEntry *node, UA_Boolean rollback);
+
+static UA_StatusCode
+installProperty(UA_Server *server, FTEntry *node, FTProperty *property,
+                UA_CallbackValueSource source) {
+    UA_NodeId id = property->nodeId;
+    UA_NodeLockMask locks;
+    UA_StatusCode res = UA_Server_getNodeLocks(server, id, &locks);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(locks & (UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS))
+        return UA_STATUSCODE_BADNOTWRITABLE;
+    res = UA_Server_setNodeContext(server, id, node);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    property->installed = UA_NODELOCK_CONTEXT;
+    res = UA_Server_setVariableNode_callbackValueSource(server, id, source);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    property->installed |= UA_NODELOCK_CALLBACKS;
+    return UA_Server_setNodeLocks(server, id, locks | property->installed);
+}
+
+/* Validate existing Properties before capture. */
 UA_StatusCode
 setupFileNode(UA_Server *server, FTEntry *node,
               const UA_FileTransferFileInfo *info) {
-    if(node->binding)
-        return UA_STATUSCODE_GOOD;
+    if(node->properties) {
+        if(!node->cleanupPending)
+            return UA_STATUSCODE_GOOD;
+        UA_StatusCode retry = releaseFileNode(server, node, true);
+        if(retry != UA_STATUSCODE_GOOD)
+            return retry;
+    }
     size_t count;
     const FTPropertyDesc *props = entryProperties(node, &count);
-    FTFileBinding *binding = (FTFileBinding*)UA_calloc(1, sizeof(FTFileBinding));
-    if(!binding)
+    FTProperty *properties = (FTProperty*)UA_calloc(count, sizeof(FTProperty));
+    if(!properties)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    if(!node->created) {
-        binding->saved = (FTPropertySnapshot*)UA_calloc(count,
-                                                       sizeof(FTPropertySnapshot));
-        if(!binding->saved) {
-            UA_free(binding);
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-        }
-    }
-    node->binding = binding;
+    node->properties = properties;
+    const void *owners[sizeof(fileProperties) / sizeof(fileProperties[0])];
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < count; i++) {
-        FTPropertyBinding *property = &binding->properties[i];
+        FTProperty *property = &properties[i];
         res = getChildId(server, node->nodeId, props[i].name, &property->nodeId);
-        if(res == UA_STATUSCODE_BADNOTFOUND && props[i].optional) {
-            res = UA_STATUSCODE_GOOD;
+        if(res == UA_STATUSCODE_BADNOTFOUND && props[i].optional)
             continue;
-        }
-        if(res == UA_STATUSCODE_GOOD && !node->created)
-            res = savePropertyBinding(server, property->nodeId, &binding->saved[i]);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_Server_getNodeOwner(server, property->nodeId, &owners[i]);
+        if(res == UA_STATUSCODE_GOOD && owners[i] && owners[i] != &node->driver->driver)
+            res = UA_STATUSCODE_BADNODEIDEXISTS;
+        if(res == UA_STATUSCODE_GOOD && props[i].checkType)
+            res = checkScalarProperty(server, &property->nodeId, &UA_TYPES[props[i].typeIndex]);
         if(res != UA_STATUSCODE_GOOD)
             goto cleanup;
     }
-    binding->bound = true;
 
     /* Only files carry a MimeType */
     UA_String mimeType = UA_STRING_NULL;
@@ -734,8 +685,9 @@ setupFileNode(UA_Server *server, FTEntry *node,
         mimeType.data = (UA_Byte*)(uintptr_t)info->mimeType;
     }
     for(size_t i = 0; i < count; i++) {
-        FTPropertyBinding *property = &binding->properties[i];
-        UA_Boolean isMimeType = (props == fileProperties && i == FT_PROPERTY_MIMETYPE);
+        FTProperty *property = &properties[i];
+        /* MimeType is the only stored Property. */
+        UA_Boolean isMimeType = !props[i].source.read;
         if(isMimeType && mimeType.length == 0)
             continue;
         UA_Variant value;
@@ -754,67 +706,109 @@ setupFileNode(UA_Server *server, FTEntry *node,
             res = UA_Server_addVariableNode(server, UA_NODEID_NULL, node->nodeId,
                 UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, (char*)(uintptr_t)props[i].name),
                 UA_NS0ID(PROPERTYTYPE), attr, NULL, &property->nodeId);
-            property->created = (res == UA_STATUSCODE_GOOD);
-        } else if(value.type) {
-            res = UA_Server_writeValue(server, property->nodeId, value);
+            property->added = (res == UA_STATUSCODE_GOOD);
+        } else {
+            res = UA_Server_transferNodeOwnership(server, property->nodeId, owners[i]);
+            if(res == UA_STATUSCODE_GOOD && value.type)
+                res = UA_Server_writeValue(server, property->nodeId, value);
         }
         if(res != UA_STATUSCODE_GOOD)
             goto cleanup;
-        if(props[i].checkType) {
-            res = checkScalarProperty(server, &property->nodeId,
-                                        &UA_TYPES[props[i].typeIndex]);
+        if(props[i].source.read) {
+            res = installProperty(server, node, property, props[i].source);
             if(res != UA_STATUSCODE_GOOD)
                 goto cleanup;
         }
-        if(props[i].source.read) {
-            res = UA_Server_setNodeContext(server, property->nodeId, node);
-            if(res == UA_STATUSCODE_GOOD)
-                res = UA_Server_setVariableNode_callbackValueSource(
-                    server, property->nodeId, props[i].source);
-        }
-        if(res != UA_STATUSCODE_GOOD)
-            goto cleanup;
     }
     return UA_STATUSCODE_GOOD;
 
  cleanup:
-    releaseFileNode(server, node);
+    releaseFileNode(server, node, true);
     return res;
 }
 
-void
-releaseFileNode(UA_Server *server, FTEntry *node) {
-    FTFileBinding *binding = node->binding;
-    if(!binding)
-        return;
+/* A transferred Property can outlive the entry. Detach only fields
+ * still pointing at this driver, preserving application changes. */
+static UA_StatusCode
+detachProperty(UA_Server *server, FTEntry *node, FTProperty *property,
+               const FTPropertyDesc *desc) {
+    UA_NodeId id = property->nodeId;
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    const UA_Node *n = ns->getNode(ns, &id, UA_NODEATTRIBUTESMASK_VALUE,
+                                   UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    if(!n)
+        return UA_STATUSCODE_GOOD;
+    UA_NodeLockMask fields = property->installed;
+    if(n->head.context != node)
+        fields = 0;
+    if(n->head.nodeClass != UA_NODECLASS_VARIABLE ||
+       n->variableNode.valueSourceType != UA_VALUESOURCETYPE_CALLBACK ||
+       n->variableNode.valueSource.callback.read != desc->source.read ||
+       n->variableNode.valueSource.callback.write != desc->source.write)
+        fields &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+    ns->releaseNode(ns, n);
+    if(!fields)
+        return UA_STATUSCODE_GOOD;
+    UA_NodeLockMask locks;
+    UA_StatusCode res = UA_Server_getNodeLocks(server, id, &locks);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setNodeLocks(server, id, locks & ~fields);
+    /* Keep the context alive until the value source no longer uses it. */
+    if(res == UA_STATUSCODE_GOOD && (fields & UA_NODELOCK_CALLBACKS)) {
+        UA_UInt64 zero = 0;
+        UA_DataValue value;
+        UA_DataValue_init(&value);
+        if(desc->source.read == readSizeCallback) {
+            /* Without a backend the file size is unknown (Part 20, 4.2.1). */
+            value.hasStatus = true;
+            value.status = UA_STATUSCODE_BADNOTSUPPORTED;
+        } else {
+            UA_Variant_setScalar(&value.value, &zero, &UA_TYPES[desc->typeIndex]);
+            value.hasValue = true;
+        }
+        res = UA_Server_setVariableNode_internalValueSource(server, id, &value, NULL);
+    }
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setNodeContext(server, id, NULL);
+    return res;
+}
+
+static UA_StatusCode
+releaseFileNode(UA_Server *server, FTEntry *node, UA_Boolean rollback) {
+    FTProperty *properties = node->properties;
+    if(!properties)
+        return UA_STATUSCODE_GOOD;
+    node->properties = NULL;
+    node->cleanupPending = true;
     size_t count;
     const FTPropertyDesc *props = entryProperties(node, &count);
     for(size_t i = 0; i < count; i++) {
-        FTPropertyBinding *property = &binding->properties[i];
-        FTPropertySnapshot *saved = binding->saved ? &binding->saved[i] : NULL;
-        if(binding->bound && saved && saved->saved) {
-            restorePropertyBinding(server, property->nodeId, saved);
-        } else if(binding->bound && node->created && props[i].source.read &&
-                  !UA_NodeId_isNull(&property->nodeId)) {
-            /* A Property may survive its created Object via another parent.
-             * Replace callbacks carrying our context with a typed zero value. */
-            UA_UInt64 zero = 0;
-            UA_DataValue value;
-            UA_DataValue_init(&value);
-            UA_Variant_setScalar(&value.value, &zero, &UA_TYPES[props[i].typeIndex]);
-            value.hasValue = true;
-            UA_Server_setVariableNode_internalValueSource(server, property->nodeId, &value, NULL);
-            UA_Server_setNodeContext(server, property->nodeId, NULL);
+        FTProperty *property = &properties[i];
+        UA_NodeId id = property->nodeId;
+        const void *owner;
+        if(UA_NodeId_isNull(&id))
+            goto clear;
+        UA_StatusCode res = UA_Server_getNodeOwner(server, id, &owner);
+        if(res == UA_STATUSCODE_BADNODEIDUNKNOWN)
+            goto clear;
+        if(res == UA_STATUSCODE_GOOD) {
+            /* Rollback removes only newly added Properties. */
+            if(owner == &node->driver->driver && (!rollback || property->added))
+                res = UA_Server_deleteNode(server, id, true);
+            else if(property->installed)
+                UA_DRIVER_WITH_OWNER(server, owner, res,
+                    detachProperty(server, node, property, &props[i]));
         }
-        if(!node->created && property->created)
-            UA_Server_deleteNode(server, property->nodeId, true);
-        if(saved && saved->sourceType == UA_VALUESOURCETYPE_INTERNAL)
-            UA_DataValue_clear(&saved->value.internal);
+        if(res != UA_STATUSCODE_GOOD && res != UA_STATUSCODE_BADNODEIDUNKNOWN) {
+            node->properties = properties;
+            return res;
+        }
+ clear:
         UA_NodeId_clear(&property->nodeId);
     }
-    UA_free(binding->saved);
-    UA_free(binding);
-    node->binding = NULL;
+    UA_free(properties);
+    node->cleanupPending = false;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_Boolean
@@ -897,6 +891,12 @@ mirrorObject(UA_Server *server, FTEntry *dirNode,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
+    res = UA_Server_pushNodeOwner(server, &ftd->driver);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_String_clear(&path);
+        return res;
+    }
+
     /* The generated NodeId (and those of the instantiated children) are in
      * the namespace of the mount as well */
     UA_UInt16 nsIndex = dirNode->driver->config.namespaceIndex;
@@ -907,8 +907,8 @@ mirrorObject(UA_Server *server, FTEntry *dirNode,
     res = findExistingChild(server, ftd, dirNode->nodeId, name, &newNodeId);
     UA_Boolean created = (res == UA_STATUSCODE_BADNOTFOUND);
     if(created) {
-        res = UA_Server_addObjectNode(server, UA_NODEID_NUMERIC(nsIndex, 0),
-                                      dirNode->nodeId, UA_NS0ID(ORGANIZES), browseName,
+        res = UA_Server_addObjectNode(server, UA_NODEID_NUMERIC(nsIndex, 0), dirNode->nodeId,
+                                      UA_NS0ID(ORGANIZES), browseName,
                                       info ? UA_NS0ID(FILETYPE) : UA_NS0ID(FILEDIRECTORYTYPE),
                                       attr, NULL, &newNodeId);
     } else if(res == UA_STATUSCODE_GOOD) {
@@ -918,18 +918,14 @@ mirrorObject(UA_Server *server, FTEntry *dirNode,
             res = checkFileTransferObject(server, newNodeId, info ? UA_NS0ID(FILETYPE) :
                                           UA_NS0ID(FILEDIRECTORYTYPE));
     }
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_NodeId_clear(&newNodeId);
-        UA_String_clear(&path);
-        return res;
-    }
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     FTEntry *node = newFTEntry(ftd, dirNode, newNodeId, path, !info);
     if(!node) {
         res = UA_STATUSCODE_BADOUTOFMEMORY;
     } else {
-        node->created = created;
-        res = bindObjectContext(server, node);
+        res = captureFileObject(server, node);
         if(res == UA_STATUSCODE_GOOD && info)
             res = setupFileNode(server, node, info);
     }
@@ -939,126 +935,118 @@ mirrorObject(UA_Server *server, FTEntry *dirNode,
         if(node)
             removeSubtree(server, node);
         else if(created)
-            UA_Server_deleteNode(server, newNodeId, true);
+            driverDeleteNode(&ftd->driver, newNodeId);
     } else if(outNode) {
         *outNode = node;
     }
+ cleanup:
+    UA_Server_popNodeOwner(server);
     UA_NodeId_clear(&newNodeId);
     UA_String_clear(&path);
     return res;
 }
 
-/* Detach reused Objects before deleting their driver-created parents, since
- * deleting an Object also deletes children with no other hierarchical parent. */
-static void
-detachReusedObject(UA_Server *server, FileTransferDriver *ftd,
-                   FTEntry *node, FTEntry *subtreeRoot) {
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = node->nodeId;
-    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
-    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
-    bd.includeSubtypes = true;
-    bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID;
-    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
-    while(br.statusCode == UA_STATUSCODE_GOOD) {
-        UA_Boolean removed = false;
-        for(size_t i = 0; i < br.referencesSize; i++) {
-            UA_ReferenceDescription *ref = &br.references[i];
-            if(!UA_ExpandedNodeId_isLocal(&ref->nodeId))
-                continue;
-            FTEntry *parent = findFTEntry(ftd, &ref->nodeId.nodeId);
-            if(!parent || !parent->created ||
-               (parent != subtreeRoot && !isBelow(parent, subtreeRoot)))
-                continue;
-            if(UA_Server_deleteReference(server, node->nodeId, ref->referenceTypeId,
-                false, ref->nodeId, true) == UA_STATUSCODE_GOOD) {
-                removed = true;
-                break;
-            }
-        }
-        if(!removed && br.continuationPoint.length == 0)
+/* The storage tree can differ from the address space. A node with just
+ * the expected parent is covered by that parent's recursive check. */
+static UA_Boolean
+hasOnlyParent(UA_Server *server, UA_NodeId id, const UA_NodeId *parent) {
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    const UA_Node *n = ns->getNode(ns, &id, 0, UA_REFERENCETYPESET_ALL,
+                                   UA_BROWSEDIRECTION_INVERSE);
+    if(!n)
+        return false;
+    UA_ExpandedNodeId target = UA_EXPANDEDNODEID_NODEID(*parent);
+    UA_Boolean found = false;
+    for(size_t i = 0; i < n->head.referencesSize; i++) {
+        const UA_NodeReferenceKind *rk = &n->head.references[i];
+        if(!rk->isInverse)
+            continue;
+        if(found || rk->targetsSize != 1 ||
+           (rk->referenceTypeIndex != UA_REFERENCETYPEINDEX_ORGANIZES &&
+            rk->referenceTypeIndex != UA_REFERENCETYPEINDEX_HASPROPERTY) ||
+           !UA_NodeReferenceKind_findTarget(rk, &target)) {
+            found = false;
             break;
-        UA_BrowseResult next;
-        if(removed) {
-            /* Restart after a mutation so continuation offsets cannot skip
-             * another reference to a parent that is being removed. */
-            if(br.continuationPoint.length > 0) {
-                UA_BrowseResult released = UA_Server_browseNext(server, true, &br.continuationPoint);
-                UA_BrowseResult_clear(&released);
-            }
-            next = UA_Server_browse(server, 0, &bd);
-        } else {
-            next = UA_Server_browseNext(server, false, &br.continuationPoint);
         }
-        UA_BrowseResult_clear(&br);
-        br = next;
+        found = true;
     }
-    UA_BrowseResult_clear(&br);
+    ns->releaseNode(ns, n);
+    return found;
 }
 
 typedef struct {
-    UA_Server *server;
-    FTEntry *root;
-    UA_Boolean deleteReused;
-} SubtreeReleaseContext;
+    const UA_NodeId *parent;
+    UA_StatusCode res;
+} FTCheckRemoval;
 
-/* Restore all Object contexts before any deletion, including recursive
- * deletion through extra model references, can invoke a destructor. */
+/* Only check independent roots. Rechecking the entire subtree for every
+ * directory would be quadratic for a deep hierarchy. */
+static UA_StatusCode
+checkRemovalRoot(UA_Driver *driver, UA_NodeId id, const UA_NodeId *parent,
+                 const void **owner) {
+    *owner = NULL;
+    UA_StatusCode res = UA_Server_getNodeOwner(driver->server, id, owner);
+    if(res == UA_STATUSCODE_BADNODEIDUNKNOWN)
+        return UA_STATUSCODE_GOOD;
+    if(res != UA_STATUSCODE_GOOD || *owner != driver)
+        return res;
+    if(parent && hasOnlyParent(driver->server, id, parent))
+        return UA_STATUSCODE_GOOD;
+    return UA_Server_checkDeleteNode(driver->server, id, true);
+}
+
 static void *
-restoreSubtreeContexts(void *context, FTEntry *node) {
-    unbindObjectContext((UA_Server*)context, node);
-    ZIP_ITER(FTChildrenByName, &node->children, restoreSubtreeContexts, context);
-    return NULL;
+checkEntryRemoval(void *context, FTEntry *node) {
+    FTCheckRemoval *ctx = (FTCheckRemoval*)context;
+    UA_Driver *driver = &node->driver->driver;
+    const void *owner;
+    ctx->res = checkRemovalRoot(driver, node->nodeId, ctx->parent, &owner);
+    if(ctx->res != UA_STATUSCODE_GOOD)
+        return ctx;
+    FTCheckRemoval children = {owner == driver ? &node->nodeId : NULL, UA_STATUSCODE_GOOD};
+    if(node->properties) {
+        size_t count;
+        entryProperties(node, &count);
+        for(size_t i = 0; i < count; i++) {
+            UA_NodeId id = node->properties[i].nodeId;
+            if(UA_NodeId_isNull(&id))
+                continue;
+            ctx->res = checkRemovalRoot(driver, id, children.parent, &owner);
+            if(ctx->res != UA_STATUSCODE_GOOD)
+                return ctx;
+        }
+    }
+    ZIP_ITER(FTChildrenByName, &node->children, checkEntryRemoval, &children);
+    ctx->res = children.res;
+    return ctx->res == UA_STATUSCODE_GOOD ? NULL : ctx;
 }
 
-/* Detach reused Objects that should survive, and release all Property
- * callbacks before deleting Objects with potentially shared children. */
-static void *
-prepareSubtreeRelease(void *context, FTEntry *node) {
-    SubtreeReleaseContext *ctx = (SubtreeReleaseContext*)context;
-    if(!node->created && !ctx->deleteReused)
-        detachReusedObject(ctx->server, node->driver, node, ctx->root);
-    releaseFileNode(ctx->server, node);
-    ZIP_ITER(FTChildrenByName, &node->children, prepareSubtreeRelease, context);
-    return NULL;
+UA_StatusCode
+checkRemoveSubtree(FTEntry *root) {
+    FTCheckRemoval ctx = {NULL, UA_STATUSCODE_GOOD};
+    checkEntryRemoval(&ctx, root);
+    return ctx.res;
 }
 
-static void releaseSubtree(SubtreeReleaseContext *ctx, FTEntry *node);
-
-/* The iteration keeps the neighbours of a released child. The child does not
- * unlink itself, the parent drops its whole child index afterwards. */
-static void *
-releaseChild(void *context, FTEntry *child) {
-    child->parent = NULL;
-    releaseSubtree((SubtreeReleaseContext*)context, child);
-    return NULL;
-}
-
-static void
-releaseSubtree(SubtreeReleaseContext *ctx, FTEntry *node) {
-    ZIP_ITER(FTChildrenByName, &node->children, releaseChild, ctx);
-    ZIP_INIT(&node->children);
-    unbindObjectMethods(ctx->server, node);
-    if(node->created || ctx->deleteReused)
-        UA_Server_deleteNode(ctx->server, node->nodeId, true);
-    removeFTEntry(node->driver, node);
-}
-
-/* Handles must be closed before releasing their entries. Only driver-created
- * Objects are deleted; reused Objects recover their application bindings. */
-void
-removeSubtree(UA_Server *server, FTEntry *subtreeRoot) {
-    SubtreeReleaseContext ctx = {server, subtreeRoot, false};
-    restoreSubtreeContexts(server, subtreeRoot);
-    prepareSubtreeRelease(&ctx, subtreeRoot);
-    releaseSubtree(&ctx, subtreeRoot);
-}
-
-void
-deleteSubtree(UA_Server *server, FTEntry *subtreeRoot) {
-    SubtreeReleaseContext ctx = {server, subtreeRoot, true};
-    restoreSubtreeContexts(server, subtreeRoot);
-    prepareSubtreeRelease(&ctx, subtreeRoot);
-    releaseSubtree(&ctx, subtreeRoot);
+/* Keep the entries alive through recursive deletion. A shared child or a
+ * child below a transferred Object starts a separate tree.
+ * driverDeleteNode skips missing nodes and nodes owned by someone else. */
+UA_StatusCode
+removeSubtree(UA_Server *server, FTEntry *node) {
+    UA_StatusCode res = driverDeleteNode(&node->driver->driver, node->nodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    FTEntry *child;
+    while((child = ZIP_ROOT(&node->children))) {
+        UA_assert(child->parent == node);
+        res = removeSubtree(server, child);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    res = releaseFileNode(server, node, false);
+    if(res == UA_STATUSCODE_GOOD)
+        res = unbindObjectMethods(server, node);
+    if(res == UA_STATUSCODE_GOOD)
+        removeFTEntry(node->driver, node);
+    return res;
 }
