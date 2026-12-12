@@ -22,6 +22,16 @@
 #include "ua_server_rbac.h"
 #endif
 
+static enum ZIP_CMP
+cmpSessionKey(const UA_NodeId *a, const UA_NodeId *b) {
+    return (enum ZIP_CMP)UA_NodeId_order(a, b);
+}
+
+ZIP_FUNCTIONS(UA_SessionIdTree, session_list_entry, idTreeEntry,
+              UA_NodeId, session.sessionId, cmpSessionKey)
+ZIP_FUNCTIONS(UA_SessionTokenTree, session_list_entry, tokenTreeEntry,
+              UA_NodeId, session.authenticationToken, cmpSessionKey)
+
 void
 notifySession(UA_Server *server, UA_Session *session,
               UA_ApplicationNotificationType type) {
@@ -78,6 +88,10 @@ cleanupSessionEntry(UA_Server *server, session_list_entry *entry) {
                          &session->sessionId, session->context);
     }
 
+    /* Reserve both keys through teardown. Until detach, the bound channel can
+     * still distinguish a closed session from an unknown token. */
+    ZIP_REMOVE(UA_SessionIdTree, &server->sessionsById, entry);
+    ZIP_REMOVE(UA_SessionTokenTree, &server->sessionsByToken, entry);
     UA_Session_clear(session, server);
     UA_free(entry);
 }
@@ -323,20 +337,46 @@ cleanupSessions(UA_Server *server, UA_DateTime nowMonotonic) {
 /************/
 
 UA_Session *
-findSessionByToken(UA_Server *server, const UA_NodeId *token) {
+findSessionById(UA_Server *server, const UA_NodeId *sessionId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-
-    session_list_entry *current = NULL;
-    LIST_FOREACH(current, &server->sessions, pointers) {
-        if(UA_NodeId_equal(&current->session.authenticationToken, token))
-            return &current->session;
-    }
-    return NULL;
+    if(!sessionId)
+        return NULL;
+    if(UA_NodeId_equal(sessionId, &server->adminSession.sessionId))
+        return &server->adminSession;
+    session_list_entry *entry = ZIP_FIND(UA_SessionIdTree, &server->sessionsById, sessionId);
+    return (entry && entry->session.state != UA_SESSIONSTATE_CLOSED) ? &entry->session : NULL;
 }
 
 UA_Session *
-getSessionByToken(UA_Server *server, const UA_NodeId *token) {
-    UA_Session *session = findSessionByToken(server, token);
+findSessionByToken(UA_Server *server, const UA_NodeId *token) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    session_list_entry *entry = ZIP_FIND(UA_SessionTokenTree, &server->sessionsByToken, token);
+    return (entry && entry->session.state != UA_SESSIONSTATE_CLOSED) ? &entry->session : NULL;
+}
+
+UA_StatusCode
+replaceSessionAuthenticationToken(UA_Server *server, UA_Session *session,
+                                  const UA_NodeId *token) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_assert(!UA_NodeId_isNull(&session->authenticationToken));
+    if(ZIP_FIND(UA_SessionTokenTree, &server->sessionsByToken, token))
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    UA_NodeId copy;
+    UA_StatusCode res = UA_NodeId_copy(token, &copy);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    session_list_entry *entry = container_of(session, session_list_entry, session);
+    ZIP_REMOVE(UA_SessionTokenTree, &server->sessionsByToken, entry);
+    UA_NodeId_clear(&session->authenticationToken);
+    session->authenticationToken = copy;
+    ZIP_INSERT(UA_SessionTokenTree, &server->sessionsByToken, entry);
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_Session *
+checkSessionTimeout(UA_Server *server, UA_Session *session) {
     if(!session)
         return NULL;
     UA_EventLoop *el = server->config.eventLoop;
@@ -348,39 +388,41 @@ getSessionByToken(UA_Server *server, const UA_NodeId *token) {
 }
 
 UA_Session *
+getSessionByToken(UA_Server *server, const UA_NodeId *token) {
+    return checkSessionTimeout(server, findSessionByToken(server, token));
+}
+
+UA_Session *
 getSessionById(UA_Server *server, const UA_NodeId *sessionId) {
+    return checkSessionTimeout(server, findSessionById(server, sessionId));
+}
+
+/* A closed or expired session still bound to this channel can be reported as
+ * such. On a different channel only a live session counts as a mismatch. */
+UA_StatusCode
+getBoundSession(UA_Server *server, const UA_SecureChannel *channel,
+                const UA_NodeId *token, UA_Session **session) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-
-    /* A NULL sessionId is a programming error from the public API
-     * (UA_Server_closeSession) or from an internal caller that has
-     * no session id. Treat it as "not found" so callers like
-     * UA_Server_closeSession can return BADSESSIONIDINVALID instead
-     * of dereferencing NULL inside UA_NodeId_equal. */
-    if(!sessionId)
-        return NULL;
-
-    session_list_entry *current = NULL;
-    LIST_FOREACH(current, &server->sessions, pointers) {
-        /* Token does not match */
-        if(!UA_NodeId_equal(&current->session.sessionId, sessionId))
-            continue;
-
-        /* Session has timed out */
+    *session = &server->nullSession;
+    session_list_entry *entry = ZIP_FIND(UA_SessionTokenTree, &server->sessionsByToken, token);
+    if(!entry)
+        return UA_STATUSCODE_BADSESSIONIDINVALID;
+    UA_Session *found = &entry->session;
+    if(found->channel == channel) {
         UA_EventLoop *el = server->config.eventLoop;
-        UA_DateTime now = el->dateTime_nowMonotonic(el);
-        if(now > current->session.validTill) {
-            UA_LOG_WARNING_SESSION(server->config.logging, &current->session,
-                                   "Client tries to use a session that has timed out");
-            return NULL;
-        }
-
-        return &current->session;
+        if(found->state == UA_SESSIONSTATE_CLOSED ||
+           found->validTill < el->dateTime_nowMonotonic(el))
+            return UA_STATUSCODE_BADSESSIONCLOSED;
+        *session = found;
+        return UA_STATUSCODE_GOOD;
     }
 
-    if(UA_NodeId_equal(sessionId, &server->adminSession.sessionId))
-        return &server->adminSession;
-
-    return NULL;
+    if(found->state == UA_SESSIONSTATE_CLOSED || !checkSessionTimeout(server, found))
+        return UA_STATUSCODE_BADSESSIONIDINVALID;
+#ifdef UA_ENABLE_DIAGNOSTICS
+    found->diagnostics.unauthorizedRequestCount++;
+#endif
+    return UA_STATUSCODE_BADSECURECHANNELIDINVALID;
 }
 
 static UA_StatusCode
@@ -622,8 +664,13 @@ UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
 
     /* Initialize the Session */
     UA_Session_init(&newentry->session);
-    newentry->session.sessionId = UA_NODEID_GUID(1, UA_Guid_random());
-    newentry->session.authenticationToken = UA_NODEID_GUID(1, UA_Guid_secureRandom());
+    do {
+        newentry->session.sessionId = UA_NODEID_GUID(1, UA_Guid_random());
+    } while(ZIP_FIND(UA_SessionIdTree, &server->sessionsById, &newentry->session.sessionId));
+    do {
+        newentry->session.authenticationToken = UA_NODEID_GUID(1, UA_Guid_secureRandom());
+    } while(ZIP_FIND(UA_SessionTokenTree, &server->sessionsByToken,
+                     &newentry->session.authenticationToken));
 
     newentry->session.timeout = server->config.maxSessionTimeout;
     if(request->requestedSessionTimeout <= server->config.maxSessionTimeout &&
@@ -641,6 +688,8 @@ UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
 
     /* Add to the server */
     LIST_INSERT_HEAD(&server->sessions, newentry, pointers);
+    ZIP_INSERT(UA_SessionIdTree, &server->sessionsById, newentry);
+    ZIP_INSERT(UA_SessionTokenTree, &server->sessionsByToken, newentry);
     server->sessionCount++;
 
     /* Notify the application */

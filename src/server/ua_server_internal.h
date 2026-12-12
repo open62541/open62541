@@ -106,8 +106,13 @@ typedef struct session_list_entry {
     UA_DelayedCallback cleanupCallback;
     UA_Boolean cleanupAfterPop;
     LIST_ENTRY(session_list_entry) pointers;
+    ZIP_ENTRY(session_list_entry) idTreeEntry;
+    ZIP_ENTRY(session_list_entry) tokenTreeEntry;
     UA_Session session;
 } session_list_entry;
+
+ZIP_HEAD(UA_SessionIdTree, session_list_entry);
+ZIP_HEAD(UA_SessionTokenTree, session_list_entry);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 
@@ -173,7 +178,9 @@ struct UA_Server {
     size_t customTypes_internalSize;
 
     /* Session Management */
-    LIST_HEAD(session_list, session_list_entry) sessions;
+    LIST_HEAD(session_list, session_list_entry) sessions; /* Live sessions, newest first */
+    struct UA_SessionIdTree sessionsById;
+    struct UA_SessionTokenTree sessionsByToken;
     UA_UInt32 sessionCount;
     UA_UInt32 activeSessionCount;
     UA_UInt32 sessionCleanupPending;
@@ -449,15 +456,24 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
 void
 cleanupSessions(UA_Server *server, UA_DateTime nowMonotonic);
 
+/* Registered sessions, without timeout or channel-binding checks. */
 UA_Session *
-getSessionByToken(UA_Server *server, const UA_NodeId *token);
+findSessionById(UA_Server *server, const UA_NodeId *sessionId);
 
-/* Lookup without applying lifetime or channel-binding checks. */
 UA_Session *
 findSessionByToken(UA_Server *server, const UA_NodeId *token);
 
+/* Update a network session and its token index together under the server lock. */
+UA_StatusCode
+replaceSessionAuthenticationToken(UA_Server *server, UA_Session *session,
+                                  const UA_NodeId *token);
+
+/* Apply the session timeout as well. */
 UA_Session *
 getSessionById(UA_Server *server, const UA_NodeId *sessionId);
+
+UA_Session *
+getSessionByToken(UA_Server *server, const UA_NodeId *token);
 
 /* Session management in the public C API accepts NULL for the admin session. */
 static UA_INLINE UA_Session *

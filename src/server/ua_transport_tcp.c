@@ -333,50 +333,6 @@ sendResponse(UA_Server *server, UA_SecureChannel *channel,
     return res;
 }
 
-/* A Session is "bound" to a SecureChannel if it was created by the
- * SecureChannel or if it was activated on it. A Session can only be bound to
- * one SecureChannel. A Session can only be closed from the SecureChannel to
- * which it is bound.
- *
- * On failure, return the sessionless context and the session lookup error. */
-UA_StatusCode
-getBoundSession(UA_Server *server, const UA_SecureChannel *channel,
-                const UA_NodeId *token, UA_Session **session) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    *session = &server->nullSession;
-    UA_EventLoop *el = server->config.eventLoop;
-    UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
-
-    for(UA_Session *s = channel->sessions; s; s = s->next) {
-        if(!UA_NodeId_equal(token, &s->authenticationToken))
-            continue;
-
-        if(s->state == UA_SESSIONSTATE_CLOSED)
-            return UA_STATUSCODE_BADSESSIONCLOSED;
-
-        /* Has the session timed out? */
-        if(s->validTill < nowMonotonic)
-            return UA_STATUSCODE_BADSESSIONCLOSED;
-
-        /* Return the session */
-        *session = s;
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Session exists on another SecureChannel */
-    UA_Session *tmpSession = getSessionByToken(server, token);
-    if(tmpSession) {
-#ifdef UA_ENABLE_DIAGNOSTICS
-        tmpSession->diagnostics.unauthorizedRequestCount++;
-#endif
-        return UA_STATUSCODE_BADSECURECHANNELIDINVALID;
-    }
-
-    /* The StatusCode indicates if the Session doesn't exist or whether it does
-     * not match to SecureChannel */
-    return UA_STATUSCODE_BADSESSIONIDINVALID;
-}
-
 static UA_StatusCode
 processMSG(UA_Server *server, UA_SecureChannel *channel,
            UA_UInt32 requestId, const UA_ByteString *msg) {

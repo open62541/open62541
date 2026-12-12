@@ -537,6 +537,8 @@ UA_Server_init(UA_Server *server) {
 
     /* Initialize Session Management */
     LIST_INIT(&server->sessions);
+    ZIP_INIT(&server->sessionsById);
+    ZIP_INIT(&server->sessionsByToken);
     server->sessionCount = 0;
 
     /* Initialize SecureChannel */

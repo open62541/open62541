@@ -307,22 +307,13 @@ removeInactiveReserveId(void *context, UA_ReserveId *elem) {
     struct RemoveInactiveReserveIdContext *ctx =
         (struct RemoveInactiveReserveIdContext*)context;
 
-    if(UA_NodeId_equal(&ctx->psm->drv.server->adminSession.sessionId, &elem->sessionId))
-        goto still_active;
-
-    session_list_entry *session;
-    LIST_FOREACH(session, &ctx->psm->drv.server->sessions, pointers) {
-        if(UA_NodeId_equal(&session->session.sessionId, &elem->sessionId))
-            goto still_active;
+    if(findSessionById(ctx->psm->drv.server, &elem->sessionId)) {
+        ZIP_INSERT(UA_ReserveIdTree, &ctx->newTree, elem);
+    } else {
+        ctx->psm->reserveIdsSize--;
+        UA_String_clear(&elem->transportProfileUri);
+        UA_free(elem);
     }
-
-    ctx->psm->reserveIdsSize--;
-    UA_String_clear(&elem->transportProfileUri);
-    UA_free(elem);
-    return NULL;
-
- still_active:
-    ZIP_INSERT(UA_ReserveIdTree, &ctx->newTree, elem);
     return NULL;
 }
 
