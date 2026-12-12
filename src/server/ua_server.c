@@ -1484,7 +1484,10 @@ UA_Server_run(UA_Server *server, const volatile UA_Boolean *running) {
     while(!testShutdownCondition(server)) {
         UA_Server_run_iterate(server, true);
         if(!*running) {
-            if(setServerShutdown(server))
+            lockServer(server);
+            UA_Boolean shutdown = setServerShutdown(server);
+            unlockServer(server);
+            if(shutdown)
                 break;
         }
     }

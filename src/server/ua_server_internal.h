@@ -192,8 +192,8 @@ struct UA_Server {
     UA_Session nullSession; /* Unregistered, never activated, with a null NodeId */
 
 #define UA_SESSIONSTACK_MAX 16
-    /* Slot zero holds admin. Depth counts only pushed frames. */
-    UA_Session *sessionStack[UA_SESSIONSTACK_MAX + 1];
+    /* Slot zero holds admin. The last slot is reserved for notification callbacks. */
+    UA_Session *sessionStack[UA_SESSIONSTACK_MAX + 2];
     UA_Byte sessionStackDepth;
     /* First depth public pop can remove. Zero is the unscoped base.
      * Each push saves the enclosing limit for restoration on pop. */

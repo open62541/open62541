@@ -69,8 +69,7 @@ monitoredItemNotificationCallback(UA_Server *server,
             &data, UA_QUALIFIEDNAME(0, "session-id"));
         ck_assert_ptr_ne(sessionId, NULL);
         ck_assert_ptr_ne(sessionId->data, NULL);
-        ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId,
-                                  (const UA_NodeId*)sessionId->data));
+        ck_assert_ptr_eq(currentSession(server), &server->adminSession);
         monitored++;
         if(closeSessionAtMonitoredItemCreated) {
             closeSessionAtMonitoredItemCreated = false;
@@ -475,12 +474,12 @@ static void
 checkExpiredSubscriptionSession(UA_Server *s, UA_ApplicationNotificationType type,
                                 UA_KeyValueMap data) {
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_DELETED) {
-        ck_assert_ptr_eq(currentSession(s), session);
+        ck_assert_ptr_eq(currentSession(s), &s->adminSession);
         subscriptionNotificationCalled = true;
     }
 }
 
-START_TEST(Server_publishTimerUsesSubscriptionSession) {
+START_TEST(Server_publishTimerNotifiesAsAdmin) {
     createSubscription();
     lockServer(server);
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, subscriptionId);
@@ -3039,7 +3038,7 @@ static Suite* testSuite_Client(void) {
                    Server_deleteSubscription_closeSessionFromMonitoredItemCallback);
     tcase_add_test(tc_server, Server_deleteSubscription_callbackSeesConsistentIndex);
     tcase_add_test(tc_server, Server_publishCallback);
-    tcase_add_test(tc_server, Server_publishTimerUsesSubscriptionSession);
+    tcase_add_test(tc_server, Server_publishTimerNotifiesAsAdmin);
     tcase_add_test(tc_server, Server_lifeTimeCount);
     tcase_add_test(tc_server, Server_invalidPublishingInterval);
     tcase_add_test(tc_server, Server_transferSubscriptionDiagnostics);

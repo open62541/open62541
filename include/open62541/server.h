@@ -247,6 +247,7 @@ UA_Server_removeCallback(UA_Server *server, UA_UInt64 callbackId);
  * ------------------------
  * The server defines callbacks to notify the application on defined triggering
  * points. These callbacks are executed with the (re-entrant) server-mutex held.
+ * The current session for a notification callback is the admin session.
  *
  * The different types of callback are disambiguated by their type enum. Besides
  * the global notification callback (which is always triggered), the server
@@ -492,12 +493,11 @@ UA_Server_deleteSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
  * ``BadSessionIdInvalid``.
  * When dispatch ends, the server pops the session, restoring the previous one.
  *
- * Service notifications and application callbacks inherit the current session.
- * For example, when a client calls a Method and its callback calls
+ * Method and Variable callbacks inherit the current session. For example,
+ * when a client calls a Method and its callback calls
  * ``UA_Server_writeValue``, the write checks the client's permissions on the
- * Variable. Use ``UA_Server_getCurrentSessionId`` to identify the caller. In a
- * lifecycle notification, the caller can differ from the session being
- * created or closed. */
+ * Variable. Use ``UA_Server_getCurrentSessionId`` to identify the current
+ * session. */
 
 /* Copy the current session id into outSessionId. The null session yields
  * UA_NODEID_NULL. Outside a session scope this returns the admin session id. */

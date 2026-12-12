@@ -438,8 +438,18 @@ checkRestoredServiceSession(UA_Server *s, UA_ApplicationNotificationType type,
                             const UA_KeyValueMap payload) {
     if(!(type & UA_APPLICATIONNOTIFICATIONTYPE_SERVICE))
         return;
-    const UA_NodeId *expected = (const UA_NodeId*)payload.map[1].value.data;
-    ck_assert(UA_NodeId_equal(expected, &currentSession(s)->sessionId));
+    ck_assert_ptr_eq(currentSession(s), &s->adminSession);
+    const UA_NodeId *requestSession = (const UA_NodeId*)
+        UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "session-id"),
+                                 &UA_TYPES[UA_TYPES_NODEID]);
+    ck_assert_ptr_ne(requestSession, NULL);
+    ck_assert(!UA_NodeId_equal(requestSession, &s->adminSession.sessionId));
+    const UA_NodeId *service = (const UA_NodeId*)
+        UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "service-type"),
+                                 &UA_TYPES[UA_TYPES_NODEID]);
+    ck_assert_ptr_ne(service, NULL);
+    if(UA_NodeId_equal(service, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST].typeId))
+        ck_assert(UA_NodeId_isNull(requestSession));
     serviceScopesChecked++;
 }
 
@@ -449,16 +459,9 @@ serverNotificationCallback(UA_Server *server, UA_ApplicationNotificationType typ
                            const UA_KeyValueMap payload) {
     UA_assert(payload.mapSize > 0);
     UA_assert(UA_Variant_hasScalarType(&payload.map[1].value, &UA_TYPES[UA_TYPES_NODEID]));
-    const UA_NodeId *expected = (const UA_NodeId*)payload.map[1].value.data;
-    const UA_NodeId *service = (const UA_NodeId*)
-        UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "service-type"),
-                                 &UA_TYPES[UA_TYPES_NODEID]);
-    ck_assert_ptr_ne(service, NULL);
-    if(UA_NodeId_equal(service, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST].typeId))
-        ck_assert(UA_NodeId_isNull(expected));
     UA_NodeId current;
     ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &current), UA_STATUSCODE_GOOD);
-    ck_assert(UA_NodeId_equal(expected, &current));
+    ck_assert(UA_NodeId_equal(&server->adminSession.sessionId, &current));
     UA_NodeId_clear(&current);
 
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_BADINVALIDSTATE);
@@ -468,9 +471,9 @@ serverNotificationCallback(UA_Server *server, UA_ApplicationNotificationType typ
                       UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(currentSession(server), &server->adminSession);
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
-    ck_assert(UA_NodeId_equal(expected, &currentSession(server)->sessionId));
+    ck_assert_ptr_eq(currentSession(server), &server->adminSession);
 
-    /* Return with two pushes. The next notification has the original caller. */
+    /* Return with two pushes. The global notification must still enter as admin. */
     ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
 }
@@ -506,6 +509,35 @@ START_TEST(Session_notificationCallback) {
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);
+}
+END_TEST
+
+static unsigned fullStackNotifications;
+static void
+checkFullStackNotification(UA_Server *s, UA_ApplicationNotificationType type,
+                           const UA_KeyValueMap payload) {
+    ck_assert_ptr_eq(currentSession(s), &s->adminSession);
+    ck_assert_uint_eq(UA_Server_popSession(s), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_pushNullSession(s), UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    fullStackNotifications++;
+}
+
+START_TEST(Session_notificationAtStackLimit) {
+    (void)MUTEX_LOCK(fixtureMutex);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
+    fullStackNotifications = 0;
+    server->config.sessionNotificationCallback = checkFullStackNotification;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(fullStackNotifications, 2); /* Created and activated */
+    ck_assert_ptr_eq(currentSession(server), &server->nullSession);
+    server->config.sessionNotificationCallback = NULL;
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &id), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&id);
+    (void)MUTEX_UNLOCK(fixtureMutex);
 }
 END_TEST
 
@@ -616,10 +648,7 @@ closeFromSessionNotification(UA_Server *server_,
         return;
     closeAtSessionNotification = false;
     const UA_NodeId *sessionId = (const UA_NodeId*)payload.map[0].value.data;
-    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED)
-        ck_assert_ptr_eq(currentSession(server_), &server_->nullSession);
-    else
-        ck_assert(UA_NodeId_equal(&currentSession(server_)->sessionId, sessionId));
+    ck_assert_ptr_eq(currentSession(server_), &server_->adminSession);
     sessionNotificationCloseResult =
         UA_Server_closeSession(server_, sessionId);
 }
@@ -1438,6 +1467,7 @@ static Suite* testSuite_Session(void) {
     tcase_add_test(tc_session, Session_localBeforeStartup);
     tcase_add_test(tc_session, Session_nestedContext);
     tcase_add_test(tc_session, Session_notificationCallback);
+    tcase_add_test(tc_session, Session_notificationAtStackLimit);
     tcase_add_test(tc_session,
                    Session_shutdownCleansSessionBeforeStopped);
     tcase_add_test(tc_session, Session_serviceBeginCallbackClosesCurrentSession);

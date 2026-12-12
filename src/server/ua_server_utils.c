@@ -975,6 +975,14 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
             UA_SESSION_CALLBACK(server, drv->notificationCallback(drv, type, payload));
     }
 
+    /* Keep the caller on the stack while callbacks run, even if a callback
+     * closes its session. One slot is reserved for notification delivery. */
+    UA_Byte depth = server->sessionStackDepth;
+    if(currentSession(server) != &server->adminSession) {
+        UA_assert(depth <= UA_SESSIONSTACK_MAX);
+        server->sessionStack[++server->sessionStackDepth] = &server->adminSession;
+    }
+
     /* Specialized application notification callbacks */
     UA_ServerConfig *config = &server->config;
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE) != 0 &&
@@ -1003,6 +1011,13 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
     /* Global application notification */
     if(config->globalNotificationCallback)
         UA_SESSION_CALLBACK(server, config->globalNotificationCallback(server, type, payload));
+
+    /* ServerOnNetwork also has a specialized callback following the global one. */
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK &&
+       config->discoveryNotificationCallback)
+        UA_SESSION_CALLBACK(server, config->discoveryNotificationCallback(server, type, payload));
+
+    server->sessionStackDepth = depth;
 }
 
 /**************************/

@@ -126,7 +126,7 @@ finishSessionCleanup(UA_Server *server, session_list_entry *entry) {
 static UA_StatusCode
 appendSession(UA_Server *server, UA_Session *session) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    if(server->sessionStackDepth == UA_SESSIONSTACK_MAX) {
+    if(server->sessionStackDepth >= UA_SESSIONSTACK_MAX) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SESSION,
                        "Cannot push session: stack limit of %u reached", (unsigned)UA_SESSIONSTACK_MAX);
         return UA_STATUSCODE_BADTOOMANYOPERATIONS;
