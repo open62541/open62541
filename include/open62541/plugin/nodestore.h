@@ -613,34 +613,30 @@ struct UA_Nodestore {
     void (*iterate)(UA_Nodestore *ns, UA_NodestoreVisitor visitor,
                     void *visitorCtx);
 
-    /* Optional additional references for Browse and BrowseNext. Leave NULL
-     * to browse only the references stored on the node. The server returns
-     * those references first across all pages. Supply only additional ones.
+    /* Optional additional references for Browse and BrowseNext. Stored references
+     * are returned first. Supply only additional targets. Return one array-backed
+     * chunk per call, matching the resolved referenceTypes and direction. A
+     * kind may span chunks. Set targetNameHash as for stored references. The server
+     * resolves local targets for filtering and description fields. For remote
+     * targets only the ExpandedNodeId, type and direction are available.
      *
-     * referenceTypes is the resolved set of requested types and subtypes.
-     * Apply the BrowseDescription's direction, nodeClassMask and resultMask,
-     * using the preferred locales in localeIds for display names.
+     * outKind is initialized with targets.array pointing to a caller-owned
+     * buffer of maxTargets entries (always positive). Keep this pointer and
+     * hasRefTree unchanged. Set referenceTypeIndex, isInverse and targetsSize.
+     * On success the caller owns each returned targetId and clears it with
+     * UA_NodePointer_clear.
      *
-     * An empty continuationPoint starts enumeration. Return at most
-     * availableSlots references. If more remain, result->continuationPoint
-     * identifies the first unreturned match. Otherwise leave it empty.
-     * The server calls only with positive availableSlots. When node references
-     * exactly fill a page, the first call is deferred until BrowseNext.
-     *
-     * Each browse has its own token, including interleaved browses of the
-     * same node. Tokens must be self-contained so they can be discarded on
-     * release or session close. A stable table index can serve as a token.
-     * Return BADCONTINUATIONPOINTINVALID if a token can no longer be resumed.
-     *
-     * The server initializes result and takes ownership of its references
-     * and token. Report errors in result->statusCode. All inputs are borrowed
-     * for the duration of the call. */
-    void (*browseReferences)(UA_Nodestore *ns,
-                             const UA_BrowseDescription *description,
-                             const UA_ReferenceTypeSet *referenceTypes,
-                             size_t localeIdsSize, const UA_LocaleId *localeIds,
-                             const UA_ByteString *continuationPoint,
-                             UA_UInt32 availableSlots, UA_BrowseResult *result);
+     * A zero Guid starts enumeration. Set it to the next position if more
+     * targets remain, otherwise to zero. An empty chunk must be final.
+     * Tokens must be independently discardable, including on session close.
+     * Return BADCONTINUATIONPOINTINVALID if a token cannot be resumed.
+     * On error clear partial output, set targetsSize to zero and reset the
+     * token. All inputs are borrowed for the duration of the call. */
+    UA_StatusCode (*getAdditionalReferences)(
+        UA_Nodestore *ns, const UA_NodeId *nodeId,
+        const UA_ReferenceTypeSet *referenceTypes, UA_BrowseDirection direction,
+        UA_Guid *continuationPoint, size_t maxTargets,
+        UA_NodeReferenceKind *outKind);
 };
 
 /* Attributes must be of a matching type (VariableAttributes, ObjectAttributes,
