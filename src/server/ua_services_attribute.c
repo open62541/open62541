@@ -114,6 +114,48 @@ getUserAccessLevel(UA_Server *server, const UA_VariableNode *node) {
     return rights;
 }
 
+#ifdef UA_ENABLE_PUBSUB
+/* Check a target mapping without writing a probe value to the node. */
+static UA_StatusCode
+checkPubSubTargetAccess(UA_Server *server, const UA_FieldTargetDataType *target) {
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    const UA_Node *node = UA_NODESTORE_GET(server, &target->targetNodeId);
+    if(!node)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    if(node->head.nodeClass != UA_NODECLASS_VARIABLE) {
+        res = UA_STATUSCODE_BADNODECLASSINVALID;
+    } else if(target->attributeId == UA_ATTRIBUTEID_VALUE) {
+        if(!(getUserAccessLevel(server, &node->variableNode) & UA_ACCESSLEVELMASK_WRITE))
+            res = UA_STATUSCODE_BADUSERACCESSDENIED;
+    } else {
+        UA_UInt32 mask = (target->attributeId == UA_ATTRIBUTEID_ACCESSLEVELEX) ?
+            UA_WRITEMASK_ACCESSLEVELEX :
+            attributeId2AttributeMask((UA_AttributeId)target->attributeId);
+        if(!(getUserWriteMask(server, &node->head) & mask))
+            res = UA_STATUSCODE_BADUSERACCESSDENIED;
+    }
+    UA_NODESTORE_RELEASE(server, node);
+    return res;
+}
+
+UA_StatusCode
+checkTargetVariables(UA_Server *server, const UA_TargetVariablesDataType *targets) {
+    if(targets->targetVariablesSize && !targets->targetVariables)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(currentSession(server) == &server->adminSession)
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res;
+    if(!getServiceSession(server, &res))
+        return res;
+    for(size_t i = 0; i < targets->targetVariablesSize; i++) {
+        res = checkPubSubTargetAccess(server, &targets->targetVariables[i]);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+#endif
+
 static UA_Boolean
 getUserExecutable(UA_Server *server, const UA_MethodNode *node) {
     const UA_Session *session = currentSession(server);

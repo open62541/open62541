@@ -116,6 +116,12 @@ _UA_BEGIN_DECLS
  * generated automatically. This feature can be enabled/disabled by changing the
  * UA_ENABLE_PUBSUB_INFORMATIONMODEL option.
  *
+ * When a session configures a mapping, it needs read access to the published
+ * source attribute or write access to an existing subscribed target. A method
+ * that creates a new target uses the session's AddNodes permissions. Mappings
+ * remain active after the configuring session closes. Background PubSub
+ * processing uses the server's admin session.
+ *
  * PublisherId
  * -----------
  * Valid PublisherId types are defined in Part 14, 7.2.2.2.2 NetworkMessage. The

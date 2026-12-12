@@ -835,6 +835,11 @@ UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle);
 
+#ifdef UA_ENABLE_PUBSUB
+UA_StatusCode
+checkTargetVariables(UA_Server *server, const UA_TargetVariablesDataType *targets);
+#endif
+
 UA_Boolean
 Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
                UA_DataValue *dv, UA_Boolean *nonNullable);

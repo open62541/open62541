@@ -782,8 +782,14 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
         if(existing) {
             UA_Boolean isVariable = existing->head.nodeClass == UA_NODECLASS_VARIABLE;
             UA_NODESTORE_RELEASE(server, existing);
-            if(!isVariable)
-                return UA_STATUSCODE_BADNODECLASSINVALID;
+            if(!isVariable) {
+                res = UA_STATUSCODE_BADNODECLASSINVALID;
+                break;
+            }
+            UA_TargetVariablesDataType mapping = {1, &targetVars->targetVariables[i]};
+            res = checkTargetVariables(server, &mapping);
+            if(res != UA_STATUSCODE_GOOD)
+                break;
             continue;
         }
         UA_VariableAttributes vAttr = UA_VariableAttributes_default;
@@ -801,18 +807,15 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
                       UA_NS0ID(BASEDATAVARIABLETYPE), &vAttr,
                       &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
                       &targetVars->targetVariables[i].targetNodeId);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_Server_deleteNode(server, folderId, true);
-            return res;
-        }
+        if(res != UA_STATUSCODE_GOOD)
+            break;
     }
 
     /* Set the TargetVariables in the DSR config */
-    res = DataSetReader_createTargetVariables(psm, dsr,
-                                              targetVars->targetVariablesSize,
-                                              targetVars->targetVariables);
+    if(res == UA_STATUSCODE_GOOD)
+        res = DataSetReader_setTargetVariables(dsr, targetVars);
     if(res != UA_STATUSCODE_GOOD)
-        UA_Server_deleteNode(server, folderId, true);
+        deleteNode(server, folderId, true);
     return res;
 }
 
@@ -888,8 +891,15 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
         return retVal;
     }
 
-    if(!standalone)
-        retVal |= addSubscribedVariables(server, *dataSetReaderId, dataSetReader, pMetaData);
+    if(!standalone) {
+        retVal = addSubscribedVariables(server, *dataSetReaderId, dataSetReader, pMetaData);
+        if(retVal != UA_STATUSCODE_GOOD) {
+            UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *dataSetReaderId);
+            if(dsr)
+                UA_PubSubComponent_freeWithoutLifecycleCallback(
+                    psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
+        }
+    }
     UA_DataSetReaderConfig_clear(&readerConfig);
     return retVal;
 }

@@ -258,6 +258,24 @@ UA_DataSetField_create(UA_PubSubManager *psm, const UA_NodeId publishedDataSet,
         return result;
     }
 
+    /* Sampling can continue after the configuring session closes. */
+    if(currentSession(psm->drv.server) != &psm->drv.server->adminSession &&
+       fieldConfig->dataSetFieldType == UA_PUBSUB_DATASETFIELD_VARIABLE) {
+        const UA_PublishedVariableDataType *source = &fieldConfig->field.variable.publishParameters;
+        UA_ReadValueId item;
+        UA_ReadValueId_init(&item);
+        item.nodeId = source->publishedVariable;
+        item.attributeId = source->attributeId;
+        item.indexRange = source->indexRange;
+        UA_DataValue dv;
+        UA_DataValue_init(&dv);
+        readNoAsync(psm->drv.server, UA_TIMESTAMPSTORETURN_NEITHER, &item, &dv);
+        result.result = dv.hasStatus ? dv.status : UA_STATUSCODE_GOOD;
+        UA_DataValue_clear(&dv);
+        if(UA_StatusCode_isBad(result.result))
+            return result;
+    }
+
     UA_DataSetField *newField = (UA_DataSetField*)UA_calloc(1, sizeof(UA_DataSetField));
     if(!newField) {
         result.result = UA_STATUSCODE_BADINTERNALERROR;
@@ -780,6 +798,10 @@ addSubscribedDataSet(UA_PubSubManager *psm,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
+    UA_StatusCode access = checkTargetVariables(psm->drv.server, &sdsConfig->subscribedDataSet.target);
+    if(access != UA_STATUSCODE_GOOD)
+        return access;
+
     UA_SubscribedDataSetConfig tmpSubscribedDataSetConfig;
     memset(&tmpSubscribedDataSetConfig, 0, sizeof(UA_SubscribedDataSetConfig));
     UA_StatusCode res = UA_SubscribedDataSetConfig_copy(sdsConfig,
@@ -1097,6 +1119,11 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
     if(!server || !config)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
+    UA_StatusCode access = checkTargetVariables(server, &config->subscribedDataSet.target);
+    if(access != UA_STATUSCODE_GOOD) {
+        unlockServer(server);
+        return access;
+    }
     UA_PubSubManager *psm = getPSM(server);
     UA_SubscribedDataSet *dataset = UA_SubscribedDataSet_find(psm, id);
     UA_StatusCode res = UA_STATUSCODE_GOOD;

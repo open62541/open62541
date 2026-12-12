@@ -531,6 +531,9 @@ UA_StatusCode
 UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr);
 
 UA_StatusCode
+DataSetReader_setTargetVariables(UA_DataSetReader *dsr, const UA_TargetVariablesDataType *targets);
+
+UA_StatusCode
 DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                     size_t targetsSize, const UA_FieldTargetDataType *targets);
 

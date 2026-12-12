@@ -424,6 +424,11 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
 
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
+    UA_StatusCode access = checkTargetVariables(psm->drv.server,
+                                                &dataSetReaderConfig->subscribedDataSet.target);
+    if(access != UA_STATUSCODE_GOOD)
+        return access;
+
     /* Search the reader group by the given readerGroupIdentifier */
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupIdentifier);
     if(!rg)
@@ -864,16 +869,20 @@ DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr
                                     size_t tvsSize, const UA_FieldTargetDataType *tvs) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    if(UA_PubSubState_isEnabled(dsr->head.state)) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, dsr,
-                              "Cannot create Target Variables failed while "
-                              "the DataSetReader is enabled");
-        return UA_STATUSCODE_BADCONFIGURATIONERROR;
-    }
+    UA_TargetVariablesDataType targets = {tvsSize, (UA_FieldTargetDataType*)(uintptr_t)tvs};
+    UA_StatusCode res = checkTargetVariables(psm->drv.server, &targets);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return DataSetReader_setTargetVariables(dsr, &targets);
+}
 
+/* The caller has authorized the mappings or created the target variables. */
+UA_StatusCode
+DataSetReader_setTargetVariables(UA_DataSetReader *dsr, const UA_TargetVariablesDataType *targets) {
+    if(UA_PubSubState_isEnabled(dsr->head.state))
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
     UA_TargetVariablesDataType newVars;
-    UA_TargetVariablesDataType tmp = {tvsSize, (UA_FieldTargetDataType*)(uintptr_t)tvs};
-    UA_StatusCode res = UA_TargetVariablesDataType_copy(&tmp, &newVars);   
+    UA_StatusCode res = UA_TargetVariablesDataType_copy(targets, &newVars);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -1244,6 +1253,11 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     lockServer(server);
+    UA_StatusCode access = checkTargetVariables(server, &config->subscribedDataSet.target);
+    if(access != UA_STATUSCODE_GOOD) {
+        unlockServer(server);
+        return access;
+    }
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
     if(!dsr) {
