@@ -50,31 +50,10 @@ writePubSubNs0VariableArray(UA_Server *server, const UA_NodeId id, void *v,
 
 static UA_NodeId
 findSingleChildNode(UA_Server *server, UA_QualifiedName targetName,
-                    UA_NodeId referenceTypeId, UA_NodeId startingNode){
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_NodeId resultNodeId;
-    UA_RelativePathElement rpe;
-    UA_RelativePathElement_init(&rpe);
-    rpe.referenceTypeId = referenceTypeId;
-    rpe.isInverse = false;
-    rpe.includeSubtypes = false;
-    rpe.targetName = targetName;
-    UA_BrowsePath bp;
-    UA_BrowsePath_init(&bp);
-    bp.startingNode = startingNode;
-    bp.relativePath.elementsSize = 1;
-    bp.relativePath.elements = &rpe;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    if(bpr.statusCode != UA_STATUSCODE_GOOD ||
-       bpr.targetsSize < 1)
-        return UA_NODEID_NULL;
-    UA_StatusCode res = UA_NodeId_copy(&bpr.targets[0].targetId.nodeId, &resultNodeId);
-    if(res != UA_STATUSCODE_GOOD){
-        UA_BrowsePathResult_clear(&bpr);
-        return UA_NODEID_NULL;
-    }
-    UA_BrowsePathResult_clear(&bpr);
-    return resultNodeId;
+                    UA_NodeId referenceTypeId, UA_NodeId startingNode) {
+    UA_NodeId target = UA_NODEID_NULL;
+    browseSingleTarget(server, startingNode, referenceTypeId, targetName, &target);
+    return target;
 }
 
 static UA_Boolean
@@ -87,7 +66,7 @@ isDirectlyReferencedBy(UA_Server *server, const UA_NodeId *parentId,
     bd.referenceTypeId = UA_NODEID_NUMERIC(0, referenceType);
     bd.includeSubtypes = false;
 
-    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    UA_BrowseResult br = browse(server, 0, &bd);
     UA_Boolean found = false;
     if(br.statusCode == UA_STATUSCODE_GOOD) {
         for(size_t i = 0; i < br.referencesSize; i++) {
@@ -135,7 +114,7 @@ findPubSubComponentFromStatus(UA_Server *server, const UA_NodeId *statusObjectId
     bd.nodeClassMask = UA_NODECLASS_OBJECT;
     bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID | UA_BROWSERESULTMASK_TYPEDEFINITION;
 
-    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    UA_BrowseResult br = browse(server, 0, &bd);
     if(br.statusCode != UA_STATUSCODE_GOOD || br.referencesSize == 0) {
         UA_BrowseResult_clear(&br);
         return UA_STATUSCODE_BADNOTFOUND;
@@ -202,7 +181,7 @@ pubSubStateVariableDataSourceRead(UA_Server *server, const UA_NodeId *sessionId,
     bd.nodeClassMask = UA_NODECLASS_OBJECT;
     bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID;
 
-    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    UA_BrowseResult br = browse(server, 0, &bd);
     if(br.statusCode != UA_STATUSCODE_GOOD || br.referencesSize == 0) {
         UA_BrowseResult_clear(&br);
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -896,8 +875,7 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
         if(retVal != UA_STATUSCODE_GOOD) {
             UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *dataSetReaderId);
             if(dsr)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(
-                    psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
+                UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
         }
     }
     UA_DataSetReaderConfig_clear(&readerConfig);
@@ -1016,7 +994,7 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
             UA_DataSource stateDataSource;
             stateDataSource.read = pubSubStateVariableDataSourceRead;
             stateDataSource.write = NULL;
-            retVal |= UA_Server_setVariableNode_dataSource(server, stateNodeId, stateDataSource);
+            retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
         }
     }
 
@@ -1161,7 +1139,7 @@ addPubSubConnectionAction(UA_Server *server,
         return retVal;
 
 rollback:
-    rollbackRetVal = UA_Server_removePubSubConnection(server, connectionId);
+    rollbackRetVal = removePubSubConnection(server, connectionId);
     if(rollbackRetVal != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                      "Could not roll back PubSubConnection: %s",
@@ -1184,7 +1162,7 @@ removeConnectionAction(UA_Server *server,
     if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]))
         return UA_STATUSCODE_BADTYPEMISMATCH;
     UA_NodeId nodeToRemove = *((UA_NodeId *) input[0].data);
-    retVal |= UA_Server_removePubSubConnection(server, nodeToRemove);
+    retVal |= removePubSubConnection(server, nodeToRemove);
     if(retVal == UA_STATUSCODE_BADNOTFOUND)
         retVal = UA_STATUSCODE_BADNODEIDUNKNOWN;
     return retVal;
@@ -1263,7 +1241,7 @@ addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReade
         UA_DataSource stateDataSource;
         stateDataSource.read = pubSubStateVariableDataSourceRead;
         stateDataSource.write = NULL; 
-        retVal |= UA_Server_setVariableNode_dataSource(server, stateNodeId, stateDataSource);
+        retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
     }
 
     /* Update childNode with values from Publisher */
@@ -1336,7 +1314,7 @@ removeDataSetReaderAction(UA_Server *server,
     if(!dsr || !dsr->linkedReaderGroup ||
        !UA_NodeId_equal(&dsr->linkedReaderGroup->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_Server_removeDataSetReader(server, nodeToRemove);
+    return UA_DataSetReader_remove(psm, dsr);
 }
 
 /*************************************************/
@@ -1378,28 +1356,27 @@ addDataSetFolderAction(UA_Server *server,
     UA_ObjectAttributes objectAttributes = UA_ObjectAttributes_default;
     UA_LocalizedText name = {UA_STRING(""), newFolderName};
     objectAttributes.displayName = name;
-    retVal = UA_Server_addObjectNode(server, UA_NODEID_NULL, *objectId,
-                                     UA_NS0ID(ORGANIZES), browseName,
-                                     UA_NS0ID(DATASETFOLDERTYPE),
-                                     objectAttributes, NULL, &generatedId);
+    retVal = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL, *objectId,
+                     UA_NS0ID(ORGANIZES), browseName, UA_NS0ID(DATASETFOLDERTYPE),
+                     &objectAttributes, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, &generatedId);
     if(retVal != UA_STATUSCODE_GOOD)
         return retVal;
 
     retVal = UA_Variant_setScalarCopy(output, &generatedId,
                                       &UA_TYPES[UA_TYPES_NODEID]);
     if(retVal != UA_STATUSCODE_GOOD) {
-        UA_Server_deleteNode(server, generatedId, true);
+        deleteNodeWithCurrentSession(server, generatedId, true);
         return retVal;
     }
 
     if(server->config.pubSubConfig.enableInformationModelMethods) {
-        retVal |= UA_Server_addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
+        retVal |= addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
                                          UA_NS0EXID(DATASETFOLDERTYPE_ADDPUBLISHEDDATAITEMS), true);
-        retVal |= UA_Server_addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
+        retVal |= addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
                                          UA_NS0EXID(DATASETFOLDERTYPE_REMOVEPUBLISHEDDATASET), true);
-        retVal |= UA_Server_addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
+        retVal |= addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
                                          UA_NS0EXID(DATASETFOLDERTYPE_ADDDATASETFOLDER), true);
-        retVal |= UA_Server_addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
+        retVal |= addReference(server, generatedId, UA_NS0ID(HASCOMPONENT),
                                          UA_NS0EXID(DATASETFOLDERTYPE_REMOVEDATASETFOLDER), true);
     }
     return retVal;
@@ -1432,18 +1409,15 @@ static UA_StatusCode
 disablePubSubFolderChildren(UA_Server *server, const UA_NodeId nodeId) {
     /* Collect object descendants through hierarchical references before
      * disabling the PubSub components represented by the folder. */
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = nodeId;
-    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
-    bd.includeSubtypes = true;
-    bd.nodeClassMask = UA_NODECLASS_OBJECT;
-
+    UA_ReferenceTypeSet refTypes;
+    const UA_NodeId hierarchical = UA_NS0ID(HIERARCHICALREFERENCES);
+    UA_StatusCode res = referenceTypeIndices(server, &hierarchical, &refTypes, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     size_t childrenSize = 0;
     UA_ExpandedNodeId *children = NULL;
-    UA_StatusCode res =
-        UA_Server_browseRecursive(server, &bd, &childrenSize, &children);
+    res = browseRecursiveInternal(server, true, 1, &nodeId, UA_BROWSEDIRECTION_FORWARD,
+                                  &refTypes, UA_NODECLASS_OBJECT, false, &childrenSize, &children);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -1479,7 +1453,7 @@ removeDataSetFolderAction(UA_Server *server,
     res = disablePubSubFolderChildren(server, nodeToRemove);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return UA_Server_deleteNode(server, nodeToRemove, true);
+    return deleteNodeWithCurrentSession(server, nodeToRemove, true);
 }
 
 UA_StatusCode
@@ -1598,8 +1572,9 @@ addPublishedDataItemsAction(UA_Server *server,
     publishedDataSetConfig.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
 
     UA_NodeId dataSetItemsNodeId;
+    UA_PubSubManager *psm = getPSM(server);
     UA_AddPublishedDataSetResult pdsResult =
-        UA_Server_addPublishedDataSet(server, &publishedDataSetConfig,
+        UA_PublishedDataSet_create(psm, &publishedDataSetConfig,
                                       &dataSetItemsNodeId);
     retVal = pdsResult.addResult;
     if(retVal != UA_STATUSCODE_GOOD) {
@@ -1611,7 +1586,7 @@ addPublishedDataItemsAction(UA_Server *server,
     UA_StatusCode *addResults = (UA_StatusCode*)
         UA_calloc(variablesToAddSize, sizeof(UA_StatusCode));
     if(variablesToAddSize > 0 && !addResults) {
-        UA_Server_removePublishedDataSet(server, dataSetItemsNodeId);
+        removePublishedDataSet(server, dataSetItemsNodeId);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     UA_ConfigurationVersionDataType version = pdsResult.configurationVersion;
@@ -1625,7 +1600,7 @@ addPublishedDataItemsAction(UA_Server *server,
         if(fieldFlags[j] == UA_DATASETFIELDFLAGS_PROMOTEDFIELD)
             dataSetFieldConfig.field.variable.promotedField = true;
         UA_DataSetFieldResult fieldResult =
-            UA_Server_addDataSetField(server, dataSetItemsNodeId,
+            UA_DataSetField_create(psm, dataSetItemsNodeId,
                                       &dataSetFieldConfig, NULL);
         addResults[j] = fieldResult.result;
         if(fieldResult.result == UA_STATUSCODE_GOOD)
@@ -1673,8 +1648,8 @@ addVariablesAction(UA_Server *server,
 
     /* Resolve the dataset and require the caller's configuration version to
      * match before changing its fields. */
-    UA_PublishedDataSet *pds =
-        UA_PublishedDataSet_find(getPSM(server), *objectId);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, *objectId);
     if(!pds)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_ConfigurationVersionDataType *requested =
@@ -1705,7 +1680,7 @@ addVariablesAction(UA_Server *server,
         config.field.variable.promotedField = promoted[i];
         config.field.variable.publishParameters = variables[i];
         UA_DataSetFieldResult fieldResult =
-            UA_Server_addDataSetField(server, *objectId, &config, NULL);
+            UA_DataSetField_create(psm, *objectId, &config, NULL);
         results[i] = fieldResult.result;
         if(fieldResult.result == UA_STATUSCODE_GOOD)
             version = fieldResult.configurationVersion;
@@ -1742,8 +1717,8 @@ removeVariablesAction(UA_Server *server,
 
     /* Resolve the dataset and require the caller's configuration version to
      * match before changing its fields. */
-    UA_PublishedDataSet *pds =
-        UA_PublishedDataSet_find(getPSM(server), *objectId);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, *objectId);
     if(!pds)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_ConfigurationVersionDataType *requested =
@@ -1774,7 +1749,7 @@ removeVariablesAction(UA_Server *server,
             continue;
         }
         UA_DataSetFieldResult fieldResult =
-            UA_Server_removeDataSetField(server, field->identifier);
+            UA_DataSetField_remove(psm, field);
         results[i] = fieldResult.result;
         if(fieldResult.result == UA_STATUSCODE_GOOD)
             version = fieldResult.configurationVersion;
@@ -1809,7 +1784,7 @@ removePublishedDataSetAction(UA_Server *server,
     if(!isDirectlyReferencedBy(server, objectId, &nodeToRemove,
                                UA_NS0ID_HASCOMPONENT))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_Server_removePublishedDataSet(server, nodeToRemove);
+    return removePublishedDataSet(server, nodeToRemove);
 }
 
 /*********************/
@@ -2032,7 +2007,7 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
         UA_DataSource stateDataSource;
         stateDataSource.read = pubSubStateVariableDataSourceRead;
         stateDataSource.write = NULL;
-        retVal |= UA_Server_setVariableNode_dataSource(server, stateNodeId, stateDataSource);
+        retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
     }
 
     UA_NodeId priorityNode =
@@ -2169,13 +2144,14 @@ removeGroupAction(UA_Server *server,
         if(!wg->linkedConnection ||
            !UA_NodeId_equal(&wg->linkedConnection->head.identifier, objectId))
             return UA_STATUSCODE_BADNODEIDUNKNOWN;
-        return UA_Server_removeWriterGroup(server, nodeToRemove);
+        return UA_WriterGroup_remove(psm, wg);
     }
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, nodeToRemove);
     if(!rg || !rg->linkedConnection ||
        !UA_NodeId_equal(&rg->linkedConnection->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_Server_removeReaderGroup(server, nodeToRemove);
+    UA_ReaderGroup_remove(psm, rg);
+    return UA_STATUSCODE_GOOD;
 }
 
 /**********************************************/
@@ -2283,7 +2259,7 @@ addReaderGroupRepresentation(UA_Server *server, UA_ReaderGroup *readerGroup) {
     UA_DataSource stateDataSource;
     stateDataSource.read = pubSubStateVariableDataSourceRead;
     stateDataSource.write = NULL;
-    retVal |= UA_Server_setVariableNode_dataSource(server, stateIdNode, stateDataSource);
+    retVal |= setVariableNode_callbackValueSource(server, stateIdNode, stateDataSource);
 
     if(server->config.pubSubConfig.enableInformationModelMethods) {
         retVal |= addRef(server, readerGroup->head.identifier, UA_NS0ID(HASCOMPONENT),
@@ -2407,7 +2383,7 @@ addDataSetWriterRepresentation(UA_Server *server, UA_DataSetWriter *dataSetWrite
         UA_DataSource stateDataSource;
         stateDataSource.read = pubSubStateVariableDataSourceRead;
         stateDataSource.write = NULL;
-        retVal |= UA_Server_setVariableNode_dataSource(server, stateNodeId, stateDataSource);
+        retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
     }
 
     UA_Variant value;
@@ -2488,7 +2464,7 @@ removeDataSetWriterAction(UA_Server *server,
     if(!dsw || !dsw->linkedWriterGroup ||
        !UA_NodeId_equal(&dsw->linkedWriterGroup->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_Server_removeDataSetWriter(server, nodeToRemove);
+    return UA_DataSetWriter_remove(psm, dsw);
 }
 
 /**********************************************/
@@ -2642,7 +2618,7 @@ UA_loadPubSubConfigMethodCallback(UA_Server *server,
     if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_BYTESTRING]))
         return UA_STATUSCODE_BADTYPEMISMATCH;
     UA_ByteString *inputStr = (UA_ByteString*)input->data;
-    return UA_Server_loadPubSubConfigFromByteString(server, *inputStr);
+    return loadPubSubConfigFromByteString(server, *inputStr);
 }
 
 static void

@@ -469,6 +469,10 @@ UA_StatusCode
 replaceSessionAuthenticationToken(UA_Server *server, UA_Session *session,
                                   const UA_NodeId *token);
 
+/* Return the current session if it is registered (or admin) and still live. */
+UA_Session *
+currentSessionIfLive(UA_Server *server);
+
 /* Apply the session timeout as well. */
 UA_Session *
 getSessionById(UA_Server *server, const UA_NodeId *sessionId);
@@ -789,8 +793,17 @@ UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
 /* Internal function calls, without locks */
 /******************************************/
 UA_StatusCode
+deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences);
+
+UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences);
+
+UA_StatusCode
+addReference(UA_Server *server, const UA_NodeId sourceId,
+             const UA_NodeId refTypeId,
+             const UA_ExpandedNodeId targetId,
+             UA_Boolean isForward);
 
 UA_StatusCode
 addRef(UA_Server *server, const UA_NodeId sourceId,
@@ -807,6 +820,17 @@ UA_StatusCode
 addRefWithSession(UA_Server *server, UA_Session *session, const UA_NodeId *sourceId,
                   const UA_NodeId *referenceTypeId, const UA_NodeId *targetId,
                   UA_Boolean forward);
+
+UA_StatusCode
+addCallbackValueSourceVariableNode(UA_Server *server,
+                                   const UA_NodeId requestedNewNodeId,
+                                   const UA_NodeId parentNodeId,
+                                   const UA_NodeId referenceTypeId,
+                                   const UA_QualifiedName browseName,
+                                   const UA_NodeId typeDefinition,
+                                   const UA_VariableAttributes attr,
+                                   const UA_CallbackValueSource evs,
+                                   void *nodeContext, UA_NodeId *outNewNodeId);
 
 UA_StatusCode
 setVariableNode_callbackValueSource(UA_Server *server, const UA_NodeId nodeId,
@@ -924,6 +948,11 @@ canBrowseNode(UA_Server *server, const UA_Node *node);
 
 UA_BrowsePathResult
 translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath);
+
+/* Return the first matching node along one forward reference. */
+UA_StatusCode
+browseSingleTarget(UA_Server *server, UA_NodeId origin, UA_NodeId referenceType,
+                   UA_QualifiedName targetName, UA_NodeId *target);
 
 /* Translate from a node that is already borrowed from the nodestore. The
  * caller must hold the service mutex and keep the node alive for the duration

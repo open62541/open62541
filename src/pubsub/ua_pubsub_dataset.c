@@ -965,14 +965,21 @@ UA_Server_addPublishedDataSet(UA_Server *server,
 }
 
 UA_StatusCode
-UA_Server_removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
+removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_PubSubManager *psm = getPSM(server);
     UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, pdsId);
     UA_StatusCode res = (pds) ?
         UA_PublishedDataSet_remove(psm, pds) : UA_STATUSCODE_BADNOTFOUND;
+    return res;
+}
+
+UA_StatusCode
+UA_Server_removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = removePublishedDataSet(server, pdsId);
     unlockServer(server);
     return res;
 }
@@ -1144,7 +1151,7 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
         UA_DataSetReaderConfig reader = dataset->connectedReader->config;
         reader.dataSetMetaData = copy.dataSetMetaData;
         reader.subscribedDataSet.target = copy.subscribedDataSet.target;
-        res = UA_Server_updateDataSetReaderConfig(server, dataset->connectedReader->head.identifier, &reader);
+        res = updateDataSetReaderConfig(server, dataset->connectedReader->head.identifier, &reader);
         if(res != UA_STATUSCODE_GOOD) {
             UA_SubscribedDataSetConfig_clear(&copy);
             goto done;

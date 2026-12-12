@@ -1491,27 +1491,6 @@ create_error:
     return retval;
 }
 
-static UA_StatusCode
-findDefaultInstanceBrowseNameNode(UA_Server *server, UA_NodeId startingNode,
-                                  UA_NodeId *foundId) {
-    UA_NodeId_init(foundId);
-    UA_RelativePathElement rpe;
-    UA_RelativePathElement_init(&rpe);
-    rpe.referenceTypeId = UA_NS0ID(HASPROPERTY);
-    rpe.targetName = UA_QUALIFIEDNAME(0, "DefaultInstanceBrowseName");
-    UA_BrowsePath bp;
-    UA_BrowsePath_init(&bp);
-    bp.startingNode = startingNode;
-    bp.relativePath.elementsSize = 1;
-    bp.relativePath.elements = &rpe;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    UA_StatusCode retval = bpr.statusCode;
-    if(retval == UA_STATUSCODE_GOOD && bpr.targetsSize > 0)
-        retval = UA_NodeId_copy(&bpr.targets[0].targetId.nodeId, foundId);
-    UA_BrowsePathResult_clear(&bpr);
-    return retval;
-}
-
 /* Check if we got a valid browse name for the new node. For object nodes the
  * BrowseName may only be null if the parent type has a
  * 'DefaultInstanceBrowseName' property. */
@@ -1527,16 +1506,10 @@ checkSetBrowseName(UA_Server *server, UA_AddNodesItem *item) {
 
     /* At this point we have an object with an empty browse name. Check the type
      * node if it has a DefaultInstanceBrowseName property. */
-    UA_NodeId defaultBrowseNameNode;
-    UA_StatusCode retval =
-        findDefaultInstanceBrowseNameNode(server, item->typeDefinition.nodeId,
-                                          &defaultBrowseNameNode);
-    if(retval != UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADBROWSENAMEINVALID;
-
     UA_Variant defaultBrowseName;
-    retval = readAttribute(server, &defaultBrowseNameNode, UA_ATTRIBUTEID_VALUE, &defaultBrowseName);
-    UA_NodeId_clear(&defaultBrowseNameNode);
+    UA_StatusCode retval =
+        readObjectProperty(server, item->typeDefinition.nodeId,
+                           UA_QUALIFIEDNAME(0, "DefaultInstanceBrowseName"), &defaultBrowseName);
     if(retval != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADBROWSENAMEINVALID;
 
@@ -2457,7 +2430,7 @@ deleteNodeSet(UA_Server *server, UA_Session *session,
 #ifdef UA_ENABLE_RBAC
         /* Release the reference of the deleted node on its shared
          * role-permission entry */
-        UA_Server_decrementRolePermissionsRefCount(server, member->head.permissionIndex);
+        decrementRolePermissionsRefCount(server, member->head.permissionIndex);
 #endif
         /* Everything that dereferences member must happen before the node is
          * released; remove by the RefTree's own NodeId copy afterwards. */
@@ -2583,17 +2556,25 @@ Service_DeleteNodes(UA_Server *server,
 }
 
 UA_StatusCode
-UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
-                     UA_Boolean deleteReferences) {
-    lockServer(server);
+deleteNodeWithCurrentSession(UA_Server *server, const UA_NodeId nodeId,
+           UA_Boolean deleteReferences) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_DeleteNodesItem item;
     item.deleteTargetReferences = deleteReferences;
     item.nodeId = nodeId;
     UA_StatusCode retval;
     if(getServiceSession(server, &retval))
         deleteNodeOperation(server, NULL, &item, &retval);
-    unlockServer(server);
     return retval;
+}
+
+UA_StatusCode
+UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
+                     UA_Boolean deleteReferences) {
+    lockServer(server);
+    UA_StatusCode res = deleteNodeWithCurrentSession(server, nodeId, deleteReferences);
+    unlockServer(server);
+    return res;
 }
 
 UA_StatusCode
@@ -2867,10 +2848,11 @@ Service_AddReferences(UA_Server *server,
 }
 
 UA_StatusCode
-UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
-                       const UA_NodeId refTypeId,
-                       const UA_ExpandedNodeId targetId,
-                       UA_Boolean isForward) {
+addReference(UA_Server *server, const UA_NodeId sourceId,
+             const UA_NodeId refTypeId,
+             const UA_ExpandedNodeId targetId,
+             UA_Boolean isForward) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_AddReferencesItem item;
     UA_AddReferencesItem_init(&item);
     item.sourceNodeId = sourceId;
@@ -2878,13 +2860,22 @@ UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
     item.isForward = isForward;
     item.targetNodeId = targetId;
 
-    lockServer(server);
     UA_StatusCode retval;
     UA_Session *session = getServiceSession(server, &retval);
     if(session)
         addReferenceItem(server, session, &item, &retval);
-    unlockServer(server);
     return retval;
+}
+
+UA_StatusCode
+UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
+                       const UA_NodeId refTypeId,
+                       const UA_ExpandedNodeId targetId,
+                       UA_Boolean isForward) {
+    lockServer(server);
+    UA_StatusCode res = addReference(server, sourceId, refTypeId, targetId, isForward);
+    unlockServer(server);
+    return res;
 }
 
 /*********************/
@@ -3204,15 +3195,16 @@ UA_Server_setVariableNode_callbackValueSource(UA_Server *server,
 }
 
 UA_StatusCode
-UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
-                                             const UA_NodeId requestedNewNodeId,
-                                             const UA_NodeId parentNodeId,
-                                             const UA_NodeId referenceTypeId,
-                                             const UA_QualifiedName browseName,
-                                             const UA_NodeId typeDefinition,
-                                             const UA_VariableAttributes attr,
-                                             const UA_CallbackValueSource evs,
-                                             void *nodeContext, UA_NodeId *outNewNodeId) {
+addCallbackValueSourceVariableNode(UA_Server *server,
+                                   const UA_NodeId requestedNewNodeId,
+                                   const UA_NodeId parentNodeId,
+                                   const UA_NodeId referenceTypeId,
+                                   const UA_QualifiedName browseName,
+                                   const UA_NodeId typeDefinition,
+                                   const UA_VariableAttributes attr,
+                                   const UA_CallbackValueSource evs,
+                                   void *nodeContext, UA_NodeId *outNewNodeId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_AddNodesItem item;
     UA_AddNodesItem_init(&item);
     item.nodeClass = UA_NODECLASS_VARIABLE;
@@ -3230,7 +3222,6 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
         outNewNodeId = &newNodeId;
     }
 
-    lockServer(server);
     beginModelChange(server);
 
     /* Create the node and add it to the nodestore */
@@ -3257,11 +3248,29 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
 
  cleanup:
     endModelChange(server);
-    unlockServer(server);
     if(outNewNodeId == &newNodeId)
         UA_NodeId_clear(&newNodeId);
 
     return retval;
+}
+
+UA_StatusCode
+UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
+                                             const UA_NodeId requestedNewNodeId,
+                                             const UA_NodeId parentNodeId,
+                                             const UA_NodeId referenceTypeId,
+                                             const UA_QualifiedName browseName,
+                                             const UA_NodeId typeDefinition,
+                                             const UA_VariableAttributes attr,
+                                             const UA_CallbackValueSource evs,
+                                             void *nodeContext, UA_NodeId *outNewNodeId) {
+    lockServer(server);
+    UA_StatusCode res =
+        addCallbackValueSourceVariableNode(server, requestedNewNodeId, parentNodeId,
+                                           referenceTypeId, browseName, typeDefinition,
+                                           attr, evs, nodeContext, outNewNodeId);
+    unlockServer(server);
+    return res;
 }
 
 /************************************/

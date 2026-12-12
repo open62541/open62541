@@ -92,7 +92,7 @@ readSubscriptionDiagnostics(UA_Server *server,
 
     /* Read the BrowseName */
     UA_QualifiedName bn;
-    UA_StatusCode res = UA_Server_readBrowseName(server, *nodeId, &bn);
+    UA_StatusCode res = readAttribute(server, nodeId, UA_ATTRIBUTEID_BROWSENAME, &bn);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -139,9 +139,9 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
                                  const UA_NodeId *nodeId, void *nodeContext,
                                  UA_Boolean sourceTimestamp,
                                  const UA_NumericRange *range, UA_DataValue *value) {
-    lockServer(server);
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Get the current session */
+    /* Count subscriptions across all sessions */
     size_t sdSize = 0;
     session_list_entry *sentry;
     LIST_FOREACH(sentry, &server->sessions, pointers) {
@@ -151,10 +151,8 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
     /* Allocate the output array */
     UA_SubscriptionDiagnosticsDataType *sd = (UA_SubscriptionDiagnosticsDataType*)
         UA_Array_new(sdSize, &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]);
-    if(!sd) {
-        unlockServer(server);
+    if(!sd)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
 
     /* Collect the statistics */
     size_t i = 0;
@@ -171,7 +169,6 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
     UA_Variant_setArray(&value->value, sd, sdSize,
                         &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]);
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -187,16 +184,11 @@ createSubscriptionObject(UA_Server *server, UA_Subscription *sub) {
     itoaUnsigned(sub->subscriptionId, subIdStr, 10);
 
     /* Find the NodeId of the SubscriptionDiagnosticsArray */
-    UA_BrowsePath bp;
-    UA_BrowsePath_init(&bp);
-    bp.startingNode = sub->session->sessionId;
-    UA_RelativePathElement rpe[1];
-    memset(rpe, 0, sizeof(UA_RelativePathElement) * 1);
-    rpe[0].targetName = UA_QUALIFIEDNAME(0, "SubscriptionDiagnosticsArray");
-    bp.relativePath.elements = rpe;
-    bp.relativePath.elementsSize = 1;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    if(bpr.targetsSize < 1)
+    UA_NodeId parent;
+    UA_StatusCode res = browseSingleTarget(server, sub->session->sessionId, UA_NODEID_NULL,
+                                           UA_QUALIFIEDNAME(0, "SubscriptionDiagnosticsArray"),
+                                           &parent);
+    if(res != UA_STATUSCODE_GOOD)
         return;
 
     /* Create an object for the subscription. Instantiates all the mandatory
@@ -205,16 +197,15 @@ createSubscriptionObject(UA_Server *server, UA_Subscription *sub) {
     var_attr.valueRank = -1;
     var_attr.displayName.text = UA_STRING(subIdStr);
     var_attr.dataType = UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE].typeId;
-    UA_NodeId refId = UA_NS0ID(HASCOMPONENT);
     UA_QualifiedName browseName = UA_QUALIFIEDNAME(1, subIdStr);
     UA_NodeId typeId = UA_NS0ID(SUBSCRIPTIONDIAGNOSTICSTYPE);
     UA_CallbackValueSource subDiagSource = {readSubscriptionDiagnostics, NULL};
 
     /* Assign a random free NodeId */
-    UA_StatusCode res = pushSession(server, &server->adminSession);
+    res = pushSession(server, &server->adminSession);
     if(res == UA_STATUSCODE_GOOD) {
         res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NUMERIC(1, 0),
-                      bpr.targets[0].targetId.nodeId, refId, browseName, typeId,
+                      parent, hasComponent, browseName, typeId,
                       &var_attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
                       &sub->ns0Id);
         popSession(server);
@@ -222,7 +213,7 @@ createSubscriptionObject(UA_Server *server, UA_Subscription *sub) {
     UA_CHECK_STATUS(res, goto cleanup);
 
     /* Add a second reference from the overall SubscriptionDiagnosticsArray variable */
-    res = addRefWithSession(server, session, &subDiagArray, &refId, &sub->ns0Id, true);
+    res = addRefWithSession(server, session, &subDiagArray, &hasComponent, &sub->ns0Id, true);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -245,7 +236,7 @@ createSubscriptionObject(UA_Server *server, UA_Subscription *sub) {
     UA_Array_delete(children, childrenSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
 
  cleanup:
-    UA_BrowsePathResult_clear(&bpr);
+    UA_NodeId_clear(&parent);
     if(res != UA_STATUSCODE_GOOD) {
         if(!UA_NodeId_isNull(&sub->ns0Id)) {
             deleteNode(server, sub->ns0Id, true);
@@ -273,7 +264,6 @@ setSessionSubscriptionDiagnostics(UA_Server *server, UA_Session *session,
                                   UA_DataValue *value) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Get the current session */
     size_t sdSize = session->subscriptionsSize;
 
     /* Allocate the output array */
@@ -343,7 +333,7 @@ readSessionDiagnosticsArray(UA_Server *server,
     if(!sd)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    lockServer(server);
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Collect the statistics */
     size_t i = 0;
@@ -358,7 +348,6 @@ readSessionDiagnosticsArray(UA_Server *server,
     UA_Variant_setArray(&value->value, sd, server->sessionCount,
                         &UA_TYPES[UA_TYPES_SESSIONDIAGNOSTICSDATATYPE]);
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -384,22 +373,17 @@ readSessionDiagnostics(UA_Server *server,
                        const UA_NodeId *nodeId, void *nodeContext,
                        UA_Boolean sourceTimestamp,
                        const UA_NumericRange *range, UA_DataValue *value) {
-    lockServer(server);
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Get the Session */
-    UA_Session *session = getSessionById(server, sessionId);
-    if(!session) {
-        unlockServer(server);
+    UA_Session *session = currentSessionIfLive(server);
+    if(!session)
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
 
     /* Read the BrowseName */
     UA_QualifiedName bn;
     UA_StatusCode res = readAttribute(server, nodeId, UA_ATTRIBUTEID_BROWSENAME, &bn);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(res != UA_STATUSCODE_GOOD)
         return res;
-    }
 
     union {
         UA_SessionDiagnosticsDataType sddt;
@@ -475,7 +459,6 @@ readSessionDiagnostics(UA_Server *server,
 
  cleanup:
     UA_QualifiedName_clear(&bn);
-    unlockServer(server);
     return res;
 }
 
@@ -492,7 +475,7 @@ readSessionSecurityDiagnostics(UA_Server *server,
     if(!sd)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    lockServer(server);
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Collect the statistics */
     size_t i = 0;
@@ -507,7 +490,6 @@ readSessionSecurityDiagnostics(UA_Server *server,
     UA_Variant_setArray(&value->value, sd, server->sessionCount,
                         &UA_TYPES[UA_TYPES_SESSIONSECURITYDIAGNOSTICSDATATYPE]);
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -583,7 +565,7 @@ readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
     void *data = NULL;
     const UA_DataType *type = &UA_TYPES[UA_TYPES_UINT32]; /* Default */
 
-    lockServer(server);
+    UA_LOCK_ASSERT(&server->serviceMutex);
 
     switch(nodeId->identifier.numeric) {
     case UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY:
@@ -629,7 +611,6 @@ readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
         data = &server->serverDiagnosticsSummary.rejectedRequestsCount;
         break;
     default:
-        unlockServer(server);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -637,7 +618,6 @@ readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
     if(res == UA_STATUSCODE_GOOD)
         value->hasValue = true;
 
-    unlockServer(server);
     return res;
 }
 

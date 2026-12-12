@@ -247,7 +247,6 @@ UA_MonitoredItem_processSampledValue(UA_Server *server, UA_MonitoredItem *mon,
     }
 
     /* Prepare a notification and enqueue it */
-    UA_Boolean semanticsChanged = mon->semanticsChangedPending;
     UA_StatusCode res =
         UA_MonitoredItem_createDataChangeNotification(server, mon, value);
     if(res != UA_STATUSCODE_GOOD) {
@@ -262,24 +261,6 @@ UA_MonitoredItem_processSampledValue(UA_Server *server, UA_MonitoredItem *mon,
     /* Move/store the value for filter comparison and TransferSubscription */
     UA_DataValue_clear(&mon->lastValue);
     mon->lastValue = *value;
-
-    /* Call the local callback if the MonitoredItem is not attached to a
-     * subscription. Do this at the very end. Because the callback might delete
-     * the subscription. */
-    if(!mon->subscription) {
-        if(semanticsChanged) {
-            value->hasStatus = true;
-            value->status |= UA_STATUSCODE_SEMANTICSCHANGED;
-        }
-        UA_LocalMonitoredItem *localMon = (UA_LocalMonitoredItem*) mon;
-        void *nodeContext = NULL;
-        getNodeContext(server, mon->itemToMonitor.nodeId, &nodeContext);
-        UA_SESSION_CALLBACK(server,
-            localMon->callback.dataChangeCallback(server,
-                                                  mon->monitoredItemId, localMon->context,
-                                                  &mon->itemToMonitor.nodeId, nodeContext,
-                                                  mon->itemToMonitor.attributeId, value));
-    }
 }
 
 /* We know the result is a deep-copy. So we can abuse the const result-pointer
@@ -319,7 +300,7 @@ UA_MonitoredItem_sampleWithNode(UA_Server *server, UA_MonitoredItem *mon, const 
                               " | Sample callback called", mon->monitoredItemId);
 
     /* A detached subscription has a NULL session. Local items use admin. */
-    UA_StatusCode res = pushSession(server, sub ? sub->session : &server->adminSession);
+    UA_StatusCode res = pushSession(server, sub->session);
     if(res != UA_STATUSCODE_GOOD)
         return;
 

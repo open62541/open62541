@@ -141,10 +141,19 @@ UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponent
 void
 UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
                                      UA_StatusCode status);
-/* The caller has checked that a lifecycle callback is installed. */
 UA_StatusCode
 UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
                                    UA_Boolean removing);
+
+/* Notify the application and roll back the component if creation is vetoed. */
+UA_StatusCode
+UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+/* Roll back creation without invoking the lifecycle callback again.
+ * Components with open EventLoop channels defer deletion until they close. */
+void
+UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
+                                                UA_PubSubComponentHead *head);
 
 #define UA_LOG_PUBSUB_INTERNAL(LOGGER, LEVEL, COMPONENT, MSG, ...)      \
     if(UA_LOGLEVEL <= UA_LOGLEVEL_##LEVEL) {                            \
@@ -200,6 +209,9 @@ UA_AddPublishedDataSetResult
 UA_PublishedDataSet_create(UA_PubSubManager *psm,
                            const UA_PublishedDataSetConfig *publishedDataSetConfig,
                            UA_NodeId *pdsIdentifier);
+
+UA_StatusCode
+removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
 
 UA_StatusCode
 UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds);
@@ -531,6 +543,16 @@ UA_StatusCode
 UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr);
 
 UA_StatusCode
+loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer);
+
+UA_StatusCode
+updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
+                          const UA_DataSetReaderConfig *config);
+
+UA_StatusCode
+removePubSubConnection(UA_Server *server, const UA_NodeId cId);
+
+UA_StatusCode
 DataSetReader_setTargetVariables(UA_DataSetReader *dsr, const UA_TargetVariablesDataType *targets);
 
 UA_StatusCode
@@ -857,14 +879,6 @@ typeContainsString(const UA_DataType *type, size_t depth) {
 }
 
 #endif /* UA_ENABLE_PUBSUB */
-
-/* Free a partially-constructed component without re-asking the lifecycle
- * callback. Used by create() on abort paths; the existing remove/delete
- * defers free via deleteFlag for components with EventLoop channels. */
-void
-UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
-                                                void *component,
-                                                UA_PubSubComponentType type);
 
 _UA_END_DECLS
 

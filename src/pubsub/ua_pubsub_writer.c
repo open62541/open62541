@@ -335,8 +335,7 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
     res = addDataSetWriterRepresentation(psm->drv.server, dsw);
     if(res != UA_STATUSCODE_GOOD) {
         /* Do not leave a linked writer behind for a failed creation */
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, dsw, UA_PUBSUBCOMPONENT_DATASETWRITER);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsw->head);
         return res;
     }
 #else
@@ -350,19 +349,9 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
                 dsw->head.identifier);
     dsw->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    /* Notify the application that a new Writer was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        res = UA_PubSubComponent_notifyLifecycle(server, &dsw->head, false);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the writer). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, dsw, UA_PUBSUBCOMPONENT_DATASETWRITER);
-            return res;
-        }
-    }
+    res = UA_PubSubComponent_finishCreate(psm, &dsw->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     UA_LOG_INFO_PUBSUB(psm->logging, dsw,
                        "DataSetWriter created (State: %s)",
@@ -394,12 +383,9 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
     }
 
     /* Check with the application if we can remove */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &dsw->head, true);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
+    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &dsw->head, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Disable and signal to the application */
     UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_DISABLED);

@@ -401,6 +401,14 @@ checkSessionTimeout(UA_Server *server, UA_Session *session) {
 }
 
 UA_Session *
+currentSessionIfLive(UA_Server *server) {
+    UA_Session *session = currentSession(server);
+    if(session == &server->nullSession || session->state == UA_SESSIONSTATE_CLOSED)
+        return NULL;
+    return checkSessionTimeout(server, session);
+}
+
+UA_Session *
 getSessionByToken(UA_Server *server, const UA_NodeId *token) {
     return checkSessionTimeout(server, findSessionByToken(server, token));
 }

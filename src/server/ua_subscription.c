@@ -153,9 +153,7 @@ void
 UA_Notification_enqueueAndTrigger(UA_Server *server, UA_Notification *n) {
     UA_MonitoredItem *mon = n->mon;
     UA_Subscription *sub = mon->subscription;
-    UA_assert(sub); /* A MonitoredItem is always attached to a subscription. Can
-                     * be a local MonitoredItem that gets published immediately
-                     * with a callback. */
+    UA_assert(sub); /* Local MonitoredItems belong to the admin subscription. */
 
     /* If reporting or (sampled+triggered), enqueue into the Subscription first
      * and then into the MonitoredItem. UA_MonitoredItem_ensureQueueSpace
@@ -1388,7 +1386,6 @@ UA_MonitoredItem_register(UA_Server *server, UA_MonitoredItem *mon) {
     /* Register in Subscription and Server */
     UA_Subscription *sub = mon->subscription;
     mon->monitoredItemId = ++sub->lastMonitoredItemId;
-    mon->subscription = sub;
     ZIP_INSERT(UA_MonitoredItemIdTree, &sub->monitoredItemsById, mon);
     sub->monitoredItemsSize++;
     server->monitoredItemsSize++;

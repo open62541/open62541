@@ -92,17 +92,26 @@ UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponent
 UA_StatusCode
 UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
                                    UA_Boolean removing) {
+    if(!server->config.pubSubConfig.componentLifecycleCallback)
+        return UA_STATUSCODE_GOOD;
     UA_StatusCode res;
     UA_SESSION_CALLBACK(server, res = server->config.pubSubConfig.
         componentLifecycleCallback(server, head->identifier, head->componentType, removing));
     return res;
 }
 
+UA_StatusCode
+UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, false);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, head);
+    return res;
+}
+
 /* See declaration in ua_pubsub_internal.h for full documentation. */
 void
 UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
-                                                void *component,
-                                                UA_PubSubComponentType type) {
+                                                UA_PubSubComponentHead *head) {
     /* Suppress application lifecycle vetoes while rolling back partial
      * creation, then restore the callback after releasing the component. */
     UA_Server *server = psm->drv.server;
@@ -110,21 +119,21 @@ UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
                              const UA_PubSubComponentType, UA_Boolean) =
         server->config.pubSubConfig.componentLifecycleCallback;
     server->config.pubSubConfig.componentLifecycleCallback = NULL;
-    switch(type) {
+    switch(head->componentType) {
     case UA_PUBSUBCOMPONENT_CONNECTION:
-        UA_PubSubConnection_delete(psm, (UA_PubSubConnection*)component);
+        UA_PubSubConnection_delete(psm, (UA_PubSubConnection*)head);
         break;
     case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        UA_WriterGroup_remove(psm, (UA_WriterGroup*)component);
+        UA_WriterGroup_remove(psm, (UA_WriterGroup*)head);
         break;
     case UA_PUBSUBCOMPONENT_READERGROUP:
-        UA_ReaderGroup_remove(psm, (UA_ReaderGroup*)component);
+        UA_ReaderGroup_remove(psm, (UA_ReaderGroup*)head);
         break;
     case UA_PUBSUBCOMPONENT_DATASETWRITER:
-        UA_DataSetWriter_remove(psm, (UA_DataSetWriter*)component);
+        UA_DataSetWriter_remove(psm, (UA_DataSetWriter*)head);
         break;
     case UA_PUBSUBCOMPONENT_DATASETREADER:
-        UA_DataSetReader_remove(psm, (UA_DataSetReader*)component);
+        UA_DataSetReader_remove(psm, (UA_DataSetReader*)head);
         break;
     default:
         break;

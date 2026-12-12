@@ -643,9 +643,9 @@ UA_Server_init(UA_Server *server) {
                 {type->typeId.namespaceIndex, UA_STRING((char*)(uintptr_t)type->typeName)};
             UA_DataTypeAttributes dta = UA_DataTypeAttributes_default;
             dta.displayName.text = UA_STRING((char*)(uintptr_t)type->typeName);
-            res = UA_Server_addDataTypeNode(server, type->typeId, UA_NS0ID(STRUCTURE),
-                                            UA_NS0ID(HASSUBTYPE), dataTypeBrowseName,
-                                            dta, NULL, NULL);
+            res = addNode(server, UA_NODECLASS_DATATYPE, type->typeId, UA_NS0ID(STRUCTURE),
+                          UA_NS0ID(HASSUBTYPE), dataTypeBrowseName, UA_NODEID_NULL,
+                          &dta, &UA_TYPES[UA_TYPES_DATATYPEATTRIBUTES], NULL, NULL);
             if(res != UA_STATUSCODE_GOOD) {
                 UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                                "Could not add DataTypeNode for %s (%N)",

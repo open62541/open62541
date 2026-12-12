@@ -40,7 +40,7 @@ setAbsoluteFromPercentageDeadband(UA_Server *server,
     UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "EURange");
     UA_BrowsePathResult bpr =
         browseSimplifiedBrowsePath(server, mon->itemToMonitor.nodeId, 1, &qn);
-    if(bpr.statusCode != UA_STATUSCODE_GOOD || bpr.targetsSize < 1) {
+    if(bpr.statusCode != UA_STATUSCODE_GOOD) {
         UA_BrowsePathResult_clear(&bpr);
         return UA_STATUSCODE_BADMONITOREDITEMFILTERUNSUPPORTED;
     }

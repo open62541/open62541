@@ -139,8 +139,7 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, newGroup,
                             "Could not validate the connection parameters");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &newGroup->head);
         return retval;
     }
 
@@ -152,8 +151,7 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
         if(retval != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, newGroup,
                                 "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
+            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &newGroup->head);
             return retval;
         }
     }
@@ -163,27 +161,16 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     retval |= addReaderGroupRepresentation(psm->drv.server, newGroup);
     if(retval != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &newGroup->head);
         return retval;
     }
 #else
     UA_PubSubManager_generateUniqueNodeId(psm, &newGroup->head.identifier);
 #endif
 
-    /* Notify the application that a new ReaderGroup was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        retval = UA_PubSubComponent_notifyLifecycle(server, &newGroup->head, false);
-        if(retval != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the group). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
-            return retval;
-        }
-    }
+    retval = UA_PubSubComponent_finishCreate(psm, &newGroup->head);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     UA_LOG_INFO_PUBSUB(psm->logging, newGroup, "ReaderGroup created (State: %s)",
                    UA_PubSubState_name(newGroup->head.state));
@@ -221,12 +208,9 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     }
 
     /* Check with the application if we can remove */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &rg->head, true);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
+    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &rg->head, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Disable (and disconnect) and set the deleteFlag. This prevents a
      * reconnect and triggers the deletion when the last open socket is

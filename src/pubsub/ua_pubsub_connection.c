@@ -118,8 +118,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
                      "Could not create the PubSubConnection. "
                      "The connection parameters did not validate.");
         /* The lifecycle callback has not run yet; free without invoking it. */
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, c, UA_PUBSUBCOMPONENT_CONNECTION);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &c->head);
         return ret;
     }
 
@@ -128,19 +127,9 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     mp_snprintf(tmpLogIdStr, 128, "PubSubConnection %N\t| ", c->head.identifier);
     c->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    /* Notify the application that a new Connection was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &c->head, false);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the node). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, c, UA_PUBSUBCOMPONENT_CONNECTION);
-            return res;
-        }
-    }
+    ret = UA_PubSubComponent_finishCreate(psm, &c->head);
+    if(ret != UA_STATUSCODE_GOOD)
+        return ret;
 
     UA_LOG_INFO_PUBSUB(psm->logging, c, "Connection created (State: %s)",
                        UA_PubSubState_name(c->head.state));
@@ -176,9 +165,8 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
 
     /* Check with the application if we can remove. A deferred deletion calls
      * this again when the channels are closed. Ask only on the first pass. */
-    UA_Server *server = psm->drv.server;
-    if(!c->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &c->head, true);
+    if(!c->deleteFlag) {
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &c->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -893,20 +881,25 @@ UA_Server_addPubSubConnection(UA_Server *server,
 }
 
 UA_StatusCode
+removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
+    if(!c)
+        return UA_STATUSCODE_BADNOTFOUND;
+    UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED);
+    UA_PubSubConnection_delete(psm, c);
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
 UA_Server_removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
     if(!server)
         return UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
-    if(!c) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-    UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED);
-    UA_PubSubConnection_delete(psm, c);
+    UA_StatusCode res = removePubSubConnection(server, cId);
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_StatusCode

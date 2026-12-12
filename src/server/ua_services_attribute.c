@@ -179,13 +179,12 @@ static UA_StatusCode
 readRolePermissions(UA_Server *server,
                     const UA_Node *node, UA_DataValue *v) {
     UA_Session *session = currentSession(server);
-    /* Check if the user has ReadRolePermissions permission on this node */
-    UA_PermissionType effectivePerms = computeEffectivePermissions(server, node, session);
-    if(!(effectivePerms & UA_PERMISSIONTYPE_READROLEPERMISSIONS))
+    if(session != &server->adminSession &&
+       !(computeEffectivePermissions(server, node, session) & UA_PERMISSIONTYPE_READROLEPERMISSIONS))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
-    /* Check if node has a valid permission index */
-    if(node->head.permissionIndex == UA_PERMISSION_INDEX_INVALID) {
+    if(node->head.permissionIndex == UA_PERMISSION_INDEX_INVALID ||
+       node->head.permissionIndex >= server->rolePermissionsSize) {
         UA_Variant_setArray(&v->value, NULL, 0,
                            &UA_TYPES[UA_TYPES_ROLEPERMISSIONTYPE]);
         return UA_STATUSCODE_GOOD;
@@ -229,9 +228,7 @@ readUserRolePermissions(UA_Server *server,
     size_t entriesSize = 0;
     UA_RolePermissionType *entries = NULL;
 
-    UA_StatusCode retval = UA_Server_getUserRolePermissions(
-        server, &session->sessionId, &node->head.nodeId,
-        &entriesSize, &entries);
+    UA_StatusCode retval = getUserRolePermissions(server, session, node, &entriesSize, &entries);
 
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
@@ -1259,37 +1256,10 @@ writeAttribute(UA_Server *server, const UA_NodeId *nodeId, UA_AttributeId attrib
 static UA_StatusCode
 findObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
                    UA_NodeId *propertyId) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    /* Create a BrowsePath to get the target NodeId */
-    UA_RelativePathElement rpe;
-    UA_RelativePathElement_init(&rpe);
-    rpe.referenceTypeId = UA_NS0ID(HASPROPERTY);
-    rpe.isInverse = false;
-    rpe.includeSubtypes = false;
-    rpe.targetName = propertyName;
-
-    UA_BrowsePath bp;
-    UA_BrowsePath_init(&bp);
-    bp.startingNode = objectId;
-    bp.relativePath.elementsSize = 1;
-    bp.relativePath.elements = &rpe;
-
-    UA_StatusCode retval;
-    if(!getServiceSession(server, &retval))
-        return retval;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    retval = bpr.statusCode;
-    if(retval == UA_STATUSCODE_GOOD) {
-        if(bpr.targetsSize == 0) {
-            retval = UA_STATUSCODE_BADNOMATCH;
-        } else {
-            *propertyId = bpr.targets[0].targetId.nodeId;
-            UA_NodeId_init(&bpr.targets[0].targetId.nodeId);
-        }
-    }
-    UA_BrowsePathResult_clear(&bpr);
-    return retval;
+    UA_StatusCode res;
+    if(!getServiceSession(server, &res))
+        return res;
+    return browseSingleTarget(server, objectId, UA_NS0ID(HASPROPERTY), propertyName, propertyId);
 }
 
 UA_StatusCode

@@ -229,8 +229,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     res = addWriterGroupRepresentation(psm->drv.server, wg);
     if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
         return res;
     }
 #else
@@ -248,8 +247,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg,
                             "Could not validate the connection parameters");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
         return res;
     }
 
@@ -259,26 +257,15 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
         res = writerGroupAttachSKSKeystorage(psm, wg);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
             return res;
         }
     }
 #endif
 
-    /* Notify the application that a new WriterGroup was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        res = UA_PubSubComponent_notifyLifecycle(server, &wg->head, false);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the group). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
-            return res;
-        }
-    }
+    res = UA_PubSubComponent_finishCreate(psm, &wg->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     UA_LOG_INFO_PUBSUB(psm->logging, wg, "WriterGroup created (State: %s)",
                        UA_PubSubState_name(wg->head.state));
@@ -308,9 +295,8 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
 
     /* Ask only once for the group. Remaining writers still need to be removed
      * when a channel-close callback or an explicit retry resumes deletion. */
-    UA_Server *server = psm->drv.server;
-    if(!wg->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &wg->head, true);
+    if(!wg->deleteFlag) {
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &wg->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }

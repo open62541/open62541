@@ -153,7 +153,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
 
     /* Check whether the channel is encrypted according to specification */
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = currentSessionIfLive(server);
     if(!session || !session->channel)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     if(session->channel->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
@@ -232,7 +232,7 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
 
     /* Check whether the channel is encrypted according to specification */
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = currentSessionIfLive(server);
     if(!session || !session->channel)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     if(session->channel->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
@@ -397,12 +397,10 @@ getSecurityGroupAction(UA_Server *server, const UA_NodeId *sessionId,
 /* Local administrative calls have no SecureChannel. Remote calls require
  * signing, as specified for the SecurityGroup key-management methods. */
 static UA_StatusCode
-checkSecurityGroupMethodChannel(UA_Server *server, const UA_NodeId *sessionId) {
-    if(!sessionId)
-        return UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(UA_NodeId_equal(sessionId, &server->adminSession.sessionId))
+checkSecurityGroupMethodChannel(UA_Server *server) {
+    UA_Session *session = currentSessionIfLive(server);
+    if(session == &server->adminSession)
         return UA_STATUSCODE_GOOD;
-    UA_Session *session = getSessionById(server, sessionId);
     if(!session || !session->channel)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     UA_MessageSecurityMode mode = session->channel->securityMode;
@@ -423,7 +421,7 @@ invalidateKeysAction(UA_Server *server, const UA_NodeId *sessionId,
     (void)objectContext; (void)input; (void)output;
     if(inputSize != 0 || outputSize != 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_StatusCode res = checkSecurityGroupMethodChannel(server, sessionId);
+    UA_StatusCode res = checkSecurityGroupMethodChannel(server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_SecurityGroup *sg = UA_SecurityGroup_find(getPSM(server), *objectId);
@@ -443,7 +441,7 @@ forceKeyRotationAction(UA_Server *server, const UA_NodeId *sessionId,
     (void)objectContext; (void)input; (void)output;
     if(inputSize != 0 || outputSize != 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_StatusCode res = checkSecurityGroupMethodChannel(server, sessionId);
+    UA_StatusCode res = checkSecurityGroupMethodChannel(server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_SecurityGroup *sg = UA_SecurityGroup_find(getPSM(server), *objectId);

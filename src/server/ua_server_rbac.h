@@ -31,7 +31,29 @@ UA_Session_setRoles(UA_Server *server, UA_Session *session,
  * encrypted SecureChannel and the SecurityAdmin Role.
  * Must be called with the server lock held. */
 UA_StatusCode
-checkRBACMethodAccess(UA_Server *server, const UA_NodeId *sessionId);
+checkRBACMethodAccess(UA_Server *server);
+
+UA_StatusCode
+addRoleToServer(UA_Server *server, const UA_Role *role, UA_NodeId *outRoleNodeId);
+
+UA_StatusCode
+removeRole(UA_Server *server, const UA_QualifiedName roleName);
+
+UA_StatusCode
+getRoleById(UA_Server *server, UA_NodeId roleId, UA_Role *outRole);
+
+UA_StatusCode
+updateRole(UA_Server *server, const UA_Role *role);
+
+UA_StatusCode
+addRolePermissions(UA_Server *server, const UA_NodeId nodeId,
+                   const UA_NodeId roleId, UA_PermissionType permissions,
+                   UA_Boolean overwriteExisting, UA_Boolean recursive);
+
+UA_StatusCode
+getUserRolePermissions(UA_Server *server, const UA_Session *session, const UA_Node *node,
+                       size_t *entriesSize,
+                       UA_RolePermissionType **entries);
 
 /* Evaluate identity mapping rules for all roles against the given user token.
  * trustedApplication satisfies the TrustedApplication identity criteria
@@ -46,8 +68,7 @@ UA_Server_evaluateSessionRoles(UA_Server *server,
 /* Decrement the refCount of a role permission entry at the given index.
  * Used during node deletion to keep refcounts consistent. */
 void
-UA_Server_decrementRolePermissionsRefCount(UA_Server *server,
-                                           UA_PermissionIndex index);
+decrementRolePermissionsRefCount(UA_Server *server, UA_PermissionIndex index);
 
 /* Low-level permission index functions (internal, used by tests) */
 UA_StatusCode

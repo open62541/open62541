@@ -39,8 +39,6 @@ readSAOfromEventInstance(UA_FilterEvalContext *ctx,
     rvi.nodeId = *ei;
     if(sao->browsePathSize > 0) {
         bpr = browseSimplifiedBrowsePath(ctx->server, *ei, sao->browsePathSize, sao->browsePath);
-        if(bpr.targetsSize == 0 && bpr.statusCode == UA_STATUSCODE_GOOD)
-            bpr.statusCode = UA_STATUSCODE_BADNOTFOUND;
         if(bpr.statusCode != UA_STATUSCODE_GOOD) {
             UA_StatusCode res = bpr.statusCode;
             UA_BrowsePathResult_clear(&bpr);
@@ -107,16 +105,13 @@ cacheEventId(UA_FilterEvalContext *ctx) {
         return UA_STATUSCODE_GOOD;
 
     /* Resolve from the Key-Value Map - This does not make a deep copy */
-    const UA_EventDescription *ed = &ctx->ed;
-    if(ed && ed->eventFields) {
-        const UA_Variant *found =
-            UA_KeyValueMap_get(ed->eventFields, UA_QUALIFIEDNAME(0, "/EventId"));
-        if(found) {
-            if(!UA_Variant_hasScalarType(found, &UA_TYPES[UA_TYPES_BYTESTRING]))
-                return UA_STATUSCODE_BADTYPEMISMATCH;
-            ctx->eventId = *(UA_ByteString*)found->data; /* shallow copy */
-            return UA_STATUSCODE_GOOD;
-        }
+    const UA_Variant *found =
+        UA_KeyValueMap_get(ctx->ed.eventFields, UA_QUALIFIEDNAME(0, "/EventId"));
+    if(found) {
+        if(!UA_Variant_hasScalarType(found, &UA_TYPES[UA_TYPES_BYTESTRING]))
+            return UA_STATUSCODE_BADTYPEMISMATCH;
+        ctx->eventId = *(UA_ByteString*)found->data; /* shallow copy */
+        return UA_STATUSCODE_GOOD;
     }
 
     /* Resolve from the EventInstance. But only if a useful identifier
@@ -1291,7 +1286,7 @@ UA_SimpleAttributeOperandValidation(UA_Server *server,
                     browseSimplifiedBrowsePath(server, childTypeNodes[j].nodeId,
                                                sao->browsePathSize, sao->browsePath);
 
-                if(bpr.statusCode == UA_STATUSCODE_GOOD && bpr.targetsSize > 0)
+                if(bpr.statusCode == UA_STATUSCODE_GOOD)
                     subTypeContainField = true;
                 UA_BrowsePathResult_clear(&bpr);
             }

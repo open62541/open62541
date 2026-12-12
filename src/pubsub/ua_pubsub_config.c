@@ -266,11 +266,11 @@ createPubSubConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType 
     }
 
     res = UA_PubSubConnection_create(psm, &config, connectionIdent);
+    UA_PublisherId_clear(&config.publisherId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
                      "[UA_PubSubManager_createPubSubConnection] "
                      "Connection creation failed");
-        UA_PublisherId_clear(&config.publisherId);
         return res;
     }
 
@@ -282,24 +282,12 @@ createPubSubConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType 
         res = createWriterGroup(psm, &connParams->writerGroups[i],
                                 *connectionIdent, pdsCount, pdsIdent,
                                 &writerGroupIdent);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_PubSubConnection *created =
-                UA_PubSubConnection_find(psm, *connectionIdent);
-            if(created)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(
-                    psm, created, UA_PUBSUBCOMPONENT_CONNECTION);
-            UA_PublisherId_clear(&config.publisherId);
-            return res;
-        }
+        if(res != UA_STATUSCODE_GOOD)
+            goto rollback;
         UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupIdent);
         if(!wg) {
-            UA_PubSubConnection *created =
-                UA_PubSubConnection_find(psm, *connectionIdent);
-            if(created)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(
-                    psm, created, UA_PUBSUBCOMPONENT_CONNECTION);
-            UA_PublisherId_clear(&config.publisherId);
-            return UA_STATUSCODE_BADINTERNALERROR;
+            res = UA_STATUSCODE_BADINTERNALERROR;
+            goto rollback;
         }
         wg->config.enabled = connParams->writerGroups[i].enabled;
     }
@@ -310,30 +298,25 @@ createPubSubConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType 
         UA_NodeId readerGroupIdent;
         res = createReaderGroup(psm, &connParams->readerGroups[j],
                                 *connectionIdent, &readerGroupIdent);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_PubSubConnection *created =
-                UA_PubSubConnection_find(psm, *connectionIdent);
-            if(created)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(
-                    psm, created, UA_PUBSUBCOMPONENT_CONNECTION);
-            UA_PublisherId_clear(&config.publisherId);
-            return res;
-        }
+        if(res != UA_STATUSCODE_GOOD)
+            goto rollback;
         UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupIdent);
         if(!rg) {
-            UA_PubSubConnection *created =
-                UA_PubSubConnection_find(psm, *connectionIdent);
-            if(created)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(
-                    psm, created, UA_PUBSUBCOMPONENT_CONNECTION);
-            UA_PublisherId_clear(&config.publisherId);
-            return UA_STATUSCODE_BADINTERNALERROR;
+            res = UA_STATUSCODE_BADINTERNALERROR;
+            goto rollback;
         }
         rg->config.enabled = connParams->readerGroups[j].enabled;
     }
 
-    UA_PublisherId_clear(&config.publisherId);
     return UA_STATUSCODE_GOOD;
+
+rollback:
+    {
+        UA_PubSubConnection *created = UA_PubSubConnection_find(psm, *connectionIdent);
+        if(created)
+            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &created->head);
+    }
+    return res;
 }
 
 /* Function called by UA_PubSubManager_createWriterGroup to configure the messageSettings
@@ -445,8 +428,7 @@ rollback:
     {
         UA_WriterGroup *wg = UA_WriterGroup_find(psm, *writerGroupIdent);
         if(wg)
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
     }
     return res;
 }
@@ -562,8 +544,7 @@ rollback:
     {
         UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, *readerGroupIdent);
         if(rg)
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, rg, UA_PUBSUBCOMPONENT_READERGROUP);
+            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &rg->head);
     }
     return res;
 }
@@ -846,21 +827,17 @@ createDataSetFields(UA_PubSubManager *psm, const UA_NodeId *pdsIdent,
 }
 
 UA_StatusCode
-UA_Server_loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer) {
+loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     size_t offset = 0;
     UA_ExtensionObject decodedFile;
     UA_ExtensionObject_init(&decodedFile);
 
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    lockServer(server);
 
     UA_PubSubManager *psm = getPSM(server);
-    if(!psm) {
-        unlockServer(server);
+    if(!psm)
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
 
     /* Decode the binary file wrapper, then extract its PubSub configuration. */
     UA_StatusCode res =
@@ -890,8 +867,17 @@ UA_Server_loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString 
     }
 
  cleanup:
-    unlockServer(server);
     UA_ExtensionObject_clear(&decodedFile);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = loadPubSubConfigFromByteString(server, buffer);
+    unlockServer(server);
     return res;
 }
 

@@ -468,8 +468,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     UA_StatusCode retVal =
         UA_DataSetReaderConfig_copy(dataSetReaderConfig, &dsr->config);
     if(retVal != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
         return retVal;
     }
 
@@ -478,8 +477,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, rg,
                             "Adding the DataSetReader to the information model failed");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
         return retVal;
     }
 #else
@@ -497,32 +495,20 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
      * StandaloneSubscribedDataSet. */
     retVal = connectDSR2Standalone(psm, dsr);
     if(retVal != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
         return retVal;
     }
 
     /* Validate the config */
     retVal = validateDSRConfig(psm, dsr);
     if(retVal != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
         return retVal;
     }
 
-    /* Notify the application that a new Reader was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &dsr->head, false);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the reader). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, dsr, UA_PUBSUBCOMPONENT_DATASETREADER);
-            return res;
-        }
-    }
+    retVal = UA_PubSubComponent_finishCreate(psm, &dsr->head);
+    if(retVal != UA_STATUSCODE_GOOD)
+        return retVal;
 
     UA_LOG_INFO_PUBSUB(psm->logging, dsr, "DataSetReader created (State: %s)",
                        UA_PubSubState_name(dsr->head.state));
@@ -554,12 +540,9 @@ UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     }
 
     /* Check with the application if we can remove */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &dsr->head, true);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
+    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &dsr->head, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Disable and signal to the application */
     UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_DISABLED,
@@ -1247,28 +1230,20 @@ UA_Server_setDataSetReaderTargetVariables(UA_Server *server, const UA_NodeId dsr
 }
 
 UA_StatusCode
-UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
-                                    const UA_DataSetReaderConfig *config) {
-    if(!server || !config)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
+updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
+                          const UA_DataSetReaderConfig *config) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_StatusCode access = checkTargetVariables(server, &config->subscribedDataSet.target);
-    if(access != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(access != UA_STATUSCODE_GOOD)
         return access;
-    }
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    if(!dsr) {
-        unlockServer(server);
+    if(!dsr)
         return UA_STATUSCODE_BADNOTFOUND;
-    }
 
     if(UA_PubSubState_isEnabled(dsr->head.state)) {
         UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
                             "The DataSetReader must be disabled to update the config");
-        unlockServer(server);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -1304,7 +1279,6 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
     UA_DataSetReaderConfig_clear(&oldConfig);
     clearLastUsableValues(dsr);
     clearSequences(dsr);
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 
     /* Fall back to the old config */
@@ -1320,8 +1294,18 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
             retVal = reconnect;
         }
     }
-    unlockServer(server);
     return retVal;
+}
+
+UA_StatusCode
+UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
+                                    const UA_DataSetReaderConfig *config) {
+    if(!server || !config)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = updateDataSetReaderConfig(server, dsrId, config);
+    unlockServer(server);
+    return res;
 }
 
 /**********************/

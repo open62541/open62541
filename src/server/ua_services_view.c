@@ -1615,6 +1615,21 @@ translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *path) {
     return translateBrowsePath(server, NULL, 0, path);
 }
 
+UA_StatusCode
+browseSingleTarget(UA_Server *server, UA_NodeId origin, UA_NodeId referenceType,
+                   UA_QualifiedName targetName, UA_NodeId *target) {
+    UA_RelativePathElement element = {referenceType, false, false, targetName};
+    UA_BrowsePath path = {origin, {1, &element}};
+    UA_BrowsePathResult result = translateBrowsePathToNodeIds(server, &path);
+    UA_StatusCode res = result.statusCode;
+    if(res == UA_STATUSCODE_GOOD) {
+        *target = result.targets[0].targetId.nodeId;
+        UA_NodeId_init(&result.targets[0].targetId.nodeId);
+    }
+    UA_BrowsePathResult_clear(&result);
+    return res;
+}
+
 UA_BrowsePathResult
 translateBrowsePathToNodeIdsWithNode(UA_Server *server, const UA_Node *node,
                                      const UA_BrowsePath *path) {
