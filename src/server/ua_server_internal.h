@@ -1081,6 +1081,9 @@ compatibleValue(UA_Server *server, UA_Session *session, const UA_NodeId *targetD
 
 /* Is the DataType compatible */
 UA_Boolean
+isDataTypeAttributeValid(UA_Server *server, const UA_NodeId *dataType);
+
+UA_Boolean
 compatibleDataTypes(UA_Server *server, const UA_NodeId *dataType,
                     const UA_NodeId *constraintDataType);
 
