@@ -1311,7 +1311,7 @@ addDataSetFolderAction(UA_Server *server,
     retVal = UA_Variant_setScalarCopy(output, &generatedId,
                                       &UA_TYPES[UA_TYPES_NODEID]);
     if(retVal != UA_STATUSCODE_GOOD) {
-        deleteNodeWithCurrentSession(server, generatedId, true);
+        deleteNodeWithCurrentSession(server, generatedId, true, NULL);
         return retVal;
     }
 
@@ -1385,7 +1385,7 @@ removeDataSetFolderAction(UA_Server *server,
     res = disablePubSubFolderChildren(server, nodeToRemove);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return deleteNodeWithCurrentSession(server, nodeToRemove, true);
+    return deleteNodeWithCurrentSession(server, nodeToRemove, true, NULL);
 }
 
 UA_StatusCode
