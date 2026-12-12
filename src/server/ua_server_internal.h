@@ -890,12 +890,6 @@ setVariableNode_callbackValueSourceEx(UA_Server *server, const UA_NodeId nodeId,
                                       UA_Boolean lock);
 
 static UA_INLINE UA_StatusCode
-setVariableNode_callbackValueSource(UA_Server *server, const UA_NodeId nodeId,
-                                    UA_CallbackValueSource evs) {
-    return setVariableNode_callbackValueSourceEx(server, nodeId, evs, NULL, false);
-}
-
-static UA_INLINE UA_StatusCode
 setServerCallbackValueSource(UA_Server *server, UA_NodeId id, UA_CallbackValueSource source) {
     return setVariableNode_callbackValueSourceEx(server, id, source, NULL, true);
 }
@@ -908,12 +902,6 @@ setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
 UA_StatusCode
 setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
                          UA_MethodCallback methodCallback, UA_Boolean lock);
-
-static UA_INLINE UA_StatusCode
-setMethodNode_callback(UA_Server *server, const UA_NodeId methodNodeId,
-                       UA_MethodCallback methodCallback) {
-    return setMethodNode_callbackEx(server, methodNodeId, methodCallback, false);
-}
 
 /* OutputArguments metadata is resolved dynamically and may have changed. */
 static UA_INLINE UA_StatusCode
@@ -1493,6 +1481,9 @@ UA_NODESTORE_GETFROMREF(UA_Server *server, UA_NodePointer target) {
 #define UA_NODESTORE_GETCOPY(server, nodeid, outnode)                      \
     server->config.nodestore->getNodeCopy(server->config.nodestore, nodeid, outnode)
 
+UA_StatusCode
+getDriverOwnerIndex(UA_Server *server, const UA_Driver *driver, UA_Byte *index);
+
 static UA_INLINE const void *
 nodeOwnerPointer(UA_Server *server, UA_Byte index) {
     return server->nodeOwners[index].owner;
@@ -1516,9 +1507,6 @@ releaseNodeOwner(UA_Server *server, UA_Byte index) {
 
 #define UA_NODESTORE_REPLACE(server, node)                              \
     server->config.nodestore->replaceNode(server->config.nodestore, node)
-
-UA_StatusCode
-UA_NODESTORE_REMOVE(UA_Server *server, const UA_NodeId *nodeId);
 
 #define UA_NODESTORE_GETREFERENCETYPEID(server, index)                  \
     server->config.nodestore->getReferenceTypeId(server->config.nodestore, index)

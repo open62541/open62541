@@ -588,7 +588,12 @@ UA_PublishedDataSet_create(UA_PubSubManager *psm,
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     /* Create representation and unique id */
-    addPublishedDataItemsRepresentation(psm->drv.server, newPDS);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, result.addResult,
+        addPublishedDataItemsRepresentation(psm->drv.server, newPDS));
+    if(result.addResult != UA_STATUSCODE_GOOD) {
+        UA_PublishedDataSet_remove(psm, newPDS);
+        return result;
+    }
 #else
     /* Generate unique nodeId */
     UA_PubSubManager_generateUniqueNodeId(psm, &newPDS->head.identifier);
@@ -668,6 +673,13 @@ UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds) {
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
     }
 
+    UA_StatusCode res;
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    res = checkPubSubNodeRemoval(psm, pds->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+#endif
+
     /* The connected DataSetWriters are removed with the PDS. A writer can only
      * be removed while its WriterGroup is disabled. Check this for all writers
      * before anything is changed. */
@@ -675,17 +687,22 @@ UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds) {
     TAILQ_FOREACH(conn, &psm->connections, listEntry) {
         UA_WriterGroup *wg;
         LIST_FOREACH(wg, &conn->writerGroups, listEntry) {
-            if(!UA_PubSubState_isEnabled(wg->head.state))
-                continue;
             UA_DataSetWriter *dsw;
             LIST_FOREACH(dsw, &wg->writers, listEntry) {
                 if(dsw->connectedDataSet != pds)
                     continue;
-                UA_LOG_WARNING_PUBSUB(psm->logging, pds,
-                                      "Cannot remove the PublishedDataSet while "
-                                      "the WriterGroup of a connected "
-                                      "DataSetWriter is enabled");
-                return UA_STATUSCODE_BADINVALIDSTATE;
+                if(UA_PubSubState_isEnabled(wg->head.state)) {
+                    UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                                          "Cannot remove the PublishedDataSet while "
+                                          "the WriterGroup of a connected "
+                                          "DataSetWriter is enabled");
+                    return UA_STATUSCODE_BADINVALIDSTATE;
+                }
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+                res = checkPubSubNodeRemoval(psm, dsw->head.identifier);
+                if(res != UA_STATUSCODE_GOOD)
+                    return res;
+#endif
             }
         }
     }
@@ -699,7 +716,7 @@ UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds) {
             LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, tmpWriter) {
                 if(dsw->connectedDataSet != pds)
                     continue;
-                UA_StatusCode res = UA_DataSetWriter_remove(psm, dsw);
+                res = UA_DataSetWriter_remove(psm, dsw);
                 if(res != UA_STATUSCODE_GOOD) {
                     UA_LOG_WARNING_PUBSUB(psm->logging, pds,
                                           "Cannot remove the PublishedDataSet. "
@@ -712,7 +729,9 @@ UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds) {
     }
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    deleteNode(psm->drv.server, pds->head.identifier, true);
+    res = deletePubSubNode(psm, pds->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 #endif
 
     UA_LOG_INFO_PUBSUB(psm->logging, pds, "PublishedDataSet deleted");
@@ -831,7 +850,12 @@ addSubscribedDataSet(UA_PubSubManager *psm,
     psm->subscribedDataSetsSize++;
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    addSubscribedDataSetRepresentation(psm->drv.server, newSubscribedDataSet);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, res,
+        addSubscribedDataSetRepresentation(psm->drv.server, newSubscribedDataSet));
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_SubscribedDataSet_remove(psm, newSubscribedDataSet);
+        return res;
+    }
 #else
     UA_PubSubManager_generateUniqueNodeId(psm, &newSubscribedDataSet->head.identifier);
 #endif
@@ -842,25 +866,23 @@ addSubscribedDataSet(UA_PubSubManager *psm,
     return UA_STATUSCODE_GOOD;
 }
 
-void
+UA_StatusCode
 UA_SubscribedDataSet_remove(UA_PubSubManager *psm, UA_SubscribedDataSet *sds) {
-    /* Search for referenced readers */
-    UA_PubSubConnection *conn;
-    TAILQ_FOREACH(conn, &psm->connections, listEntry) {
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &conn->readerGroups, listEntry) {
-            UA_DataSetReader *dsr, *tmpReader;
-            LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, tmpReader) {
-                /* TODO: What if the reader is still operational?
-                 * This should be checked before calling _remove. */
-                if(dsr == sds->connectedReader)
-                    UA_DataSetReader_remove(psm, dsr);
-            }
-        }
+    if(sds->connectedReader) {
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+        UA_StatusCode check = checkPubSubNodeRemoval(psm, sds->head.identifier);
+        if(check != UA_STATUSCODE_GOOD)
+            return check;
+#endif
+        UA_StatusCode res = UA_DataSetReader_remove(psm, sds->connectedReader);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    deleteNode(psm->drv.server, sds->head.identifier, true);
+    UA_StatusCode res = deletePubSubNode(psm, sds->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 #endif
 
     /* Unlink from the server */
@@ -871,6 +893,7 @@ UA_SubscribedDataSet_remove(UA_PubSubManager *psm, UA_SubscribedDataSet *sds) {
     UA_SubscribedDataSetConfig_clear(&sds->config);
     UA_PubSubComponentHead_clear(&sds->head);
     UA_free(sds);
+    return UA_STATUSCODE_GOOD;
 }
 
 /**************/
@@ -1004,10 +1027,8 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId) {
     UA_PubSubManager *psm = getPSM(server);
     UA_SubscribedDataSet *sds = UA_SubscribedDataSet_find(psm, sdsId);
     UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
-    if(sds) {
-        UA_SubscribedDataSet_remove(psm, sds);
-        res = UA_STATUSCODE_GOOD;
-    }
+    if(sds)
+        res = UA_SubscribedDataSet_remove(psm, sds);
     unlockServer(server);
     return res;
 }

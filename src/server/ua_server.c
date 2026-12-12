@@ -194,6 +194,16 @@ findOwnerSlot(UA_Server *server, const void *driver) {
 }
 
 UA_StatusCode
+getDriverOwnerIndex(UA_Server *server, const UA_Driver *driver, UA_Byte *index) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    size_t i = findOwnerSlot(server, driver);
+    if(i == UA_MAX_NODE_OWNERS || !server->nodeOwners[i].registered)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    *index = (UA_Byte)i;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
 UA_Server_pushNodeOwner(UA_Server *server, const void *owner) {
     lockServer(server);
     if(server->ownerStackDepth >= UA_NODEOWNERSTACK_MAX) {
@@ -743,7 +753,10 @@ UA_Server_init(UA_Server *server) {
         res = addBuiltInDriver(server, &server->pubSubDriver);
         UA_CHECK_STATUS(res, goto cleanup);
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-        initPubSubNS0(server);
+        UA_Byte index;
+        res = getDriverOwnerIndex(server, server->pubSubDriver, &index);
+        UA_CHECK_STATUS(res, goto cleanup);
+        UA_WITH_NODEOWNER(server, index, initPubSubNS0(server));
 #endif
     }
 #endif

@@ -103,6 +103,8 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
+    if(c->deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
     UA_StatusCode retval =
         UA_PubSubSecurityPolicy_validate(rgc->securityPolicy, rgc->securityMode);
@@ -159,7 +161,8 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
 
     /* Create information model representation */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    retval |= addReaderGroupRepresentation(psm->drv.server, newGroup);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, retval,
+        addReaderGroupRepresentation(psm->drv.server, newGroup));
     if(retval != UA_STATUSCODE_GOOD) {
         UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &newGroup->head);
         return retval;
@@ -191,6 +194,22 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     return UA_STATUSCODE_GOOD;
 }
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+checkReaderGroupRemoval(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
+    UA_StatusCode res = checkPubSubNodeRemoval(psm, rg->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_DataSetReader *dsr;
+    LIST_FOREACH(dsr, &rg->readers, listEntry) {
+        res = checkPubSubNodeRemoval(psm, dsr->head.identifier);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+#endif
+
 UA_StatusCode
 UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
@@ -198,17 +217,17 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     UA_PubSubConnection *connection = rg->linkedConnection;
     UA_assert(connection);
 
-    /* A channel-close callback re-enters removal to complete the deferred
-     * free. Do not notify the lifecycle callback or tear down children and
-     * key storage a second time on that completion pass. */
-    if(rg->deleteFlag) {
-        if(rg->recvChannelsSize != 0)
-            return UA_STATUSCODE_GOOD;
+    UA_StatusCode res;
+    if(rg->deleteFlag)
         goto finalize;
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(!connection->deleteFlag) {
+        res = checkReaderGroupRemoval(psm, rg);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
-
-    /* Check with the application if we can remove */
-    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &rg->head, true);
+#endif
+    res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &rg->head, true);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -220,8 +239,19 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 
     UA_DataSetReader *dsr, *tmp_dsr;
     LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, tmp_dsr) {
-        UA_DataSetReader_remove(psm, dsr);
+        res = UA_DataSetReader_remove(psm, dsr);
+        if(res != UA_STATUSCODE_GOOD) {
+            rg->deleteFlag = false;
+            return res;
+        }
     }
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    res = deletePubSubNode(psm, rg->head.identifier);
+    if(res != UA_STATUSCODE_GOOD) {
+        rg->deleteFlag = false;
+        return res;
+    }
+#endif
 
     if(rg->config.securityPolicy && rg->securityPolicyContext) {
         UA_PubSubSecurityPolicy *sp = rg->config.securityPolicy;
@@ -236,17 +266,12 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     }
 #endif
 
+ finalize:
     if(rg->recvChannelsSize == 0) {
-finalize:
         /* Unlink from the connection */
         LIST_REMOVE(rg, listEntry);
         connection->readerGroupsSize--;
         rg->linkedConnection = NULL;
-
-        /* Actually remove the ReaderGroup */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-        deleteNode(psm->drv.server, rg->head.identifier, true);
-#endif
 
         UA_LOG_INFO_PUBSUB(psm->logging, rg, "ReaderGroup deleted");
 
@@ -1260,7 +1285,7 @@ UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId groupIdentifier) 
     UA_PubSubManager *psm = getPSM(server);
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupIdentifier);
     if(rg)
-        UA_ReaderGroup_remove(psm, rg);
+        res = UA_ReaderGroup_remove(psm, rg);
     else
         res = UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);

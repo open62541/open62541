@@ -240,7 +240,7 @@ disconnectDSR2Standalone(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
         return;
 
     UA_SubscribedDataSet *sds = UA_SubscribedDataSet_findByName(psm, sdsName);
-    if(!sds)
+    if(!sds || sds->connectedReader != dsr)
         return;
 
     /* Remove the backpointer from the sds */
@@ -434,6 +434,9 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     if(!rg)
         return UA_STATUSCODE_BADNOTFOUND;
 
+    if(rg->deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+
     if(UA_PubSubState_isEnabled(rg->head.state)) {
         UA_LOG_WARNING_PUBSUB(psm->logging, rg,
                               "Cannot add a DataSetReader while the "
@@ -473,7 +476,8 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     }
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    retVal = addDataSetReaderRepresentation(psm->drv.server, dsr);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, retVal,
+        addDataSetReaderRepresentation(psm->drv.server, dsr));
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, rg,
                             "Adding the DataSetReader to the information model failed");
@@ -539,6 +543,14 @@ UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(!rg->deleteFlag) {
+        UA_StatusCode res = checkPubSubNodeRemoval(psm, dsr->head.identifier);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+#endif
+
     /* Check with the application if we can remove */
     UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &dsr->head, true);
     if(res != UA_STATUSCODE_GOOD)
@@ -548,18 +560,13 @@ UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_DISABLED,
                                     UA_STATUSCODE_BADSHUTDOWN);
 
-    /* Remove from information model */
+    /* Disconnect shared SDS nodes before deleting the reader's subtree. */
+    disconnectDSR2Standalone(psm, dsr);
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    deleteNode(psm->drv.server, dsr->head.identifier, true);
+    res = deletePubSubNode(psm, dsr->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 #endif
-
-    /* Check if a Standalone-SubscribedDataSet is associated with this reader
-     * and disconnect it*/
-    const UA_String sdsName = dsr->config.linkedStandaloneSubscribedDataSetName;
-    UA_SubscribedDataSet *sds = (UA_String_isEmpty(&sdsName)) ?
-        NULL : UA_SubscribedDataSet_findByName(psm, sdsName);
-    if(sds && sds->connectedReader == dsr)
-        sds->connectedReader = NULL;
 
     /* Remove DataSetReader from group */
     LIST_REMOVE(dsr, listEntry);

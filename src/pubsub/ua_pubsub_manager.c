@@ -825,7 +825,11 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     /* Remove Connections - this also remove WriterGroups and ReaderGroups */
     UA_PubSubConnection *c, *tmpC;
     TAILQ_FOREACH_SAFE(c, &psm->connections, listEntry, tmpC) {
-        UA_PubSubConnection_delete(psm, c);
+        UA_StatusCode res = UA_PubSubConnection_delete(psm, c);
+        if(res == UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY)
+            return UA_STATUSCODE_BADWOULDBLOCK;
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
     /* Remove the DataSets */
@@ -833,9 +837,7 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     TAILQ_FOREACH_SAFE(tmpPDS1, &psm->publishedDataSets, listEntry, tmpPDS2) {
         UA_StatusCode res = UA_PublishedDataSet_remove(psm, tmpPDS1);
         if(res != UA_STATUSCODE_GOOD)
-            UA_LOG_WARNING_PUBSUB(psm->logging, tmpPDS1,
-                                  "The PublishedDataSet could not be removed (%s)",
-                                  UA_StatusCode_name(res));
+            return res;
     }
 
     /* Remove the ReserveIds*/
@@ -845,14 +847,18 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     /* Delete subscribed datasets */
     UA_SubscribedDataSet *tmpSDS1, *tmpSDS2;
     TAILQ_FOREACH_SAFE(tmpSDS1, &psm->subscribedDataSets, listEntry, tmpSDS2) {
-        UA_SubscribedDataSet_remove(psm, tmpSDS1);
+        UA_StatusCode res = UA_SubscribedDataSet_remove(psm, tmpSDS1);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
     /* Remove the SecurityGroups */
     UA_SecurityGroup *tmpSG1, *tmpSG2;
     TAILQ_FOREACH_SAFE(tmpSG1, &psm->securityGroups, listEntry, tmpSG2) {
-        UA_SecurityGroup_remove(psm, tmpSG1);
+        UA_StatusCode res = UA_SecurityGroup_remove(psm, tmpSG1);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
     /* Remove the keyStorages */
@@ -870,9 +876,19 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
 static UA_StatusCode
 UA_PubSubManager_free(UA_Driver *drv) {
     UA_PubSubManager *psm = (UA_PubSubManager *)drv;
-    UA_StatusCode res = UA_PubSubManager_clear(psm);
-    if(res == UA_STATUSCODE_GOOD)
+    UA_Server *server = drv->server;
+    lockServer(server);
+    UA_StatusCode res;
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    res = clearPubSubNodes(psm);
+#else
+    res = UA_PubSubManager_clear(psm);
+#endif
+    if(res == UA_STATUSCODE_GOOD) {
+        drv->server->pubSubDriver = NULL;
         UA_free(psm);
+    }
+    unlockServer(server);
     return res;
 }
 
