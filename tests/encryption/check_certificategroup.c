@@ -32,6 +32,11 @@
 #include "mp_printf.h"
 #endif
 
+#ifdef __linux__
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #if defined(__linux__) || defined(UA_ARCHITECTURE_WIN32)
 #define TEST_PATH_MAX 256
 #endif /* defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) */
@@ -801,6 +806,49 @@ START_TEST(filestore_uses_crl_issuer_in_filename) {
 END_TEST
 #endif
 
+#ifdef __linux__
+START_TEST(filestore_folders_are_not_accessible_for_others) {
+    /* Use a store of our own. mkdir keeps the mode of a folder that already
+     * exists, so a store left behind by an earlier run would hide the mode the
+     * folders are created with. */
+    char storePathDir[TEST_PATH_MAX];
+    int len = mp_snprintf(storePathDir, TEST_PATH_MAX,
+                          "pki-folder-mode-test-%i", (int)getpid());
+    ck_assert_int_ge(len, 0);
+    ck_assert_uint_lt((size_t)len, TEST_PATH_MAX);
+
+    /* A permissive umask must not widen the folders of the store */
+    mode_t oldMask = umask(0);
+
+    UA_CertificateGroup group;
+    memset(&group, 0, sizeof(group));
+    UA_NodeId groupId = UA_NS0ID(
+        SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_String storePath = UA_STRING(storePathDir);
+    UA_StatusCode retval = UA_CertificateGroup_Filestore(
+        &group, &groupId, storePath, UA_Log_Stdout, NULL);
+    umask(oldMask);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* own/private holds the application instance private key, trusted/certs
+     * the trust anchors used to verify peer certificates */
+    const char *folders[3] = {"", "/ApplCerts/own/private", "/ApplCerts/trusted/certs"};
+    for(size_t i = 0; i < 3; i++) {
+        char folder[TEST_PATH_MAX];
+        len = mp_snprintf(folder, TEST_PATH_MAX, "%s%s", storePathDir, folders[i]);
+        ck_assert_int_ge(len, 0);
+        ck_assert_uint_lt((size_t)len, TEST_PATH_MAX);
+
+        struct stat info;
+        ck_assert_int_eq(stat(folder, &info), 0);
+        ck_assert_uint_eq(info.st_mode & (S_IRWXG | S_IRWXO), 0);
+    }
+
+    group.clear(&group);
+}
+END_TEST
+#endif
+
 #ifdef UA_ENABLE_ENCRYPTION
 /* Create a Memorystore with the parameters in the map */
 static UA_StatusCode
@@ -1211,6 +1259,12 @@ static Suite* testSuite_encryption(void) {
     TCase *tc_filestore_filename = tcase_create("CertificateGroup filenames");
     tcase_add_test(tc_filestore_filename, filestore_uses_crl_issuer_in_filename);
     suite_add_tcase(s, tc_filestore_filename);
+#endif
+
+#ifdef __linux__
+    TCase *tc_filestore_mode = tcase_create("CertificateGroup Filestore mode");
+    tcase_add_test(tc_filestore_mode, filestore_folders_are_not_accessible_for_others);
+    suite_add_tcase(s, tc_filestore_mode);
 #endif
     return s;
 }
