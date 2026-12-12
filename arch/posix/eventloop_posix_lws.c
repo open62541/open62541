@@ -102,6 +102,58 @@ io_custom(struct lws *wsi, unsigned int flags);
 static void
 scheduleForcedService(struct pt_eventlibs_custom *priv);
 
+/* Scheduled events
+ * ~~~~~~~~~~~~~~~~
+ * libwebsockets runs timeouts, retries and its asynchronous DNS resolver from
+ * scheduled events. They must also run while no socket is active. Like the
+ * LWS event-library backends, keep a timer for the next scheduled event and
+ * re-arm it after every service. lws_service_adjust_timeout runs the due
+ * events and returns the time until the next one, bounded by its argument.
+ * The bound also covers events that LWS schedules outside a service pass. */
+#define UA_LWS_SERVICE_INTERVAL_MAX 1000 /* ms */
+
+static void
+processTimerService(void *application, void *data);
+
+static void
+armTimerService(struct pt_eventlibs_custom *priv, int interval) {
+    UA_EventLoop *el = &priv->io_loop->eventLoop;
+    if(priv->serviceTimerId != 0 &&
+       el->modifyTimer(el, priv->serviceTimerId, (UA_Double)interval, NULL,
+                       UA_TIMERPOLICY_ONCE) == UA_STATUSCODE_GOOD)
+        return;
+    priv->serviceTimerId = 0;
+    el->addTimer(el, processTimerService, priv, NULL, (UA_Double)interval,
+                 NULL, UA_TIMERPOLICY_ONCE, &priv->serviceTimerId);
+}
+
+static void
+scheduleTimerService(struct pt_eventlibs_custom *priv) {
+    if(!priv->context)
+        return;
+    /* Zero means forced service is pending. That runs as a delayed callback
+     * and schedules the timer again. */
+    int interval = lws_service_adjust_timeout(priv->context,
+                                              UA_LWS_SERVICE_INTERVAL_MAX, 0);
+    if(interval <= 0)
+        interval = UA_LWS_SERVICE_INTERVAL_MAX;
+    armTimerService(priv, interval);
+}
+
+static void
+processTimerService(void *application, void *data) {
+    (void)data;
+    struct pt_eventlibs_custom *priv =
+        (struct pt_eventlibs_custom*)application;
+    priv->serviceTimerId = 0; /* The timer runs once */
+    if(!priv->context)
+        return;
+    if(!lws_service_adjust_timeout(priv->context, 1, 0))
+        lws_service_tsi(priv->context, -1, 0);
+    scheduleForcedService(priv);
+    scheduleTimerService(priv);
+}
+
 static void
 processForcedService(void *application, void *context) {
     (void)context;
@@ -109,12 +161,13 @@ processForcedService(void *application, void *context) {
         (struct pt_eventlibs_custom*)application;
     priv->forcedServicePending = false;
 
-    if(!priv->context ||
-       lws_service_adjust_timeout(priv->context, 1, 0) != 0)
+    if(!priv->context)
         return;
-
-    lws_service_tsi(priv->context, -1, 0);
-    scheduleForcedService(priv);
+    if(lws_service_adjust_timeout(priv->context, 1, 0) == 0) {
+        lws_service_tsi(priv->context, -1, 0);
+        scheduleForcedService(priv);
+    }
+    scheduleTimerService(priv);
 }
 
 static void
@@ -159,6 +212,7 @@ connectionCallback(UA_ConnectionManager *cm, LWS_FD *conn, short event) {
         lws_service_tsi(context, -1, 0);
     }
     scheduleForcedService(conn->priv);
+    scheduleTimerService(conn->priv);
 }
 
 void
@@ -357,6 +411,11 @@ destroy_pt_custom(struct lws_context *context, int tsi) {
         priv->forcedServicePending = false;
     }
 
+    if(priv->serviceTimerId != 0) {
+        el->eventLoop.removeTimer(&el->eventLoop, priv->serviceTimerId);
+        priv->serviceTimerId = 0;
+    }
+
     UA_LOCK(&el->elMutex);
 
     /* The internal event pipe does not receive a wsi_logical_close callback. */
@@ -513,6 +572,11 @@ UA_LWS_acquireContext(UA_EventLoop *eventLoop) {
         if(el->lwsContext) {
             el->lwsLogContext = logContext;
             ++lwsContextCount;
+            /* Start running the scheduled events of the new context */
+            armTimerService((struct pt_eventlibs_custom *)
+                            lws_evlib_tsi_to_evlib_pt(
+                                (struct lws_context*)el->lwsContext, 0),
+                            UA_LWS_SERVICE_INTERVAL_MAX);
         } else {
             UA_free(logContext);
         }

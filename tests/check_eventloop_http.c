@@ -1155,7 +1155,9 @@ START_TEST(clientSynchronousConnectionFailure) {
     UA_String address = UA_STRING("open62541.invalid");
     openHTTPClientAt(cm, &ctx, &address, 80);
     sendHandledRequest(cm, &ctx, "/dns-failure");
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 100);
+    /* The asynchronous resolver of libwebsockets 5.x retries five times, one
+     * second apart, when the DNS server itself fails. */
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 400);
     ck_assert_uint_eq(ctx.badRequestCompletions, 1);
 
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
