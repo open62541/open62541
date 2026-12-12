@@ -869,6 +869,64 @@ START_TEST(Session_closedAttachedSessionDoesNotStallUacpTeardown) {
 }
 END_TEST
 
+START_TEST(Session_builtinAttributes) {
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &id), UA_STATUSCODE_GOOD);
+    static const struct {
+        UA_QualifiedName key;
+        const UA_DataType *type;
+        UA_Boolean array;
+    } readOnly[] = {
+        {{0, UA_STRING_STATIC("localeIds")}, &UA_TYPES[UA_TYPES_STRING], true},
+        {{0, UA_STRING_STATIC("clientDescription")}, &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION], false},
+        {{0, UA_STRING_STATIC("sessionName")}, &UA_TYPES[UA_TYPES_STRING], false},
+        {{0, UA_STRING_STATIC("clientUserId")}, &UA_TYPES[UA_TYPES_STRING], false}
+    };
+    UA_Variant value;
+    for(size_t i = 0; i < sizeof(readOnly) / sizeof(readOnly[0]); i++) {
+        UA_QualifiedName key = readOnly[i].key;
+        ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &id, key, &value),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_ptr_eq(value.type, readOnly[i].type);
+        ck_assert_int_eq(UA_Variant_isScalar(&value), !readOnly[i].array);
+        ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &id, key, &value),
+                          UA_STATUSCODE_BADNOTWRITABLE);
+        ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &id, key),
+                          UA_STATUSCODE_BADNOTWRITABLE);
+        UA_Variant_clear(&value);
+    }
+
+    /* Names in other namespaces and plugin attributes use the key-value map. */
+    static const UA_QualifiedName writable[] = {
+        {1, UA_STRING_STATIC("localeIds")},
+        {0, UA_STRING_STATIC("channelSecurityPolicyUri")},
+#ifndef UA_ENABLE_RBAC
+        {0, UA_STRING_STATIC("roles")},
+#endif
+    };
+    UA_String str = UA_STRING("test");
+    UA_Variant_setScalar(&value, &str, &UA_TYPES[UA_TYPES_STRING]);
+    for(size_t i = 0; i < sizeof(writable) / sizeof(writable[0]); i++) {
+        UA_Variant out;
+        ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &id, writable[i], &value),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &id, writable[i], &out),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(UA_Variant_hasScalarType(&out, &UA_TYPES[UA_TYPES_STRING]));
+        ck_assert(UA_String_equal((UA_String*)out.data, &str));
+        UA_Variant_clear(&out);
+        ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &id, writable[i]),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &id, writable[i], &out),
+                          UA_STATUSCODE_BADNOTFOUND);
+    }
+    ck_assert_uint_eq(UA_Server_closeSession(server, &id), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&id);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+}
+END_TEST
+
 START_TEST(Session_setSessionAttribute_ShallWork) {
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval = UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840");
@@ -1390,6 +1448,7 @@ static Suite* testSuite_Session(void) {
     tcase_add_test(tc_session, Session_accessControlCloseStopsMultiReadAndDefersContextClose);
     tcase_add_test(tc_session,
                    Session_closedAttachedSessionDoesNotStallUacpTeardown);
+    tcase_add_test(tc_session, Session_builtinAttributes);
     tcase_add_test(tc_session, Session_setSessionAttribute_ShallWork);
 
     TCase *tc_session_ext = tcase_create("Extended");

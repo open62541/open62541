@@ -277,7 +277,7 @@ UA_Server_closeSecureChannel(UA_Server *server, UA_UInt32 channelId,
 
 /**
  * A SecureChannel carries application-defined attributes in a key-value map,
- * mirroring the :ref:`session attributes <server-session-handling>` below.
+ * mirroring the :ref:`session-attributes` below.
  * This lets the application attach its own per-channel state, for example
  * from the secureChannelNotificationCallback once it has looked at the
  * channel's SecurityMode.
@@ -462,17 +462,33 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId);
 
 /**
- * Besides the session context pointer from the AccessControl plugin, a session
- * carries attributes in a key-value map. Always defined (and read-only) session
- * attributes are:
+ * .. _session-attributes:
  *
- * - ``0:localeIds`` (``UA_String``): List of preferred languages
- * - ``0:clientDescription`` (``UA_ApplicationDescription``): Client description
- * - ``0:sessionName`` (``String``): Client-defined name of the session
- * - ``0:clientUserId`` (``String``): User identifier used to activate the session
- *
+ * Session attributes
+ * ~~~~~~~~~~~~~~~~~~
  * Pass NULL as the session ID to access admin session attributes.
- * Additional attributes can be set manually with the API below. */
+ * Session attributes are addressed by qualified name. The following keys in
+ * namespace zero have a meaning defined by the server or its default plugins.
+ *
+ * - ``0:localeIds`` (String array, read-only) contains the preferred locales in
+ *   order of preference.
+ * - ``0:clientDescription`` (ApplicationDescription, read-only) describes the
+ *   client application.
+ * - ``0:sessionName`` (String, read-only) contains the name supplied by the
+ *   client.
+ * - ``0:clientUserId`` (String, read-only) identifies the user who activated
+ *   the session.
+ * - ``0:roles`` (NodeId array, read/write with RBAC enabled) contains the roles
+ *   assigned to the session. Writing replaces the entire list. Each NodeId must
+ *   identify a registered role. Deleting the attribute clears the assignment.
+ *   With RBAC disabled, this key behaves like a custom attribute.
+ * - ``0:channelSecurityPolicyUri`` (String, read/write) is set by the default
+ *   access control plugin during network session activation. The plugin uses
+ *   the stored endpoint security policy URI when transferring subscriptions.
+ *
+ * Setting or deleting a read-only attribute returns BadNotWritable.
+ * Applications can store additional attributes under their own qualified
+ * names. */
 
 /* Returns a shallow copy of the attribute (don't _clear or _delete manually).
  * While the method is thread-safe, the returned value is not protected. Only
@@ -3075,11 +3091,8 @@ UA_Server_updateRole(UA_Server *server, const UA_Role *role);
 /**
  * Session Role Management
  * ^^^^^^^^^^^^^^^^^^^^^^^
- * Session roles are managed via the generic session attribute API using the
- * key ``UA_QUALIFIEDNAME(0, "roles")``. The value is a ``UA_NodeId[]``
- * array of the roles assigned to the session.
- *
- * All role NodeIds are validated against the server's role registry on write.
+ * The following examples use the ``0:roles`` attribute described under
+ * :ref:`session-attributes`.
  *
  * **Set roles:**
  *

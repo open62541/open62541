@@ -9,6 +9,7 @@
  */
 
 #include "ua_session.h"
+#include "ua_session_attributes.h"
 #include "open62541/types.h"
 #include "ua_server_internal.h"
 #ifdef UA_ENABLE_RBAC
@@ -363,94 +364,59 @@ UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId) {
 
 /* Session Attributes */
 
-#define UA_PROTECTEDATTRIBUTESSIZE 4
-static const UA_QualifiedName protectedAttributes[UA_PROTECTEDATTRIBUTESSIZE] = {
-    {0, UA_STRING_STATIC("localeIds")},
-    {0, UA_STRING_STATIC("clientDescription")},
-    {0, UA_STRING_STATIC("sessionName")},
-    {0, UA_STRING_STATIC("clientUserId")}
-};
-
-#ifdef UA_ENABLE_RBAC
-static const UA_QualifiedName rbacRolesKey = {0, UA_STRING_STATIC("roles")};
-#endif
-
-static UA_Boolean
-protectedAttribute(const UA_QualifiedName key) {
-    for(size_t i = 0; i < UA_PROTECTEDATTRIBUTESSIZE; i++) {
-        if(UA_QualifiedName_equal(&key, &protectedAttributes[i]))
-            return true;
+static SessionAttributeId
+sessionAttributeId(const UA_QualifiedName *key) {
+    for(unsigned i = 0; i < SESSIONATTR_CUSTOM; i++) {
+        if(UA_QualifiedName_equal(key, &sessionAttributes[i].key))
+            return (SessionAttributeId)i;
     }
-    return false;
+    return SESSIONATTR_CUSTOM;
+}
+
+static UA_StatusCode
+writeSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
+                      UA_QualifiedName key, const UA_Variant *value,
+                      UA_Boolean remove) {
+    if(sessionId && UA_NodeId_isNull(sessionId))
+        return UA_STATUSCODE_BADSESSIONIDINVALID;
+    SessionAttributeId id = sessionAttributeId(&key);
+    if(id != SESSIONATTR_CUSTOM && sessionAttributes[id].readOnly)
+        return UA_STATUSCODE_BADNOTWRITABLE;
+
+    lockServer(server);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
+    UA_StatusCode res;
+    if(!session) {
+        res = UA_STATUSCODE_BADSESSIONIDINVALID;
+#ifdef UA_ENABLE_RBAC
+    } else if(id == SESSIONATTR_ROLES) {
+        if(!value || UA_Variant_isEmpty(value))
+            res = UA_Session_setRoles(server, session, NULL, 0);
+        else if(UA_Variant_hasArrayType(value, &UA_TYPES[UA_TYPES_NODEID]))
+            res = UA_Session_setRoles(server, session, (const UA_NodeId*)value->data,
+                                      value->arrayLength);
+        else
+            res = UA_STATUSCODE_BADINVALIDARGUMENT;
+#endif
+    } else if(remove) {
+        res = UA_KeyValueMap_remove(&session->attributes, key);
+    } else {
+        res = UA_KeyValueMap_set(&session->attributes, key, value);
+    }
+    unlockServer(server);
+    return res;
 }
 
 UA_StatusCode
 UA_Server_setSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                               const UA_QualifiedName key, const UA_Variant *value) {
-    if(sessionId && UA_NodeId_isNull(sessionId))
-        return UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(protectedAttribute(key))
-        return UA_STATUSCODE_BADNOTWRITABLE;
-#ifdef UA_ENABLE_RBAC
-    if(UA_QualifiedName_equal(&key, &rbacRolesKey)) {
-        lockServer(server);
-        UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
-        if(!session) {
-            unlockServer(server);
-            return UA_STATUSCODE_BADSESSIONIDINVALID;
-        }
-        UA_StatusCode res;
-        if(!value || UA_Variant_isEmpty(value)) {
-            res = UA_Session_setRoles(server, session, NULL, 0);
-        } else if(UA_Variant_hasArrayType(value, &UA_TYPES[UA_TYPES_NODEID])) {
-            res = UA_Session_setRoles(server, session,
-                                      (const UA_NodeId*)value->data,
-                                      value->arrayLength);
-        } else {
-            res = UA_STATUSCODE_BADINVALIDARGUMENT;
-        }
-        unlockServer(server);
-        return res;
-    }
-#endif
-    lockServer(server);
-    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
-    UA_StatusCode res = UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(session)
-        res = UA_KeyValueMap_set(&session->attributes, key, value);
-    unlockServer(server);
-    return res;
+    return writeSessionAttribute(server, sessionId, key, value, false);
 }
 
 UA_StatusCode
 UA_Server_deleteSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                                  const UA_QualifiedName key) {
-    if(sessionId && UA_NodeId_isNull(sessionId))
-        return UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(protectedAttribute(key))
-        return UA_STATUSCODE_BADNOTWRITABLE;
-#ifdef UA_ENABLE_RBAC
-    if(UA_QualifiedName_equal(&key, &rbacRolesKey)) {
-        lockServer(server);
-        UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
-        if(!session) {
-            unlockServer(server);
-            return UA_STATUSCODE_BADSESSIONIDINVALID;
-        }
-        UA_Session_setRoles(server, session, NULL, 0);
-        unlockServer(server);
-        return UA_STATUSCODE_GOOD;
-    }
-#endif
-    lockServer(server);
-    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
-    if(!session) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADSESSIONIDINVALID;
-    }
-    UA_StatusCode res = UA_KeyValueMap_remove(&session->attributes, key);
-    unlockServer(server);
-    return res;
+    return writeSessionAttribute(server, sessionId, key, NULL, true);
 }
 
 static UA_StatusCode
@@ -464,41 +430,36 @@ getSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
     if(!session)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
 
-    const UA_Variant *attr;
     UA_Variant localAttr;
-
-    if(UA_QualifiedName_equal(&key, &protectedAttributes[0])) {
-        /* Return LocaleIds */
+    const UA_Variant *attr = &localAttr;
+    switch(sessionAttributeId(&key)) {
+    case SESSIONATTR_LOCALEIDS:
         UA_Variant_setArray(&localAttr, session->localeIds,
                             session->localeIdsSize, &UA_TYPES[UA_TYPES_STRING]);
-        attr = &localAttr;
-    } else if(UA_QualifiedName_equal(&key, &protectedAttributes[1])) {
-        /* Return client description */
+        break;
+    case SESSIONATTR_CLIENTDESCRIPTION:
         UA_Variant_setScalar(&localAttr, &session->clientDescription,
                              &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
-        attr = &localAttr;
-    } else if(UA_QualifiedName_equal(&key, &protectedAttributes[2])) {
-        /* Return session name */
-        UA_Variant_setScalar(&localAttr, &session->sessionName,
-                             &UA_TYPES[UA_TYPES_STRING]);
-        attr = &localAttr;
-    } else if(UA_QualifiedName_equal(&key, &protectedAttributes[3])) {
-        /* Return client user id */
+        break;
+    case SESSIONATTR_SESSIONNAME:
+        UA_Variant_setScalar(&localAttr, &session->sessionName, &UA_TYPES[UA_TYPES_STRING]);
+        break;
+    case SESSIONATTR_CLIENTUSERID:
         UA_Variant_setScalar(&localAttr, &session->clientUserIdOfSession,
                              &UA_TYPES[UA_TYPES_STRING]);
-        attr = &localAttr;
+        break;
 #ifdef UA_ENABLE_RBAC
-    } else if(UA_QualifiedName_equal(&key, &rbacRolesKey)) {
-        /* Return session roles as a NodeId[] */
+    case SESSIONATTR_ROLES:
         UA_Variant_setArray(&localAttr, session->roles,
                             session->rolesSize, &UA_TYPES[UA_TYPES_NODEID]);
-        attr = &localAttr;
+        break;
 #endif
-    } else {
-        /* Get from the actual key-value list */
+    case SESSIONATTR_CHANNELSECURITYPOLICYURI:
+    case SESSIONATTR_CUSTOM:
         attr = UA_KeyValueMap_get(&session->attributes, key);
         if(!attr)
             return UA_STATUSCODE_BADNOTFOUND;
+        break;
     }
 
     if(copy)
