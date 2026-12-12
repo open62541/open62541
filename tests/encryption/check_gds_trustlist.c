@@ -29,7 +29,7 @@
 typedef struct {
     UA_UInt32 object, open, close, read, write, getPosition, setPosition,
         openWithMasks, closeAndUpdate, addCertificate, removeCertificate,
-        openCount, size, writable, lastModifiedTime, lastUpdateTime,
+        openCount, size, writable, userWritable, lastModifiedTime, lastUpdateTime,
         maxByteStringLength, activityTimeout;
 } TrustListIds;
 
@@ -40,9 +40,9 @@ typedef struct {
     GROUPID(GROUP, _OPENWITHMASKS), GROUPID(GROUP, _CLOSEANDUPDATE),      \
     GROUPID(GROUP, _ADDCERTIFICATE), GROUPID(GROUP, _REMOVECERTIFICATE),  \
     GROUPID(GROUP, _OPENCOUNT), GROUPID(GROUP, _SIZE),                    \
-    GROUPID(GROUP, _WRITABLE), GROUPID(GROUP, _LASTMODIFIEDTIME),         \
-    GROUPID(GROUP, _LASTUPDATETIME), GROUPID(GROUP, _MAXBYTESTRINGLENGTH), \
-    GROUPID(GROUP, _ACTIVITYTIMEOUT)}
+    GROUPID(GROUP, _WRITABLE), GROUPID(GROUP, _USERWRITABLE),             \
+    GROUPID(GROUP, _LASTMODIFIEDTIME), GROUPID(GROUP, _LASTUPDATETIME),    \
+    GROUPID(GROUP, _MAXBYTESTRINGLENGTH), GROUPID(GROUP, _ACTIVITYTIMEOUT)}
 
 static const TrustListIds appList = TRUSTLISTIDS(DEFAULTAPPLICATIONGROUP);
 static const TrustListIds userList = TRUSTLISTIDS(DEFAULTUSERTOKENGROUP);
@@ -1138,15 +1138,54 @@ START_TEST(activityTimeoutClosesTrustList) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
+static void
+checkTrustListOwner(const TrustListIds *list, UA_Boolean started) {
+    const void *owner;
+    UA_NodeId id = UA_NODEID_NUMERIC(0, list->object);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, id, &owner), UA_STATUSCODE_GOOD);
+    if(started) {
+        ck_assert_ptr_nonnull(owner);
+        ck_assert_ptr_ne(owner, server);
+        UA_String name = UA_STRING("file-transfer");
+        ck_assert(UA_String_equal(&((const UA_Driver*)owner)->name, &name));
+    } else {
+        ck_assert_ptr_eq(owner, server);
+    }
+    const UA_UInt32 props[] = {list->size, list->writable, list->userWritable, list->openCount};
+    for(size_t i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
+        id = UA_NODEID_NUMERIC(0, props[i]);
+        const void *propertyOwner;
+        ck_assert_uint_eq(UA_Server_getNodeOwner(server, id, &propertyOwner), UA_STATUSCODE_GOOD);
+        ck_assert_ptr_eq(propertyOwner, owner);
+        if(!started) {
+            void *context;
+            UA_NodeLockMask locks;
+            ck_assert_uint_eq(UA_Server_getNodeContext(server, id, &context), UA_STATUSCODE_GOOD);
+            ck_assert_ptr_null(context);
+            ck_assert_uint_eq(UA_Server_getNodeLocks(server, id, &locks), UA_STATUSCODE_GOOD);
+            ck_assert_uint_eq(locks, 0);
+        }
+    }
+    id = UA_NODEID_NUMERIC(0, list->lastUpdateTime);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, id, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, started ? (const void*)&receiver->drv : (const void*)server);
+}
 
 /* The receiver registers the file transfer drivers while it is started */
 START_TEST(fileDriversFollowReceiver) {
+    checkTrustListOwner(&appList, true);
+    checkTrustListOwner(&userList, true);
     ck_assert_uint_eq(fileTransferDrivers(), 2);
     UA_UInt32 h = openList(&appList, admin(), UA_OPENFILEMODE_READ, UA_STATUSCODE_GOOD);
     lockServer(server);
     receiver->drv.stop(&receiver->drv);
     unlockServer(server);
     ck_assert_uint_eq(fileTransferDrivers(), 0);
+    checkTrustListOwner(&appList, false);
+    checkTrustListOwner(&userList, false);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, UA_NODEID_NUMERIC(0, appList.activityTimeout), &cls),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_MethodCallback callback = NULL;
     ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server,
                           UA_NODEID_NUMERIC(0, appList.open), &callback),
@@ -1161,10 +1200,28 @@ START_TEST(fileDriversFollowReceiver) {
     ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_GOOD);
     unlockServer(server);
     ck_assert_uint_eq(fileTransferDrivers(), 2);
+    checkTrustListOwner(&appList, true);
+    checkTrustListOwner(&userList, true);
     ck_assert_uint_eq(openCount(&appList), 0);
     ck_assert_uint_eq(closeList(&appList, admin(), h), UA_STATUSCODE_BADINVALIDARGUMENT);
     h = openList(&appList, admin(), UA_OPENFILEMODE_READ, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(closeList(&appList, admin(), h), UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(partialTrustListTransfer) {
+    receiver->drv.stop(&receiver->drv);
+    /* Interrupt the second handoff after its Object has changed owner. */
+    UA_NodeId id = UA_NODEID_NUMERIC(0, userList.openCount);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, id, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(fileTransferDrivers(), 0);
+    checkTrustListOwner(&appList, false);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, id, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    checkTrustListOwner(&userList, false);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_GOOD);
+    checkTrustListOwner(&userList, true);
 } END_TEST
 
 /* A receiver added to a running server serves the TrustLists right away */
@@ -1176,13 +1233,56 @@ START_TEST(receiverAddedAtRuntime) {
     ck_assert_uint_eq(receiver->drv.free(&receiver->drv), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(fileTransferDrivers(), 0);
 
+    /* An optional Property already present in Namespace Zero also returns
+     * to the server. An application-supplied ActivityTimeout is captured. */
+    UA_NodeId maxId = UA_NODEID_NUMERIC(0, appList.maxByteStringLength);
+    UA_UInt32 length = 0;
+    UA_VariableAttributes maxAttr = UA_VariableAttributes_default;
+    maxAttr.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    maxAttr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&maxAttr.value, &length, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, maxId, UA_NODEID_NUMERIC(0, appList.object),
+        UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, "MaxByteStringLength"),
+        UA_NS0ID(PROPERTYTYPE), maxAttr, NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+
+    UA_Double previous = 3210.0;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_DURATION].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&attr.value, &previous, &UA_TYPES[UA_TYPES_DURATION]);
+    UA_NodeId timeoutId = UA_NODEID_NUMERIC(0, userList.activityTimeout);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, timeoutId,
+        UA_NODEID_NUMERIC(0, userList.object), UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, "ActivityTimeout"),
+        UA_NS0ID(PROPERTYTYPE), attr, NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NUMERIC(0, appList.activityTimeout),
+        UA_NODEID_NUMERIC(0, appList.object), UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, "ActivityTimeout"),
+        UA_NS0ID(PROPERTYTYPE), attr, NULL, NULL), UA_STATUSCODE_GOOD);
+
     receiver = UA_GDSReceiver_new();
     ck_assert_ptr_nonnull(receiver);
     ck_assert_uint_eq(UA_Server_addDriver(server, &receiver->drv), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STARTED);
     ck_assert_uint_eq(fileTransferDrivers(), 2);
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, timeoutId, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, &receiver->drv);
     UA_UInt32 h = openList(&userList, admin(), UA_OPENFILEMODE_READ, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(closeList(&userList, admin(), h), UA_STATUSCODE_GOOD);
+    lockServer(server);
+    receiver->drv.stop(&receiver->drv);
+    unlockServer(server);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, timeoutId, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, server);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, maxId, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, server);
+    UA_Double timeout;
+    ck_assert_uint_eq(readActivityTimeout(&userList, &timeout), UA_STATUSCODE_GOOD);
+    ck_assert(timeout == 0.0);
+    ck_assert_uint_eq(readActivityTimeout(&appList, &timeout), UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
 
 static UA_StatusCode
@@ -1337,6 +1437,7 @@ int main(void) {
     tcase_add_test(tc, sessionCloseDiscardsTransaction);
     tcase_add_test(tc, activityTimeoutClosesTrustList);
     tcase_add_test(tc, fileDriversFollowReceiver);
+    tcase_add_test(tc, partialTrustListTransfer);
     tcase_add_test(tc, receiverAddedAtRuntime);
     tcase_add_test(tc, receiverStartRollsBack);
     suite_add_tcase(s, tc);

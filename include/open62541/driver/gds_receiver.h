@@ -38,6 +38,18 @@
  * MaxByteStringLength of the TrustLists, so that a TrustList fits into one
  * Write.
  *
+ * The receiver transfers the TrustList Objects and their FileType Properties
+ * from the server to the file transfer drivers before starting them. On stop
+ * or failed startup it returns those nodes to the server before freeing the
+ * drivers. Optional Properties created or captured from the application are
+ * removed on stop.
+ *
+ * While running, the receiver owns SupportedPrivateKeyFormats, the
+ * DefaultApplicationGroup CertificateTypes and both TrustList LastUpdateTime
+ * Variables. On release it returns them to the server with empty arrays and
+ * zero timestamps. A server-owned ActivityTimeout used by the receiver also
+ * returns to zero. Values set before startup are discarded.
+ *
  * Set ``drv.params`` before the start; all keys use namespace 0.
  *
  * 0:activity-timeout [Double]
