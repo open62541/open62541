@@ -1034,9 +1034,15 @@ addInterfaceChildren(UA_Server *server, const UA_NodeId *nodeId) {
     return retval;
 }
 
+typedef enum {
+    DELETE_CHECK,    /* Validate without running destructors */
+    DELETE_NORMAL,
+    DELETE_ROLLBACK  /* Discard an unfinished root and skip locked children */
+} DeleteMode;
+
 static UA_StatusCode
 deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
-                   UA_Boolean rollback);
+                   DeleteMode mode);
 
 static UA_StatusCode
 copyChildNode(UA_Server *server,
@@ -1176,7 +1182,7 @@ copyChildNode(UA_Server *server,
  errout:
     /* Clean up */
     if(res != UA_STATUSCODE_GOOD)
-        deleteNodeInternal(server, newNodeId, true, true);
+        deleteNodeInternal(server, newNodeId, true, DELETE_ROLLBACK);
     UA_NodeId_clear(&newNodeId);
     return res;
 }
@@ -1735,7 +1741,7 @@ addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
     if(retval == UA_STATUSCODE_GOOD)
         retval = callEarlyConstructors(server, nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        deleteNodeInternal(server, *nodeId, true, true);
+        deleteNodeInternal(server, *nodeId, true, DELETE_ROLLBACK);
     return retval;
 }
 
@@ -2131,7 +2137,7 @@ Operation_addNode(UA_Server *server,
             recordModelChangeEvent(server, &result->addedNodeId,
                                    UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
         else {
-            deleteNodeInternal(server, result->addedNodeId, true, true);
+            deleteNodeInternal(server, result->addedNodeId, true, DELETE_ROLLBACK);
             UA_NodeId_clear(&result->addedNodeId);
         }
     }
@@ -2368,7 +2374,8 @@ UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId) {
 
 static void
 deleteReferenceItem(UA_Server *server, UA_Session *session,
-                    const UA_DeleteReferencesItem *item, UA_StatusCode *retval);
+                    const UA_DeleteReferencesItem *item, UA_StatusCode *retval,
+                    UA_Boolean deletingNode);
 
 struct RemoveIncomingContext {
     UA_Server *server;
@@ -2383,7 +2390,7 @@ removeIncomingReferencesCallback(void *context, UA_ReferenceTarget *t) {
         return NULL;
     UA_StatusCode dummy;
     ctx->item->sourceNodeId = UA_NodePointer_toNodeId(t->targetId);
-    deleteReferenceItem(ctx->server, ctx->session, ctx->item, &dummy);
+    deleteReferenceItem(ctx->server, ctx->session, ctx->item, &dummy, true);
     return NULL;
 }
 
@@ -2431,6 +2438,9 @@ deconstructNodeSet(UA_Server *server, UA_Session *session,
             UA_NODESTORE_RELEASE(server, member);
             continue;
         }
+
+        recordModelChangeEvent(server, &refTree->targets[i].nodeId,
+                               UA_MODELCHANGESTRUCTUREVERBMASK_NODEDELETED);
 
         /* The type-level destructor only needs lifecycle state. */
         void *context = member->head.context; /* No longer needed after this function */
@@ -2484,6 +2494,7 @@ struct DeleteChildrenContext {
     UA_Server *server;
     const UA_ReferenceTypeSet *hierarchRefsSet;
     RefTree *refTree;
+    const UA_NodeId *excludedParent;
     UA_Byte owner;
     UA_Boolean rollback;
     UA_StatusCode res;
@@ -2495,7 +2506,8 @@ isSurvivingParent(void *context, UA_ReferenceTarget *t) {
     if(!UA_NodePointer_isLocal(t->targetId))
         return NULL;
     UA_NodeId id = UA_NodePointer_toNodeId(t->targetId);
-    if(RefTree_containsNodeId(ctx->refTree, &id))
+    if((ctx->refTree && RefTree_containsNodeId(ctx->refTree, &id)) ||
+       (ctx->excludedParent && UA_NodeId_equal(ctx->excludedParent, &id)))
         return NULL;
     UA_Byte owner;
     if(getNodeOwnerIndex(ctx->server, &id, &owner) == UA_STATUSCODE_GOOD && owner == ctx->owner)
@@ -2532,80 +2544,21 @@ deleteChildrenCallback(void *context, UA_ReferenceTarget *t) {
         ctx->res = RefTree_addNodeId(ctx->refTree, &child->head.nodeId, NULL);
 
     UA_NODESTORE_RELEASE(ctx->server, child);
-    return (ctx->res == UA_STATUSCODE_GOOD) ? NULL : (void*)0x01;
+    return (ctx->res == UA_STATUSCODE_GOOD) ? NULL : ctx;
 }
 
-/* Add children whose hierarchical parents are all in the deletion set. */
+/* Add a child once all its same-owner parents are in the deletion set. */
 static UA_StatusCode
-autoDeleteChildren(UA_Server *server, RefTree *refTree,
-                   const UA_ReferenceTypeSet *hierarchRefsSet, const UA_NodeHead *head,
-                   UA_Boolean rollback) {
-    struct DeleteChildrenContext ctx;
-    ctx.server = server;
-    ctx.owner = head->ownerIndex;
-    ctx.rollback = rollback;
-    ctx.hierarchRefsSet = hierarchRefsSet;
-    ctx.refTree = refTree;
-    ctx.res = UA_STATUSCODE_GOOD;
-
+autoDeleteChildren(struct DeleteChildrenContext *ctx, const UA_NodeHead *head) {
     for(size_t i = 0; i < head->referencesSize; ++i) {
-        /* Check if the ReferenceType is hierarchical */
         UA_NodeReferenceKind *rk = &head->references[i];
-        if(!UA_ReferenceTypeSet_contains(hierarchRefsSet, rk->referenceTypeIndex))
+        if(rk->isInverse || !UA_ReferenceTypeSet_contains(ctx->hierarchRefsSet,
+                                                         rk->referenceTypeIndex))
             continue;
-
-        /* Check if the references are forward (to a child) */
-        if(rk->isInverse)
-            continue;
-
-        /* Loop over the references */
-        UA_NodeReferenceKind_iterate(rk, deleteChildrenCallback, &ctx);
-        if(ctx.res != UA_STATUSCODE_GOOD)
-            return ctx.res;
+        if(UA_NodeReferenceKind_iterate(rk, deleteChildrenCallback, ctx))
+            return ctx->res;
     }
     return UA_STATUSCODE_GOOD;
-}
-
-typedef enum {
-    DELETE_NORMAL,   /* Reject the entire deletion set if a member is locked */
-    DELETE_ROLLBACK, /* Discard the unfinished root and skip locked children */
-    DELETE_SHUTDOWN  /* Ignore deletion locks during local shutdown */
-} DeletePolicy;
-
-/* Build up an ordered set (tree) of all nodes that can be deleted. Step through
- * the ordered set in order to avoid recursion. */
-static UA_StatusCode
-buildDeleteNodeSet(UA_Server *server, DeletePolicy policy,
-                   const UA_ReferenceTypeSet *hierarchRefsSet,
-                   const UA_NodeId *initial, RefTree *refTree) {
-    /* Add the initial node to delete */
-    UA_StatusCode res = RefTree_addNodeId(refTree, initial, NULL);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    /* Find out which hierarchical children should also be deleted. We know
-     * there are no "callback" ExpandedNodeId in the RefTree. */
-    UA_ReferenceTypeSet refs = *hierarchRefsSet;
-    UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
-    size_t pos = 0;
-    while(pos < refTree->size && res == UA_STATUSCODE_GOOD) {
-        /* autoDeleteChildren follows the forward hierarchical references */
-        const UA_NodeId *id = &refTree->targets[pos++].nodeId;
-        const UA_Node *member =
-            UA_NODESTORE_GET_SELECTIVE(server, id, 0, refs, UA_BROWSEDIRECTION_BOTH);
-        if(!member)
-            continue;
-        if(pos > 1 && policy == DELETE_NORMAL &&
-           nodeHasAnyLock(&member->head, UA_NODELOCK_DELETE))
-            res = UA_STATUSCODE_BADNODELETERIGHTS;
-        else if(pos > 1 && UA_Node_hasSubTypeOrInstances(&member->head))
-            res = UA_STATUSCODE_BADINVALIDSTATE;
-        else
-            res = autoDeleteChildren(server, refTree, hierarchRefsSet, &member->head,
-                                     policy == DELETE_ROLLBACK);
-        UA_NODESTORE_RELEASE(server, member);
-    }
-    return res;
 }
 
 static UA_StatusCode
@@ -2631,7 +2584,18 @@ deleteNodeSet(UA_Server *server, UA_Session *session,
         if(removeTargetRefs)
             removeIncomingReferences(server, session, &member->head);
         UA_NODESTORE_RELEASE(server, member);
-        UA_StatusCode ret = UA_NODESTORE_REMOVE(server, &refTree->targets[i-1].nodeId);
+        const UA_NodeId *id = &refTree->targets[i-1].nodeId;
+        /* The access hook for incoming references can transfer the node. */
+        if(removeTargetRefs && session != &server->adminSession &&
+           server->config.accessControl.allowDeleteReference) {
+            UA_Byte current;
+            if(getNodeOwnerIndex(server, id, &current) != UA_STATUSCODE_GOOD || current != owner)
+                continue;
+        }
+        UA_Nodestore *ns = server->config.nodestore;
+        UA_StatusCode ret = ns->removeNode(ns, id);
+        if(ret == UA_STATUSCODE_GOOD)
+            releaseNodeOwner(server, owner);
 #ifdef UA_ENABLE_RBAC
         if(ret == UA_STATUSCODE_GOOD)
             decrementRolePermissionsRefCount(server, permissions);
@@ -2642,95 +2606,129 @@ deleteNodeSet(UA_Server *server, UA_Session *session,
     return res;
 }
 
-static void
+/* Check the requested root and its descendants in the same traversal. The
+ * RefTree grows as we discover children. A missing or transferred driver
+ * root leaves the set empty. */
+static UA_StatusCode
+buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
+                   const UA_DeleteNodesItem *item, const UA_Driver *driver) {
+    UA_Server *server = ctx->server;
+    RefTree *tree = ctx->refTree;
+    UA_ReferenceTypeSet refs = *ctx->hierarchRefsSet;
+    UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
+    UA_Boolean shutdown = session == &server->adminSession &&
+        server->state == UA_LIFECYCLESTATE_STOPPING;
+
+    UA_DeleteNodesItem current = *item;
+    size_t pos = 0;
+    do {
+        if(pos > 0)
+            current.nodeId = tree->targets[pos].nodeId;
+        UA_Boolean allowed;
+        CHECK_NODE_CHANGE(server, session, allowDeleteNode, &current, allowed);
+        if(!allowed)
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
+        const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, &current.nodeId, 0,
+                                                         refs, UA_BROWSEDIRECTION_BOTH);
+        if(!node) {
+            if(pos == 0 && !driver)
+                return UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
+        }
+
+        if(pos == 0) {
+            if(driver && nodeOwnerPointer(server, node->head.ownerIndex) != driver) {
+                UA_NODESTORE_RELEASE(server, node);
+                return UA_STATUSCODE_GOOD;
+            }
+            /* Access hooks and destructors can detach the driver and remove
+             * its last node. Pin the owner until the operation completes. */
+            ctx->owner = node->head.ownerIndex;
+            retainNodeOwner(server, ctx->owner);
+            ctx->rollback = ctx->rollback && !node->head.constructed;
+        } else if(node->head.ownerIndex != ctx->owner) {
+            /* The access hook transferred the child. Do not follow it. */
+            UA_NODESTORE_RELEASE(server, node);
+            continue;
+        }
+
+        UA_StatusCode res = UA_STATUSCODE_GOOD;
+        if(!ctx->rollback && !shutdown && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE)) {
+            res = UA_STATUSCODE_BADNODELETERIGHTS;
+        } else if(UA_Node_hasSubTypeOrInstances(&node->head)) {
+            UA_LOG_INFO_SESSION(server->config.logging, session,
+                                "DeleteNode (%N): Cannot delete a type node with "
+                                "active instances or subtypes", current.nodeId);
+            res = pos == 0 ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_BADINVALIDSTATE;
+        } else {
+            if(pos == 0)
+                res = RefTree_addNodeId(tree, &current.nodeId, NULL);
+            if(res == UA_STATUSCODE_GOOD)
+                res = autoDeleteChildren(ctx, &node->head);
+        }
+        UA_NODESTORE_RELEASE(server, node);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    } while(++pos < tree->size);
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
 deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
-                          const UA_DeleteNodesItem *item, UA_StatusCode *result, UA_Boolean rollback) {
+                          const UA_DeleteNodesItem *item, DeleteMode mode,
+                          const UA_Driver *driver) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_Boolean allowed;
-    CHECK_NODE_CHANGE(server, session, allowDeleteNode, item, allowed);
-    if(!allowed) {
-        *result = UA_STATUSCODE_BADUSERACCESSDENIED;
-        return;
-    }
-
-    /* UA_Node_hasSubTypeOrInstances looks at the HasSubtype and
-     * HasTypeDefinition references */
-    UA_ReferenceTypeSet typeRefs =
-        UA_ReferenceTypeSet_union(UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASSUBTYPE),
-                                  UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION));
-    const UA_Node *node =
-        UA_NODESTORE_GET_SELECTIVE(server, &item->nodeId, 0, typeRefs,
-                                   UA_BROWSEDIRECTION_BOTH);
-    if(!node) {
-        *result = UA_STATUSCODE_BADNODEIDUNKNOWN;
-        return;
-    }
-    UA_Byte owner = node->head.ownerIndex;
-    DeletePolicy policy = DELETE_NORMAL;
-    if(rollback && !node->head.constructed)
-        policy = DELETE_ROLLBACK;
-    else if(session == &server->adminSession && server->state == UA_LIFECYCLESTATE_STOPPING)
-        policy = DELETE_SHUTDOWN;
-    if(policy == DELETE_NORMAL && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE)) {
-        UA_NODESTORE_RELEASE(server, node);
-        *result = UA_STATUSCODE_BADNODELETERIGHTS;
-        return;
-    }
-    if(UA_Node_hasSubTypeOrInstances(&node->head)) {
-        UA_LOG_INFO_SESSION(server->config.logging, session,
-                            "DeleteNode (%N): Cannot delete a type node with "
-                            "active instances or subtypes", item->nodeId);
-        UA_NODESTORE_RELEASE(server, node);
-        *result = UA_STATUSCODE_BADINTERNALERROR;
-        return;
-    }
-
-    /* TODO: Check if the information model consistency is violated */
-    /* TODO: Check if the node is a mandatory child of a parent */
-
-    /* Release the node. Don't access the pointer after this! */
-    UA_NODESTORE_RELEASE(server, node);
-
-    RefTree refTree;
-    *result = RefTree_init(&refTree);
-    if(*result != UA_STATUSCODE_GOOD)
-        return;
-
-    UA_ReferenceTypeSet hierarchRefsSet = UA_REFERENCETYPESET_NONE;
+    UA_ReferenceTypeSet refs;
     UA_NodeId hr = UA_NS0ID(HIERARCHICALREFERENCES);
-    *result = referenceTypeIndices(server, &hr, &hierarchRefsSet, true);
-    if(*result == UA_STATUSCODE_GOOD)
-        *result = buildDeleteNodeSet(server, policy, &hierarchRefsSet, &item->nodeId, &refTree);
-    if(*result != UA_STATUSCODE_GOOD) {
-        RefTree_clear(&refTree);
-        return;
-    }
+    UA_StatusCode res = referenceTypeIndices(server, &hr, &refs, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    RefTree tree;
+    res = RefTree_init(&tree);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    /* Destructors can reenter and remove the last node of a detached driver. */
-    retainNodeOwner(server, owner);
-    for(size_t i = 0; i < refTree.size; i++)
-        recordModelChangeEvent(server, &refTree.targets[i].nodeId,
-                               UA_MODELCHANGESTRUCTUREVERBMASK_NODEDELETED);
-    deconstructNodeSet(server, session, owner, &refTree);
-    UA_StatusCode res = deleteNodeSet(server, session, owner,
-                                      item->deleteTargetReferences, &refTree);
-    releaseNodeOwner(server, owner);
-    if(*result == UA_STATUSCODE_GOOD)
-        *result = res;
-    RefTree_clear(&refTree);
+    struct DeleteChildrenContext ctx = {server, &refs, &tree, NULL, UA_NODEOWNER_APPLICATION,
+                                        mode == DELETE_ROLLBACK, UA_STATUSCODE_GOOD};
+    res = buildDeleteNodeSet(&ctx, session, item, driver);
+    if(res == UA_STATUSCODE_GOOD && mode != DELETE_CHECK && tree.size > 0) {
+        deconstructNodeSet(server, session, ctx.owner, &tree);
+        res = deleteNodeSet(server, session, ctx.owner, item->deleteTargetReferences, &tree);
+    }
+    releaseNodeOwner(server, ctx.owner);
+    RefTree_clear(&tree);
+    return res;
+}
+
+UA_StatusCode
+checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
+                const UA_Driver *driver) {
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
+    if(!session)
+        return res;
+    UA_DeleteNodesItem item = {nodeId, deleteReferences};
+    return deleteNodeOperation_inner(server, session, &item, DELETE_CHECK, driver);
+}
+
+UA_StatusCode
+UA_Server_checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences) {
+    lockServer(server);
+    UA_StatusCode res = checkDeleteNode(server, nodeId, deleteReferences, NULL);
+    unlockServer(server);
+    return res;
 }
 
 static void
 deleteNodeOperation(UA_Server *server,
-                    const void *context /* unused */,
+                    const void *context /* optional owning driver */,
                     const void *request /* UA_DeleteNodesItem */,
                     void *response /* UA_StatusCode */) {
     const UA_DeleteNodesItem *item = (const UA_DeleteNodesItem*)request;
     UA_StatusCode *result = (UA_StatusCode*)response;
-    (void)context;
     beginModelChange(server);
-    deleteNodeOperation_inner(server, currentSession(server), item, result, false);
+    *result = deleteNodeOperation_inner(server, currentSession(server), item,
+                                        DELETE_NORMAL, (const UA_Driver*)context);
     endModelChange(server);
 }
 
@@ -2767,15 +2765,13 @@ Service_DeleteNodes(UA_Server *server,
 }
 
 UA_StatusCode
-deleteNodeWithCurrentSession(UA_Server *server, const UA_NodeId nodeId,
-           UA_Boolean deleteReferences) {
+deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
+                             UA_Boolean deleteReferences, const UA_Driver *driver) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_DeleteNodesItem item;
-    item.deleteTargetReferences = deleteReferences;
-    item.nodeId = nodeId;
+    UA_DeleteNodesItem item = {nodeId, deleteReferences};
     UA_StatusCode retval;
     if(getServiceSession(server, &retval))
-        deleteNodeOperation(server, NULL, &item, &retval);
+        deleteNodeOperation(server, driver, &item, &retval);
     return retval;
 }
 
@@ -2783,23 +2779,21 @@ UA_StatusCode
 UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
                      UA_Boolean deleteReferences) {
     lockServer(server);
-    UA_StatusCode res = deleteNodeWithCurrentSession(server, nodeId, deleteReferences);
+    UA_StatusCode res = deleteNodeWithCurrentSession(server, nodeId, deleteReferences, NULL);
     unlockServer(server);
     return res;
 }
 
 static UA_StatusCode
 deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
-                   UA_Boolean rollback) {
+                   DeleteMode mode) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_DeleteNodesItem item;
-    item.deleteTargetReferences = deleteReferences;
-    item.nodeId = nodeId;
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    UA_DeleteNodesItem item = {nodeId, deleteReferences};
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     server->modelChangeSuppressionDepth++;
 #endif
-    deleteNodeOperation_inner(server, &server->adminSession, &item, &retval, rollback);
+    UA_StatusCode retval =
+        deleteNodeOperation_inner(server, &server->adminSession, &item, mode, NULL);
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     UA_assert(server->modelChangeSuppressionDepth > 0);
     server->modelChangeSuppressionDepth--;
@@ -2810,7 +2804,7 @@ deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferen
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences) {
-    return deleteNodeInternal(server, nodeId, deleteReferences, false);
+    return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL);
 }
 
 /******************/
@@ -2960,6 +2954,24 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
         return;
     }
 
+    /* A cycle of same-driver parents could keep an entire subtree alive
+     * after deletion of its last external parent. */
+    if(targetNode && sourceNode->head.ownerIndex >= UA_NODEOWNER_FIRSTDRIVER &&
+       sourceNode->head.ownerIndex == targetNode->head.ownerIndex) {
+        UA_ReferenceTypeSet refs;
+        UA_NodeId hr = UA_NS0ID(HIERARCHICALREFERENCES);
+        *retval = referenceTypeIndices(server, &hr, &refs, true);
+        if(*retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        const UA_NodeId *source = &item->sourceNodeId, *target = &item->targetNodeId.nodeId;
+        if(UA_ReferenceTypeSet_contains(&refs, refTypeIndex) &&
+           isNodeInTree(server, item->isForward ? source : target,
+                        item->isForward ? target : source, &refs)) {
+            *retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+            goto cleanup;
+        }
+    }
+
     /* Add the first direction. Use hash 0 for non-local targets where
      * targetNode is NULL (their browse name is not available locally). */
     UA_UInt32 targetNameHash = targetNode ?
@@ -3099,10 +3111,43 @@ UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
 /* Delete References */
 /*********************/
 
+/* Driver cleanup follows hierarchical references. Allow reparenting, but
+ * never leave a driver-owned child without a path from a driver parent. */
+static UA_StatusCode
+checkDriverReference(UA_Server *server, const UA_DeleteReferencesItem *item,
+                     UA_Byte refTypeIndex) {
+    if(!UA_ExpandedNodeId_isLocal(&item->targetNodeId))
+        return UA_STATUSCODE_GOOD;
+    const UA_NodeId *source = &item->sourceNodeId, *target = &item->targetNodeId.nodeId;
+    const UA_NodeId *parent = item->isForward ? source : target;
+    const UA_NodeId *child = item->isForward ? target : source;
+    UA_Byte owner;
+    if(getNodeOwnerIndex(server, parent, &owner) != UA_STATUSCODE_GOOD ||
+       owner < UA_NODEOWNER_FIRSTDRIVER)
+        return UA_STATUSCODE_GOOD;
+    UA_NodeId hr = UA_NS0ID(HIERARCHICALREFERENCES);
+    UA_ReferenceTypeSet refs;
+    UA_StatusCode res = referenceTypeIndices(server, &hr, &refs, true);
+    if(res != UA_STATUSCODE_GOOD || !UA_ReferenceTypeSet_contains(&refs, refTypeIndex))
+        return res;
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, child, 0, refs,
+                                                     UA_BROWSEDIRECTION_INVERSE);
+    if(!node)
+        return UA_STATUSCODE_GOOD;
+    if(node->head.ownerIndex == owner) {
+        struct DeleteChildrenContext ctx = {server, &refs, NULL, parent, owner,
+                                             false, UA_STATUSCODE_GOOD};
+        if(!item->deleteBidirectional || !hasSurvivingParent(&ctx, &node->head))
+            res = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+    }
+    UA_NODESTORE_RELEASE(server, node);
+    return res;
+}
+
 static void
 Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
                                 const UA_DeleteReferencesItem *item,
-                                UA_StatusCode *retval) {
+                                UA_StatusCode *retval, UA_Boolean deletingNode) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_Boolean allowed;
@@ -3132,6 +3177,12 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
     UA_NODESTORE_RELEASE(server, refType);
 
     // TODO: Check consistency constraints, remove the references.
+
+    if(!deletingNode) {
+        *retval = checkDriverReference(server, item, refTypeIndex);
+        if(*retval != UA_STATUSCODE_GOOD)
+            return;
+    }
 
     /* Delete the reference in this direction */
     *retval = editSingleReference(server, &item->sourceNodeId, refTypeIndex,
@@ -3163,9 +3214,10 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
 
 static void
 deleteReferenceItem(UA_Server *server, UA_Session *session,
-                    const UA_DeleteReferencesItem *item, UA_StatusCode *retval) {
+                    const UA_DeleteReferencesItem *item, UA_StatusCode *retval,
+                    UA_Boolean deletingNode) {
     beginModelChange(server);
-    Operation_deleteReference_inner(server, session, item, retval);
+    Operation_deleteReference_inner(server, session, item, retval, deletingNode);
     endModelChange(server);
 }
 
@@ -3173,7 +3225,7 @@ static void
 Operation_deleteReference(UA_Server *server, const void *context,
                           const void *request, void *response) {
     deleteReferenceItem(server, currentSession(server),
-                        (const UA_DeleteReferencesItem*)request, (UA_StatusCode*)response);
+                        (const UA_DeleteReferencesItem*)request, (UA_StatusCode*)response, false);
 }
 
 UA_Boolean
@@ -3222,7 +3274,7 @@ deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
     UA_StatusCode retval;
     UA_Session *session = getServiceSession(server, &retval);
     if(session)
-        deleteReferenceItem(server, session, &item, &retval);
+        deleteReferenceItem(server, session, &item, &retval, false);
     return retval;
 }
 
@@ -3408,7 +3460,7 @@ addCallbackValueSourceVariableNode(UA_Server *server,
         recordModelChangeEvent(server, outNewNodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
     else
-        deleteNodeInternal(server, *outNewNodeId, true, true);
+        deleteNodeInternal(server, *outNewNodeId, true, DELETE_ROLLBACK);
 
  cleanup:
     endModelChange(server);
@@ -3552,9 +3604,9 @@ addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
  cleanup:
     if(retval != UA_STATUSCODE_GOOD) {
         if(!UA_NodeId_isNull(&newInputId))
-            deleteNodeInternal(server, newInputId, true, true);
+            deleteNodeInternal(server, newInputId, true, DELETE_ROLLBACK);
         if(!UA_NodeId_isNull(&newOutputId))
-            deleteNodeInternal(server, newOutputId, true, true);
+            deleteNodeInternal(server, newOutputId, true, DELETE_ROLLBACK);
     }
     UA_NodeId_clear(&newInputId);
     UA_NodeId_clear(&newOutputId);
@@ -3618,7 +3670,7 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
                                               outputArgumentsRequestedNewNodeId,
                                               outputArgumentsOutNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        deleteNodeInternal(server, *outNewNodeId, true, true);
+        deleteNodeInternal(server, *outNewNodeId, true, DELETE_ROLLBACK);
     if(retval != UA_STATUSCODE_GOOD || outNewNodeId == &newId)
         UA_NodeId_clear(outNewNodeId);
     return retval;

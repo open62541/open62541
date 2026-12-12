@@ -1039,7 +1039,8 @@ UA_Server_createEventMonitoredItemEx(UA_Server *server,
  * ``NULL`` pointer if this result is not needed.
  *
  * See the Section :ref:`node-lifecycle` on constructors and on attaching
- * user-defined data to nodes.
+ * user-defined data to nodes. See :ref:`server-node-ownership` for the
+ * lifetime of a node and :ref:`server-node-deletion` for recursive deletion.
  *
  * The Section :ref:`default-node-attributes` contains useful starting points
  * for defining node attributes. Forgetting to set the ValueRank or the
@@ -1616,12 +1617,15 @@ UA_Server_setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                                UA_NodeTypeLifecycle lifecycle);
 
 /**
+ * .. _server-node-ownership:
+ *
  * Node Ownership and Locking
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~
  * Every node has an owner responsible for its lifetime. The application
  * (``NULL``) is the default owner. The server uses its ``UA_Server`` pointer
  * and registered drivers use their ``UA_Driver`` pointer. Ownership is
- * independent of the current session and its access rights.
+ * independent of the current session and its access rights. Recursive
+ * :ref:`server-node-deletion` stops at ownership boundaries.
  *
  * The server keeps a stack of node owners. Node constructors use the current
  * owner, even below a parent with a different owner. Network requests and
@@ -1671,16 +1675,14 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
  * callbacks. Attempts to replace a protected field return ``BadNotWritable``.
  * These locks do not prevent value writes or Method calls.
  *
- * ``UA_NODELOCK_DELETE`` protects a node from deletion through DeleteNodes
- * and UA_Server_deleteNode. If any node to be
- * removed has this lock, the operation returns BadNoDeleteRights before
- * running destructors. Local deletion during server shutdown ignores this bit.
+ * ``UA_NODELOCK_DELETE`` prevents deletion through DeleteNodes and
+ * ``UA_Server_deleteNode``. Local deletion by the admin session during server
+ * shutdown ignores this bit.
  *
- * ``UA_Server_getNodeLocks`` reads the mask. ``UA_Server_setNodeLocks`` replaces
- * the full mask.
- * To unlock only the callbacks, clear ``UA_NODELOCK_CALLBACKS`` in the
- * current mask. Passing zero clears all locks. An invalid mask leaves the
- * previous settings intact.
+ * ``UA_Server_setNodeLocks`` replaces the entire mask. To unlock only the
+ * callbacks, read the mask with ``UA_Server_getNodeLocks`` and clear
+ * ``UA_NODELOCK_CALLBACKS`` before setting it again. Passing zero clears all
+ * locks. An invalid mask leaves the previous settings intact.
  *
  * The server and its drivers lock the callbacks they install. A driver that
  * also supplies the node context locks that pointer. When releasing a callback
@@ -1701,12 +1703,10 @@ UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *out
 /**
  * Detailed Node Construction
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~
- * The method pair UA_Server_addNode_begin and _finish splits the AddNodes
- * service in two parts. This is useful if the node shall be modified before
- * finish the instantiation. For example to add children with specific NodeIds.
- * Otherwise, mandatory children (e.g. of an ObjectType) are added with
- * pseudo-random unique NodeIds. Existing children are detected during the
- * _finish part via their matching BrowseName.
+ * Use ``UA_Server_addNode_begin`` and ``UA_Server_addNode_finish`` to modify a
+ * node before instantiation completes. For example, add mandatory children
+ * with specific NodeIds between the two calls. The finish step matches
+ * existing children by BrowseName and generates NodeIds for missing ones.
  *
  * The _begin method:
  *  - creates the node
@@ -1716,9 +1716,9 @@ UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *out
  *  - calls the global and node-type earlyConstructors, if configured.
  *
  * You can add an object node without a parent if you set the parentNodeId and
- * referenceTypeId to UA_NODE_ID_NULL. Then you need to add the parent reference
+ * referenceTypeId to UA_NODEID_NULL. Then you need to add the parent reference
  * and hasTypeDef reference yourself before calling the _finish method.
- * Not that this is only allowed for object nodes.
+ * This is only allowed for Object nodes.
  *
  * The _finish method:
  *  - copies mandatory children
@@ -1753,19 +1753,43 @@ UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,
                          size_t inputArgumentsSize, const UA_Argument *inputArguments,
                          size_t outputArgumentsSize, const UA_Argument *outputArguments);
 
+/**
+ * .. _server-node-deletion:
+ *
+ * Node Deletion
+ * ~~~~~~~~~~~~~
+ * DeleteNodes and ``UA_Server_deleteNode`` recursively remove hierarchical
+ * children with the same owner as the requested node. A child survives if
+ * another hierarchical parent with that owner remains outside the deletion
+ * set. Recursion stops at a change of owner. For example, an application
+ * node added below a driver-owned directory survives removal of the directory.
+ *
+ * ``deleteReferences`` controls whether incoming references to the deleted
+ * nodes are removed. Deletion is recursive with either setting.
+ *
+ * For each requested node the server checks delete access and deletion locks
+ * on the entire deletion set before running any destructors. A denial leaves
+ * that set in place. A deletion lock returns ``BadNoDeleteRights``.
+ *
+ * ``UA_Server_checkDeleteNode`` runs the same checks for the current session
+ * without deleting nodes or running destructors. The result applies to the
+ * current address space. ``UA_Server_deleteNode`` repeats the checks. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_checkDeleteNode(UA_Server *server, UA_NodeId nodeId,
+                          UA_Boolean deleteReferences);
 
-/* Delete the node and optionally all references leading to it. DeleteNodes and
- * this function recursively delete hierarchical children with the same owner
- * as the requested node. A child survives if it has another hierarchical
- * parent with that same owner outside the deletion set. Children with a
- * different owner keep their subtrees. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
                      UA_Boolean deleteReferences);
 
 /**
  * Reference Management
- * ~~~~~~~~~~~~~~~~~~~~ */
+ * ~~~~~~~~~~~~~~~~~~~~
+ * Drivers rely on hierarchical references for recursive cleanup. Between
+ * nodes of the same driver, AddReferences rejects hierarchical cycles and
+ * DeleteReferences requires bidirectional removal and another parent owned
+ * by that driver. Reparent a child by adding the new reference first.
+ * These rules also apply to the C API. */
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
@@ -2218,12 +2242,21 @@ UA_Server_deregisterServerOnNetwork(UA_Server *server,
  * add/remove nodes, or register connections and timers in the server's
  * EventLoop.
  *
+ * Register a driver with ``UA_Server_addDriver`` before it creates or captures
+ * nodes (see :ref:`server-node-ownership`). By default the server has 62
+ * driver slots, including built-in drivers. Registration returns
+ * ``BadResourceUnavailable`` when all slots are occupied. A detached driver
+ * retains its slot while it owns nodes or is on the owner stack. It can
+ * unlock, delete or transfer its nodes and must register again before
+ * acquiring any more. Pop all its owner scopes before freeing it.
+ *
  * A stopped driver may retain nodes for restart. Before freeing itself, the
  * driver deletes every node it still owns in the order its resources require.
  * Each driver keeps its own cleanup roots and starts recursive deletion there.
- * If it detaches an owned subtree, it keeps that root as well. On surviving
- * nodes the driver releases callbacks and contexts that depend on it, and
- * removes references it added between surviving nodes. */
+ * When transferring a node, account for any children that become independent
+ * roots. Transfer their ownership too or keep them for separate deletion.
+ * On surviving nodes the driver releases callbacks and contexts that depend
+ * on it, and removes references it added between surviving nodes. */
 
 /* GENERIC permits multiple instances. Other driver types
  * can be added only once to a server. */

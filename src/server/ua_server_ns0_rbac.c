@@ -178,7 +178,7 @@ addRoleRepresentation(UA_Server *server, UA_Role *role) {
         res = addRoleProperty(server, role->roleId, "Endpoints",
                               &UA_TYPES[UA_TYPES_ENDPOINTTYPE], endpoints);
     if(res != UA_STATUSCODE_GOOD)
-        deleteNodeWithCurrentSession(server, role->roleId, true);
+        deleteNodeWithCurrentSession(server, role->roleId, true, NULL);
     return res;
 }
 
@@ -187,7 +187,7 @@ UA_StatusCode
 removeRoleRepresentation(UA_Server *server, const UA_NodeId *roleId) {
     if(!server || !roleId)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    return deleteNodeWithCurrentSession(server, *roleId, true);
+    return deleteNodeWithCurrentSession(server, *roleId, true, NULL);
 }
 
 /* Method callbacks */

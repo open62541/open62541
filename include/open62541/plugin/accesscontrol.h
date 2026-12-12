@@ -103,7 +103,9 @@ struct UA_AccessControl {
                                     const UA_NodeId *sessionId, void *sessionContext,
                                     const UA_AddReferencesItem *item);
 
-    /* Allow deleting a node */
+    /* Check the requested node and each descendant selected for deletion.
+     * UA_Server_checkDeleteNode and the subsequent deletion each invoke this
+     * hook. The admin and null sessions bypass the access control plugin. */
     UA_Boolean (*allowDeleteNode)(UA_Server *server, UA_AccessControl *ac,
                                   const UA_NodeId *sessionId, void *sessionContext,
                                   const UA_DeleteNodesItem *item);

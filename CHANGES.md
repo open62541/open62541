@@ -3,6 +3,30 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Node ownership and locking
+
+Node constructors use the current owner, which defaults to the application
+(`NULL`). Use `UA_Server_pushNodeOwner` and `UA_Server_popNodeOwner` to create
+nodes for a registered driver or the server. `UA_Server_getCurrentNodeOwner`
+returns the active owner. The current session still determines access rights.
+
+`UA_Server_getNodeOwner` returns a node's owner. `UA_Server_transferNodeOwnership`
+checks the expected previous owner and transfers one node to the current
+owner, preserving its locks. Only the current owner can use
+`UA_Server_setNodeLocks` to replace the mask read by `UA_Server_getNodeLocks`.
+Locks protect the context, callbacks and deletion, including through the C API.
+Custom nodestores must preserve `UA_NodeHead.ownerIndex` and
+`UA_NodeHead.lockMask` when copying nodes.
+
+Recursive deletion stops at ownership boundaries and preserves children
+with another surviving parent of the same owner. The server checks delete
+access and locks for every node selected for removal before running any
+destructors. Access control plugins can now receive `allowDeleteNode` for
+descendants and during `UA_Server_checkDeleteNode`.
+
+Register drivers before they create or capture nodes. A driver must delete
+or transfer its nodes before being freed.
+
 ### Optional Nodestore callbacks for editing and browsing references
 
 `UA_Nodestore` has a new optional callback. `editReference` adds or removes

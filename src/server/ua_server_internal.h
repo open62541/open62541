@@ -840,8 +840,14 @@ UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
 /******************************************/
 /* Internal function calls, without locks */
 /******************************************/
+/* With a driver, skip roots that have disappeared or changed owner. */
 UA_StatusCode
-deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences);
+checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
+                const UA_Driver *driver);
+
+UA_StatusCode
+deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
+                             UA_Boolean deleteReferences, const UA_Driver *driver);
 
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,

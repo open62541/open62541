@@ -324,6 +324,48 @@ START_TEST(nodeOwnership) {
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
 
+static UA_Boolean
+transferChildOnDelete(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                      void *context, const UA_DeleteNodesItem *item) {
+    if(UA_NodeId_equal(&item->nodeId, (const UA_NodeId*)context)) {
+        ck_assert_uint_eq(UA_Server_pushNodeOwner(s, s), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_transferNodeOwnership(s, item->nodeId, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setNodeLocks(s, item->nodeId, UA_NODELOCK_DELETE),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_popNodeOwner(s), UA_STATUSCODE_GOOD);
+    }
+    return true;
+}
+
+START_TEST(deleteChildTransferredByAccessHook) {
+    UA_NodeId parent, child, session;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Parent"), UA_NS0ID(FOLDERTYPE),
+        UA_ObjectAttributes_default, NULL, &parent), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, &child), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, &child, &session), UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->accessControl.allowDeleteNode = transferChildOnDelete;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, parent, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, child, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, server);
+    UA_NodeId_clear(&parent);
+    UA_NodeId_clear(&child);
+} END_TEST
+
+static UA_Boolean
+allowExceptChild(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                 void *context, const UA_DeleteNodesItem *item) {
+    return context && !UA_NodeId_equal((const UA_NodeId*)context, &item->nodeId);
+}
+
 START_TEST(deleteNodeRespectsOwnership) {
     UA_Driver driver;
     memset(&driver, 0, sizeof(driver));
@@ -347,18 +389,43 @@ START_TEST(deleteNodeRespectsOwnership) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     UA_Client *client = connectClient();
+    UA_NodeId network;
+    ck_assert_uint_eq(UA_Client_addObjectNode(client, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Network child"), UA_NS0ID(FOLDERTYPE),
+        UA_ObjectAttributes_default, &network), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Client_deleteReference(client, child, UA_NS0ID(ORGANIZES), false,
+        UA_EXPANDEDNODEID_NODEID(parent), true), UA_STATUSCODE_BADREFERENCENOTALLOWED);
     ck_assert_uint_eq(UA_Client_deleteNode(client, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
     UA_Client_delete(client);
     ck_assert_uint_eq(UA_Server_deleteNode(server, child, false), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_checkDeleteNode(server, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
     ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, child, 0), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(UA_Server_deleteNode(server, child, true), UA_STATUSCODE_BADNODELETERIGHTS);
     ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, child, 0), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_checkDeleteNode(server, parent, true), UA_STATUSCODE_GOOD);
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, &child, &session), UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->accessControl.allowDeleteNode = allowExceptChild;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_checkDeleteNode(server, parent, true),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, parent, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, child, &cls), UA_STATUSCODE_GOOD);
     /* The application's second reference to child does not keep it alive. */
     ck_assert_uint_eq(UA_Server_addReference(server, app, UA_NS0ID(ORGANIZES),
         UA_EXPANDEDNODEID_NODEID(child), true), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(UA_Server_deleteReference(server, parent, UA_NS0ID(ORGANIZES), true,
+        UA_EXPANDEDNODEID_NODEID(child), true), UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    ck_assert_uint_eq(UA_Server_addReference(server, child, UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(parent), true), UA_STATUSCODE_BADREFERENCENOTALLOWED);
 
     /* A second parent with the same owner keeps shared alive. */
     UA_NodeId otherParent, shared;
@@ -372,10 +439,20 @@ START_TEST(deleteNodeRespectsOwnership) {
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addReference(server, otherParent, UA_NS0ID(ORGANIZES),
         UA_EXPANDEDNODEID_NODEID(shared), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, parent, UA_NS0ID(ORGANIZES), true,
+        UA_EXPANDEDNODEID_NODEID(shared), false), UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, parent, UA_NS0ID(ORGANIZES), true,
+        UA_EXPANDEDNODEID_NODEID(shared), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server, parent, UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(shared), true), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, app, UA_NODELOCK_DELETE), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_GOOD);
     const void *owner;
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, parent, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, network, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(owner);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, network, true), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&network);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, child, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, app, &owner), UA_STATUSCODE_GOOD);
     ck_assert_ptr_null(owner);
@@ -945,6 +1022,7 @@ static Suite *testSuite_nodeManagement(void) {
     tcase_add_test(tc_ctx, nodeOwnerStack);
     tcase_add_test(tc_ctx, driverOwnerSlots);
     tcase_add_test(tc_ctx, deleteNodeRespectsOwnership);
+    tcase_add_test(tc_ctx, deleteChildTransferredByAccessHook);
     tcase_add_test(tc_ctx, ownershipOfMethodArguments);
     tcase_add_test(tc_ctx, nodeLocks);
     tcase_add_test(tc_ctx, nodeContext_getSet);
