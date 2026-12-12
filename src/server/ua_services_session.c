@@ -80,9 +80,9 @@ cleanupSessionEntry(UA_Server *server, session_list_entry *entry) {
 #endif
     notifySession(server, session, UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CLOSED);
 
-    /* Callback into userland access control. The session context remains valid
-     * until this delayed teardown runs. */
-    if(server->config.accessControl.closeSession) {
+    /* Only network sessions participate in the AccessControl lifecycle. */
+    UA_Boolean networkSession = !UA_NodeId_isNull(&session->authenticationToken);
+    if(networkSession && server->config.accessControl.closeSession) {
         UA_SESSION_CALLBACK(server,
             server->config.accessControl.
                 closeSession(server, &server->config.accessControl,
@@ -92,13 +92,18 @@ cleanupSessionEntry(UA_Server *server, session_list_entry *entry) {
     /* Reserve both keys through teardown. Until detach, the bound channel can
      * still distinguish a closed session from an unknown token. */
     ZIP_REMOVE(UA_SessionIdTree, &server->sessionsById, entry);
-    ZIP_REMOVE(UA_SessionTokenTree, &server->sessionsByToken, entry);
+    if(networkSession)
+        ZIP_REMOVE(UA_SessionTokenTree, &server->sessionsByToken, entry);
     UA_Session_clear(session, server);
     UA_free(entry);
 }
 
 static void
 finishSessionCleanup(UA_Server *server, session_list_entry *entry) {
+    if(entry->notifyingCreation) {
+        entry->cleanupAfterPop = true;
+        return;
+    }
     /* A delayed response may have yielded because all stack slots were in use. */
     UA_AsyncResponse *ar;
     TAILQ_FOREACH(ar, &server->asyncManager.responses, pointers) {
@@ -634,14 +639,15 @@ purgeOldestUnactivatedSession(UA_Server *server) {
     return true;
 }
 
-/* Creates and adds a session. But it is not yet attached to a secure channel. */
-UA_StatusCode
-UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
-                  const UA_CreateSessionRequest *request, UA_Session **session) {
+/* A network request supplies its timeout and gets an authentication token.
+ * A local session is activated here and can only be looked up by session id. */
+static UA_StatusCode
+createSession(UA_Server *server, UA_SecureChannel *channel,
+              const UA_CreateSessionRequest *request, void *context, UA_Session **session) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(server->state == UA_LIFECYCLESTATE_STOPPING ||
-       server->state == UA_LIFECYCLESTATE_STOPPED)
+       (request && server->state == UA_LIFECYCLESTATE_STOPPED))
         return UA_STATUSCODE_BADSHUTDOWN;
 
     if(server->config.maxSessions != 0 &&
@@ -671,44 +677,72 @@ UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
     /* Initialize the Session */
-    UA_Session_init(&newentry->session);
+    UA_Session *created = &newentry->session;
+    UA_Session_init(created);
     do {
-        newentry->session.sessionId = UA_NODEID_GUID(1, UA_Guid_random());
-    } while(ZIP_FIND(UA_SessionIdTree, &server->sessionsById, &newentry->session.sessionId));
-    do {
-        newentry->session.authenticationToken = UA_NODEID_GUID(1, UA_Guid_secureRandom());
-    } while(ZIP_FIND(UA_SessionTokenTree, &server->sessionsByToken,
-                     &newentry->session.authenticationToken));
-
-    newentry->session.timeout = server->config.maxSessionTimeout;
-    if(request->requestedSessionTimeout <= server->config.maxSessionTimeout &&
-       request->requestedSessionTimeout > 0)
-        newentry->session.timeout = request->requestedSessionTimeout;
-
-    /* Attach the session to the channel. But don't activate for now. */
-    if(channel)
-        UA_Session_attachToSecureChannel(server, &newentry->session, channel);
-
-    UA_EventLoop *el = server->config.eventLoop;
-    UA_DateTime now = el->dateTime_now(el);
-    UA_DateTime nowMonotonic = el->dateTime_nowMonotonic(el);
-    UA_Session_updateLifetime(&newentry->session, now, nowMonotonic);
+        created->sessionId = UA_NODEID_GUID(1, UA_Guid_random());
+    } while(ZIP_FIND(UA_SessionIdTree, &server->sessionsById, &created->sessionId));
+    created->context = context;
+    if(request) {
+        do {
+            created->authenticationToken = UA_NODEID_GUID(1, UA_Guid_secureRandom());
+        } while(ZIP_FIND(UA_SessionTokenTree, &server->sessionsByToken,
+                         &created->authenticationToken));
+        ZIP_INSERT(UA_SessionTokenTree, &server->sessionsByToken, newentry);
+        created->timeout = server->config.maxSessionTimeout;
+        if(request->requestedSessionTimeout <= created->timeout &&
+           request->requestedSessionTimeout > 0)
+            created->timeout = request->requestedSessionTimeout;
+        if(channel)
+            UA_Session_attachToSecureChannel(server, created, channel);
+        UA_EventLoop *el = server->config.eventLoop;
+        UA_Session_updateLifetime(created, el->dateTime_now(el), el->dateTime_nowMonotonic(el));
+    } else {
+        created->validTill = UA_INT64_MAX;
+        created->state = UA_SESSIONSTATE_ACTIVATED;
+        server->activeSessionCount++;
+        server->serverDiagnosticsSummary.cumulatedSessionCount++;
+    }
 
     /* Add to the server */
     LIST_INSERT_HEAD(&server->sessions, newentry, pointers);
     ZIP_INSERT(UA_SessionIdTree, &server->sessionsById, newentry);
-    ZIP_INSERT(UA_SessionTokenTree, &server->sessionsByToken, newentry);
     server->sessionCount++;
 
-    /* Notify the application */
-    notifySession(server, &newentry->session,
-                  UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED);
-    if(newentry->session.state == UA_SESSIONSTATE_CLOSED)
+    /* A callback may close this session, even before the EventLoop is running. */
+    newentry->notifyingCreation = true;
+    notifySession(server, created, UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED);
+    if(!request && created->state == UA_SESSIONSTATE_ACTIVATED)
+        notifySession(server, created, UA_APPLICATIONNOTIFICATIONTYPE_SESSION_ACTIVATED);
+    newentry->notifyingCreation = false;
+    if(created->state == UA_SESSIONSTATE_CLOSED) {
+        if(newentry->cleanupAfterPop)
+            finishSessionCleanup(server, newentry);
         return UA_STATUSCODE_BADSESSIONCLOSED;
+    }
 
-    /* Return */
-    *session = &newentry->session;
+    *session = created;
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
+                  const UA_CreateSessionRequest *request, UA_Session **session) {
+    UA_assert(request);
+    return createSession(server, channel, request, NULL, session);
+}
+
+UA_StatusCode
+UA_Server_createSession(UA_Server *server, void *sessionContext, UA_NodeId *outSessionId) {
+    if(!server || !outSessionId)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Session *session;
+    UA_StatusCode res = createSession(server, NULL, NULL, sessionContext, &session);
+    if(res == UA_STATUSCODE_GOOD)
+        *outSessionId = session->sessionId; /* Guid NodeId */
+    unlockServer(server);
+    return res;
 }
 
 /* UACP exchanges the ApplicationInstanceCertificate in the asymmetric OPN

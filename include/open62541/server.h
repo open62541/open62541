@@ -351,7 +351,7 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  *
  * Session Handling
  * ----------------
- * Sessions are managed via the OPC UA Session Service Set (CreateSession,
+ * Network sessions are managed via the OPC UA Session Service Set (CreateSession,
  * ActivateSession, CloseSession). Session identifiers are Guid-NodeIds.
  *
  * During activation the :ref:`access-control` plugin authenticates the user
@@ -401,8 +401,21 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * Return from that callback before waiting for another thread that needs the server.
  * Functions called directly by application code share the enclosing scope. */
 
-void UA_EXPORT
-UA_Server_setAdminSessionContext(UA_Server *server, void *context);
+/* Get or replace the context pointer of a live local or network session.
+ * Pass NULL for the admin session, or use its session id. The null NodeId
+ * identifies the sessionless context and returns BadSessionIdInvalid.
+ * The application manages the lifetime of the pointer. For a network session,
+ * coordinate replacements with the AccessControl plugin, which receives the
+ * current pointer on reactivation and close. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getSessionContext(UA_Server *server, const UA_NodeId *sessionId,
+                            void **context);
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_setSessionContext(UA_Server *server, const UA_NodeId *sessionId,
+                            void *context);
+
+#define UA_Server_setAdminSessionContext(server, context) \
+    ((void)UA_Server_setSessionContext((server), NULL, (context)))
 
 /* Push a session by id. Pass NULL for admin or &UA_NODEID_NULL for the null
  * session. A successful push holds the server lock until its matching pop.
@@ -429,7 +442,20 @@ UA_Server_popSession(UA_Server *server);
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_getCurrentSessionId(UA_Server *server, UA_NodeId *outSessionId);
 
-/* Close a session and reject new requests immediately. While the server is
+/* Create an active local session and return its id. The optional context is
+ * available to callbacks from creation onwards. Push the id to run local
+ * services under this session's access rights. Local sessions count towards
+ * maxSessions and live until explicit close or server shutdown. They have no
+ * network authentication token. The application owns the context.
+ *
+ * With RBAC enabled, assign registered role NodeIds to the session using
+ * UA_Server_setSessionAttribute with the qualified name "0:roles". */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_createSession(UA_Server *server, void *sessionContext,
+                        UA_NodeId *outSessionId);
+
+/* Close a local or network session and reject new requests immediately.
+ * Closing the admin session returns BadInvalidState. While the server is
  * running, final notifications and session-context cleanup occur asynchronously,
  * after outstanding service responses. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE

@@ -3568,12 +3568,6 @@ UA_Server_getMethodNodeCallback(UA_Server *server,
 /* Lifecycle Management */
 /************************/
 
-void UA_EXPORT
-UA_Server_setAdminSessionContext(UA_Server *server,
-                                 void *context) {
-    server->adminSession.context = context;
-}
-
 static UA_StatusCode
 setNodeTypeLifecycleCallback(UA_Node *node, void *context /* UA_NodeTypeLifecycle */) {
     UA_NodeTypeLifecycle *lifecycle = (UA_NodeTypeLifecycle*)context;

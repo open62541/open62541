@@ -41,7 +41,8 @@ void UA_Session_clear(UA_Session *session, UA_Server* server) {
 #endif
 
 #ifdef UA_ENABLE_DIAGNOSTICS
-    deleteNode(server, session->sessionId, true);
+    if(session == &server->adminSession || !UA_NodeId_isNull(&session->authenticationToken))
+        deleteNode(server, session->sessionId, true);
 #endif
 
     UA_Session_detachFromSecureChannel(server, session);
@@ -183,8 +184,10 @@ UA_Session_generateNonce(UA_Session *session) {
 void
 UA_Session_updateLifetime(UA_Session *session, UA_DateTime now,
                           UA_DateTime nowMonotonic) {
-    session->validTill = nowMonotonic +
-        (UA_DateTime)(session->timeout * UA_DATETIME_MSEC);
+    /* Local sessions, including admin, have an unlimited lifetime. */
+    if(session->validTill != UA_INT64_MAX)
+        session->validTill = nowMonotonic +
+            (UA_DateTime)(session->timeout * UA_DATETIME_MSEC);
 #ifdef UA_ENABLE_DIAGNOSTICS
     session->diagnostics.clientLastContactTime = now;
 #endif
@@ -310,9 +313,39 @@ UA_Session_queuePublishReq(UA_Session *session, UA_PublishResponseEntry* entry,
 /* Session Handling */
 
 UA_StatusCode
+UA_Server_getSessionContext(UA_Server *server, const UA_NodeId *sessionId, void **context) {
+    if(!server || !context)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
+    UA_StatusCode res = UA_STATUSCODE_BADSESSIONIDINVALID;
+    if(session) {
+        *context = session->context;
+        res = UA_STATUSCODE_GOOD;
+    }
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_setSessionContext(UA_Server *server, const UA_NodeId *sessionId, void *context) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
+    UA_StatusCode res = UA_STATUSCODE_BADSESSIONIDINVALID;
+    if(session) {
+        session->context = context;
+        res = UA_STATUSCODE_GOOD;
+    }
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
 UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId) {
     lockServer(server);
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
     if(!session) {
         unlockServer(server);
         return UA_STATUSCODE_BADSESSIONIDINVALID;

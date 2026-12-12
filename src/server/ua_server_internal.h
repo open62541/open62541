@@ -105,6 +105,7 @@ typedef struct RegisteredServerRecord {
 typedef struct session_list_entry {
     UA_DelayedCallback cleanupCallback;
     UA_Boolean cleanupAfterPop;
+    UA_Boolean notifyingCreation;
     LIST_ENTRY(session_list_entry) pointers;
     ZIP_ENTRY(session_list_entry) idTreeEntry;
     ZIP_ENTRY(session_list_entry) tokenTreeEntry;

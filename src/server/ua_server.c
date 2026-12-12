@@ -293,18 +293,19 @@ stopDrivers(UA_Server *server) {
 }
 
 static UA_Boolean
-testStoppedCondition(UA_Server *server) {
-    /* Session teardown uses delayed EventLoop callbacks. Do not stop the
-     * EventLoop while any Session is still live or awaiting cleanup. */
-    if(server->sessionCount > 0 || server->sessionCleanupPending > 0)
-        return false;
-
+driversStopped(UA_Server *server) {
     /* Check if there are remaining drivers that did not fully stop */
     for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
         if(drv->state != UA_LIFECYCLESTATE_STOPPED)
             return false;
     }
     return true;
+}
+
+static UA_Boolean
+testStoppedCondition(UA_Server *server) {
+    return server->sessionCount == 0 && server->sessionCleanupPending == 0 &&
+        driversStopped(server);
 }
 
 /* Check completion without iterating the EventLoop. The caller holds the
@@ -369,7 +370,7 @@ UA_Server_delete(UA_Server *server) {
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
     if(server->state != UA_LIFECYCLESTATE_STOPPED ||
-       !testStoppedCondition(server)) {
+       server->sessionCleanupPending != 0 || !driversStopped(server)) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                      "The server must be fully stopped before it can be deleted");
         unlockServer(server);
@@ -380,15 +381,11 @@ UA_Server_delete(UA_Server *server) {
     server->state = UA_LIFECYCLESTATE_STOPPING;
     server->asyncManager.driver.server = NULL;
 
-    /* All Session cleanup must complete during shutdown, before the EventLoop
-     * and its delayed callbacks are destroyed. */
-    if(LIST_FIRST(&server->sessions) != NULL ||
-       server->sessionCleanupPending != 0) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "Cannot delete the server while Session cleanup is pending");
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    /* Finish cleanup of sessions created before startup without scheduling
+     * callbacks on an EventLoop that can outlive the server. */
+    session_list_entry *entry;
+    while((entry = LIST_FIRST(&server->sessions)))
+        UA_Session_remove(server, &entry->session, UA_SHUTDOWNREASON_CLOSE);
     UA_Array_delete(server->namespaces, server->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS
