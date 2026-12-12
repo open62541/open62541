@@ -207,7 +207,15 @@ START_TEST(listenUDPAddressArrayUsesPerElementLength) {
 
 /* A configured address array where one entry cannot be resolved must still open
  * a listener on the entries that can, and report success (like the TCP path).
- * Before the fix the first failing entry aborted the whole call. */
+ * Before the fix a failing entry aborted the whole call and the already-opened
+ * listener was discarded.
+ *
+ * The bindable entry is listed first so the check is deterministic on both the
+ * host resolver and the lwIP resolver used in CI: lwIP's getaddrinfo fails every
+ * lookup that follows a failed one, so a leading unresolvable entry would also
+ * break resolution of the valid entry. With the valid entry first, the listener
+ * is established on a clean resolver and the trailing unresolvable entry must not
+ * veto it. */
 START_TEST(listenUDPArraySucceedsIfAnyAddressBinds) {
     setupEL();
     el->start(el);
@@ -216,8 +224,8 @@ START_TEST(listenUDPArraySucceedsIfAnyAddressBinds) {
     UA_Boolean listen = true;
     UA_Boolean validate = true;
     UA_String addresses[2] = {
-        UA_STRING_STATIC("300.300.300.300"), /* does not resolve */
-        UA_STRING_STATIC("127.0.0.1")        /* binds */
+        UA_STRING_STATIC("127.0.0.1"),       /* binds */
+        UA_STRING_STATIC("300.300.300.300")  /* does not resolve */
     };
 
     UA_KeyValuePair params[4];
