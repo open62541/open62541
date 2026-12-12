@@ -214,6 +214,20 @@ struct UA_FileTransferBackend {
  * Construction and Parameters
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~
  *
+ * At first start the driver takes :ref:`ownership <server-node-ownership>`
+ * of an existing application root and the matching file and directory Objects
+ * and Properties it manages. Removing a storage entry or freeing the driver
+ * deletes the corresponding nodes it still owns. Unrelated children survive.
+ * Stopping the driver keeps its nodes for restart.
+ *
+ * To serve nodes owned by the server or another driver, transfer the Object
+ * and its managed Properties to the file transfer driver before it starts.
+ * Transfer them back before freeing the driver to keep them. The driver
+ * detaches its Property callbacks and contexts when freed. It does not
+ * restore previous value sources. A detached Size reads as Bad_NotSupported.
+ * Object contexts remain untouched, including those set by constructors.
+ * Use ``UA_Server_getNodeOwner`` to identify the driver of a captured Object.
+ *
  * Set ``driver->params`` before UA_Server_addDriver(). The driver reads them at
  * every start; all keys are in namespace 0. A known key with another type than
  * listed fails the start with Bad_InvalidArgument. Intervals are milliseconds.
@@ -268,7 +282,7 @@ struct UA_FileTransferBackend {
 /* Description of the root Object. Fields left zero select the defaults. The
  * description is only used during the construction. */
 typedef struct {
-    UA_NodeId nodeId;          /* Existing Object to reuse, or NodeId to create.
+    UA_NodeId nodeId;          /* Existing Object to manage, or NodeId to create.
                                * Null creates a NodeId in namespace 1. */
     UA_NodeId parentNodeId;    /* Default: Objects folder */
     UA_NodeId referenceTypeId; /* Default: HasComponent */
@@ -288,20 +302,14 @@ typedef struct {
  * Ambiguous or incompatible entries are rejected; unrelated nodes stay
  * untouched.
  *
- * The bound Objects get the driver as context, also while it is stopped. A
- * reused root is bound at the first start. Freeing the driver removes the
- * nodes it created and restores the contexts of reused Objects and the values,
- * sources and contexts of their Properties. Reused Objects stay when their
- * storage entry disappears, but Delete and successful moves delete them like
- * created ones. Before an Object is deleted, the context from its construction
- * or reuse is restored for the lifecycle destructors of the application.
- *
  * While started, the drivers serve the standard Methods: the shared Method
  * nodes of Namespace Zero and the copies that subtypes inherit. Other Methods
  * of subtypes stay with the application, see
- * UA_FileTransferDriver_getHandleInfo(). The drivers own these Method nodes:
- * the first start replaces callbacks of the application, the last stop
- * removes them. FileType and TemporaryFileTransferType Objects that the
+ * UA_FileTransferDriver_getHandleInfo(). The first driver to start installs
+ * and locks the shared Method callbacks. The last driver to stop removes
+ * callbacks it still owns and clears their callback lock. An application
+ * context and its lock are preserved across stop and restart on these Methods.
+ * FileType and TemporaryFileTransferType Objects that the
  * application serves without a driver need Method nodes of their own.
  *
  * On success, the backend struct is copied and the driver owns its context. On
@@ -634,7 +642,7 @@ typedef struct {
  *        copied. The application retains ownership of options->context.
  * @param description TemporaryFileTransferType Object configuration, or NULL
  *        for the defaults. An existing Object of this type or a subtype can
- *        be reused. The description is only used during this call.
+ *        be captured as described above. The description is used only during this call.
  * @param outNodeId Optional output for the root NodeId. Written only on
  *        success; release the returned copy with UA_NodeId_clear().
  * @param outDriver Required output for the stopped driver. Set to NULL on

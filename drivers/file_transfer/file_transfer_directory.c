@@ -633,8 +633,8 @@ createChild(UA_Server *server, FTEntry *directory, const UA_String name,
 static UA_StatusCode
 resolveWritableDirectory(UA_Server *server, const UA_NodeId *sessionId,
                           void *sessionContext, const UA_NodeId *objectId,
-                          void *objectContext, FTEntry **outNode) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+                          FTEntry **outNode) {
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     if(!node->isDirectory || node->zombie)
@@ -653,7 +653,7 @@ createDirectoryMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                                 size_t outputSize, UA_Variant *output) {
     FTEntry *dirNode;
     UA_StatusCode res = resolveWritableDirectory(server, sessionId, sessionContext,
-                                                 objectId, objectContext, &dirNode);
+                                                 objectId, &dirNode);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -677,7 +677,7 @@ createFileMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                           size_t outputSize, UA_Variant *output) {
     FTEntry *dirNode;
     UA_StatusCode res = resolveWritableDirectory(server, sessionId, sessionContext,
-                                                 objectId, objectContext, &dirNode);
+                                                 objectId, &dirNode);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     FileTransferDriver *ftd = dirNode->driver;
@@ -726,7 +726,7 @@ deleteMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                      size_t outputSize, UA_Variant *output) {
     FTEntry *dirNode;
     UA_StatusCode res = resolveWritableDirectory(server, sessionId, sessionContext,
-                                                 objectId, objectContext, &dirNode);
+                                                 objectId, &dirNode);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     FileTransferDriver *ftd = dirNode->driver;
@@ -736,7 +736,7 @@ deleteMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
     UA_NodeId *objectToDelete = (UA_NodeId*)input[0].data;
 
     /* The Object must be a direct child in the managed storage tree. */
-    FTEntry *target = findFTEntry(ftd, objectToDelete);
+    FTEntry *target = resolveFTEntry(server, objectToDelete);
     if(!target || target->zombie || target->parent != dirNode)
         return UA_STATUSCODE_BADNOTFOUND;
 
@@ -747,6 +747,8 @@ deleteMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
     FTTreeAccess access = {server, ftd, sessionId,
                            sessionContext, false, true};
     res = checkTreeAccess(&access, target->path, target->isDirectory);
+    if(res == UA_STATUSCODE_GOOD)
+        res = checkRemoveSubtree(target);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -760,8 +762,7 @@ deleteMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
         return res;
     }
 
-    deleteSubtree(server, target);
-    return UA_STATUSCODE_GOOD;
+    return removeSubtree(server, target);
 }
 
 static UA_StatusCode
@@ -770,7 +771,7 @@ moveOrCopyMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                           void *methodContext, const UA_NodeId *objectId,
                           void *objectContext, size_t inputSize, const UA_Variant *input,
                           size_t outputSize, UA_Variant *output) {
-    FTEntry *dirNode = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *dirNode = resolveFTEntry(server, objectId);
     if(!dirNode)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     if(!dirNode->isDirectory || dirNode->zombie)
@@ -790,11 +791,11 @@ moveOrCopyMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
     UA_String newName = *(UA_String*)input[3].data;
 
     /* The Object must be a direct child in the managed storage tree. */
-    FTEntry *source = findFTEntry(ftd, objectToMoveOrCopy);
+    FTEntry *source = resolveFTEntry(server, objectToMoveOrCopy);
     if(!source || source->zombie || source->parent != dirNode)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    FTEntry *targetDir = resolveFTEntryById(server, targetDirectory);
+    FTEntry *targetDir = resolveFTEntry(server, targetDirectory);
     if(!targetDir)
         return UA_STATUSCODE_BADNOTFOUND;
     if(!targetDir->isDirectory || targetDir->zombie)
@@ -880,6 +881,12 @@ moveOrCopyMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
         goto cleanup;
     }
 
+    if(!createCopy) {
+        res = checkRemoveSubtree(source);
+        if(res != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
+
     UA_Boolean isDir = source->isDirectory;
     UA_FileTransferBackend *srcB = &source->driver->backend;
     UA_FileTransferBackend *dstB = &targetDir->driver->backend;
@@ -888,7 +895,7 @@ moveOrCopyMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
         /* Within one backend a move is an atomic rename */
         res = dstB->rename(dstB, source->path, destPath);
         if(res == UA_STATUSCODE_GOOD)
-            deleteSubtree(server, source); /* Invalidates source */
+            res = removeSubtree(server, source); /* Invalidates source */
     } else {
         /* A copy, or a move to another mount: copy to the target backend and
          * delete from the source backend. A file that cannot be deleted is
@@ -899,7 +906,7 @@ moveOrCopyMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
         if(res == UA_STATUSCODE_GOOD && !createCopy) {
             deleteRes = deleteBackendTree(srcB, source->path, isDir, &access);
             if(deleteRes == UA_STATUSCODE_GOOD) {
-                deleteSubtree(server, source); /* Invalidates source */
+                res = removeSubtree(server, source); /* Invalidates source */
             } else if(!isDir) {
                 dstB->remove(dstB, destPath);
                 res = deleteRes;

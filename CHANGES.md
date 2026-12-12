@@ -25,7 +25,10 @@ destructors. Access control plugins can now receive `allowDeleteNode` for
 descendants and during `UA_Server_checkDeleteNode`.
 
 Register drivers before they create or capture nodes. A driver must delete
-or transfer its nodes before being freed.
+or transfer its nodes before being freed. In particular, FileTransfer can
+take ownership of existing application nodes at first start and delete them
+when the driver is freed. Use `UA_Server_getNodeOwner` to identify the driver
+of a captured Object. Its context remains available to the application.
 
 ### Optional Nodestore callbacks for editing and browsing references
 
