@@ -9,6 +9,15 @@ diff --git a/Directory.Packages.props b/Directory.Packages.props
      <PackageVersion Include="Microsoft.Bcl.HashCode" Version="6.0.0" />
      <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.0" />
      <PackageVersion Include="Microsoft.Extensions.Configuration" Version="10.0.2" />
+@@ -52,7 +53,7 @@
+     <PackageVersion Include="System.IO.Compression" Version="4.3.0" />
+     <PackageVersion Include="System.Net.NetworkInformation" Version="4.3.0" />
+     <PackageVersion Include="System.Collections.Immutable" Version="10.0.2" />
+-    <PackageVersion Include="System.Text.Json" Version="10.0.2" />
++    <PackageVersion Include="System.Text.Json" Version="10.0.16" />
+     <PackageVersion Include="System.Private.Uri" Version="4.3.2" />
+     <PackageVersion Include="System.Runtime.InteropServices.RuntimeInformation" Version="4.3.0" />
+     <PackageVersion Include="System.Security.Cryptography.Cng" Version="5.0.0" />
 diff --git a/Stack/Opc.Ua.Bindings.Https/Opc.Ua.Bindings.Https.csproj b/Stack/Opc.Ua.Bindings.Https/Opc.Ua.Bindings.Https.csproj
 --- a/Stack/Opc.Ua.Bindings.Https/Opc.Ua.Bindings.Https.csproj
 +++ b/Stack/Opc.Ua.Bindings.Https/Opc.Ua.Bindings.Https.csproj
