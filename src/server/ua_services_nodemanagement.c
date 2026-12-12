@@ -1971,8 +1971,6 @@ addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
     UA_NODESTORE_RELEASE(server, node);
     if(type)
         UA_NODESTORE_RELEASE(server, type);
-    if(retval != UA_STATUSCODE_GOOD)
-        deleteNode(server, *nodeId, true);
     return retval;
 }
 
@@ -1994,8 +1992,10 @@ Operation_addNode(UA_Server *server,
         if(result->statusCode == UA_STATUSCODE_GOOD)
             recordModelChangeEvent(server, &result->addedNodeId,
                                    UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
-        else
-            UA_NodeId_clear(&result->addedNodeId); /* _finish deleted the node */
+        else {
+            deleteNode(server, result->addedNodeId, true);
+            UA_NodeId_clear(&result->addedNodeId);
+        }
     }
     endModelChange(server);
 }
@@ -3241,28 +3241,19 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    /* Set the value source */
     retval = setVariableNode_callbackValueSource(server, *outNewNodeId, evs);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    /* Typecheck and add references to parent and type definition */
-    retval = addNode_addRefs(server, outNewNodeId, &parentNodeId,
-                             &referenceTypeId, &typeDefinition);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    retval = callEarlyConstructors(server, outNewNodeId);
-    if(retval != UA_STATUSCODE_GOOD) {
-        deleteNode(server, *outNewNodeId, true);
-        goto cleanup;
-    }
-
-    /* Call the constructors */
-    retval = addNode_finish(server, outNewNodeId);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addNode_addRefs(server, outNewNodeId, &parentNodeId,
+                                 &referenceTypeId, &typeDefinition);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = callEarlyConstructors(server, outNewNodeId);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addNode_finish(server, outNewNodeId);
     if(retval == UA_STATUSCODE_GOOD)
         recordModelChangeEvent(server, outNewNodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
+    else
+        deleteNode(server, *outNewNodeId, true);
 
  cleanup:
     endModelChange(server);
@@ -3282,7 +3273,7 @@ static const UA_NodeId hasproperty = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASPRO
 static const UA_NodeId propertytype = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_PROPERTYTYPE}};
 
 static UA_StatusCode
-UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
+addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
                                  UA_MethodCallback method,
                                  const size_t inputArgumentsSize,
                                  const UA_Argument *inputArguments,
@@ -3309,28 +3300,27 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
 
     retval = br.statusCode;
     if(retval != UA_STATUSCODE_GOOD) {
-        deleteNode(server, nodeId, true);
         UA_BrowseResult_clear(&br);
         return retval;
     }
 
     /* Filter out the argument nodes */
-    UA_NodeId inputArgsId = UA_NODEID_NULL;
-    UA_NodeId outputArgsId = UA_NODEID_NULL;
+    UA_NodeId newInputId = UA_NODEID_NULL, newOutputId = UA_NODEID_NULL;
+    const UA_NodeId *inputArgsId = &newInputId, *outputArgsId = &newOutputId;
     const UA_QualifiedName inputArgsName = UA_QUALIFIEDNAME(0, "InputArguments");
     const UA_QualifiedName outputArgsName = UA_QUALIFIEDNAME(0, "OutputArguments");
     for(size_t i = 0; i < br.referencesSize; i++) {
         UA_ReferenceDescription *rd = &br.references[i];
         if(rd->browseName.namespaceIndex == 0 &&
            UA_String_equal(&rd->browseName.name, &inputArgsName.name))
-            inputArgsId = rd->nodeId.nodeId;
+            inputArgsId = &rd->nodeId.nodeId;
         else if(rd->browseName.namespaceIndex == 0 &&
                 UA_String_equal(&rd->browseName.name, &outputArgsName.name))
-            outputArgsId = rd->nodeId.nodeId;
+            outputArgsId = &rd->nodeId.nodeId;
     }
 
     /* Add the Input Arguments VariableNode */
-    if(inputArgumentsSize > 0 && UA_NodeId_isNull(&inputArgsId)) {
+    if(inputArgumentsSize > 0 && UA_NodeId_isNull(inputArgsId)) {
         UA_VariableAttributes attr = UA_VariableAttributes_default;
         char *name = "InputArguments";
         attr.displayName = UA_LOCALIZEDTEXT("", name);
@@ -3344,13 +3334,13 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
         retval = addNode(server, UA_NODECLASS_VARIABLE, inputArgumentsRequestedNewNodeId,
                          nodeId, hasproperty, UA_QUALIFIEDNAME(0, name),
                          propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                         NULL, &inputArgsId);
+                         NULL, &newInputId);
         if(retval != UA_STATUSCODE_GOOD)
-            goto error;
+            goto cleanup;
     }
 
     /* Add the Output Arguments VariableNode */
-    if(outputArgumentsSize > 0 && UA_NodeId_isNull(&outputArgsId)) {
+    if(outputArgumentsSize > 0 && UA_NodeId_isNull(outputArgsId)) {
         UA_VariableAttributes attr = UA_VariableAttributes_default;
         char *name = "OutputArguments";
         attr.displayName = UA_LOCALIZEDTEXT("", name);
@@ -3364,35 +3354,37 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
         retval = addNode(server, UA_NODECLASS_VARIABLE, outputArgumentsRequestedNewNodeId,
                          nodeId, hasproperty, UA_QUALIFIEDNAME(0, name),
                          propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                         NULL, &outputArgsId);
+                         NULL, &newOutputId);
         if(retval != UA_STATUSCODE_GOOD)
-            goto error;
+            goto cleanup;
     }
 
     retval = setMethodNode_callback(server, nodeId, method);
     if(retval != UA_STATUSCODE_GOOD)
-        goto error;
+        goto cleanup;
 
     /* Call finish to add the parent reference */
     retval = addNode_finish(server, &nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        goto error;
+        goto cleanup;
     recordModelChangeEvent(server, &nodeId,
                            UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
 
     if(inputArgumentsOutNewNodeId != NULL) {
-        UA_NodeId_copy(&inputArgsId, inputArgumentsOutNewNodeId);
+        UA_NodeId_copy(inputArgsId, inputArgumentsOutNewNodeId);
     }
     if(outputArgumentsOutNewNodeId != NULL) {
-        UA_NodeId_copy(&outputArgsId, outputArgumentsOutNewNodeId);
+        UA_NodeId_copy(outputArgsId, outputArgumentsOutNewNodeId);
     }
-    UA_BrowseResult_clear(&br);
-    return retval;
-
-error:
-    deleteNode(server, nodeId, true);
-    deleteNode(server, inputArgsId, true);
-    deleteNode(server, outputArgsId, true);
+ cleanup:
+    if(retval != UA_STATUSCODE_GOOD) {
+        if(!UA_NodeId_isNull(&newInputId))
+            deleteNode(server, newInputId, true);
+        if(!UA_NodeId_isNull(&newOutputId))
+            deleteNode(server, newOutputId, true);
+    }
+    UA_NodeId_clear(&newInputId);
+    UA_NodeId_clear(&newOutputId);
     UA_BrowseResult_clear(&br);
     return retval;
 }
@@ -3407,7 +3399,7 @@ UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,
     lockServer(server);
     beginModelChange(server);
     UA_StatusCode retval =
-        UA_Server_addMethodNodeEx_finish(server, nodeId, method,
+        addMethodNodeEx_finish(server, nodeId, method,
                                          inputArgumentsSize, inputArguments,
                                          UA_NODEID_NULL, NULL,
                                          outputArgumentsSize, outputArguments,
@@ -3449,13 +3441,15 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    retval = UA_Server_addMethodNodeEx_finish(server, *outNewNodeId, method,
+    retval = addMethodNodeEx_finish(server, *outNewNodeId, method,
                                               inputArgumentsSize, inputArguments,
                                               inputArgumentsRequestedNewNodeId,
                                               inputArgumentsOutNewNodeId,
                                               outputArgumentsSize, outputArguments,
                                               outputArgumentsRequestedNewNodeId,
                                               outputArgumentsOutNewNodeId);
+    if(retval != UA_STATUSCODE_GOOD)
+        deleteNode(server, *outNewNodeId, true);
     if(retval != UA_STATUSCODE_GOOD || outNewNodeId == &newId)
         UA_NodeId_clear(outNewNodeId);
     return retval;

@@ -1639,8 +1639,9 @@ UA_Server_setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
  *
  * The _finish method:
  *  - copies mandatory children
- *  - calls the node constructor(s) at the end
- *  - may remove the node if it encounters an error.
+ *  - calls the node constructor(s) at the end.
+ *
+ * If _finish fails, the caller can delete the node created by _begin.
  *
  * The special UA_Server_addMethodNode_finish method needs to be used for method
  * nodes, since there you need to explicitly specify the input and output

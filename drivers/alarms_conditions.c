@@ -2821,7 +2821,10 @@ createCondition(UA_AlarmConditionsDriver *driver,
     UA_StatusCode res = addConditionBegin(driver, conditionId, conditionType, conditionName, outNodeId);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return addConditionFinish(driver, *outNodeId, conditionSource, hierarchialReferenceType);
+    res = addConditionFinish(driver, *outNodeId, conditionSource, hierarchialReferenceType);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_Server_deleteNode(acd->driver.drv.server, *outNodeId, true);
+    return res;
 }
 
 static UA_StatusCode

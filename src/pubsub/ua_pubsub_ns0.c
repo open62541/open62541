@@ -929,6 +929,7 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
 
     UA_StatusCode res = addNode_finish(server, &connection->head.identifier);
     if(res != UA_STATUSCODE_GOOD) {
+        deleteNode(server, connection->head.identifier, true);
         UA_NodeId_clear(&connection->head.identifier);
         return res;
     }
