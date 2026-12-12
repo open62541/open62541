@@ -31,6 +31,7 @@ struct pt_eventlibs_custom {
     struct lws_context *context;
     UA_DelayedCallback forcedServiceCallback;
     UA_Boolean forcedServicePending;
+    UA_UInt64 serviceTimerId; /* Runs the lws scheduled events; 0 if unset */
 };
 
 extern const lws_plugin_evlib_t evlib_open62541;
