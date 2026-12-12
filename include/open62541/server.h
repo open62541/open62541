@@ -351,96 +351,26 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  *
  * Session Handling
  * ----------------
- * Network sessions are managed via the OPC UA Session Service Set (CreateSession,
- * ActivateSession, CloseSession). Session identifiers are Guid-NodeIds.
+ * A session determines whose access rights apply to a server operation.
+ * In addition to local and network sessions, each server has two built-in
+ * sessions.
  *
- * During activation the :ref:`access-control` plugin authenticates the user
- * and can attach an application context pointer to the session. Callbacks
- * such as Method and Variable callbacks receive the session id and context.
+ * - The **admin session** has all rights and bypasses user access checks.
+ *   Local C API operations run as admin by default. A NULL session ID pointer
+ *   selects admin. Its NodeId is ``g=00000001-0000-0000-0000-000000000000``.
+ * - The **null session** has no access rights. The server uses it to dispatch
+ *   network requests that can run without a bound session. To run local code
+ *   with no session rights, call ``UA_Server_pushNullSession``, or pass
+ *   ``&UA_NODEID_NULL`` to ``UA_Server_pushSession``. Closing the null session
+ *   or accessing its context or attributes returns ``BadSessionIdInvalid``.
  *
- * Current session
- * ~~~~~~~~~~~~~~~
- * The current session determines whose access rights apply to local Read,
- * Write, Call, Browse and node-management operations. For example, when a
- * client calls a Method and its callback calls ``UA_Server_writeValue``, the
- * write checks the client's permissions on the Variable. Permission to call
- * the Method alone does not grant permission to write the Variable.
- *
- * A network request sets its bound session as current during dispatch,
- * including service notifications and nested calls. A Method or Variable
- * callback can call ``UA_Server_readValue`` directly using the caller's
- * session. A request without a bound session runs in the **null session**,
- * which has the null NodeId and no access rights. A local service requiring
- * an activated session returns
- * ``BadSessionIdInvalid`` in that scope.
- *
- * Outside a session scope, local operations run in the **admin session**,
- * which bypasses user access checks. Its id is
- * ``g=00000001-0000-0000-0000-000000000000``. Its application context pointer
- * defaults to NULL. Use ``UA_Server_getCurrentSessionId`` to obtain the
- * current caller, including inside lifecycle notifications where the session
- * being created or closed can differ from the caller.
- *
- * A callback running in a client or null session only needs
- * ``UA_Server_pushAdminSession`` when it must perform server administration,
- * such as maintaining the address space after an authorized Method call.
- * Check the push result. When a server-dispatched application callback
- * returns, the server pops any sessions that callback pushed. Nested callbacks
- * inherit the current session and can only pop their own pushes. Use
- * ``UA_Server_popSession`` to restore the previous session earlier.
- *
- * An application thread enters the server in the admin session by default.
- * To queue work on behalf of a client, copy its session id in the callback.
- * On the worker thread, push that id and check the result before doing the
- * work. Pop the session on the same thread when the work finishes. A push
- * fails if the session has closed or expired.
- *
- * A successful push holds the server lock until the matching pop. Keep the
- * scope short. Outside a server-dispatched callback, pop on the same thread
- * on every exit. The server holds its lock while dispatching a callback.
- * Return from that callback before waiting for another thread that needs the server.
- * Functions called directly by application code share the enclosing scope. */
-
-/* Get or replace the context pointer of a live local or network session.
- * Pass NULL for the admin session, or use its session id. The null NodeId
- * identifies the sessionless context and returns BadSessionIdInvalid.
- * The application manages the lifetime of the pointer. For a network session,
- * coordinate replacements with the AccessControl plugin, which receives the
- * current pointer on reactivation and close. */
-UA_StatusCode UA_EXPORT UA_THREADSAFE
-UA_Server_getSessionContext(UA_Server *server, const UA_NodeId *sessionId,
-                            void **context);
-UA_StatusCode UA_EXPORT UA_THREADSAFE
-UA_Server_setSessionContext(UA_Server *server, const UA_NodeId *sessionId,
-                            void *context);
-
-#define UA_Server_setAdminSessionContext(server, context) \
-    ((void)UA_Server_setSessionContext((server), NULL, (context)))
-
-/* Push a session by id. Pass NULL for admin or &UA_NODEID_NULL for the null
- * session. A successful push holds the server lock until its matching pop.
- * Pair calls on the same thread unless the enclosing callback returns first.
- * Returns BadSessionIdInvalid for an unknown, closed or expired session, or
- * BadTooManyOperations when the stack is full. Pushing a session leaves its
- * activation state unchanged. */
-UA_StatusCode UA_EXPORT UA_THREADSAFE
-UA_Server_pushSession(UA_Server *server, const UA_NodeId *sessionId);
-
-/* Pop the most recent session pushed by this callback or application thread.
- * Returns BadInvalidState if there is no such push. */
-UA_StatusCode UA_EXPORT UA_THREADSAFE
-UA_Server_popSession(UA_Server *server);
-
-#define UA_Server_pushAdminSession(server) \
-    UA_Server_pushSession((server), NULL)
-
-#define UA_Server_pushNullSession(server) \
-    UA_Server_pushSession((server), &UA_NODEID_NULL)
-
-/* Copy the current session id into outSessionId. The null session yields
- * UA_NODEID_NULL. Outside a session scope this returns the admin session id. */
-UA_StatusCode UA_EXPORT UA_THREADSAFE
-UA_Server_getCurrentSessionId(UA_Server *server, UA_NodeId *outSessionId);
+ * Session lifecycle
+ * ~~~~~~~~~~~~~~~~~
+ * Network clients use the OPC UA Session Service Set to create, activate and
+ * close sessions. During activation the :ref:`access-control` plugin
+ * authenticates the user. Network sessions expire after their negotiated
+ * timeout if the client makes no requests. Applications can also create a
+ * local session with the C API. Both kinds of session have a GUID NodeId. */
 
 /* Create an active local session and return its id. The optional context is
  * available to callbacks from creation onwards. Push the id to run local
@@ -462,11 +392,31 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId);
 
 /**
+ * Session context
+ * ~~~~~~~~~~~~~~~
+ * Each session carries an application-owned context pointer. Method and
+ * Variable callbacks receive it alongside the session id. For a local
+ * session, pass the initial pointer to ``UA_Server_createSession``. For a
+ * network session, the access control plugin can set it during activation.
+ * Coordinate replacements with the plugin, which receives the current
+ * pointer on reactivation and close.
+ *
+ * The admin session's context defaults to NULL. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getSessionContext(UA_Server *server, const UA_NodeId *sessionId,
+                            void **context);
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_setSessionContext(UA_Server *server, const UA_NodeId *sessionId,
+                            void *context);
+
+#define UA_Server_setAdminSessionContext(server, context) \
+    ((void)UA_Server_setSessionContext((server), NULL, (context)))
+
+/**
  * .. _session-attributes:
  *
  * Session attributes
  * ~~~~~~~~~~~~~~~~~~
- * Pass NULL as the session ID to access admin session attributes.
  * Session attributes are addressed by qualified name. The following keys in
  * namespace zero have a meaning defined by the server or its default plugins.
  *
@@ -526,16 +476,81 @@ UA_Server_deleteSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                                  const UA_QualifiedName key);
 
 /**
+ * .. _server-current-session:
+ *
+ * Current session
+ * ~~~~~~~~~~~~~~~
+ * The server maintains a stack with the admin session at its base. The session
+ * at the top is the current session. Every operation that checks session
+ * access rights uses the rights of the current session.
+ *
+ * Before dispatching a network service request, the server uses the request's
+ * authentication token and SecureChannel to identify the session that sent it
+ * and pushes that session onto the stack. For a service that can run without
+ * a bound session, the server pushes the null session if none is bound.
+ * In that scope, local services requiring an activated session return
+ * ``BadSessionIdInvalid``.
+ * When dispatch ends, the server pops the session, restoring the previous one.
+ *
+ * Service notifications and application callbacks inherit the current session.
+ * For example, when a client calls a Method and its callback calls
+ * ``UA_Server_writeValue``, the write checks the client's permissions on the
+ * Variable. Use ``UA_Server_getCurrentSessionId`` to identify the caller. In a
+ * lifecycle notification, the caller can differ from the session being
+ * created or closed. */
+
+/* Copy the current session id into outSessionId. The null session yields
+ * UA_NODEID_NULL. Outside a session scope this returns the admin session id. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getCurrentSessionId(UA_Server *server, UA_NodeId *outSessionId);
+
+/**
+ * A callback running in a client or null session can push the admin session
+ * when it needs to perform server administration. Check the push result.
+ * On return from a server-dispatched application callback, the server pops
+ * any sessions that callback pushed. To restore the previous session earlier,
+ * call ``UA_Server_popSession``. Nested callbacks can only pop their own
+ * pushes. Functions called directly by application code share the enclosing
+ * scope.
+ *
+ * An application thread enters the server in the admin session by default.
+ * To queue work on behalf of a client, copy its session id in the callback.
+ * On the worker thread, push that id and check the result before doing the
+ * work. A push fails if the session has closed or expired.
+ *
+ * A successful push holds the server lock until the matching pop. Keep the
+ * scope short. Outside a server-dispatched callback, pop on the same thread
+ * on every exit. The server holds its lock while dispatching a callback.
+ * Return from that callback before waiting for a thread that needs the
+ * server. */
+
+/* Push a session by id. Pass NULL for admin or &UA_NODEID_NULL for the null
+ * session. A successful push holds the server lock until its matching pop.
+ * Pair calls on the same thread unless the enclosing callback returns first.
+ * Returns BadSessionIdInvalid for an unknown, closed or expired session, or
+ * BadTooManyOperations when the stack is full. Pushing a session leaves its
+ * activation state unchanged. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_pushSession(UA_Server *server, const UA_NodeId *sessionId);
+
+#define UA_Server_pushAdminSession(server) \
+    UA_Server_pushSession((server), NULL)
+
+#define UA_Server_pushNullSession(server) \
+    UA_Server_pushSession((server), &UA_NODEID_NULL)
+
+/* Pop the most recent session pushed by this callback or application thread.
+ * Returns BadInvalidState if there is no such push. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_popSession(UA_Server *server);
+
+/**
  * Attribute Service Set
  * ---------------------
  * Read and write node attributes locally.
  *
- * The following attributes cannot be read, since the local "admin" user always
- * has full rights.
- *
- * - UserWriteMask
- * - UserAccessLevel
- * - UserExecutable */
+ * Local reads of UserWriteMask, UserAccessLevel and UserExecutable return
+ * the permissions of the :ref:`server-current-session` for the node. */
 
 /* Read an attribute of a node. Returns a deep copy. */
 UA_DataValue UA_EXPORT UA_THREADSAFE
@@ -1797,7 +1812,7 @@ UA_Server_cancelAsyncCall(UA_Server *server, UA_Variant *output,
  * the result callback may run before the API returns; otherwise it runs on the
  * EventLoop. A deferred result callback runs with the session that submitted
  * the request if it is still live, or with the null session if it has closed
- * or expired. See :ref:`server-session-handling`.
+ * or expired. See :ref:`server-current-session`.
  *
  * Result data is borrowed for the result callback's duration; copy it to keep it.
  * Keep ``asyncOpContext`` valid until the result callback finishes, or longer if
