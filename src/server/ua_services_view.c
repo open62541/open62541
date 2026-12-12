@@ -17,6 +17,7 @@
  */
 
 #include "ua_server_internal.h"
+#include "ua_server_rbac.h"
 #include "ua_services.h"
 #include "ziptree.h"
 
@@ -687,6 +688,17 @@ browseReferencTargetCallback(void *context, UA_ReferenceTarget *t) {
         UA_NODESTORE_RELEASE(bc->server, target);
         return NULL;
     }
+
+    /* Hide targets the Session may not browse, as TranslateBrowsePaths does */
+    if(bc->session != &bc->server->adminSession &&
+       (!rbacAllowsNode(bc->server, bc->session, target, UA_PERMISSIONTYPE_BROWSE) ||
+        !bc->server->config.accessControl.allowBrowseNode(
+           bc->server, &bc->server->config.accessControl,
+           &bc->session->sessionId, bc->session->context,
+           &target->head.nodeId, target->head.context))) {
+        UA_NODESTORE_RELEASE(bc->server, target);
+        return NULL;
+    }
     
     /* Reached maxrefs. Return the "abort" signal. */
     if(cp->maxReferences != 0 && bc->rr.size >= cp->maxReferences) {
@@ -840,7 +852,8 @@ browseResolvedNode(struct BrowseContext *bc, const UA_Node *node) {
     /* Check AccessControl rights */
     if(bc->session != &bc->server->adminSession) {
         UA_LOCK_ASSERT(&bc->server->serviceMutex);
-        if(!bc->server->config.accessControl.
+        if(!rbacAllowsNode(bc->server, bc->session, node, UA_PERMISSIONTYPE_BROWSE) ||
+           !bc->server->config.accessControl.
            allowBrowseNode(bc->server, &bc->server->config.accessControl,
                            &bc->session->sessionId, bc->session->context,
                            &descr->nodeId, node->head.context)) {
@@ -1365,6 +1378,7 @@ walkBrowsePathElement(UA_Server *server, UA_Session *session,
          * disclosing hidden intermediate nodes and their children. */
         if(session != &server->adminSession) {
             UA_Boolean canBrowse =
+                rbacAllowsNode(server, session, node, UA_PERMISSIONTYPE_BROWSE) &&
                 server->config.accessControl.allowBrowseNode(
                     server, &server->config.accessControl,
                     &session->sessionId, session->context,
@@ -1554,6 +1568,7 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
          * translation. */
         if(session != &server->adminSession) {
             UA_Boolean canBrowse =
+                rbacAllowsNode(server, session, node, UA_PERMISSIONTYPE_BROWSE) &&
                 server->config.accessControl.allowBrowseNode(
                     server, &server->config.accessControl,
                     &session->sessionId, session->context,

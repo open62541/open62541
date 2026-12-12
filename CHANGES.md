@@ -370,6 +370,54 @@ it returns `Bad_ConfigurationError`. Otherwise, while the WriterGroup of a
 connected writer is enabled, it returns `Bad_InvalidState` and changes nothing.
 Before, the PublishedDataSet was freed even when removing a connected writer failed.
 
+### RBAC is enforced by the server
+
+The services check the RolePermissions themselves, no longer the default
+AccessControl plugin. An AccessControl plugin of the application cannot bypass
+RBAC anymore: it is asked after the RolePermissions and can only restrict
+further. The default plugin no longer contains RBAC code, plugins derived from
+it can drop their copies of these checks.
+
+HistoryRead checks `UA_PERMISSIONTYPE_READHISTORY` for every history backend,
+GetSecurityKeys of the SKS checks `UA_PERMISSIONTYPE_CALL` on the SecurityGroup.
+HistoryUpdate denies a Node without the needed permission as a whole: the
+result of the Node is `Bad_UserAccessDenied`. Before, the default history
+database denied each value when the Role had another history permission.
+
+### AccessControl: more Nodes are checked
+
+These changes apply to every AccessControl plugin, also without RBAC:
+
+- AddNodes calls `allowAddReference` with the parent as source and the new
+  NodeId as target, before the Node is created.
+- DeleteNodes calls `allowDeleteNode` for every child deleted along. One
+  refusal aborts the whole delete. Except for the local admin Session, an
+  incomplete lookup of the children aborts as well. The references to deleted
+  Nodes are removed without calling `allowDeleteReference`.
+- Browse omits the references whose target `allowBrowseNode` refuses, as
+  TranslateBrowsePathsToNodeIds already did.
+- CreateMonitoredItems for the EventNotifier returns the read error (e.g.
+  `Bad_UserAccessDenied`) instead of `Bad_InternalError`.
+
+### RBAC: sampling with the subscriber's rights
+
+MonitoredItems are sampled with the rights of the subscribing Session, also
+when a write of another Session triggers the sample. The local admin Session
+reads the RolePermissions of every Node, a detached Subscription none.
+
+### RBAC: AddNode is a namespace permission
+
+The server checks `UA_PERMISSIONTYPE_ADDNODE` in the
+DefaultRolePermissions of the new Node's namespace (Part 3, 8.55), no longer
+on the parent Node. The parent needs `UA_PERMISSIONTYPE_ADDREFERENCE`.
+
+### Audit events omit the secrets of Method arguments
+
+The AuditUpdateMethodEvents of UpdateCertificate, UpdateCredential, AddUser,
+ModifyUser, ChangePassword, GetSecurityKeys and SetSecurityKeys omit
+passwords, private keys, credential secrets and security keys. Method copies
+made with `copyMethodsOnInstances` are not covered.
+
 ### PubSub message security with OpenSSL and LibreSSL
 
 The PubSub SecurityPolicies `PubSub-Aes128-CTR` and `PubSub-Aes256-CTR`

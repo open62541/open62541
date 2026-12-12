@@ -569,7 +569,8 @@ UA_Server_initRBAC(UA_Server *server) {
     if(server->config.allPermissionsForAnonymous) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                        "RBAC: allPermissionsForAnonymous is enabled. "
-                       "All permissions are granted regardless of roles. "
+                       "Nodes without own or namespace-default RolePermissions "
+                       "grant all permissions regardless of roles. "
                        "Disable for production use.");
     }
 
@@ -2263,6 +2264,62 @@ UA_Server_getEffectivePermissions(UA_Server *server, const UA_NodeId *sessionId,
     return UA_STATUSCODE_GOOD;
 }
 
+/* Caller holds the lock */
+static UA_StatusCode
+getEffectiveNamespacePermissions(UA_Server *server, const UA_Session *session,
+                                 UA_UInt16 namespaceIndex,
+                                 UA_PermissionType *effectivePermissions) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    if(namespaceIndex >= server->namespacesSize)
+        return UA_STATUSCODE_BADINDEXRANGEINVALID;
+
+    /* Without namespace defaults, allPermissionsForAnonymous decides as for
+     * a Node without RolePermissions */
+    const UA_NamespaceMetadata *metadata = NULL;
+    if(server->namespaceMetadata && namespaceIndex < server->namespaceMetadataSize &&
+       server->namespaceMetadata[namespaceIndex].entriesSize > 0)
+        metadata = &server->namespaceMetadata[namespaceIndex];
+    if(!metadata) {
+        *effectivePermissions = server->config.allPermissionsForAnonymous ?
+            UA_PERMISSIONTYPE_ALL : 0;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    size_t rolesSize = 0;
+    const UA_NodeId *roles = NULL;
+    if(session && session->rolesSize > 0) {
+        rolesSize = session->rolesSize;
+        roles = session->roles;
+    }
+
+    UA_PermissionType permissions = 0;
+    for(size_t i = 0; i < rolesSize; i++) {
+        for(size_t j = 0; j < metadata->entriesSize; j++) {
+            if(UA_NodeId_equal(&roles[i], &metadata->entries[j].roleId)) {
+                permissions |= metadata->entries[j].permissions;
+                break;
+            }
+        }
+    }
+    *effectivePermissions = permissions;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_getEffectiveNamespacePermissions(UA_Server *server,
+                                           const UA_NodeId *sessionId,
+                                           UA_UInt16 namespaceIndex,
+                                           UA_PermissionType *effectivePermissions) {
+    if(!server || !effectivePermissions)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Session *session = sessionId ? getSessionById(server, sessionId) : NULL;
+    UA_StatusCode res = getEffectiveNamespacePermissions(server, session, namespaceIndex,
+                                                         effectivePermissions);
+    unlockServer(server);
+    return res;
+}
+
 /* Internal helper. Caller holds the lock.
  * Missing node -> UA_PERMISSIONTYPE_ALL (permissive sentinel). */
 UA_StatusCode
@@ -2290,6 +2347,85 @@ getEffectivePermissions(UA_Server *server,
     *effectivePermissions = computeEffectivePermissions(server, node, rolesSize, roles);
     UA_NODESTORE_RELEASE(server, node);
     return UA_STATUSCODE_GOOD;
+}
+
+/* RolePermission checks of the services (Part 3, 8.55). The services skip them
+ * for the local admin Session. A Node without RolePermissions and without a
+ * namespace default is unrestricted when allPermissionsForAnonymous is set. */
+
+static UA_Boolean
+grants(UA_PermissionType effective, UA_PermissionType permissions) {
+    return effective == UA_PERMISSIONTYPE_ALL ||
+        (effective & permissions) == permissions;
+}
+
+UA_PermissionType
+getNodePermissions(UA_Server *server, const UA_Session *session,
+                   const UA_Node *node) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    size_t rolesSize = 0;
+    const UA_NodeId *roles = NULL;
+    if(session && session->rolesSize > 0) {
+        rolesSize = session->rolesSize;
+        roles = session->roles;
+    }
+    return computeEffectivePermissions(server, node, rolesSize, roles);
+}
+
+UA_Boolean
+rbacAllowsNode(UA_Server *server, const UA_Session *session, const UA_Node *node,
+               UA_PermissionType permissions) {
+    return grants(getNodePermissions(server, session, node), permissions);
+}
+
+UA_Boolean
+rbacAllows(UA_Server *server, const UA_Session *session, const UA_NodeId *nodeId,
+           UA_PermissionType permissions) {
+    /* An unknown Node is not restricted, the service reports it */
+    UA_PermissionType effective = UA_PERMISSIONTYPE_ALL;
+    (void)getEffectivePermissions(server, session, nodeId, &effective);
+    return grants(effective, permissions);
+}
+
+UA_Boolean
+rbacAllowsNamespace(UA_Server *server, const UA_Session *session,
+                    UA_UInt16 namespaceIndex, UA_PermissionType permissions) {
+    /* An unknown namespace is not restricted, the service reports it */
+    UA_PermissionType effective = UA_PERMISSIONTYPE_ALL;
+    (void)getEffectiveNamespacePermissions(server, session, namespaceIndex, &effective);
+    return grants(effective, permissions);
+}
+
+UA_Byte
+rbacAccessLevel(UA_PermissionType effective) {
+    if(effective == UA_PERMISSIONTYPE_ALL)
+        return 0xFF;
+    UA_Byte accessLevel = 0;
+    if(effective & UA_PERMISSIONTYPE_READ)
+        accessLevel |= UA_ACCESSLEVELMASK_READ;
+    if(effective & UA_PERMISSIONTYPE_WRITE)
+        accessLevel |= UA_ACCESSLEVELMASK_WRITE;
+    if(effective & UA_PERMISSIONTYPE_READHISTORY)
+        accessLevel |= UA_ACCESSLEVELMASK_HISTORYREAD;
+    if(effective & (UA_PERMISSIONTYPE_INSERTHISTORY | UA_PERMISSIONTYPE_MODIFYHISTORY |
+                    UA_PERMISSIONTYPE_DELETEHISTORY))
+        accessLevel |= UA_ACCESSLEVELMASK_HISTORYWRITE;
+    return accessLevel;
+}
+
+UA_UInt32
+rbacWriteMask(UA_PermissionType effective) {
+    if(effective == UA_PERMISSIONTYPE_ALL)
+        return 0xFFFFFFFF;
+    UA_UInt32 writeMask = 0;
+    /* RolePermissions and Historizing have their own permission bits */
+    if(effective & UA_PERMISSIONTYPE_WRITEATTRIBUTE)
+        writeMask = ~(UA_UInt32)(UA_WRITEMASK_ROLEPERMISSIONS | UA_WRITEMASK_HISTORIZING);
+    if(effective & UA_PERMISSIONTYPE_WRITEROLEPERMISSIONS)
+        writeMask |= UA_WRITEMASK_ROLEPERMISSIONS;
+    if(effective & UA_PERMISSIONTYPE_WRITEHISTORIZING)
+        writeMask |= UA_WRITEMASK_HISTORIZING;
+    return writeMask;
 }
 
 UA_StatusCode

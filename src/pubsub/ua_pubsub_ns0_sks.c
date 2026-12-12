@@ -12,6 +12,7 @@
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 #include "ua_pubsub_keystorage.h"
+#include "../server/ua_server_rbac.h"
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 
@@ -274,6 +275,11 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
      * cannot come to a meaningful decision. Reject the call instead of
      * returning the keys. */
     if(session->clientUserIdOfSession.length == 0)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+
+    /* The RolePermissions of the SecurityGroup decide first. The Call service
+     * has checked the Method. */
+    if(!rbacAllows(server, session, &sg->securityGroupNodeId, UA_PERMISSIONTYPE_CALL))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
     executable = server->config.accessControl.getUserExecutableOnObject(

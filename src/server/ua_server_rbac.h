@@ -96,6 +96,13 @@ UA_Server_getEffectivePermissions(UA_Server *server,
                                   const UA_NodeId *nodeId,
                                   UA_PermissionType *effectivePermissions);
 
+/* The permissions of the Session in the DefaultRolePermissions of a namespace */
+UA_StatusCode
+UA_Server_getEffectiveNamespacePermissions(UA_Server *server,
+                                           const UA_NodeId *sessionId,
+                                           UA_UInt16 namespaceIndex,
+                                           UA_PermissionType *effectivePermissions);
+
 /* Internal helper. Requires the server lock to be held.
  * Missing node -> UA_PERMISSIONTYPE_ALL (permissive sentinel). */
 UA_StatusCode
@@ -110,6 +117,43 @@ UA_Server_getUserRolePermissions(UA_Server *server,
                                  const UA_NodeId *nodeId,
                                  size_t *entriesSize,
                                  UA_RolePermissionType **entries);
+
+/* RolePermission checks of the services. Caller holds the lock. The services
+ * skip them for the local admin Session. */
+UA_PermissionType
+getNodePermissions(UA_Server *server, const UA_Session *session,
+                   const UA_Node *node);
+
+/* All of the permissions are granted */
+UA_Boolean
+rbacAllowsNode(UA_Server *server, const UA_Session *session, const UA_Node *node,
+               UA_PermissionType permissions);
+
+UA_Boolean
+rbacAllows(UA_Server *server, const UA_Session *session, const UA_NodeId *nodeId,
+           UA_PermissionType permissions);
+
+/* In the DefaultRolePermissions of the namespace (AddNode) */
+UA_Boolean
+rbacAllowsNamespace(UA_Server *server, const UA_Session *session,
+                    UA_UInt16 namespaceIndex, UA_PermissionType permissions);
+
+/* The AccessLevel and WriteMask bits that the permissions grant */
+UA_Byte
+rbacAccessLevel(UA_PermissionType effective);
+
+UA_UInt32
+rbacWriteMask(UA_PermissionType effective);
+
+#else /* UA_ENABLE_RBAC */
+
+/* Without RBAC the services only ask the AccessControl plugin */
+#define getNodePermissions(server, session, node) ((UA_PermissionType)0xFFFFFFFF)
+#define rbacAllowsNode(server, session, node, permissions) true
+#define rbacAllows(server, session, nodeId, permissions) true
+#define rbacAllowsNamespace(server, session, namespaceIndex, permissions) true
+#define rbacAccessLevel(effective) ((UA_Byte)0xFF)
+#define rbacWriteMask(effective) ((UA_UInt32)0xFFFFFFFF)
 
 #endif /* UA_ENABLE_RBAC */
 
