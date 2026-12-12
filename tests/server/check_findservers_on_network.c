@@ -522,6 +522,7 @@ END_TEST
 
 /* Notifications about ServerOnNetwork entries and the last 0:announce flag */
 static size_t sonNotifications;
+static size_t globalSonNotifications;
 static UA_Boolean lastAnnounce;
 
 static void
@@ -537,6 +538,20 @@ announceNotificationCallback(UA_Server *server,
     ck_assert_ptr_ne(announce, NULL);
     lastAnnounce = *announce;
     sonNotifications++;
+}
+
+static void
+checkGlobalNotificationOrder(UA_Server *server, UA_ApplicationNotificationType type,
+                             const UA_KeyValueMap payload) {
+    if(type != UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK)
+        return;
+    globalSonNotifications++;
+    ck_assert_uint_eq(sonNotifications, globalSonNotifications);
+    const UA_Boolean *announce = (const UA_Boolean*)
+        UA_KeyValueMap_getScalar(&payload, UA_QUALIFIEDNAME(0, "announce"),
+                                 &UA_TYPES[UA_TYPES_BOOLEAN]);
+    ck_assert_ptr_ne(announce, NULL);
+    ck_assert_int_eq(*announce, lastAnnounce);
 }
 
 /* The entry of a registered server is created in either case. It is announced
@@ -561,7 +576,9 @@ END_TEST
 START_TEST(register_server_on_network_announce_param) {
     UA_Server *server = newRegistrationServer();
     server->config.discoveryNotificationCallback = announceNotificationCallback;
+    server->config.globalNotificationCallback = checkGlobalNotificationOrder;
     sonNotifications = 0;
+    globalSonNotifications = 0;
 
     UA_String caps = UA_STRING("NA");
     UA_ServerOnNetwork son;
@@ -586,6 +603,11 @@ START_TEST(register_server_on_network_announce_param) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(sonNotifications, 2);
     ck_assert(lastAnnounce);
+
+    ck_assert_uint_eq(UA_Server_deregisterServerOnNetwork(server, son.serverName),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(globalSonNotifications, 3);
+    ck_assert(!lastAnnounce);
 
     UA_Server_delete(server);
 }

@@ -1002,6 +1002,9 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
        config->subscriptionNotificationCallback)
         UA_SESSION_CALLBACK(server,
             config->subscriptionNotificationCallback(server, type, payload));
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK &&
+       config->discoveryNotificationCallback)
+        UA_SESSION_CALLBACK(server, config->discoveryNotificationCallback(server, type, payload));
 #ifdef UA_ENABLE_AUDITING
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_AUDIT) != 0 &&
        config->auditNotificationCallback)
@@ -1011,11 +1014,6 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
     /* Global application notification */
     if(config->globalNotificationCallback)
         UA_SESSION_CALLBACK(server, config->globalNotificationCallback(server, type, payload));
-
-    /* ServerOnNetwork also has a specialized callback following the global one. */
-    if(type == UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK &&
-       config->discoveryNotificationCallback)
-        UA_SESSION_CALLBACK(server, config->discoveryNotificationCallback(server, type, payload));
 
     server->sessionStackDepth = depth;
 }
