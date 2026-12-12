@@ -37,6 +37,11 @@
  * UA_Server_addDriver(). Only one Alarms & Conditions driver instance can be
  * attached to a server.
  *
+ * When you pass an unfinished Condition to ``addConditionFinish``, the driver
+ * takes :ref:`ownership <server-node-ownership>` of the Condition and the
+ * fields on which it installs callbacks. Freeing the driver deletes its
+ * Conditions, including unfinished ones.
+ *
  * Locking: The driver has no lock of its own. Its method and write callbacks,
  * and the application callbacks they call, run with the server lock held. The
  * lock is recursive, so the callbacks can use the server API. The driver
@@ -128,6 +133,9 @@ struct UA_AlarmConditionsDriver {
      * addConditionFinish() pair. It finishes the node, creates missing
      * HasEventSource references, optionally exposes the condition below its
      * source, and initializes the standard condition fields and callbacks.
+     * An application-supplied unfinished Condition and the fields on which
+     * the driver installs callbacks become driver-owned. Freeing the driver
+     * deletes its Conditions, including unfinished ones.
      *
      * @param driver The Alarms & Conditions driver
      * @param conditionId The unfinished Condition Object node
