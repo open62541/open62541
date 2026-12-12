@@ -198,6 +198,38 @@ if(UA_NAMESPACE_ZERO STREQUAL "FULL")
     add_dependencies(check_client_get_remote_datatypes open62541-generator-ns-tests-di)
 
 
+    ua_generate_nodeset_and_datatypes(
+        NAME "tests-ia"
+        NAMESPACE_MAP "2:http://opcfoundation.org/UA/DI/"
+                      "3:http://opcfoundation.org/UA/IA/"
+        FILE_NS "${UA_NODESET_DIR}/IA/Opc.Ua.IA.NodeSet2.xml"
+        OUTPUT_DIR "${GENERATE_OUTPUT_DIR}"
+        DEPENDS "tests-di"
+        INTERNAL
+    )
+
+    # Machinery with its Machines folder blacklisted
+    ua_generate_nodeset_and_datatypes(
+        NAME "tests-machinery-blacklist"
+        NAMESPACE_MAP "2:http://opcfoundation.org/UA/DI/"
+                      "3:http://opcfoundation.org/UA/IA/"
+                      "4:http://opcfoundation.org/UA/Machinery/"
+        FILE_NS "${UA_NODESET_DIR}/Machinery/Opc.Ua.Machinery.NodeSet2.xml"
+        BLACKLIST "${PROJECT_SOURCE_DIR}/tests/nodeset-compiler/machinery_blacklist.txt"
+        OUTPUT_DIR "${GENERATE_OUTPUT_DIR}"
+        DEPENDS "tests-ia"
+        INTERNAL
+    )
+
+    ua_add_test(check_nodeset_compiler_blacklist.c EXTRASOURCES
+                ${UA_NODESET_TESTS_DI_SOURCES}
+                ${UA_TYPES_TESTS_DI_SOURCES}
+                ${UA_NODESET_TESTS_IA_SOURCES}
+                ${UA_TYPES_TESTS_IA_SOURCES}
+                ${UA_TYPES_TESTS_MACHINERY_BLACKLIST_SOURCES}
+                ${UA_NODESET_TESTS_MACHINERY_BLACKLIST_SOURCES})
+    add_dependencies(check_nodeset_compiler_blacklist open62541-generator-ns-tests-machinery-blacklist)
+
     # generate AutoID namespace which is using DI (test e.g. for structures with optional fields)
     ua_generate_nodeset_and_datatypes(
             NAME "tests-autoid"

@@ -900,20 +900,31 @@ lookupRefType(UA_Server *server, UA_QualifiedName *qn, UA_NodeId *outRefTypeId) 
             UA_Server_browseRecursive(server, &bd, &resultsSize, &results);
         if(res != UA_STATUSCODE_GOOD)
             return res;
+        res = UA_STATUSCODE_BADNOTFOUND;
         for(size_t i = 0; i < resultsSize; i++) {
+            if(!UA_ExpandedNodeId_isLocal(&results[i]))
+                continue;
             UA_QualifiedName bn;
-            UA_Server_readBrowseName(server, results[i].nodeId, &bn);
-            if(UA_QualifiedName_equal(qn, &bn)) {
-                UA_QualifiedName_clear(&bn);
-                *outRefTypeId = results[i].nodeId;
-                UA_NodeId_clear(&results[i].nodeId);
-                UA_Array_delete(results, resultsSize, &UA_TYPES[UA_TYPES_NODEID]);
-                return UA_STATUSCODE_GOOD;
+            UA_StatusCode readStatus = UA_Server_readBrowseName(server, results[i].nodeId, &bn);
+            if(readStatus == UA_STATUSCODE_BADNODEIDUNKNOWN)
+                continue; /* Removed since the browse */
+            if(readStatus != UA_STATUSCODE_GOOD) {
+                res = readStatus;
+                break;
             }
+            UA_Boolean matches = UA_QualifiedName_equal(qn, &bn);
             UA_QualifiedName_clear(&bn);
+            if(matches) {
+                *outRefTypeId = results[i].nodeId;
+                UA_NodeId_init(&results[i].nodeId); /* Transfer ownership */
+                res = UA_STATUSCODE_GOOD;
+                break;
+            }
         }
 
-        UA_Array_delete(results, resultsSize, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Array_delete(results, resultsSize,
+                        &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+        return res;
     }
 
     return UA_STATUSCODE_BADNOTFOUND;

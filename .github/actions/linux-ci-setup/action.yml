@@ -32,6 +32,10 @@ runs:
     - name: Install Dependencies
       shell: bash
       run: |
-        sudo apt-get update
+        # A mirror can briefly serve a package index from a different publication.
+        update_index() {
+          sudo apt-get -o Acquire::http::No-Cache=true update
+        }
+        update_index || { sleep 30; update_index; } || { sleep 90; update_index; }
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake curl libcap2-bin pkg-config libssl-dev python3-sphinx check libxml2-dev libpcap-dev libreadline-dev
         ${{ inputs.extra-deps }}

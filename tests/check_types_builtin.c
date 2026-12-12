@@ -262,9 +262,7 @@ END_TEST
 START_TEST(UA_Int64_decodeShallRespectSign) {
     // given
     UA_ByteString rawMessage;
-    /* The shift operand must be unsigned to avoid signed-int shift UB;
-     * UA_Int64 is signed so 0xFF << 56 directly is undefined. */
-    UA_Int64 expectedVal = ((UA_Int64)(UA_UInt32)0xFF) << 56;
+    const UA_Int64 expectedVal = -((UA_Int64)1 << 56);
     UA_Byte  mem[8]      = { 00, 00, 00, 00, 0x00, 0x00, 0x00, 0xFF };
     rawMessage.data   = mem;
     rawMessage.length = 8;

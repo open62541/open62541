@@ -26,6 +26,10 @@ _UA_BEGIN_DECLS
 #include <lwip/ip_addr.h>
 #include <lwip/opt.h>
 #include <lwip/netif.h>
+#include <lwip/init.h>
+#if LWIP_VERSION >= 0x02010000U
+# include <lwip/if_api.h>
+#endif
 
 #include "../../deps/mp_printf.h"
 #include "../common/timer.h"

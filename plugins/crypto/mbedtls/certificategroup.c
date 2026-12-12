@@ -20,6 +20,7 @@
 
 #include "securitypolicy_common.h"
 #include "securitypolicy_mbedtls_compat.h"
+#include "utf8.h"
 
 /* Configuration parameters */
 
@@ -815,11 +816,12 @@ cleanup:
 
 #if MBEDTLS_VERSION_NUMBER < 0x03040000
 
-/* Walks the raw v3_ext DER blob and performs an exact match of each URI entry
- * in the Subject Alternative Name extension against applicationURI.
- * Used only for mbedTLS < 3.4.0, which does not expose a parsed SAN URI. */
-static UA_StatusCode
-verifySanUri(const mbedtls_x509_buf *v3_ext, const UA_String *applicationURI) {
+/* Walks the raw v3_ext DER blob to the GeneralNames of the Subject Alternative
+ * Name extension. Used only for mbedTLS < 3.4.0, which does not expose a parsed
+ * SAN URI. */
+static UA_Boolean
+findSanGeneralNames(const mbedtls_x509_buf *v3_ext, unsigned char **names,
+                    const unsigned char **namesEnd) {
     unsigned char *p = v3_ext->p;
     const unsigned char *end = p + v3_ext->len;
     size_t len;
@@ -827,7 +829,7 @@ verifySanUri(const mbedtls_x509_buf *v3_ext, const UA_String *applicationURI) {
     /* Extensions ::= SEQUENCE OF Extension */
     if(mbedtls_asn1_get_tag(&p, end, &len,
                              MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
-        return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+        return false;
     const unsigned char *ext_end = p + len;
 
     while(p < ext_end) {
@@ -835,12 +837,12 @@ verifySanUri(const mbedtls_x509_buf *v3_ext, const UA_String *applicationURI) {
          *                          extnValue OCTET STRING } */
         if(mbedtls_asn1_get_tag(&p, ext_end, &len,
                                  MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
-            break;
+            return false;
         unsigned char *entry_end = p + len;
 
         /* Read OID */
         if(mbedtls_asn1_get_tag(&p, entry_end, &len, MBEDTLS_ASN1_OID) != 0)
-            break;
+            return false;
         const unsigned char *oid_p = p;
         p += len;
 
@@ -854,40 +856,79 @@ verifySanUri(const mbedtls_x509_buf *v3_ext, const UA_String *applicationURI) {
         /* Skip optional critical BOOLEAN */
         if(p < entry_end && *p == MBEDTLS_ASN1_BOOLEAN) {
             if(mbedtls_asn1_get_tag(&p, entry_end, &len, MBEDTLS_ASN1_BOOLEAN) != 0)
-                break;
+                return false;
             p += len;
         }
 
         /* extnValue ::= OCTET STRING containing the encoded GeneralNames */
         if(mbedtls_asn1_get_tag(&p, entry_end, &len, MBEDTLS_ASN1_OCTET_STRING) != 0)
-            break;
+            return false;
         const unsigned char *val_end = p + len;
 
         /* GeneralNames ::= SEQUENCE OF GeneralName */
         if(mbedtls_asn1_get_tag(&p, val_end, &len,
                                  MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
-            break;
-        const unsigned char *san_end = p + len;
+            return false;
+        *names = p;
+        *namesEnd = p + len;
+        return true;
+    }
+    return false;
+}
 
-        /* GeneralName ::= CHOICE { ..., uniformResourceIdentifier [6] IA5String, ... } */
-        const unsigned char uriTag =
-            MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_X509_SAN_UNIFORM_RESOURCE_IDENTIFIER;
-        while(p < san_end) {
-            unsigned char tag = *p;
-            if(mbedtls_asn1_get_tag(&p, san_end, &len, tag) != 0)
-                break;
-            if(tag == uriTag &&
-               len == applicationURI->length &&
-               memcmp(p, applicationURI->data, len) == 0)
-                return UA_STATUSCODE_GOOD;
-            p += len;
-        }
+/* GeneralName ::= CHOICE { ..., uniformResourceIdentifier [6] IA5String, ... } */
+static const unsigned char sanUriTag =
+    MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_X509_SAN_UNIFORM_RESOURCE_IDENTIFIER;
 
-        /* SAN extension found but no URI matched — do not fall through to other extensions */
+/* Performs an exact match of each URI entry in the Subject Alternative Name
+ * extension against applicationURI */
+static UA_StatusCode
+verifySanUri(const mbedtls_x509_buf *v3_ext, const UA_String *applicationURI) {
+    unsigned char *p;
+    const unsigned char *san_end;
+    if(!findSanGeneralNames(v3_ext, &p, &san_end))
         return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+
+    size_t len;
+    while(p < san_end) {
+        unsigned char tag = *p;
+        if(mbedtls_asn1_get_tag(&p, san_end, &len, tag) != 0)
+            break;
+        if(tag == sanUriTag &&
+           len == applicationURI->length &&
+           memcmp(p, applicationURI->data, len) == 0)
+            return UA_STATUSCODE_GOOD;
+        p += len;
     }
 
+    /* SAN extension found but no URI matched */
     return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+}
+
+/* Returns the number of URI entries in the Subject Alternative Name extension
+ * and points *uri to the last one. A malformed extension has no URI. */
+static size_t
+getSanUris(const mbedtls_x509_buf *v3_ext, const unsigned char **uri,
+           size_t *uriLength) {
+    unsigned char *p;
+    const unsigned char *san_end;
+    if(!findSanGeneralNames(v3_ext, &p, &san_end))
+        return 0;
+
+    size_t len;
+    size_t uriCount = 0;
+    while(p < san_end) {
+        unsigned char tag = *p;
+        if(mbedtls_asn1_get_tag(&p, san_end, &len, tag) != 0)
+            return 0;
+        if(tag == sanUriTag) {
+            *uri = p;
+            *uriLength = len;
+            uriCount++;
+        }
+        p += len;
+    }
+    return uriCount;
 }
 
 #endif
@@ -934,6 +975,58 @@ UA_CertificateUtils_verifyApplicationUri(const UA_ByteString *certificate,
 #endif
 
     mbedtls_x509_crt_free(&remoteCertificate);
+    return retval;
+}
+
+UA_StatusCode
+UA_CertificateUtils_getApplicationUri(const UA_ByteString *certificate,
+                                      UA_String *applicationUri) {
+    if(applicationUri)
+        *applicationUri = UA_STRING_NULL;
+    if(!certificate || certificate->length == 0 || !certificate->data ||
+       !applicationUri)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    mbedtls_x509_crt cert;
+    mbedtls_x509_crt_init(&cert);
+    UA_StatusCode retval = UA_mbedTLS_LoadCertificate(certificate, &cert);
+    if(retval != UA_STATUSCODE_GOOD) {
+        mbedtls_x509_crt_free(&cert);
+        return retval;
+    }
+
+    /* The subjectAltName shall have exactly one URI (Part 6 §6.2.2) */
+    const unsigned char *uri = NULL;
+    size_t uriLength = 0;
+    size_t uriCount = 0;
+#if MBEDTLS_VERSION_NUMBER >= 0x03040000
+    mbedtls_x509_subject_alternative_name san;
+    for(const mbedtls_x509_sequence *cur = &cert.subject_alt_names;
+        cur; cur = cur->next) {
+        if(mbedtls_x509_parse_subject_alt_name(&cur->buf, &san) != 0)
+            continue;
+        if(san.type == MBEDTLS_X509_SAN_UNIFORM_RESOURCE_IDENTIFIER) {
+            uri = san.san.unstructured_name.p;
+            uriLength = san.san.unstructured_name.len;
+            uriCount++;
+        }
+        mbedtls_x509_free_subject_alt_name(&san);
+    }
+#else
+    uriCount = getSanUris(&cert.v3_ext, &uri, &uriLength);
+#endif
+
+    retval = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    if(uriCount == 1 && uriLength > 0) {
+        applicationUri->data = (UA_Byte*)UA_malloc(uriLength);
+        if(applicationUri->data) {
+            memcpy(applicationUri->data, uri, uriLength);
+            applicationUri->length = uriLength;
+            retval = UA_STATUSCODE_GOOD;
+        } else {
+            retval = UA_STATUSCODE_BADOUTOFMEMORY;
+        }
+    }
+    mbedtls_x509_crt_free(&cert);
     return retval;
 }
 
@@ -1002,6 +1095,222 @@ UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
     if(retval == UA_STATUSCODE_GOOD)
         *subjectName = result;
     return retval;
+}
+
+/* Converts the DER content of a string in a name to UTF-8, like
+ * ASN1_STRING_to_UTF8 of OpenSSL. T61String is read as Latin-1, BMPString as
+ * UCS-2 (without surrogate pairs) and UniversalString as UCS-4. Returns false
+ * if the value cannot be decoded. The buffer has four bytes for every input
+ * byte. */
+static UA_Boolean
+x509NameStringToUtf8(const mbedtls_x509_buf *val, UA_Byte *buf, size_t *length) {
+    size_t n = 0;
+    unsigned cp = 0;
+    unsigned cpLen = 0;
+    switch(val->tag) {
+    case MBEDTLS_ASN1_UTF8_STRING:
+        for(size_t i = 0; i < val->len; i += cpLen) {
+            cpLen = utf8_to_codepoint(&val->p[i], val->len - i, &cp);
+            if(cpLen == 0 || (cp >= 0xd800 && cp <= 0xdfff))
+                return false;
+        }
+        memcpy(buf, val->p, val->len);
+        n = val->len;
+        break;
+    case MBEDTLS_ASN1_PRINTABLE_STRING:
+    case MBEDTLS_ASN1_IA5_STRING:
+    case MBEDTLS_ASN1_T61_STRING:
+        for(size_t i = 0; i < val->len; i++) {
+            /* PrintableString and IA5String are ASCII */
+            if(val->p[i] >= 0x80 && val->tag != MBEDTLS_ASN1_T61_STRING)
+                return false;
+            n += utf8_from_codepoint(&buf[n], val->p[i]);
+        }
+        break;
+    case MBEDTLS_ASN1_BMP_STRING:
+        if(val->len % 2 != 0)
+            return false;
+        for(size_t i = 0; i < val->len; i += 2) {
+            cp = ((unsigned)val->p[i] << 8) | val->p[i + 1];
+            if(cp >= 0xd800 && cp <= 0xdfff)
+                return false;
+            n += utf8_from_codepoint(&buf[n], cp);
+        }
+        break;
+    case MBEDTLS_ASN1_UNIVERSAL_STRING:
+        if(val->len % 4 != 0)
+            return false;
+        for(size_t i = 0; i < val->len; i += 4) {
+            cp = ((unsigned)val->p[i] << 24) | ((unsigned)val->p[i + 1] << 16) |
+                ((unsigned)val->p[i + 2] << 8) | val->p[i + 3];
+            if(cp >= 0xd800 && cp <= 0xdfff)
+                return false;
+            cpLen = utf8_from_codepoint(&buf[n], cp);
+            if(cpLen == 0)
+                return false;
+            n += cpLen;
+        }
+        break;
+    default:
+        return false;
+    }
+    *length = n;
+    return true;
+}
+
+/* The value in UTF-8. Remains empty if it cannot be decoded. */
+static UA_StatusCode
+x509NameValue(const mbedtls_x509_buf *val, UA_Variant *value) {
+    UA_Byte *buf = (UA_Byte*)UA_malloc(val->len * 4 + 1);
+    if(!buf)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    size_t length = 0;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(x509NameStringToUtf8(val, buf, &length)) {
+        UA_String string = {length, buf};
+        res = UA_Variant_setScalarCopy(value, &string, &UA_TYPES[UA_TYPES_STRING]);
+    }
+    UA_free(buf);
+    return res;
+}
+
+/* Writes the sub-identifier p[0..len) in decimal to buf, minus sub. Returns the
+ * number of digits. The value has no size limit, unlike in mbedTLS. */
+static size_t
+x509OidArc(const unsigned char *p, size_t len, unsigned sub, UA_Byte *buf) {
+    /* Multiply by 128 and add, the least significant digit first */
+    size_t count = 0;
+    for(size_t i = 0; i < len; i++) {
+        unsigned carry = p[i] & 0x7fu;
+        for(size_t j = 0; j < count; j++) {
+            unsigned d = buf[j] * 128u + carry;
+            buf[j] = (UA_Byte)(d % 10);
+            carry = d / 10;
+        }
+        for(; carry > 0; carry /= 10)
+            buf[count++] = (UA_Byte)(carry % 10);
+    }
+    /* The caller ensures that sub is not larger than the value */
+    for(size_t j = 0; j < count && sub > 0; j++) {
+        unsigned b = sub % 10;
+        sub /= 10;
+        if(buf[j] < b) {
+            buf[j] = (UA_Byte)(buf[j] + 10 - b);
+            sub++;
+        } else {
+            buf[j] = (UA_Byte)(buf[j] - b);
+        }
+    }
+    while(count > 1 && buf[count - 1] == 0)
+        count--;
+    if(count == 0)
+        buf[count++] = 0;
+    for(size_t j = 0; j < count / 2; j++) {
+        UA_Byte d = buf[j];
+        buf[j] = buf[count - 1 - j];
+        buf[count - 1 - j] = d;
+    }
+    for(size_t j = 0; j < count; j++)
+        buf[j] = (UA_Byte)('0' + buf[j]);
+    return count;
+}
+
+/* The OID in dotted form, as OBJ_obj2txt of OpenSSL. The arcs can be larger
+ * than 32 bits, for example the UUIDs under 2.25. */
+static UA_StatusCode
+x509NameOid(const mbedtls_x509_buf *oid, UA_QualifiedName *key) {
+    /* DER does not start a sub-identifier with 0x80. OpenSSL translates up to
+     * 586 bytes. */
+    const unsigned char *p = oid->p;
+    if(oid->len == 0 || oid->len > 586 || (p[oid->len - 1] & 0x80))
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    for(size_t i = 0; i < oid->len; i++) {
+        if(p[i] == 0x80 && (i == 0 || !(p[i - 1] & 0x80)))
+            return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    }
+
+    /* A byte gives at most three digits and a dot, the first byte two arcs */
+    UA_Byte *buf = (UA_Byte*)UA_malloc(oid->len * 4 + 2);
+    if(!buf)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    size_t n = 0;
+    for(size_t start = 0, i = 0; i < oid->len; i++) {
+        if(p[i] & 0x80)
+            continue;
+        if(start > 0) {
+            buf[n++] = '.';
+            n += x509OidArc(&p[start], i + 1 - start, 0, &buf[n]);
+        } else {
+            /* The first sub-identifier is 40 * X + Y, with X = 2 from 80 on */
+            unsigned x = (i == 0 && p[0] < 80) ? p[0] / 40u : 2;
+            buf[n++] = (UA_Byte)('0' + x);
+            buf[n++] = '.';
+            n += x509OidArc(p, i + 1, 40 * x, &buf[n]);
+        }
+        start = i + 1;
+    }
+    key->name.data = buf;
+    key->name.length = n;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The attributes in the order of the certificate. A multi-valued RDN gives one
+ * attribute for every value. */
+static UA_StatusCode
+x509NameAttributes(const mbedtls_x509_name *name, size_t *attributesSize,
+                   UA_KeyValuePair **attributes) {
+    size_t count = 0;
+    for(const mbedtls_x509_name *entry = name; entry; entry = entry->next) {
+        if(entry->oid.p)
+            count++;
+    }
+    if(count == 0)
+        return UA_STATUSCODE_GOOD;
+    UA_KeyValuePair *result = (UA_KeyValuePair*)
+        UA_Array_new(count, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    if(!result)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    size_t i = 0;
+    for(const mbedtls_x509_name *entry = name;
+        entry && res == UA_STATUSCODE_GOOD; entry = entry->next) {
+        if(!entry->oid.p)
+            continue;
+        res = x509NameOid(&entry->oid, &result[i].key);
+        if(res == UA_STATUSCODE_GOOD)
+            res = x509NameValue(&entry->val, &result[i].value);
+        i++;
+    }
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_Array_delete(result, count, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+        return res;
+    }
+    *attributesSize = count;
+    *attributes = result;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_CertificateUtils_getNameAttributes(const UA_ByteString *certificate,
+                                      UA_Boolean issuer,
+                                      size_t *attributesSize,
+                                      UA_KeyValuePair **attributes) {
+    if(attributesSize)
+        *attributesSize = 0;
+    if(attributes)
+        *attributes = NULL;
+    if(!certificate || certificate->length == 0 || !certificate->data ||
+       !attributesSize || !attributes)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    mbedtls_x509_crt cert;
+    mbedtls_x509_crt_init(&cert);
+    UA_StatusCode res = UA_mbedTLS_LoadCertificate(certificate, &cert);
+    if(res == UA_STATUSCODE_GOOD)
+        res = x509NameAttributes(issuer ? &cert.issuer : &cert.subject,
+                                 attributesSize, attributes);
+    mbedtls_x509_crt_free(&cert);
+    return res;
 }
 
 UA_StatusCode

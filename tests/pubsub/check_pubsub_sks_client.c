@@ -962,28 +962,7 @@ START_TEST(PublisherDelayedSubscriberTogethor) {
     UA_PubSubManager *psm = getPSM(publisherApp);
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
     ck_assert(rg->securityPolicyContext != NULL);
-    UA_Variant *publishedNodeData = UA_Variant_new();
-    retval = UA_Server_readValue(
-        publisherApp, UA_NODEID_NUMERIC(1, PUBLISHVARIABLE_NODEID), publishedNodeData);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-
-    while(true) {
-        UA_Variant *subscribedNodeData = UA_Variant_new();
-        retval = UA_Server_readValue(publisherApp,
-                                     UA_NODEID_NUMERIC(1, SUBSCRIBEVARIABLE_NODEID),
-                                     subscribedNodeData);
-        ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
-        UA_Boolean isEqual = (UA_order(publishedNodeData->data, subscribedNodeData->data,
-                                       publishedNodeData->type) == UA_ORDER_EQ);
-        UA_Variant_delete(subscribedNodeData);
-        if(isEqual)
-            break;
-        UA_Server_run_iterate(publisherApp, false);
-        UA_Server_run_iterate(subscriberApp, false);
-        UA_fakeSleep(50);
-    }
-
-    UA_Variant_delete(publishedNodeData);
+    checkPublishedValueReceived(publisherApp, publisherApp);
     UA_free(pubSksClientConfig);
 }
 END_TEST
