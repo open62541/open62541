@@ -509,9 +509,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
      * This may internally adjust the config */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, dsr->head.identifier,
-                                       UA_PUBSUBCOMPONENT_DATASETREADER, false);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &dsr->head, false);
         if(res != UA_STATUSCODE_GOOD) {
             /* The app refused the component; free without re-asking the
              * lifecycle callback (it would re-reject and leak the reader). */
@@ -553,9 +551,7 @@ UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     /* Check with the application if we can remove */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, dsr->head.identifier,
-                                       UA_PUBSUBCOMPONENT_DATASETREADER, true);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &dsr->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -749,19 +745,17 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, dsr->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &dsr->head, &targetState);
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = dsr->head.state;
 
     /* Custom state machine */
     if(dsr->config.customStateMachine) {
-        res = dsr->config.customStateMachine(server, dsr->head.identifier,
-                                             dsr->config.context,
-                                             &dsr->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            res = dsr->config.customStateMachine(server, dsr->head.identifier,
+                                                 dsr->config.context,
+                                                 &dsr->head.state, targetState));
         if(res != UA_STATUSCODE_GOOD)
             errorReason = res;
         goto finalize_state_machine;
@@ -857,10 +851,7 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         clearSequences(dsr);
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, dsr->head.identifier,
-                                dsr->head.state, errorReason);
+    UA_PubSubComponent_notifyStateChange(server, &dsr->head, errorReason);
                                 
     return res;
 }

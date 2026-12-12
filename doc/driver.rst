@@ -16,6 +16,10 @@ example, a client may have permission to delete a file through a Method while
 its session lacks permission to delete the corresponding address-space node.
 Check the result of the node operation before discarding the driver's record.
 
+The server restores the caller's session when it returns from a driver hook.
+Functions and hooks called directly by the driver share that scope. A hook
+that pushes a session temporarily should pop it before returning to the driver.
+
 .. toctree::
 
    driver_mdns

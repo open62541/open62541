@@ -175,9 +175,7 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
      * This may internally adjust the config */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        retval = server->config.pubSubConfig.
-            componentLifecycleCallback(server, newGroup->head.identifier,
-                                       UA_PUBSUBCOMPONENT_READERGROUP, false);
+        retval = UA_PubSubComponent_notifyLifecycle(server, &newGroup->head, false);
         if(retval != UA_STATUSCODE_GOOD) {
             /* The app refused the component; free without re-asking the
              * lifecycle callback (it would re-reject and leak the group). */
@@ -225,9 +223,7 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     /* Check with the application if we can remove */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, rg->head.identifier,
-                                       UA_PUBSUBCOMPONENT_READERGROUP, true);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &rg->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -301,10 +297,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, rg->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &rg->head, &targetState);
 
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = rg->head.state;
@@ -316,8 +309,9 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
 
     /* Custom state machine */
     if(rg->config.customStateMachine) {
-        ret = rg->config.customStateMachine(server, rg->head.identifier, rg->config.context,
-                                            &rg->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            ret = rg->config.customStateMachine(server, rg->head.identifier, rg->config.context,
+                                                &rg->head.state, targetState));
         goto finalize_state_machine;
     }
 
@@ -393,9 +387,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                        UA_PubSubState_name(rg->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, rg->head.identifier, rg->head.state, ret);
+    UA_PubSubComponent_notifyStateChange(server, &rg->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */

@@ -272,9 +272,10 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
     if(session->clientUserIdOfSession.length == 0)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
-    executable = server->config.accessControl.getUserExecutableOnObject(
-        server, &server->config.accessControl, sessionId, sessionContext, methodId,
-        methodContext, &sg->securityGroupNodeId, sgNodeCtx);
+    UA_SESSION_CALLBACK(server,
+        executable = server->config.accessControl.getUserExecutableOnObject(
+            server, &server->config.accessControl, sessionId, sessionContext, methodId,
+            methodContext, &sg->securityGroupNodeId, sgNodeCtx));
 
     if(!executable)
         return UA_STATUSCODE_BADUSERACCESSDENIED;

@@ -119,9 +119,10 @@ callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId) {
     UA_GlobalNodeLifecycle *global = server->config.nodeLifecycle;
     if(global && global->earlyConstructor) {
         called = true;
-        UA_StatusCode retval =
-            global->earlyConstructor(server, &session->sessionId,
-                                     session->context, nodeId, &context);
+        UA_StatusCode retval;
+        UA_SESSION_CALLBACK(server,
+            retval = global->earlyConstructor(server, &session->sessionId,
+                                         session->context, nodeId, &context));
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }
@@ -162,9 +163,11 @@ callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId) {
                 &type->variableTypeNode.lifecycle;
             if(lifecycle->earlyConstructor) {
                 called = true;
-                UA_StatusCode retval = lifecycle->earlyConstructor(
-                    server, &session->sessionId, session->context,
-                    &type->head.nodeId, type->head.context, nodeId, &context);
+                UA_StatusCode retval;
+                UA_SESSION_CALLBACK(server,
+                    retval = lifecycle->earlyConstructor(
+                        server, &session->sessionId, session->context,
+                        &type->head.nodeId, type->head.context, nodeId, &context));
                 UA_NODESTORE_RELEASE(server, type);
                 if(retval != UA_STATUSCODE_GOOD)
                     return retval;
@@ -944,10 +947,11 @@ copyChildNode(UA_Server *server,
     node->head.nodeId.namespaceIndex = destinationNodeId->namespaceIndex;
     if(server->config.nodeLifecycle &&
        server->config.nodeLifecycle->generateChildNodeId) {
-        res = server->config.nodeLifecycle->
-            generateChildNodeId(server, &session->sessionId, session->context,
-                                &rd->nodeId.nodeId, destinationNodeId,
-                                &rd->referenceTypeId, &node->head.nodeId);
+        UA_SESSION_CALLBACK(server,
+            res = server->config.nodeLifecycle->
+                generateChildNodeId(server, &session->sessionId, session->context,
+                                    &rd->nodeId.nodeId, destinationNodeId,
+                                    &rd->referenceTypeId, &node->head.nodeId));
         if(res != UA_STATUSCODE_GOOD) {
             UA_NODESTORE_DELETE(server, node);
             return res;
@@ -1071,9 +1075,11 @@ copyChild(UA_Server *server,
         if(!server->config.nodeLifecycle ||
            !server->config.nodeLifecycle->createOptionalChild)
             return UA_STATUSCODE_GOOD;
-        UA_Boolean createChild = server->config.nodeLifecycle->
-            createOptionalChild(server, &session->sessionId, session->context,
-                                &rd->nodeId.nodeId, destinationNodeId, &rd->referenceTypeId);
+        UA_Boolean createChild;
+        UA_SESSION_CALLBACK(server,
+            createChild = server->config.nodeLifecycle->
+                createOptionalChild(server, &session->sessionId, session->context,
+                                    &rd->nodeId.nodeId, destinationNodeId, &rd->referenceTypeId));
         if(!createChild)
             return UA_STATUSCODE_GOOD;
     }
@@ -1373,12 +1379,14 @@ addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
 }
 
 /* Optional node-management hooks share the admin and null-session rules. */
-#define ALLOW_NODE_CHANGE(server, session, hook, item)                                   \
-    ((session) == &(server)->adminSession ||                                              \
-     ((session) != &(server)->nullSession &&                                              \
-      (!(server)->config.accessControl.hook ||                                            \
-       (server)->config.accessControl.hook((server), &(server)->config.accessControl,     \
-                                           &(session)->sessionId, (session)->context, (item)))))
+#define CHECK_NODE_CHANGE(server, session, hook, item, allowed) do {             \
+    (allowed) = ((session) != &(server)->nullSession);                          \
+    if((allowed) && (session) != &(server)->adminSession &&                     \
+       (server)->config.accessControl.hook)                                     \
+        UA_SESSION_CALLBACK(server, (allowed) = (server)->config.accessControl. \
+            hook(server, &(server)->config.accessControl, &(session)->sessionId,\
+                 (session)->context, item));                                    \
+} while(0)
 
 /* Create the node and add it to the nodestore. But don't typecheck and add
  * references so far */
@@ -1388,7 +1396,9 @@ addNode_raw(UA_Server *server, void *nodeContext,
     UA_Session *session = currentSession(server);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    if(!ALLOW_NODE_CHANGE(server, session, allowAddNode, item)) {
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowAddNode, item, allowed);
+    if(!allowed) {
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
@@ -1668,9 +1678,10 @@ recursiveCallConstructors(UA_Server *server,
     /* Call the global constructor */
     if(server->config.nodeLifecycle &&
        server->config.nodeLifecycle->constructor) {
-        retval = server->config.nodeLifecycle->
-            constructor(server, &session->sessionId,
-                        session->context, nodeId, &context);
+        UA_SESSION_CALLBACK(server,
+            retval = server->config.nodeLifecycle->
+                constructor(server, &session->sessionId,
+                            session->context, nodeId, &context));
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }
@@ -1682,9 +1693,10 @@ recursiveCallConstructors(UA_Server *server,
     else if(type && nodeClass == UA_NODECLASS_VARIABLE)
         lifecycle = &type->variableTypeNode.lifecycle;
     if(lifecycle && lifecycle->constructor) {
-        retval = lifecycle->constructor(server, &session->sessionId,
-                                        session->context, &type->head.nodeId,
-                                        type->head.context, nodeId, &context);
+        UA_SESSION_CALLBACK(server,
+            retval = lifecycle->constructor(server, &session->sessionId,
+                                            session->context, &type->head.nodeId,
+                                            type->head.context, nodeId, &context));
         if(retval != UA_STATUSCODE_GOOD)
             goto global_destructor;
     }
@@ -1702,14 +1714,16 @@ recursiveCallConstructors(UA_Server *server,
     /* Fail. Call the destructors. */
   local_destructor:
     if(lifecycle && lifecycle->destructor) {
-        lifecycle->destructor(server, &session->sessionId, session->context,
-                              &type->head.nodeId, type->head.context, nodeId, &context);
+        UA_SESSION_CALLBACK(server,
+            lifecycle->destructor(server, &session->sessionId, session->context,
+                                  &type->head.nodeId, type->head.context, nodeId, &context));
     }
 
   global_destructor:
     if(server->config.nodeLifecycle && server->config.nodeLifecycle->destructor) {
-        server->config.nodeLifecycle->destructor(server, &session->sessionId,
-                                                 session->context, nodeId, context);
+        UA_SESSION_CALLBACK(server,
+            server->config.nodeLifecycle->destructor(server, &session->sessionId,
+                                                     session->context, nodeId, context));
     }
     return retval;
 }
@@ -2318,10 +2332,11 @@ deconstructNodeSet(UA_Server *server, UA_Session *session, RefTree *refTree) {
 
                /* Call the destructor */
                if(lifecycle->destructor) {
-                  lifecycle->destructor(server,
-                                        &session->sessionId, session->context,
-                                        &type->head.nodeId, type->head.context,
-                                        &refTree->targets[i].nodeId, &context);
+                  UA_SESSION_CALLBACK(server,
+                      lifecycle->destructor(server,
+                                            &session->sessionId, session->context,
+                                            &type->head.nodeId, type->head.context,
+                                            &refTree->targets[i].nodeId, &context));
                }
 
                /* Release the type node */
@@ -2332,9 +2347,10 @@ deconstructNodeSet(UA_Server *server, UA_Session *session, RefTree *refTree) {
         /* Call the global destructor */
         if(server->config.nodeLifecycle &&
            server->config.nodeLifecycle->destructor) {
-            server->config.nodeLifecycle->destructor(server, &session->sessionId,
-                                                     session->context,
-                                                     &refTree->targets[i].nodeId, context);
+            UA_SESSION_CALLBACK(server,
+                server->config.nodeLifecycle->destructor(server, &session->sessionId,
+                                                         session->context,
+                                                         &refTree->targets[i].nodeId, context));
         }
 
         /* Release the node. Don't access the node context from here on. */
@@ -2457,7 +2473,9 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
                           const UA_DeleteNodesItem *item, UA_StatusCode *result) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    if(!ALLOW_NODE_CHANGE(server, session, allowDeleteNode, item)) {
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowDeleteNode, item, allowed);
+    if(!allowed) {
         *result = UA_STATUSCODE_BADUSERACCESSDENIED;
         return;
     }
@@ -2635,7 +2653,9 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
     UA_Boolean firstChanged = false;
     UA_Boolean secondChanged = false;
 
-    if(!ALLOW_NODE_CHANGE(server, session, allowAddReference, item)) {
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowAddReference, item, allowed);
+    if(!allowed) {
         *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
         return;
     }
@@ -2877,7 +2897,9 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
                                 UA_StatusCode *retval) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    if(!ALLOW_NODE_CHANGE(server, session, allowDeleteReference, item)) {
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowDeleteReference, item, allowed);
+    if(!allowed) {
         *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
         return;
     }

@@ -274,10 +274,11 @@ UA_MonitoredItem_processSampledValue(UA_Server *server, UA_MonitoredItem *mon,
         UA_LocalMonitoredItem *localMon = (UA_LocalMonitoredItem*) mon;
         void *nodeContext = NULL;
         getNodeContext(server, mon->itemToMonitor.nodeId, &nodeContext);
-        localMon->callback.dataChangeCallback(server,
-                                              mon->monitoredItemId, localMon->context,
-                                              &mon->itemToMonitor.nodeId, nodeContext,
-                                              mon->itemToMonitor.attributeId, value);
+        UA_SESSION_CALLBACK(server,
+            localMon->callback.dataChangeCallback(server,
+                                                  mon->monitoredItemId, localMon->context,
+                                                  &mon->itemToMonitor.nodeId, nodeContext,
+                                                  mon->itemToMonitor.attributeId, value));
     }
 }
 

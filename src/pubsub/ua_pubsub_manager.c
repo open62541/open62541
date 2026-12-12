@@ -73,6 +73,31 @@ UA_PubSubComponentHead_clear(UA_PubSubComponentHead *psch) {
     memset(psch, 0, sizeof(UA_PubSubComponentHead));
 }
 
+void
+UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+                                     UA_PubSubState *target) {
+    if(server->config.pubSubConfig.beforeStateChangeCallback)
+        UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
+            beforeStateChangeCallback(server, head->identifier, target));
+}
+
+void
+UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+                                     UA_StatusCode status) {
+    if(server->config.pubSubConfig.stateChangeCallback)
+        UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
+            stateChangeCallback(server, head->identifier, head->state, status));
+}
+
+UA_StatusCode
+UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
+                                   UA_Boolean removing) {
+    UA_StatusCode res;
+    UA_SESSION_CALLBACK(server, res = server->config.pubSubConfig.
+        componentLifecycleCallback(server, head->identifier, head->componentType, removing));
+    return res;
+}
+
 /* See declaration in ua_pubsub_internal.h for full documentation. */
 void
 UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,

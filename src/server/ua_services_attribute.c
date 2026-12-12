@@ -83,10 +83,13 @@ getUserWriteMask(UA_Server *server, const UA_NodeHead *head) {
     const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return 0xFFFFFFFF; /* the local admin user has all rights */
-    return head->writeMask & server->config.accessControl.
-        getUserRightsMask(server, &server->config.accessControl,
-                          &session->sessionId, session->context,
-                          &head->nodeId, head->context);
+    UA_UInt32 rights = head->writeMask;
+    UA_SESSION_CALLBACK(server,
+        rights &= server->config.accessControl.
+            getUserRightsMask(server, &server->config.accessControl,
+                              &session->sessionId, session->context,
+                              &head->nodeId, head->context));
+    return rights;
 }
 
 static UA_Byte
@@ -102,10 +105,13 @@ getUserAccessLevel(UA_Server *server, const UA_VariableNode *node) {
     const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return 0xFF; /* the local admin user has all rights */
-    return node->accessLevel & server->config.accessControl.
-        getUserAccessLevel(server, &server->config.accessControl,
-                           &session->sessionId, session->context,
-                           &node->head.nodeId, node->head.context);
+    UA_Byte rights = node->accessLevel;
+    UA_SESSION_CALLBACK(server,
+        rights &= server->config.accessControl.
+            getUserAccessLevel(server, &server->config.accessControl,
+                               &session->sessionId, session->context,
+                               &node->head.nodeId, node->head.context));
+    return rights;
 }
 
 static UA_Boolean
@@ -113,10 +119,13 @@ getUserExecutable(UA_Server *server, const UA_MethodNode *node) {
     const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return true; /* the local admin user has all rights */
-    return node->executable & server->config.accessControl.
-        getUserExecutable(server, &server->config.accessControl,
-                          &session->sessionId, session->context,
-                          &node->head.nodeId, node->head.context);
+    UA_Boolean rights = node->executable;
+    UA_SESSION_CALLBACK(server,
+        rights &= server->config.accessControl.
+            getUserExecutable(server, &server->config.accessControl,
+                              &session->sessionId, session->context,
+                              &node->head.nodeId, node->head.context));
+    return rights;
 }
 
 /****************/
@@ -222,9 +231,10 @@ readInternalValueAttribute(UA_Server *server,
 
     /* Update the value by the user callback */
     if(vn->valueSource.internal.notifications.onRead) {
-        vn->valueSource.internal.notifications.
-            onRead(server, &session->sessionId, session->context, &vn->head.nodeId,
-                   vn->head.context, rangeptr, &vn->valueSource.internal.value);
+        UA_SESSION_CALLBACK(server,
+            vn->valueSource.internal.notifications.
+                onRead(server, &session->sessionId, session->context, &vn->head.nodeId,
+                       vn->head.context, rangeptr, &vn->valueSource.internal.value));
         vn = (const UA_VariableNode*)
             UA_NODESTORE_GET_SELECTIVE(server, &vn->head.nodeId,
                                        UA_NODEATTRIBUTESMASK_VALUE,
@@ -253,9 +263,10 @@ readExternalValueAttribute(UA_Server *server,
 
     /* Update the value by the user callback */
     if(vn->valueSource.external.notifications.onRead)
-        vn->valueSource.external.notifications.
-            onRead(server, &session->sessionId, session->context, &vn->head.nodeId,
-                   vn->head.context, rangeptr, *vn->valueSource.external.value);
+        UA_SESSION_CALLBACK(server,
+            vn->valueSource.external.notifications.
+                onRead(server, &session->sessionId, session->context, &vn->head.nodeId,
+                       vn->head.context, rangeptr, *vn->valueSource.external.value));
 
     /* Reload the value pointer */
     const UA_DataValue *val = UA_atomic_load(vn->valueSource.external.value);
@@ -275,11 +286,13 @@ readCallbackValueAttribute(UA_Server *server,
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_Boolean sourceTimeStamp = (timestamps == UA_TIMESTAMPSTORETURN_SOURCE ||
                                   timestamps == UA_TIMESTAMPSTORETURN_BOTH);
-    UA_StatusCode retval = vn->valueSource.callback.
-        read(server,
-             &session->sessionId, session->context,
-             &vn->head.nodeId, vn->head.context,
-             sourceTimeStamp, rangeptr, v);
+    UA_StatusCode retval;
+    UA_SESSION_CALLBACK(server,
+        retval = vn->valueSource.callback.
+            read(server,
+                 &session->sessionId, session->context,
+                 &vn->head.nodeId, vn->head.context,
+                 sourceTimeStamp, rangeptr, v));
     if(retval == UA_STATUSCODE_GOOD && v->hasValue &&
        v->value.storageType == UA_VARIANT_DATA_NODELETE) {
         UA_DataValue v2;
@@ -1924,9 +1937,10 @@ writeNodeValueAttribute(UA_Server *server,
             &node->valueSource.external.notifications;
         retval = writeInternalValueAttribute(oldValue, &adjustedValue, rangeptr);
         if(retval == UA_STATUSCODE_GOOD && notifications->onWrite)
-            notifications->onWrite(server, &session->sessionId, session->context,
-                                   &node->head.nodeId, node->head.context,
-                                   rangeptr, &adjustedValue);
+            UA_SESSION_CALLBACK(server,
+                notifications->onWrite(server, &session->sessionId, session->context,
+                                       &node->head.nodeId, node->head.context,
+                                       rangeptr, &adjustedValue));
         break;
     }
     case UA_VALUESOURCETYPE_CALLBACK: {
@@ -1937,9 +1951,10 @@ writeNodeValueAttribute(UA_Server *server,
         UA_DataValue *editValue = (UA_DataValue*)(uintptr_t)value;
         *editValue = adjustedValue;
         if(node->valueSource.callback.write)
-            retval = node->valueSource.callback.
-                write(server, &session->sessionId, session->context,
-                      &node->head.nodeId, node->head.context, rangeptr, value);
+            UA_SESSION_CALLBACK(server,
+                retval = node->valueSource.callback.
+                    write(server, &session->sessionId, session->context,
+                          &node->head.nodeId, node->head.context, rangeptr, value));
         *editValue = oldv; /* undo the above */
         break;
     }
@@ -1963,10 +1978,11 @@ writeNodeValueAttribute(UA_Server *server,
         }
 
         /* Forward to the callback */
-        server->config.historyDatabase.
-            setValue(server, server->config.historyDatabase.context,
-                     &session->sessionId, session->context,
-                     &node->head.nodeId, node->historizing, &adjustedValue);
+        UA_SESSION_CALLBACK(server,
+            server->config.historyDatabase.
+                setValue(server, server->config.historyDatabase.context,
+                         &session->sessionId, session->context,
+                         &node->head.nodeId, node->historizing, &adjustedValue));
     }
 #endif
 
@@ -2766,12 +2782,13 @@ Service_HistoryRead(UA_Server *server,
         historyData[i] = data;
     }
 #define CALL_HISTORY_READ(FUNC, DETAILS, DATA)                               \
+    UA_SESSION_CALLBACK(server,                                             \
     FUNC(server, server->config.historyDatabase.context,                    \
          &session->sessionId, session->context, &request->requestHeader,    \
          (const DETAILS*)request->historyReadDetails.content.decoded.data,  \
          request->timestampsToReturn, request->releaseContinuationPoints,   \
          request->nodesToReadSize, request->nodesToRead, response,          \
-         (DATA * const * const)historyData)
+         (DATA * const * const)historyData))
 
     switch(readKind) {
     case HISTORYREAD_RAW:
@@ -2844,12 +2861,13 @@ Service_HistoryUpdate(UA_Server *server,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
-            server->config.historyDatabase.
-                updateData(server, server->config.historyDatabase.context,
-                           &session->sessionId, session->context,
-                           &request->requestHeader,
-                           (UA_UpdateDataDetails*)updateDetailsData,
-                           &response->results[i]);
+            UA_SESSION_CALLBACK(server,
+                server->config.historyDatabase.
+                    updateData(server, server->config.historyDatabase.context,
+                               &session->sessionId, session->context,
+                               &request->requestHeader,
+                               (UA_UpdateDataDetails*)updateDetailsData,
+                               &response->results[i]));
             continue;
         }
 
@@ -2858,12 +2876,13 @@ Service_HistoryUpdate(UA_Server *server,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
-            server->config.historyDatabase.
-                deleteRawModified(server, server->config.historyDatabase.context,
-                                  &session->sessionId, session->context,
-                                  &request->requestHeader,
-                                  (UA_DeleteRawModifiedDetails*)updateDetailsData,
-                                  &response->results[i]);
+            UA_SESSION_CALLBACK(server,
+                server->config.historyDatabase.
+                    deleteRawModified(server, server->config.historyDatabase.context,
+                                      &session->sessionId, session->context,
+                                      &request->requestHeader,
+                                      (UA_DeleteRawModifiedDetails*)updateDetailsData,
+                                      &response->results[i]));
             continue;
         }
 
@@ -2872,12 +2891,13 @@ Service_HistoryUpdate(UA_Server *server,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
-            server->config.historyDatabase.
-                deleteEvent(server, server->config.historyDatabase.context,
-                            &session->sessionId, session->context,
-                            &request->requestHeader,
-                            (UA_DeleteEventDetails*)updateDetailsData,
-                            &response->results[i]);
+            UA_SESSION_CALLBACK(server,
+                server->config.historyDatabase.
+                    deleteEvent(server, server->config.historyDatabase.context,
+                                &session->sessionId, session->context,
+                                &request->requestHeader,
+                                (UA_DeleteEventDetails*)updateDetailsData,
+                                &response->results[i]));
             continue;
         }
 

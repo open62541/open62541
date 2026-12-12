@@ -213,7 +213,7 @@ recursiveShutdown(UA_Server *server, UA_LifecycleState state) {
     checkLocalAdmissionClosed(server);
     ck_assert_int_eq(UA_Server_run_shutdown_async(server), UA_LIFECYCLESTATE_STOPPING);
     ck_assert_int_eq(server->state, UA_LIFECYCLESTATE_STOPPING);
-    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINVALIDSTATE);
 }
 
 /* No workers with an owned loop; pending workers with an external loop. */
@@ -325,9 +325,7 @@ checkDispatchGuard(UA_Server *server) {
     ck_assert_uint_gt(server->asyncManager.activeDispatch, 0);
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_BADINVALIDSTATE);
-    UA_StatusCode expected = server->sessionStackDepth ?
-        UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADINTERNALERROR;
-    ck_assert_uint_eq(UA_Server_delete(server), expected);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINVALIDSTATE);
 }
 
 static UA_StatusCode

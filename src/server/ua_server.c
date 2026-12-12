@@ -168,8 +168,11 @@ UA_Server_forEachChildNodeCall(UA_Server *server, UA_NodeId parentNodeId,
     for(size_t i = 0; i < br.referencesSize; i++) {
         if(!UA_ExpandedNodeId_isLocal(&br.references[i].nodeId))
             continue;
-        res = callback(br.references[i].nodeId.nodeId, !br.references[i].isForward,
-                       br.references[i].referenceTypeId, handle);
+        lockServer(server);
+        UA_SESSION_CALLBACK(server,
+            res = callback(br.references[i].nodeId.nodeId, !br.references[i].isForward,
+                           br.references[i].referenceTypeId, handle));
+        unlockServer(server);
         UA_CHECK_STATUS(res, goto cleanup);
     }
 cleanup:
@@ -223,7 +226,8 @@ addDriver(UA_Server *server, UA_Driver *drv) {
 
     /* Start the component if the server is started */
     if(server->state == UA_LIFECYCLESTATE_STARTED && drv->start) {
-        UA_StatusCode res = drv->start(drv);
+        UA_StatusCode res;
+        UA_SESSION_CALLBACK(server, res = drv->start(drv));
         if(res != UA_STATUSCODE_GOOD) {
             /* Leave ownership with the caller. The start callback may have
              * registered other drivers, so find this entry again. Keep the
@@ -284,7 +288,7 @@ UA_Server_getDrivers(UA_Server *server) {
 static void
 stopDrivers(UA_Server *server) {
     for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
-        drv->stop(drv);
+        UA_SESSION_CALLBACK(server, drv->stop(drv));
     }
 }
 
@@ -358,7 +362,7 @@ UA_Server_delete(UA_Server *server) {
         return UA_STATUSCODE_BADINTERNALERROR;
 
     lockServer(server);
-    if(server->sessionStackDepth > 0) {
+    if(server->sessionPopLimit || server->sessionStackDepth > 0) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                        "Cannot delete the server inside a session scope");
         unlockServer(server);
@@ -414,7 +418,7 @@ UA_Server_delete(UA_Server *server) {
     while((top = server->drivers)) {
         server->drivers = top->next;
         UA_assert(top->state == UA_LIFECYCLESTATE_STOPPED);
-        top->free(top);
+        UA_SESSION_CALLBACK(server, top->free(top));
     }
     UA_assert(TAILQ_EMPTY(&server->channels));
 
@@ -1073,7 +1077,7 @@ setServerLifecycleState(UA_Server *server, UA_LifecycleState state) {
 
     /* Call the (legacy) notification callback */
     if(server->config.notifyLifecycleState)
-        server->config.notifyLifecycleState(server, state);
+        UA_SESSION_CALLBACK(server, server->config.notifyLifecycleState(server, state));
 }
 
 UA_LifecycleState
@@ -1330,7 +1334,8 @@ UA_Server_run_startup(UA_Server *server) {
      * setups (e.g. mDNS without multicast) and are only logged. */
     UA_StatusCode transportRes = UA_STATUSCODE_GOOD;
     for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
-        UA_StatusCode res = drv->start(drv);
+        UA_StatusCode res;
+        UA_SESSION_CALLBACK(server, res = drv->start(drv));
         if(res == UA_STATUSCODE_GOOD)
             continue;
         if(drv == &server->asyncManager.driver) {
@@ -1443,7 +1448,8 @@ UA_Server_run_shutdown(UA_Server *server) {
 
     /* Never wait for dispatch frames on our own call stack. */
     lockServer(server);
-    if(server->asyncManager.activeDispatch != 0 || server->sessionStackDepth > 0) {
+    if(server->asyncManager.activeDispatch != 0 || server->sessionPopLimit ||
+       server->sessionStackDepth > 0) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                        "Cannot wait for shutdown inside an active operation or session scope");
         unlockServer(server);

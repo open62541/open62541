@@ -270,9 +270,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
      * This may internally adjust the config */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, wg->head.identifier,
-                                       UA_PUBSUBCOMPONENT_WRITERGROUP, false);
+        res = UA_PubSubComponent_notifyLifecycle(server, &wg->head, false);
         if(res != UA_STATUSCODE_GOOD) {
             /* The app refused the component; free without re-asking the
              * lifecycle callback (it would re-reject and leak the group). */
@@ -312,9 +310,7 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
      * when a channel-close callback or an explicit retry resumes deletion. */
     UA_Server *server = psm->drv.server;
     if(!wg->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, wg->head.identifier,
-                                       UA_PUBSUBCOMPONENT_WRITERGROUP, true);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &wg->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -494,10 +490,7 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, wg->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &wg->head, &targetState);
 
     /* Are we doing a top-level state update or recursively? */
     UA_Boolean isTransient = wg->head.transientState;
@@ -509,8 +502,9 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
 
     /* Custom state machine */
     if(wg->config.customStateMachine) {
-        ret = wg->config.customStateMachine(server, wg->head.identifier, wg->config.context,
-                                            &wg->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            ret = wg->config.customStateMachine(server, wg->head.identifier, wg->config.context,
+                                                &wg->head.state, targetState));
         goto finalize_state_machine;
     }
 
@@ -598,9 +592,7 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
                        UA_PubSubState_name(wg->head.state));
 
     /* Inform the application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, wg->head.identifier, wg->head.state, ret);
+    UA_PubSubComponent_notifyStateChange(server, &wg->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */

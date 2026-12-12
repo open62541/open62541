@@ -152,7 +152,8 @@ static void
 notifyCanceledOperation(UA_Server *server, UA_AsyncOperation *op) {
     if(op->id && op->resultIndex == SIZE_MAX &&
        server->config.asyncOperationCancelCallback)
-        server->config.asyncOperationCancelCallback(server, (const void*)op->id);
+        UA_SESSION_CALLBACK(server,
+            server->config.asyncOperationCancelCallback(server, (const void*)op->id));
 }
 
 static void
@@ -306,7 +307,7 @@ finishDirectOp(void *application, void *context) {
     am->activeDispatch++;
     /* Leave the delayed callback installed as a lifetime pin until both
      * application callbacks have returned. */
-    directOpCallback(server, op);
+    UA_SESSION_CALLBACK(server, directOpCallback(server, op));
     notifyCanceledOperation(server, op);
     op->handling.callback.dc.callback = NULL;
     if(!op->id) {
@@ -820,7 +821,7 @@ finishLocalOperation(UA_Server *server, UA_AsyncOperation *op, UA_Boolean done) 
     UA_AsyncManager *am = &server->asyncManager;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(done) {
-        directOpCallback(server, op);
+        UA_SESSION_CALLBACK(server, directOpCallback(server, op));
         releaseOperation(am, op, NULL);
     } else {
         res = persistAsyncOperation(server, op, asyncAdmissionStatus(server));

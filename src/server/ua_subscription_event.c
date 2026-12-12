@@ -1656,9 +1656,10 @@ setHistoricalEvent(UA_Server *server, const UA_NodeId *emitNode,
 
     /* Call the history database backend */
     if(UA_LIKELY(retval == UA_STATUSCODE_GOOD)) {
-        server->config.historyDatabase.
-            setEvent(server, server->config.historyDatabase.context,
-                     &ed->sourceNode, emitNode, ef, &efl);
+        UA_SESSION_CALLBACK(server,
+            server->config.historyDatabase.
+                setEvent(server, server->config.historyDatabase.context,
+                         &ed->sourceNode, emitNode, ef, &efl));
     }
 
     UA_FilterEvalContext_reset(&ctx);

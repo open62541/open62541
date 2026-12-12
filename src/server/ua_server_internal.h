@@ -756,6 +756,31 @@ currentSession(UA_Server *server) {
 UA_StatusCode pushSession(UA_Server *server, UA_Session *session);
 void popSession(UA_Server *server);
 
+/* Invoke one application callback with the server locked. Hide the caller's
+ * pushes from public pop, then unwind any pushes the callback left behind. */
+void unwindSessionCallback(UA_Server *server);
+
+static UA_INLINE UA_Byte
+enterSessionCallback(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Byte limit = server->sessionPopLimit;
+    server->sessionPopLimit = (UA_Byte)(server->sessionStackDepth + 1);
+    return limit;
+}
+
+static UA_INLINE void
+leaveSessionCallback(UA_Server *server, UA_Byte limit) {
+    if(server->sessionStackDepth >= server->sessionPopLimit)
+        unwindSessionCallback(server);
+    server->sessionPopLimit = limit;
+}
+
+#define UA_SESSION_CALLBACK(server, call) do {                       \
+    UA_Byte savedLimit = enterSessionCallback(server);               \
+    (void)(call);                                                    \
+    leaveSessionCallback(server, savedLimit);                        \
+} while(0)
+
 /* Return the active caller, or NULL with the session error in status. */
 UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
 

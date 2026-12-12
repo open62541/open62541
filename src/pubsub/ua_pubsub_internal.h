@@ -135,6 +135,17 @@ typedef struct {
     UA_Boolean transientState; /* We are in the middle of a state update */
 } UA_PubSubComponentHead;
 
+void
+UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+                                     UA_PubSubState *target);
+void
+UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+                                     UA_StatusCode status);
+/* The caller has checked that a lifecycle callback is installed. */
+UA_StatusCode
+UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
+                                   UA_Boolean removing);
+
 #define UA_LOG_PUBSUB_INTERNAL(LOGGER, LEVEL, COMPONENT, MSG, ...)      \
     if(UA_LOGLEVEL <= UA_LOGLEVEL_##LEVEL) {                            \
         UA_LOG_##LEVEL(LOGGER, UA_LOGCATEGORY_PUBSUB, "%S" MSG "%.0s",  \

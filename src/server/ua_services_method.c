@@ -229,13 +229,14 @@ callWithResolvedMethodAndObject(UA_Server *server,
 
     UA_Session *session = currentSession(server);
     if(session != &server->adminSession) {
-        executable = server->config.accessControl.
-            getUserExecutableOnObject(server, &server->config.accessControl,
-                                      &session->sessionId, session->context,
-                                      &resolvedMethod->head.nodeId,
-                                      resolvedMethod->head.context,
-                                      &request->objectId,
-                                      callContext->head.context);
+        UA_SESSION_CALLBACK(server,
+            executable = server->config.accessControl.
+                getUserExecutableOnObject(server, &server->config.accessControl,
+                                          &session->sessionId, session->context,
+                                          &resolvedMethod->head.nodeId,
+                                          resolvedMethod->head.context,
+                                          &request->objectId,
+                                          callContext->head.context));
     }
     if(!executable)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
@@ -311,12 +312,13 @@ callWithResolvedMethodAndObject(UA_Server *server,
 
     /* Invoke the method with the server mutex held. Async callbacks schedule
      * work and return without waiting for it. */
-    res = resolvedMethod->method(server, &session->sessionId, session->context,
-                                 &resolvedMethod->head.nodeId,
-                                 resolvedMethod->head.context,
-                                 &callContext->head.nodeId, callContext->head.context,
-                                 request->inputArgumentsSize, mutableInputArgs,
-                                 result->outputArgumentsSize, result->outputArguments);
+    UA_SESSION_CALLBACK(server,
+        res = resolvedMethod->method(server, &session->sessionId, session->context,
+                                     &resolvedMethod->head.nodeId,
+                                     resolvedMethod->head.context,
+                                     &callContext->head.nodeId, callContext->head.context,
+                                     request->inputArgumentsSize, mutableInputArgs,
+                                     result->outputArgumentsSize, result->outputArguments));
 
     /* TODO: Verify Output matches the argument definition */
 

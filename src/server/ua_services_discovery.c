@@ -275,9 +275,10 @@ notifyServerOnNetwork(UA_Server *server,
      * that flows back into notifyServerOnetwork. */
     UA_ServerConfig *config = &server->config;
     if(config->discoveryNotificationCallback)
-        config->discoveryNotificationCallback(server,
-                                              UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK,
-                                              kvm);
+        UA_SESSION_CALLBACK(server,
+            config->discoveryNotificationCallback(server,
+                                                  UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK,
+                                                  kvm));
 }
 
 static void

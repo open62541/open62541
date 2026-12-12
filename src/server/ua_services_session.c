@@ -83,9 +83,10 @@ cleanupSessionEntry(UA_Server *server, session_list_entry *entry) {
     /* Callback into userland access control. The session context remains valid
      * until this delayed teardown runs. */
     if(server->config.accessControl.closeSession) {
-        server->config.accessControl.
-            closeSession(server, &server->config.accessControl,
-                         &session->sessionId, session->context);
+        UA_SESSION_CALLBACK(server,
+            server->config.accessControl.
+                closeSession(server, &server->config.accessControl,
+                             &session->sessionId, session->context));
     }
 
     /* Reserve both keys through teardown. Until detach, the bound channel can
@@ -195,6 +196,13 @@ static void
 popPublicSession(UA_Server *server) {
     popSession(server);
     unlockServer(server); /* Release the matching public push */
+}
+
+void
+unwindSessionCallback(UA_Server *server) {
+    do {
+        popPublicSession(server);
+    } while(server->sessionStackDepth >= server->sessionPopLimit);
 }
 
 UA_StatusCode
@@ -1542,10 +1550,11 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
 
     /* Callback into the access control plugin.
      * This will attach a custom context pointer to the session. */
-    rh->serviceResult = server->config.accessControl.
-        activateSession(server, &server->config.accessControl, ed,
-                        &channel->remoteCertificate, &session->sessionId,
-                        &req->userIdentityToken, &session->context);
+    UA_SESSION_CALLBACK(server,
+        rh->serviceResult = server->config.accessControl.
+            activateSession(server, &server->config.accessControl, ed,
+                            &channel->remoteCertificate, &session->sessionId,
+                            &req->userIdentityToken, &session->context));
     if(session->state == UA_SESSIONSTATE_CLOSED) {
         rh->serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
         UA_String_clear(&clientUserId);

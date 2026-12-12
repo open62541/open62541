@@ -727,19 +727,21 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
             }
 
             /* Call the callback */
-            localMon->callback.
-                eventCallback(server, mon->monitoredItemId, localMon->context,
-                              localMon->eventFields);
+            UA_SESSION_CALLBACK(server,
+                localMon->callback.
+                    eventCallback(server, mon->monitoredItemId, localMon->context,
+                                  localMon->eventFields));
             break;
 #endif
         default:
             getNodeContext(server, mon->itemToMonitor.nodeId, &nodeContext);
-            localMon->callback.
-                dataChangeCallback(server, mon->monitoredItemId,
-                                   localMon->context,
-                                   &mon->itemToMonitor.nodeId, nodeContext,
-                                   mon->itemToMonitor.attributeId,
-                                   &n->data.dataChange.value);
+            UA_SESSION_CALLBACK(server,
+                localMon->callback.
+                    dataChangeCallback(server, mon->monitoredItemId,
+                                       localMon->context,
+                                       &mon->itemToMonitor.nodeId, nodeContext,
+                                       mon->itemToMonitor.attributeId,
+                                       &n->data.dataChange.value));
             break;
         }
 

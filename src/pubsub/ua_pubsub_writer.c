@@ -94,10 +94,7 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, dsw->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &dsw->head, &targetState);
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = dsw->head.state;
@@ -106,8 +103,9 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
 
     /* Custom state machine */
     if(dsw->config.customStateMachine) {
-        res = dsw->config.customStateMachine(server, dsw->head.identifier, dsw->config.context,
-                                             &dsw->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            res = dsw->config.customStateMachine(server, dsw->head.identifier, dsw->config.context,
+                                                 &dsw->head.state, targetState));
         if(dsw->head.state == UA_PUBSUBSTATE_DISABLED ||
            dsw->head.state == UA_PUBSUBSTATE_ERROR)
             UA_DataSetWriter_unfreezeConfiguration(dsw);
@@ -157,9 +155,7 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
                        UA_PubSubState_name(dsw->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, dsw->head.identifier, dsw->head.state, res);
+    UA_PubSubComponent_notifyStateChange(server, &dsw->head, res);
 
     return res;
 }
@@ -358,9 +354,7 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
      * This may internally adjust the config */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, dsw->head.identifier,
-                                       UA_PUBSUBCOMPONENT_DATASETWRITER, false);
+        res = UA_PubSubComponent_notifyLifecycle(server, &dsw->head, false);
         if(res != UA_STATUSCODE_GOOD) {
             /* The app refused the component; free without re-asking the
              * lifecycle callback (it would re-reject and leak the writer). */
@@ -402,9 +396,7 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
     /* Check with the application if we can remove */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, dsw->head.identifier,
-                                       UA_PUBSUBCOMPONENT_DATASETWRITER, true);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &dsw->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }

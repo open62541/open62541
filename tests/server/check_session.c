@@ -317,6 +317,27 @@ START_TEST(Session_nestedContext) {
 }
 END_TEST
 
+/* Each child callback inherits the outer admin push. Leaving a null push
+ * behind must affect neither the next child nor the surrounding callback. */
+static UA_StatusCode
+nestedChildCallback(UA_NodeId child, UA_Boolean inverse, UA_NodeId ref, void *handle) {
+    UA_Server *s = (UA_Server*)handle;
+    ck_assert_ptr_eq(currentSession(s), &s->adminSession);
+    ck_assert_uint_eq(UA_Server_popSession(s), UA_STATUSCODE_BADINVALIDSTATE);
+    return UA_Server_pushNullSession(s);
+}
+
+static unsigned serviceScopesChecked;
+static void
+checkRestoredServiceSession(UA_Server *s, UA_ApplicationNotificationType type,
+                            const UA_KeyValueMap payload) {
+    if(!(type & UA_APPLICATIONNOTIFICATIONTYPE_SERVICE))
+        return;
+    const UA_NodeId *expected = (const UA_NodeId*)payload.map[1].value.data;
+    ck_assert(UA_NodeId_equal(expected, &currentSession(s)->sessionId));
+    serviceScopesChecked++;
+}
+
 /* Check that the service-notification-callback is correctly set */
 static void
 serverNotificationCallback(UA_Server *server, UA_ApplicationNotificationType type,
@@ -335,11 +356,18 @@ serverNotificationCallback(UA_Server *server, UA_ApplicationNotificationType typ
     ck_assert(UA_NodeId_equal(expected, &current));
     UA_NodeId_clear(&current);
 
-    ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_forEachChildNodeCall(server, UA_NS0ID(OBJECTSFOLDER),
+                                                     nestedChildCallback, server),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(server), &server->adminSession);
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &current), UA_STATUSCODE_GOOD);
-    ck_assert(UA_NodeId_equal(expected, &current));
-    UA_NodeId_clear(&current);
+    ck_assert(UA_NodeId_equal(expected, &currentSession(server)->sessionId));
+
+    /* Return with two pushes. The next notification has the original caller. */
+    ck_assert_uint_eq(UA_Server_pushAdminSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
 }
 
 START_TEST(Session_notificationCallback) {
@@ -347,7 +375,9 @@ START_TEST(Session_notificationCallback) {
     /* Configure the notification callback */
     (void)MUTEX_LOCK(fixtureMutex);
     UA_ServerConfig *cfg = UA_Server_getConfig(server);
+    serviceScopesChecked = 0;
     cfg->serviceNotificationCallback = serverNotificationCallback;
+    cfg->globalNotificationCallback = checkRestoredServiceSession;
     (void)MUTEX_UNLOCK(fixtureMutex);
 
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
@@ -358,6 +388,16 @@ START_TEST(Session_notificationCallback) {
     retval = UA_Client_readValueAttribute(client, UA_NS0ID(SERVER_SERVERSTATUS_CURRENTTIME), &val);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_Variant_clear(&val);
+
+    /* The network callbacks ran on server_thread. This thread must be able
+     * to acquire the lock again and enter the server as admin. */
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &id), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&id, &server->adminSession.sessionId));
+    UA_NodeId_clear(&id);
+    ck_assert_uint_gt(serviceScopesChecked, 0);
+    (void)MUTEX_UNLOCK(fixtureMutex);
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);
@@ -389,7 +429,7 @@ closeSessionServiceNotification(UA_Server *server_,
     UA_CallMethodResult result = UA_Server_call(server_, &call);
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADSESSIONCLOSED);
     UA_CallMethodResult_clear(&result);
-    ck_assert_uint_eq(UA_Server_popSession(server_), UA_STATUSCODE_GOOD);
+    /* Callback return pops the closed session and resumes its cleanup. */
 }
 
 START_TEST(Session_serviceBeginCallbackClosesCurrentSession) {

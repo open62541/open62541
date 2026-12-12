@@ -190,8 +190,9 @@ UA_Server_run_shutdown_async(UA_Server *server);
 /**
  * Timed Callbacks
  * ---------------
- * Timed callback are executed at their defined timestamp. The callback can also
- * be registered with a cyclic repetition interval. */
+ * The EventLoop invokes timed callbacks directly, either once or at a cyclic
+ * interval. A timer callback that pushes a session must pop it before
+ * returning. */
 
 typedef void (*UA_ServerCallback)(UA_Server *server, void *data);
 
@@ -383,8 +384,10 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * A callback running in a client or null session only needs
  * ``UA_Server_pushAdminSession`` when it must perform server administration,
  * such as maintaining the address space after an authorized Method call.
- * Check the push result and pair each successful push with
- * ``UA_Server_popSession`` before returning from the callback.
+ * Check the push result. When a server-dispatched application callback
+ * returns, the server pops any sessions that callback pushed. Nested callbacks
+ * inherit the current session and can only pop their own pushes. Use
+ * ``UA_Server_popSession`` to restore the previous session earlier.
  *
  * An application thread enters the server in the admin session by default.
  * To queue work on behalf of a client, copy its session id in the callback.
@@ -393,25 +396,25 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * fails if the session has closed or expired.
  *
  * A successful push holds the server lock until the matching pop. Keep the
- * scope short and finish it on the same thread before returning from a
- * callback or waiting for another thread that needs the server. Popping
- * restores the previous caller. */
+ * scope short. Outside a server-dispatched callback, pop on the same thread
+ * on every exit. The server holds its lock while dispatching a callback.
+ * Return from that callback before waiting for another thread that needs the server.
+ * Functions called directly by application code share the enclosing scope. */
 
 void UA_EXPORT
 UA_Server_setAdminSessionContext(UA_Server *server, void *context);
 
 /* Push a session by id. Pass NULL for admin or &UA_NODEID_NULL for the null
  * session. A successful push holds the server lock until its matching pop.
- * Pair calls on the same thread, in reverse order, before returning from
- * a callback or waiting for work on another thread. Returns BadSessionIdInvalid for an
- * unknown, closed or expired session, or BadTooManyOperations when the stack
- * is full. Pushing a session leaves its activation state unchanged. */
+ * Pair calls on the same thread unless the enclosing callback returns first.
+ * Returns BadSessionIdInvalid for an unknown, closed or expired session, or
+ * BadTooManyOperations when the stack is full. Pushing a session leaves its
+ * activation state unchanged. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_pushSession(UA_Server *server, const UA_NodeId *sessionId);
 
-/* Pop the most recent session pushed by the application on this thread.
- * Returns BadInvalidState if the stack is empty or the top frame belongs to
- * the server. */
+/* Pop the most recent session pushed by this callback or application thread.
+ * Returns BadInvalidState if there is no such push. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_popSession(UA_Server *server);
 

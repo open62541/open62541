@@ -102,10 +102,13 @@ Service_CreateSubscription(UA_Server *server,
         return true;
 
     /* Check with AccessControl if the creation is allowed */
-    if(server->config.accessControl.allowCreateSubscription &&
-       !server->config.accessControl.
-           allowCreateSubscription(server, &server->config.accessControl,
-                                   &session->sessionId, session->context)) {
+    UA_Boolean allowed = true;
+    if(server->config.accessControl.allowCreateSubscription)
+        UA_SESSION_CALLBACK(server,
+            allowed = server->config.accessControl.
+               allowCreateSubscription(server, &server->config.accessControl,
+                                       &session->sessionId, session->context));
+    if(!allowed) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADUSERACCESSDENIED;
         return true;
     }
@@ -628,11 +631,14 @@ Operation_TransferSubscription(UA_Server *server,
 
     /* Check with AccessControl if the transfer is allowed */
     if(server->config.accessControl.allowTransferSubscription) {
-        if(!server->config.accessControl.
-           allowTransferSubscription(server, &server->config.accessControl,
-                                     oldSession ? &oldSession->sessionId : NULL,
-                                     oldSession ? oldSession->context : NULL,
-                                     &session->sessionId, session->context)) {
+        UA_Boolean allowed;
+        UA_SESSION_CALLBACK(server,
+            allowed = server->config.accessControl.
+               allowTransferSubscription(server, &server->config.accessControl,
+                                         oldSession ? &oldSession->sessionId : NULL,
+                                         oldSession ? oldSession->context : NULL,
+                                         &session->sessionId, session->context));
+        if(!allowed) {
             result->statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
             return;
         }

@@ -314,10 +314,14 @@ canBrowseNode(UA_Server *server, const UA_Node *node) {
     UA_Session *session = currentSession(server);
     if(session == &server->nullSession)
         return false;
-    return session == &server->adminSession ||
-        server->config.accessControl.allowBrowseNode(server, &server->config.accessControl,
-                                                     &session->sessionId, session->context,
-                                                     &node->head.nodeId, node->head.context);
+    if(session == &server->adminSession)
+        return true;
+    UA_Boolean allowed;
+    UA_SESSION_CALLBACK(server,
+        allowed = server->config.accessControl.allowBrowseNode(server, &server->config.accessControl,
+                                                         &session->sessionId, session->context,
+                                                         &node->head.nodeId, node->head.context));
+    return allowed;
 }
 
 struct BrowseRecursiveContext {

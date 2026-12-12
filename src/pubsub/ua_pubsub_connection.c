@@ -132,9 +132,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
      * This may internally adjust the config */
     UA_Server *server = psm->drv.server;
     if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, c->head.identifier,
-                                       UA_PUBSUBCOMPONENT_CONNECTION, false);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &c->head, false);
         if(res != UA_STATUSCODE_GOOD) {
             /* The app refused the component; free without re-asking the
              * lifecycle callback (it would re-reject and leak the node). */
@@ -180,9 +178,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
      * this again when the channels are closed. Ask only on the first pass. */
     UA_Server *server = psm->drv.server;
     if(!c->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, c->head.identifier,
-                                       UA_PUBSUBCOMPONENT_CONNECTION, true);
+        UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(server, &c->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -318,10 +314,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, c->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &c->head, &targetState);
 
     /* Are we doing a top-level state update or recursively? */
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
@@ -331,8 +324,9 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
 
     /* Custom state machine */
     if(c->config.customStateMachine) {
-        ret = c->config.customStateMachine(server, c->head.identifier, c->config.context,
-                                           &c->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            ret = c->config.customStateMachine(server, c->head.identifier, c->config.context,
+                                               &c->head.state, targetState));
         goto finalize_state_machine;
     }
 
@@ -399,10 +393,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
                        UA_PubSubState_name(c->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback) {
-        server->config.pubSubConfig.
-            stateChangeCallback(server, c->head.identifier, c->head.state, ret);
-    }
+    UA_PubSubComponent_notifyStateChange(server, &c->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */
