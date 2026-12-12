@@ -135,19 +135,6 @@ insertNode(UA_Server *server, UA_Node *node, UA_NodeId *addedNodeId) {
 }
 
 UA_StatusCode
-UA_NODESTORE_REMOVE(UA_Server *server, const UA_NodeId *nodeId) {
-    UA_Byte index;
-    UA_StatusCode res = getNodeOwnerIndex(server, nodeId, &index);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    UA_Nodestore *ns = server->config.nodestore;
-    res = ns->removeNode(ns, nodeId);
-    if(res == UA_STATUSCODE_GOOD)
-        releaseNodeOwner(server, index);
-    return res;
-}
-
-UA_StatusCode
 UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwner) {
     if(!server || !outOwner)
         return UA_STATUSCODE_BADINVALIDARGUMENT;

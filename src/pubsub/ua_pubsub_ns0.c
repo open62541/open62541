@@ -26,11 +26,54 @@ checkMethodArgumentCounts(size_t inputSize, size_t expectedInputSize,
     return checkMethodOutputArguments(outputSize, expectedOutputSize);
 }
 
-typedef struct {
-    UA_NodeId parentNodeId;
-    UA_UInt32 parentClassifier;
-    UA_UInt32 elementClassiefier;
-} UA_NodePropertyContext;
+static const struct {
+    UA_UInt32 source, target;
+} pubSubNs0References[] = {
+    {UA_NS0ID_PUBLISHSUBSCRIBE_PUBLISHEDDATASETS, UA_NS0ID_DATASETFOLDERTYPE_ADDDATASETFOLDER},
+    {UA_NS0ID_PUBLISHSUBSCRIBE_PUBLISHEDDATASETS, UA_NS0ID_DATASETFOLDERTYPE_ADDPUBLISHEDDATAITEMS},
+    {UA_NS0ID_PUBLISHSUBSCRIBE_PUBLISHEDDATASETS, UA_NS0ID_DATASETFOLDERTYPE_REMOVEPUBLISHEDDATASET},
+    {UA_NS0ID_PUBLISHSUBSCRIBE_PUBLISHEDDATASETS, UA_NS0ID_DATASETFOLDERTYPE_REMOVEDATASETFOLDER},
+    {UA_NS0ID_PUBLISHSUBSCRIBE_STATUS, UA_NS0ID_PUBSUBSTATUSTYPE_ENABLE},
+    {UA_NS0ID_PUBLISHSUBSCRIBE_STATUS, UA_NS0ID_PUBSUBSTATUSTYPE_DISABLE},
+    {UA_NS0ID_PUBLISHSUBSCRIBE, UA_NS0ID_PUBSUBSTATUSTYPE_ENABLE},
+    {UA_NS0ID_PUBLISHSUBSCRIBE, UA_NS0ID_PUBSUBSTATUSTYPE_DISABLE}
+};
+
+static UA_StatusCode configurePubSubCallbacks(UA_Server *server, UA_Boolean install);
+
+UA_StatusCode
+clearPubSubNodes(UA_PubSubManager *psm) {
+    UA_Server *server = psm->drv.server;
+    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode res = UA_PubSubManager_clear(psm);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    /* DataSetFolders have no runtime component. The type identifies its
+     * instances even when a client has moved a folder. */
+    UA_NodeId type = UA_NS0ID(DATASETFOLDERTYPE);
+    UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
+    UA_ExpandedNodeId *folders = NULL;
+    size_t foldersSize = 0;
+    res = browseRecursive(server, 1, &type, UA_BROWSEDIRECTION_INVERSE, &refs,
+                          UA_NODECLASS_OBJECT, false, &foldersSize, &folders);
+    for(size_t i = 0; i < foldersSize && res == UA_STATUSCODE_GOOD; i++) {
+        if(UA_ExpandedNodeId_isLocal(&folders[i]))
+            res = deletePubSubNode(psm, folders[i].nodeId);
+    }
+    UA_Array_delete(folders, foldersSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    for(size_t i = 0; i < sizeof(pubSubNs0References) / sizeof(pubSubNs0References[0]); i++) {
+        if(psm->ns0References & (1u << i))
+            deleteReference(server, UA_NODEID_NUMERIC(0, pubSubNs0References[i].source),
+                            UA_NS0ID(HASCOMPONENT), true,
+                            UA_EXPANDEDNODEID_NUMERIC(0, pubSubNs0References[i].target), true);
+    }
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, res = configurePubSubCallbacks(server, false));
+    return res;
+}
 
 static UA_StatusCode
 setPubSubAccessLevel(UA_Server *server, UA_NodeId id, UA_Byte level) {
@@ -209,182 +252,178 @@ disablePubSubObjectAction(UA_Server *server, const UA_NodeId *sessionId, void *s
     return setPubSubObjectEnabled(server, objectId, false);
 }
 
+/* Property callbacks keep only their NS0 field id in the node context. Resolve
+ * the component through the property parent (and the settings object, if any). */
+typedef struct {
+    UA_PubSubManager *psm;
+    UA_UInt32 field;
+    UA_PubSubComponentHead *component;
+    UA_Boolean ambiguous;
+} PropertyLookup;
+
+static UA_PubSubComponentHead *
+componentForField(PropertyLookup *lookup, UA_NodeId id) {
+    UA_PubSubComponentType type;
+    switch(lookup->field) {
+    case UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID:
+        type = UA_PUBSUBCOMPONENT_CONNECTION;
+        break;
+    case UA_NS0ID_DATASETREADERTYPE_PUBLISHERID:
+        type = UA_PUBSUBCOMPONENT_DATASETREADER;
+        break;
+    case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL:
+    case UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK:
+    case UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION:
+        type = UA_PUBSUBCOMPONENT_WRITERGROUP;
+        break;
+    case UA_NS0ID_DATASETWRITERTYPE_DATASETWRITERID:
+        type = UA_PUBSUBCOMPONENT_DATASETWRITER;
+        break;
+    case UA_NS0ID_PUBLISHEDDATAITEMSTYPE_PUBLISHEDDATA:
+    case UA_NS0ID_PUBLISHEDDATASETTYPE_DATASETMETADATA:
+    case UA_NS0ID_PUBLISHEDDATASETTYPE_CONFIGURATIONVERSION:
+        return (UA_PubSubComponentHead*)UA_PublishedDataSet_find(lookup->psm, id);
+    case UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES:
+    case UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_ISCONNECTED:
+    case UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_DATASETMETADATA:
+        return (UA_PubSubComponentHead*)UA_SubscribedDataSet_find(lookup->psm, id);
+    default:
+        return NULL;
+    }
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(lookup->psm, &id);
+    return (head && head->componentType == type) ? head : NULL;
+}
+
+static void
+findPropertyParent(PropertyLookup *lookup, const UA_NodeId *id, UA_Byte reference);
+
+static void *
+findPropertyParentTarget(void *context, UA_ReferenceTarget *target) {
+    if(!UA_NodePointer_isLocal(target->targetId))
+        return NULL;
+    PropertyLookup *lookup = (PropertyLookup*)context;
+    UA_NodeId id = UA_NodePointer_toNodeId(target->targetId);
+    UA_PubSubComponentHead *component = componentForField(lookup, id);
+    if(component) {
+        if(lookup->component && lookup->component != component)
+            lookup->ambiguous = true;
+        lookup->component = component;
+    }
+    return lookup->ambiguous ? lookup : NULL;
+}
+
+static void *
+findSettingsParent(void *context, UA_ReferenceTarget *target) {
+    if(!UA_NodePointer_isLocal(target->targetId))
+        return NULL;
+    PropertyLookup *lookup = (PropertyLookup*)context;
+    UA_NodeId id = UA_NodePointer_toNodeId(target->targetId);
+    findPropertyParent(lookup, &id, UA_REFERENCETYPEINDEX_HASCOMPONENT);
+    return lookup->ambiguous ? lookup : NULL;
+}
+
+static void
+findPropertyParent(PropertyLookup *lookup, const UA_NodeId *id, UA_Byte reference) {
+    UA_Server *server = lookup->psm->drv.server;
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, id, 0, UA_REFTYPESET(reference),
+                                                     UA_BROWSEDIRECTION_INVERSE);
+    if(!node)
+        return;
+    if(nodeOwnerPointer(server, node->head.ownerIndex) == &lookup->psm->drv) {
+        for(size_t i = 0; i < node->head.referencesSize; i++) {
+            UA_NodeReferenceKind *rk = &node->head.references[i];
+            if(!rk->isInverse || rk->referenceTypeIndex != reference)
+                continue;
+            UA_Boolean nested = reference == UA_REFERENCETYPEINDEX_HASPROPERTY &&
+                (lookup->field == UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES ||
+                 lookup->field == UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK ||
+                 lookup->field == UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION);
+            UA_NodeReferenceKind_iterate(rk, nested ? findSettingsParent : findPropertyParentTarget, lookup);
+            break;
+        }
+    }
+    UA_NODESTORE_RELEASE(server, node);
+}
+
+static UA_PubSubComponentHead *
+propertyComponent(UA_Server *server, const UA_NodeId *id, UA_UInt32 field) {
+    UA_PubSubManager *psm = getPSM(server);
+    if(!psm)
+        return NULL;
+    PropertyLookup lookup = {psm, field, NULL, false};
+    findPropertyParent(&lookup, id, UA_REFERENCETYPEINDEX_HASPROPERTY);
+    return lookup.ambiguous ? NULL : lookup.component;
+}
+
 static UA_StatusCode
 ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
              const UA_NodeId *nodeid, void *context, UA_Boolean includeSourceTimeStamp,
              const UA_NumericRange *range, UA_DataValue *value) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    const UA_NodePropertyContext *nodeContext = (const UA_NodePropertyContext*)context;
-    const UA_NodeId *myNodeId = &nodeContext->parentNodeId;
-
-    /* Resolve the property's owning PubSub component and copy its current
-     * value into the read result. */
-    switch(nodeContext->parentClassifier) {
-    case UA_NS0ID_PUBSUBCONNECTIONTYPE: {
-        UA_PubSubConnection *pubSubConnection = UA_PubSubConnection_find(psm, *myNodeId);
-        if(!pubSubConnection)
-            return UA_STATUSCODE_BADNOTFOUND;
-        if(nodeContext->elementClassiefier == UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID) {
-            UA_Variant tmp;
-            UA_PublisherId_toVariant(&pubSubConnection->config.publisherId, &tmp);
-            value->hasValue = true;
-            return UA_Variant_copy(&tmp, &value->value);
-        }
-        break;
+    UA_UInt32 fieldId = (UA_UInt32)(uintptr_t)context;
+    UA_PubSubComponentHead *component = propertyComponent(server, nodeid, fieldId);
+    if(!component)
+        return UA_STATUSCODE_BADNOTFOUND;
+    value->hasValue = true;
+    switch(fieldId) {
+    case UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID:
+    case UA_NS0ID_DATASETREADERTYPE_PUBLISHERID: {
+        const UA_PublisherId *id = fieldId == UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID ?
+            &((UA_PubSubConnection*)component)->config.publisherId :
+            &((UA_DataSetReader*)component)->config.publisherId;
+        UA_Variant tmp;
+        UA_PublisherId_toVariant(id, &tmp);
+        return UA_Variant_copy(&tmp, &value->value);
     }
-    case UA_NS0ID_READERGROUPTYPE: {
-        UA_ReaderGroup *readerGroup = UA_ReaderGroup_find(psm, *myNodeId);
-        if(!readerGroup)
-            return UA_STATUSCODE_BADNOTFOUND;
-        if(nodeContext->elementClassiefier == UA_NS0ID_PUBSUBGROUPTYPE_STATUS_STATE) {
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &readerGroup->head.state,
-                                            &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
-        }
-        break;
-    }
-
-    /* Expose the reader's publisher filter and current runtime state. */
-    case UA_NS0ID_DATASETREADERTYPE: {
-        UA_DataSetReader *dataSetReader = UA_DataSetReader_find(psm, *myNodeId);
-        if(!dataSetReader)
-            return UA_STATUSCODE_BADNOTFOUND;
-        switch(nodeContext->elementClassiefier) {
-        case UA_NS0ID_DATASETREADERTYPE_PUBLISHERID: {
-            UA_Variant tmp;
-            UA_PublisherId_toVariant(&dataSetReader->config.publisherId, &tmp);
-            value->hasValue = true;
-            return UA_Variant_copy(&tmp, &value->value);
-        }
-        case UA_NS0ID_DATASETREADERTYPE_STATUS_STATE:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &dataSetReader->head.state,
-                                            &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
-        default: break;
-        }
-        break;
-    }
-
-    /* Expose the publishing interval and the writer group's runtime state. */
-    case UA_NS0ID_WRITERGROUPTYPE: {
-        UA_WriterGroup *writerGroup = UA_WriterGroup_find(psm, *myNodeId);
-        if(!writerGroup)
-            return UA_STATUSCODE_BADNOTFOUND;
-        switch(nodeContext->elementClassiefier){
-        case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value,
-                                            &writerGroup->config.publishingInterval,
-                                            &UA_TYPES[UA_TYPES_DURATION]);
-            break;
-        case UA_NS0ID_PUBSUBGROUPTYPE_STATUS_STATE:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &writerGroup->head.state,
-                                            &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
-            break;
-        default: break;
-        }
-        break;
-    }
-    case UA_NS0ID_DATASETWRITERTYPE: {
-        UA_DataSetWriter *dataSetWriter = UA_DataSetWriter_find(psm, *myNodeId);
-        if(!dataSetWriter)
-            return UA_STATUSCODE_BADNOTFOUND;
-        switch(nodeContext->elementClassiefier) {
-        case UA_NS0ID_DATASETWRITERTYPE_DATASETWRITERID:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &dataSetWriter->config.dataSetWriterId,
-                                            &UA_TYPES[UA_TYPES_UINT16]);
-        case UA_NS0ID_DATASETWRITERTYPE_STATUS_STATE:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &dataSetWriter->head.state,
-                                            &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
-        default: break;
-        }
-        break;
-    }
-
-    /* Build PublishedData from the configured fields, or copy the dataset
-     * metadata and version requested by the property. */
-    case UA_NS0ID_PUBLISHEDDATAITEMSTYPE: {
-        UA_PublishedDataSet *publishedDataSet = UA_PublishedDataSet_find(psm, *myNodeId);
-        if(!publishedDataSet)
-            return UA_STATUSCODE_BADNOTFOUND;
-        switch(nodeContext->elementClassiefier) {
-        case UA_NS0ID_PUBLISHEDDATAITEMSTYPE_PUBLISHEDDATA: {
-            if(publishedDataSet->fieldSize == 0) {
-                value->hasValue = true;
-                UA_Variant_setArray(&value->value, UA_EMPTY_ARRAY_SENTINEL, 0,
-                                    &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
-                return UA_STATUSCODE_GOOD;
+    case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL:
+        return UA_Variant_setScalarCopy(&value->value, &((UA_WriterGroup*)component)->config.publishingInterval,
+                                        &UA_TYPES[UA_TYPES_DURATION]);
+    case UA_NS0ID_DATASETWRITERTYPE_DATASETWRITERID:
+        return UA_Variant_setScalarCopy(&value->value, &((UA_DataSetWriter*)component)->config.dataSetWriterId,
+                                        &UA_TYPES[UA_TYPES_UINT16]);
+    case UA_NS0ID_PUBLISHEDDATAITEMSTYPE_PUBLISHEDDATA: {
+        UA_PublishedDataSet *pds = (UA_PublishedDataSet*)component;
+        UA_PublishedVariableDataType *vars = (UA_PublishedVariableDataType*)
+            UA_Array_new(pds->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+        if(!vars)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        size_t i = 0;
+        UA_DataSetField *field;
+        TAILQ_FOREACH(field, &pds->fields, listEntry) {
+            vars[i].attributeId = UA_ATTRIBUTEID_VALUE;
+            UA_StatusCode res = UA_NodeId_copy(&field->config.field.variable.publishParameters.publishedVariable,
+                                               &vars[i].publishedVariable);
+            if(res != UA_STATUSCODE_GOOD) {
+                UA_Array_delete(vars, pds->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+                return res;
             }
-
-            UA_PublishedVariableDataType *pvd = (UA_PublishedVariableDataType*)
-                UA_calloc(publishedDataSet->fieldSize,
-                          sizeof(UA_PublishedVariableDataType));
-            if(!pvd)
-                return UA_STATUSCODE_BADOUTOFMEMORY;
-            size_t counter = 0;
-            UA_DataSetField *field;
-            TAILQ_FOREACH(field, &publishedDataSet->fields, listEntry) {
-                pvd[counter].attributeId = UA_ATTRIBUTEID_VALUE;
-                pvd[counter].publishedVariable =
-                    field->config.field.variable.publishParameters.publishedVariable;
-                UA_NodeId_copy(&field->config.field.variable.publishParameters.publishedVariable,
-                               &pvd[counter].publishedVariable);
-                counter++;
-            }
-            value->hasValue = true;
-            UA_Variant_setArray(&value->value, pvd, publishedDataSet->fieldSize,
-                                &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
-            return UA_STATUSCODE_GOOD;
+            i++;
         }
-        case UA_NS0ID_PUBLISHEDDATASETTYPE_DATASETMETADATA:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &publishedDataSet->dataSetMetaData,
-                                            &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]);
-        case UA_NS0ID_PUBLISHEDDATASETTYPE_CONFIGURATIONVERSION:
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value,
-                                            &publishedDataSet->dataSetMetaData.configurationVersion,
-                                            &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
-        default: break;
-        }
-        break;
+        UA_Variant_setArray(&value->value, vars, pds->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+        return UA_STATUSCODE_GOOD;
     }
-
-    /* Read standalone dataset targets, metadata and reader attachment state. */
-    case UA_NS0ID_STANDALONESUBSCRIBEDDATASETREFDATATYPE: {
-        UA_SubscribedDataSet *sds = UA_SubscribedDataSet_find(psm, *myNodeId);
-        if(!sds)
-            return UA_STATUSCODE_BADNOTFOUND;
-        switch(nodeContext->elementClassiefier) {
-        case UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES:
-            value->hasValue = true;
-            return UA_Variant_setArrayCopy(&value->value,
-                sds->config.subscribedDataSet.target.targetVariables,
-                sds->config.subscribedDataSet.target.targetVariablesSize,
-                &UA_TYPES[UA_TYPES_FIELDTARGETDATATYPE]);
-        case UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_ISCONNECTED: {
-            UA_Boolean isConnected = (sds->connectedReader != NULL);
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &isConnected,
-                                            &UA_TYPES[UA_TYPES_BOOLEAN]);
-        }
-        case UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_DATASETMETADATA: {
-            value->hasValue = true;
-            return UA_Variant_setScalarCopy(&value->value, &sds->config.dataSetMetaData,
-                                            &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]);
-        }
-        default: break;
-        }
-        break;
+    case UA_NS0ID_PUBLISHEDDATASETTYPE_DATASETMETADATA:
+        return UA_Variant_setScalarCopy(&value->value, &((UA_PublishedDataSet*)component)->dataSetMetaData,
+                                        &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]);
+    case UA_NS0ID_PUBLISHEDDATASETTYPE_CONFIGURATIONVERSION:
+        return UA_Variant_setScalarCopy(&value->value,
+            &((UA_PublishedDataSet*)component)->dataSetMetaData.configurationVersion,
+            &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
+    case UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES: {
+        UA_SubscribedDataSet *sds = (UA_SubscribedDataSet*)component;
+        return UA_Variant_setArrayCopy(&value->value,
+            sds->config.subscribedDataSet.target.targetVariables,
+            sds->config.subscribedDataSet.target.targetVariablesSize,
+            &UA_TYPES[UA_TYPES_FIELDTARGETDATATYPE]);
     }
+    case UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_ISCONNECTED: {
+        UA_Boolean connected = ((UA_SubscribedDataSet*)component)->connectedReader != NULL;
+        return UA_Variant_setScalarCopy(&value->value, &connected, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    }
+    case UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_DATASETMETADATA:
+        return UA_Variant_setScalarCopy(&value->value, &((UA_SubscribedDataSet*)component)->config.dataSetMetaData,
+                                        &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]);
     default: break;
     }
 
@@ -399,57 +438,35 @@ WriteCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
               const UA_NumericRange *range, const UA_DataValue *data) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    UA_NodePropertyContext *npc = (UA_NodePropertyContext *)nodeContext;
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
+    UA_UInt32 field = (UA_UInt32)(uintptr_t)nodeContext;
+    if(field != UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL)
+        return UA_STATUSCODE_BADNOTWRITABLE;
+    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(server, nodeId, field);
+    if(!writerGroup)
         return UA_STATUSCODE_BADNOTFOUND;
+    UA_PubSubManager *psm = getPSM(server);
+    if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DURATION]) &&
+       !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DOUBLE]))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+    UA_Duration interval = *((UA_Duration *) data->value.data);
+    if(interval <= 0.0)
+        return UA_STATUSCODE_BADOUTOFRANGE;
 
-    UA_WriterGroup *writerGroup = NULL;
-    UA_StatusCode res = UA_STATUSCODE_BADNOTWRITABLE;
-    switch(npc->parentClassifier) {
-    case UA_NS0ID_PUBSUBCONNECTIONTYPE:
-        break;
-    case UA_NS0ID_WRITERGROUPTYPE: {
-        writerGroup = UA_WriterGroup_find(psm, npc->parentNodeId);
-        if(!writerGroup)
-            return UA_STATUSCODE_BADNOTFOUND;
-        switch(npc->elementClassiefier) {
-        case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL: {
-            if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DURATION]) &&
-               !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DOUBLE]))
-                return UA_STATUSCODE_BADTYPEMISMATCH;
-            UA_Duration interval = *((UA_Duration *) data->value.data);
-            if(interval <= 0.0)
-                return UA_STATUSCODE_BADOUTOFRANGE;
-
-            /* Apply the interval and reschedule publishing if the group is
-             * running. */
-            writerGroup->config.publishingInterval = interval;
-            if(writerGroup->head.state == UA_PUBSUBSTATE_OPERATIONAL) {
-                UA_WriterGroup_removePublishCallback(psm, writerGroup);
-                UA_WriterGroup_addPublishCallback(psm, writerGroup);
-            }
-            return UA_STATUSCODE_GOOD;
-        }
-        default: break;
-        }
-        break;
+    /* Apply the interval and reschedule publishing if the group is
+     * running. */
+    writerGroup->config.publishingInterval = interval;
+    if(writerGroup->head.state == UA_PUBSUBSTATE_OPERATIONAL) {
+        UA_WriterGroup_removePublishCallback(psm, writerGroup);
+        UA_WriterGroup_addPublishCallback(psm, writerGroup);
     }
-    default: break;
-    }
-
-    UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
-                   "Changing the ReaderGroupConfig failed");
-    return res;
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
-setVariableValueSource(UA_Server *server, const UA_CallbackValueSource evs,
-                       UA_NodeId node, UA_NodePropertyContext *context){
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    setNodeContext(server, node, context);
-    return setVariableNode_callbackValueSource(server, node, evs);
+setPubSubPropertySource(UA_Server *server, UA_NodeId node, UA_UInt32 field, UA_Boolean writable) {
+    UA_CallbackValueSource source = {ReadCallback, writable ? WriteCallback : NULL};
+    return setVariableNode_callbackValueSourceEx(server, node, source,
+                                                 (void*)(uintptr_t)field, true);
 }
 
 static UA_StatusCode
@@ -693,6 +710,12 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
+    res = addRef(server, dsr->head.identifier, UA_NS0ID(HASCOMPONENT), folderId, true);
+    if(res != UA_STATUSCODE_GOOD) {
+        deletePubSubNode(psm, folderId);
+        return res;
+    }
+
     /* The SubscribedDataSet option TargetVariables defines a list of Variable
      * mappings between received DataSet fields and target Variables in the
      * Subscriber AddressSpace. The values subscribed from the Publisher are
@@ -740,7 +763,7 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
     if(res == UA_STATUSCODE_GOOD)
         res = DataSetReader_setTargetVariables(dsr, targetVars);
     if(res != UA_STATUSCODE_GOOD)
-        deleteNode(server, folderId, true);
+        deletePubSubNode(psm, folderId);
     return res;
 }
 
@@ -817,7 +840,8 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
     }
 
     if(!standalone) {
-        retVal = addSubscribedVariables(server, *dataSetReaderId, dataSetReader, pMetaData);
+        UA_WITH_PUBSUB_OWNER(server, retVal,
+            addSubscribedVariables(server, *dataSetReaderId, dataSetReader, pMetaData));
         if(retVal != UA_STATUSCODE_GOOD) {
             UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *dataSetReaderId);
             if(dsr)
@@ -861,11 +885,12 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
                       UA_QUALIFIEDNAME(0, "Address"), UA_NS0ID(NETWORKADDRESSURLTYPE),
                       &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
 
-    UA_StatusCode res = addNode_finish(server, &connection->head.identifier);
-    if(res != UA_STATUSCODE_GOOD) {
+    if(retVal == UA_STATUSCODE_GOOD)
+        retVal = addNode_finish(server, &connection->head.identifier);
+    if(retVal != UA_STATUSCODE_GOOD) {
         deleteNode(server, connection->head.identifier, true);
         UA_NodeId_clear(&connection->head.identifier);
-        return res;
+        return retVal;
     }
 
     /* Locate the instantiated address and configuration properties before
@@ -921,17 +946,8 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
 
     /* Bind PublisherId and State to runtime reads so clients see current
      * values. */
-    UA_NodePropertyContext *connectionPublisherIdContext =
-        (UA_NodePropertyContext *)UA_malloc(sizeof(UA_NodePropertyContext));
-    connectionPublisherIdContext->parentNodeId = connection->head.identifier;
-    connectionPublisherIdContext->parentClassifier = UA_NS0ID_PUBSUBCONNECTIONTYPE;
-    connectionPublisherIdContext->elementClassiefier = UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID;
-
-    UA_CallbackValueSource valueCallback;
-    valueCallback.read = ReadCallback;
-    valueCallback.write = NULL;
-    retVal |= setVariableValueSource(server, valueCallback, publisherIdNode,
-                                     connectionPublisherIdContext);
+    retVal |= setPubSubPropertySource(server, publisherIdNode,
+                                      UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID, false);
 
     if(!UA_NodeId_isNull(&statusIdNode)) {
         UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
@@ -940,7 +956,7 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
             UA_DataSource stateDataSource;
             stateDataSource.read = pubSubStateVariableDataSourceRead;
             stateDataSource.write = NULL;
-            retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
+            retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
         }
     }
 
@@ -1170,16 +1186,8 @@ addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReade
        UA_NodeId_isNull(&stateIdNode))
         return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_NodePropertyContext *dataSetReaderPublisherIdContext =
-        (UA_NodePropertyContext *) UA_malloc(sizeof(UA_NodePropertyContext));
-    dataSetReaderPublisherIdContext->parentNodeId = dataSetReader->head.identifier;
-    dataSetReaderPublisherIdContext->parentClassifier = UA_NS0ID_DATASETREADERTYPE;
-    dataSetReaderPublisherIdContext->elementClassiefier = UA_NS0ID_DATASETREADERTYPE_PUBLISHERID;
-    UA_CallbackValueSource valueCallback;
-    valueCallback.read = ReadCallback;
-    valueCallback.write = NULL;
-    retVal |= setVariableValueSource(server, valueCallback, publisherIdNode,
-                                     dataSetReaderPublisherIdContext);
+    retVal |= setPubSubPropertySource(server, publisherIdNode,
+                                      UA_NS0ID_DATASETREADERTYPE_PUBLISHERID, false);
 
     UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
                                                UA_NS0ID(HASCOMPONENT), statusIdNode);
@@ -1187,7 +1195,7 @@ addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReade
         UA_DataSource stateDataSource;
         stateDataSource.read = pubSubStateVariableDataSourceRead;
         stateDataSource.write = NULL; 
-        retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
+        retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
     }
 
     /* Update childNode with values from Publisher */
@@ -1302,16 +1310,17 @@ addDataSetFolderAction(UA_Server *server,
     UA_ObjectAttributes objectAttributes = UA_ObjectAttributes_default;
     UA_LocalizedText name = {UA_STRING(""), newFolderName};
     objectAttributes.displayName = name;
-    retVal = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL, *objectId,
-                     UA_NS0ID(ORGANIZES), browseName, UA_NS0ID(DATASETFOLDERTYPE),
-                     &objectAttributes, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, &generatedId);
+    UA_WITH_PUBSUB_OWNER(server, retVal,
+        addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL, *objectId,
+                           UA_NS0ID(ORGANIZES), browseName, UA_NS0ID(DATASETFOLDERTYPE),
+                           &objectAttributes, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, &generatedId));
     if(retVal != UA_STATUSCODE_GOOD)
         return retVal;
 
     retVal = UA_Variant_setScalarCopy(output, &generatedId,
                                       &UA_TYPES[UA_TYPES_NODEID]);
     if(retVal != UA_STATUSCODE_GOOD) {
-        deleteNodeWithCurrentSession(server, generatedId, true, NULL);
+        deletePubSubNode(getPSM(server), generatedId);
         return retVal;
     }
 
@@ -1382,7 +1391,9 @@ removeDataSetFolderAction(UA_Server *server,
     if(!isDirectlyReferencedBy(server, objectId, &nodeToRemove,
                                UA_NS0ID_ORGANIZES))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    res = disablePubSubFolderChildren(server, nodeToRemove);
+    res = checkDeleteNode(server, nodeToRemove, true, NULL);
+    if(res == UA_STATUSCODE_GOOD)
+        res = disablePubSubFolderChildren(server, nodeToRemove);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     return deleteNodeWithCurrentSession(server, nodeToRemove, true, NULL);
@@ -1411,10 +1422,6 @@ addPublishedDataItemsRepresentation(UA_Server *server,
                      NULL, &publishedDataSet->head.identifier);
     UA_CHECK_STATUS(retVal, return retVal);
 
-    UA_CallbackValueSource valueCallback;
-    valueCallback.read = ReadCallback;
-    valueCallback.write = NULL;
-
     /* ToDo: Need to move the browse name from namespaceindex 0 to 1 */
     UA_NodeId configurationVersionNode =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "ConfigurationVersion"),
@@ -1422,14 +1429,8 @@ addPublishedDataItemsRepresentation(UA_Server *server,
     if(UA_NodeId_isNull(&configurationVersionNode))
         return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_NodePropertyContext *configurationVersionContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    configurationVersionContext->parentNodeId = publishedDataSet->head.identifier;
-    configurationVersionContext->parentClassifier = UA_NS0ID_PUBLISHEDDATAITEMSTYPE;
-    configurationVersionContext->elementClassiefier =
-        UA_NS0ID_PUBLISHEDDATASETTYPE_CONFIGURATIONVERSION;
-    retVal |= setVariableValueSource(server, valueCallback, configurationVersionNode,
-                                     configurationVersionContext);
+    retVal |= setPubSubPropertySource(server, configurationVersionNode,
+                                      UA_NS0ID_PUBLISHEDDATASETTYPE_CONFIGURATIONVERSION, false);
 
     UA_NodeId publishedDataNode =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishedData"),
@@ -1437,13 +1438,8 @@ addPublishedDataItemsRepresentation(UA_Server *server,
     if(UA_NodeId_isNull(&publishedDataNode))
         return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_NodePropertyContext * publishingIntervalContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    publishingIntervalContext->parentNodeId = publishedDataSet->head.identifier;
-    publishingIntervalContext->parentClassifier = UA_NS0ID_PUBLISHEDDATAITEMSTYPE;
-    publishingIntervalContext->elementClassiefier = UA_NS0ID_PUBLISHEDDATAITEMSTYPE_PUBLISHEDDATA;
-    retVal |= setVariableValueSource(server, valueCallback, publishedDataNode,
-                                     publishingIntervalContext);
+    retVal |= setPubSubPropertySource(server, publishedDataNode,
+                                      UA_NS0ID_PUBLISHEDDATAITEMSTYPE_PUBLISHEDDATA, false);
 
     UA_NodeId dataSetMetaDataNode =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
@@ -1451,13 +1447,8 @@ addPublishedDataItemsRepresentation(UA_Server *server,
     if(UA_NodeId_isNull(&dataSetMetaDataNode))
         return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_NodePropertyContext *metaDataContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    metaDataContext->parentNodeId = publishedDataSet->head.identifier;
-    metaDataContext->parentClassifier = UA_NS0ID_PUBLISHEDDATAITEMSTYPE;
-    metaDataContext->elementClassiefier = UA_NS0ID_PUBLISHEDDATASETTYPE_DATASETMETADATA;
-    retVal |= setVariableValueSource(server, valueCallback,
-                                     dataSetMetaDataNode, metaDataContext);
+    retVal |= setPubSubPropertySource(server, dataSetMetaDataNode,
+                                      UA_NS0ID_PUBLISHEDDATASETTYPE_DATASETMETADATA, false);
 
     if(server->config.pubSubConfig.enableInformationModelMethods) {
         retVal |= addRef(server, publishedDataSet->head.identifier, UA_NS0ID(HASCOMPONENT),
@@ -1738,13 +1729,15 @@ addSubscribedDataSetRepresentation(UA_Server *server,
 
     UA_ObjectAttributes object_attr = UA_ObjectAttributes_default;
     object_attr.displayName = UA_LOCALIZEDTEXT("", sdsName);
-    addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0), /* Create a new id */
+    ret = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
             UA_NS0ID(PUBLISHSUBSCRIBE_SUBSCRIBEDDATASETS),
             UA_NS0ID(HASCOMPONENT),
             UA_QUALIFIEDNAME(0, sdsName),
             UA_NS0ID(STANDALONESUBSCRIBEDDATASETTYPE),
             &object_attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
             NULL, &subscribedDataSet->head.identifier);
+    if(ret != UA_STATUSCODE_GOOD)
+        return ret;
     UA_NodeId sdsObjectNode =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
                             UA_NS0ID(HASCOMPONENT), subscribedDataSet->head.identifier);
@@ -1762,7 +1755,7 @@ addSubscribedDataSetRepresentation(UA_Server *server,
     }
     if(subscribedDataSet->config.subscribedDataSetType == UA_PUBSUB_SDS_TARGET){
         UA_VariableAttributes attr = UA_VariableAttributes_default;
-        UA_NodeId targetVarsId;
+        UA_NodeId targetVarsId = UA_NODEID_NULL;
         attr.displayName = UA_LOCALIZEDTEXT("", "TargetVariables");
         attr.dataType = UA_TYPES[UA_TYPES_FIELDTARGETDATATYPE].typeId;
         attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
@@ -1779,34 +1772,17 @@ addSubscribedDataSetRepresentation(UA_Server *server,
                        UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, "TargetVariables"),
                        UA_NS0ID(PROPERTYTYPE), &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
                        NULL, &targetVarsId);
-        UA_NodePropertyContext *context = (UA_NodePropertyContext*)UA_malloc(sizeof(UA_NodePropertyContext));
-        if(!context)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-        context->parentNodeId = subscribedDataSet->head.identifier;
-        context->parentClassifier = UA_NS0ID_STANDALONESUBSCRIBEDDATASETREFDATATYPE;
-        context->elementClassiefier = UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES;
-        UA_CallbackValueSource source = {0};
-        source.read = ReadCallback;
-        ret |= setVariableValueSource(server, source, targetVarsId, context);
+        if(ret == UA_STATUSCODE_GOOD)
+            ret = setPubSubPropertySource(server, targetVarsId,
+                                          UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES, false);
+        UA_NodeId_clear(&targetVarsId);
     }
 
-    UA_NodePropertyContext *isConnectedNodeContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    isConnectedNodeContext->parentNodeId = subscribedDataSet->head.identifier;
-    isConnectedNodeContext->parentClassifier = UA_NS0ID_STANDALONESUBSCRIBEDDATASETREFDATATYPE;
-    isConnectedNodeContext->elementClassiefier = UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_ISCONNECTED;
+    ret |= setPubSubPropertySource(server, connectedId,
+                                   UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_ISCONNECTED, false);
 
-    UA_CallbackValueSource valueCallback;
-    valueCallback.read = ReadCallback;
-    valueCallback.write = NULL;
-    ret |= setVariableValueSource(server, valueCallback, connectedId, isConnectedNodeContext);
-
-    UA_NodePropertyContext *metaDataContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    metaDataContext->parentNodeId = subscribedDataSet->head.identifier;
-    metaDataContext->parentClassifier = UA_NS0ID_STANDALONESUBSCRIBEDDATASETREFDATATYPE;
-    metaDataContext->elementClassiefier = UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_DATASETMETADATA;
-    ret |= setVariableValueSource(server, valueCallback, metaDataId, metaDataContext);
+    ret |= setPubSubPropertySource(server, metaDataId,
+                                   UA_NS0ID_STANDALONESUBSCRIBEDDATASETTYPE_DATASETMETADATA, false);
 
     return ret;
 }
@@ -1820,7 +1796,10 @@ readContentMask(UA_Server *server, const UA_NodeId *sessionId,
                 void *sessionContext, const UA_NodeId *nodeId,
                 void *nodeContext, UA_Boolean includeSourceTimeStamp,
                 const UA_NumericRange *range, UA_DataValue *value) {
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)nodeContext;
+    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(
+        server, nodeId, UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK);
+    if(!writerGroup)
+        return UA_STATUSCODE_BADNOTFOUND;
     if((writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED &&
         writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
        writerGroup->config.messageSettings.content.decoded.type !=
@@ -1840,7 +1819,10 @@ writeContentMask(UA_Server *server, const UA_NodeId *sessionId,
                  void *sessionContext, const UA_NodeId *nodeId,
                  void *nodeContext, const UA_NumericRange *range,
                  const UA_DataValue *value) {
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)nodeContext;
+    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(
+        server, nodeId, UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK);
+    if(!writerGroup)
+        return UA_STATUSCODE_BADNOTFOUND;
     if((writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED &&
         writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
        writerGroup->config.messageSettings.content.decoded.type !=
@@ -1864,7 +1846,10 @@ readGroupVersion(UA_Server *server, const UA_NodeId *sessionId,
                 void *sessionContext, const UA_NodeId *nodeId,
                 void *nodeContext, UA_Boolean includeSourceTimeStamp,
                 const UA_NumericRange *range, UA_DataValue *value) {
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)nodeContext;
+    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(
+        server, nodeId, UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION);
+    if(!writerGroup)
+        return UA_STATUSCODE_BADNOTFOUND;
     if((writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED &&
         writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
        writerGroup->config.messageSettings.content.decoded.type !=
@@ -1920,16 +1905,8 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
        UA_NodeId_isNull(&stateIdNode))
         return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_NodePropertyContext * publishingIntervalContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    publishingIntervalContext->parentNodeId = writerGroup->head.identifier;
-    publishingIntervalContext->parentClassifier = UA_NS0ID_WRITERGROUPTYPE;
-    publishingIntervalContext->elementClassiefier = UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL;
-    UA_CallbackValueSource valueCallback;
-    valueCallback.read = ReadCallback;
-    valueCallback.write = WriteCallback;
-    retVal |= setVariableValueSource(server, valueCallback,
-                                     publishingIntervalNode, publishingIntervalContext);
+    retVal |= setPubSubPropertySource(server, publishingIntervalNode,
+                                      UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL, true);
     setPubSubAccessLevel(server, publishingIntervalNode,
                               UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
 
@@ -1939,7 +1916,7 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
         UA_DataSource stateDataSource;
         stateDataSource.read = pubSubStateVariableDataSourceRead;
         stateDataSource.write = NULL;
-        retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
+        retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
     }
 
     UA_NodeId priorityNode =
@@ -1971,38 +1948,36 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
     UA_NodeId messageSettingsId =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "MessageSettings"),
                             UA_NS0ID(HASCOMPONENT), writerGroup->head.identifier);
-    UA_NodeId contentMaskId =
+    UA_NodeId contentMaskNode =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "NetworkMessageContentMask"),
                             UA_NS0ID(HASPROPERTY), messageSettingsId);
-    if(!UA_NodeId_isNull(&contentMaskId)) {
+    if(!UA_NodeId_isNull(&contentMaskNode)) {
         /* Set the callback */
         UA_CallbackValueSource ds;
         ds.read = readContentMask;
         ds.write = writeContentMask;
-        setVariableNode_callbackValueSource(server, contentMaskId, ds);
-        setNodeContext(server, contentMaskId, writerGroup);
+        retVal |= setVariableNode_callbackValueSourceEx(server, contentMaskNode, ds, NULL, true);
 
         /* Make writable */
-        setPubSubAccessLevel(server, contentMaskId,
+        setPubSubAccessLevel(server, contentMaskNode,
                                   UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_READ);
-
     }
-    UA_NodeId groupVersionId =
+    UA_NodeId_clear(&contentMaskNode);
+    UA_NodeId groupVersionNode =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "GroupVersion"),
                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), messageSettingsId);
-    if(!UA_NodeId_isNull(&groupVersionId)) {
+    if(!UA_NodeId_isNull(&groupVersionNode)) {
         /* Set the callback */
         UA_CallbackValueSource ds;
         ds.read = readGroupVersion;
         ds.write = NULL;
-        setVariableNode_callbackValueSource(server, groupVersionId, ds);
-        setNodeContext(server, groupVersionId, writerGroup);
+        retVal |= setVariableNode_callbackValueSourceEx(server, groupVersionNode, ds, NULL, true);
 
         /* Read only */
-        setPubSubAccessLevel(server, groupVersionId,
+        setPubSubAccessLevel(server, groupVersionNode,
                                   UA_ACCESSLEVELMASK_READ);
-
     }
+    UA_NodeId_clear(&groupVersionNode);
 
     /* Add reference to methods */
     if(server->config.pubSubConfig.enableInformationModelMethods) {
@@ -2082,8 +2057,7 @@ removeGroupAction(UA_Server *server,
     if(!rg || !rg->linkedConnection ||
        !UA_NodeId_equal(&rg->linkedConnection->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    UA_ReaderGroup_remove(psm, rg);
-    return UA_STATUSCODE_GOOD;
+    return UA_ReaderGroup_remove(psm, rg);
 }
 
 /**********************************************/
@@ -2191,7 +2165,7 @@ addReaderGroupRepresentation(UA_Server *server, UA_ReaderGroup *readerGroup) {
     UA_DataSource stateDataSource;
     stateDataSource.read = pubSubStateVariableDataSourceRead;
     stateDataSource.write = NULL;
-    retVal |= setVariableNode_callbackValueSource(server, stateIdNode, stateDataSource);
+    retVal |= setVariableNode_callbackValueSourceEx(server, stateIdNode, stateDataSource, NULL, true);
 
     if(server->config.pubSubConfig.enableInformationModelMethods) {
         retVal |= addRef(server, readerGroup->head.identifier, UA_NS0ID(HASCOMPONENT),
@@ -2298,16 +2272,8 @@ addDataSetWriterRepresentation(UA_Server *server, UA_DataSetWriter *dataSetWrite
        UA_NodeId_isNull(&stateIdNode))
             return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_NodePropertyContext *dataSetWriterIdContext = (UA_NodePropertyContext *)
-        UA_malloc(sizeof(UA_NodePropertyContext));
-    dataSetWriterIdContext->parentNodeId = dataSetWriter->head.identifier;
-    dataSetWriterIdContext->parentClassifier = UA_NS0ID_DATASETWRITERTYPE;
-    dataSetWriterIdContext->elementClassiefier = UA_NS0ID_DATASETWRITERTYPE_DATASETWRITERID;
-    UA_CallbackValueSource valueCallback;
-    valueCallback.read = ReadCallback;
-    valueCallback.write = NULL;
-    retVal |= setVariableValueSource(server, valueCallback,
-                                     dataSetWriterIdNode, dataSetWriterIdContext);
+    retVal |= setPubSubPropertySource(server, dataSetWriterIdNode,
+                                      UA_NS0ID_DATASETWRITERTYPE_DATASETWRITERID, false);
 
     UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
                                                UA_NS0ID(HASCOMPONENT), statusIdNode);
@@ -2315,7 +2281,7 @@ addDataSetWriterRepresentation(UA_Server *server, UA_DataSetWriter *dataSetWrite
         UA_DataSource stateDataSource;
         stateDataSource.read = pubSubStateVariableDataSourceRead;
         stateDataSource.write = NULL;
-        retVal |= setVariableNode_callbackValueSource(server, stateNodeId, stateDataSource);
+        retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
     }
 
     UA_Variant value;
@@ -2399,135 +2365,6 @@ removeDataSetWriterAction(UA_Server *server,
     return UA_DataSetWriter_remove(psm, dsw);
 }
 
-/**********************************************/
-/*                Destructors                 */
-/**********************************************/
-
-static void
-freeNodeContext(UA_Server *server, const UA_NodeId *nodeId) {
-    if(UA_NodeId_isNull(nodeId))
-        return;
-
-    void *context = NULL;
-    UA_StatusCode res = getNodeContext(server, *nodeId, &context);
-    if(res == UA_STATUSCODE_GOOD)
-        UA_free(context);
-}
-
-static void
-connectionTypeDestructor(UA_Server *server,
-                         const UA_NodeId *sessionId, void *sessionContext,
-                         const UA_NodeId *typeId, void *typeContext,
-                         const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                "Connection destructor called!");
-    UA_NodeId publisherIdNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublisherId"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-    freeNodeContext(server, &publisherIdNode);
-}
-
-static void
-writerGroupTypeDestructor(UA_Server *server,
-                          const UA_NodeId *sessionId, void *sessionContext,
-                          const UA_NodeId *typeId, void *typeContext,
-                          const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                "WriterGroup destructor called!");
-    UA_NodeId intervalNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishingInterval"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-
-    freeNodeContext(server, &intervalNode);
-}
-
-static void
-readerGroupTypeDestructor(UA_Server *server,
-                          const UA_NodeId *sessionId, void *sessionContext,
-                          const UA_NodeId *typeId, void *typeContext,
-                          const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-}
-
-static void
-dataSetWriterTypeDestructor(UA_Server *server,
-                            const UA_NodeId *sessionId, void *sessionContext,
-                            const UA_NodeId *typeId, void *typeContext,
-                            const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                "DataSetWriter destructor called!");
-
-    UA_NodeId dataSetWriterIdNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetWriterId"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-
-    freeNodeContext(server, &dataSetWriterIdNode);
-}
-
-static void
-dataSetReaderTypeDestructor(UA_Server *server,
-                            const UA_NodeId *sessionId, void *sessionContext,
-                            const UA_NodeId *typeId, void *typeContext,
-                            const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                "DataSetReader destructor called!");
-    UA_NodeId publisherIdNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublisherId"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-
-    freeNodeContext(server, &publisherIdNode);
-}
-
-static void
-publishedDataItemsTypeDestructor(UA_Server *server,
-                                 const UA_NodeId *sessionId, void *sessionContext,
-                                 const UA_NodeId *typeId, void *typeContext,
-                                 const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                "PublishedDataItems destructor called!");
-    UA_NodeId node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishedData"),
-                                         UA_NS0ID(HASPROPERTY), *nodeId);
-    freeNodeContext(server, &node);
-
-    node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "ConfigurationVersion"),
-                               UA_NS0ID(HASPROPERTY), *nodeId);
-    freeNodeContext(server, &node);
-
-    node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                               UA_NS0ID(HASPROPERTY), *nodeId);
-    freeNodeContext(server, &node);
-}
-
-static void
-subscribedDataSetTypeDestructor(UA_Server *server,
-                                const UA_NodeId *sessionId, void *sessionContext,
-                                const UA_NodeId *typeId, void *typeContext,
-                                const UA_NodeId *nodeId, void **nodeContext) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                "Standalone SubscribedDataSet destructor called!");
-    UA_NodeId node =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-    freeNodeContext(server, &node);
-    node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "IsConnected"),
-                               UA_NS0ID(HASPROPERTY), *nodeId);
-    freeNodeContext(server, &node);
-    UA_NodeId subscribedDataSetNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
-                            UA_NS0ID(HASCOMPONENT), *nodeId);
-    if(!UA_NodeId_isNull(&subscribedDataSetNode)) {
-        node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "TargetVariables"),
-                                   UA_NS0ID(HASPROPERTY), subscribedDataSetNode);
-        freeNodeContext(server, &node);
-    }
-}
-
 /*************************************/
 /*         PubSub configurator       */
 /*************************************/
@@ -2555,6 +2392,10 @@ UA_loadPubSubConfigMethodCallback(UA_Server *server,
 
 static void
 deletePubSubConfigMethodFinalize(void *application, void *context) {
+    if(!application) {
+        UA_free(context);
+        return;
+    }
     UA_PubSubManager *psm = (UA_PubSubManager *) application;
     UA_Server *server = psm->drv.server;
     lockServer(psm->drv.server);
@@ -2573,6 +2414,7 @@ deletePubSubConfigMethodFinalize(void *application, void *context) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                      "Asynchronous PubSub configuration deletion failed: %s",
                      UA_StatusCode_name(res));
+    psm->pendingConfigDelete = NULL;
     unlockServer(server);
     UA_free(context);
 }
@@ -2591,12 +2433,13 @@ UA_deletePubSubConfigMethodCallback(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_PubSubManager *psm = getPSM(server);
-    if(psm) {
+    if(psm && !psm->pendingConfigDelete) {
         psm->drv.stop(&psm->drv);
         UA_DelayedCallback *dc = (UA_DelayedCallback*)UA_calloc(1, sizeof(UA_DelayedCallback));
         if(!dc)
             return UA_STATUSCODE_BADOUTOFMEMORY;
         dc->callback = deletePubSubConfigMethodFinalize;
+        psm->pendingConfigDelete = dc;
         dc->application = psm;
         dc->context = dc;
         server->config.eventLoop->addDelayedCallback(psm->drv.server->config.eventLoop, dc);
@@ -2606,6 +2449,98 @@ UA_deletePubSubConfigMethodCallback(UA_Server *server,
 }
 
 #endif
+
+UA_StatusCode
+configurePubSubMethod(UA_Server *server, UA_NodeId id, UA_MethodCallback callback, UA_Boolean install) {
+    if(install)
+        return setMethodNode_callbackEx(server, id, callback, true);
+    UA_Node *n = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &id, 0, UA_REFERENCETYPESET_NONE,
+                                                 UA_BROWSEDIRECTION_INVALID);
+    if(n) {
+        if(n->head.nodeClass == UA_NODECLASS_METHOD && n->methodNode.method == callback) {
+            n->methodNode.method = NULL;
+            if(n->head.ownerIndex == server->currentOwner)
+                n->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+        }
+        UA_NODESTORE_RELEASE(server, n);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+configurePubSubCallbacks(UA_Server *server, UA_Boolean install) {
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+    if(!install) {
+        UA_PubSubManager *psm = getPSM(server);
+        UA_StatusCode res = deletePubSubNode(psm, psm->loadConfigMethod);
+        if(res == UA_STATUSCODE_GOOD)
+            res = deletePubSubNode(psm, psm->deleteConfigMethod);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        configurePubSubMethod(server, psm->loadConfigMethod, UA_loadPubSubConfigMethodCallback, false);
+        configurePubSubMethod(server, psm->deleteConfigMethod, UA_deletePubSubConfigMethodCallback, false);
+        UA_NodeId_clear(&psm->loadConfigMethod);
+        UA_NodeId_clear(&psm->deleteConfigMethod);
+        /* A queued delete releases its own allocation on the next iteration. */
+        if(psm->pendingConfigDelete)
+            psm->pendingConfigDelete->application = NULL;
+    }
+#endif
+    static const struct {
+        UA_UInt32 id;
+        UA_MethodCallback callback;
+    } methods[] = {
+        {UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION, addPubSubConnectionAction},
+        {UA_NS0ID_PUBLISHSUBSCRIBE_REMOVECONNECTION, removeConnectionAction},
+        {UA_NS0ID_DATASETFOLDERTYPE_ADDDATASETFOLDER, addDataSetFolderAction},
+        {UA_NS0ID_DATASETFOLDERTYPE_REMOVEDATASETFOLDER, removeDataSetFolderAction},
+        {UA_NS0ID_DATASETFOLDERTYPE_ADDPUBLISHEDDATAITEMS, addPublishedDataItemsAction},
+        {UA_NS0ID_DATASETFOLDERTYPE_REMOVEPUBLISHEDDATASET, removePublishedDataSetAction},
+        {UA_NS0ID_PUBLISHEDDATAITEMSTYPE_ADDVARIABLES, addVariablesAction},
+        {UA_NS0ID_PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES, removeVariablesAction},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP, addWriterGroupAction},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP, addReaderGroupAction},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_REMOVEGROUP, removeGroupAction},
+        {UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER, addDataSetWriterAction},
+        {UA_NS0ID_WRITERGROUPTYPE_REMOVEDATASETWRITER, removeDataSetWriterAction},
+        {UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER, addDataSetReaderAction},
+        {UA_NS0ID_READERGROUPTYPE_REMOVEDATASETREADER, removeDataSetReaderAction},
+        {UA_NS0ID_PUBLISHSUBSCRIBE_PUBSUBCONFIGURATION_RESERVEIDS, addReserveIdsAction},
+        {UA_NS0ID_PUBSUBSTATUSTYPE_ENABLE, enablePubSubObjectAction},
+        {UA_NS0ID_PUBSUBSTATUSTYPE_DISABLE, disablePubSubObjectAction},
+    };
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(!install || server->config.pubSubConfig.enableInformationModelMethods) {
+        for(size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
+            res |= configurePubSubMethod(server, UA_NODEID_NUMERIC(0, methods[i].id),
+                                         methods[i].callback, install);
+#ifdef UA_ENABLE_PUBSUB_SKS
+        res |= configurePubSubSKSMethods(server, install);
+#endif
+    }
+    UA_NodeId state = UA_NS0ID(PUBLISHSUBSCRIBE_STATUS_STATE);
+    if(install) {
+        UA_CallbackValueSource source = {pubSubStateVariableDataSourceRead, NULL};
+        res |= setVariableNode_callbackValueSourceEx(server, state, source, NULL, true);
+    } else {
+        UA_Node *n = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &state, UA_NODEATTRIBUTESMASK_VALUE,
+                                                     UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+        if(n) {
+            UA_VariableNode *v = &n->variableNode;
+            if(n->head.nodeClass == UA_NODECLASS_VARIABLE &&
+               v->valueSourceType == UA_VALUESOURCETYPE_CALLBACK &&
+               v->valueSource.callback.read == pubSubStateVariableDataSourceRead &&
+               !v->valueSource.callback.write) {
+                memset(&v->valueSource, 0, sizeof(v->valueSource));
+                v->valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
+                if(n->head.ownerIndex == server->currentOwner)
+                    n->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+            }
+            UA_NODESTORE_RELEASE(server, n);
+        }
+    }
+    return res;
+}
 
 UA_StatusCode
 initPubSubNS0(UA_Server *server) {
@@ -2619,51 +2554,16 @@ initPubSubNS0(UA_Server *server) {
                                           UA_NS0ID(PUBLISHSUBSCRIBE_SUPPORTEDTRANSPORTPROFILES),
                                           profileArray, 1, &UA_TYPES[UA_TYPES_STRING]);
 
-    /* Set read callback for PublishSubscribeType Status State (mandatory) */
-    UA_CallbackValueSource statusCallback;
-    statusCallback.read = pubSubStateVariableDataSourceRead;
-    statusCallback.write = NULL;
-    retVal |= setVariableValueSource(server, statusCallback, 
-                                    UA_NS0ID(PUBLISHSUBSCRIBE_STATUS_STATE), NULL);
-
     if(server->config.pubSubConfig.enableInformationModelMethods) {
-        /* Add missing references */
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(DATASETFOLDERTYPE_ADDDATASETFOLDER), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(DATASETFOLDERTYPE_ADDPUBLISHEDDATAITEMS), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(DATASETFOLDERTYPE_REMOVEPUBLISHEDDATASET), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(DATASETFOLDERTYPE_REMOVEDATASETFOLDER), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE_STATUS),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE_STATUS),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), true);
-        retVal |= addRef(server, UA_NS0ID(PUBLISHSUBSCRIBE),
-                         UA_NS0ID(HASCOMPONENT), UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
-        /* Set method callbacks */
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_ADDCONNECTION), addPubSubConnectionAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_REMOVECONNECTION), removeConnectionAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(DATASETFOLDERTYPE_ADDDATASETFOLDER), addDataSetFolderAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(DATASETFOLDERTYPE_REMOVEDATASETFOLDER), removeDataSetFolderAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(DATASETFOLDERTYPE_ADDPUBLISHEDDATAITEMS), addPublishedDataItemsAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(DATASETFOLDERTYPE_REMOVEPUBLISHEDDATASET), removePublishedDataSetAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHEDDATAITEMSTYPE_ADDVARIABLES), addVariablesAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES), removeVariablesAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDWRITERGROUP), addWriterGroupAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDREADERGROUP), addReaderGroupAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBSUBCONNECTIONTYPE_REMOVEGROUP), removeGroupAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(WRITERGROUPTYPE_ADDDATASETWRITER), addDataSetWriterAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(WRITERGROUPTYPE_REMOVEDATASETWRITER), removeDataSetWriterAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(READERGROUPTYPE_ADDDATASETREADER), addDataSetReaderAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(READERGROUPTYPE_REMOVEDATASETREADER), removeDataSetReaderAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_PUBSUBCONFIGURATION_RESERVEIDS), addReserveIdsAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), enablePubSubObjectAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), disablePubSubObjectAction);
-
+        for(size_t i = 0; i < sizeof(pubSubNs0References) / sizeof(pubSubNs0References[0]); i++) {
+            UA_StatusCode res = addRef(server, UA_NODEID_NUMERIC(0, pubSubNs0References[i].source),
+                                       UA_NS0ID(HASCOMPONENT),
+                                       UA_NODEID_NUMERIC(0, pubSubNs0References[i].target), true);
+            if(res == UA_STATUSCODE_GOOD)
+                getPSM(server)->ns0References |= (UA_Byte)(1u << i);
+            else if(res != UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED)
+                retVal |= res;
+        }
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
         /* Adds method node to server. This method is used to load binary files for
          * PubSub configuration and delete / replace old PubSub configurations. */
@@ -2679,13 +2579,12 @@ initPubSubNS0(UA_Server *server) {
         configAttr.displayName = UA_LOCALIZEDTEXT("","LoadPubSubConfigurationFile");
         configAttr.executable = true;
         configAttr.userExecutable = true;
-        retVal |= addMethodNode(server, false, UA_NODEID_NULL,
-                                UA_NS0ID(PUBLISHSUBSCRIBE), UA_NS0ID(HASORDEREDCOMPONENT),
-                                UA_QUALIFIEDNAME(1, "PubSub configuration"),
+        UA_PubSubManager *psm = getPSM(server);
+        retVal |= addMethodNode(server, true, UA_NODEID_NULL, UA_NS0ID(PUBLISHSUBSCRIBE),
+                                UA_NS0ID(HASORDEREDCOMPONENT), UA_QUALIFIEDNAME(1, "PubSub configuration"),
                                 &configAttr, UA_loadPubSubConfigMethodCallback,
                                 1, &inputArgument, UA_NODEID_NULL, NULL,
-                                0, NULL, UA_NODEID_NULL, NULL,
-                                NULL, NULL);
+                                0, NULL, UA_NODEID_NULL, NULL, NULL, &psm->loadConfigMethod);
 
         /* Adds method node to server. This method is used to delete the current
          * PubSub configuration. */
@@ -2693,13 +2592,11 @@ initPubSubNS0(UA_Server *server) {
         configAttr.displayName = UA_LOCALIZEDTEXT("","DeletePubSubConfiguration");
         configAttr.executable = true;
         configAttr.userExecutable = true;
-        retVal |= addMethodNode(server, false, UA_NODEID_NULL,
-                                UA_NS0ID(PUBLISHSUBSCRIBE), UA_NS0ID(HASORDEREDCOMPONENT),
-                                UA_QUALIFIEDNAME(1, "Delete PubSub config"),
+        retVal |= addMethodNode(server, true, UA_NODEID_NULL, UA_NS0ID(PUBLISHSUBSCRIBE),
+                                UA_NS0ID(HASORDEREDCOMPONENT), UA_QUALIFIEDNAME(1, "Delete PubSub config"),
                                 &configAttr, UA_deletePubSubConfigMethodCallback,
                                 0, NULL, UA_NODEID_NULL, NULL,
-                                0, NULL, UA_NODEID_NULL, NULL,
-                                NULL, NULL);
+                                0, NULL, UA_NODEID_NULL, NULL, NULL, &psm->deleteConfigMethod);
 #endif
     } else {
         /* Remove methods */
@@ -2711,36 +2608,7 @@ initPubSubNS0(UA_Server *server) {
                                   UA_NS0EXID(PUBLISHSUBSCRIBE_REMOVECONNECTION), false);
     }
 
-    /* Set the object-type destructors */
-    UA_NodeTypeLifecycle lifeCycle = {0};
-    lifeCycle.constructor = NULL;
-
-    lifeCycle.destructor = connectionTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(PUBSUBCONNECTIONTYPE), lifeCycle);
-
-    lifeCycle.destructor = writerGroupTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(WRITERGROUPTYPE), lifeCycle);
-
-    lifeCycle.destructor = readerGroupTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(READERGROUPTYPE), lifeCycle);
-
-    lifeCycle.destructor = dataSetWriterTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(DATASETWRITERTYPE), lifeCycle);
-
-    lifeCycle.destructor = publishedDataItemsTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(PUBLISHEDDATAITEMSTYPE), lifeCycle);
-
-    lifeCycle.destructor = dataSetReaderTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(DATASETREADERTYPE), lifeCycle);
-
-    lifeCycle.destructor = subscribedDataSetTypeDestructor;
-    retVal |= setNodeTypeLifecycle(server, UA_NS0ID(STANDALONESUBSCRIBEDDATASETTYPE), lifeCycle);
-
-#ifdef UA_ENABLE_PUBSUB_SKS
-    /* Initialize SKS-specific functionality */
-    retVal |= initPubSubNS0_SKS(server);
-#endif
-
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, retVal |= configurePubSubCallbacks(server, true));
     return retVal;
 }
 
@@ -2768,17 +2636,25 @@ connectDataSetReaderToDataSet(UA_Server *server, UA_NodeId dsrId, UA_NodeId sdsI
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
                             UA_NS0ID(HASCOMPONENT), dsrId);
 
-    UA_NODESTORE_REMOVE(server, &dataSetMetaDataOnDsrId);
-    UA_NODESTORE_REMOVE(server, &subscribedDataSetOnDsrId);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_StatusCode retVal = checkPubSubNodeRemoval(psm, subscribedDataSetOnDsrId);
+    if(retVal == UA_STATUSCODE_GOOD)
+        retVal = deletePubSubNode(psm, dataSetMetaDataOnDsrId);
+    if(retVal == UA_STATUSCODE_GOOD)
+        retVal = deletePubSubNode(psm, subscribedDataSetOnDsrId);
+    if(retVal != UA_STATUSCODE_GOOD)
+        return retVal;
 
-    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
-    retVal |= addRef(server, dsrId, UA_NS0ID(HASPROPERTY),
-                     dataSetMetaDataOnSdsId, true);
+    UA_NodeId property = UA_NS0ID(HASPROPERTY);
+    UA_NodeId component = UA_NS0ID(HASCOMPONENT);
+    retVal = addRefWithSession(server, currentSession(server), &dsrId,
+                               &property, &dataSetMetaDataOnSdsId, true);
+    if(retVal != UA_STATUSCODE_GOOD)
+        return retVal;
     /* Use HasComponent (not HasProperty) to reference the SDS Object.
      * HasProperty targets Variables, not Objects. */
-    retVal |= addRef(server, dsrId, UA_NS0ID(HASCOMPONENT),
-                     subscribedDataSetOnSdsId, true);
-    return retVal;
+    return addRefWithSession(server, currentSession(server), &dsrId,
+                             &component, &subscribedDataSetOnSdsId, true);
 }
 
 /* Remove the references to the SDS */

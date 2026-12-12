@@ -332,7 +332,8 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
 
     /* Add to the information model */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    res = addDataSetWriterRepresentation(psm->drv.server, dsw);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, res,
+        addDataSetWriterRepresentation(psm->drv.server, dsw));
     if(res != UA_STATUSCODE_GOOD) {
         /* Do not leave a linked writer behind for a failed creation */
         UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsw->head);
@@ -382,6 +383,14 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(!wg->deleteFlag) {
+        UA_StatusCode res = checkPubSubNodeRemoval(psm, dsw->head.identifier);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+#endif
+
     /* Check with the application if we can remove */
     UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &dsw->head, true);
     if(res != UA_STATUSCODE_GOOD)
@@ -392,7 +401,9 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
 
     /* Remove from information model */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    deleteNode(psm->drv.server, dsw->head.identifier, true);
+    res = deletePubSubNode(psm, dsw->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 #endif
 
     /* Remove DataSetWriter from group */

@@ -116,7 +116,7 @@ addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGrou
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                      "Add SecurityGroup failed with error: %s.",
                      UA_StatusCode_name(retval));
-        deleteNode(server, securityGroup->securityGroupNodeId, true);
+        deletePubSubNode(getPSM(server), securityGroup->securityGroupNodeId);
     }
 
     /* Expose key invalidation and rotation methods when information-model
@@ -462,22 +462,21 @@ forceKeyRotationAction(UA_Server *server, const UA_NodeId *sessionId,
 }
 
 UA_StatusCode
-initPubSubNS0_SKS(UA_Server *server) {
+configurePubSubSKSMethods(UA_Server *server, UA_Boolean install) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     
-    if(server->config.pubSubConfig.enableInformationModelMethods) {
-        /* Set SKS method callbacks */
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_SETSECURITYKEYS), setSecurityKeysAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYKEYS), getSecurityKeysAction);
-        retVal |= setMethodNode_callback(server,
-            UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYGROUP), getSecurityGroupAction);
-        retVal |= setMethodNode_callback(server,
-            UA_NS0ID(SECURITYGROUPTYPE_INVALIDATEKEYS), invalidateKeysAction);
-        retVal |= setMethodNode_callback(server,
-            UA_NS0ID(SECURITYGROUPTYPE_FORCEKEYROTATION), forceKeyRotationAction);
-    }
+    retVal |= configurePubSubMethod(server, UA_NS0ID(PUBLISHSUBSCRIBE_SETSECURITYKEYS),
+                                    setSecurityKeysAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYKEYS),
+                                    getSecurityKeysAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYGROUP),
+                                    getSecurityGroupAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(SECURITYGROUPTYPE_INVALIDATEKEYS),
+                                    invalidateKeysAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(SECURITYGROUPTYPE_FORCEKEYROTATION),
+                                    forceKeyRotationAction, install);
 
     return retVal;
 }
