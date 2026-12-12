@@ -346,6 +346,74 @@ START_TEST(protocolManagerUsesGenericHttpProvider) {
                           UA_CONNECTIONSTATE_CLOSING, NULL, NULL),
                       UA_STATUSCODE_GOOD);
 
+    /* A session-bound request with an unknown token is rejected from its
+     * RequestHeader. The deliberately omitted ReadRequest body must not be
+     * decoded before the direct Binary HTTP transport sends the fault. */
+    UA_Byte invalidRequestBytes[256];
+    UA_Byte *invalidPos = invalidRequestBytes;
+    const UA_Byte *invalidEnd =
+        invalidRequestBytes + sizeof(invalidRequestBytes);
+    UA_NodeId readTypeId = UA_NODEID_NUMERIC(
+        0, UA_NS0ID_READREQUEST_ENCODING_DEFAULTBINARY);
+    ck_assert_uint_eq(UA_NodeId_encodeBinary(
+                          &readTypeId, &invalidPos, invalidEnd),
+                      UA_STATUSCODE_GOOD);
+    UA_RequestHeader invalidHeader;
+    UA_RequestHeader_init(&invalidHeader);
+    invalidHeader.authenticationToken =
+        UA_NODEID_NUMERIC(0, 0x7fffffff);
+    invalidHeader.requestHandle = 654;
+    ck_assert_uint_eq(UA_encodeBinaryInternal(
+                          &invalidHeader,
+                          &UA_TYPES[UA_TYPES_REQUESTHEADER],
+                          &invalidPos, &invalidEnd, NULL, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString invalidRequestBody = {
+        (size_t)(invalidPos - invalidRequestBytes), invalidRequestBytes};
+
+    uintptr_t invalidRequestConnectionId = 0;
+    ck_assert_uint_eq(TestConnectionManager_createConnection(
+                          mock, mockApplication, mockListenerContext,
+                          mockCallback, &invalidRequestConnectionId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(TestConnectionManager_inject(
+                          mock, invalidRequestConnectionId,
+                          UA_CONNECTIONSTATE_ESTABLISHED,
+                          &UA_KEYVALUEMAP_NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(TestConnectionManager_inject(
+                          mock, invalidRequestConnectionId,
+                          UA_CONNECTIONSTATE_ESTABLISHED, &requestMap,
+                          &invalidRequestBody),
+                      UA_STATUSCODE_GOOD);
+
+    sent = TestConnectionManager_getLastSent(mock);
+    ck_assert_ptr_nonnull(sent);
+    offset = 0;
+    UA_NodeId_init(&responseTypeId);
+    ck_assert_uint_eq(UA_decodeBinaryInternal(
+                          sent, &offset, &responseTypeId,
+                          &UA_TYPES[UA_TYPES_NODEID], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(
+        &responseTypeId, &UA_TYPES[UA_TYPES_SERVICEFAULT].binaryEncodingId));
+    UA_NodeId_clear(&responseTypeId);
+    UA_ServiceFault fault;
+    UA_ServiceFault_init(&fault);
+    ck_assert_uint_eq(UA_decodeBinaryInternal(
+                          sent, &offset, &fault,
+                          &UA_TYPES[UA_TYPES_SERVICEFAULT], NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(offset, sent->length);
+    ck_assert_uint_eq(fault.responseHeader.requestHandle, 654);
+    ck_assert_uint_eq(fault.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    UA_ServiceFault_clear(&fault);
+    ck_assert_uint_eq(TestConnectionManager_inject(
+                          mock, invalidRequestConnectionId,
+                          UA_CONNECTIONSTATE_CLOSING, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+
     /* A response rejected as oversized is retried as a ServiceFault through
      * the same carrier mapping. */
     uintptr_t oversizedConnectionId = 0;

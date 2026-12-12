@@ -151,6 +151,7 @@ typedef int SOCKET;
 #define UA_rewinddir rewinddir
 #define UA_closedir closedir
 #define UA_mkdir mkdir
+#define UA_chmod chmod
 #define UA_fopen fopen
 #define UA_fread fread
 #define UA_fwrite fwrite
