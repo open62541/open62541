@@ -280,7 +280,8 @@ typedef struct {
                                       UA_PubSubState *targetState);
 
     /* Callback to notify the application about PubSub component state changes.
-     * The status code provides additional information. */
+     * The status code provides additional information. Schedule component removal
+     * after the callback returns. Removal during notification returns BadInvalidState. */
     void (*stateChangeCallback)(UA_Server *server, const UA_NodeId id,
                                 UA_PubSubState state, UA_StatusCode status);
 

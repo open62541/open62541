@@ -388,10 +388,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
                        UA_PubSubState_name(c->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback) {
-        server->config.pubSubConfig.
-            stateChangeCallback(server, c->head.identifier, c->head.state, ret);
-    }
+    UA_PubSubManager_notifyState(psm, &c->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */
@@ -874,6 +871,10 @@ UA_Server_removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
         return UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
+    if(!psm || psm->notifyingState) {
+        unlockServer(server);
+        return psm ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND;
+    }
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
     if(!c) {
         unlockServer(server);
