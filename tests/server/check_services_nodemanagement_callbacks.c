@@ -322,6 +322,7 @@ START_TEST(nodeOwnership) {
     ck_assert_uint_eq(mask, UA_NODELOCK_CONTEXT);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, UA_NODEID_NUMERIC(1, 99999), &owner),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_ptr_null(owner);
 } END_TEST
 
 static UA_Boolean
