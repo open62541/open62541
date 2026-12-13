@@ -661,6 +661,7 @@ setupFileNode(UA_Server *server, FTEntry *node,
         return UA_STATUSCODE_BADOUTOFMEMORY;
     node->properties = properties;
     const void *owners[sizeof(fileProperties) / sizeof(fileProperties[0])];
+    memset(owners, 0, sizeof(owners));
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < count; i++) {
         FTProperty *property = &properties[i];
