@@ -3414,7 +3414,7 @@ UA_StatusCode
 addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
                                    UA_NodeId requestedNewNodeId, UA_NodeId parentNodeId,
                                    UA_NodeId referenceTypeId, UA_QualifiedName browseName,
-                                   UA_NodeId typeDefinition, UA_VariableAttributes attr,
+                                   UA_NodeId typeDefinition, const UA_VariableAttributes *attr,
                                    UA_CallbackValueSource evs, void *nodeContext,
                                    UA_NodeId *outNewNodeId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -3427,7 +3427,7 @@ addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
     UA_ExpandedNodeId_init(&typeDefinitionId);
     typeDefinitionId.nodeId = typeDefinition;
     item.typeDefinition = typeDefinitionId;
-    UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)&attr,
+    UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)attr,
                                         &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES]);
     UA_NodeId newNodeId;
     if(!outNewNodeId) {
@@ -3481,7 +3481,7 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
     UA_StatusCode res =
         addCallbackValueSourceVariableNode(server, false, requestedNewNodeId, parentNodeId,
                                            referenceTypeId, browseName, typeDefinition,
-                                           attr, evs, nodeContext, outNewNodeId);
+                                           &attr, evs, nodeContext, outNewNodeId);
     unlockServer(server);
     return res;
 }
