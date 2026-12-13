@@ -81,88 +81,64 @@ isDirectlyReferencedBy(UA_Server *server, const UA_NodeId *parentId,
     return found;
 }
 
-static UA_StatusCode
-findPubSubComponentFromStatus(UA_Server *server, const UA_NodeId *statusObjectId,
-                              void **component, UA_Boolean *isPublishSubscribeObject) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+static UA_BrowseResult
+browsePubSubParent(UA_Server *server, const UA_NodeId *id, UA_UInt32 resultMask) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *id;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.nodeClassMask = UA_NODECLASS_OBJECT;
+    bd.resultMask = resultMask;
+    return browse(server, 0, &bd);
+}
 
+/* Resolve the parent while the BrowseResult still owns the NodeId. A NULL
+ * component on success denotes the PublishSubscribe manager itself. */
+static UA_StatusCode
+findPubSubComponentFromStatus(UA_Server *server, const UA_NodeId *id,
+                              UA_PubSubComponentHead **component) {
     UA_PubSubManager *psm = getPSM(server);
     if(!psm)
         return UA_STATUSCODE_BADINTERNALERROR;
-
-    *isPublishSubscribeObject = false;
-
-    /* Enable/Disable on the root PubSub Status (PUBLISHSUBSCRIBE_STATUS,
-     * NS0 id 17405) cannot be resolved via the inverse HasComponent browse
-     * below; match the well-known Status ID and route to the PubSubManager. */
-    UA_NodeId statusId = UA_NS0ID(PUBLISHSUBSCRIBE_STATUS);
-    UA_NodeId publishSubscribeId = UA_NS0ID(PUBLISHSUBSCRIBE);
-    if(UA_NodeId_equal(statusObjectId, &statusId) ||
-       UA_NodeId_equal(statusObjectId, &publishSubscribeId)) {
-        *component = psm;
-        *isPublishSubscribeObject = true;
+    *component = NULL;
+    UA_NodeId status = UA_NS0ID(PUBLISHSUBSCRIBE_STATUS);
+    UA_NodeId root = UA_NS0ID(PUBLISHSUBSCRIBE);
+    if(UA_NodeId_equal(id, &status) || UA_NodeId_equal(id, &root))
         return UA_STATUSCODE_GOOD;
-    }
 
-    /* Find the parent PubSub component by browsing up from the Status object */
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = *statusObjectId;
-    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
-    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
-    bd.includeSubtypes = false;
-    bd.nodeClassMask = UA_NODECLASS_OBJECT;
-    bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID | UA_BROWSERESULTMASK_TYPEDEFINITION;
-
-    UA_BrowseResult br = browse(server, 0, &bd);
-    if(br.statusCode != UA_STATUSCODE_GOOD || br.referencesSize == 0) {
+    UA_BrowseResult br = browsePubSubParent(server, id, UA_BROWSERESULTMASK_TYPEDEFINITION);
+    if(br.statusCode != UA_STATUSCODE_GOOD || br.referencesSize == 0 ||
+       !UA_ExpandedNodeId_isLocal(&br.references[0].nodeId)) {
         UA_BrowseResult_clear(&br);
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
-    UA_NodeId componentNodeId = br.references[0].nodeId.nodeId;
-    UA_NodeId parentTypeId = br.references[0].typeDefinition.nodeId;
+    const UA_ReferenceDescription *ref = &br.references[0];
+    UA_NodeId rootType = UA_NS0ID(PUBLISHSUBSCRIBETYPE);
+    if(UA_NodeId_equal(&ref->nodeId.nodeId, &root) ||
+       UA_NodeId_equal(&ref->typeDefinition.nodeId, &rootType)) {
+        UA_BrowseResult_clear(&br);
+        return UA_STATUSCODE_GOOD;
+    }
+
+    /* Distinguish unsupported types from missing components. */
+    static const UA_UInt32 types[] = { /* UA_PubSubComponentType order */
+        UA_NS0ID_PUBSUBCONNECTIONTYPE, UA_NS0ID_WRITERGROUPTYPE,
+        UA_NS0ID_DATASETWRITERTYPE, UA_NS0ID_READERGROUPTYPE, UA_NS0ID_DATASETREADERTYPE
+    };
+    UA_StatusCode res = UA_STATUSCODE_BADNOTSUPPORTED;
+    for(size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        UA_NodeId type = UA_NODEID_NUMERIC(0, types[i]);
+        if(!UA_NodeId_equal(&ref->typeDefinition.nodeId, &type))
+            continue;
+        *component = UA_PubSubComponent_find(psm, &ref->nodeId.nodeId);
+        res = (*component && (*component)->componentType == i) ?
+            UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
+        break;
+    }
     UA_BrowseResult_clear(&br);
-
-    /* The top-level PublishSubscribe node's Status child resolves directly to
-     * the PubSubManager. Match it explicitly so Enable/Disable route to the
-     * manager instead of relying on the browse fallback below. */
-    if(UA_NodeId_equal(&componentNodeId, &publishSubscribeId)) {
-        *isPublishSubscribeObject = true;
-        *component = psm;
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Identify component type and find the component */
-    UA_NodeId pubsubconnectionTypeId = UA_NS0ID(PUBSUBCONNECTIONTYPE);
-    UA_NodeId writergroupTypeId = UA_NS0ID(WRITERGROUPTYPE);
-    UA_NodeId readergroupTypeId = UA_NS0ID(READERGROUPTYPE);
-    UA_NodeId datasetreaderTypeId = UA_NS0ID(DATASETREADERTYPE);
-    UA_NodeId datasetwriterTypeId = UA_NS0ID(DATASETWRITERTYPE);
-    UA_NodeId publishsubscribeTypeId = UA_NS0ID(PUBLISHSUBSCRIBETYPE);
-
-    if(UA_NodeId_equal(&parentTypeId, &publishsubscribeTypeId)) {
-        *isPublishSubscribeObject = true;
-        *component = psm;
-        return UA_STATUSCODE_GOOD;
-    } else if(UA_NodeId_equal(&parentTypeId, &pubsubconnectionTypeId)) {
-        *component = UA_PubSubConnection_find(psm, componentNodeId);
-    } else if(UA_NodeId_equal(&parentTypeId, &writergroupTypeId)) {
-        *component = UA_WriterGroup_find(psm, componentNodeId);
-    } else if(UA_NodeId_equal(&parentTypeId, &readergroupTypeId)) {
-        *component = UA_ReaderGroup_find(psm, componentNodeId);
-    } else if(UA_NodeId_equal(&parentTypeId, &datasetreaderTypeId)) {
-        *component = UA_DataSetReader_find(psm, componentNodeId);
-    } else if(UA_NodeId_equal(&parentTypeId, &datasetwriterTypeId)) {
-        *component = UA_DataSetWriter_find(psm, componentNodeId);
-    } else {
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
-
-    if(!*component)
-        return UA_STATUSCODE_BADNOTFOUND;
-
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -171,38 +147,17 @@ pubSubStateVariableDataSourceRead(UA_Server *server, const UA_NodeId *sessionId,
                                   const UA_NumericRange *range, UA_DataValue *value) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Find the parent Status object by browsing inverse from State variable */
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = *nodeid;
-    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
-    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
-    bd.includeSubtypes = false;
-    bd.nodeClassMask = UA_NODECLASS_OBJECT;
-    bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID;
-
-    UA_BrowseResult br = browse(server, 0, &bd);
-    if(br.statusCode != UA_STATUSCODE_GOOD || br.referencesSize == 0) {
-        UA_BrowseResult_clear(&br);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    UA_NodeId statusObjectId = br.references[0].nodeId.nodeId;
+    UA_BrowseResult br = browsePubSubParent(server, nodeid, UA_BROWSERESULTMASK_NONE);
+    UA_PubSubComponentHead *head = NULL;
+    UA_StatusCode res = UA_STATUSCODE_BADINTERNALERROR;
+    if(br.statusCode == UA_STATUSCODE_GOOD && br.referencesSize > 0 &&
+       UA_ExpandedNodeId_isLocal(&br.references[0].nodeId))
+        res = findPubSubComponentFromStatus(server, &br.references[0].nodeId.nodeId, &head);
     UA_BrowseResult_clear(&br);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    void *component = NULL;
-    UA_Boolean isPublishSubscribeObject = false;
-    
-    UA_StatusCode retVal = findPubSubComponentFromStatus(server, &statusObjectId,
-                                                         &component,
-                                                         &isPublishSubscribeObject);
-    if(retVal != UA_STATUSCODE_GOOD)
-        return retVal;
-
-    UA_PubSubState state = isPublishSubscribeObject ?
-        UA_PubSubManager_getPubSubState((UA_PubSubManager*)component) :
-        ((UA_PubSubComponentHead*)component)->state;
-
+    UA_PubSubState state = head ? head->state : UA_PubSubManager_getPubSubState(getPSM(server));
     value->hasValue = true;
     return UA_Variant_setScalarCopy(&value->value, &state, &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
 }
@@ -212,20 +167,14 @@ setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
                        UA_Boolean enabled) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    void *component = NULL;
-    UA_Boolean isPublishSubscribeObject = false;
-    UA_StatusCode res = findPubSubComponentFromStatus(
-        server, objectId, &component, &isPublishSubscribeObject);
+    UA_PubSubComponentHead *head;
+    UA_StatusCode res = findPubSubComponentFromStatus(server, objectId, &head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
     UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    if(isPublishSubscribeObject) {
-        UA_Boolean stopped = (psm->drv.state == UA_LIFECYCLESTATE_STOPPED);
-        if(enabled != stopped)
+    if(!head) {
+        if(enabled != (psm->drv.state == UA_LIFECYCLESTATE_STOPPED))
             return UA_STATUSCODE_BADINVALIDSTATE;
         if(enabled)
             return psm->drv.start(&psm->drv);
@@ -233,14 +182,11 @@ setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
         return UA_STATUSCODE_GOOD;
     }
 
-    /* The information-model method is intentionally not idempotent. The
-     * internal state machines remain the single authority for transitions. */
-    UA_PubSubComponentHead *head = (UA_PubSubComponentHead*)component;
-    UA_Boolean disabled = (head->state == UA_PUBSUBSTATE_DISABLED);
-    if(enabled != disabled)
+    /* The information-model method is intentionally not idempotent. */
+    if(enabled != (head->state == UA_PUBSUBSTATE_DISABLED))
         return UA_STATUSCODE_BADINVALIDSTATE;
     return UA_PubSubComponent_setPubSubState(
-        psm, component, head->componentType,
+        psm, head,
         enabled ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED,
         UA_STATUSCODE_GOOD);
 }
@@ -1384,25 +1330,11 @@ addDataSetFolderAction(UA_Server *server,
 
 static UA_StatusCode
 disablePubSubComponent(UA_PubSubManager *psm, const UA_NodeId nodeId) {
-    UA_PubSubConnection *connection = UA_PubSubConnection_find(psm, nodeId);
-    if(connection)
-        return UA_PubSubConnection_setPubSubState(
-            psm, connection, UA_PUBSUBSTATE_DISABLED);
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, nodeId);
-    if(wg)
-        return UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, nodeId);
-    if(rg)
-        return UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED);
-    UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, nodeId);
-    if(dsw)
-        return UA_DataSetWriter_setPubSubState(psm, dsw,
-                                               UA_PUBSUBSTATE_DISABLED);
-    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, nodeId);
-    if(dsr)
-        return UA_DataSetReader_setPubSubState(
-            psm, dsr, UA_PUBSUBSTATE_DISABLED, UA_STATUSCODE_GOOD);
-    return UA_STATUSCODE_GOOD;
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &nodeId);
+    if(!head)
+        return UA_STATUSCODE_GOOD;
+    return UA_PubSubComponent_setPubSubState(psm, head,
+                                             UA_PUBSUBSTATE_DISABLED, UA_STATUSCODE_GOOD);
 }
 
 static UA_StatusCode
