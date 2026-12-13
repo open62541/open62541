@@ -879,7 +879,7 @@ UA_StatusCode
 addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
                                    UA_NodeId requestedNewNodeId, UA_NodeId parentNodeId,
                                    UA_NodeId referenceTypeId, UA_QualifiedName browseName,
-                                   UA_NodeId typeDefinition, UA_VariableAttributes attr,
+                                   UA_NodeId typeDefinition, const UA_VariableAttributes *attr,
                                    UA_CallbackValueSource evs, void *nodeContext,
                                    UA_NodeId *outNewNodeId);
 

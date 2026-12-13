@@ -137,7 +137,7 @@ addRoleProperty(UA_Server *server, UA_NodeId roleId, char *name,
     attr.accessLevel = UA_ACCESSLEVELMASK_READ;
     return addCallbackValueSourceVariableNode(server, true, UA_NODEID_NULL, roleId,
                                                UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, name),
-                                               UA_NS0ID(PROPERTYTYPE), attr, source, NULL, NULL);
+                                               UA_NS0ID(PROPERTYTYPE), &attr, source, NULL, NULL);
 }
 
 /* Add Role object to NS0. The role->roleId must already be set by the
