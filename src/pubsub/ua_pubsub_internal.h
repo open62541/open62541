@@ -776,9 +776,12 @@ UA_PubSubManager_setState(UA_PubSubManager *psm,
 UA_PubSubState
 UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
 
+/* Find a component with a state machine in the connection hierarchy. */
+UA_PubSubComponentHead *
+UA_PubSubComponent_find(UA_PubSubManager *psm, const UA_NodeId *id);
+
 UA_StatusCode
-UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, void *component,
-                                  UA_PubSubComponentType componentType,
+UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, UA_PubSubComponentHead *component,
                                   UA_PubSubState targetState,
                                   UA_StatusCode errorReason);
 

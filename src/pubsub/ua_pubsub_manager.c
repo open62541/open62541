@@ -41,11 +41,10 @@ UA_PubSubState_name(UA_PubSubState state) {
 }
 
 UA_StatusCode
-UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, void *component,
-                                  UA_PubSubComponentType componentType,
+UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, UA_PubSubComponentHead *component,
                                   UA_PubSubState targetState,
                                   UA_StatusCode errorReason) {
-    switch(componentType) {
+    switch(component->componentType) {
     case UA_PUBSUBCOMPONENT_CONNECTION:
         return UA_PubSubConnection_setPubSubState(
             psm, (UA_PubSubConnection*)component, targetState);
@@ -548,52 +547,36 @@ UA_Server_disableAllPubSubComponents(UA_Server *server) {
     unlockServer(server);
 }
 
-static UA_StatusCode
-getPubSubComponentType(UA_PubSubManager *psm, UA_NodeId componentId,
-                       UA_PubSubComponentType *outType) {
-    /* Walk the connection hierarchy and return the type of the matching
-     * connection, group, reader or writer. */
+UA_PubSubComponentHead *
+UA_PubSubComponent_find(UA_PubSubManager *psm, const UA_NodeId *id) {
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(UA_NodeId_equal(&componentId, &c->head.identifier)) {
-            *outType = c->head.componentType;
-            return UA_STATUSCODE_GOOD;
-        }
+        if(UA_NodeId_equal(id, &c->head.identifier))
+            return &c->head;
 
         UA_WriterGroup *wg;
         LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            if(UA_NodeId_equal(&componentId, &wg->head.identifier)) {
-                *outType = wg->head.componentType;
-                return UA_STATUSCODE_GOOD;
-            }
-
+            if(UA_NodeId_equal(id, &wg->head.identifier))
+                return &wg->head;
             UA_DataSetWriter *dsw;
             LIST_FOREACH(dsw, &wg->writers, listEntry) {
-                if(UA_NodeId_equal(&componentId, &dsw->head.identifier)) {
-                    *outType = dsw->head.componentType;
-                    return UA_STATUSCODE_GOOD;
-                }
+                if(UA_NodeId_equal(id, &dsw->head.identifier))
+                    return &dsw->head;
             }
         }
 
         UA_ReaderGroup *rg;
         LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-            if(UA_NodeId_equal(&componentId, &rg->head.identifier)) {
-                *outType = rg->head.componentType;
-                return UA_STATUSCODE_GOOD;
-            }
-
+            if(UA_NodeId_equal(id, &rg->head.identifier))
+                return &rg->head;
             UA_DataSetReader *dsr;
             LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                if(UA_NodeId_equal(&componentId, &dsr->head.identifier)) {
-                    *outType = dsr->head.componentType;
-                    return UA_STATUSCODE_GOOD;
-                }
+                if(UA_NodeId_equal(id, &dsr->head.identifier))
+                    return &dsr->head;
             }
         }
     }
-
-    return UA_STATUSCODE_BADNOTFOUND;
+    return NULL;
 }
 
 UA_StatusCode
@@ -603,8 +586,13 @@ UA_Server_getPubSubComponentType(UA_Server *server, UA_NodeId componentId,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    UA_StatusCode res = (psm) ?
-        getPubSubComponentType(psm, componentId, outType) : UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode res = UA_STATUSCODE_BADINTERNALERROR;
+    if(psm) {
+        UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &componentId);
+        if(head)
+            *outType = head->componentType;
+        res = head ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
+    }
     unlockServer(server);
     return res;
 }
@@ -612,39 +600,28 @@ UA_Server_getPubSubComponentType(UA_Server *server, UA_NodeId componentId,
 static UA_StatusCode
 getPubSubComponentParent(UA_PubSubManager *psm, UA_NodeId componentId,
                          UA_NodeId *outParent) {
-    /* Resolve the parent from the containing list. Connections have no parent
-     * within this component hierarchy. */
-    UA_PubSubConnection *c;
-    TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(UA_NodeId_equal(&componentId, &c->head.identifier))
-            return UA_STATUSCODE_BADNOTSUPPORTED;
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &componentId);
+    if(!head)
+        return UA_STATUSCODE_BADNOTFOUND;
 
-        UA_WriterGroup *wg;
-        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            if(UA_NodeId_equal(&componentId, &wg->head.identifier))
-                return UA_NodeId_copy(&c->head.identifier, outParent);
-
-            UA_DataSetWriter *dsw;
-            LIST_FOREACH(dsw, &wg->writers, listEntry) {
-                if(UA_NodeId_equal(&componentId, &dsw->head.identifier))
-                    return UA_NodeId_copy(&wg->head.identifier, outParent);
-            }
-        }
-
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-            if(UA_NodeId_equal(&componentId, &rg->head.identifier))
-                return UA_NodeId_copy(&c->head.identifier, outParent);
-
-            UA_DataSetReader *dsr;
-            LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                if(UA_NodeId_equal(&componentId, &dsr->head.identifier))
-                    return UA_NodeId_copy(&rg->head.identifier, outParent);
-            }
-        }
+    const UA_PubSubComponentHead *parent;
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        parent = &((UA_WriterGroup*)head)->linkedConnection->head;
+        break;
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        parent = &((UA_ReaderGroup*)head)->linkedConnection->head;
+        break;
+    case UA_PUBSUBCOMPONENT_DATASETWRITER:
+        parent = &((UA_DataSetWriter*)head)->linkedWriterGroup->head;
+        break;
+    case UA_PUBSUBCOMPONENT_DATASETREADER:
+        parent = &((UA_DataSetReader*)head)->linkedReaderGroup->head;
+        break;
+    default:
+        return UA_STATUSCODE_BADNOTSUPPORTED; /* Connections have no parent */
     }
-
-    return UA_STATUSCODE_BADNOTFOUND;
+    return UA_NodeId_copy(&parent->identifier, outParent);
 }
 
 UA_StatusCode
@@ -663,127 +640,61 @@ UA_Server_getPubSubComponentParent(UA_Server *server, UA_NodeId componentId,
 static UA_StatusCode
 getPubSubComponentChildren(UA_PubSubManager *psm, UA_NodeId componentId,
                            size_t *outChildrenSize, UA_NodeId **outChildren) {
-    UA_WriterGroup *wg;
-    UA_ReaderGroup *rg;
-    UA_DataSetWriter *dsw;
-    UA_DataSetReader *dsr;
-    UA_PubSubConnection *c;
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &componentId);
+    if(!head)
+        return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(UA_NodeId_equal(&componentId, &c->head.identifier)) {
-            /* Count the children */
-            size_t children = 0;
-            LIST_FOREACH(wg, &c->writerGroups, listEntry)
-                children++;
-            LIST_FOREACH(rg, &c->readerGroups, listEntry)
-                children++;
-
-            /* Empty array? */
-            if(children == 0) {
-                *outChildren = NULL;
-                *outChildrenSize = 0;
-                return UA_STATUSCODE_GOOD;
-            }
-
-            /* Allocate the array */
-            *outChildren = (UA_NodeId*)UA_calloc(children, sizeof(UA_NodeId));
-            if(!*outChildren)
-                return UA_STATUSCODE_BADOUTOFMEMORY;
-            *outChildrenSize = children;
-
-            /* Copy the NodeIds */
-            size_t pos = 0;
-            LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-                res |= UA_NodeId_copy(&wg->head.identifier, (*outChildren) + pos);
-                pos++;
-            }
-            LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-                res |= UA_NodeId_copy(&rg->head.identifier, (*outChildren) + pos);
-                pos++;
-            }
-            goto out;
-        }
-
-        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            if(UA_NodeId_equal(&componentId, &wg->head.identifier)) {
-                /* Count the children */
-                size_t children = 0;
-                LIST_FOREACH(dsw, &wg->writers, listEntry)
-                    children++;
-
-                /* Empty array? */
-                if(children == 0) {
-                    *outChildren = NULL;
-                    *outChildrenSize = 0;
-                    return UA_STATUSCODE_GOOD;
-                }
-
-                /* Allocate the array */
-                *outChildren = (UA_NodeId*)UA_calloc(children, sizeof(UA_NodeId));
-                if(!*outChildren)
-                    return UA_STATUSCODE_BADOUTOFMEMORY;
-                *outChildrenSize = children;
-
-                /* Copy the NodeIds */
-                size_t pos = 0;
-                LIST_FOREACH(dsw, &wg->writers, listEntry) {
-                    res |= UA_NodeId_copy(&dsw->head.identifier, (*outChildren) + pos);
-                    pos++;
-                }
-                goto out;
-            }
-
-            /* DataSetWriter have no children (with a state machine) */
-            LIST_FOREACH(dsw, &wg->writers, listEntry) {
-                if(UA_NodeId_equal(&componentId, &dsw->head.identifier))
-                    return UA_STATUSCODE_BADNOTSUPPORTED;
-            }
-        }
-
-        LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-            if(UA_NodeId_equal(&componentId, &rg->head.identifier)) {
-                /* Count the children */
-                size_t children = 0;
-                LIST_FOREACH(dsr, &rg->readers, listEntry)
-                    children++;
-
-                /* Empty array? */
-                if(children == 0) {
-                    *outChildren = NULL;
-                    *outChildrenSize = 0;
-                    return UA_STATUSCODE_GOOD;
-                }
-
-                /* Allocate the array */
-                *outChildren = (UA_NodeId*)UA_calloc(children, sizeof(UA_NodeId));
-                if(!*outChildren)
-                    return UA_STATUSCODE_BADOUTOFMEMORY;
-                *outChildrenSize = children;
-
-                /* Copy the NodeIds */
-                size_t pos = 0;
-                LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                    res |= UA_NodeId_copy(&dsr->head.identifier, (*outChildren) + pos);
-                    pos++;
-                }
-                goto out;
-            }
-
-            /* DataSetReader have no children (with a state machine) */
-            LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                if(UA_NodeId_equal(&componentId, &dsr->head.identifier))
-                    return UA_STATUSCODE_BADNOTSUPPORTED;
-            }
-        }
+    size_t count;
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_CONNECTION: {
+        UA_PubSubConnection *c = (UA_PubSubConnection*)head;
+        count = c->writerGroupsSize + c->readerGroupsSize;
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        count = ((UA_WriterGroup*)head)->writersCount;
+        break;
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        count = ((UA_ReaderGroup*)head)->readersCount;
+        break;
+    default:
+        return UA_STATUSCODE_BADNOTSUPPORTED;
     }
 
-    return UA_STATUSCODE_BADNOTFOUND;
+    UA_NodeId *ids = NULL;
+    if(count) {
+        ids = (UA_NodeId*)UA_Array_new(count, &UA_TYPES[UA_TYPES_NODEID]);
+        if(!ids)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
 
- out:
-    if(res != UA_STATUSCODE_GOOD)
-        UA_Array_delete(*outChildren, *outChildrenSize, &UA_TYPES[UA_TYPES_NODEID]);
-    return res;
+    size_t pos = 0;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(head->componentType == UA_PUBSUBCOMPONENT_CONNECTION) {
+        UA_PubSubConnection *c = (UA_PubSubConnection*)head;
+        UA_WriterGroup *wg;
+        LIST_FOREACH(wg, &c->writerGroups, listEntry)
+            res |= UA_NodeId_copy(&wg->head.identifier, &ids[pos++]);
+        UA_ReaderGroup *rg;
+        LIST_FOREACH(rg, &c->readerGroups, listEntry)
+            res |= UA_NodeId_copy(&rg->head.identifier, &ids[pos++]);
+    } else if(head->componentType == UA_PUBSUBCOMPONENT_WRITERGROUP) {
+        UA_DataSetWriter *dsw;
+        LIST_FOREACH(dsw, &((UA_WriterGroup*)head)->writers, listEntry)
+            res |= UA_NodeId_copy(&dsw->head.identifier, &ids[pos++]);
+    } else {
+        UA_DataSetReader *dsr;
+        LIST_FOREACH(dsr, &((UA_ReaderGroup*)head)->readers, listEntry)
+            res |= UA_NodeId_copy(&dsr->head.identifier, &ids[pos++]);
+    }
+    UA_assert(pos == count);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_Array_delete(ids, count, &UA_TYPES[UA_TYPES_NODEID]);
+        return res;
+    }
+    *outChildrenSize = count;
+    *outChildren = ids;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
