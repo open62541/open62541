@@ -1654,7 +1654,7 @@ UA_Server_pushNodeOwner(UA_Server *server, const void *owner);
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_popNodeOwner(UA_Server *server);
 
-const void * UA_EXPORT UA_THREADSAFE
+UA_EXPORT UA_THREADSAFE const void *
 UA_Server_getCurrentNodeOwner(UA_Server *server);
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE

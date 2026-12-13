@@ -141,8 +141,7 @@ UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwne
     lockServer(server);
     UA_Byte index;
     UA_StatusCode res = getNodeOwnerIndex(server, &nodeId, &index);
-    if(res == UA_STATUSCODE_GOOD)
-        *outOwner = nodeOwnerPointer(server, index);
+    *outOwner = (res == UA_STATUSCODE_GOOD) ? nodeOwnerPointer(server, index) : NULL;
     unlockServer(server);
     return res;
 }
