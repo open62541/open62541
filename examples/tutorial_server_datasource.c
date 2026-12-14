@@ -90,7 +90,12 @@ addValueCallbackToCurrentTimeVariable(UA_Server *server) {
     UA_ValueCallback callback ;
     callback.onRead = beforeReadTime;
     callback.onWrite = afterWriteTime;
-    UA_Server_setVariableNode_valueCallback(server, currentNodeId, callback);
+    UA_StatusCode res =
+        UA_Server_setVariableNode_valueCallback(server, currentNodeId, callback);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                       "Could not set the value callback: %s",
+                       UA_StatusCode_name(res));
 }
 
 /**
