@@ -264,6 +264,9 @@ UA_Client_Subscriptions_modify_async(UA_Client *client,
                               ua_Subscriptions_modify_handler, &UA_TYPES[UA_TYPES_MODIFYSUBSCRIPTIONRESPONSE],
                               cc, requestId);
 
+    if(res != UA_STATUSCODE_GOOD)
+        UA_free(cc);
+
     unlockClient(client);
     return res;
 }
