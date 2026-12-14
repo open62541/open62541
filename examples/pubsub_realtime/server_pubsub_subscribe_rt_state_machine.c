@@ -63,7 +63,12 @@ listenUDP(void *_) {
     /* Extract the hostname */
     UA_UInt16 port = 0;
     UA_String hostname = UA_STRING_NULL;
-    UA_parseEndpointUrl(&networkAddressUrl.url, &hostname, &port, NULL);
+    UA_StatusCode retval =
+        UA_parseEndpointUrl(&networkAddressUrl.url, &hostname, &port, NULL);
+    if(retval != UA_STATUSCODE_GOOD || hostname.length >= 256) {
+        printf("XXX Cannot parse the endpoint URL\n");
+        return NULL;
+    }
 
     /* Get all the interface and IPv4/6 combinations for the configured hostname */
     struct addrinfo hints, *info;
@@ -89,6 +94,7 @@ listenUDP(void *_) {
     listenSocket = socket(info->ai_family, info->ai_socktype, info->ai_protocol);
     if(listenSocket <= 0) {
         printf("XXX Cannot create the socket\n");
+        freeaddrinfo(info);
         return NULL;
     }
 
@@ -100,6 +106,7 @@ listenUDP(void *_) {
                          (const char*)&optval, sizeof(optval));
     if(result < 0) {
         printf("XXX Cannot set the socket options\n");
+        freeaddrinfo(info);
         return NULL;
     }
 
@@ -107,6 +114,7 @@ listenUDP(void *_) {
     result = bind(listenSocket, info->ai_addr, info->ai_addrlen);
     if(result < 0) {
         printf("XXX Cannot bind the socket\n");
+        freeaddrinfo(info);
         return NULL;
     }
 
@@ -127,6 +135,7 @@ listenUDP(void *_) {
     }
     if(result < 0) {
         printf("XXX Cannot join the multicast group\n");
+        freeaddrinfo(info);
         return NULL;
     }
 
