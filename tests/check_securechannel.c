@@ -653,6 +653,55 @@ START_TEST(SecureChannel_validateMessageToken) {
                       UA_STATUSCODE_BADSECURECHANNELTOKENUNKNOWN);
 } END_TEST
 
+/* A final MSG chunk whose body is a single byte. The sequence header (8 bytes)
+ * plus one byte of message is the smallest payload a chunk can carry, so it
+ * must be accepted. Without that byte the chunk must still be rejected.
+ * _i == 0: one byte of message, _i == 1: no message. Issue #8843. */
+START_TEST(SecureChannel_finalChunkOneByteBody) {
+    testChannel.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    testChannel.securityPolicy->policyType = UA_SECURITYPOLICYTYPE_RSA;
+    testChannel.securityToken.channelId = 1;
+    testChannel.securityToken.tokenId = 42;
+    testChannel.securityToken.createdAt = UA_DateTime_nowMonotonic();
+    testChannel.securityToken.revisedLifetime = 60000;
+    testChannel.renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+
+    /* MSGF header (12) + TokenId (4) + sequence header (8) + body
+     * + padding size byte (0) + signature */
+    const size_t body = (_i == 0) ? 1 : 0;
+    const size_t len = 12 + 4 + 8 + body + 1 + keySizes.sym_sig_size;
+    UA_Byte raw[64];
+    ck_assert_uint_le(len, sizeof(raw));
+    memset(raw, 0, sizeof(raw));
+    memcpy(raw, "MSGF", 4);
+    raw[4] = (UA_Byte)len;
+    raw[8] = 1;   /* SecureChannelId */
+    raw[12] = 42; /* TokenId */
+    raw[16] = 1;  /* SequenceNumber */
+    raw[20] = 1;  /* RequestId */
+    if(body)
+        raw[24] = 0x55;
+
+    UA_ByteString wire = {len, raw};
+    ck_assert_uint_eq(UA_SecureChannel_loadBuffer(&testChannel, wire), UA_STATUSCODE_GOOD);
+    UA_MessageType mt;
+    UA_UInt32 rid;
+    UA_ByteString payload = UA_BYTESTRING_NULL;
+    UA_Boolean copied = false;
+    UA_StatusCode result =
+        UA_SecureChannel_getCompleteMessage(&testChannel, &mt, &rid, &payload,
+                                            &copied, UA_DateTime_nowMonotonic());
+    if(_i == 0) {
+        ck_assert_uint_eq(result, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(payload.length, 1);
+        ck_assert_uint_eq(payload.data[0], 0x55);
+    } else {
+        ck_assert_uint_eq(result, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    }
+    if(copied)
+        UA_ByteString_clear(&payload);
+} END_TEST
+
 /* Model both ends after the renewal response, before the first message with
  * the new token. The client has already changed its sending keys; the server
  * keeps using its old token until it receives the new one or the old expires. */
@@ -1139,6 +1188,7 @@ testSuite_SecureChannel(void) {
     tcase_add_checked_fixture(tc_processBuffer, setup_key_sizes, teardown_key_sizes);
     tcase_add_checked_fixture(tc_processBuffer, setup_secureChannel, teardown_secureChannel);
     tcase_add_loop_test(tc_processBuffer, SecureChannel_validateMessageToken, 0, 4);
+    tcase_add_loop_test(tc_processBuffer, SecureChannel_finalChunkOneByteBody, 0, 2);
     tcase_add_test(tc_processBuffer, SecureChannel_assemblePartialChunks);
     tcase_add_test(tc_processBuffer, SecureChannel_countFinalChunkAgainstLimit);
     tcase_add_loop_test(tc_processBuffer, SecureChannel_renewalTokenTransition, 0, 2);
