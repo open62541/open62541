@@ -289,7 +289,8 @@ UA_EXPORT extern const UA_ViewAttributes UA_ViewAttributes_default;
  *        NULL. Then not path is returned. Starting or trailing '/' are NOT
  *        included in the path. The string points into the original endpointUrl,
  *        so no memory is allocated.
- * @return Returns UA_STATUSCODE_BADTCPENDPOINTURLINVALID if parsing failed. */
+ * @return Returns UA_STATUSCODE_BADTCPENDPOINTURLINVALID if parsing failed. An
+ *         url containing control characters is rejected. */
 UA_StatusCode UA_EXPORT
 UA_parseEndpointUrl(const UA_String *endpointUrl, UA_String *outHostname,
                     UA_UInt16 *outPort, UA_String *outPath);

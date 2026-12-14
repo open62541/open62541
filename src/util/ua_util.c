@@ -169,6 +169,17 @@ UA_parseEndpointUrl(const UA_String *endpointUrl, UA_String *outHostname,
     if(!endpointUrl || !endpointUrl->data)
         return UA_STATUSCODE_BADTCPENDPOINTURLINVALID;
 
+    /* A URI never contains control characters (RFC 3986). The hostname and
+     * the path are passed on to the transports unmodified. The HTTP and
+     * WebSocket ConnectionManagers write them into the request line and the
+     * Host header, where a CR or LF starts a second request. Reject them
+     * here, as this is the validation the callers rely on for an EndpointUrl
+     * that was received over the network. */
+    for(size_t i = 0; i < endpointUrl->length; i++) {
+        if(endpointUrl->data[i] < 0x20 || endpointUrl->data[i] == 0x7f)
+            return UA_STATUSCODE_BADTCPENDPOINTURLINVALID;
+    }
+
     /* Which type of schema is this? */
     unsigned schemaType = 0;
     size_t schemaLen = 0;
