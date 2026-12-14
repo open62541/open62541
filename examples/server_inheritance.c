@@ -242,7 +242,12 @@ createCustomInheritance(UA_Server *server) {
      * remaining children and does some further initialization. It will not add
      * the IsNode child, since a child with the same browse name already
      * exists */
-    UA_Server_addNode_finish(server, UA_NODEID_NUMERIC(1, 30100));
+    UA_StatusCode res =
+        UA_Server_addNode_finish(server, UA_NODEID_NUMERIC(1, 30100));
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                       "Could not finish adding the LampRed node: %s",
+                       UA_StatusCode_name(res));
 }
 
 int main(void) {
