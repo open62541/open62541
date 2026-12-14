@@ -1921,9 +1921,13 @@ createSessionCallback(UA_Client *client, void *userdata,
 
     if(UA_SecureChannel_hasApplicationSecurity(&client->channel)) {
         /* Verify the session response was created with the same certificate as
-         * the SecureChannel */
-        if(!UA_ByteString_equal(&csr->serverCertificate,
-                                &client->channel.remoteCertificate)) {
+         * the SecureChannel. The server may send its certificate chain (Part 6,
+         * 6.2.6). Compare only the leaf, which is the first certificate. The
+         * SecureChannel holds the leaf already. */
+        UA_ByteString serverLeaf = getLeafCertificate(csr->serverCertificate);
+        UA_ByteString channelLeaf =
+            getLeafCertificate(client->channel.remoteCertificate);
+        if(!UA_ByteString_equal(&serverLeaf, &channelLeaf)) {
             UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                          "The server certificate changed between the selected "
                          "EndpointDescription and CreateSession");

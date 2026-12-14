@@ -102,6 +102,46 @@ static void setup(void) {
     startServer();
 }
 
+/* The server sends its certificate chain: the leaf followed by an issuer
+ * certificate (Part 6, 6.2.6). The client only reads the leaf, so any DER
+ * certificate can stand in for the issuer. */
+static void setup_chain(void) {
+    UA_atomic_store(&running, true);
+
+    UA_ByteString certificate;
+    certificate.length = CERT_P256_DER_LENGTH;
+    certificate.data = CERT_P256_DER_DATA;
+
+    UA_ByteString privateKey;
+    privateKey.length = KEY_P256_DER_LENGTH;
+    privateKey.data = KEY_P256_DER_DATA;
+
+    server = UA_Server_newForUnitTestWithSecurityPolicies(4840, &certificate, &privateKey,
+                                                          NULL, 0, NULL, 0, NULL, 0);
+    ck_assert(server != NULL);
+
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_String aesGcmUri = UA_STRING(AESGCM_URI);
+    UA_SecurityPolicy *sp = NULL;
+    for(size_t i = 0; i < config->securityPoliciesSize; i++) {
+        if(UA_String_equal(&config->securityPolicies[i].policyUri, &aesGcmUri))
+            sp = &config->securityPolicies[i];
+    }
+    ck_assert(sp != NULL);
+    ck_assert_uint_eq(sp->localCertificate.length, CERT_P256_DER_LENGTH);
+
+    UA_ByteString chain;
+    UA_StatusCode res =
+        UA_ByteString_allocBuffer(&chain, CERT_P256_DER_LENGTH + CERT_DER_LENGTH);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    memcpy(chain.data, CERT_P256_DER_DATA, CERT_P256_DER_LENGTH);
+    memcpy(chain.data + CERT_P256_DER_LENGTH, CERT_DER_DATA, CERT_DER_LENGTH);
+    UA_ByteString_clear(&sp->localCertificate);
+    sp->localCertificate = chain;
+
+    startServer();
+}
+
 #if defined(__linux__) || defined(UA_ARCHITECTURE_WIN32)
 /* The same policy behind the Filestore wrapper, which must forward the AEAD
  * slots (IV length, per-message nonce and AAD) to the wrapped policy */
@@ -558,6 +598,14 @@ static Suite* testSuite_encryption(void) {
     tcase_add_test(tc, aesgcm_renew_token_overlap);
 #endif
     suite_add_tcase(s, tc);
+
+#ifdef UA_ENABLE_ENCRYPTION
+    TCase *tcChain = tcase_create("Encryption ECC_nistP256_AesGcm server chain");
+    tcase_add_checked_fixture(tcChain, setup_chain, teardown);
+    tcase_add_test(tcChain, aesgcm_connect_sign);
+    tcase_add_test(tcChain, aesgcm_connect_signandencrypt);
+    suite_add_tcase(s, tcChain);
+#endif
 
 #if defined(UA_ENABLE_ENCRYPTION) && (defined(__linux__) || defined(UA_ARCHITECTURE_WIN32))
     TCase *tcFs = tcase_create("Encryption ECC_nistP256_AesGcm Filestore");
