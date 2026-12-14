@@ -2412,10 +2412,8 @@ DECODE_JSON(ExtensionObject) {
         return decodeType(&decodeCtx, dst->content.decoded.data, type);
     }
 
-    /* Only JSON structures without an explicit encoding can be in-situ. */
-    if(encoding != 0)
-        return UA_STATUSCODE_BADDECODINGERROR;
-
+    /* Only JSON structures without an explicit encoding can be in-situ. Other
+     * encodings were handled above. */
     decodeCtx.index = beginIndex;
     if(type->typeKind == UA_DATATYPEKIND_STRUCTURE ||
        type->typeKind == UA_DATATYPEKIND_OPTSTRUCT)
@@ -2425,7 +2423,7 @@ DECODE_JSON(ExtensionObject) {
         return decodeJsonUnionExtensionObject(
             &decodeCtx, dst->content.decoded.data, type);
     return decodeType(&decodeCtx, dst->content.decoded.data, type);
-}
+} 
 
 static status
 Variant_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void *p,
