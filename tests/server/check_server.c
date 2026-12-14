@@ -122,6 +122,20 @@ START_TEST(addDriverPropagatesStartFailure) {
     ck_assert_ptr_eq(UA_Server_getDrivers(server), previous);
 } END_TEST
 
+START_TEST(driverWithoutOwnerSlot) {
+    /* Simulate a driver list entry missing from the owner table. */
+    UA_Driver driver;
+    memset(&driver, 0, sizeof(driver));
+    driver.next = server->drivers;
+    server->drivers = &driver;
+    ck_assert_uint_eq(UA_Server_removeDriver(server, &driver), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(server->drivers, &driver);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(server->drivers, &driver);
+    ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPED);
+    server->drivers = driver.next;
+} END_TEST
+
 START_TEST(checkGetNamespaceByName) {
     UA_UInt16 notFoundIndex = 62541;
     UA_StatusCode notFound = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/invalid"), &notFoundIndex);
@@ -1496,6 +1510,7 @@ int main(void) {
     tcase_add_test(tc_call, checkGetConfig);
     tcase_add_test(tc_call, checkTcpDisabled);
     tcase_add_test(tc_call, addDriverPropagatesStartFailure);
+    tcase_add_test(tc_call, driverWithoutOwnerSlot);
     tcase_add_test(tc_call, checkGetNamespaceByName);
     tcase_add_test(tc_call, checkGetNamespaceById);
     tcase_add_test(tc_call, checkServer_run);

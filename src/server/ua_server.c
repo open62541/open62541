@@ -286,17 +286,32 @@ registerOwner(UA_Server *server, UA_Driver *drv) {
     return UA_STATUSCODE_GOOD;
 }
 
-/* A start callback may have registered other drivers or detached itself. */
 static UA_StatusCode
-detachDriver(UA_Server *server, UA_Driver *drv) {
+detachDriver(UA_Server *server, UA_Driver *drv, UA_Boolean freeDriver) {
+    /* A start callback may have registered other drivers or detached itself. */
     UA_Driver **link = &server->drivers;
     while(*link && *link != drv)
         link = &(*link)->next;
     if(!*link)
         return UA_STATUSCODE_BADNOTFOUND;
+
+    UA_Byte index;
+    UA_StatusCode res = getDriverOwnerIndex(server, drv, &index);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
     *link = drv->next;
-    UA_Byte index = (UA_Byte)findOwnerSlot(server, drv);
     server->nodeOwners[index].registered = false;
+    if(freeDriver) {
+        /* Keep the owner slot until the driver has cleaned up its nodes. */
+        UA_SESSION_CALLBACK(server, res = drv->free(drv));
+        if(res != UA_STATUSCODE_GOOD) {
+            server->nodeOwners[index].registered = true;
+            drv->next = server->drivers;
+            server->drivers = drv;
+            return res;
+        }
+    }
     releaseNodeOwner(server, index);
     return UA_STATUSCODE_GOOD;
 }
@@ -358,8 +373,9 @@ addDriver(UA_Server *server, UA_Driver *drv) {
                          "Cannot add the driver \"%S\". Its start callback returned %s (0x%08x)",
                          drv->name, UA_StatusCode_name(res), (unsigned)res);
             /* Keep the server backpointer for cleanup after partial startup. */
-            detachDriver(server, drv);
-            drv->next = NULL;
+            UA_StatusCode detached = detachDriver(server, drv, false);
+            if(detached == UA_STATUSCODE_GOOD || detached == UA_STATUSCODE_BADNOTFOUND)
+                drv->next = NULL;
             return res;
         }
     }
@@ -398,7 +414,7 @@ UA_Server_removeDriver(UA_Server *server, UA_Driver *drv) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    UA_StatusCode res = detachDriver(server, drv);
+    UA_StatusCode res = detachDriver(server, drv, false);
     unlockServer(server);
     return res;
 }
@@ -520,22 +536,13 @@ UA_Server_delete(UA_Server *server) {
 
     /* Drivers can still access the address space and admin session during free. */
     while(server->drivers) {
-        UA_Driver *top = server->drivers;
-        server->drivers = top->next;
-        UA_assert(top->state == UA_LIFECYCLESTATE_STOPPED);
-        UA_Byte index = (UA_Byte)findOwnerSlot(server, top);
-        server->nodeOwners[index].registered = false;
-        UA_StatusCode res;
-        UA_SESSION_CALLBACK(server, res = top->free(top));
+        UA_assert(server->drivers->state == UA_LIFECYCLESTATE_STOPPED);
+        UA_StatusCode res = detachDriver(server, server->drivers, true);
         if(res != UA_STATUSCODE_GOOD) {
-            server->nodeOwners[index].registered = true;
-            top->next = server->drivers;
-            server->drivers = top;
             server->state = UA_LIFECYCLESTATE_STOPPED;
             unlockServer(server);
             return res;
         }
-        releaseNodeOwner(server, index);
     }
 
     UA_Array_delete(server->namespaces, server->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
