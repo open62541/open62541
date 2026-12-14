@@ -454,10 +454,17 @@ START_TEST(dispatch_guards_and_pool_bound) {
     for(size_t i = 0; i < 32; i++)
         ck_assert_uint_eq(UA_Server_call_async(server, &request, guardedResult, NULL, 0),
                           UA_STATUSCODE_GOOD);
-    /* Check inline result callbacks, not just event-loop delivery. */
+    /* Reject the read without invoking its callback in the null session. */
     UA_ReadValueId read;
     UA_ReadValueId_init(&read);
     read.nodeId = UA_NODEID_NUMERIC(1, 999999);
+    ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_read_async(server, &read, UA_TIMESTAMPSTORETURN_NEITHER,
+                                           unexpectedRead, NULL, 0),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+
+    /* Check inline result callbacks, not just event-loop delivery. */
     ck_assert_uint_eq(UA_Server_read_async(server, &read, UA_TIMESTAMPSTORETURN_NEITHER,
                                            guardedReadResult, NULL, 0), UA_STATUSCODE_GOOD);
     UA_fakeSleep(2000);

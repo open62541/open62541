@@ -794,6 +794,7 @@ prepareDirectOperation(UA_Server *server, UA_AsyncOperationType type,
     UA_Session *session = getServiceSession(server, &res);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    UA_assert(session);
     res = asyncAdmissionStatus(server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
