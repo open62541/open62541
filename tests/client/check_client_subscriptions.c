@@ -515,6 +515,101 @@ START_TEST(Client_subscription_async) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+/* Count the live allocations and let a single malloc fail */
+static long liveAllocations;
+static UA_Boolean failNextMalloc;
+
+static void *
+countMalloc(size_t size) {
+    if(failNextMalloc) {
+        failNextMalloc = false;
+        return NULL;
+    }
+    void *p = malloc(size);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countCalloc(size_t nelem, size_t elsize) {
+    void *p = calloc(nelem, elsize);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countRealloc(void *ptr, size_t size) {
+    void *p = realloc(ptr, size);
+    if(p && !ptr)
+        liveAllocations++;
+    return p;
+}
+
+static void
+countFree(void *ptr) {
+    if(ptr)
+        liveAllocations--;
+    free(ptr);
+}
+
+/* If the async modify request cannot be sent, the internal callback context
+ * must be freed. The response handler that normally frees it is not
+ * registered. */
+START_TEST(Client_subscription_modify_async_sendFails) {
+    UA_Client *client = newConnectedClient();
+
+    UA_CreateSubscriptionResponse response =
+        UA_Client_Subscriptions_create(client, UA_CreateSubscriptionRequest_default(),
+                                       NULL, NULL, NULL);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+
+    /* Stop the server thread so that the allocation counter is not disturbed */
+    running = false;
+    THREAD_JOIN(server_thread);
+
+    UA_ModifySubscriptionRequest request;
+    UA_ModifySubscriptionRequest_init(&request);
+    request.subscriptionId = response.subscriptionId;
+    request.requestedPublishingInterval = response.revisedPublishingInterval;
+    request.requestedLifetimeCount = response.revisedLifetimeCount;
+    request.requestedMaxKeepAliveCount = response.revisedMaxKeepAliveCount;
+
+    /* The only malloc in the call is the entry for the async service call */
+    UA_ModifySubscriptionResponse modifyResponse;
+    UA_UInt32 requestId = 0;
+    liveAllocations = 0;
+    failNextMalloc = true;
+    UA_mallocSingleton = countMalloc;
+    UA_callocSingleton = countCalloc;
+    UA_reallocSingleton = countRealloc;
+    UA_freeSingleton = countFree;
+    UA_StatusCode retval =
+        UA_Client_Subscriptions_modify_async(client, request, modifySubscriptionCallback,
+                                             &modifyResponse, &requestId);
+    UA_mallocSingleton = malloc;
+    UA_callocSingleton = calloc;
+    UA_reallocSingleton = realloc;
+    UA_freeSingleton = free;
+
+    ck_assert(!failNextMalloc); /* The failure was triggered */
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_int_eq(liveAllocations, 0);
+
+    UA_CreateSubscriptionResponse_clear(&response);
+
+    /* run the server in an independent thread again */
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+#endif
+
 START_TEST(Client_subscription_createDataChanges) {
     UA_Client *client = UA_Client_new();
     UA_ClientConfig_setDefault(UA_Client_getConfig(client));
@@ -2280,6 +2375,9 @@ static Suite* testSuite_Client(void) {
     tcase_add_checked_fixture(tc_client, setup, teardown);
     tcase_add_test(tc_client, Client_subscription);
     tcase_add_test(tc_client, Client_subscription_async);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_client, Client_subscription_modify_async_sendFails);
+#endif
     tcase_add_test(tc_client, Client_subscription_statusChange);
     tcase_add_test(tc_client, Client_subscription_timeout);
     tcase_add_test(tc_client, Client_subscription_detach);
