@@ -2426,6 +2426,15 @@ dataSetReaderTypeDestructor(UA_Server *server,
         UA_free(ctx);
 }
 
+/* Free the context of a node. Nothing is freed if the context cannot be
+ * retrieved. */
+static void
+freeNodeContext(UA_Server *server, const UA_NodeId node) {
+    void *context = NULL;
+    if(getNodeContext(server, node, &context) == UA_STATUSCODE_GOOD)
+        UA_free(context);
+}
+
 static void
 publishedDataItemsTypeDestructor(UA_Server *server,
                                  const UA_NodeId *sessionId, void *sessionContext,
@@ -2434,28 +2443,21 @@ publishedDataItemsTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex, 1);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_USERLAND,
                 "PublishedDataItems destructor called!");
-    void *childContext;
     UA_NodeId node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishedData"),
                                          UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    if(!UA_NodeId_isNull(&node))
+        freeNodeContext(server, node);
 
     node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "ConfigurationVersion"),
                                UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
                                *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    if(!UA_NodeId_isNull(&node))
+        freeNodeContext(server, node);
 
     node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
                                UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    if(!UA_NodeId_isNull(&node))
+        freeNodeContext(server, node);
 }
 
 static void
@@ -2466,21 +2468,16 @@ standaloneSubscribedDataSetTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex, 1);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_USERLAND,
                 "Standalone SubscribedDataSet destructor called!");
-    void *childContext;
     UA_NodeId node =
         findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
                             UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    if(!UA_NodeId_isNull(&node))
+        freeNodeContext(server, node);
     node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "IsConnected"),
                                UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
                                *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    if(!UA_NodeId_isNull(&node))
+        freeNodeContext(server, node);
 }
 
 /*************************************/
