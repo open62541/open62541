@@ -132,12 +132,19 @@ UA_SecurityPolicy_None(UA_SecurityPolicy *policy, const UA_ByteString localCerti
     policy->logger = logger;
 
 #ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
-    UA_mbedTLS_LoadLocalCertificate(&localCertificate, &policy->localCertificate);
+    UA_StatusCode retval =
+        UA_mbedTLS_LoadLocalCertificate(&localCertificate, &policy->localCertificate);
 #elif defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL)
-    UA_OpenSSL_LoadLocalCertificate(&localCertificate, &policy->localCertificate);
+    UA_StatusCode retval =
+        UA_OpenSSL_LoadLocalCertificate(&localCertificate, &policy->localCertificate);
 #else
-    UA_ByteString_copy(&localCertificate, &policy->localCertificate);
+    UA_StatusCode retval =
+        UA_ByteString_copy(&localCertificate, &policy->localCertificate);
 #endif
+    /* #None does not use the certificate cryptographically. A certificate that
+     * the crypto backend cannot parse is tolerated (and left empty). */
+    if(retval != UA_STATUSCODE_GOOD && retval != UA_STATUSCODE_BADINVALIDARGUMENT)
+        return retval;
 
     policy->symmetricModule.generateKey = generateKey_none;
     policy->symmetricModule.generateNonce = generateNonce_none;
