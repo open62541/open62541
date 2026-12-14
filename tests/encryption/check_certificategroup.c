@@ -17,6 +17,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __linux__
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "test_helpers.h"
 #include "certificates.h"
@@ -428,6 +432,46 @@ START_TEST(remove_from_trustlist) {
 }
 END_TEST
 
+#ifdef __linux__
+/* An old certificate file that cannot be removed would stay in the trust list.
+ * The failure must be reported. */
+START_TEST(remove_from_trustlist_file_not_removable) {
+    /* Permissions are not enforced for root */
+    if(geteuid() == 0)
+        return;
+
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+
+    UA_ByteString trustedCertificate;
+    trustedCertificate.length = CERT_DER_LENGTH;
+    trustedCertificate.data = CERT_DER_DATA;
+
+    UA_TrustListDataType trustList;
+    memset(&trustList, 0, sizeof(UA_TrustListDataType));
+    trustList.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    trustList.trustedCertificates = &trustedCertificate;
+    trustList.trustedCertificatesSize = 1;
+
+    UA_StatusCode retval =
+        config->secureChannelPKI.setTrustList(&config->secureChannelPKI, &trustList);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Files cannot be removed from a folder without write permission */
+    char certFolder[TEST_PATH_MAX];
+    char cwd[TEST_PATH_MAX - 32];
+    ck_assert(getcwd(cwd, sizeof(cwd)) != NULL);
+    mp_snprintf(certFolder, TEST_PATH_MAX, "%s/pki/ApplCerts/trusted/certs", cwd);
+    ck_assert_int_eq(chmod(certFolder, 0555), 0);
+
+    retval = config->secureChannelPKI.removeFromTrustList(&config->secureChannelPKI,
+                                                          &trustList);
+
+    ck_assert_int_eq(chmod(certFolder, 0755), 0);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+}
+END_TEST
+#endif /* __linux__ */
+
 START_TEST(get_rejectedlist) {
     /* Init client and connect to server */
     UA_Client *client = NULL;
@@ -564,6 +608,9 @@ static Suite* testSuite_encryption(void) {
     tcase_add_test(tc_encryption_filestore, remove_from_trustlist);
     tcase_add_test(tc_encryption_filestore, get_rejectedlist);
     tcase_add_test(tc_encryption_filestore, verify_expired_certificate_status_depends_on_trust);
+#ifdef __linux__
+    tcase_add_test(tc_encryption_filestore, remove_from_trustlist_file_not_removable);
+#endif
     suite_add_tcase(s,tc_encryption_filestore);
 #endif /* UA_ENABLE_ENCRYPTION */
 #endif /* defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) */
