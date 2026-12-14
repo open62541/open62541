@@ -661,12 +661,14 @@ getPubSubComponentChildren(UA_PubSubManager *psm, UA_NodeId componentId,
         return UA_STATUSCODE_BADNOTSUPPORTED;
     }
 
-    UA_NodeId *ids = NULL;
-    if(count) {
-        ids = (UA_NodeId*)UA_Array_new(count, &UA_TYPES[UA_TYPES_NODEID]);
-        if(!ids)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
+    if(count == 0) {
+        *outChildrenSize = 0;
+        *outChildren = NULL;
+        return UA_STATUSCODE_GOOD;
     }
+    UA_NodeId *ids = (UA_NodeId*)UA_Array_new(count, &UA_TYPES[UA_TYPES_NODEID]);
+    if(!ids)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
 
     size_t pos = 0;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
