@@ -262,6 +262,70 @@ START_TEST(encryption_connect_pem) {
 }
 END_TEST
 
+/* Open the channel with a leaf certificate, then make the server include a
+ * chain in CreateSession. The same leaf must still identify the server. */
+START_TEST(encryption_connect_session_chain) {
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
+    UA_Client *client = UA_Client_new();
+    ck_assert(client != NULL);
+    UA_ClientConfig *cc = UA_Client_getConfig(client);
+    UA_ClientConfig_setDefaultEncryption(cc, certificate, privateKey,
+                                         NULL, 0, NULL, 0);
+    UA_CertificateVerification_AcceptAll(&cc->certificateVerification);
+    cc->securityPolicyUri = UA_STRING_ALLOC(
+        "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+    cc->securityMode = (_i == 0) ? UA_MESSAGESECURITYMODE_SIGN :
+        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    /* Discover while the server presents its leaf certificate. */
+    UA_Client *discovery = UA_Client_new();
+    ck_assert(discovery != NULL);
+    UA_ClientConfig_setDefault(UA_Client_getConfig(discovery));
+    UA_EndpointDescription *endpoints = NULL;
+    size_t endpointsSize = 0;
+    ck_assert_uint_eq(UA_Client_getEndpoints(discovery, "opc.tcp://localhost:4840",
+                      &endpointsSize, &endpoints), UA_STATUSCODE_GOOD);
+    UA_Client_delete(discovery);
+    UA_String uri = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+    for(size_t i = 0; i < endpointsSize; i++) {
+        if(endpoints[i].securityMode == cc->securityMode &&
+           UA_String_equal(&endpoints[i].securityPolicyUri, &uri)) {
+            ck_assert_uint_eq(UA_EndpointDescription_copy(&endpoints[i], &client->endpoint),
+                              UA_STATUSCODE_GOOD);
+            break;
+        }
+    }
+    UA_Array_delete(endpoints, endpointsSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    ck_assert(client->endpoint.serverCertificate.length == CERT_DER_LENGTH);
+    ck_assert_uint_eq(UA_String_copy(&client->endpoint.endpointUrl,
+                      &client->discoveryUrl), UA_STATUSCODE_GOOD);
+
+    /* Now the server sends a chain with the same leaf. */
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    UA_SecurityPolicy *sp = NULL;
+    for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
+        if(UA_String_equal(&sc->securityPolicies[i].policyUri, &uri))
+            sp = &sc->securityPolicies[i];
+    }
+    ck_assert(sp != NULL);
+    ck_assert_uint_eq(sp->localCertificate.length, CERT_DER_LENGTH);
+    UA_ByteString chain;
+    ck_assert_uint_eq(UA_ByteString_allocBuffer(&chain,
+                      2 * CERT_DER_LENGTH), UA_STATUSCODE_GOOD);
+    memcpy(chain.data, CERT_DER_DATA, CERT_DER_LENGTH);
+    /* A second DER certificate exercises chain parsing. The first is the
+     * application certificate already used for the SecureChannel. */
+    memcpy(chain.data + CERT_DER_LENGTH, CERT_DER_DATA, CERT_DER_LENGTH);
+    UA_ByteString_clear(&sp->localCertificate);
+    sp->localCertificate = chain;
+
+    ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 static Suite* testSuite_encryption(void) {
     Suite *s = suite_create("Encryption");
     TCase *tc_encryption = tcase_create("Encryption basic256sha256");
@@ -271,6 +335,10 @@ static Suite* testSuite_encryption(void) {
     tcase_add_test(tc_encryption, encryption_connect_pem);
 #endif /* UA_ENABLE_ENCRYPTION */
     suite_add_tcase(s,tc_encryption);
+    TCase *tc_chain = tcase_create("CreateSession server certificate chain");
+    tcase_add_checked_fixture(tc_chain, setup, teardown);
+    tcase_add_loop_test(tc_chain, encryption_connect_session_chain, 0, 2);
+    suite_add_tcase(s, tc_chain);
     return s;
 }
 

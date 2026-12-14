@@ -1319,8 +1319,9 @@ createSessionCallback(UA_Client *client, void *userdata,
        client->channel.securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
         /* Verify the session response was created with the same certificate as
          * the SecureChannel */
-        if(!UA_ByteString_equal(&sessionResponse->serverCertificate,
-                                &client->channel.remoteCertificate)) {
+        UA_ByteString serverLeaf = getLeafCertificate(sessionResponse->serverCertificate);
+        UA_ByteString channelLeaf = getLeafCertificate(client->channel.remoteCertificate);
+        if(!UA_ByteString_equal(&serverLeaf, &channelLeaf)) {
             res = UA_STATUSCODE_BADCERTIFICATEINVALID;
             goto cleanup;
         }
