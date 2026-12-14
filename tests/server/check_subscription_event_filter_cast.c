@@ -324,6 +324,125 @@ START_TEST(emptyComparisonOperand) {
         checkLiteralResult(UA_FILTEROPERATOR_EQUALS, &empty, &numeric, TRUTH_FALSE);
 } END_TEST
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+/* Count the live allocations */
+static long liveAllocations;
+
+static void *
+countMalloc(size_t size) {
+    void *p = malloc(size);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countCalloc(size_t nelem, size_t elsize) {
+    void *p = calloc(nelem, elsize);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countRealloc(void *ptr, size_t size) {
+    void *p = realloc(ptr, size);
+    if(p && !ptr)
+        liveAllocations++;
+    return p;
+}
+
+static void
+countFree(void *ptr) {
+    if(ptr)
+        liveAllocations--;
+    free(ptr);
+}
+
+/* Compare a numeric value at the limit of its type with a small value of every
+ * other numeric type. If the implicit cast fails because the value is out of
+ * range, the result is a NULL value. The intermediate cast result must not be
+ * leaked. */
+START_TEST(numericCastOutOfRangeDoesNotLeak) {
+    const size_t types[] = {
+        UA_TYPES_SBYTE, UA_TYPES_BYTE, UA_TYPES_INT16, UA_TYPES_UINT16,
+        UA_TYPES_INT32, UA_TYPES_UINT32, UA_TYPES_INT64, UA_TYPES_UINT64,
+        UA_TYPES_FLOAT, UA_TYPES_DOUBLE
+    };
+    UA_SByte i8 = UA_SBYTE_MIN;
+    UA_Byte u8 = UA_BYTE_MAX;
+    UA_Int16 i16 = UA_INT16_MIN;
+    UA_UInt16 u16 = UA_UINT16_MAX;
+    UA_Int32 i32 = UA_INT32_MIN;
+    UA_UInt32 u32 = UA_UINT32_MAX;
+    UA_Int64 i64 = UA_INT64_MIN;
+    UA_UInt64 u64 = UA_UINT64_MAX;
+    UA_Float f = 3e38f;
+    UA_Double d = 1e300;
+    void *limits[] = {&i8, &u8, &i16, &u16, &i32, &u32, &i64, &u64, &f, &d};
+
+    UA_SByte oi8 = 1;
+    UA_Byte ou8 = 1;
+    UA_Int16 oi16 = 1;
+    UA_UInt16 ou16 = 1;
+    UA_Int32 oi32 = 1;
+    UA_UInt32 ou32 = 1;
+    UA_Int64 oi64 = 1;
+    UA_UInt64 ou64 = 1;
+    UA_Float of = 1.0f;
+    UA_Double od = 1.0;
+    void *others[] = {&oi8, &ou8, &oi16, &ou16, &oi32, &ou32, &oi64, &ou64, &of, &od};
+
+    UA_Variant limit;
+    UA_Variant_setScalar(&limit, limits[_i], &UA_TYPES[types[_i]]);
+    for(size_t other = 0; other < 10; other++) {
+        UA_Variant small;
+        UA_Variant_setScalar(&small, others[other], &UA_TYPES[types[other]]);
+
+        for(unsigned swap = 0; swap < 2; swap++) {
+            UA_LiteralOperand literals[2];
+            literals[0].value = swap ? small : limit;
+            literals[1].value = swap ? limit : small;
+            UA_ExtensionObject operands[2];
+            for(size_t k = 0; k < 2; k++)
+                UA_ExtensionObject_setValueNoDelete(&operands[k], &literals[k],
+                                                    &UA_TYPES[UA_TYPES_LITERALOPERAND]);
+            UA_ContentFilterElement element;
+            UA_ContentFilterElement_init(&element);
+            element.filterOperator = UA_FILTEROPERATOR_EQUALS;
+            element.filterOperandsSize = 2;
+            element.filterOperands = operands;
+            UA_ContentFilter filter;
+            UA_ContentFilter_init(&filter);
+            filter.elementsSize = 1;
+            filter.elements = &element;
+            UA_NodeId eventNode = UA_NODEID_NUMERIC(1, 1000);
+            UA_ContentFilterResult result;
+            UA_ContentFilterResult_init(&result);
+
+            liveAllocations = 0;
+            UA_mallocSingleton = countMalloc;
+            UA_callocSingleton = countCalloc;
+            UA_reallocSingleton = countRealloc;
+            UA_freeSingleton = countFree;
+            lockServer(server);
+            evaluateWhereClause(server, &server->adminSession, &eventNode,
+                                &filter, &result);
+            unlockServer(server);
+            UA_ContentFilterResult_clear(&result);
+            UA_mallocSingleton = malloc;
+            UA_callocSingleton = calloc;
+            UA_reallocSingleton = realloc;
+            UA_freeSingleton = free;
+
+            ck_assert_msg(liveAllocations == 0,
+                          "Leak comparing type %u with type %u (swapped: %u)",
+                          (unsigned)types[_i], (unsigned)types[other], swap);
+        }
+    }
+} END_TEST
+#endif
+
 int main(void) {
     Suite *s = suite_create("Event Filter Boolean Casting");
     TCase *tc = tcase_create("Logical operands and implicit casts");
@@ -341,6 +460,9 @@ int main(void) {
     tcase_add_loop_test(tc, statusCodeNumericComparison, 0, 3);
     tcase_add_loop_test(tc, emptyComparisonOperand, 0, 2);
     tcase_add_loop_test(tc, numericElementResult, 0, 2);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_loop_test(tc, numericCastOutOfRangeDoesNotLeak, 0, 10);
+#endif
     suite_add_tcase(s, tc);
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);
