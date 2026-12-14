@@ -2028,11 +2028,14 @@ DECODE_JSON(DateTime) {
      * starts. */
     if(tokenData[0] == '-' || tokenData[0] == '+')
         pos++;
-    UA_Int64 year = 0;
-    len = parseInt64(&tokenData[pos], 5, &year);
+    UA_UInt64 yearDigits = 0;
+    len = parseUInt64(&tokenData[pos], 5, &yearDigits);
     pos += len;
-    if(len != 4 && tokenData[pos] != '-')
+    /* The sign was already consumed above. Parsing without a sign makes a
+     * second sign fail with len == 0. */
+    if(len == 0 || (len != 4 && tokenData[pos] != '-'))
         return UA_STATUSCODE_BADDECODINGERROR;
+    UA_Int64 year = (UA_Int64)yearDigits; /* At most five digits */
     if(tokenData[0] == '-')
         year = -year;
     dts.tm_year = (UA_Int16)year - 1900;
