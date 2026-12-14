@@ -239,10 +239,19 @@ UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
     UA_Variant_setScalar(&params[0].value, &config->maxTrustListSize,
                          &UA_TYPES[UA_TYPES_UINT32]);
 
-    UA_CertificateGroup_Memorystore(&transaction->certGroups[transaction->certGroupSize-1],
-        (UA_NodeId*)(uintptr_t)&certGroup->certificateGroupId, &trustList, certGroup->logging, &paramsMap);
+    UA_StatusCode res =
+        UA_CertificateGroup_Memorystore(&transaction->certGroups[transaction->certGroupSize-1],
+                                        (UA_NodeId*)(uintptr_t)&certGroup->certificateGroupId,
+                                        &trustList, certGroup->logging, &paramsMap);
 
     UA_TrustListDataType_clear(&trustList);
+
+    /* On failure the plugin has cleaned up the new group. Drop the entry so
+     * that it is not used or cleared again. */
+    if(res != UA_STATUSCODE_GOOD) {
+        transaction->certGroupSize--;
+        return NULL;
+    }
 
     return &transaction->certGroups[transaction->certGroupSize-1];
 #else
