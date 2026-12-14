@@ -1332,6 +1332,37 @@ START_TEST(limitAlarm_limitGetter_regression) {
     }
 } END_TEST
 
+/* A limit Property that does not hold a Double must not be read as one */
+START_TEST(limitAlarm_wrongTypeLimitValue) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createConfiguredExclusiveLimitAlarm(
+        server_ac, "LimitWrongType", source);
+
+    /* Replace the value source of the limit with a Boolean (smaller than a
+     * Double). The internal value source is not type-checked. */
+    UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "HighHighLimit");
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server_ac, cond, 1, &qn);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    UA_Boolean wrong = true;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_Variant_setScalar(&dv.value, &wrong, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    dv.hasValue = true;
+    UA_StatusCode retval =
+        UA_Server_setVariableNode_internalValueSource(
+            server_ac, bpr.targets[0].targetId.nodeId, &dv, NULL);
+    UA_BrowsePathResult_clear(&bpr);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* The mismatch is reported as an error */
+    retval = acDriver_ac->setLimitState(acDriver_ac, cond, 110.0);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
 /* Test reading Comment field on condition */
 START_TEST(conditionField_comment) {
     UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
@@ -3086,6 +3117,7 @@ int main(void) {
     tcase_add_test(tc_limit, limitAlarm_exactBoundaries);
     tcase_add_test(tc_limit, setLimitState_nonLimitCondition);
     tcase_add_test(tc_limit, limitAlarm_limitGetter_regression);
+    tcase_add_test(tc_limit, limitAlarm_wrongTypeLimitValue);
     tcase_add_test(tc_limit, exclusiveLimitAlarm_test);
 #endif
     tcase_add_checked_fixture(tc_limit, setup, teardown);
