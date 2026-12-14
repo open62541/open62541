@@ -28,6 +28,8 @@
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server.h>
 
+#include <stdlib.h>
+
 static void
 updateCurrentTime(UA_Server *server) {
     UA_DateTime now = UA_DateTime_now();
