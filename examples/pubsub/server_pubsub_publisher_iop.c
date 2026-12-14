@@ -682,13 +682,14 @@ timerCallback(UA_Server *server, void *data) {
     UA_Variant_init(&tmpVari);
     UA_ByteString bs;
     UA_ByteString_init(&bs);
-    UA_ByteString_allocBuffer(&bs, 4);
-    UA_UInt32 ui2 = UA_UInt32_random();
-    memcpy(bs.data, &ui2, 4);
+    if(UA_ByteString_allocBuffer(&bs, 4) == UA_STATUSCODE_GOOD) {
+        UA_UInt32 ui2 = UA_UInt32_random();
+        memcpy(bs.data, &ui2, 4);
 
-    UA_Variant_setScalar(&tmpVari, &bs, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    UA_Server_writeValue(server, ds2ByteStringId, tmpVari);
-    UA_ByteString_clear(&bs);
+        UA_Variant_setScalar(&tmpVari, &bs, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        UA_Server_writeValue(server, ds2ByteStringId, tmpVari);
+        UA_ByteString_clear(&bs);
+    }
 
     // Guid
     UA_Variant_init(&tmpVari);
