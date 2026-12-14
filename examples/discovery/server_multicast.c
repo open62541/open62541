@@ -133,8 +133,14 @@ static UA_ByteString loadFile(const char *const path) {
     }
 
     /* Get the file length, allocate the data and read */
-    fseek(fp, 0, SEEK_END);
-    fileContents.length = (size_t) ftell(fp);
+    long fileSize = -1;
+    if(fseek(fp, 0, SEEK_END) == 0)
+        fileSize = ftell(fp);
+    if(fileSize < 0) {
+        fclose(fp);
+        return fileContents;
+    }
+    fileContents.length = (size_t)fileSize;
     fileContents.data = (UA_Byte *) UA_malloc(fileContents.length * sizeof(UA_Byte));
     if(fileContents.data) {
         fseek(fp, 0, SEEK_SET);
