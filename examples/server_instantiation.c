@@ -109,7 +109,11 @@ int main(void) {
                                 dogeNodeId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
                                 UA_QUALIFIEDNAME(1, "Name"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), vAttr, NULL, NULL);
 
-    UA_Server_addNode_finish(server, dogeNodeId);
+    retval = UA_Server_addNode_finish(server, dogeNodeId);
+    if(retval != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
+                       "Could not finish adding the Doge node: %s",
+                       UA_StatusCode_name(retval));
 
     retval = UA_Server_run(server, &running);
 
