@@ -3001,8 +3001,12 @@ getLimit(UA_Server *server, UA_NodeId conditionId,
     UA_Variant_init(&value);
     UA_StatusCode res =
         UA_Server_readObjectProperty(server, conditionId, *limitName, &value);
-    if(res == UA_STATUSCODE_GOOD)
-        *limit = *(UA_Double*)value.data;
+    if(res == UA_STATUSCODE_GOOD) {
+        if(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_DOUBLE]))
+            *limit = *(UA_Double*)value.data;
+        else
+            res = UA_STATUSCODE_BADTYPEMISMATCH;
+    }
     UA_Variant_clear(&value);
     return res;
 }
