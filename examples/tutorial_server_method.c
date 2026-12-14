@@ -44,7 +44,13 @@ helloWorldMethodCallback(UA_Server *server,
     UA_String *inputStr = (UA_String*)input->data;
     UA_String tmp = UA_STRING_ALLOC("Hello ");
     if(inputStr->length > 0) {
-        tmp.data = (UA_Byte *)UA_realloc(tmp.data, tmp.length + inputStr->length);
+        UA_Byte *newData =
+            (UA_Byte *)UA_realloc(tmp.data, tmp.length + inputStr->length);
+        if(!newData) {
+            UA_String_clear(&tmp);
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        }
+        tmp.data = newData;
         memcpy(&tmp.data[tmp.length], inputStr->data, inputStr->length);
         tmp.length += inputStr->length;
     }
