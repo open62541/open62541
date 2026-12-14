@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #define PUBSUB_CONFIG_FIELD_COUNT 10
 
@@ -192,7 +193,11 @@ int main(int argc, char **argv) {
 
     /* Print the Offset Table */
     UA_PubSubOffsetTable ot;
-    UA_Server_computeDataSetReaderOffsetTable(server, readerIdentifier, &ot);
+    memset(&ot, 0, sizeof(ot)); /* Stays empty if the computation fails */
+    retval = UA_Server_computeDataSetReaderOffsetTable(server, readerIdentifier, &ot);
+    if(retval != UA_STATUSCODE_GOOD)
+        printf("Error: Could not compute the offset table: %s\n",
+               UA_StatusCode_name(retval));
     for(size_t i = 0; i < ot.offsetsSize; i++) {
         UA_String out = UA_STRING_NULL;
         UA_NodeId_print(&ot.offsets[i].component, &out);
