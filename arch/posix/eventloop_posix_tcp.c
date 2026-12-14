@@ -597,11 +597,19 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
     int ret = UA_bind(listenSocket, ai->ai_addr, (socklen_t)ai->ai_addrlen);
 
     /* Get the port being used if dynamic porting was used */
-    if(port == 0) {
+    if(port == 0 && ret == 0) {
         struct sockaddr_in sin;
         memset(&sin, 0, sizeof(sin));
         socklen_t len = sizeof(sin);
-        UA_getsockname(listenSocket, (struct sockaddr *)&sin, &len);
+        UA_RESET_ERRNO;
+        if(UA_getsockname(listenSocket, (struct sockaddr *)&sin, &len) != 0) {
+            UA_LOG_SOCKET_ERRNO_WRAP(
+               UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                              "TCP %u\t| Error getting the port of the socket (%s)",
+                              (unsigned)listenSocket, errno_str));
+            UA_close(listenSocket);
+            return UA_STATUSCODE_BADINTERNALERROR;
+        }
         port = ntohs(sin.sin_port);
     }
 
