@@ -525,6 +525,11 @@ if(UA_ENABLE_ENCRYPTION_MBEDTLS)
     ua_add_test(encryption/check_securitypolicy_crypto.c)
 endif()
 
+if(UA_ENABLE_MALLOC_SINGLETON AND
+   (UA_ENABLE_ENCRYPTION_MBEDTLS OR UA_ENABLE_ENCRYPTION_OPENSSL))
+    ua_add_test(encryption/check_gds_transaction_alloc.c)
+endif()
+
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL)
     ua_add_test(encryption/check_encryption_basic128rsa15.c)
     ua_add_test(encryption/check_encryption_basic256.c)
