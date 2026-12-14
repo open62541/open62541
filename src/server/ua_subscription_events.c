@@ -182,11 +182,6 @@ UA_MonitoredItem_addEvent(UA_Server *server, UA_MonitoredItem *mon,
     UA_EventFilter *eventFilter = (UA_EventFilter*)
         mon->parameters.filter.content.decoded.data;
 
-    /* Allocate memory for the notification */
-    UA_Notification *notification = UA_Notification_new();
-    if(!notification)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-
     /* The MonitoredItem must be attached to a Subscription. This code path is
      * not taken for local MonitoredItems (once they are enabled for Events). */
     UA_assert(mon->subscription);
@@ -202,6 +197,11 @@ UA_MonitoredItem_addEvent(UA_Server *server, UA_MonitoredItem *mon,
     if(!sub->session)
         return UA_STATUSCODE_GOOD;
     UA_Session *session = sub->session;
+
+    /* Allocate memory for the notification */
+    UA_Notification *notification = UA_Notification_new();
+    if(!notification)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
 
     UA_EventFilterResult res; /* FilterResult contains only statuscodes. Ignored
                                * outside the initial setup/validation. */
