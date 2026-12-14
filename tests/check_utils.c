@@ -1513,6 +1513,39 @@ START_TEST(parseEndpointUrl_emptyPathAfterTrailingSlash) {
     ck_assert_ptr_null(path.data);
 } END_TEST
 
+START_TEST(parseEndpointUrl_controlCharacters_rejected) {
+    UA_String hostname = UA_STRING_NULL;
+    UA_String path = UA_STRING_NULL;
+    UA_UInt16 port = 0;
+
+    /* A CR/LF in the path splits the request line that the HTTP and WebSocket
+     * ConnectionManagers build from the parsed url. */
+    UA_String url = UA_STRING("opc.https://host:443/p\r\nGET /x HTTP/1.1");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+
+    /* The hostname is written into the Host header. */
+    url = UA_STRING("opc.wss://ho\rst:443/p");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+
+    /* The remaining C0 controls and DEL are rejected the same way. */
+    url = UA_STRING("opc.tcp://host:4840/\t" "path");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+    url = UA_STRING("opc.tcp://host:4840/\x7f" "path");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+
+    /* Bytes above the ASCII range belong to a utf8 path and remain valid. */
+    url = UA_STRING("opc.tcp://host:4840/\xc2\x80" "path");
+    UA_String expectedPath = UA_STRING("\xc2\x80" "path");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(port, 4840);
+    ck_assert(UA_String_equal(&path, &expectedPath));
+} END_TEST
+
 START_TEST(parseEndpointUrlEthernet_invalidSuffix) {
     UA_String url = (_i == 0) ? UA_STRING("opc.eth://target:100,7") :
         UA_STRING("opc.eth://target:100.7x");
@@ -1622,6 +1655,7 @@ static Suite* testSuite_Utils(void) {
     tcase_add_test(tc10, parseEndpointUrl_unknownScheme_rejected);
     tcase_add_loop_test(tc10, parseEndpointUrl_nullInput, 0, 2);
     tcase_add_test(tc10, parseEndpointUrl_emptyPathAfterTrailingSlash);
+    tcase_add_test(tc10, parseEndpointUrl_controlCharacters_rejected);
     tcase_add_loop_test(tc10, parseEndpointUrlEthernet_invalidSuffix, 0, 2);
     suite_add_tcase(s, tc10);
 
