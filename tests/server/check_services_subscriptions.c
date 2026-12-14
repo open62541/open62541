@@ -1354,6 +1354,120 @@ START_TEST(Server_subscriptionRecoverableWithOverride) {
 /* DataSource nodes with SamplingInterval=0 must use PUBLISH (periodic) sampling,
  * not EVENT (backpointer) sampling, because they are never written via the Write
  * service; tested with Server/ServerStatus/CurrentTime (i=2258). */
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+/* Count the live allocations */
+static long liveAllocations;
+
+static void *
+countMalloc(size_t size) {
+    void *p = malloc(size);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countCalloc(size_t nelem, size_t elsize) {
+    void *p = calloc(nelem, elsize);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countRealloc(void *ptr, size_t size) {
+    void *p = realloc(ptr, size);
+    if(p && !ptr)
+        liveAllocations++;
+    return p;
+}
+
+static void
+countFree(void *ptr) {
+    if(ptr)
+        liveAllocations--;
+    free(ptr);
+}
+
+/* An event for the MonitoredItem of a detached Subscription (no session) is
+ * not evaluated. The Notification must not be leaked. */
+START_TEST(Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak) {
+    createSubscription();
+
+    /* Create a MonitoredItem for events on the Server object */
+    UA_SimpleAttributeOperand selectClause;
+    UA_SimpleAttributeOperand_init(&selectClause);
+    selectClause.typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
+    UA_QualifiedName browsePath = UA_QUALIFIEDNAME(0, "Message");
+    selectClause.browsePath = &browsePath;
+    selectClause.browsePathSize = 1;
+    selectClause.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClauses = &selectClause;
+    filter.selectClausesSize = 1;
+
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED_NODELETE;
+    item.requestedParameters.filter.content.decoded.type =
+        &UA_TYPES[UA_TYPES_EVENTFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subscriptionId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_SERVER;
+    request.itemsToCreateSize = 1;
+    request.itemsToCreate = &item;
+
+    UA_CreateMonitoredItemsResponse response;
+    UA_CreateMonitoredItemsResponse_init(&response);
+    lockServer(server);
+    Service_CreateMonitoredItems(server, session, &request, &response);
+    unlockServer(server);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+
+    /* Detach the Subscription by timing out the Session */
+    lockServer(server);
+    session->validTill = UA_DateTime_nowMonotonic() - UA_DATETIME_SEC;
+    UA_Server_cleanupSessions(server, UA_DateTime_nowMonotonic());
+    UA_Subscription *sub = getSubscriptionById(server, subscriptionId);
+    unlockServer(server);
+    session = NULL;
+    ck_assert_ptr_ne(sub, NULL);
+    ck_assert_ptr_eq(sub->session, NULL);
+    UA_MonitoredItem *mon = LIST_FIRST(&sub->monitoredItems);
+    ck_assert_ptr_ne(mon, NULL);
+
+    /* Deliver an event to the MonitoredItem and count the allocations */
+    UA_NodeId eventId = UA_NODEID_NUMERIC(1, 12345);
+    liveAllocations = 0;
+    UA_mallocSingleton = countMalloc;
+    UA_callocSingleton = countCalloc;
+    UA_reallocSingleton = countRealloc;
+    UA_freeSingleton = countFree;
+    lockServer(server);
+    UA_StatusCode res = UA_MonitoredItem_addEvent(server, mon, &eventId);
+    unlockServer(server);
+    UA_mallocSingleton = malloc;
+    UA_callocSingleton = calloc;
+    UA_reallocSingleton = realloc;
+    UA_freeSingleton = free;
+
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(liveAllocations, 0);
+}
+END_TEST
+#endif
+
 START_TEST(Server_dataSourceSamplingIntervalZero) {
     /* Create a subscription */
     UA_CreateSubscriptionRequest subRequest;
@@ -1513,6 +1627,9 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_server, Server_subscriptionSurvivesSessionTimeoutButIsNotTransferable);
     tcase_add_test(tc_server, Server_subscriptionRecoverableWithOverride);
     tcase_add_test(tc_server, Server_dataSourceSamplingIntervalZero);
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+    tcase_add_test(tc_server, Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak);
+#endif
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
     suite_add_tcase(s, tc_server);
 
