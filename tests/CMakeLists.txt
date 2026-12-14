@@ -308,6 +308,12 @@ if (UA_MULTITHREADING GREATER_EQUAL 100)
     ua_add_test(multithreading/check_mt_readWriteDelete.c)
     ua_add_test(multithreading/check_mt_readWriteDeleteCallback.c)
     ua_add_test(multithreading/check_mt_addDeleteObject.c)
+    ua_add_test(multithreading/check_mt_random.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Exercise initialization in the same clock tick on every run.
+        target_link_options(check_mt_random PRIVATE "LINKER:--wrap=UA_DateTime_now")
+        target_compile_definitions(check_mt_random PRIVATE UA_TEST_WRAP_DATETIME_NOW)
+    endif()
     ua_add_test(server/check_server_asyncop.c)
 endif()
 

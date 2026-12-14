@@ -670,12 +670,46 @@ UA_KeyValueMap_merge(UA_KeyValueMap *lhs, const UA_KeyValueMap *rhs) {
 /* Random Number Generator */
 /***************************/
 
-/* TODO is this safe for multithreading? */
-static pcg32_random_t UA_rng = PCG32_INITIALIZER;
+/* PCG makes inc odd when seeded, so zero marks an uninitialized generator. */
+static UA_THREAD_LOCAL pcg32_random_t UA_rng;
+
+/* PCG uses the low 63 bits of the stream ID. Only initialization touches the
+ * shared counter. There is no other state to publish with the increment. */
+static u64
+nextRandomStream(void) {
+#if UA_MULTITHREADING < 100
+    static u64 stream;
+    return ++stream;
+#elif defined(_WIN32)
+    static DECLSPEC_ALIGN(8) LONG64 stream;
+    return (u64)InterlockedIncrement64(&stream);
+#elif defined(UA_HAVE_C11_ATOMICS) && ATOMIC_LLONG_LOCK_FREE == 2
+    static atomic_ullong stream = 1;
+    return atomic_fetch_add_explicit(&stream, 1, memory_order_relaxed);
+#elif defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8)
+    static u64 stream;
+    return __sync_add_and_fetch(&stream, 1);
+#else
+    /* Some 32-bit targets only provide pointer-sized atomics. */
+    static void *lock;
+    static u64 stream;
+    while(UA_atomic_cmpxchg(&lock, NULL, &stream) != NULL) {}
+    u64 id = ++stream;
+    UA_atomic_cmpxchg(&lock, &stream, NULL);
+    return id;
+#endif
+}
+
+static pcg32_random_t *
+rng(void) {
+    if(UA_rng.inc == 0)
+        UA_random_seed(0);
+    return &UA_rng;
+}
 
 void
 UA_random_seed(u64 seed) {
-    pcg32_srandom_r(&UA_rng, seed, (u64)UA_DateTime_now());
+    pcg32_srandom_r(&UA_rng, seed + (u64)UA_DateTime_now(), nextRandomStream());
 }
 
 void
@@ -685,22 +719,22 @@ UA_random_seed_deterministic(UA_UInt64 seed) {
 
 u32
 UA_UInt32_random(void) {
-    return (u32)pcg32_random_r(&UA_rng);
+    return (u32)pcg32_random_r(rng());
 }
 
 UA_Guid
 UA_Guid_random(void) {
     UA_Guid result;
-    result.data1 = (u32)pcg32_random_r(&UA_rng);
-    u32 r = (u32)pcg32_random_r(&UA_rng);
+    result.data1 = (u32)pcg32_random_r(rng());
+    u32 r = (u32)pcg32_random_r(rng());
     result.data2 = (u16) r;
     result.data3 = (u16) (r >> 16);
-    r = (u32)pcg32_random_r(&UA_rng);
+    r = (u32)pcg32_random_r(rng());
     result.data4[0] = (u8)r;
     result.data4[1] = (u8)(r >> 4);
     result.data4[2] = (u8)(r >> 8);
     result.data4[3] = (u8)(r >> 12);
-    r = (u32)pcg32_random_r(&UA_rng);
+    r = (u32)pcg32_random_r(rng());
     result.data4[4] = (u8)r;
     result.data4[5] = (u8)(r >> 4);
     result.data4[6] = (u8)(r >> 8);

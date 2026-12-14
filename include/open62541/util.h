@@ -69,7 +69,8 @@ UA_EventFilter_parse(UA_EventFilter *filter, UA_ByteString content,
  * local storage. The seed is initialized for every thread in the
  * server/client. */
 
-/* Initialize the RNG with the seed number and UA_DateTime_now() */
+/* Initialize the RNG with the seed number and UA_DateTime_now(). Each call
+ * selects a new process-local PCG stream until the 63-bit stream ID wraps. */
 void UA_EXPORT
 UA_random_seed(UA_UInt64 seed);
 
