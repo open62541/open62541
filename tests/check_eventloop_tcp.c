@@ -416,6 +416,91 @@ START_TEST(listenTCPReuseRejectsDuplicateAndAllowsRestart) {
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
     el = NULL;
 } END_TEST
+
+/* With a dynamic port (port 0), sockets are assigned ports by the kernel. These
+ * should be equal for IPv4 and IPv6, otherwise listen-address/listen-port pairs
+ * are ambiguous. */
+
+#define MAX_DYNAMIC_LISTENERS 8
+
+typedef struct {
+    size_t count;
+    UA_UInt16 ports[MAX_DYNAMIC_LISTENERS];
+} DynamicListeners;
+
+static void
+dynamicListenerCallback(UA_ConnectionManager *manager, uintptr_t id,
+                        void *application, void **context,
+                        UA_ConnectionState state, const UA_KeyValueMap *params,
+                        UA_ByteString msg) {
+    (void)manager; (void)id; (void)context; (void)msg;
+    if(state != UA_CONNECTIONSTATE_ESTABLISHED)
+        return;
+    DynamicListeners *listeners = (DynamicListeners*)application;
+    const UA_UInt16 *port = (const UA_UInt16*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "listen-port"), &UA_TYPES[UA_TYPES_UINT16]);
+    if(port && listeners->count < MAX_DYNAMIC_LISTENERS)
+        listeners->ports[listeners->count++] = *port;
+}
+
+/* Open listen sockets with port 0 and check that all of them got the same
+ * port. addresses == NULL listens on all interfaces. */
+static void
+checkDynamicPortIsShared(const UA_String *addresses, size_t addressesSize) {
+    /* No max-connections limit: every address must get a listen socket */
+    el = UA_TEST_EVENTLOOP_NEW(UA_Log_Stdout);
+    cm = UA_TEST_TCP_MANAGER_NEW(UA_STRING("tcpCM"));
+    el->registerEventSource(el, &cm->eventSource);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
+    UA_UInt16 port = 0;
+    UA_Boolean listen = true;
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"),
+                             &port, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"),
+                             &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    if(addresses) {
+        UA_Variant addressVariant;
+        UA_Variant_setArray(&addressVariant, (void*)(uintptr_t)addresses,
+                            addressesSize, &UA_TYPES[UA_TYPES_STRING]);
+        UA_KeyValueMap_set(&params, UA_QUALIFIEDNAME(0, "address"),
+                           &addressVariant);
+    }
+
+    DynamicListeners listeners;
+    memset(&listeners, 0, sizeof(listeners));
+    ck_assert_uint_eq(cm->openConnection(cm, &params, &listeners, NULL,
+                                         dynamicListenerCallback),
+                      UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&params);
+
+    /* Hosts without IPv6 have only one listen socket. Then the check below
+     * cannot fail. */
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
+                "%u listen sockets opened with port 0", (unsigned)listeners.count);
+    ck_assert_uint_ge(listeners.count, 1);
+    ck_assert_uint_ne(listeners.ports[0], 0);
+    for(size_t i = 1; i < listeners.count; i++)
+        ck_assert_uint_eq(listeners.ports[i], listeners.ports[0]);
+
+    el->stop(el);
+    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
+        el->run(el, 1);
+    ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
+    ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
+    el = NULL;
+}
+
+START_TEST(listenTCPDynamicPortAllInterfacesSharesPort) {
+    checkDynamicPortIsShared(NULL, 0);
+} END_TEST
+
+START_TEST(listenTCPDynamicPortAddressListSharesPort) {
+    UA_String addresses[2] = {UA_STRING_STATIC("127.0.0.1"),
+                              UA_STRING_STATIC("::1")};
+    checkDynamicPortIsShared(addresses, 2);
+} END_TEST
 #endif
 
 int main(void) {
@@ -423,6 +508,8 @@ int main(void) {
     TCase *tc = tcase_create("test cases");
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
     tcase_add_test(tc, listenTCPReuseRejectsDuplicateAndAllowsRestart);
+    tcase_add_test(tc, listenTCPDynamicPortAllInterfacesSharesPort);
+    tcase_add_test(tc, listenTCPDynamicPortAddressListSharesPort);
 #endif
     tcase_add_test(tc, listenTCP);
     tcase_add_test(tc, listenTCPAddressArrayUsesPerElementLength);

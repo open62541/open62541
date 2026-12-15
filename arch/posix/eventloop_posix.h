@@ -448,6 +448,20 @@ UA_EventLoopPOSIX_setNoSigPipe(UA_FD sockfd);
 UA_StatusCode
 UA_EventLoopPOSIX_setReusable(UA_FD sockfd);
 
+/* With a dynamic port (port 0), sockets are assigned ports by the kernel. These
+ * should be equal for IPv4 and IPv6. If an assigned port is available for one
+ * protocol but not the other, retry binding, at most this often. */
+#define UA_MAXDYNAMICPORTATTEMPTS 5
+
+/* Set the port of an IPv4 or IPv6 address */
+static UA_INLINE void
+UA_EventLoopPOSIX_setPort(struct sockaddr *addr, UA_UInt16 port) {
+    if(addr->sa_family == AF_INET)
+        ((struct sockaddr_in*)addr)->sin_port = htons(port);
+    else if(addr->sa_family == AF_INET6)
+        ((struct sockaddr_in6*)addr)->sin6_port = htons(port);
+}
+
 /* Use a socketpair (AF_UNIX) for uniform socket semantics. */
 int UA_EventLoopPOSIX_pipe(UA_FD fds[2]);
 
