@@ -662,6 +662,16 @@ endif()
 # Compiler Settings #
 #####################
 
+# The C++ example (examples/server.cpp) checks that the public headers can be
+# used from C++.
+if(UA_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING AND NOT UA_FORCE_32BIT)
+    include(CheckLanguage)
+    check_language(CXX)
+    if(CMAKE_CXX_COMPILER)
+        enable_language(CXX)
+    endif()
+endif()
+
 # Check if a C compiler flag is supported and add it (if supported)
 # Taken from https://stackoverflow.com/a/33266748
 include(CheckCCompilerFlag)
