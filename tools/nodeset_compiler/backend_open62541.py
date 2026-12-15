@@ -306,7 +306,7 @@ retVal |= UA_decodeXml(&xmlValue, &attr.value, &UA_TYPES[UA_TYPES_VARIANT], &opt
             code.append("if(UA_Variant_isScalar(&attr.value) && attr.value.data != NULL) {")
             code.append('    UA_LOG_WARNING(UA_Server_getConfig(server)->logging,')
             code.append('                  UA_LOGCATEGORY_USERLAND,')
-            code.append(f'                  "Node {str(node.id)}: ValueRank={node.valueRank} '
+            code.append(f'                  "Node {makeCLiteral(str(node.id))}: ValueRank={node.valueRank} '
                         f'but the XML value is scalar. '
                         f'Auto-wrapping into a one-element array.");')
             code.append("    attr.value.arrayLength = 1;")
