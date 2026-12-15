@@ -22,10 +22,7 @@ jobs:
           - name: "Debug Build & Unit Tests (gcc)"
             cmd_action: unit_tests
           - name: "Debug Build & Unit Tests (gcc, 32bit)"
-            cmd_deps: |
-              sudo dpkg --add-architecture i386
-              sudo apt-get update
-              sudo apt-get install -y -qq gcc-multilib libsubunit-dev:i386 check:i386 libxml2-dev:i386
+            cmd_deps: sudo apt-get install -y -qq gcc-multilib libsubunit-dev:i386 check:i386 libxml2-dev:i386
             cmd_action: unit_tests_32
 
           - name: "Debug Build & Unit Tests without Subscriptions (gcc)"
@@ -277,6 +274,7 @@ jobs:
           submodules: true
       - uses: ./.github/actions/linux-ci-setup
         with:
+          enable-i386: ${{ matrix.build.cmd_action == 'unit_tests_32' }}
           extra-deps: ${{ matrix.build.cmd_deps }}
       - name: ${{ matrix.build.name }}
         shell: bash
