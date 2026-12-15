@@ -633,15 +633,20 @@ START_TEST(checkNoneEndpointUserTokens) {
 } END_TEST
 
 static void
-setLoopbackUrl(UA_ServerConfig *config, UA_UInt16 port) {
-    char url[64];
-    snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
+setServerUrl(UA_ServerConfig *config, const char *url) {
     UA_Array_delete(config->serverUrls, config->serverUrlsSize,
                     &UA_TYPES[UA_TYPES_STRING]);
     config->serverUrls = UA_String_new();
     ck_assert_ptr_ne(config->serverUrls, NULL);
     config->serverUrlsSize = 1;
     config->serverUrls[0] = UA_STRING_ALLOC(url);
+}
+
+static void
+setLoopbackUrl(UA_ServerConfig *config, UA_UInt16 port) {
+    char url[64];
+    snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
+    setServerUrl(config, url);
     config->tcpReuseAddr = false;
 }
 
@@ -691,6 +696,49 @@ START_TEST(checkStartupFailsWithoutServerSocket) {
                      _i ? UA_EVENTLOOPSTATE_STARTED : UA_EVENTLOOPSTATE_STOPPED);
     UA_Server_getConfig(second)->externalEventLoop = false;
     ck_assert_uint_eq(UA_Server_delete(second), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A server URL with port 0 lets the OS choose the port. The server must publish
+ * exactly one opc.tcp discovery URL, with the port that was chosen: not one per
+ * listen socket, and not the configured URL with port 0. */
+static void
+checkDynamicPortDiscoveryUrl(const char *serverUrl) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    setServerUrl(config, serverUrl);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+
+    const UA_String tcpPrefix = UA_STRING_STATIC("opc.tcp://");
+    size_t tcpUrls = 0;
+    UA_ApplicationDescription *ad = &config->applicationDescription;
+    for(size_t i = 0; i < ad->discoveryUrlsSize; i++) {
+        const UA_String *url = &ad->discoveryUrls[i];
+        if(url->length < tcpPrefix.length ||
+           memcmp(url->data, tcpPrefix.data, tcpPrefix.length) != 0)
+            continue;
+        UA_String hostname = UA_STRING_NULL;
+        UA_UInt16 port = 0;
+        ck_assert_uint_eq(UA_parseEndpointUrl(url, &hostname, &port, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_msg(port != 0, "Discovery URL with port 0: %.*s",
+                      (int)url->length, (const char*)url->data);
+        tcpUrls++;
+    }
+    ck_assert_uint_eq(tcpUrls, 1);
+
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+}
+
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+/* All listen sockets (IPv4 and IPv6) get the same port, so the server announces
+ * the same URL for each of them */
+START_TEST(checkDynamicPortAllInterfacesOneDiscoveryUrl) {
+    checkDynamicPortDiscoveryUrl("opc.tcp://:0");
+} END_TEST
+#endif
+
+/* The configured URL with port 0 is not a discovery URL */
+START_TEST(checkDynamicPortHostnameNoPortZeroDiscoveryUrl) {
+    checkDynamicPortDiscoveryUrl("opc.tcp://127.0.0.1:0");
 } END_TEST
 
 /* ---- Additional coverage tests ---- */
@@ -1531,6 +1579,10 @@ int main(void) {
     tcase_add_test(tc_call, helloTrailingData);
     tcase_add_test(tc_call, checkNoneEndpointUserTokens);
     tcase_add_loop_test(tc_call, checkStartupFailsWithoutServerSocket, 0, 2);
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+    tcase_add_test(tc_call, checkDynamicPortAllInterfacesOneDiscoveryUrl);
+#endif
+    tcase_add_test(tc_call, checkDynamicPortHostnameNoPortZeroDiscoveryUrl);
     suite_add_tcase(s, tc_call);
 
     TCase *tc_listener = tcase_create("server - listener");
