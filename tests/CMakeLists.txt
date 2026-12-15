@@ -306,10 +306,15 @@ if (UA_MULTITHREADING GREATER_EQUAL 100)
     ua_add_test(multithreading/check_mt_addVariableNode.c)
     ua_add_test(multithreading/check_mt_addVariableTypeNode.c)
     ua_add_test(multithreading/check_mt_addObjectNode.c)
-    ua_add_test(multithreading/check_mt_readValueAttribute.c)
-    ua_add_test(multithreading/check_mt_writeValueAttribute.c)
+    # Valgrind CI runs every sixth test on the same shard (ctest -I).
+    # Keep these two slow tests at positions 5 and 6 of the 10 multithreading
+    # tests so neither shares a shard with another multithreading test.
+    # Pairing readWriteDeleteCallback with addVariableNode took 77 minutes
+    # of the 90-minute job limit in PR #8849.
     ua_add_test(multithreading/check_mt_readWriteDelete.c)
     ua_add_test(multithreading/check_mt_readWriteDeleteCallback.c)
+    ua_add_test(multithreading/check_mt_readValueAttribute.c)
+    ua_add_test(multithreading/check_mt_writeValueAttribute.c)
     ua_add_test(multithreading/check_mt_addDeleteObject.c)
     ua_add_test(multithreading/check_mt_random.c)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
