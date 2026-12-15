@@ -346,8 +346,10 @@ processMSG(UA_Server *server, UA_SecureChannel *channel,
     UA_ServiceDescription *sd = NULL;
     size_t requestOffset = 0;
     UA_UInt32 requestTypeId = 0;
+    UA_DecodeBinaryOptions options = {0};
+    options.customTypes = serverCustomTypes(server);
     UA_StatusCode retval = decodeBinaryServiceRequest(
-        server, msg, &sd, &request, &requestOffset, &requestTypeId);
+        msg, &sd, &request, &requestOffset, &requestTypeId, &options);
     if(retval != UA_STATUSCODE_GOOD) {
         if(!sd && requestTypeId ==
            UA_NS0ID_CREATESUBSCRIPTIONREQUEST_ENCODING_DEFAULTBINARY) {
