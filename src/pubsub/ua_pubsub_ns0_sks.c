@@ -268,7 +268,9 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
     if(!sg || sg->keyStorage != ks)
         return UA_STATUSCODE_BADNOTFOUND;
     void *sgNodeCtx;
-    getNodeContext(server, sg->securityGroupNodeId, (void **)&sgNodeCtx);
+    retval = getNodeContext(server, sg->securityGroupNodeId, &sgNodeCtx);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
     /* Access to a SecurityGroup is granted per ClientUserId. A Session that was
      * activated with the Anonymous UserIdentityToken has no ClientUserId, so
      * the check below has no identity to match the SecurityGroup against and

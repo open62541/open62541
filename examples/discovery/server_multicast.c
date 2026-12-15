@@ -20,8 +20,7 @@
 
 #include <signal.h>
 #include <stdlib.h>
-#include <stdio.h>
-#include <errno.h>
+#include "common.h"
 
 static const UA_ByteString UA_SECURITY_POLICY_BASIC128_URI =
     {56, (UA_Byte *)"http://opcfoundation.org/UA/SecurityPolicy#Basic128Rsa15"};
@@ -116,41 +115,6 @@ getRegisterEndpointFromServer(const char *discoveryServerUrl) {
     return returnEndpoint;
 }
 
-#ifdef UA_ENABLE_ENCRYPTION
-/* loadFile parses the certificate file.
- *
- * @param  path               specifies the file name given in argv[]
- * @return Returns the file content after parsing */
-static UA_ByteString loadFile(const char *const path) {
-    UA_ByteString fileContents = UA_BYTESTRING_NULL;
-    if(path == NULL)
-        return fileContents;
-
-    /* Open the file */
-    FILE *fp = fopen(path, "rb");
-    if(!fp) {
-        errno = 0; /* We read errno also from the tcp layer */
-        return fileContents;
-    }
-
-    /* Get the file length, allocate the data and read */
-    fseek(fp, 0, SEEK_END);
-    fileContents.length = (size_t) ftell(fp);
-    fileContents.data = (UA_Byte *) UA_malloc(fileContents.length * sizeof(UA_Byte));
-    if(fileContents.data) {
-        fseek(fp, 0, SEEK_SET);
-        size_t read = fread(fileContents.data, sizeof(UA_Byte), fileContents.length, fp);
-        if(read != fileContents.length)
-            UA_ByteString_clear(&fileContents);
-    } else {
-        fileContents.length = 0;
-    }
-
-    fclose(fp);
-    return fileContents;
-}
-#endif
-
 /**
  * Initialize a client instance which is used for calling the registerServer service.
  * If the given endpoint has securityMode NONE, a client with default configuration
@@ -164,7 +128,9 @@ static UA_ByteString loadFile(const char *const path) {
  */
 static UA_StatusCode
 getRegisterClient(UA_ClientConfig *cc, UA_EndpointDescription *endpointRegister, int argc, char **argv) {
-    UA_ClientConfig_setDefault(cc);
+    UA_StatusCode res = UA_ClientConfig_setDefault(cc);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     if(endpointRegister->securityMode == UA_MESSAGESECURITYMODE_NONE) {
         UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_SERVER, "Using LDS endpoint with security None");
         return UA_STATUSCODE_GOOD;
@@ -200,13 +166,19 @@ getRegisterClient(UA_ClientConfig *cc, UA_EndpointDescription *endpointRegister,
     if(argc > 3)
         trustListSize = (size_t) argc - 3;
     UA_STACKARRAY(UA_ByteString, trustList, trustListSize+1);
-    for(size_t trustListCount = 0; trustListCount < trustListSize; trustListCount++)
-        trustList[trustListCount] = loadFile(argv[trustListCount + 3]);
+    if(!certificate.length || !privateKey.length)
+        res = UA_STATUSCODE_BADCONFIGURATIONERROR;
+    for(size_t i = 0; i < trustListSize; i++) {
+        trustList[i] = loadFile(argv[i + 3]);
+        if(!trustList[i].length)
+            res = UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
 
     /* Secure client initialization */
-    UA_ClientConfig_setDefaultEncryption(cc, certificate, privateKey,
-                                         trustList, trustListSize,
-                                         revocationList, revocationListSize);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_ClientConfig_setDefaultEncryption(cc, certificate, privateKey,
+                                                   trustList, trustListSize,
+                                                   revocationList, revocationListSize);
     cc->securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
 
     UA_ByteString_clear(&certificate);
@@ -215,7 +187,7 @@ getRegisterClient(UA_ClientConfig *cc, UA_EndpointDescription *endpointRegister,
         UA_ByteString_clear(&trustList[deleteCount]);
 #endif
 
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 int main(int argc, char **argv) {

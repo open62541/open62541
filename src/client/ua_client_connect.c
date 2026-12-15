@@ -229,9 +229,8 @@ initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
 /* Legacy (pre-v1.05.07) signature: the leaf of the remote (peer) certificate
  * concatenated with the server's session nonce, signed with the given
  * SecurityPolicy/context. Shared by the application ClientSignature and the
- * X.509 user-token signature. The leaf is used (not the raw, possibly-chained
- * remoteCertificate) so the bytes match the server's verify, which is computed
- * over its single localCertificate. */
+ * X.509 user-token signature. Both peers use the leaf even when the server
+ * sends a certificate chain. */
 static UA_StatusCode
 signLegacyCertNonce(const UA_SecurityPolicy *sp, void *spContext,
                     const UA_ByteString *remoteCertificate,
@@ -1691,8 +1690,9 @@ createSessionCallback(UA_Client *client, void *userdata,
        client->channel.securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
         /* Verify the session response was created with the same certificate as
          * the SecureChannel */
-        if(!UA_ByteString_equal(&csr->serverCertificate,
-                                &client->channel.remoteCertificate)) {
+        UA_ByteString serverLeaf = getLeafCertificate(csr->serverCertificate);
+        UA_ByteString channelLeaf = getLeafCertificate(client->channel.remoteCertificate);
+        if(serverLeaf.length == 0 || !UA_ByteString_equal(&serverLeaf, &channelLeaf)) {
             res = UA_STATUSCODE_BADCERTIFICATEINVALID;
             goto cleanup;
         }

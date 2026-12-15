@@ -757,7 +757,8 @@ UA_mbedTLS_LoadLocalCertificate(const UA_ByteString *certData,
     UA_ByteString data = UA_mbedTLS_CopyDataFormatAware(certData);
     if(!data.data) {
         UA_ByteString_init(target);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return certData->length ? UA_STATUSCODE_BADOUTOFMEMORY :
+            UA_STATUSCODE_BADINVALIDARGUMENT;
     }
     mbedtls_x509_crt cert;
     mbedtls_x509_crt_init(&cert);
