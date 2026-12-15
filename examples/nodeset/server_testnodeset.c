@@ -47,11 +47,19 @@ int main(int argc, char **argv)
         UA_Variant_init(&out);
         // this will just get the namespace index, since it is already added to the server
         UA_UInt16 nsIdx = UA_Server_addNamespace(server, "http://yourorganisation.org/test/");
-        UA_Server_readValue(server, UA_NODEID_NUMERIC(nsIdx, 10002), &out);
-        UA_Point *p = (UA_Point *)out.data;
-        printf("point 2d x: %f y: %f \n", p->x, p->y);
-        retval = UA_Server_run(server, &running);
-        UA_free(p);
+        retval = UA_Server_readValue(server, UA_NODEID_NUMERIC(nsIdx, 10002), &out);
+        if(retval == UA_STATUSCODE_GOOD &&
+           UA_Variant_hasScalarType(&out, &UA_TYPES_TESTNODESET[UA_TYPES_TESTNODESET_POINT])) {
+            UA_Point *p = (UA_Point *)out.data;
+            printf("point 2d x: %f y: %f \n", p->x, p->y);
+            retval = UA_Server_run(server, &running);
+        } else {
+            UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
+                         "Could not read the point value");
+            if(retval == UA_STATUSCODE_GOOD)
+                retval = UA_STATUSCODE_BADTYPEMISMATCH;
+        }
+        UA_Variant_clear(&out);
     }
 
     UA_Server_delete(server);

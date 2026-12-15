@@ -1504,9 +1504,9 @@ UA_OpenSSL_LoadLocalCertificate(const UA_ByteString *certificate,
         UA_ByteString temp;
         temp.length = (size_t) length;
         temp.data = derData;
-        UA_ByteString_copy(&temp, target);
+        UA_StatusCode res = UA_ByteString_copy(&temp, target);
         OPENSSL_free(derData);
-        return UA_STATUSCODE_GOOD;
+        return res;
     } else {
         UA_ByteString_init(target);
     }

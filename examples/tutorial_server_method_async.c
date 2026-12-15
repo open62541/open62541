@@ -89,13 +89,19 @@ helloWorldMethodCallback1(UA_Server *server,
     /* Prepare the output */
     UA_String *inputStr = (UA_String*)input->data;
     UA_String out = UA_STRING_NULL;
-    UA_String_format(&out, "Hello %S", *inputStr);
-    UA_Variant_setScalarCopy(output, &out, &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode res = UA_String_format(&out, "Hello %S", *inputStr);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Variant_setScalarCopy(output, &out, &UA_TYPES[UA_TYPES_STRING]);
     UA_String_clear(&out);
 
     /* Return the output with a five second delay */
     UA_DateTime callTime = UA_DateTime_nowMonotonic() + (2 * UA_DATETIME_SEC);
-    UA_Server_addTimedCallback(server, asyncCall, output, callTime, NULL);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_addTimedCallback(server, asyncCall, output, callTime, NULL);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_UNLOCK(&asyncLock);
+        return res;
+    }
 
     /* Store the pointer to the active async operation.
      * So it can be cancelled. */

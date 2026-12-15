@@ -1996,6 +1996,78 @@ START_TEST(Server_subscriptionRecoverableWithOverride) {
     createSession();
 }END_TEST
 
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+/* An event for the MonitoredItem of a detached Subscription (no session) is
+ * not evaluated. The Notification must not be leaked. */
+START_TEST(Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak) {
+    createSubscription();
+
+    /* Create a MonitoredItem for events on the Server object */
+    UA_SimpleAttributeOperand selectClause;
+    UA_SimpleAttributeOperand_init(&selectClause);
+    selectClause.typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
+    UA_QualifiedName browsePath = UA_QUALIFIEDNAME(0, "Message");
+    selectClause.browsePath = &browsePath;
+    selectClause.browsePathSize = 1;
+    selectClause.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClauses = &selectClause;
+    filter.selectClausesSize = 1;
+
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter, &filter,
+                                        &UA_TYPES[UA_TYPES_EVENTFILTER]);
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subscriptionId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_SERVER;
+    request.itemsToCreateSize = 1;
+    request.itemsToCreate = &item;
+
+    UA_CreateMonitoredItemsResponse response;
+    UA_CreateMonitoredItemsResponse_init(&response);
+    lockServer(server);
+    Service_CreateMonitoredItems(server, session, &request, &response);
+    unlockServer(server);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+
+    /* Detach the Subscription by timing out the Session */
+    lockServer(server);
+    session->validTill = UA_DateTime_nowMonotonic() - UA_DATETIME_SEC;
+    cleanupSessions(server, UA_DateTime_nowMonotonic());
+    UA_Subscription *sub = getSubscriptionById(server, subscriptionId);
+    unlockServer(server);
+    session = NULL;
+    ck_assert_ptr_ne(sub, NULL);
+    ck_assert_ptr_eq(sub->session, NULL);
+    UA_MonitoredItem *mon = ZIP_ROOT(&sub->monitoredItemsById);
+    ck_assert_ptr_ne(mon, NULL);
+
+    /* Deliver an event to the MonitoredItem and count the allocations */
+    ck_assert_uint_eq(mon->queueSize, 0);
+    startCountingAllocations();
+    UA_StatusCode res =
+        UA_Server_createEvent(server, UA_NS0ID(SERVER), UA_NS0ID(BASEEVENTTYPE), 100,
+                              UA_LOCALIZEDTEXT("en-US", "Detached"), NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mon->queueSize, 0);
+    ck_assert_int_eq(liveAllocations, 0);
+}
+END_TEST
+#endif
+
 /* DataSource nodes with SamplingInterval=0 must use PUBLISH (periodic) sampling,
  * not EVENT (backpointer) sampling, because they are never written via the Write
  * service; tested with Server/ServerStatus/CurrentTime (i=2258). */
@@ -2672,6 +2744,9 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_server, Server_subscriptionRecoverableWithOverride);
     tcase_add_test(tc_server, Server_dataSourceSamplingIntervalZero);
     tcase_add_test(tc_server, Server_monitoredItems_sameNode_backpointer);
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+    tcase_add_test(tc_server, Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak);
+#endif
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
     suite_add_tcase(s, tc_server);
 

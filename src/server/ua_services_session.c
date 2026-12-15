@@ -752,17 +752,17 @@ checkCertificateSignature(const UA_Server *server, const UA_SecurityPolicy *toke
         return UA_STATUSCODE_BADAPPLICATIONSIGNATUREINVALID;
     }
 
-    /* Data to verify is calculated by appending the serverNonce to the local
-     * certificate */
-    const UA_ByteString *localCertificate = &tokenSp->localCertificate;
+    /* The client signs the leaf certificate followed by the server nonce. */
+    UA_ByteString localCertificate = getLeafCertificate(tokenSp->localCertificate);
     UA_ByteString dataToVerify;
-    size_t dataToVerifySize = localCertificate->length + serverNonce->length;
+    size_t dataToVerifySize = localCertificate.length + serverNonce->length;
     UA_StatusCode res = UA_ByteString_allocBuffer(&dataToVerify, dataToVerifySize);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    memcpy(dataToVerify.data, localCertificate->data, localCertificate->length);
-    memcpy(dataToVerify.data + localCertificate->length, serverNonce->data, serverNonce->length);
+    if(localCertificate.length > 0)
+        memcpy(dataToVerify.data, localCertificate.data, localCertificate.length);
+    memcpy(dataToVerify.data + localCertificate.length, serverNonce->data, serverNonce->length);
 
  check_certificate:
     res = tokenSp->asymSignatureAlgorithm.
@@ -781,8 +781,8 @@ checkCertificateSignature(const UA_Server *server, const UA_SecurityPolicy *toke
      * ApplicationInstanceCertificate of the server (maybe it was in the
      * EndpointDescription) or not. If the MessageSecurityMode is #None, then
      * retry with an empty server certificate. */
-    if(res != UA_STATUSCODE_GOOD && localCertificate->length > 0 && allowEmptyLocalCert) {
-        localCertificate = &UA_BYTESTRING_NULL;
+    if(res != UA_STATUSCODE_GOOD && localCertificate.length > 0 && allowEmptyLocalCert) {
+        localCertificate = UA_BYTESTRING_NULL;
         dataToVerify = *serverNonce;
         goto check_certificate;
     }

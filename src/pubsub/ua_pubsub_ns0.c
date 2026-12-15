@@ -2277,6 +2277,16 @@ removeDataSetWriterAction(UA_Server *server,
 /**********************************************/
 
 static void
+freePropertyContext(UA_Server *server, UA_NodeId parent, UA_QualifiedName name) {
+    UA_NodeId node = findSingleChildNode(server, name, UA_NS0ID(HASPROPERTY), parent);
+    void *context = NULL;
+    if(!UA_NodeId_isNull(&node) &&
+       getNodeContext(server, node, &context) == UA_STATUSCODE_GOOD)
+        UA_free(context);
+    UA_NodeId_clear(&node);
+}
+
+static void
 connectionTypeDestructor(UA_Server *server,
                          const UA_NodeId *sessionId, void *sessionContext,
                          const UA_NodeId *typeId, void *typeContext,
@@ -2284,13 +2294,7 @@ connectionTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                 "Connection destructor called!");
-    UA_NodeId publisherIdNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublisherId"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-    UA_NodePropertyContext *ctx;
-    getNodeContext(server, publisherIdNode, (void **)&ctx);
-    if(!UA_NodeId_isNull(&publisherIdNode))
-        UA_free(ctx);
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "PublisherId"));
 }
 
 static void
@@ -2301,14 +2305,7 @@ writerGroupTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                 "WriterGroup destructor called!");
-    UA_NodeId intervalNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishingInterval"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-
-    UA_NodePropertyContext *ctx;
-    getNodeContext(server, intervalNode, (void **)&ctx);
-    if(!UA_NodeId_isNull(&intervalNode))
-        UA_free(ctx);
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "PublishingInterval"));
 }
 
 static void
@@ -2327,15 +2324,7 @@ dataSetWriterTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                 "DataSetWriter destructor called!");
-
-    UA_NodeId dataSetWriterIdNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetWriterId"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-
-    UA_NodePropertyContext *ctx;
-    getNodeContext(server, dataSetWriterIdNode, (void **)&ctx);
-    if(!UA_NodeId_isNull(&dataSetWriterIdNode))
-        UA_free(ctx);
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "DataSetWriterId"));
 }
 
 static void
@@ -2346,14 +2335,7 @@ dataSetReaderTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                 "DataSetReader destructor called!");
-    UA_NodeId publisherIdNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublisherId"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-
-    UA_NodePropertyContext *ctx;
-    getNodeContext(server, publisherIdNode, (void **)&ctx);
-    if(!UA_NodeId_isNull(&publisherIdNode))
-        UA_free(ctx);
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "PublisherId"));
 }
 
 static void
@@ -2364,27 +2346,9 @@ publishedDataItemsTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                 "PublishedDataItems destructor called!");
-    void *childContext;
-    UA_NodeId node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishedData"),
-                                         UA_NS0ID(HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
-
-    node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "ConfigurationVersion"),
-                               UA_NS0ID(HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
-
-    node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                               UA_NS0ID(HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "PublishedData"));
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "ConfigurationVersion"));
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "DataSetMetaData"));
 }
 
 static void
@@ -2395,20 +2359,8 @@ subscribedDataSetTypeDestructor(UA_Server *server,
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_PUBSUB,
                 "Standalone SubscribedDataSet destructor called!");
-    void *childContext;
-    UA_NodeId node =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                            UA_NS0ID(HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
-    node = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "IsConnected"),
-                               UA_NS0ID(HASPROPERTY), *nodeId);
-    if(!UA_NodeId_isNull(&node)) {
-        getNodeContext(server, node, (void**)&childContext);
-        UA_free(childContext);
-    }
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "DataSetMetaData"));
+    freePropertyContext(server, *nodeId, UA_QUALIFIEDNAME(0, "IsConnected"));
 }
 
 /*************************************/
