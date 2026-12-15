@@ -932,7 +932,7 @@ memset(&hints, 0, sizeof hints);
         listenPort = *port;
         UA_Boolean retry = false;
         size_t i = 0;
-        for(struct addrinfo *ai = res; ai; ai = ai->ai_next, i++) {
+        for(struct addrinfo *ai = res; ai && i < aiSize; ai = ai->ai_next, i++) {
             UA_Boolean addrInUse = false;
             UA_StatusCode rv = TCP_bindListenSocket(pcm, ai, &listenPort, reuseaddr,
                                                     &sockets[i], &addrInUse);
@@ -961,7 +961,7 @@ memset(&hints, 0, sizeof hints);
     /* Listen on the bound sockets and announce them */
     UA_Boolean anyListenSocket = false;
     size_t i = 0;
-    for(struct addrinfo *ai = res; ai; ai = ai->ai_next, i++) {
+    for(struct addrinfo *ai = res; ai && i < aiSize; ai = ai->ai_next, i++) {
         if(sockets[i] == UA_INVALID_FD)
             continue;
         UA_StatusCode rv = TCP_registerListenSocket(pcm, ai, sockets[i], hostname,
