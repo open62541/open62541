@@ -519,8 +519,10 @@ processHttpBody(UA_HttpListener *listener, UA_HttpServerSequence *sequence,
         /* Binary service decoding is shared with the TCP transport. */
         UA_Request request;
         UA_ServiceDescription *sd = NULL;
+        UA_DecodeBinaryOptions options = {0};
+        options.customTypes = serverCustomTypes(server);
         UA_StatusCode res = decodeBinaryServiceRequest(
-            server, body, &sd, &request, NULL, NULL);
+            body, &sd, &request, NULL, NULL, &options);
         if(res != UA_STATUSCODE_GOOD)
             return res;
         res = processDecodedHttpRequest(

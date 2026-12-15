@@ -1001,14 +1001,15 @@ FUNC_ENCODE_BINARY(ExtensionObject) {
 
 static status
 ExtensionObject_decodeBinaryContent(Ctx *ctx, UA_ExtensionObject *dst,
-                                    const UA_NodeId *typeId) {
+                                    UA_NodeId *typeId) {
     /* Lookup the datatype */
     const UA_DataType *type = UA_findDataTypeByBinaryInternal(ctx, typeId);
 
     /* Unknown type, just take the binary content */
     if(!type) {
         dst->encoding = UA_EXTENSIONOBJECT_ENCODED_BYTESTRING;
-        UA_NodeId_copy(typeId, &dst->content.encoded.typeId);
+        dst->content.encoded.typeId = *typeId; /* move to dst */
+        UA_NodeId_init(typeId);
         return DECODE_DIRECT(&dst->content.encoded.body, String); /* ByteString */
     }
 
