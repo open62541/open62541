@@ -704,6 +704,24 @@ getTargetFallback(UA_PubSubManager *psm, UA_DataSetReader *dsr, size_t index,
 }
 
 static UA_StatusCode
+writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteValue *wv) {
+    wv->nodeId = target->targetNodeId;
+    wv->attributeId = target->attributeId;
+    wv->indexRange = target->writeIndexRange;
+    if(target->attributeId != UA_ATTRIBUTEID_VALUE ||
+       target->overrideValueHandling != UA_OVERRIDEVALUEHANDLING_DISABLED)
+        return writeNoAsync(server, wv, UA_WRITE_SERVICE);
+
+    /* The reader supplies the status, so the caller only needs permission
+     * to write the target value. Keep callbacks in the calling session. */
+    UA_TargetVariablesDataType mapping = {1, target};
+    UA_StatusCode res = checkTargetVariables(server, &mapping);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return writeNoAsync(server, wv, UA_WRITE_SERVER_PROPERTY);
+}
+
+static UA_StatusCode
 updateTargetsForState(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     /* Translate the inactive reader state into target quality: communication
      * failure for Error, and out of service for Disabled or Paused. */
@@ -718,12 +736,8 @@ updateTargetsForState(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
         UA_WriteValue wv;
         UA_WriteValue_init(&wv);
         UA_StatusCode res = getTargetFallback(psm, dsr, i, badStatus, &wv.value);
-        if(res == UA_STATUSCODE_GOOD) {
-            wv.nodeId = tvs->targetVariables[i].targetNodeId;
-            wv.attributeId = tvs->targetVariables[i].attributeId;
-            wv.indexRange = tvs->targetVariables[i].writeIndexRange;
-            res = writeNoAsync(psm->drv.server, &wv, UA_WRITE_SERVICE);
-        }
+        if(res == UA_STATUSCODE_GOOD)
+            res = writeTargetFallback(psm->drv.server, &tvs->targetVariables[i], &wv);
         UA_DataValue_clear(&wv.value);
         if(res != UA_STATUSCODE_GOOD)
             result = res;
