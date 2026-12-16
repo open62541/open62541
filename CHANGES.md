@@ -156,6 +156,16 @@ The new `UA_CertificateUtils_checkPrivateKey` in
 `open62541/plugin/certificategroup.h` performs this check.
 `UA_CertificateUtils_checkKeyPair` still compares only the public keys.
 
+### UpdateCertificate checks the encoding of the PrivateKey
+
+The UpdateCertificate Method returns `BadNotSupported` if the PrivateKey is not
+encoded in the PrivateKeyFormat of the call. `PEM` is a PKCS #8 key that begins
+with `-----BEGIN PRIVATE KEY-----` and `PKCS8` is a DER-encoded PKCS #8 key.
+Before, every encoding that the crypto library detects was accepted with either
+format, also PKCS #1 (`BEGIN RSA PRIVATE KEY`) and SEC 1 (`BEGIN EC PRIVATE KEY`)
+keys. `openssl pkcs8 -topk8 -nocrypt` converts them.
+`UA_GDSReceiver_updateCertificate` still accepts all encodings.
+
 ### A CertificateGroup without verifyCertificate accepts all certificates
 
 `UA_CertificateGroup_AcceptAll` now leaves `verifyCertificate` NULL, and the
