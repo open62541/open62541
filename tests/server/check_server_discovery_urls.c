@@ -206,6 +206,12 @@ static const DiscoveryUrlCase cases[] = {
     /* Only one listen socket can be opened. But it serves both URLs. */
     {"same fixed port, different paths",
      {"opc.tcp://127.0.0.1:4840/a", "opc.tcp://127.0.0.1:4840/b"}, {NULL}, false, false},
+    /* The hostnames are served by the listen socket on all interfaces. So they
+     * are published even if they cannot be opened or resolved locally. */
+    {"hostname served by all interfaces",
+     {"opc.tcp://:4840/a", "opc.tcp://127.0.0.1:4840/b"}, {NULL}, false, false},
+    {"external hostname served by all interfaces",
+     {"opc.tcp://no-such-host.invalid:4840", "opc.tcp://:4840"}, {NULL}, false, true},
     {"same URL twice",
      {"opc.tcp://127.0.0.1:4840", "opc.tcp://127.0.0.1:4840"},
      {"opc.tcp://127.0.0.1:4840"}, false, false},
