@@ -721,7 +721,7 @@ UDP_bindListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *info,
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                           "UDP\t| Error opening the listen socket for "
                           "\"%s\" on port %u (Error: %s)",
-                          (unsigned)listenSocket, hoststr, *port, errno_str));
+                          hoststr, *port, errno_str));
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
