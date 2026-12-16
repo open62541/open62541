@@ -636,11 +636,12 @@ serverNetworkCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
         sc->state = state;
         sc->connectionId = connectionId;
         sc->connectionManager = cm;
+        sc->path = bpm->openingPath;
         *connectionContext = (void*)sc; /* Set the context pointer in the connection */
 
         /* An opening listener may not have its bound endpoint metadata yet. */
         if(state == UA_CONNECTIONSTATE_ESTABLISHED && bpm->addDiscoveryUrl)
-            bpm->addDiscoveryUrl(bpm, params);
+            bpm->addDiscoveryUrl(bpm, sc, params);
         return;
     }
 
@@ -679,7 +680,7 @@ serverNetworkCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
        sc->connectionId == connectionId) {
         sc->state = state;
         if(state == UA_CONNECTIONSTATE_ESTABLISHED && bpm->addDiscoveryUrl)
-            bpm->addDiscoveryUrl(bpm, params);
+            bpm->addDiscoveryUrl(bpm, sc, params);
         return;
     }
 
@@ -910,6 +911,7 @@ isTcpUrl(const UA_String *url) {
 
 static void
 addTcpDiscoveryUrl(UA_BinaryProtocolManager *bpm,
+                   const UA_ServerConnection *sc,
                    const UA_KeyValueMap *params) {
     const UA_UInt16 *port = (const UA_UInt16*)
         UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "listen-port"),
@@ -920,8 +922,13 @@ addTcpDiscoveryUrl(UA_BinaryProtocolManager *bpm,
     if(!port || !address)
         return;
 
+    /* Only IPv6 addresses contain a colon. They need brackets in the url. */
+    UA_Boolean ipv6 = address->length > 0 &&
+        memchr(address->data, ':', address->length) != NULL;
     char urlstr[1024];
-    mp_snprintf(urlstr, 1024, "opc.tcp://%S:%d", *address, *port);
+    mp_snprintf(urlstr, 1024, "opc.tcp://%s%S%s:%d%s%S", ipv6 ? "[" : "",
+                *address, ipv6 ? "]" : "", *port,
+                sc->path.length > 0 ? "/" : "", sc->path);
     UA_String discoveryServerUrl = UA_STRING(urlstr);
     UA_Server *server = bpm->drv.server;
 
@@ -985,9 +992,12 @@ createServerConnection(UA_BinaryProtocolManager *bpm,
         paramsMap.map = params;
         paramsMap.mapSize = paramsSize;
 
-        /* Open the server connection */
+        /* Open the server connection. The callback for every new server socket
+         * is called from within openConnection and takes over the path. */
+        bpm->openingPath = path;
         res = cm->openConnection(cm, &paramsMap, bpm, NULL,
                                  serverNetworkCallback);
+        bpm->openingPath = UA_STRING_NULL;
         if(res == UA_STATUSCODE_GOOD)
             return res;
     }
@@ -1043,16 +1053,17 @@ startTcpTransport(UA_BinaryProtocolManager *bpm) {
 
     /* Update the application description to include the server urls for
      * discovery. Don't add the urls with an empty host (listening on all
-     * interfaces) */
+     * interfaces) or with a dynamic port (port 0). For them, the listen sockets
+     * add the url with the hostname and port that are used. */
     for(size_t i = 0; i < config->serverUrlsSize; i++) {
         if(!isTcpUrl(&config->serverUrls[i]))
             continue;
         UA_String hostname = UA_STRING_NULL;
         UA_String path = UA_STRING_NULL;
-        UA_UInt16 port = 0;
+        UA_UInt16 port = 4840; /* default */
         retVal = UA_parseEndpointUrl(&config->serverUrls[i],
                                      &hostname, &port, &path);
-        if(retVal != UA_STATUSCODE_GOOD || hostname.length == 0)
+        if(retVal != UA_STATUSCODE_GOOD || hostname.length == 0 || port == 0)
             continue;
 
         addServerDiscoveryUrl(server, &config->serverUrls[i]);
