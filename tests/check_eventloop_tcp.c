@@ -12,6 +12,12 @@
 #include <stdlib.h>
 #include <check.h>
 
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+# include <netinet/in.h>
+# include <sys/socket.h>
+# include <unistd.h>
+#endif
+
 #ifdef UA_ARCHITECTURE_WIN32
 # define UA_TEST_EVENTLOOP_NEW UA_EventLoop_new_WIN32
 # define UA_TEST_TCP_MANAGER_NEW UA_ConnectionManager_new_WIN32_TCP
@@ -489,16 +495,53 @@ closeDynamicListeners(void) {
     el = NULL;
 }
 
+/* Connect to the port via the loopback address. Skip this if the host has no
+ * loopback address for the address family (e.g. without IPv6). */
+static void
+checkLoopbackConnect(int family, UA_UInt16 port) {
+    struct sockaddr_storage address;
+    memset(&address, 0, sizeof(address));
+    socklen_t size;
+    in_port_t *addressPort;
+    if(family == AF_INET6) {
+        struct sockaddr_in6 *address6 = (struct sockaddr_in6*)&address;
+        address6->sin6_family = AF_INET6;
+        address6->sin6_addr = in6addr_loopback;
+        addressPort = &address6->sin6_port;
+        size = sizeof(*address6);
+    } else {
+        struct sockaddr_in *address4 = (struct sockaddr_in*)&address;
+        address4->sin_family = AF_INET;
+        address4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addressPort = &address4->sin_port;
+        size = sizeof(*address4);
+    }
+
+    int fd = socket(family, SOCK_STREAM, 0);
+    if(fd < 0)
+        return;
+    if(bind(fd, (struct sockaddr*)&address, size) == 0) {
+        *addressPort = htons(port);
+        ck_assert_msg(connect(fd, (struct sockaddr*)&address, size) == 0,
+                      "No %s listen socket on port %u",
+                      (family == AF_INET6) ? "IPv6" : "IPv4", (unsigned)port);
+    }
+    ck_assert_int_eq(close(fd), 0);
+}
+
 START_TEST(listenTCPDynamicPortAllInterfacesSharesPort) {
     DynamicListeners listeners;
     openDynamicListeners(NULL, 0, &listeners);
 
-    /* Hosts without IPv6 have only one listen socket. Then the check below
-     * cannot fail. */
     ck_assert_uint_ge(listeners.count, 1);
     ck_assert_uint_ne(listeners.ports[0], 0);
     for(size_t i = 1; i < listeners.count; i++)
         ck_assert_uint_eq(listeners.ports[i], listeners.ports[0]);
+
+    /* The announced ports can be equal although a listen socket is missing or
+     * uses another port. So also connect to the port. */
+    checkLoopbackConnect(AF_INET, listeners.ports[0]);
+    checkLoopbackConnect(AF_INET6, listeners.ports[0]);
 
     closeDynamicListeners();
 } END_TEST
