@@ -472,6 +472,17 @@ removeListenSockets(void *application, UA_RegisteredFD *rfd) {
     return NULL;
 }
 
+static UA_Boolean
+isWildcardAddress(const struct sockaddr *addr) {
+    if(addr->sa_family == AF_INET)
+        return ((const struct sockaddr_in*)addr)->sin_addr.s_addr == htonl(INADDR_ANY);
+#if UA_IPV6
+    if(addr->sa_family == AF_INET6)
+        return IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6*)addr)->sin6_addr);
+#endif
+    return false;
+}
+
 /* Gets called when a new connection opens or if the listenSocket is closed */
 static void
 TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) {
@@ -794,6 +805,12 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
                 "TCP %" PRIuPTR " | Listening on %s%s%s:%u", newConn->rfd.connectionId,
                 strchr(addrstr, ':') ? "[" : "", addrstr,
                 strchr(addrstr, ':') ? "]" : "", (unsigned)port);
+
+    /* Clients cannot connect to a wildcard address. Announce the local hostname. */
+    if(isWildcardAddress(ai->ai_addr)) {
+        UA_gethostname(hoststr, UA_MAXHOSTNAME_LENGTH);
+        hostname = hoststr;
+    }
 
     /* Set up the callback parameters */
     UA_String listenAddress = UA_STRING((char*)(uintptr_t)hostname);

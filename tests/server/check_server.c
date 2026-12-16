@@ -1410,11 +1410,11 @@ START_TEST(listenerStateUpdates) {
     UA_KeyValueMap map = {2, params};
 
     void *listener = NULL;
-    bpm->openingPath = UA_STRING("plant");
+    bpm->openingUrl = UA_STRING("opc.tcp://:0/plant");
     if(_i & 1) {
         serverNetworkCallback(cm, 1, bpm, &listener, UA_CONNECTIONSTATE_OPENING,
                               &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
-        bpm->openingPath = UA_STRING_NULL; /* openConnection has returned */
+        bpm->openingUrl = UA_STRING_NULL; /* openConnection has returned */
         ck_assert_ptr_eq(listener, &bpm->serverConnections[0]);
         ck_assert_uint_eq(bpm->serverConnectionsSize, 1);
         ck_assert_uint_eq(bpm->serverConnections[0].state, UA_CONNECTIONSTATE_OPENING);
