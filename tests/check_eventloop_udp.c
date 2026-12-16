@@ -787,8 +787,9 @@ START_TEST(validationDoesNotBindOccupiedDestination) {
 } END_TEST
 
 /* With a dynamic port (port 0), sockets are assigned ports by the kernel. These
- * should be equal for IPv4 and IPv6, otherwise listen-address/listen-port pairs
- * are ambiguous. */
+ * should be equal for IPv4 and IPv6 sockets of the same hostname, otherwise
+ * listen-address/listen-port pairs are ambiguous. Different hostnames get their
+ * own port. */
 
 #define MAX_DYNAMIC_LISTENERS 8
 
@@ -822,10 +823,11 @@ boundPort(uintptr_t fd) {
     return ntohs(((struct sockaddr_in*)&address)->sin_port);
 }
 
-/* Open listen sockets with port 0 and check that all of them got the same
- * port. addresses == NULL listens on all interfaces. */
+/* Open listen sockets with port 0. addresses == NULL listens on all
+ * interfaces. */
 static void
-checkDynamicPortIsShared(const UA_String *addresses, size_t addressesSize) {
+openDynamicListeners(const UA_String *addresses, size_t addressesSize,
+                     DynamicListeners *listeners) {
     setupEL();
     ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
 
@@ -844,23 +846,17 @@ checkDynamicPortIsShared(const UA_String *addresses, size_t addressesSize) {
                            &addressVariant);
     }
 
-    DynamicListeners listeners;
-    memset(&listeners, 0, sizeof(listeners));
-    ck_assert_uint_eq(cm->openConnection(cm, &params, &listeners, NULL,
+    memset(listeners, 0, sizeof(*listeners));
+    ck_assert_uint_eq(cm->openConnection(cm, &params, listeners, NULL,
                                          dynamicListenerCallback),
                       UA_STATUSCODE_GOOD);
     UA_KeyValueMap_clear(&params);
-
-    /* Hosts without IPv6 have only one listen socket. Then the check below
-     * cannot fail. */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
-                "%u listen sockets opened with port 0", (unsigned)listeners.count);
-    ck_assert_uint_ge(listeners.count, 1);
-    UA_UInt16 firstPort = boundPort(listeners.ids[0]);
-    ck_assert_uint_ne(firstPort, 0);
-    for(size_t i = 1; i < listeners.count; i++)
-        ck_assert_uint_eq(boundPort(listeners.ids[i]), firstPort);
+                "%u listen sockets opened with port 0", (unsigned)listeners->count);
+}
 
+static void
+closeDynamicListeners(void) {
     el->stop(el);
     for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
         el->run(el, 1);
@@ -870,13 +866,37 @@ checkDynamicPortIsShared(const UA_String *addresses, size_t addressesSize) {
 }
 
 START_TEST(listenUDPDynamicPortAllInterfacesSharesPort) {
-    checkDynamicPortIsShared(NULL, 0);
+    DynamicListeners listeners;
+    openDynamicListeners(NULL, 0, &listeners);
+
+    /* Hosts without IPv6 have only one listen socket. Then the check below
+     * cannot fail. */
+    ck_assert_uint_ge(listeners.count, 1);
+    UA_UInt16 firstPort = boundPort(listeners.ids[0]);
+    ck_assert_uint_ne(firstPort, 0);
+    for(size_t i = 1; i < listeners.count; i++)
+        ck_assert_uint_eq(boundPort(listeners.ids[i]), firstPort);
+
+    closeDynamicListeners();
 } END_TEST
 
-START_TEST(listenUDPDynamicPortAddressListSharesPort) {
+/* Every entry of the address list gets its own port. Use the same address twice:
+ * If the port of the first entry was reused, it would be occupied for the second
+ * entry and the listen socket would be missing. */
+START_TEST(listenUDPDynamicPortAddressListSeparatePorts) {
     UA_String addresses[2] = {UA_STRING_STATIC("127.0.0.1"),
-                              UA_STRING_STATIC("::1")};
-    checkDynamicPortIsShared(addresses, 2);
+                              UA_STRING_STATIC("127.0.0.1")};
+    DynamicListeners listeners;
+    openDynamicListeners(addresses, 2, &listeners);
+
+    ck_assert_uint_eq(listeners.count, 2);
+    UA_UInt16 firstPort = boundPort(listeners.ids[0]);
+    UA_UInt16 secondPort = boundPort(listeners.ids[1]);
+    ck_assert_uint_ne(firstPort, 0);
+    ck_assert_uint_ne(secondPort, 0);
+    ck_assert_uint_ne(firstPort, secondPort);
+
+    closeDynamicListeners();
 } END_TEST
 #endif
 
@@ -886,7 +906,7 @@ int main(void) {
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
     tcase_add_test(tc, validationDoesNotBindOccupiedDestination);
     tcase_add_test(tc, listenUDPDynamicPortAllInterfacesSharesPort);
-    tcase_add_test(tc, listenUDPDynamicPortAddressListSharesPort);
+    tcase_add_test(tc, listenUDPDynamicPortAddressListSeparatePorts);
 #endif
     tcase_add_test(tc, listenUDP);
     tcase_add_test(tc, listenUDPAddressArrayUsesPerElementLength);

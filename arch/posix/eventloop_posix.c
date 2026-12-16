@@ -749,6 +749,99 @@ UA_EventLoopPOSIX_setReusable(UA_FD sockfd) {
     return (res == 0) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
 }
 
+UA_StatusCode
+UA_EventLoopPOSIX_getPort(UA_FD sockfd, UA_UInt16 *port) {
+    struct sockaddr_storage addr;
+    memset(&addr, 0, sizeof(addr));
+    socklen_t len = sizeof(addr);
+    if(UA_getsockname(sockfd, (struct sockaddr*)&addr, &len) != 0)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    switch(addr.ss_family) {
+    case AF_INET:
+        *port = ntohs(((struct sockaddr_in*)&addr)->sin_port);
+        return UA_STATUSCODE_GOOD;
+    case AF_INET6:
+        *port = ntohs(((struct sockaddr_in6*)&addr)->sin6_port);
+        return UA_STATUSCODE_GOOD;
+    default:
+        errno = EAFNOSUPPORT;
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+}
+
+/* A dynamic port chosen for the first address can be in use for another one.
+ * Then start over with a new dynamic port, at most this often. */
+#define UA_MAXDYNAMICPORTATTEMPTS 5
+
+UA_StatusCode
+UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
+                                    struct addrinfo *addresses, UA_UInt16 port,
+                                    UA_BindListenSocketCallback bindSocket,
+                                    UA_RegisterListenSocketCallback registerSocket,
+                                    const void *listenArgs) {
+    UA_LOCK_ASSERT(&((UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop)->elMutex);
+
+    size_t socketsSize = 0;
+    for(struct addrinfo *ai = addresses; ai; ai = ai->ai_next)
+        socketsSize++;
+    UA_FD *sockets = (UA_FD*)UA_malloc(socketsSize * sizeof(UA_FD));
+    if(!sockets)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    /* Bind all addresses before any listen socket is announced */
+    UA_StatusCode firstError;
+    UA_UInt16 listenPort;
+    for(size_t attempt = 1; ; attempt++) {
+        firstError = UA_STATUSCODE_GOOD;
+        listenPort = port;
+        UA_Boolean retry = false;
+        size_t i = 0;
+        for(struct addrinfo *ai = addresses; ai && i < socketsSize; ai = ai->ai_next, i++) {
+            UA_Boolean addrInUse = false;
+            UA_StatusCode res = bindSocket(pcm, ai, &listenPort, listenArgs,
+                                           &sockets[i], &addrInUse);
+            if(res == UA_STATUSCODE_GOOD)
+                continue;
+            sockets[i] = UA_INVALID_FD;
+            if(firstError == UA_STATUSCODE_GOOD)
+                firstError = res;
+            /* The dynamic port chosen for a previous address is in use */
+            if(addrInUse && port == 0 && listenPort != 0 &&
+               attempt < UA_MAXDYNAMICPORTATTEMPTS) {
+                retry = true;
+                break;
+            }
+        }
+        if(!retry)
+            break;
+        /* Close the sockets and start over with a new dynamic port */
+        while(i > 0) {
+            i--;
+            if(sockets[i] != UA_INVALID_FD)
+                UA_close(sockets[i]);
+        }
+    }
+
+    /* Register the bound sockets and announce them */
+    UA_Boolean anyListenSocket = false;
+    size_t i = 0;
+    for(struct addrinfo *ai = addresses; ai && i < socketsSize; ai = ai->ai_next, i++) {
+        if(sockets[i] == UA_INVALID_FD)
+            continue;
+        UA_StatusCode res = registerSocket(pcm, ai, listenPort, listenArgs, sockets[i]);
+        if(res == UA_STATUSCODE_GOOD)
+            anyListenSocket = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = res;
+    }
+    UA_free(sockets);
+
+    if(anyListenSocket)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
+}
+
 /************************/
 /* Select / epoll Logic */
 /************************/
