@@ -3526,6 +3526,35 @@ START_TEST(UA_Int64_NoDigit_json_decode) {
 }
 END_TEST
 
+START_TEST(UA_Int64_TrailingControlByte_json_decode) {
+    UA_Variant out;
+    UA_Variant_init(&out);
+    /* 0x01 is not whitespace and must not be skipped after the digits */
+    UA_ByteString buf = UA_STRING("{\"UaType\":8,\"Value\":\"12\x01\"}");
+    // when
+
+    UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    // then
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+
+    UA_Variant_clear(&out);
+}
+END_TEST
+
+START_TEST(UA_UInt64_TrailingControlByte_json_decode) {
+    UA_Variant out;
+    UA_Variant_init(&out);
+    UA_ByteString buf = UA_STRING("{\"UaType\":9,\"Value\":\"12\x01\"}");
+    // when
+
+    UA_StatusCode retval = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    // then
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+
+    UA_Variant_clear(&out);
+}
+END_TEST
+
 START_TEST(UA_Float_json_decode) {
     UA_Variant out;
     UA_Variant_init(&out);
@@ -5720,6 +5749,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_Int64_TooBig_json_decode);
     tcase_add_test(tc_json_decode, UA_Int64_OverflowWrapped_json_decode);
     tcase_add_test(tc_json_decode, UA_Int64_NoDigit_json_decode);
+    tcase_add_test(tc_json_decode, UA_Int64_TrailingControlByte_json_decode);
 
     tcase_add_test(tc_json_decode, UA_UInt64_json_decode_wrapped);
     tcase_add_test(tc_json_decode, UA_UInt64_json_decode_unwrapped);
@@ -5727,6 +5757,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_UInt64_Max_json_decode);
     tcase_add_test(tc_json_decode, UA_UInt64_Overflow_json_decode);
     tcase_add_test(tc_json_decode, UA_UInt64_OverflowWrapped_json_decode);
+    tcase_add_test(tc_json_decode, UA_UInt64_TrailingControlByte_json_decode);
 
     tcase_add_test(tc_json_decode, UA_Float_json_decode);
     tcase_add_test(tc_json_decode, UA_Float_json_one_decode);

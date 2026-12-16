@@ -575,7 +575,8 @@ cj5_get_float(const cj5_result *r, unsigned int tok_index, double *out) {
     // There must only be whitespace between the end of the parsed number and
     // the end of the token
     for(size_t i = parsed; i < toksize; i++) {
-        if(tokstr[i] != ' ' && tokstr[i] -'\t' >= 5)
+        unsigned char c = (unsigned char)tokstr[i];
+        if(c != ' ' && (c < '\t' || c > '\r'))
             return CJ5_ERROR_INVALID;
     }
 
