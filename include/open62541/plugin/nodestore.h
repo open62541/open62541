@@ -367,6 +367,8 @@ typedef struct {
                            * background. Only dynamic variables conserve source
                            * and server timestamp for the value attribute.
                            * Static variables have timestamps of "now". */
+    UA_UInt32 accessLevelExFlags; /* Bits 8-31 of AccessLevelEx, with bits 0-7 cleared.
+                                   * The low byte is stored in accessLevel. */
 } UA_VariableNode;
 
 /**

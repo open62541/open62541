@@ -3,6 +3,13 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Extended access flags in the nodestore
+
+`UA_VariableNode` now stores bits 8 through 31 of `AccessLevelEx` in
+`accessLevelExFlags`. The low byte remains in `accessLevel`. Rebuild custom
+nodestores with the updated header, initialize the new field to zero and
+preserve it when copying nodes.
+
 ### Node ownership and locking
 
 Node constructors use the current owner, which defaults to the application
