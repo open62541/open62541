@@ -342,6 +342,7 @@ if(UA_ARCHITECTURE_POSIX)
     endif()
     if(NOT UA_ARCHITECTURE_LWIP)
         ua_add_test(check_eventloop_tcp_candidates.c)
+        ua_add_test(check_eventloop_listen_sockets.c)
     endif()
 endif()
 

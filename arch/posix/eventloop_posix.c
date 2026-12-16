@@ -774,6 +774,14 @@ UA_EventLoopPOSIX_getPort(UA_FD sockfd, UA_UInt16 *port) {
  * Then start over with a new dynamic port, at most this often. */
 #define UA_MAXDYNAMICPORTATTEMPTS 5
 
+static void
+closeRejectedSockets(UA_FD *rejected, size_t *rejectedSize) {
+    while(*rejectedSize > 0) {
+        (*rejectedSize)--;
+        UA_close(rejected[*rejectedSize]);
+    }
+}
+
 UA_StatusCode
 UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
                                     struct addrinfo *addresses, UA_UInt16 port,
@@ -788,6 +796,11 @@ UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
     UA_FD *sockets = (UA_FD*)UA_malloc(socketsSize * sizeof(UA_FD));
     if(!sockets)
         return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    /* Every retry keeps one socket bound to the rejected dynamic port. Otherwise
+     * the OS can choose the same port again. */
+    UA_FD rejected[UA_MAXDYNAMICPORTATTEMPTS];
+    size_t rejectedSize = 0;
 
     /* Bind all addresses before any listen socket is announced */
     UA_StatusCode firstError;
@@ -806,22 +819,39 @@ UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
             sockets[i] = UA_INVALID_FD;
             if(firstError == UA_STATUSCODE_GOOD)
                 firstError = res;
-            /* The dynamic port chosen for a previous address is in use */
-            if(addrInUse && port == 0 && listenPort != 0 &&
-               attempt < UA_MAXDYNAMICPORTATTEMPTS) {
-                retry = true;
+            if(!addrInUse || port != 0)
+                continue;
+            /* Retry if the dynamic port chosen for a previous address is in use.
+             * Or if no dynamic port is left besides the rejected ones. */
+            retry = (listenPort != 0) ? (attempt < UA_MAXDYNAMICPORTATTEMPTS) :
+                (rejectedSize > 0);
+            if(retry)
                 break;
-            }
         }
         if(!retry)
             break;
-        /* Close the sockets and start over with a new dynamic port */
-        while(i > 0) {
-            i--;
-            if(sockets[i] != UA_INVALID_FD)
-                UA_close(sockets[i]);
+
+        /* Start over with a new dynamic port. Keep the first socket that was
+         * bound to the rejected port and close the others. */
+        UA_Boolean keep = true;
+        for(size_t j = 0; j < i; j++) {
+            if(sockets[j] == UA_INVALID_FD)
+                continue;
+            if(keep)
+                rejected[rejectedSize++] = sockets[j];
+            else
+                UA_close(sockets[j]);
+            keep = false;
+        }
+
+        /* No other port is left. Release the rejected ports for a last attempt
+         * that opens what is possible. */
+        if(listenPort == 0) {
+            closeRejectedSockets(rejected, &rejectedSize);
+            attempt = UA_MAXDYNAMICPORTATTEMPTS;
         }
     }
+    closeRejectedSockets(rejected, &rejectedSize);
 
     /* Register the bound sockets and announce them */
     UA_Boolean anyListenSocket = false;
