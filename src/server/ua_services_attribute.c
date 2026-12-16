@@ -821,10 +821,8 @@ Operation_ReadWithNode(UA_Server *server, const UA_Node *node,
         break;
     case UA_ATTRIBUTEID_ACCESSLEVELEX: {
         CHECK_NODECLASS(UA_NODECLASS_VARIABLE);
-        /* The normal AccessLevelEx contains the lowest 8 bits from the normal AccessLevel.
-         * In our case, all other bits are zero. */
-        const UA_Byte accessLevel = *((const UA_Byte*)(&node->variableNode.accessLevel));
-        UA_UInt32 accessLevelEx = accessLevel & 0xFF;
+        UA_UInt32 accessLevelEx = node->variableNode.accessLevelExFlags |
+            node->variableNode.accessLevel;
         retval = UA_Variant_setScalarCopy(&v->value, &accessLevelEx,
                                           &UA_TYPES[UA_TYPES_UINT32]);
 
@@ -2373,6 +2371,7 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
         CHECK_USERWRITEMASK(UA_WRITEMASK_ACCESSLEVELEX);
         CHECK_DATATYPE_SCALAR(UINT32);
         node->variableNode.accessLevel = (UA_Byte)(*(const UA_UInt32*)value & 0xFF);
+        node->variableNode.accessLevelExFlags = *(const UA_UInt32*)value & 0xFFFFFF00u;
         break;
     case UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL:
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE);

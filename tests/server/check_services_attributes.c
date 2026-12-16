@@ -812,9 +812,8 @@ START_TEST(ReadSingleAttributeAccessLevelExWithoutTimestamp) {
 
     ck_assert_uint_eq(0, resp.value.arrayLength);
     ck_assert(&UA_TYPES[UA_TYPES_UINT32] == resp.value.type);
-    // set by default
-    ck_assert_int_eq(*(UA_Byte*)resp.value.data, UA_ACCESSLEVELMASK_READ |
-                     UA_ACCESSLEVELMASK_STATUSWRITE | UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
+    ck_assert_uint_eq(*(UA_UInt32*)resp.value.data, UA_ACCESSLEVELMASK_READ |
+                      UA_ACCESSLEVELMASK_STATUSWRITE | UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
     UA_DataValue_clear(&resp);
 } END_TEST
 
@@ -2058,14 +2057,32 @@ START_TEST(WriteAccessLevel_Success) {
 
 START_TEST(WriteAccessLevelEx_Success) {
     UA_NodeId nodeId = UA_NODEID_STRING(1, "the.answer");
-    UA_UInt32 alEx = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
-    UA_StatusCode retval = UA_Server_writeAccessLevelEx(server, nodeId, alEx);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    UA_UInt32 alEx = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
+        UA_ACCESSLEVELEXTYPE_NONVOLATILE;
+    ck_assert_uint_eq(UA_Server_writeAccessLevelEx(server, nodeId, alEx), UA_STATUSCODE_GOOD);
 
     UA_UInt32 readAlEx;
-    retval = UA_Server_readAccessLevelEx(server, nodeId, &readAlEx);
-    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readAccessLevelEx(server, nodeId, &readAlEx), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(readAlEx, alEx);
+    UA_Byte al;
+    ck_assert_uint_eq(UA_Server_readAccessLevel(server, nodeId, &al), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(al, UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
+
+    /* A nodestore copy and a write to the low byte must preserve the flags. */
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    UA_Node *copy;
+    ck_assert_uint_eq(ns->getNodeCopy(ns, &nodeId, &copy), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(ns->replaceNode(ns, copy), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, nodeId, UA_ACCESSLEVELMASK_READ),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readAccessLevelEx(server, nodeId, &readAlEx), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(readAlEx, UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELEXTYPE_NONVOLATILE);
+
+    /* A full write can clear the flags again. */
+    ck_assert_uint_eq(UA_Server_writeAccessLevelEx(server, nodeId, UA_ACCESSLEVELMASK_WRITE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readAccessLevelEx(server, nodeId, &readAlEx), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(readAlEx, UA_ACCESSLEVELMASK_WRITE);
 } END_TEST
 
 START_TEST(WriteExecutable_Success) {
