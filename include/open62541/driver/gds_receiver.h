@@ -284,7 +284,7 @@ typedef struct UA_ManagedApplication {
     /* Apply the changes of a transaction (ApplyChanges). Apply all changes or
      * no changes. If the callback fails, the receiver returns its error to the
      * Client. The transaction ends in both cases. If NULL, the TrustLists are
-     * read-only. 
+     * read-only.
      *
      * @param server The server of the GDS Receiver driver.
      * @param applicationId The NodeId of the managed application.

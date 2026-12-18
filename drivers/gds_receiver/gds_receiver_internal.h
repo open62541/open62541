@@ -176,6 +176,7 @@ typedef struct {
 
 /* The Methods of the ServerConfiguration and of its TrustLists */
 #define UA_GDSRECEIVER_METHODS 12
+#define UA_GDSRECEIVER_TYPEMETHODS 13
 
 /* PrivateKey formats that UpdateCertificate can accept: PEM and PKCS8 */
 #define UA_GDSRECEIVER_PRIVATEKEYFORMATS 2
@@ -202,8 +203,8 @@ struct UA_GDSReceiverContext {
     LIST_HEAD(, UA_GDSManagedApplication) managedApplications;
     /* The Methods of the types that have a callback for the managed
      * applications */
-    size_t typeMethodIdsSize;
-    UA_NodeId *typeMethodIds;
+    size_t installedTypeMethods[UA_GDSRECEIVER_TYPEMETHODS];
+    UA_SavedMethod savedTypeMethods[UA_GDSRECEIVER_TYPEMETHODS];
     size_t pendingDelayedCallbacks;
     /* The PrivateKey formats that UpdateCertificate accepts. Bit i stands for
      * the i-th known format. Set from the private-key-formats parameter. */
@@ -359,11 +360,11 @@ UA_GDSReceiver_addManagedApplicationNodes(UA_GDSReceiverContext *ctx);
 
 /* Remove the Objects that the receiver added and the callbacks from the
  * Methods of the ServerConfigurationType */
-void
+UA_StatusCode
 UA_GDSReceiver_removeManagedApplicationNodes(UA_GDSReceiverContext *ctx);
 
 /* Free all managed applications */
-void
+UA_StatusCode
 UA_GDSReceiver_clearManagedApplications(UA_GDSReceiverContext *ctx);
 
 #ifdef UA_ENABLE_RBAC

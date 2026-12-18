@@ -2246,6 +2246,135 @@ START_TEST(managedApplicationTrustListTypeMethod) {
     clearTrustListCallback();
 } END_TEST
 
+static UA_StatusCode
+applicationMethodCallback(UA_Server *s, const UA_NodeId *sessionId,
+                          void *sessionContext, const UA_NodeId *methodId,
+                          void *methodContext, const UA_NodeId *objectId,
+                          void *objectContext, size_t inputSize,
+                          const UA_Variant *input, size_t outputSize,
+                          UA_Variant *output) {
+    return UA_STATUSCODE_BADNOTIMPLEMENTED;
+}
+
+static int applicationMethodContext;
+
+/* The receiver installed the Method, or it has the callback and the context
+ * of the application */
+static void
+assertMethodInstalled(const UA_NodeId *methodId, UA_Boolean installed) {
+    UA_MethodCallback callback = NULL;
+    void *context = NULL;
+    UA_NodeLockMask mask = 0;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, *methodId,
+                                                      &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeContext(server, *methodId, &context),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, *methodId, &mask),
+                      UA_STATUSCODE_GOOD);
+    if(!installed) {
+        ck_assert(callback == applicationMethodCallback);
+        ck_assert_ptr_eq(context, &applicationMethodContext);
+        ck_assert_uint_eq(mask, 0);
+        return;
+    }
+    ck_assert(callback != NULL && callback != applicationMethodCallback);
+    ck_assert_ptr_eq(context, receiver);
+    ck_assert_uint_eq(mask, UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, *methodId,
+                                                      applicationMethodCallback),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+}
+
+/* The receiver installs the Methods of the types that the Object references
+ * like the Methods of the ServerConfiguration: it locks them and restores the
+ * callback and the context of the application when it stops. Variant 1 copies
+ * the Methods into the Object. The receiver locks the copies and leaves the
+ * Methods of the types alone that the Object does not reference. */
+START_TEST(managedApplicationTypeMethodsRestored) {
+    UA_Boolean copyMethods = (_i == 1);
+    UA_Server_getConfig(server)->copyMethodsOnInstances = copyMethods;
+
+    /* GetCertificates is optional and never copied */
+    const UA_NodeId typeMethods[2] = {
+        UA_NS0ID(SERVERCONFIGURATIONTYPE_GETCERTIFICATES),
+        UA_NS0ID(SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST)
+    };
+    for(size_t i = 0; i < 2; i++) {
+        ck_assert_uint_eq(UA_Server_setMethodNodeCallback(
+                              server, typeMethods[i], applicationMethodCallback),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setNodeContext(server, typeMethods[i],
+                                                   &applicationMethodContext),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           &app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    startup();
+    assertMethodInstalled(&typeMethods[0], true);
+    assertMethodInstalled(&typeMethods[1], !copyMethods);
+    if(copyMethods) {
+        UA_QualifiedName methodName = UA_QUALIFIEDNAME(0, "CreateSigningRequest");
+        UA_NodeId copyId = findChildNodeId(&app.nodeId, 1, &methodName);
+        ck_assert_uint_ne(copyId.namespaceIndex, 0);
+        assertMethodInstalled(&copyId, true);
+        UA_NodeId_clear(&copyId);
+    }
+
+    /* The Methods stay installed until the receiver stops */
+    ck_assert_uint_eq(UA_GDSReceiver_removeManagedApplication(receiver,
+                                                              app.nodeId),
+                      UA_STATUSCODE_GOOD);
+    assertMethodInstalled(&typeMethods[0], true);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    serverStarted = false;
+    for(size_t i = 0; i < 2; i++)
+        assertMethodInstalled(&typeMethods[i], false);
+    UA_NodeId_clear(&app.nodeId);
+} END_TEST
+
+/* The receiver cannot add an application whose Object references a Method of
+ * a type that the application locked */
+START_TEST(managedApplicationTypeMethodLocked) {
+    UA_NodeId methodId = UA_NS0ID(SERVERCONFIGURATIONTYPE_GETCERTIFICATES);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, methodId,
+                                                      applicationMethodCallback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, methodId,
+                                             UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    startup();
+
+    UA_ManagedApplication app;
+    initManagedApplication(&app);
+    app.nodeId = UA_NODEID_NUMERIC(1, 70001);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert(!nodeExists(app.nodeId));
+    UA_MethodCallback callback = NULL;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, methodId,
+                                                      &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(callback == applicationMethodCallback);
+
+    /* After the unlock, the receiver adds the application */
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, methodId, 0),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
+                                                           NULL),
+                      UA_STATUSCODE_GOOD);
+    assertManagedApplicationNode(&app);
+} END_TEST
+
 /* Removing the application closes its open TrustLists */
 START_TEST(managedApplicationRemoveWithOpenTrustList) {
     startup();
@@ -5114,6 +5243,8 @@ main(void) {
 #endif
     tcase_add_loop_test(tc, managedApplicationTrustListOpenWithMasks, 0, 8);
     tcase_add_test(tc, managedApplicationTrustListTypeMethod);
+    tcase_add_loop_test(tc, managedApplicationTypeMethodsRestored, 0, 2);
+    tcase_add_test(tc, managedApplicationTypeMethodLocked);
     tcase_add_loop_test(tc, managedApplicationTrustListUpdate, 0, 4);
     tcase_add_loop_test(tc, managedApplicationTrustListVerification, 0, 4);
     tcase_add_test(tc, managedApplicationApplyChangesFails);

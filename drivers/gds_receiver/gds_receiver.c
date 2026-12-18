@@ -2055,8 +2055,12 @@ static void
 gdsReceiverStop(UA_Driver *drv) {
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
     if(ctx->initialized) {
-        UA_GDSReceiver_removeManagedApplicationNodes(ctx);
-        UA_StatusCode res = UA_GDSReceiver_stopTrustLists(ctx);
+        UA_StatusCode res = UA_GDSReceiver_removeManagedApplicationNodes(ctx);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_WARNING(UA_Server_getConfig(drv->server)->logging, UA_LOGCATEGORY_SERVER,
+                           "GDS managed application cleanup deferred: %s",
+                           UA_StatusCode_name(res));
+        res = UA_GDSReceiver_stopTrustLists(ctx);
         if(res != UA_STATUSCODE_GOOD)
             UA_LOG_WARNING(UA_Server_getConfig(drv->server)->logging, UA_LOGCATEGORY_SERVER,
                            "GDS TrustList cleanup deferred: %s", UA_StatusCode_name(res));
@@ -2091,7 +2095,9 @@ gdsReceiverFree(UA_Driver *drv) {
     res = clearNS0PushManagement(ctx);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    UA_GDSReceiver_clearManagedApplications(ctx);
+    res = UA_GDSReceiver_clearManagedApplications(ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     UA_GDSTransaction_clear(&ctx->transaction);
     UA_KeyValueMap_clear(&drv->params);
 
