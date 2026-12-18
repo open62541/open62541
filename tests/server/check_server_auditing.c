@@ -527,11 +527,11 @@ START_TEST(MethodAudit_hiddenByDefault) {
     case 2: methodId = UA_NODEID_STRING(0, "GetMonitoredItems"); break;
     case 3: inSize = 2; break;
     case 4: outSize = 1; break;
-    case 5: inSize = outSize = 64; break;
+    case 5: inSize = outSize = UA_MAX_METHOD_ARGUMENTS; break;
     }
     UA_UInt32 value = 42;
-    UA_Variant args[64];
-    for(size_t i = 0; i < 64; i++)
+    UA_Variant args[UA_MAX_METHOD_ARGUMENTS];
+    for(size_t i = 0; i < UA_MAX_METHOD_ARGUMENTS; i++)
         UA_Variant_setScalar(&args[i], &value, &UA_TYPES[UA_TYPES_UINT32]);
     UA_StatusCode status = (_i == 2) ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_GOOD;
     lockServer(server);
