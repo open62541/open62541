@@ -447,10 +447,10 @@ START_TEST(ToggleWriteUpdateFlag) {
     ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
 } END_TEST
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
 /* Secrets in the AuditUpdateMethodEvents, on a server without a server
  * thread */
 
+static UA_Variant capturedMethodId, capturedStatus;
 static UA_Variant capturedInputs;  /* /InputArguments of a Method call */
 static UA_Variant capturedOutputs; /* /OutputArguments of a Method call */
 
@@ -469,6 +469,8 @@ secretsAuditCb(UA_Server *s, UA_ApplicationNotificationType type,
                const UA_KeyValueMap payload) {
     (void)s;
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_UPDATE_METHOD) {
+        capturePayloadValue(&payload, "/MethodId", &capturedMethodId);
+        capturePayloadValue(&payload, "/StatusCodeId", &capturedStatus);
         capturePayloadValue(&payload, "/InputArguments", &capturedInputs);
         capturePayloadValue(&payload, "/OutputArguments", &capturedOutputs);
     }
@@ -491,30 +493,82 @@ static void teardownSecrets(void) {
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
     server = NULL;
+    UA_Variant_clear(&capturedMethodId);
+    UA_Variant_clear(&capturedStatus);
     UA_Variant_clear(&capturedInputs);
     UA_Variant_clear(&capturedOutputs);
 }
 
-/* Argument names that carry secrets (Part 12, 14, 18 and 22) */
-static const char *secretArgumentNames[] = {
-    "PrivateKey", "CredentialSecret", "Password", "OldPassword", "NewPassword",
-    "Keys", "CurrentKey", "FutureKeys"};
+static void
+assertPublished(const UA_Variant *published, size_t size,
+                const UA_Variant *original, UA_UInt32 allowed) {
+    ck_assert(published->type == &UA_TYPES[UA_TYPES_VARIANT]);
+    ck_assert_uint_eq(published->arrayLength, size);
+    const UA_Variant *args = (const UA_Variant*)published->data;
+    for(size_t i = 0; i < size; i++, allowed >>= 1) {
+        ck_assert(!UA_Variant_isEmpty(&original[i]));
+        if(allowed & 1u)
+            ck_assert(UA_Variant_equal(&args[i], &original[i]));
+        else
+            ck_assert(UA_Variant_isEmpty(&args[i]));
+    }
+    ck_assert_uint_eq(allowed, 0);
+}
 
+/* Only the exact NS0 MethodId and both expected counts can opt into
+ * publishing arguments. Even failed calls retain the audit metadata. */
+START_TEST(MethodAudit_hiddenByDefault) {
+    UA_NodeId objectId = UA_NS0ID(SERVER);
+    UA_NodeId methodId = UA_NS0ID(SERVER_GETMONITOREDITEMS);
+    size_t inSize = 1, outSize = 2;
+    switch(_i) {
+    case 0: methodId = UA_NODEID_NUMERIC(0, 999999); break;
+    case 1: methodId.namespaceIndex = 1; break;
+    case 2: methodId = UA_NODEID_STRING(0, "GetMonitoredItems"); break;
+    case 3: inSize = 2; break;
+    case 4: outSize = 1; break;
+    case 5: inSize = outSize = 64; break;
+    }
+    UA_UInt32 value = 42;
+    UA_Variant args[64];
+    for(size_t i = 0; i < 64; i++)
+        UA_Variant_setScalar(&args[i], &value, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_StatusCode status = (_i == 2) ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_GOOD;
+    lockServer(server);
+    auditMethodUpdateEvent(server, NULL, &server->adminSession, status == UA_STATUSCODE_GOOD,
+                           &objectId, &methodId, status, inSize, args, outSize, args);
+    unlockServer(server);
+    ck_assert(UA_Variant_hasScalarType(&capturedMethodId, &UA_TYPES[UA_TYPES_NODEID]));
+    ck_assert(UA_NodeId_equal((UA_NodeId*)capturedMethodId.data, &methodId));
+    ck_assert(UA_Variant_hasScalarType(&capturedStatus, &UA_TYPES[UA_TYPES_STATUSCODE]));
+    ck_assert_uint_eq(*(UA_StatusCode*)capturedStatus.data, status);
+    assertPublished(&capturedInputs, inSize, args, 0);
+    assertPublished(&capturedOutputs, outSize, args, 0);
+} END_TEST
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+/* Check the positions against the argument names in the standard NodeSet. */
 static UA_Boolean
-isSecretArgument(const UA_String *name) {
-    for(size_t i = 0; i < sizeof(secretArgumentNames) / sizeof(char*); i++) {
-        UA_String secret = UA_STRING((char*)(uintptr_t)secretArgumentNames[i]);
-        if(UA_String_equal(name, &secret))
+isPublicArgument(const UA_String *name) {
+    static const char *names[] = {
+        "CertificateGroupId", "CertificateTypeId", "Certificate", "IssuerCertificates",
+        "PrivateKeyFormat", "ApplyChangesRequired", "CredentialId", "CertificateThumbprint",
+        "SecurityPolicyUri", "UserName", "SecurityGroupId", "StartingTokenId",
+        "RequestedKeyCount", "FirstTokenId", "TimeToNextKey", "KeyLifetime",
+        "CurrentTokenId", "SubscriptionId", "ServerHandles", "ClientHandles"
+    };
+    for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        UA_String arg = UA_STRING((char*)(uintptr_t)names[i]);
+        if(UA_String_equal(name, &arg))
             return true;
     }
     return false;
 }
 
-/* The declared arguments of a Method with default values of their types. Bit i
- * of secrets is set if argument i carries a secret. */
+/* The declared arguments of a Method with default values of their types. */
 static size_t
 defaultArguments(const UA_NodeId methodId, const char *property, UA_Variant *out,
-                 UA_UInt32 *secrets) {
+                 UA_UInt32 *allowed) {
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = methodId;
@@ -534,7 +588,7 @@ defaultArguments(const UA_NodeId methodId, const char *property, UA_Variant *out
     }
     UA_BrowseResult_clear(&br);
     ck_assert_uint_le(v.arrayLength, 8);
-    *secrets = 0;
+    *allowed = 0;
     const UA_Argument *args = (const UA_Argument*)v.data;
     for(size_t i = 0; i < v.arrayLength; i++) {
         const UA_DataType *type = UA_findDataType(&args[i].dataType);
@@ -543,8 +597,8 @@ defaultArguments(const UA_NodeId methodId, const char *property, UA_Variant *out
             UA_Variant_setArray(&out[i], UA_Array_new(1, type), 1, type);
         else
             UA_Variant_setScalar(&out[i], UA_new(type), type);
-        if(isSecretArgument(&args[i].name))
-            *secrets |= 1u << i;
+        if(isPublicArgument(&args[i].name))
+            *allowed |= 1u << i;
     }
     size_t size = v.arrayLength;
     UA_Variant_clear(&v);
@@ -557,21 +611,12 @@ clearArguments(UA_Variant *args, size_t size) {
         UA_Variant_clear(&args[i]);
 }
 
-static void
-assertRedacted(const UA_Variant *published, size_t size, UA_UInt32 secrets) {
-    ck_assert(published->type == &UA_TYPES[UA_TYPES_VARIANT]);
-    ck_assert_uint_eq(published->arrayLength, size);
-    for(size_t i = 0; i < size; i++)
-        ck_assert_msg(UA_Variant_isEmpty(&((UA_Variant*)published->data)[i]) ==
-                      ((secrets & (1u << i)) != 0), "argument %u", (unsigned)i);
-}
-
 /* The audited Method and the Method that declares its arguments. Instances
  * reference the Methods of their type. */
 static const struct {
     UA_UInt32 methodId;
     UA_UInt32 declarationId;
-} secretMethods[] = {
+} auditMethods[] = {
     {UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
      UA_NS0ID_SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE},
     {UA_NS0ID_SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE,
@@ -594,55 +639,30 @@ static const struct {
      UA_NS0ID_PUBLISHSUBSCRIBETYPE_SETSECURITYKEYS},
     {UA_NS0ID_PUBLISHSUBSCRIBETYPE_SETSECURITYKEYS,
      UA_NS0ID_PUBLISHSUBSCRIBETYPE_SETSECURITYKEYS},
-    /* No secret */
+    {UA_NS0ID_SERVERTYPE_GETMONITOREDITEMS, UA_NS0ID_SERVERTYPE_GETMONITOREDITEMS},
     {UA_NS0ID_SERVER_GETMONITOREDITEMS, UA_NS0ID_SERVERTYPE_GETMONITOREDITEMS}
 };
 
-/* The AuditUpdateMethodEvent omits the arguments whose declared name marks a
- * secret. The arguments of the caller are not changed. */
-START_TEST(MethodAudit_omitsSecrets) {
-    UA_NodeId methodId = UA_NODEID_NUMERIC(0, secretMethods[_i].methodId);
-    UA_NodeId declarationId = UA_NODEID_NUMERIC(0, secretMethods[_i].declarationId);
+START_TEST(MethodAudit_publishesAllowedArguments) {
+    UA_NodeId methodId = UA_NODEID_NUMERIC(0, auditMethods[_i].methodId);
+    UA_NodeId declarationId = UA_NODEID_NUMERIC(0, auditMethods[_i].declarationId);
     UA_Variant in[8], out[8];
-    UA_UInt32 secretIn, secretOut;
-    size_t inSize = defaultArguments(declarationId, "InputArguments", in, &secretIn);
-    size_t outSize = defaultArguments(declarationId, "OutputArguments", out, &secretOut);
-    ck_assert((secretIn | secretOut) != 0 ||
-              secretMethods[_i].methodId == UA_NS0ID_SERVER_GETMONITOREDITEMS);
+    UA_UInt32 allowedIn, allowedOut;
+    size_t inSize = defaultArguments(declarationId, "InputArguments", in, &allowedIn);
+    size_t outSize = defaultArguments(declarationId, "OutputArguments", out, &allowedOut);
+    ck_assert_uint_gt(inSize, 0);
 
     UA_NodeId objectId = UA_NS0ID(SERVER);
     lockServer(server);
     auditMethodUpdateEvent(server, NULL, &server->adminSession, true, &objectId,
                            &methodId, UA_STATUSCODE_GOOD, inSize, in, outSize, out);
     unlockServer(server);
-    assertRedacted(&capturedInputs, inSize, secretIn);
-    assertRedacted(&capturedOutputs, outSize, secretOut);
-    for(size_t i = 0; i < inSize; i++)
-        ck_assert(!UA_Variant_isEmpty(&in[i]));
-    for(size_t i = 0; i < outSize; i++)
-        ck_assert(!UA_Variant_isEmpty(&out[i]));
+    assertPublished(&capturedInputs, inSize, in, allowedIn);
+    assertPublished(&capturedOutputs, outSize, out, allowedOut);
     clearArguments(in, inSize);
     clearArguments(out, outSize);
 } END_TEST
 
-/* An unexpectedly long argument list of such a Method is not published */
-START_TEST(MethodAudit_omitsLongArgumentList) {
-    UA_NodeId methodId = UA_NS0ID(USERMANAGEMENTTYPE_ADDUSER);
-    UA_NodeId objectId = UA_NS0ID(SERVER);
-    UA_UInt32 values[9] = {0};
-    UA_Variant in[9];
-    for(size_t i = 0; i < 9; i++)
-        UA_Variant_setScalar(&in[i], &values[i], &UA_TYPES[UA_TYPES_UINT32]);
-    lockServer(server);
-    auditMethodUpdateEvent(server, NULL, &server->adminSession, true, &objectId,
-                           &methodId, UA_STATUSCODE_GOOD, 9, in, 0, NULL);
-    unlockServer(server);
-    ck_assert(capturedInputs.type == &UA_TYPES[UA_TYPES_VARIANT]);
-    ck_assert_uint_eq(capturedInputs.arrayLength, 0);
-} END_TEST
-
-static UA_Variant stubOutputs[8];
-static size_t stubOutputsSize;
 static UA_Boolean stubReceivedAll;
 
 static UA_StatusCode
@@ -650,44 +670,60 @@ methodStub(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
            const UA_NodeId *methodId, void *methodContext,
            const UA_NodeId *objectId, void *objectContext, size_t inputSize,
            const UA_Variant *input, size_t outputSize, UA_Variant *output) {
-    stubReceivedAll = true;
+    stubReceivedAll = (inputSize == 4);
     for(size_t i = 0; i < inputSize; i++)
         stubReceivedAll &= !UA_Variant_isEmpty(&input[i]);
-    for(size_t i = 0; i < outputSize && i < stubOutputsSize; i++)
-        UA_Variant_copy(&stubOutputs[i], &output[i]);
     return UA_STATUSCODE_GOOD;
 }
 
-/* A Method call publishes the redacted arguments. The Method still receives
- * the password. Callbacks the server installs cannot be replaced, the
- * UserManagementType Methods have none. */
+/* A copy of AddUser gets a distinct MethodId. Only the declaration may
+ * publish UserName. Both callbacks must receive all inputs. */
 START_TEST(MethodAudit_callOmitsPassword) {
+    UA_NodeId objectId = UA_NS0ID(USERMANAGEMENTTYPE);
     UA_NodeId methodId = UA_NS0ID(USERMANAGEMENTTYPE_ADDUSER);
+    if(_i == 1) {
+        UA_Server_getConfig(server)->copyMethodsOnInstances = true;
+        objectId = UA_NODEID_NUMERIC(1, 12345);
+        ck_assert_uint_eq(UA_Server_addObjectNode(
+            server, objectId, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
+            UA_QUALIFIEDNAME(1, "Users"), UA_NS0ID(USERMANAGEMENTTYPE),
+            UA_ObjectAttributes_default, NULL, NULL), UA_STATUSCODE_GOOD);
+        UA_QualifiedName name = UA_QUALIFIEDNAME(0, "AddUser");
+        UA_BrowsePathResult path =
+            UA_Server_browseSimplifiedBrowsePath(server, objectId, 1, &name);
+        ck_assert_uint_eq(path.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(path.targetsSize, 1);
+        UA_NodeId *copy = &path.targets[0].targetId.nodeId;
+        ck_assert(!UA_NodeId_equal(copy, &methodId));
+        ck_assert_uint_eq(UA_NodeId_copy(copy, &methodId), UA_STATUSCODE_GOOD);
+        UA_BrowsePathResult_clear(&path);
+    }
     ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, methodId, methodStub),
                       UA_STATUSCODE_GOOD);
     UA_Variant in[8];
-    UA_UInt32 secretIn, secretOut;
-    size_t inSize = defaultArguments(methodId, "InputArguments", in, &secretIn);
-    stubOutputsSize = defaultArguments(methodId, "OutputArguments", stubOutputs,
-                                       &secretOut);
-    ck_assert_uint_eq(secretIn, 1u << 1); /* Password */
+    UA_UInt32 allowedIn;
+    size_t inSize = defaultArguments(methodId, "InputArguments", in, &allowedIn);
+    ck_assert_uint_eq(inSize, 4);
+    ck_assert_uint_eq(allowedIn, 1u); /* UserName */
+    *(UA_String*)in[0].data = UA_STRING_ALLOC("alice");
+    *(UA_String*)in[1].data = UA_STRING_ALLOC("test-password");
 
     UA_CallMethodRequest req;
     UA_CallMethodRequest_init(&req);
-    req.objectId = UA_NS0ID(USERMANAGEMENTTYPE);
+    req.objectId = objectId;
     req.methodId = methodId;
     req.inputArgumentsSize = inSize;
     req.inputArguments = in;
     stubReceivedAll = false;
     UA_CallMethodResult res = UA_Server_call(server, &req);
     ck_assert_uint_eq(res.statusCode, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(res.outputArgumentsSize, stubOutputsSize);
+    ck_assert_uint_eq(res.outputArgumentsSize, 0);
     UA_CallMethodResult_clear(&res);
     ck_assert(stubReceivedAll);
-    assertRedacted(&capturedInputs, inSize, secretIn);
-    assertRedacted(&capturedOutputs, stubOutputsSize, secretOut);
+    assertPublished(&capturedInputs, inSize, in, _i == 0 ? allowedIn : 0);
+    assertPublished(&capturedOutputs, 0, NULL, 0);
+    UA_NodeId_clear(&methodId);
     clearArguments(in, inSize);
-    clearArguments(stubOutputs, stubOutputsSize);
 } END_TEST
 #endif
 
@@ -705,15 +741,15 @@ static Suite* testSuite(void) {
     tcase_add_test(tc, ToggleWriteUpdateFlag);
     suite_add_tcase(s, tc);
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     TCase *tc_secrets = tcase_create("secrets");
     tcase_add_checked_fixture(tc_secrets, setupSecrets, teardownSecrets);
-    tcase_add_loop_test(tc_secrets, MethodAudit_omitsSecrets, 0,
-                        sizeof(secretMethods) / sizeof(secretMethods[0]));
-    tcase_add_test(tc_secrets, MethodAudit_omitsLongArgumentList);
-    tcase_add_test(tc_secrets, MethodAudit_callOmitsPassword);
-    suite_add_tcase(s, tc_secrets);
+    tcase_add_loop_test(tc_secrets, MethodAudit_hiddenByDefault, 0, 6);
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    tcase_add_loop_test(tc_secrets, MethodAudit_publishesAllowedArguments, 0,
+                        sizeof(auditMethods) / sizeof(auditMethods[0]));
+    tcase_add_loop_test(tc_secrets, MethodAudit_callOmitsPassword, 0, 2);
 #endif
+    suite_add_tcase(s, tc_secrets);
     return s;
 }
 
