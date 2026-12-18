@@ -210,6 +210,16 @@ START_TEST(deleteNodes_childWithOtherParentNotCollected) {
 /* Add Nodes */
 /*************/
 
+/* Permit AddNode in the namespace and AddReference only on selected parents. */
+static void
+setupAddNodes(void) {
+    setup();
+    UA_RolePermission rp = {CONFIGUREADMIN,
+                            UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_ADDNODE};
+    ck_assert_uint_eq(UA_Server_setNamespaceDefaultRolePermissions(server, 1, 1, &rp),
+                      UA_STATUSCODE_GOOD);
+}
+
 static UA_StatusCode
 addObjectAs(UA_Session *session, const char *name, const UA_NodeId parentId,
             const UA_NodeId typeId, UA_NodeId *outNodeId) {
@@ -258,6 +268,34 @@ START_TEST(addNodes_refusedWithoutParentAddReference) {
     ck_assert(!hasReferenceTo(parent, child));
 } END_TEST
 
+/* These APIs build their own AddNodesItem and must check the same parent. */
+START_TEST(addNodes_helpersCheckParent) {
+    UA_NodeId parent = addObject("Parent", UA_NS0ID(OBJECTSFOLDER),
+                                 UA_NS0ID(ORGANIZES), 0);
+    setPermissions(parent, UA_PERMISSIONTYPE_BROWSE);
+    UA_Session *session = rbacSession(server, NULL, CONFIGUREADMIN);
+    UA_NodeId child = UA_NODEID_STRING(1, "Child");
+    UA_QualifiedName name = UA_QUALIFIEDNAME(1, "Child");
+    UA_CallbackValueSource source = {NULL, NULL};
+
+    lockServer(server);
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    UA_StatusCode begin =
+        UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, child, parent,
+                                UA_NS0ID(HASCOMPONENT), name, UA_NS0ID(BASEOBJECTTYPE),
+                                &UA_ObjectAttributes_default,
+                                &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
+    UA_StatusCode callback =
+        UA_Server_addCallbackValueSourceVariableNode(server, child, parent,
+            UA_NS0ID(HASCOMPONENT), name, UA_NS0ID(BASEDATAVARIABLETYPE),
+            UA_VariableAttributes_default, source, NULL, NULL);
+    popSession(server);
+    unlockServer(server);
+    ck_assert_uint_eq(begin, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(callback, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert(!nodeExists(child));
+} END_TEST
+
 START_TEST(addNodes_grantedWithParentAddReference) {
     UA_NodeId parent = addObject("Parent", UA_NS0ID(OBJECTSFOLDER),
                                  UA_NS0ID(ORGANIZES), 0);
@@ -270,6 +308,29 @@ START_TEST(addNodes_grantedWithParentAddReference) {
                       UA_STATUSCODE_GOOD);
     ck_assert(nodeExists(child));
     ck_assert(hasReferenceTo(parent, child));
+    ck_assert(hasReferenceTo(child, parent));
+    ck_assert(hasReferenceTo(child, UA_NS0ID(BASEOBJECTTYPE)));
+
+    /* A subsequent AddReferences request still needs AddReference on Child. */
+    UA_AddReferencesItem ref;
+    UA_AddReferencesItem_init(&ref);
+    ref.sourceNodeId = child;
+    ref.referenceTypeId = UA_NS0ID(HASNOTIFIER);
+    ref.isForward = true;
+    ref.targetNodeId.nodeId = UA_NS0ID(SERVER);
+    ref.targetNodeClass = UA_NODECLASS_OBJECT;
+    UA_AddReferencesRequest request;
+    UA_AddReferencesRequest_init(&request);
+    request.referencesToAddSize = 1;
+    request.referencesToAdd = &ref;
+    UA_AddReferencesResponse response;
+    UA_AddReferencesResponse_init(&response);
+    rbacService(server, session, Service_AddReferences, &request, &response);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0], UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_AddReferencesResponse_clear(&response);
+    ck_assert(!hasReferenceTo(child, UA_NS0ID(SERVER)));
 } END_TEST
 
 /* The children of an instantiated type are referenced from the new instance,
@@ -556,8 +617,9 @@ static Suite *testSuite_rbacServices(void) {
     suite_add_tcase(s, tc_delete);
 
     TCase *tc_add = tcase_create("AddNodes");
-    tcase_add_checked_fixture(tc_add, setup, teardown);
+    tcase_add_checked_fixture(tc_add, setupAddNodes, teardown);
     tcase_add_test(tc_add, addNodes_refusedWithoutParentAddReference);
+    tcase_add_test(tc_add, addNodes_helpersCheckParent);
     tcase_add_test(tc_add, addNodes_grantedWithParentAddReference);
     tcase_add_test(tc_add, addNodes_instantiationNeedsOnlyParentAddReference);
     suite_add_tcase(s, tc_add);
