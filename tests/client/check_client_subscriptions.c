@@ -709,6 +709,69 @@ START_TEST(Client_subscription_delete_async_noCallback) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static void *(*countingCalloc)(size_t, size_t);
+
+static void *
+failAsyncServiceCall(size_t count, size_t size) {
+    if(count == 1 && size == sizeof(AsyncServiceCall))
+        return NULL;
+    return countingCalloc(count, size);
+}
+
+/* Fail after allocating the callback context but before registering the
+ * response handler that normally frees it. */
+START_TEST(Client_subscription_modify_async_sendFails) {
+    UA_Client *client = newConnectedClient();
+    UA_ModifySubscriptionRequest request;
+    UA_ModifySubscriptionRequest_init(&request);
+    request.subscriptionId = createTestSubscription(client, NULL);
+
+    startCountingAllocations();
+    countingCalloc = UA_callocSingleton;
+    UA_callocSingleton = failAsyncServiceCall;
+    UA_StatusCode res =
+        UA_Client_Subscriptions_modify_async(client, request, NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_int_eq(liveAllocations, 0);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+static void *
+failMonitoredItemIdsCopy(size_t count, size_t size) {
+    if(count == 2 && size == sizeof(UA_UInt32))
+        return NULL;
+    return countingCalloc(count, size);
+}
+
+START_TEST(Client_monitoredItems_delete_async_copyFails) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_ptr_ne(client, NULL);
+    UA_UInt32 ids[] = {1, 2};
+    UA_DeleteMonitoredItemsRequest request;
+    UA_DeleteMonitoredItemsRequest_init(&request);
+    request.subscriptionId = 1;
+    request.monitoredItemIdsSize = 2;
+    request.monitoredItemIds = ids;
+
+    /* Fail the copy for the response handler before the request is sent. */
+    startCountingAllocations();
+    countingCalloc = UA_callocSingleton;
+    UA_callocSingleton = failMonitoredItemIdsCopy;
+    UA_StatusCode res =
+        UA_Client_MonitoredItems_delete_async(client, request, NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_int_eq(liveAllocations, 0);
+    UA_Client_delete(client);
+}
+END_TEST
+#endif
+
 START_TEST(Client_subscription_createDataChanges) {
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
@@ -4462,6 +4525,10 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client,
                    Client_subscription_admission_before_state_lookup);
     tcase_add_test(tc_client, Client_subscription_delete_async_noCallback);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_client, Client_subscription_modify_async_sendFails);
+    tcase_add_test(tc_client, Client_monitoredItems_delete_async_copyFails);
+#endif
     tcase_add_test(tc_client, Client_subscription_statusChange);
     tcase_add_test(tc_client, Client_subscription_statusChangeRemoves);
     tcase_add_test(tc_client, Client_subscription_statusChangeDeleteInCallback);

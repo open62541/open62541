@@ -86,7 +86,7 @@ UA_GDSTransaction_findCertificateGroup(UA_GDSTransaction *transaction,
 
 /* Returns the appropriate CertificateGroup from the transaction.
  * If the CertificateGroup does not exist in the transaction, it will be created. */
-static UA_CertificateGroup*
+UA_CertificateGroup *
 UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
                                       const UA_CertificateGroup *certGroup) {
     if(!transaction || !certGroup || !UA_GDSReceiver_hasTrustList(certGroup))

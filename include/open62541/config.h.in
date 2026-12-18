@@ -164,7 +164,10 @@
 #  define UA_STATIC_THREAD_LOCAL static __thread
 # endif
 #endif
-#ifndef UA_STATIC_THREAD_LOCAL
+#ifdef UA_STATIC_THREAD_LOCAL
+# define UA_HAVE_THREAD_LOCAL 1
+#else
+# define UA_HAVE_THREAD_LOCAL 0
 # define UA_STATIC_THREAD_LOCAL /* No __thread and (ALSO!!) no static */
 #endif
 

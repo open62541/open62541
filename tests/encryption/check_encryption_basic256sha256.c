@@ -413,6 +413,65 @@ START_TEST(securitypolicy_basic256sha256_null_cert_no_underflow) {
 END_TEST
 #endif /* defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL) */
 
+/* Discover the leaf certificate, then make the server include a chain in
+ * CreateSession. The same leaf must still identify the server. */
+START_TEST(encryption_connect_session_chain) {
+    UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert(client != NULL);
+    UA_ClientConfig *cc = UA_Client_getConfig(client);
+    UA_StatusCode res = UA_ClientConfig_setDefaultEncryption(cc, certificate, privateKey,
+                                                              NULL, 0, NULL, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_CertificateGroup_AcceptAll(&cc->certificateVerification);
+    cc->securityPolicyUri = UA_STRING_ALLOC(
+        "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+    cc->securityMode = (_i == 0) ? UA_MESSAGESECURITYMODE_SIGN :
+        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+
+    /* Discover while the server presents its leaf certificate. */
+    UA_Client *discovery = UA_Client_newForUnitTest();
+    ck_assert(discovery != NULL);
+    UA_EndpointDescription *endpoints = NULL;
+    size_t endpointsSize = 0;
+    ck_assert_uint_eq(UA_Client_getEndpoints(discovery, "opc.tcp://localhost:4840",
+                      &endpointsSize, &endpoints), UA_STATUSCODE_GOOD);
+    UA_Client_delete(discovery);
+    for(size_t i = 0; i < endpointsSize; i++) {
+        if(endpoints[i].securityMode == cc->securityMode &&
+           UA_String_equal(&endpoints[i].securityPolicyUri, &cc->securityPolicyUri)) {
+            ck_assert_uint_eq(UA_EndpointDescription_copy(&endpoints[i], &client->endpoint),
+                              UA_STATUSCODE_GOOD);
+            break;
+        }
+    }
+    UA_Array_delete(endpoints, endpointsSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    ck_assert(client->endpoint.serverCertificate.length == CERT_DER_LENGTH);
+    ck_assert_uint_eq(UA_String_copy(&client->endpoint.endpointUrl,
+                      &client->discoveryUrl), UA_STATUSCODE_GOOD);
+
+    /* Now the server sends a chain with the same leaf. */
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    UA_SecurityPolicy *sp = NULL;
+    for(size_t i = 0; i < sc->securityPoliciesSize; i++) {
+        if(UA_String_equal(&sc->securityPolicies[i].policyUri, &cc->securityPolicyUri))
+            sp = &sc->securityPolicies[i];
+    }
+    ck_assert(sp != NULL);
+    ck_assert_uint_eq(sp->localCertificate.length, CERT_DER_LENGTH);
+    lockServer(server);
+    res = UA_String_append(&sp->localCertificate, certificate);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 static Suite* testSuite_encryption(void) {
     Suite *s = suite_create("Encryption");
     TCase *tc_encryption = tcase_create("Encryption basic256sha256");
@@ -423,6 +482,7 @@ static Suite* testSuite_encryption(void) {
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     tcase_add_test(tc_encryption, transfer_detached_subscription_anonymous);
 #endif
+    tcase_add_loop_test(tc_encryption, encryption_connect_session_chain, 0, 2);
 #endif /* UA_ENABLE_ENCRYPTION */
     suite_add_tcase(s,tc_encryption);
 
