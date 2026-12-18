@@ -87,17 +87,10 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
-}
-
-static UA_UInt32
-serverSessionCount(void) {
-    SERVER_THREAD_PAUSE(server_thread, running);
-    UA_UInt32 count = server->sessionCount;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
-    return count;
 }
 
 static void clearLocale(UA_ClientConfig *config) {
@@ -178,10 +171,8 @@ START_TEST(Client_activateSession) {
 END_TEST
 
 START_TEST(Client_activateSession_username) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     sc->allowNonePolicyPassword = true;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -213,7 +204,6 @@ activateSessionDirect(UA_Client *client, UA_ExtensionObject *identityToken) {
     request.activateSessionRequest.userIdentityToken = *identityToken;
     UA_Response response;
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_Session *session = getSessionByToken(server, &authenticationToken);
     ck_assert(session != NULL);
@@ -223,7 +213,6 @@ activateSessionDirect(UA_Client *client, UA_ExtensionObject *identityToken) {
         getServiceDescription(UA_NS0ID_ACTIVATESESSIONREQUEST_ENCODING_DEFAULTBINARY);
     processDecodedServiceRequest(server, session->channel, 0, sd, &request, &response);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     res = response.responseHeader.serviceResult;
     UA_ActivateSessionResponse_clear(&response.activateSessionResponse);
@@ -233,10 +222,8 @@ activateSessionDirect(UA_Client *client, UA_ExtensionObject *identityToken) {
 }
 
 START_TEST(Client_activateSession_sameUserAllowed) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     sc->allowNonePolicyPassword = true;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_new();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -252,7 +239,6 @@ START_TEST(Client_activateSession_sameUserAllowed) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
 #ifdef UA_ENABLE_DIAGNOSTICS
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     session_list_entry *entry = LIST_FIRST(&server->sessions);
     ck_assert_ptr_ne(entry, NULL);
@@ -261,7 +247,6 @@ START_TEST(Client_activateSession_sameUserAllowed) {
         &entry->session.securityDiagnostics.clientUserIdHistory[0],
         &usernamePasswords[0].username));
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 #endif
 
     UA_Client_delete(client);
@@ -269,10 +254,8 @@ START_TEST(Client_activateSession_sameUserAllowed) {
 END_TEST
 
 START_TEST(Client_activateSession_userChangeRejected) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     sc->allowNonePolicyPassword = true;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_new();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -311,10 +294,8 @@ START_TEST(Client_activateSession_userChangeRejected) {
 END_TEST
 
 START_TEST(Client_activateSession_anonymousUserChangeRejected) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     sc->allowNonePolicyPassword = true;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_new();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -571,7 +552,7 @@ START_TEST(Client_activateSessionClose) {
     // restart server
     teardown();
     setup();
-    ck_assert_uint_eq(serverSessionCount(), 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -581,7 +562,7 @@ START_TEST(Client_activateSessionClose) {
     config->sessionLocaleIds[1] = UA_STRING_ALLOC("de");
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(serverSessionCount(), 1);
+    ck_assert_uint_eq(server->sessionCount, 1);
 
     UA_Variant val;
     UA_NodeId nodeId = UA_NODEID_STRING(1, "my.variable");
@@ -593,7 +574,7 @@ START_TEST(Client_activateSessionClose) {
     UA_Client_disconnect(client);
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(serverSessionCount(), 1);
+    ck_assert_uint_eq(server->sessionCount, 1);
 
     changeLocale(client);
     nodeId = UA_NODEID_STRING(1, "my.variable");
@@ -602,7 +583,7 @@ START_TEST(Client_activateSessionClose) {
     UA_Variant_clear(&val);
 
     UA_Client_delete(client);
-    ck_assert_uint_eq(serverSessionCount(), 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
 }
 END_TEST
 
@@ -610,7 +591,7 @@ START_TEST(Client_activateSessionTimeout) {
     // restart server
     teardown();
     setup();
-    ck_assert_uint_eq(serverSessionCount(), 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -621,9 +602,9 @@ START_TEST(Client_activateSessionTimeout) {
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    ck_assert_uint_eq(serverSessionCount(), 1);
+    ck_assert_uint_eq(server->sessionCount, 1);
     changeLocale(client);
-    ck_assert_uint_eq(serverSessionCount(), 1);
+    ck_assert_uint_eq(server->sessionCount, 1);
 
     UA_Variant val;
     UA_Variant_init(&val);
@@ -645,7 +626,7 @@ START_TEST(Client_activateSessionTimeout) {
 
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(serverSessionCount(), 1);
+    ck_assert_uint_eq(server->sessionCount, 1);
 
     retval = UA_Client_readValueAttribute(client, nodeId, &val);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -653,7 +634,7 @@ START_TEST(Client_activateSessionTimeout) {
 
     UA_Client_delete(client);
 
-    ck_assert_uint_eq(serverSessionCount(), 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
 }
 END_TEST
 
@@ -661,7 +642,7 @@ START_TEST(Client_activateSessionLocaleIds) {
     // restart server
     teardown();
     setup();
-    ck_assert_uint_eq(serverSessionCount(), 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -672,10 +653,9 @@ START_TEST(Client_activateSessionLocaleIds) {
 
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(serverSessionCount(), 1);
+    ck_assert_uint_eq(server->sessionCount, 1);
 
     changeLocale(client);
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(server->sessionCount, 1);
 
     UA_QualifiedName key = {0, UA_STRING_STATIC("localeIds")};
@@ -686,10 +666,9 @@ START_TEST(Client_activateSessionLocaleIds) {
     ck_assert_uint_eq(locales.arrayLength, 2);
     UA_String *localeIds = (UA_String*)locales.data;
     ck_assert(UA_String_equal(localeIds, &config->sessionLocaleIds[0]));
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client_delete(client);
-    ck_assert_uint_eq(serverSessionCount(), 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
 }
 END_TEST
 

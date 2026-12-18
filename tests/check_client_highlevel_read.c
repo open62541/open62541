@@ -38,7 +38,8 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -262,14 +263,12 @@ START_TEST(hl_writeValue) {
     UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
     attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 60000);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, newNode,
                               UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                               UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
                               UA_QUALIFIEDNAME(1, "HLWriteTest"),
                               UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                               attr, NULL, NULL);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* Write via client */
     UA_Int32 newVal = 99;
@@ -298,14 +297,12 @@ START_TEST(hl_writeDisplayName) {
     UA_Variant_setScalar(&attr.value, &v, &UA_TYPES[UA_TYPES_INT32]);
     attr.writeMask = UA_WRITEMASK_DISPLAYNAME;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 60001);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, newNode,
                               UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                               UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
                               UA_QUALIFIEDNAME(1, "HLWriteDN"),
                               UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                               attr, NULL, NULL);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_StatusCode res = UA_Client_writeDisplayNameAttribute(client, newNode, &val);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -320,14 +317,12 @@ START_TEST(hl_writeDescription) {
     UA_Variant_setScalar(&attr.value, &v, &UA_TYPES[UA_TYPES_INT32]);
     attr.writeMask = UA_WRITEMASK_DESCRIPTION;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 60002);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, newNode,
                               UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                               UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
                               UA_QUALIFIEDNAME(1, "HLWriteDesc"),
                               UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
                               attr, NULL, NULL);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_StatusCode res = UA_Client_writeDescriptionAttribute(client, newNode, &val);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -445,12 +440,10 @@ START_TEST(hl_browseSimplifiedPath) {
     UA_Client *client = connectClient();
 
     UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "Server");
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_BrowsePathResult bpr =
         UA_Server_browseSimplifiedBrowsePath(server,
             UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), 1,
             &qn);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
     ck_assert_uint_gt(bpr.targetsSize, 0);
     UA_BrowsePathResult_clear(&bpr);

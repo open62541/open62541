@@ -129,7 +129,8 @@ static void setup2(void) {
 #endif /* defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) */
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -303,7 +304,6 @@ END_TEST
 
 #if defined(UA_ENABLE_ENCRYPTION_MBEDTLS)
 START_TEST(securitypolicy_rejects_malformed_signature_length) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
     UA_String policyUri = UA_STRING(
         "http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss");
@@ -347,7 +347,6 @@ START_TEST(securitypolicy_rejects_malformed_signature_length) {
     signature.length = expectedSize + 1;
     UA_ByteString_clear(&signature);
     sp->deleteChannelContext(sp, channelContext);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 #endif /* defined(UA_ENABLE_ENCRYPTION_MBEDTLS) */

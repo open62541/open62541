@@ -978,9 +978,7 @@ START_TEST(Session_setSessionAttribute_ShallWork) {
     UA_QualifiedName key = UA_QUALIFIEDNAME(1, "myAttribute");
     UA_Variant *variant = UA_Variant_new();
     UA_Variant_init(variant);
-    (void)MUTEX_LOCK(fixtureMutex);
     status s = UA_Server_setSessionAttribute(server, &createRes.sessionId, key, variant);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     UA_Variant_delete(variant);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
@@ -1108,14 +1106,12 @@ START_TEST(Session_write_read_value) {
     attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
 
     UA_NodeId myVar = UA_NODEID_STRING(1, "session.test.var");
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_addVariableNode(server, myVar,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "SessionTestVar"),
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
         attr, NULL, NULL);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Write via client */
@@ -1206,17 +1202,13 @@ START_TEST(Session_getSessionAttribute) {
     UA_Variant setVar;
     UA_Int32 val = 42;
     UA_Variant_setScalar(&setVar, &val, &UA_TYPES[UA_TYPES_INT32]);
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_setSessionAttribute(server, &createRes.sessionId, key, &setVar);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Get the attribute (copy) */
     UA_Variant getVar;
     UA_Variant_init(&getVar);
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_getSessionAttributeCopy(server, &createRes.sessionId, key, &getVar);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert(getVar.type == &UA_TYPES[UA_TYPES_INT32]);
     ck_assert_int_eq(*(UA_Int32 *)getVar.data, 42);
@@ -1226,9 +1218,7 @@ START_TEST(Session_getSessionAttribute) {
     UA_QualifiedName badKey = UA_QUALIFIEDNAME(1, "noSuchAttr");
     UA_Variant badVar;
     UA_Variant_init(&badVar);
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_getSessionAttributeCopy(server, &createRes.sessionId, badKey, &badVar);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOTFOUND);
     ck_assert(badVar.type == NULL);
 
@@ -1265,23 +1255,17 @@ START_TEST(Session_deleteSessionAttribute) {
     UA_Variant setVar;
     UA_Int32 val = 99;
     UA_Variant_setScalar(&setVar, &val, &UA_TYPES[UA_TYPES_INT32]);
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_setSessionAttribute(server, &createRes.sessionId, key, &setVar);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Delete the attribute */
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_deleteSessionAttribute(server, &createRes.sessionId, key);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Verify it's gone */
     UA_Variant getVar;
     UA_Variant_init(&getVar);
-    (void)MUTEX_LOCK(fixtureMutex);
     retval = UA_Server_getSessionAttributeCopy(server, &createRes.sessionId, key, &getVar);
-    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOTFOUND);
     ck_assert(getVar.type == NULL);
 

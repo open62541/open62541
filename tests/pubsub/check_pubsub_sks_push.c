@@ -126,7 +126,6 @@ callSetSecurityKeyInternal(UA_Client *client, UA_String pSecurityGroupId,
 
     UA_Variant_setScalar(&inputs[2], &currentTokenId, &UA_TYPES[UA_TYPES_UINT32]);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     size_t keyLength = server->config.pubSubConfig.securityPolicies->keyMaterialLength;
     UA_ByteString_allocBuffer(&currentKey, keyLength);
     generateKeyData(server->config.pubSubConfig.securityPolicies, &currentKey);
@@ -141,7 +140,6 @@ callSetSecurityKeyInternal(UA_Client *client, UA_String pSecurityGroupId,
             generateKeyData(server->config.pubSubConfig.securityPolicies,
                             &futureKey[i]);
     }
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Variant_setArrayCopy(&inputs[4], futureKey, futureKeySize, &UA_TYPES[UA_TYPES_BYTESTRING]);
 
     UA_Duration msTimeNextKey = 0;
@@ -305,7 +303,8 @@ setup(void) {
 
 static void
 teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -349,17 +348,14 @@ START_TEST(TestSetSecurityKeys_GOOD) {
 
     UA_StatusCode retval = encyrptedclientconnect(client);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, securityGroupId);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n",
                   UA_StatusCode_name(retval));
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(ks->currentItem->keyID, currentTokenId);
 
     startingTokenId = currentTokenId;
@@ -371,7 +367,6 @@ START_TEST(TestSetSecurityKeys_GOOD) {
         startingTokenId++;
     }
     ck_assert_uint_eq(ks->keyListSize, futureKeySize+1);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client_delete(client);
 } END_TEST
 
@@ -383,7 +378,6 @@ START_TEST(TestSetSecurityKeysInvalidBatchLeavesExistingKeysUntouched) {
     retval = callSetSecurityKey(client, securityGroupId, 1, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(
         getPSM(server), securityGroupId);
@@ -392,17 +386,14 @@ START_TEST(TestSetSecurityKeysInvalidBatchLeavesExistingKeysUntouched) {
     ck_assert_uint_eq(UA_ByteString_copy(&ks->currentItem->key, &original),
                       UA_STATUSCODE_GOOD);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     retval = callSetSecurityKeyInternal(client, securityGroupId, 10, 1, true);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     ck_assert_ptr_ne(ks->currentItem, NULL);
     ck_assert_uint_eq(ks->currentItem->keyID, 1);
     ck_assert(UA_ByteString_equal(&ks->currentItem->key, &original));
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_ByteString_clear(&original);
     UA_Client_delete(client);
@@ -415,12 +406,10 @@ START_TEST(TestSetSecurityKeys_UpdateCurrentKeyFromExistingList){
 
     UA_StatusCode retval = encyrptedclientconnect(client);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, securityGroupId);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n", UA_StatusCode_name(retval));
@@ -429,9 +418,7 @@ START_TEST(TestSetSecurityKeys_UpdateCurrentKeyFromExistingList){
     currentTokenId = 3;
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n", UA_StatusCode_name(retval));
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(ks->currentItem->keyID, currentTokenId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client_delete(client);
 } END_TEST
 
@@ -443,24 +430,19 @@ START_TEST(TestSetSecurityKeys_UpdateCurrentKeyFromExistingListAndAddNewFutureKe
     size_t keyListSize;
     UA_StatusCode retval = encyrptedclientconnect(client);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, securityGroupId);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n", UA_StatusCode_name(retval));
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     keyListSize = ks->keyListSize;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     futureKeySize = 3;
     currentTokenId = 2;
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n", UA_StatusCode_name(retval));
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(ks->currentItem->keyID, currentTokenId);
     /*After updating: KeyListSize = Previous KeyListSize + FutureKeySize - Duplicated Keys with matching KeyID */
     ck_assert_uint_eq(keyListSize + futureKeySize - 1, ks->keyListSize);
@@ -471,7 +453,6 @@ START_TEST(TestSetSecurityKeys_UpdateCurrentKeyFromExistingListAndAddNewFutureKe
         iterator = TAILQ_NEXT(iterator, keyListEntry);
         startingTokenId++;
     }
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client_delete(client);
 } END_TEST
 
@@ -483,12 +464,10 @@ START_TEST(TestSetSecurityKeys_ReplaceExistingKeyListWithFetchedKeyList){
 
     UA_StatusCode retval = encyrptedclientconnect(client);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, securityGroupId);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n", UA_StatusCode_name(retval));
@@ -498,7 +477,6 @@ START_TEST(TestSetSecurityKeys_ReplaceExistingKeyListWithFetchedKeyList){
     startingTokenId = currentTokenId;
     retval = callSetSecurityKey(client, securityGroupId, currentTokenId, futureKeySize);
     ck_assert_msg(retval == UA_STATUSCODE_GOOD, "Expected StatusCode Good but error code : %s \n", UA_StatusCode_name(retval));
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_PubSubKeyListItem *iterator = TAILQ_FIRST(&ks->keyList);
     for (size_t i = 0; i < futureKeySize + 1; i++) {
         ck_assert_ptr_ne(iterator, NULL);
@@ -507,7 +485,6 @@ START_TEST(TestSetSecurityKeys_ReplaceExistingKeyListWithFetchedKeyList){
         startingTokenId++;
     }
     ck_assert_uint_eq(ks->keyListSize, futureKeySize+1);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client_delete(client);
 } END_TEST
 

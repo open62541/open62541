@@ -205,7 +205,8 @@ static void (*curveSetups[])(void) = {
 };
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -550,7 +551,6 @@ END_TEST
 /* --- Test: CSR generation for ECC policies --- */
 
 START_TEST(encryption_csr_generation) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Find the active curve's security policy on the server */
@@ -577,7 +577,6 @@ START_TEST(encryption_csr_generation) {
 #else
     if(retval != UA_STATUSCODE_GOOD) {
         UA_ByteString_clear(&csr);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         return;
     }
 #endif
@@ -594,14 +593,12 @@ START_TEST(encryption_csr_generation) {
     ck_assert(newPrivKey.length > 0);
     UA_ByteString_clear(&csr);
     UA_ByteString_clear(&newPrivKey);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 /* --- Test: update certificate and private key on active ECC policy --- */
 
 START_TEST(encryption_update_certificate) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     EccCurveTestData *c = &eccCurves[activeCurve];
@@ -674,7 +671,6 @@ START_TEST(encryption_update_certificate) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_ByteString_clear(&originalCertificate);
 #endif
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* The policy should still be functional after update — connect and read */
     UA_Client *client = createEncryptedClient();

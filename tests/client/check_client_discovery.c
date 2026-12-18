@@ -36,7 +36,8 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -66,7 +67,6 @@ END_TEST
 START_TEST(Client_connect_keepsTransportAcrossDiscovery) {
     /* Put an HTTPS URL first, as done by the .NET reference server. A client
      * connected over opc.tcp must select the later TCP discovery URL. */
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ApplicationDescription *ad =
         &UA_Server_getConfig(server)->applicationDescription;
@@ -83,7 +83,6 @@ START_TEST(Client_connect_keepsTransportAcrossDiscovery) {
             oldSize * sizeof(UA_String));
     ad->discoveryUrls[0] = added;
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_newForUnitTest();
     ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),

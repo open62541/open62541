@@ -64,9 +64,7 @@ static void teardown(void) {
     if(!server)
         return;
 
-    if(serverThreadRunning)
-        SERVER_THREAD_STOP(server_thread, running);
-    serverThreadRunning = false;
+    pauseServer();
 
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -1629,13 +1627,11 @@ createRetransmissionSubscription(UA_Client *client) {
     UA_UInt32 value = 0;
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     UA_Variant_setScalar(&attr.value, &value, &UA_TYPES[UA_TYPES_UINT32]);
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_addVariableNode(server, nodeId,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "Retransmission"),
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), attr, NULL, NULL),
         UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_MonitoredItemCreateRequest item = UA_MonitoredItemCreateRequest_default(nodeId);
     item.requestedParameters.samplingInterval = 0;
     UA_MonitoredItemCreateResult result = UA_Client_MonitoredItems_createDataChange(
@@ -1643,11 +1639,9 @@ createRetransmissionSubscription(UA_Client *client) {
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
     UA_MonitoredItemCreateResult_clear(&result);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_Subscription *sub = getSubscriptionById(server, subId);
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_ptr_nonnull(sub);
     return sub;
 }
@@ -1714,11 +1708,11 @@ publishRetransmissionValue(UA_Client *client, UA_Subscription *sub, UA_UInt32 va
 }
 
 static void
-checkRepublishedValue(UA_Client *client, UA_UInt32 subscriptionId, UA_UInt32 sequence,
+checkRepublishedValue(UA_Client *client, UA_Subscription *sub, UA_UInt32 sequence,
                       UA_StatusCode expected) {
     UA_RepublishRequest request;
     UA_RepublishRequest_init(&request);
-    request.subscriptionId = subscriptionId;
+    request.subscriptionId = sub->subscriptionId;
     request.retransmitSequenceNumber = sequence;
     UA_RepublishResponse response;
     UA_RepublishResponse_init(&response);
@@ -1758,23 +1752,21 @@ START_TEST(Client_retransmissionCapacity) {
         UA_PublishResponse_clear(&response);
     }
 
-    /* Copy the id while the server thread is paused */
-    UA_UInt32 subId = sub->subscriptionId;
     runServer();
-    checkRepublishedValue(client, subId, count, _i == 4 ?
+    checkRepublishedValue(client, sub, count, _i == 4 ?
                          UA_STATUSCODE_BADMESSAGENOTAVAILABLE : UA_STATUSCODE_GOOD);
     if(_i < 2) {
-        checkRepublishedValue(client, subId, 256, UA_STATUSCODE_GOOD);
-        checkRepublishedValue(client, subId, 512, UA_STATUSCODE_GOOD);
+        checkRepublishedValue(client, sub, 256, UA_STATUSCODE_GOOD);
+        checkRepublishedValue(client, sub, 512, UA_STATUSCODE_GOOD);
     }
     if(_i != 4) {
         UA_UInt32 oldest = count - (UA_UInt32)retained + 1;
-        checkRepublishedValue(client, subId, oldest, UA_STATUSCODE_GOOD);
+        checkRepublishedValue(client, sub, oldest, UA_STATUSCODE_GOOD);
         if(oldest > 1)
-            checkRepublishedValue(client, subId, oldest - 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+            checkRepublishedValue(client, sub, oldest - 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
     }
     if(limits[_i])
-        checkRepublishedValue(client, subId, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+        checkRepublishedValue(client, sub, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
     pauseServer();
 
     /* Acknowledgement frees one entry; duplicates and unknown numbers do not. */
@@ -1821,16 +1813,13 @@ START_TEST(Client_retransmissionOldestAcrossSubscriptions) {
         UA_PublishResponse_clear(&response);
     }
     ck_assert_uint_eq(first->session->totalRetransmissionQueueSize, 4);
-    /* Copy the ids while the server thread is paused */
-    UA_UInt32 firstId = first->subscriptionId;
-    UA_UInt32 secondId = second->subscriptionId;
     runServer();
-    checkRepublishedValue(client, firstId, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
-    checkRepublishedValue(client, secondId, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
-    checkRepublishedValue(client, firstId, 2, UA_STATUSCODE_GOOD);
-    checkRepublishedValue(client, secondId, 2, UA_STATUSCODE_GOOD);
-    checkRepublishedValue(client, firstId, 3, UA_STATUSCODE_GOOD);
-    checkRepublishedValue(client, secondId, 3, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, first, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+    checkRepublishedValue(client, second, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+    checkRepublishedValue(client, first, 2, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, second, 2, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, first, 3, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, second, 3, UA_STATUSCODE_GOOD);
     UA_Client_disconnect(client);
     UA_Client_delete(client);
 } END_TEST
@@ -2730,11 +2719,9 @@ START_TEST(Client_subscription_writeBurst) {
     UA_QualifiedName myIntegerName = UA_QUALIFIEDNAME(1, "the answer");
     UA_NodeId parentNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
     UA_NodeId parentReferenceNodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode retval = UA_Server_addVariableNode(server, myIntegerNodeId, parentNodeId,
                                                      parentReferenceNodeId, myIntegerName,
                                                      UA_NODEID_NULL, attr, NULL, NULL);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_Client *client = UA_Client_newForUnitTest();

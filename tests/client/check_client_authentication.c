@@ -92,7 +92,8 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -101,10 +102,8 @@ static void
 assertCertificateUserId(const UA_Client *client) {
     UA_Variant userId;
     UA_Variant_init(&userId);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_getSessionAttributeCopy(
         server, &client->sessionId, UA_QUALIFIEDNAME(0, "clientUserId"), &userId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(UA_Variant_hasScalarType(&userId, &UA_TYPES[UA_TYPES_STRING]));
     ck_assert_uint_gt(((UA_String*)userId.data)->length, 0);

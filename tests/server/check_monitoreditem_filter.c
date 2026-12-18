@@ -60,6 +60,7 @@ static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     UA_Server_run_startup(server);
+    runServer();
 
     /* Define the attribute of the double variable node */
     UA_VariableAttributes attr = UA_VariableAttributes_default;
@@ -135,7 +136,6 @@ static void setup(void) {
                                        attr, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    runServer();
     client = UA_Client_newForUnitTest();
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -161,7 +161,7 @@ static void teardown(void) {
     UA_NodeId_clear(&outNodeId);
     UA_NodeId_clear(&outNodeIdNullable);
     UA_NodeId_clear(&outNodeIdAnalogItem);
-    SERVER_THREAD_STOP(server_thread, running);
+    pauseServer();
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
     UA_DataValue_clear(&lastValue);
@@ -1225,13 +1225,11 @@ END_TEST
 
 static UA_UInt32
 subscriptionMonitoredItemCount(void) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_Subscription *sub = getSubscriptionById(server, subId);
     UA_Boolean found = (sub != NULL);
     UA_UInt32 count = found ? sub->monitoredItemsSize : 0;
     unlockServer(server);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(found);
     return count;
 }
@@ -1367,10 +1365,8 @@ START_TEST(Server_MonitoredItemsModifyInvalidTrigger) {
     statusChange.hasValue = true;
     statusChange.hasStatus = true;
     statusChange.status = UA_STATUSCODE_UNCERTAIN;
-    SERVER_THREAD_PAUSE(server_thread, running);
-    UA_StatusCode writeRes = UA_Server_writeDataValue(server, outNodeId, statusChange);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
-    ck_assert_uint_eq(writeRes, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_writeDataValue(server, outNodeId, statusChange),
+                      UA_STATUSCODE_GOOD);
 
     ck_assert_uint_eq(waitForNotificationCount(1), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(countNotificationReceived, 1);

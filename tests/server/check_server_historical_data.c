@@ -1323,12 +1323,13 @@ END_TEST
 
 START_TEST(Server_HistorizingRandomIndexBackend)
 {
+    /* The backend draws from the random number generator of the server */
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_HistoryDataBackend backend = UA_HistoryDataBackend_randomindextest(testData);
     UA_HistorizingNodeIdSettings setting;
     setting.historizingBackend = backend;
     setting.maxHistoryDataResponseSize = 1000;
     setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_USER;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode ret = gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
     ck_assert_str_eq(UA_StatusCode_name(ret), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 

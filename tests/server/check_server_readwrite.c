@@ -38,7 +38,8 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -60,119 +61,95 @@ START_TEST(srv_readWriteNode) {
     /* Read a node attribute via server API */
     UA_Variant val;
     UA_Variant_init(&val);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readValue(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME), &val);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(val.type == &UA_TYPES[UA_TYPES_DATETIME]);
     UA_Variant_clear(&val);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readDisplayName) {
     UA_LocalizedText lt;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readDisplayName(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &lt);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(lt.text.length > 0);
     UA_LocalizedText_clear(&lt);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readDescription) {
     UA_LocalizedText lt;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readDescription(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &lt);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_LocalizedText_clear(&lt);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readWriteMask) {
     UA_UInt32 wm;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readWriteMask(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &wm);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readNodeClass) {
     UA_NodeClass nc;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readNodeClass(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &nc);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_int_eq(nc, UA_NODECLASS_OBJECT);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readBrowseName) {
     UA_QualifiedName bn;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readBrowseName(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &bn);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_QualifiedName_clear(&bn);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readNodeId) {
     UA_NodeId nid;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readNodeId(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &nid);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&nid);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readAccessLevel) {
     UA_Byte al;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readAccessLevel(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME), &al);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readValueRank) {
     UA_Int32 vr;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readValueRank(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME), &vr);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readIsAbstract) {
     UA_Boolean ia;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readIsAbstract(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE), &ia);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readInverseName) {
     UA_LocalizedText lt;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readInverseName(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), &lt);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_LocalizedText_clear(&lt);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_readEventNotifier) {
     UA_Byte en;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_readEventNotifier(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER), &en);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === Server-side write operations === */
@@ -183,7 +160,6 @@ START_TEST(srv_writeDisplayName) {
     UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
     attr.writeMask = UA_WRITEMASK_DISPLAYNAME;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 63000);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
@@ -194,7 +170,6 @@ START_TEST(srv_writeDisplayName) {
     UA_LocalizedText lt = UA_LOCALIZEDTEXT("en", "New Display Name");
     UA_StatusCode res = UA_Server_writeDisplayName(server, newNode, lt);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_writeValue) {
@@ -203,7 +178,6 @@ START_TEST(srv_writeValue) {
     UA_Variant_setScalar(&attr.value, &initVal, &UA_TYPES[UA_TYPES_INT32]);
     attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 63001);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
@@ -224,7 +198,6 @@ START_TEST(srv_writeValue) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_int_eq(*(UA_Int32 *)readVal.data, 999);
     UA_Variant_clear(&readVal);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_writeAccessLevel) {
@@ -233,7 +206,6 @@ START_TEST(srv_writeAccessLevel) {
     UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
     attr.writeMask = UA_WRITEMASK_ACCESSLEVEL;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 63002);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
@@ -244,7 +216,6 @@ START_TEST(srv_writeAccessLevel) {
     UA_Byte al = UA_ACCESSLEVELMASK_READ;
     UA_StatusCode res = UA_Server_writeAccessLevel(server, newNode, al);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === Node operations via client (services) === */
@@ -322,14 +293,12 @@ START_TEST(srv_multiWrite) {
     UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
     attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
     UA_NodeId node = UA_NODEID_NUMERIC(1, 63010);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addVariableNode(server, node,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "MultiWrite"),
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
         attr, NULL, NULL);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_WriteRequest writeReq;
     UA_WriteRequest_init(&writeReq);
@@ -354,7 +323,6 @@ START_TEST(srv_multiWrite) {
 
 /* === Server config operations === */
 START_TEST(srv_getConfig) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
     ck_assert_ptr_ne(config, NULL);
     ck_assert_uint_gt(config->maxSecureChannels, 0);
@@ -364,23 +332,19 @@ START_TEST(srv_getConfig) {
     ck_assert_uint_eq(config->maxMonitoredItems, 1024 * 32);
     ck_assert_uint_eq(config->maxMonitoredItemsPerSubscription, 1024 * 32);
 #endif
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addNamespace) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_UInt16 nsIdx = UA_Server_addNamespace(server, "http://test.example.com");
     ck_assert_uint_gt(nsIdx, 0);
     /* Adding same URI returns same index */
     UA_UInt16 nsIdx2 = UA_Server_addNamespace(server, "http://test.example.com");
     ck_assert_uint_eq(nsIdx, nsIdx2);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_getNamespaceByName) {
     UA_UInt16 nsIdx;
     UA_String uri = UA_STRING("http://opcfoundation.org/UA/");
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_getNamespaceByName(server, uri, &nsIdx);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(nsIdx, 0);
@@ -389,20 +353,17 @@ START_TEST(srv_getNamespaceByName) {
     uri = UA_STRING("http://nonexistent.example.com");
     res = UA_Server_getNamespaceByName(server, uri, &nsIdx);
     ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === Server browse === */
 START_TEST(srv_browseSimplified) {
     UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "Server");
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_BrowsePathResult bpr =
         UA_Server_browseSimplifiedBrowsePath(server,
             UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), 1, &qn);
     ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
     ck_assert_uint_gt(bpr.targetsSize, 0);
     UA_BrowsePathResult_clear(&bpr);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === Server node lifecycle === */
@@ -412,7 +373,6 @@ START_TEST(srv_addDeleteVariable) {
     UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 64000);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addVariableNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
@@ -423,7 +383,6 @@ START_TEST(srv_addDeleteVariable) {
 
     res = UA_Server_deleteNode(server, newNode, true);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addObjectType) {
@@ -431,14 +390,12 @@ START_TEST(srv_addObjectType) {
     attr.displayName = UA_LOCALIZEDTEXT("en", "SrvObjType");
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 64001);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addObjectTypeNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE),
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
         UA_QUALIFIEDNAME(1, "SrvObjType"),
         attr, NULL, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addVariableType) {
@@ -446,7 +403,6 @@ START_TEST(srv_addVariableType) {
     attr.displayName = UA_LOCALIZEDTEXT("en", "SrvVarType");
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 64002);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addVariableTypeNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
@@ -454,7 +410,6 @@ START_TEST(srv_addVariableType) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
         attr, NULL, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addReferenceType) {
@@ -464,14 +419,12 @@ START_TEST(srv_addReferenceType) {
     attr.isAbstract = false;
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 64003);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addReferenceTypeNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_NONHIERARCHICALREFERENCES),
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
         UA_QUALIFIEDNAME(1, "SrvRefType"),
         attr, NULL, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addDataType) {
@@ -479,14 +432,12 @@ START_TEST(srv_addDataType) {
     attr.displayName = UA_LOCALIZEDTEXT("en", "SrvDataType");
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 64004);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addDataTypeNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_STRUCTURE),
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
         UA_QUALIFIEDNAME(1, "SrvDataType"),
         attr, NULL, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addViewNode) {
@@ -494,14 +445,12 @@ START_TEST(srv_addViewNode) {
     attr.displayName = UA_LOCALIZEDTEXT("en", "SrvView");
     UA_NodeId newNode = UA_NODEID_NUMERIC(1, 64005);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addViewNode(server, newNode,
         UA_NODEID_NUMERIC(0, UA_NS0ID_VIEWSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "SrvView"),
         attr, NULL, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(srv_addDeleteReference) {
@@ -509,7 +458,6 @@ START_TEST(srv_addDeleteReference) {
     UA_ObjectAttributes attr = UA_ObjectAttributes_default;
     UA_NodeId target = UA_NODEID_NUMERIC(1, 64010);
     
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_Server_addObjectNode(server, target,
         source, UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "RefTarget"),
@@ -531,7 +479,6 @@ START_TEST(srv_addDeleteReference) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
         true, expandedTarget, true);
     (void)res;
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static Suite *testSuite_serverServices(void) {

@@ -45,7 +45,8 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    SERVER_THREAD_STOP(server_thread, running);
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -246,14 +247,12 @@ START_TEST(AddConnectionRollsBackOnChildFailure) {
     request.inputArgumentsSize = 1;
     request.inputArguments = &input;
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
     UA_CallMethodResult result = UA_Server_call(server, &request);
     ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADPARENTNODEIDINVALID);
     ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
 
     UA_CallMethodResult_clear(&result);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(AddConnectionRejectsInvalidPublisherIdWithoutSideEffects) {
@@ -288,14 +287,12 @@ START_TEST(AddConnectionRejectsInvalidPublisherIdWithoutSideEffects) {
     request.inputArgumentsSize = 1;
     request.inputArguments = &input;
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
     UA_CallMethodResult result = UA_Server_call(server, &request);
     ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADINTERNALERROR);
     ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
 
     UA_CallMethodResult_clear(&result);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static void addPublishedDataSets(void){
@@ -353,7 +350,6 @@ static void addPublishedDataSets(void){
 }
 
 START_TEST(AddAndRemoveVariablesMethods) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     addPublishedDataSets();
     lockServer(server);
     UA_PublishedDataSet *pds = UA_PublishedDataSet_findByName(
@@ -411,7 +407,6 @@ START_TEST(AddAndRemoveVariablesMethods) {
                       UA_STATUSCODE_GOOD);
     UA_CallMethodResult_clear(&result);
     UA_NodeId_clear(&pdsId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static UA_StatusCode CallReserveIds(UA_Client *client, UA_String *transportProfileUri,
@@ -569,9 +564,7 @@ START_TEST(AddNewPubSubConnectionWithWriterGroupAndDataSetWriter){
         if(retVal != UA_STATUSCODE_GOOD) {
             UA_Client_delete(client);
         }
-        SERVER_THREAD_PAUSE(server_thread, running);
         addPublishedDataSets();
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_Variant publisherId;
         UA_Variant_init(&publisherId);
@@ -673,7 +666,6 @@ START_TEST(AddNewPubSubConnectionUsingTheInformationModelMethod){
         }
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-        SERVER_THREAD_PAUSE(server_thread, running);
         UA_NodeId createdConnection = addPubSubConnection();
         UA_LocalizedText connectionDisplayName;
         UA_LocalizedText_init(&connectionDisplayName);
@@ -692,7 +684,6 @@ START_TEST(AddNewPubSubConnectionUsingTheInformationModelMethod){
                         UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(*((UA_UInt32 *) serverPubSubConnectionValues.data), 13245);
         UA_Variant_clear(&serverPubSubConnectionValues);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         UA_Client_disconnect(client);
         UA_Client_delete(client);
         UA_LocalizedText_clear(&connectionDisplayName);
@@ -721,7 +712,6 @@ START_TEST(AddAndRemovePublishedDataSetFoldersUsingServer){
 
         UA_CallMethodResult result;
         UA_CallMethodResult_init(&result);
-        SERVER_THREAD_PAUSE(server_thread, running);
         result = UA_Server_call(server, &callMethodRequest);
         ck_assert_uint_eq(1, result.outputArgumentsSize);
         ck_assert_int_eq(result.statusCode, UA_STATUSCODE_GOOD);
@@ -804,7 +794,6 @@ START_TEST(AddAndRemovePublishedDataSetFoldersUsingServer){
         ck_assert_int_eq(retVal, UA_STATUSCODE_BADNODEIDUNKNOWN);
 
         UA_CallMethodResult_clear(&result);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         UA_Client_disconnect(client);
         UA_Client_delete(client);
         UA_LocalizedText_clear(&connectionDisplayName);
@@ -814,7 +803,6 @@ START_TEST(RemoveDeepPublishedDataSetFolderTree) {
     UA_NodeId parent = UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS);
     UA_Boolean parentOwned = false;
     UA_NodeId root = UA_NODEID_NULL;
-    SERVER_THREAD_PAUSE(server_thread, running);
     for(size_t i = 0; i < 64; i++) {
         UA_ObjectAttributes attr = UA_ObjectAttributes_default;
         attr.displayName = UA_LOCALIZEDTEXT("", "Nested folder");
@@ -848,7 +836,6 @@ START_TEST(RemoveDeepPublishedDataSetFolderTree) {
                      UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_CallMethodResult_clear(&result);
     UA_NodeId_clear(&root);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -889,13 +876,11 @@ START_TEST(AddAndRemovePublishedDataSetFoldersUsingClient){
             createdFolder = *((UA_NodeId *) response.results->outputArguments->data);
         UA_LocalizedText connectionDisplayName;
         UA_LocalizedText_init(&connectionDisplayName);
-        SERVER_THREAD_PAUSE(server_thread, running);
         retVal = UA_Server_readDisplayName(server, createdFolder, &connectionDisplayName);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_String compareText = UA_STRING("TestFolder");
         ck_assert(UA_String_equal(&connectionDisplayName.text, &compareText) == UA_TRUE);
         retVal = UA_Server_readNodeId(server, createdFolder, &createdFolder);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_CallResponse_clear(&response);
         UA_LocalizedText_clear(&connectionDisplayName);
@@ -923,13 +908,11 @@ START_TEST(AddAndRemovePublishedDataSetFoldersUsingClient){
         if(response.results->outputArguments->type == &UA_TYPES[UA_TYPES_NODEID])
             createdFolder2 = *((UA_NodeId *) response.results->outputArguments->data);
         UA_LocalizedText_init(&connectionDisplayName);
-        SERVER_THREAD_PAUSE(server_thread, running);
         retVal = UA_Server_readDisplayName(server, createdFolder2, &connectionDisplayName);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         compareText = UA_STRING("TestFolder2");
         ck_assert(UA_String_equal(&connectionDisplayName.text, &compareText) == UA_TRUE);
         retVal = UA_Server_readNodeId(server, createdFolder2, &createdFolder2);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_CallResponse_clear(&response);
 
@@ -953,9 +936,7 @@ START_TEST(AddAndRemovePublishedDataSetFoldersUsingClient){
         ck_assert_int_eq(response.results->statusCode, UA_STATUSCODE_GOOD);
 
         //check if the node is deleted
-        SERVER_THREAD_PAUSE(server_thread, running);
         retVal = UA_Server_readNodeId(server, createdFolder, NULL);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_BADNODEIDUNKNOWN);
 
         UA_CallResponse_clear(&response);
@@ -1004,9 +985,7 @@ START_TEST(AddAndRemovePublishedDataSetItemsUsingServer){
 
         UA_CallMethodResult result;
         UA_CallMethodResult_init(&result);
-        SERVER_THREAD_PAUSE(server_thread, running);
         result = UA_Server_call(server, &callMethodRequest);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_uint_eq(3, result.outputArgumentsSize);
         ck_assert_int_eq(result.statusCode, UA_STATUSCODE_GOOD);
 
@@ -1106,7 +1085,6 @@ START_TEST(AddAndRemoveWriterGroupsUsingServer){
             UA_Client_delete(client);
         }
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        SERVER_THREAD_PAUSE(server_thread, running);
         UA_NodeId createdConnection = addPubSubConnection();
 
         UA_Variant *inputArgument = (UA_Variant *) UA_calloc(1, (sizeof(UA_Variant)));
@@ -1136,7 +1114,6 @@ START_TEST(AddAndRemoveWriterGroupsUsingServer){
         UA_LocalizedText writerGroupDisplayName;
         UA_LocalizedText_init(&writerGroupDisplayName);
         retVal = UA_Server_readDisplayName(server, createdWriterGroup, &writerGroupDisplayName);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_String compareText = UA_STRING("TestWriterGroup");
         ck_assert(UA_String_equal(&writerGroupDisplayName.text, &compareText) == UA_TRUE);
@@ -1155,9 +1132,7 @@ START_TEST(AddAndRemoveWriterGroupsUsingClient){
             UA_Client_delete(client);
         }
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        SERVER_THREAD_PAUSE(server_thread, running);
         UA_NodeId createdConnection = addPubSubConnection();
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
         UA_Variant *inputArgument = (UA_Variant *) UA_calloc(1, (sizeof(UA_Variant)));
         UA_WriterGroupDataType writerGroupDataType;
@@ -1190,9 +1165,7 @@ START_TEST(AddAndRemoveWriterGroupsUsingClient){
             createdWriterGroup = *((UA_NodeId *) response.results->outputArguments->data);
         UA_LocalizedText writerGroupDisplayName;
         UA_LocalizedText_init(&writerGroupDisplayName);
-        SERVER_THREAD_PAUSE(server_thread, running);
         retVal = UA_Server_readDisplayName(server, createdWriterGroup, &writerGroupDisplayName);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_String compareText = UA_STRING("TestWriterGroup");
         ck_assert(UA_String_equal(&writerGroupDisplayName.text, &compareText) == UA_TRUE);
@@ -1497,7 +1470,6 @@ START_TEST(AddNewPubSubConnectionWithReaderGroupandDataSetReader){
         UA_DateTime samples[3] = {1, 2, 3};
         UA_Variant value;
         UA_Variant_setArray(&value, samples, 3, &UA_TYPES[UA_TYPES_DATETIME]);
-        SERVER_THREAD_PAUSE(server_thread, running);
         ck_assert_uint_eq(UA_Server_writeValue(server, targetId, value),
                           UA_STATUSCODE_GOOD);
 
@@ -1537,7 +1509,6 @@ START_TEST(AddNewPubSubConnectionWithReaderGroupandDataSetReader){
         memset(&readerConfig, 0, sizeof(readerConfig));
         retVal = UA_Server_getDataSetReaderConfig(server, dataSetReaderId,
                                                   &readerConfig);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(readerConfig.dataSetFieldContentMask,
                           UA_DATASETFIELDCONTENTMASK_RAWDATA);
@@ -1582,9 +1553,7 @@ START_TEST(AddandRemoveReaderGroup){
             UA_Client_delete(client);
         }
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        SERVER_THREAD_PAUSE(server_thread, running);
         UA_NodeId createdConnection = addPubSubConnection();
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
         UA_Variant *inputArgument = (UA_Variant *) UA_calloc(1, (sizeof(UA_Variant)));
         UA_ReaderGroupDataType readerGroupDataType;
@@ -1615,9 +1584,7 @@ START_TEST(AddandRemoveReaderGroup){
             createdReaderGroup = *((UA_NodeId *) response.results->outputArguments->data);
         UA_LocalizedText readerGroupDisplayName;
         UA_LocalizedText_init(&readerGroupDisplayName);
-        SERVER_THREAD_PAUSE(server_thread, running);
         retVal = UA_Server_readDisplayName(server, createdReaderGroup, &readerGroupDisplayName);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_String compareText = UA_STRING("TestReaderGroup");
         ck_assert(UA_String_equal(&readerGroupDisplayName.text, &compareText) == UA_TRUE);
@@ -1680,7 +1647,6 @@ START_TEST(ReserveIdsMultipleTimes){
         UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                             &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
         UA_NodeId connectionNodeId, writerGroupNodeId, dataSetWriterNodeId, publishedDataSetNodeId;
-        SERVER_THREAD_PAUSE(server_thread, running);
         retVal |= UA_Server_addPubSubConnection (server, &connectionConfig, &connectionNodeId);
 
         UA_WriterGroupConfig writerGroupConfig;
@@ -1700,7 +1666,6 @@ START_TEST(ReserveIdsMultipleTimes){
         dataSetWriterConfig.name = UA_STRING("TestDataSetWriter");
         dataSetWriterConfig.dataSetWriterId = ((UA_UInt16 *)regDataSetWriterIds.data)[0]; // Here use the reserved DataSetWriterId
         retVal |= UA_Server_addDataSetWriter(server, writerGroupNodeId, publishedDataSetNodeId, &dataSetWriterConfig, &dataSetWriterNodeId);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_Variant_clear(&defaultPublisherId);
         UA_Variant_clear(&regWriterGroupIds);
@@ -1800,9 +1765,7 @@ START_TEST(ReserveIdsInvalidTransportUri){
 
         UA_CallMethodResult result;
         UA_CallMethodResult_init(&result);
-        SERVER_THREAD_PAUSE(server_thread, running);
         result = UA_Server_call(server, &callMethodRequest);
-        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
 
         UA_free(inputArguments);
@@ -1821,7 +1784,6 @@ START_TEST(TestPubSubStatusStateReading){
     }
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
     ck_assert(!UA_NodeId_isNull(&connectionId));
 
@@ -1833,7 +1795,6 @@ START_TEST(TestPubSubStatusStateReading){
     UA_QualifiedName stateQualifiedName = UA_QUALIFIEDNAME(0, "State");
     UA_NodeId stateNodeId = findSingleChildNode(stateQualifiedName, 
                                                UA_NS0ID(HASCOMPONENT), statusNodeId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&stateNodeId));
 
     UA_Variant stateValue;
@@ -1865,7 +1826,6 @@ START_TEST(TestEnableDisablePubSubConnection){
     }
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
     ck_assert(!UA_NodeId_isNull(&connectionId));
 
@@ -1880,7 +1840,6 @@ START_TEST(TestEnableDisablePubSubConnection){
     UA_QualifiedName statusQualifiedName = UA_QUALIFIEDNAME(0, "Status");
     UA_NodeId statusNodeId = findSingleChildNode(statusQualifiedName, 
                                                 UA_NS0ID(HASCOMPONENT), connectionId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&statusNodeId));
 
     callMethodRequest.objectId = statusNodeId;
@@ -1891,10 +1850,8 @@ START_TEST(TestEnableDisablePubSubConnection){
     ck_assert_int_eq(callResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
 
     UA_QualifiedName stateQualifiedName = UA_QUALIFIEDNAME(0, "State");
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId stateNodeId = findSingleChildNode(stateQualifiedName, 
                                                UA_NS0ID(HASCOMPONENT), statusNodeId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     
     UA_Variant stateValue;
     UA_Variant_init(&stateValue);
@@ -1934,11 +1891,9 @@ START_TEST(TestEnableDisableWriterGroup){
     }
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
     ck_assert(!UA_NodeId_isNull(&connectionId));
     addPublishedDataSets();
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Variant *inputArguments = (UA_Variant*)UA_calloc(1, sizeof(UA_Variant));
     UA_WriterGroupDataType writerGroupDataType;
@@ -1973,10 +1928,8 @@ START_TEST(TestEnableDisableWriterGroup){
     UA_free(inputArguments);
 
     UA_QualifiedName statusQualifiedName = UA_QUALIFIEDNAME(0, "Status");
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId writerGroupStatusId = findSingleChildNode(statusQualifiedName, 
                                                        UA_NS0ID(HASCOMPONENT), writerGroupId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&writerGroupStatusId));
 
     callMethodRequest.objectId = writerGroupStatusId;
@@ -2016,9 +1969,7 @@ START_TEST(TestEnableDisableReaderGroup){
     }
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&connectionId));
 
     UA_Variant *inputArguments = (UA_Variant*)UA_calloc(1, sizeof(UA_Variant));
@@ -2052,10 +2003,8 @@ START_TEST(TestEnableDisableReaderGroup){
     UA_free(inputArguments);
 
     UA_QualifiedName statusQualifiedName = UA_QUALIFIEDNAME(0, "Status");
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId readerGroupStatusId = findSingleChildNode(statusQualifiedName, 
                                                        UA_NS0ID(HASCOMPONENT), readerGroupId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&readerGroupStatusId));
 
     callMethodRequest.objectId = readerGroupStatusId;
@@ -2095,7 +2044,6 @@ START_TEST(TestEnableDisableDataSetWriter){
     }
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
     ck_assert(!UA_NodeId_isNull(&connectionId));
 
@@ -2125,7 +2073,6 @@ START_TEST(TestEnableDisableDataSetWriter){
 
     UA_NodeId dswStatusId = findSingleChildNode(UA_QUALIFIEDNAME(0, "Status"),
                                                 UA_NS0ID(HASCOMPONENT), dswId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&dswStatusId));
 
     UA_CallRequest callRequest;
@@ -2184,7 +2131,6 @@ START_TEST(TestEnableDisableDataSetReader){
     }
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
     ck_assert(!UA_NodeId_isNull(&connectionId));
 
@@ -2204,7 +2150,6 @@ START_TEST(TestEnableDisableDataSetReader){
 
     UA_NodeId dsrStatusId = findSingleChildNode(UA_QUALIFIEDNAME(0, "Status"),
                                                 UA_NS0ID(HASCOMPONENT), dsrId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&dsrStatusId));
 
     UA_CallRequest callRequest;
@@ -2261,7 +2206,6 @@ START_TEST(TestEnableDisableTopLevelPublishSubscribe){
     /* Make a child operational before disabling the root. The root method
      * must use the manager lifecycle and disable its children, not merely
      * overwrite the manager state. */
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connectionId = addPubSubConnection();
     ck_assert(!UA_NodeId_isNull(&connectionId));
     UA_NodeId connectionStatusId = findSingleChildNode(
@@ -2270,7 +2214,6 @@ START_TEST(TestEnableDisableTopLevelPublishSubscribe){
     UA_NodeId connectionStateId = findSingleChildNode(
         UA_QUALIFIEDNAME(0, "State"), UA_NS0ID(HASCOMPONENT),
         connectionStatusId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert(!UA_NodeId_isNull(&connectionStateId));
 
     UA_CallRequest callRequest;
@@ -2383,7 +2326,6 @@ START_TEST(FailedConnectionCreationRemovesEarlierGroups) {
     request.methodId = UA_NODEID_NUMERIC(0, UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION);
     request.inputArgumentsSize = 1;
     request.inputArguments = &input;
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_CallMethodResult result = UA_Server_call(server, &request);
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADPARENTNODEIDINVALID);
     UA_CallMethodResult_clear(&result);
@@ -2391,7 +2333,6 @@ START_TEST(FailedConnectionCreationRemovesEarlierGroups) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASPUBSUBCONNECTION), request.objectId);
     ck_assert(UA_NodeId_isNull(&connectionId));
     UA_NodeId_clear(&connectionId);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(PublishedItemsTemplatePreservesContract) {
@@ -2401,7 +2342,6 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
     attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_DOUBLE);
     attr.valueRank = UA_VALUERANK_SCALAR;
     UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_DOUBLE]);
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NUMERIC(1, 9001),
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "Source"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
@@ -2477,7 +2417,6 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
     result = UA_Server_addPublishedDataSet(server, &config, &id);
     ck_assert_uint_eq(result.addResult, UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&id);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(SubscribedDataSetUpdateRefreshesTargetVariables) {
@@ -2497,7 +2436,6 @@ START_TEST(SubscribedDataSetUpdateRefreshesTargetVariables) {
     config.subscribedDataSet.target.targetVariables = &target;
     config.subscribedDataSet.target.targetVariablesSize = 1;
     UA_NodeId dataset;
-    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &config, &dataset), UA_STATUSCODE_GOOD);
     UA_SubscribedDataSetConfig snapshot;
     memset(&snapshot, 0, sizeof(snapshot));
@@ -2521,13 +2459,11 @@ START_TEST(SubscribedDataSetUpdateRefreshesTargetVariables) {
     UA_NodeId_clear(&dataset);
     UA_NodeId_clear(&object);
     UA_NodeId_clear(&variable);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(AddConnectionRejectsRemotelyReplacedInputArguments) {
     const UA_NodeId inputArgumentsId = UA_NODEID_NUMERIC(
         0, UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION_INPUTARGUMENTS);
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_deleteNode(server, inputArgumentsId, true);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -2566,12 +2502,10 @@ START_TEST(AddConnectionRejectsRemotelyReplacedInputArguments) {
     UA_CallMethodResult result = UA_Server_call(server, &request);
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADTYPEMISMATCH);
     UA_CallMethodResult_clear(&result);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(WriterGroupOwnsConfigurationAfterMethodCall) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connection = addPubSubConnection();
     UA_NetworkAddressUrlDataType address =
         {UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4841/")};
@@ -2649,12 +2583,10 @@ START_TEST(WriterGroupOwnsConfigurationAfterMethodCall) {
     UA_WriterGroupConfig_clear(&snapshot);
     UA_CallMethodResult_clear(&result);
     UA_NodeId_clear(&connection);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(HeartbeatWriterViaInformationModel) {
-    SERVER_THREAD_PAUSE(server_thread, running);
     UA_NodeId connection = addPubSubConnection();
     UA_WriterGroupConfig group = {0};
     group.name = UA_STRING("HeartbeatGroup");
@@ -2693,7 +2625,6 @@ START_TEST(HeartbeatWriterViaInformationModel) {
     UA_CallMethodResult_clear(&result);
     UA_NodeId_clear(&groupId);
     UA_NodeId_clear(&connection);
-    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
