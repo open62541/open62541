@@ -647,8 +647,8 @@ writeCertificateGroupProperties(UA_Server *server, const UA_NodeId *groupId,
 /* The Methods of the ServerConfigurationType and the TrustListType that the
  * receiver implements for the managed applications. By default, an Object
  * references the Method of the InstanceDeclaration in its type, which other
- * Objects share. With copyMethodsOnInstances, the Object has a copy without
- * context. The callbacks find the application or the TrustList by the
+ * Objects share. With copyMethodsOnInstances, the Object has a copy that the
+ * receiver owns. The callbacks find the application or the TrustList by the
  * Object.
  *
  * The instantiation leaves out an optional Method. If the Object does not
@@ -693,16 +693,106 @@ static const ManagedApplicationMethod trustListMethods[] = {
 
 #define METHODS_SIZE(METHODS) (sizeof(METHODS) / sizeof(METHODS[0]))
 
-/* Keep the NodeId of a Method of a type until the receiver stops */
+/* The Methods of the types that the Objects reference: all of them without
+ * copyMethodsOnInstances, and the optional GetCertificates that the
+ * instantiation leaves out. Other instances of the types share them. The
+ * receiver installs a Method for the first Object that references it and
+ * restores the previous callback when it stops. */
+static const UA_DriverMethod typeMethods[] = {
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE,
+     managedAppUpdateCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_CREATESIGNINGREQUEST,
+     managedAppCreateSigningRequestAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_GETCERTIFICATES,
+     managedAppGetCertificatesAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_APPLYCHANGES,
+     managedAppApplyChangesAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_GETREJECTEDLIST,
+     managedAppGetRejectedListAction},
+    /* The DefaultApplicationGroup */
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
+     UA_GDSReceiver_openWithMasksAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE,
+     UA_GDSReceiver_closeAndUpdateAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
+     UA_GDSReceiver_addCertificateAction},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE,
+     UA_GDSReceiver_removeCertificateAction},
+    /* The other CertificateGroups */
+    {UA_NS0ID_CERTIFICATEGROUPTYPE_TRUSTLIST_OPENWITHMASKS,
+     UA_GDSReceiver_openWithMasksAction},
+    {UA_NS0ID_CERTIFICATEGROUPTYPE_TRUSTLIST_CLOSEANDUPDATE,
+     UA_GDSReceiver_closeAndUpdateAction},
+    {UA_NS0ID_CERTIFICATEGROUPTYPE_TRUSTLIST_ADDCERTIFICATE,
+     UA_GDSReceiver_addCertificateAction},
+    {UA_NS0ID_CERTIFICATEGROUPTYPE_TRUSTLIST_REMOVECERTIFICATE,
+     UA_GDSReceiver_removeCertificateAction}
+};
+
+UA_STATIC_ASSERT(METHODS_SIZE(typeMethods) == UA_GDSRECEIVER_TYPEMETHODS,
+                 type_method_count);
+
+/* Each Method is a set of its own, so that the receiver installs only the
+ * Methods that the Objects reference */
 static UA_StatusCode
-addTypeMethod(UA_GDSReceiverContext *ctx, const UA_NodeId *methodId) {
-    for(size_t i = 0; i < ctx->typeMethodIdsSize; i++) {
-        if(UA_NodeId_equal(&ctx->typeMethodIds[i], methodId))
-            return UA_STATUSCODE_GOOD;
+setTypeMethodCallback(UA_GDSReceiverContext *ctx, size_t index,
+                      UA_Boolean install) {
+    return driverSetMethods(ctx->drv.server, &typeMethods[index],
+                            install ? 1 : 0, ctx,
+                            &ctx->savedTypeMethods[index],
+                            &ctx->installedTypeMethods[index]);
+}
+
+/* Restore all Methods. Returns the last failure. */
+static UA_StatusCode
+restoreTypeMethodCallbacks(UA_GDSReceiverContext *ctx) {
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < UA_GDSRECEIVER_TYPEMETHODS; i++) {
+        UA_StatusCode methodRes = setTypeMethodCallback(ctx, i, false);
+        if(methodRes != UA_STATUSCODE_GOOD)
+            res = methodRes;
     }
-    return UA_Array_appendCopy((void**)&ctx->typeMethodIds,
-                               &ctx->typeMethodIdsSize, methodId,
-                               &UA_TYPES[UA_TYPES_NODEID]);
+    return res;
+}
+
+/* The index in typeMethods or UA_GDSRECEIVER_TYPEMETHODS */
+static size_t
+findTypeMethod(const UA_NodeId *methodId) {
+    size_t i = 0;
+    if(methodId->namespaceIndex != 0 ||
+       methodId->identifierType != UA_NODEIDTYPE_NUMERIC)
+        return UA_GDSRECEIVER_TYPEMETHODS;
+    while(i < UA_GDSRECEIVER_TYPEMETHODS &&
+          typeMethods[i].id != methodId->identifier.numeric)
+        i++;
+    return i;
+}
+
+/* Set and lock the callback of a copy of copyMethodsOnInstances, as
+ * driverSetMethods does for the Methods of the types. The receiver owns the
+ * copy and deletes it with the Object. */
+static UA_StatusCode
+setCopiedMethodCallback(UA_GDSReceiverContext *ctx, const UA_NodeId *methodId,
+                        UA_MethodCallback callback) {
+    UA_Server *server = ctx->drv.server;
+    const void *owner;
+    UA_StatusCode res = UA_Server_getNodeOwner(server, *methodId, &owner);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(owner != &ctx->drv) /* Shared, but not in typeMethods */
+        return UA_STATUSCODE_BADINTERNALERROR;
+    const UA_NodeLockMask fields = UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS;
+    UA_NodeLockMask locks;
+    res = UA_Server_getNodeLocks(server, *methodId, &locks);
+    if(res == UA_STATUSCODE_GOOD && (locks & fields))
+        res = UA_STATUSCODE_BADNOTWRITABLE;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setNodeContext(server, *methodId, ctx);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setMethodNodeCallback(server, *methodId, callback);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setNodeLocks(server, *methodId, locks | fields);
+    return res;
 }
 
 /* The Method of the Object with the BrowseName. An optional Method that the
@@ -722,49 +812,32 @@ findMethod(UA_Server *server, const UA_NodeId *nodeId,
     return res;
 }
 
-/* Set the callbacks of the Methods that the Object references. Without
- * copyMethodsOnInstances, these are the Methods of the type. */
+/* Set the callbacks of the Methods that the Object references: the Methods of
+ * the types or the copies of copyMethodsOnInstances. */
 static UA_StatusCode
 setManagedAppMethodCallbacks(UA_GDSReceiverContext *ctx,
                              const UA_NodeId *nodeId,
                              const ManagedApplicationMethod *methods,
                              size_t methodsSize) {
     UA_Server *server = ctx->drv.server;
-    UA_Boolean copies = UA_Server_getConfig(server)->copyMethodsOnInstances;
     for(size_t i = 0; i < methodsSize; i++) {
         const ManagedApplicationMethod *m = &methods[i];
         UA_NodeId methodId;
         UA_StatusCode res = findMethod(server, nodeId, m, &methodId);
         if(res != UA_STATUSCODE_GOOD)
             return res;
-        UA_NodeId typeMethodId = UA_NODEID_NUMERIC(0, m->optionalTypeMethodId);
-        if(!copies || UA_NodeId_equal(&methodId, &typeMethodId))
-            res = addTypeMethod(ctx, &methodId);
-        if(res == UA_STATUSCODE_GOOD)
-            res = UA_Server_setNodeContext(server, methodId, ctx);
-        if(res == UA_STATUSCODE_GOOD)
-            res = UA_Server_setMethodNodeCallback(server, methodId,
-                                                  m->callback);
+        size_t index = findTypeMethod(&methodId);
+        if(index == UA_GDSRECEIVER_TYPEMETHODS)
+            res = setCopiedMethodCallback(ctx, &methodId, m->callback);
+        else if(typeMethods[index].callback != m->callback)
+            res = UA_STATUSCODE_BADINTERNALERROR;
+        else
+            res = setTypeMethodCallback(ctx, index, true);
         UA_NodeId_clear(&methodId);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
     return UA_STATUSCODE_GOOD;
-}
-
-/* The copies of copyMethodsOnInstances are removed with the Objects. The
- * Methods of the types stay, so their callbacks are removed. */
-static void
-clearTypeMethodCallbacks(UA_GDSReceiverContext *ctx) {
-    UA_Server *server = ctx->drv.server;
-    for(size_t i = 0; i < ctx->typeMethodIdsSize; i++) {
-        UA_Server_setMethodNodeCallback(server, ctx->typeMethodIds[i], NULL);
-        UA_Server_setNodeContext(server, ctx->typeMethodIds[i], NULL);
-    }
-    UA_Array_delete(ctx->typeMethodIds, ctx->typeMethodIdsSize,
-                    &UA_TYPES[UA_TYPES_NODEID]);
-    ctx->typeMethodIds = NULL;
-    ctx->typeMethodIdsSize = 0;
 }
 
 static const UA_QualifiedName trustListName =
@@ -1524,12 +1597,12 @@ UA_GDSReceiver_addManagedApplicationNodes(UA_GDSReceiverContext *ctx) {
     }
 }
 
-void
+UA_StatusCode
 UA_GDSReceiver_removeManagedApplicationNodes(UA_GDSReceiverContext *ctx) {
     UA_GDSManagedApplication *ma;
     LIST_FOREACH(ma, &ctx->managedApplications, pointers)
         removeManagedApplicationNode(ctx, ma);
-    clearTypeMethodCallbacks(ctx);
+    return restoreTypeMethodCallbacks(ctx);
 }
 
 /* A receiver that is not attached to a server is not shared yet and needs no
@@ -1667,17 +1740,18 @@ UA_GDSReceiver_removeManagedApplication(UA_GDSReceiver *receiver,
     return UA_STATUSCODE_GOOD;
 }
 
-void
+UA_StatusCode
 UA_GDSReceiver_clearManagedApplications(UA_GDSReceiverContext *ctx) {
+    /* The Methods of the types must not keep the receiver as context */
+    UA_StatusCode res = restoreTypeMethodCallbacks(ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     UA_GDSManagedApplication *ma, *ma_tmp;
     LIST_FOREACH_SAFE(ma, &ctx->managedApplications, pointers, ma_tmp) {
         LIST_REMOVE(ma, pointers);
         freeManagedApplication(ma);
     }
-    UA_Array_delete(ctx->typeMethodIds, ctx->typeMethodIdsSize,
-                    &UA_TYPES[UA_TYPES_NODEID]);
-    ctx->typeMethodIds = NULL;
-    ctx->typeMethodIdsSize = 0;
+    return UA_STATUSCODE_GOOD;
 }
 
 #endif /* UA_ENABLE_DRIVER_GDS_RECEIVER */
