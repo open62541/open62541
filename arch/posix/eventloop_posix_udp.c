@@ -749,6 +749,7 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     /* Query the assigned port only after a successful bind. */
     if(port == 0 && ret == 0) {
         struct sockaddr_storage local;
+        memset(&local, 0, sizeof(local));
         socklen_t len = sizeof(local);
         UA_RESET_ERRNO;
         if(UA_getsockname(listenSocket, (struct sockaddr*)&local, &len) != 0) {

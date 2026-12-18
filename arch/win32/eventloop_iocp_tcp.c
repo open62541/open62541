@@ -855,6 +855,7 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
     }
     if(port == 0) {
         SOCKADDR_STORAGE local;
+        memset(&local, 0, sizeof(local));
         int localLength = sizeof(local);
         if(getsockname(socket, (struct sockaddr*)&local, &localLength) != 0) {
             result = UA_IOCP_statusFromSocketError((DWORD)WSAGetLastError());
