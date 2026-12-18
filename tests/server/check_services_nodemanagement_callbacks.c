@@ -139,8 +139,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -160,6 +159,7 @@ static void disconnectClient(UA_Client *client) {
 /* === getNodeContext / setNodeContext === */
 START_TEST(nodeContext_getSet) {
     int myCtx = 42;
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_setNodeContext(server,
         UA_NODEID_NUMERIC(1, 80001), &myCtx);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -168,17 +168,21 @@ START_TEST(nodeContext_getSet) {
     res = UA_Server_getNodeContext(server, UA_NODEID_NUMERIC(1, 80001), &ctx);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(ctx, &myCtx);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(nodeContext_badNode) {
     void *ctx = NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_getNodeContext(server,
         UA_NODEID_NUMERIC(1, 99999), &ctx);
     ck_assert(res != UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === setVariableNodeDynamic === */
 START_TEST(setDynamic) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_setVariableNodeDynamic(server,
         UA_NODEID_NUMERIC(1, 80001), true);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -187,11 +191,13 @@ START_TEST(setDynamic) {
     res = UA_Server_setVariableNodeDynamic(server,
         UA_NODEID_NUMERIC(1, 80001), false);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === getMethodNodeCallback / setMethodNodeCallback === */
 START_TEST(methodCallback_getSet) {
     UA_MethodCallback cb = NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_getMethodNodeCallback(server,
         UA_NODEID_NUMERIC(1, 80002), &cb);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -207,6 +213,7 @@ START_TEST(methodCallback_getSet) {
         UA_NODEID_NUMERIC(1, 80002), &cb);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq((void*)(uintptr_t)cb, (void*)(uintptr_t)myTestMethod2);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static void
@@ -224,6 +231,7 @@ readWithOwner(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
 START_TEST(nodeOwnerStack) {
     UA_NodeId id = UA_NODEID_NUMERIC(1, 80001);
     UA_Boolean called = false;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_setNodeContext(server, id, &called), UA_STATUSCODE_GOOD);
     UA_ValueSourceNotifications notifications = {readWithOwner, NULL};
     ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, id, NULL, &notifications),
@@ -252,12 +260,14 @@ START_TEST(nodeOwnerStack) {
         ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_ptr_null(UA_Server_getCurrentNodeOwner(server));
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(driverOwnerSlots) {
     UA_Driver drivers[UA_MAX_NODE_OWNERS];
     memset(drivers, 0, sizeof(drivers));
     UA_NodeId app = UA_NODEID_NUMERIC(1, 80001);
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &drivers[0]),
                       UA_STATUSCODE_BADINVALIDSTATE);
     size_t count = 0;
@@ -291,12 +301,14 @@ START_TEST(driverOwnerSlots) {
     ck_assert_uint_eq(UA_Server_addDriver(server, &drivers[count]), UA_STATUSCODE_GOOD);
     for(size_t i = 1; i <= count; i++)
         ck_assert_uint_eq(UA_Server_removeDriver(server, &drivers[i]), UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(nodeOwnership) {
     UA_NodeId app = UA_NODEID_NUMERIC(1, 80001);
     UA_NodeId builtin = UA_NS0ID(OBJECTSFOLDER);
     const void *owner = NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, builtin, &owner), UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(owner, server);
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, app, &owner), UA_STATUSCODE_GOOD);
@@ -323,6 +335,7 @@ START_TEST(nodeOwnership) {
     ck_assert_uint_eq(UA_Server_getNodeOwner(server, UA_NODEID_NUMERIC(1, 99999), &owner),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
     ck_assert_ptr_null(owner);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static UA_Boolean
@@ -341,6 +354,7 @@ transferChildOnDelete(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessi
 
 START_TEST(deleteChildTransferredByAccessHook) {
     UA_NodeId parent, child, session;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
         UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Parent"), UA_NS0ID(FOLDERTYPE),
         UA_ObjectAttributes_default, NULL, &parent), UA_STATUSCODE_GOOD);
@@ -359,6 +373,7 @@ START_TEST(deleteChildTransferredByAccessHook) {
     ck_assert_ptr_eq(owner, server);
     UA_NodeId_clear(&parent);
     UA_NodeId_clear(&child);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static UA_Boolean
@@ -370,6 +385,7 @@ allowExceptChild(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
 START_TEST(deleteNodeRespectsOwnership) {
     UA_Driver driver;
     memset(&driver, 0, sizeof(driver));
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_addDriver(server, &driver), UA_STATUSCODE_GOOD);
     UA_NodeId parent, child;
     ck_assert_uint_eq(UA_Server_pushNodeOwner(server, &driver), UA_STATUSCODE_GOOD);
@@ -389,6 +405,7 @@ START_TEST(deleteNodeRespectsOwnership) {
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, child, UA_NODELOCK_DELETE),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client *client = connectClient();
     UA_NodeId network;
     ck_assert_uint_eq(UA_Client_addObjectNode(client, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
@@ -398,6 +415,7 @@ START_TEST(deleteNodeRespectsOwnership) {
         UA_EXPANDEDNODEID_NODEID(parent), true), UA_STATUSCODE_BADREFERENCENOTALLOWED);
     ck_assert_uint_eq(UA_Client_deleteNode(client, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
     UA_Client_delete(client);
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_deleteNode(server, child, false), UA_STATUSCODE_BADNODELETERIGHTS);
     ck_assert_uint_eq(UA_Server_checkDeleteNode(server, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
     ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_BADNODELETERIGHTS);
@@ -469,11 +487,13 @@ START_TEST(deleteNodeRespectsOwnership) {
     UA_NodeId_clear(&app);
     UA_NodeId_clear(&parent);
     UA_NodeId_clear(&child);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(ownershipOfMethodArguments) {
     UA_NodeId method;
     UA_MethodAttributes attr = UA_MethodAttributes_default;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_METHOD, UA_NODEID_NULL,
         UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "OwnedMethod"),
@@ -501,6 +521,7 @@ START_TEST(ownershipOfMethodArguments) {
     ck_assert_ptr_eq(owner, server);
     UA_BrowsePathResult_clear(&br);
     UA_NodeId_clear(&method);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(nodeLocks) {
@@ -508,6 +529,7 @@ START_TEST(nodeLocks) {
     UA_NodeId method = UA_NODEID_NUMERIC(1, 80002);
     UA_NodeLockMask both = UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS;
     UA_NodeLockMask mask = 0xff;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_getNodeLocks(server, var, &mask), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(mask, 0);
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, var, both), UA_STATUSCODE_GOOD);
@@ -563,6 +585,7 @@ START_TEST(nodeLocks) {
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, UA_NODEID_NULL, both),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === addMethodNodeEx === */
@@ -586,6 +609,7 @@ START_TEST(addMethodNodeEx_test) {
     UA_NodeId outOutputArgNodeId = UA_NODEID_NULL;
     UA_NodeId outMethodNodeId = UA_NODEID_NULL;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_addMethodNodeEx(server,
         UA_NODEID_NUMERIC(1, 80010),
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
@@ -599,6 +623,7 @@ START_TEST(addMethodNodeEx_test) {
         NULL, &outMethodNodeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(!UA_NodeId_isNull(&outMethodNodeId));
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === valueCallback === */
@@ -606,6 +631,7 @@ START_TEST(valueCallback_test) {
     UA_ValueCallback cb;
     cb.onRead = onRead;
     cb.onWrite = onWrite;
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_setVariableNode_valueCallback(server,
         UA_NODEID_NUMERIC(1, 80001), cb);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -623,6 +649,7 @@ START_TEST(valueCallback_test) {
     UA_Variant_setScalar(&wv, &newVal, &UA_TYPES[UA_TYPES_INT32]);
     res = UA_Server_writeValue(server, UA_NODEID_NUMERIC(1, 80001), wv);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* === Client browse / browseNext / translateBrowsePath (highlevel) === */

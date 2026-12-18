@@ -515,6 +515,7 @@ START_TEST(renew_token_overlap) {
 /***************************/
 
 START_TEST(csr_generation) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_SecurityPolicy *sp = serverPolicy();
     ck_assert_ptr_ne(sp, NULL);
     UA_String subjectName = UA_STRING("CN=TestECC O=open62541");
@@ -537,13 +538,16 @@ START_TEST(csr_generation) {
     ck_assert_uint_lt(newKey.length, 200);
     UA_ByteString_clear(&csr);
     UA_ByteString_clear(&newKey);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(update_certificate) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_SecurityPolicy *sp = serverPolicy();
     ck_assert_ptr_ne(sp, NULL);
     const AeadPolicyRow *r = &rows[activeRow];
     UA_StatusCode res = sp->updateCertificate(sp, certDer(r), keyDer(r));
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
     /* The policy still serves connections */
@@ -554,6 +558,7 @@ START_TEST(update_certificate) {
  * Check this for every curve, including X25519/X448 whose nonce and shared
  * secret have the same length. */
 START_TEST(key_derivation_ikm) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_SecurityPolicy *sp = serverPolicy();
     ck_assert_ptr_nonnull(sp);
     void *localContext = NULL, *remoteContext = NULL;
@@ -620,6 +625,7 @@ START_TEST(key_derivation_ikm) {
     ck_assert_mem_eq(remote.data, savedRemote, remote.length);
     sp->deleteChannelContext(sp, localContext);
     sp->deleteChannelContext(sp, remoteContext);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /********/
@@ -631,6 +637,7 @@ START_TEST(key_derivation_ikm) {
  * other. The nonce is the IV masked with the TokenId and the sequence number,
  * the header is the additional authenticated data. */
 START_TEST(aead_rejects_tampering) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_SecurityPolicy *sp = serverPolicy();
     ck_assert_ptr_ne(sp, NULL);
     void *cc = NULL;
@@ -714,6 +721,7 @@ START_TEST(aead_rejects_tampering) {
                       UA_STATUSCODE_BADSECURITYCHECKSFAILED);
 
     sp->deleteChannelContext(sp, cc);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 static Suite *

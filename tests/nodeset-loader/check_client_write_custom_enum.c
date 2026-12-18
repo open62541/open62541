@@ -78,8 +78,7 @@ teardown(void) {
     UA_Client_delete(client);
     client = NULL;
 
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
 
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -104,8 +103,10 @@ START_TEST(Client_writeCustomEnum) {
 
     UA_Variant stored;
     UA_Variant_init(&stored);
-    ck_assert_uint_eq(UA_Server_readValue(server, nodeId, &stored),
-                      UA_STATUSCODE_GOOD);
+    SERVER_THREAD_PAUSE(server_thread, running);
+    const UA_StatusCode readStatus = UA_Server_readValue(server, nodeId, &stored);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
+    ck_assert_uint_eq(readStatus, UA_STATUSCODE_GOOD);
     const UA_NodeId dataTypeId = UA_NODEID_NUMERIC(nsIdx, 6244);
     ck_assert_ptr_ne(stored.type, NULL);
     ck_assert(UA_NodeId_equal(&stored.type->typeId, &dataTypeId));

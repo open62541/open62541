@@ -127,14 +127,14 @@ static void setup2(void) {
 #endif /* defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) */
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
 
 START_TEST(set_trustlist) {
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Load certificate and private key */
@@ -160,11 +160,13 @@ START_TEST(set_trustlist) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = config->sessionPKI.setTrustList(&config->sessionPKI, &trustListTmp);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(add_to_trustlist) {
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Load certificate and private key */
@@ -190,6 +192,7 @@ START_TEST(add_to_trustlist) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = config->sessionPKI.addToTrustList(&config->sessionPKI, &trustListTmp);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -368,7 +371,9 @@ END_TEST
 START_TEST(client_certificate_eku_rule) {
     UA_ClientConfig config;
     memset(&config, 0, sizeof(config));
+    SERVER_THREAD_PAUSE(server_thread, running);
     config.logging = UA_Server_getConfig(server)->logging;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_SecurityPolicy policy;
     memset(&policy, 0, sizeof(policy));
@@ -408,6 +413,7 @@ acceptCertificate(UA_CertificateGroup *certGroup,
 }
 
 START_TEST(server_certificate_eku_rule) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
     UA_StatusCode (*applicationVerify)(UA_CertificateGroup*, const UA_ByteString*) =
         config->secureChannelPKI.verifyCertificate;
@@ -456,11 +462,13 @@ START_TEST(server_certificate_eku_rule) {
     config->secureChannelPKI.verifyCertificate = applicationVerify;
     config->sessionPKI.verifyCertificate = userVerify;
     config->certificateEkuRule = UA_RULEHANDLING_DEFAULT;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(add_to_trustlist_with_email) {
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Load certificate and private key */
@@ -486,10 +494,12 @@ START_TEST(add_to_trustlist_with_email) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = config->sessionPKI.addToTrustList(&config->sessionPKI, &trustListTmp);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(get_trustlist) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Load certificate and private key */
@@ -531,10 +541,12 @@ START_TEST(get_trustlist) {
     ck_assert(UA_ByteString_equal(&issuerCertificate, &trustList.issuerCertificates[0]));
 
     UA_TrustListDataType_clear(&trustList);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(get_trustlist_with_mask) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     UA_ByteString rootCa = {ROOT_CERT_DER_LENGTH, ROOT_CERT_DER_DATA};
@@ -599,11 +611,13 @@ START_TEST(get_trustlist_with_mask) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(trustList.specifiedLists, UA_TRUSTLISTMASKS_ALL);
     UA_TrustListDataType_clear(&trustList);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 START_TEST(remove_from_trustlist) {
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* Load certificate and private key */
@@ -634,6 +648,7 @@ START_TEST(remove_from_trustlist) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = config->sessionPKI.removeFromTrustList(&config->sessionPKI, &trustListTmp);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -670,6 +685,7 @@ START_TEST(get_rejectedlist) {
     ck_assert(client != NULL);
 
     /* Set server config */
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
     /* Load certificate and private key */
     UA_ByteString issuerCertificate;
@@ -688,6 +704,7 @@ START_TEST(get_rejectedlist) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = config->sessionPKI.setTrustList(&config->sessionPKI, &trustListTmp);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* Secure client connect */
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
@@ -695,7 +712,9 @@ START_TEST(get_rejectedlist) {
 
     UA_ByteString *rejectedList = NULL;
     size_t rejectedListSize = 0;
+    SERVER_THREAD_PAUSE(server_thread, running);
     retval = config->secureChannelPKI.getRejectedList(&config->secureChannelPKI, &rejectedList, &rejectedListSize);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(rejectedListSize, 1);
 
@@ -705,6 +724,7 @@ START_TEST(get_rejectedlist) {
 END_TEST
 
 START_TEST(verify_expired_certificate_status_depends_on_trust) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(server);
 
     /* CERT_DER_DATA is expired at the current test date. */
@@ -741,6 +761,7 @@ START_TEST(verify_expired_certificate_status_depends_on_trust) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
     retval = config->sessionPKI.verifyCertificate(&config->sessionPKI, &expiredCertificate);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 

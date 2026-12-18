@@ -110,8 +110,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -514,6 +513,7 @@ END_TEST
 /* The SecurityPolicy itself must not pair a certificate with the key of the
  * last CSR if the keys do not match. */
 START_TEST(securitypolicy_update_reject_csr_key_mismatch) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_SecurityPolicy *sp = getRsaSha256Policy();
     ck_assert_ptr_nonnull(sp);
     UA_ByteString csr1 = UA_BYTESTRING_NULL;
@@ -543,6 +543,7 @@ START_TEST(securitypolicy_update_reject_csr_key_mismatch) {
     UA_StatusCode updateRes = sp->updateCertificate(sp, cert1, UA_BYTESTRING_NULL);
     UA_Boolean unchanged = UA_ByteString_equal(&sp->localCertificate, &oldCertificate);
     el->unlock(el);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_ne(updateRes, UA_STATUSCODE_GOOD);
     ck_assert(unchanged);
 
@@ -643,6 +644,7 @@ START_TEST(csr_keep_key_after_regenerated_key) {
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     UA_NodeId typeId = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
     UA_Boolean regenerateKey[3] = {true, false, true};
+    SERVER_THREAD_PAUSE(server_thread, running);
     for(size_t i = 0; i < 3; i++) {
         UA_ByteString csr = UA_BYTESTRING_NULL;
         UA_StatusCode res =
@@ -652,6 +654,7 @@ START_TEST(csr_keep_key_after_regenerated_key) {
         ck_assert_uint_gt(csr.length, 0);
         UA_ByteString_clear(&csr);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 

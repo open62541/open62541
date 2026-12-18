@@ -225,33 +225,37 @@ START_TEST(Session_attribute_unknownSession) {
     /* BOGUS session id (numeric, never created) */
     UA_NodeId badSession = UA_NODEID_NUMERIC(0, 99999999);
 
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &badSession, key, &var),
-                     UA_STATUSCODE_BADSESSIONIDINVALID);
-    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &badSession, key, &var),
-                     UA_STATUSCODE_BADSESSIONIDINVALID);
-    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &badSession, key),
-                     UA_STATUSCODE_BADSESSIONIDINVALID);
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_StatusCode setRes = UA_Server_setSessionAttribute(server, &badSession, key, &var);
+    UA_StatusCode getRes = UA_Server_getSessionAttributeCopy(server, &badSession, key, &var);
+    UA_StatusCode delRes = UA_Server_deleteSessionAttribute(server, &badSession, key);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(setRes, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(getRes, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(delRes, UA_STATUSCODE_BADSESSIONIDINVALID);
 
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &UA_NODEID_NULL, key, &var),
-                      UA_STATUSCODE_BADSESSIONIDINVALID);
-    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &UA_NODEID_NULL, key, &var),
-                      UA_STATUSCODE_BADSESSIONIDINVALID);
-    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &UA_NODEID_NULL, key),
-                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    (void)MUTEX_LOCK(fixtureMutex);
+    setRes = UA_Server_setSessionAttribute(server, &UA_NODEID_NULL, key, &var);
+    getRes = UA_Server_getSessionAttributeCopy(server, &UA_NODEID_NULL, key, &var);
+    delRes = UA_Server_deleteSessionAttribute(server, &UA_NODEID_NULL, key);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(setRes, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(getRes, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(delRes, UA_STATUSCODE_BADSESSIONIDINVALID);
 
     /* Set/get/delete with a key in the protected-attribute namespace
      * (e.g. "sessionName") must return BADNOTWRITABLE, exercising the
      * protected-attribute guard. */
     UA_QualifiedName protectedKey = UA_QUALIFIEDNAME(0, "sessionName");
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &UA_NODEID_NULL,
-                                                    protectedKey, &var),
-                      UA_STATUSCODE_BADSESSIONIDINVALID);
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &badSession,
-                                                    protectedKey, &var),
-                     UA_STATUSCODE_BADNOTWRITABLE);
-    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &badSession,
-                                                       protectedKey),
-                     UA_STATUSCODE_BADNOTWRITABLE);
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_StatusCode setNullRes =
+        UA_Server_setSessionAttribute(server, &UA_NODEID_NULL, protectedKey, &var);
+    setRes = UA_Server_setSessionAttribute(server, &badSession, protectedKey, &var);
+    delRes = UA_Server_deleteSessionAttribute(server, &badSession, protectedKey);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(setNullRes, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(setRes, UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(delRes, UA_STATUSCODE_BADNOTWRITABLE);
 } END_TEST
 
 /* Set a scalar, get it back, delete it; also try the scalar helper with
@@ -273,50 +277,64 @@ START_TEST(Session_attribute_scalar_helpers) {
     UA_Variant_init(&v);
     UA_String s = UA_STRING("hello world");
     UA_Variant_setScalar(&v, &s, &UA_TYPES[UA_TYPES_STRING]);
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &res.sessionId, k1, &v),
-                     UA_STATUSCODE_GOOD);
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_StatusCode rv = UA_Server_setSessionAttribute(server, &res.sessionId, k1, &v);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
 
     /* Re-set the same key to a different value (replace path) */
     UA_String s2 = UA_STRING("second value");
     UA_Variant_setScalar(&v, &s2, &UA_TYPES[UA_TYPES_STRING]);
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &res.sessionId, k1, &v),
-                     UA_STATUSCODE_GOOD);
+    (void)MUTEX_LOCK(fixtureMutex);
+    rv = UA_Server_setSessionAttribute(server, &res.sessionId, k1, &v);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
 
-    /* Scalar extraction with matching type */
+    /* Scalar extraction with matching type. The result is a shallow copy
+     * of the session attribute, so compare it while holding the lock. */
     UA_String out;
     UA_String_init(&out);
-    ck_assert_uint_eq(UA_Server_getSessionAttribute_scalar(server, &res.sessionId,
-                                                          k1, &UA_TYPES[UA_TYPES_STRING], &out),
-                     UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(out.length, s2.length);
-    ck_assert(memcmp(out.data, s2.data, out.length) == 0);
+    (void)MUTEX_LOCK(fixtureMutex);
+    rv = UA_Server_getSessionAttribute_scalar(server, &res.sessionId, k1,
+                                              &UA_TYPES[UA_TYPES_STRING], &out);
+    UA_Boolean outEqual = UA_String_equal(&out, &s2);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
+    ck_assert(outEqual);
 
     /* Scalar extraction with mismatched type must fail (BADNOMATCH or
      * BADDATATYPEIDUNKNOWN depending on internals) */
     UA_Int32 wrongType = 0;
-    UA_StatusCode rv = UA_Server_getSessionAttribute_scalar(
+    (void)MUTEX_LOCK(fixtureMutex);
+    rv = UA_Server_getSessionAttribute_scalar(
         server, &res.sessionId, k1, &UA_TYPES[UA_TYPES_INT32], &wrongType);
+    (void)MUTEX_UNLOCK(fixtureMutex);
     ck_assert(rv != UA_STATUSCODE_GOOD);
 
     /* Get non-existent key returns BADNOTFOUND */
     UA_QualifiedName missing = UA_QUALIFIEDNAME(1, "no-such-key");
     UA_Variant empty;
     UA_Variant_init(&empty);
-    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &res.sessionId,
-                                                        missing, &empty),
-                     UA_STATUSCODE_BADNOTFOUND);
+    (void)MUTEX_LOCK(fixtureMutex);
+    rv = UA_Server_getSessionAttributeCopy(server, &res.sessionId, missing, &empty);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADNOTFOUND);
 
     /* Delete the attribute and verify it's gone (returns BADNOTFOUND) */
-    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &res.sessionId, k1),
-                     UA_STATUSCODE_GOOD);
     UA_Variant gone;
     UA_Variant_init(&gone);
-    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &res.sessionId, k1, &gone),
-                     UA_STATUSCODE_BADNOTFOUND);
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_StatusCode delRes = UA_Server_deleteSessionAttribute(server, &res.sessionId, k1);
+    rv = UA_Server_getSessionAttributeCopy(server, &res.sessionId, k1, &gone);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(delRes, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADNOTFOUND);
 
     /* Deleting a non-existent key returns BADNOTFOUND */
-    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &res.sessionId, missing),
-                     UA_STATUSCODE_BADNOTFOUND);
+    (void)MUTEX_LOCK(fixtureMutex);
+    rv = UA_Server_deleteSessionAttribute(server, &res.sessionId, missing);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADNOTFOUND);
 
     closeSession(client);
     UA_CreateSessionResponse_clear(&res);
@@ -488,9 +506,11 @@ START_TEST(Session_protectedAttributes) {
     for(int i = 0; i < 4; i++) {
         UA_Variant out;
         UA_Variant_init(&out);
-        ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &res.sessionId,
-                                                          keys[i], &out),
-                         UA_STATUSCODE_GOOD);
+        (void)MUTEX_LOCK(fixtureMutex);
+        UA_StatusCode rv = UA_Server_getSessionAttributeCopy(server, &res.sessionId,
+                                                             keys[i], &out);
+        (void)MUTEX_UNLOCK(fixtureMutex);
+        ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
         ck_assert(out.type != NULL);
         UA_Variant_clear(&out);
     }
@@ -499,12 +519,14 @@ START_TEST(Session_protectedAttributes) {
     UA_Variant v;
     UA_Variant_init(&v);
     for(int i = 0; i < 4; i++) {
-        ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &res.sessionId,
-                                                       keys[i], &v),
-                         UA_STATUSCODE_BADNOTWRITABLE);
-        ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &res.sessionId,
-                                                          keys[i]),
-                         UA_STATUSCODE_BADNOTWRITABLE);
+        (void)MUTEX_LOCK(fixtureMutex);
+        UA_StatusCode setRes = UA_Server_setSessionAttribute(server, &res.sessionId,
+                                                             keys[i], &v);
+        UA_StatusCode delRes = UA_Server_deleteSessionAttribute(server, &res.sessionId,
+                                                                keys[i]);
+        (void)MUTEX_UNLOCK(fixtureMutex);
+        ck_assert_uint_eq(setRes, UA_STATUSCODE_BADNOTWRITABLE);
+        ck_assert_uint_eq(delRes, UA_STATUSCODE_BADNOTWRITABLE);
     }
     UA_QualifiedName_clear(&localeIds);
     UA_QualifiedName_clear(&clientDesc);
@@ -534,12 +556,16 @@ START_TEST(Server_closeSession_helper) {
     ck_assert_uint_eq(activateSession(client), UA_STATUSCODE_GOOD);
 
     /* Close the session by NodeId. The server returns GOOD. */
-    ck_assert_uint_eq(UA_Server_closeSession(server, &res.sessionId),
-                     UA_STATUSCODE_GOOD);
+    (void)MUTEX_LOCK(fixtureMutex);
+    UA_StatusCode rv = UA_Server_closeSession(server, &res.sessionId);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_GOOD);
 
     /* Closing an already-closed session must fail. */
-    ck_assert_uint_eq(UA_Server_closeSession(server, &res.sessionId),
-                     UA_STATUSCODE_BADSESSIONIDINVALID);
+    (void)MUTEX_LOCK(fixtureMutex);
+    rv = UA_Server_closeSession(server, &res.sessionId);
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(rv, UA_STATUSCODE_BADSESSIONIDINVALID);
 
     UA_CreateSessionResponse_clear(&res);
     UA_Client_disconnect(client);

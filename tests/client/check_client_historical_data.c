@@ -100,7 +100,6 @@ static void setup(void) {
 
     UA_StatusCode retval = UA_Server_run_startup(server);
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
-    THREAD_CREATE(server_thread, serverloop);
     /* Define the attribute of the uint32 variable node */
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     UA_UInt32 myUint32 = 40;
@@ -137,6 +136,7 @@ static void setup(void) {
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
     ck_assert(fillHistoricalDataBackend(setting.historizingBackend));
 
+    THREAD_CREATE(server_thread, serverloop);
     client = UA_Client_newForUnitTest();
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
@@ -145,14 +145,13 @@ static void setup(void) {
 static void
 teardown(void) {
     /* cleanup */
-    UA_HistoryDataBackend_Memory_clear(&serverBackend);
     UA_Client_disconnect(client);
     UA_Client_delete(client);
     UA_NodeId_clear(&parentNodeId);
     UA_NodeId_clear(&parentReferenceNodeId);
     UA_NodeId_clear(&outNodeId);
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
+    UA_HistoryDataBackend_Memory_clear(&serverBackend);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
     UA_free(gathering);
@@ -249,9 +248,11 @@ START_TEST(Client_HistorizingReadRawAll) {
 END_TEST
 
 START_TEST(Client_HistorizingDeniedByUserAccessLevel) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_Server_getConfig(server)->accessControl.getUserAccessLevel = denyHistoryAccess;
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_StatusCode ret = UA_Client_HistoryRead_raw(client, &outNodeId,
                                                   receiveCallback,
@@ -537,6 +538,7 @@ START_TEST(Client_HistorizingDeleteRaw)
                 (unsigned long)testDeleteRangeData[i].historySize,
                 UA_StatusCode_name(testDeleteRangeData[i].statusCode));
         resetReceiveBuffer();
+        SERVER_THREAD_PAUSE(server_thread, running);
         serverBackend.removeDataValue(server,
                                       serverBackend.context,
                                       NULL,
@@ -545,6 +547,7 @@ START_TEST(Client_HistorizingDeleteRaw)
                                       TESTDATA_START_TIME,
                                       TESTDATA_STOP_TIME);
         fillHistoricalDataBackend(serverBackend);
+        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         // check result
         UA_StatusCode ret = UA_Client_HistoryRead_raw(client,
                                         &outNodeId,

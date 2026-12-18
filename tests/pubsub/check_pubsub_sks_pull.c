@@ -193,8 +193,7 @@ setup(void) {
 static void
 teardown(void) {
     UA_String_clear(&securityGroupId);
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(sksServer);
     UA_Server_delete(sksServer);
 }
@@ -202,6 +201,7 @@ teardown(void) {
 static void
 cleanupSessionContext(void) {
     session_list_entry *current, *temp;
+    SERVER_THREAD_PAUSE(server_thread, running);
     LIST_FOREACH_SAFE(current, &sksServer->sessions, pointers, temp) {
         if(current->session.context) {
             UA_ExtensionObject *handle = (UA_ExtensionObject*)current->session.context;
@@ -210,6 +210,7 @@ cleanupSessionContext(void) {
             current->session.context = NULL;
         }
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 
 static UA_StatusCode
@@ -407,6 +408,7 @@ START_TEST(requestCurrentKeyWithFutureKeys) {
                   UA_StatusCode_name(response.results->statusCode));
     ck_assert_uint_eq(response.results->outputArgumentsSize, 5);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_PubSubManager *psm = getPSM(sksServer);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, sgNodeId);
     UA_Variant *output = response.results->outputArguments;
@@ -424,6 +426,7 @@ START_TEST(requestCurrentKeyWithFutureKeys) {
         ++firstTokenId;
         iterator = TAILQ_NEXT(iterator, keyListEntry);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_CallResponse_clear(&response);
     cleanupSessionContext();
     UA_Client_delete(sksClient);
@@ -448,6 +451,7 @@ START_TEST(requestCurrentKeyOnly) {
                   UA_StatusCode_name(response.results->statusCode));
     ck_assert_uint_eq(response.results->outputArgumentsSize, 5);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_PubSubManager *psm = getPSM(sksServer);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, sgNodeId);
     UA_Variant *output = response.results->outputArguments;
@@ -464,6 +468,7 @@ START_TEST(requestCurrentKeyOnly) {
         ++firstTokenId;
         iterator = TAILQ_NEXT(iterator, keyListEntry);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_CallResponse_clear(&response);
     cleanupSessionContext();
     UA_Client_delete(sksClient);
@@ -489,6 +494,7 @@ START_TEST(requestPastKey) {
                   UA_StatusCode_name(response.results->statusCode));
     ck_assert_uint_eq(response.results->outputArgumentsSize, 5);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_PubSubManager *psm = getPSM(sksServer);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, sgNodeId);
     UA_Variant *output = response.results->outputArguments;
@@ -503,6 +509,7 @@ START_TEST(requestPastKey) {
     ck_assert(firstItem->keyID == firstTokenId);
     ck_assert(UA_ByteString_equal(retKeys, &firstItem->key) == UA_TRUE);
     ck_assert(UA_ByteString_equal(retKeys, &sg->keyStorage->currentItem->key) != UA_TRUE);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_CallResponse_clear(&response);
     cleanupSessionContext();
     UA_Client_delete(sksClient);
@@ -526,6 +533,7 @@ START_TEST(requestUnknownStartingTokenId){
                   UA_StatusCode_name(response.results->statusCode));
     ck_assert_uint_eq(response.results->outputArgumentsSize, 5);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_PubSubManager *psm = getPSM(sksServer);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, sgNodeId);
     UA_Variant *output = response.results->outputArguments;
@@ -542,6 +550,7 @@ START_TEST(requestUnknownStartingTokenId){
         ++firstTokenId;
         iterator = TAILQ_NEXT(iterator, keyListEntry);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_CallResponse_clear(&response);
     cleanupSessionContext();
     UA_Client_delete(sksClient);
@@ -565,6 +574,7 @@ START_TEST(requestMaxFutureKeys) {
                   UA_StatusCode_name(response.results->statusCode));
     ck_assert_uint_eq(response.results->outputArgumentsSize, 5);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_PubSubManager *psm = getPSM(sksServer);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, sgNodeId);
     UA_Variant *output = response.results->outputArguments;
@@ -584,6 +594,7 @@ START_TEST(requestMaxFutureKeys) {
         ++firstTokenId;
         iterator = TAILQ_NEXT(iterator, keyListEntry);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_CallResponse_clear(&response);
     cleanupSessionContext();
     UA_Client_delete(sksClient);
@@ -616,11 +627,13 @@ START_TEST(SecurityGroupKeyMethodsUseSignedChannel) {
  * GetSecurityKeys must not return the keys - not even when the configured
  * object-level check grants the call. */
 START_TEST(getSecuritykeysAnonymousSessionDenied) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_ServerConfig *config = UA_Server_getConfig(sksServer);
     UA_Boolean (*previousCheck)(UA_Server *, UA_AccessControl *, const UA_NodeId *,
                                 void *, const UA_NodeId *, void *, const UA_NodeId *,
                                 void *) = config->accessControl.getUserExecutableOnObject;
     config->accessControl.getUserExecutableOnObject = getUserExecutableOnObject_allow;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *sksClient = UA_Client_newForUnitTest();
     encyrptedclientconnect(sksClient);
@@ -638,7 +651,9 @@ START_TEST(getSecuritykeysAnonymousSessionDenied) {
     cleanupSessionContext();
     UA_Client_delete(sksClient);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     config->accessControl.getUserExecutableOnObject = previousCheck;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 

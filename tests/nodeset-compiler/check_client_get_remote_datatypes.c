@@ -53,8 +53,7 @@ static void
 teardown(void) {
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -86,9 +85,11 @@ START_TEST(GetRemoteDatatypes_di) {
     ck_assert_ptr_null(known);
 
     // A failed request sets the output to NULL
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_Server_getConfig(server)->maxNodesPerRead = 1;
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_DataTypeArray* array2 = array;
     const UA_StatusCode resGet2 =
         UA_Client_getRemoteDataTypes(client, 1, &dataTypeId, &array2);

@@ -599,6 +599,7 @@ START_TEST(AddValidSksClientwithWriterGroup) {
                      policyHistory);
     
     ck_assert(wg->keyStorage->keyListSize > 0);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(sksServer);
     UA_PubSubManager *sksPsm = getPSM(sksServer);
     UA_PubSubKeyListItem *sksKsItr =
@@ -614,6 +615,7 @@ START_TEST(AddValidSksClientwithWriterGroup) {
         wgKsItr = TAILQ_NEXT(wgKsItr, keyListEntry);
     }
     UA_free(config);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -650,6 +652,7 @@ START_TEST(AddValidSksClientwithReaderGroup) {
                   "Expected Statuscode to be Good, but failed with: %s ",
                   UA_StatusCode_name(retval));
     ck_assert(rg->keyStorage->keyListSize > 0);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(sksServer);
     UA_PubSubManager *sksPsm = getPSM(sksServer);
     UA_PubSubKeyListItem *sksKsItr =
@@ -666,6 +669,7 @@ START_TEST(AddValidSksClientwithReaderGroup) {
     }
     ck_assert(rg->keyStorage->keyListSize > 0);
     UA_free(config);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 

@@ -202,8 +202,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     ftDriver->stop(ftDriver);
     ck_assert_uint_eq(UA_Server_removeDriver(server, ftDriver),
@@ -364,8 +363,7 @@ static void setupTemporary(void) {
 }
 
 static void teardownTemporary(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Driver *drivers[2] = {tempDriver, shortDriver};
     for(size_t i = 0; i < 2; i++) {
@@ -382,20 +380,24 @@ static void teardownTemporary(void) {
 /* The commit callback runs in the server thread with the server lock held */
 static size_t
 lockedCommitCalls(void) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
     el->lock(el);
     size_t calls = commitCalls;
     el->unlock(el);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     return calls;
 }
 
 static UA_Boolean
 committedEquals(const char *expected) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
     el->lock(el);
     UA_ByteString e = UA_BYTESTRING((char*)(uintptr_t)expected);
     UA_Boolean equal = UA_ByteString_equal(&committed, &e);
     el->unlock(el);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     return equal;
 }
 

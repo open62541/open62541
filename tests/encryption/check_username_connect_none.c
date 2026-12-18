@@ -92,8 +92,7 @@ static void setupGeneratedCertificate(void) {
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -105,7 +104,9 @@ static void teardownGeneratedCertificate(void) {
 }
 
 START_TEST(none_policy_connect) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     server->config.allowNonePolicyPassword = true;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval =
         UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "user1", "password");
@@ -118,7 +119,9 @@ START_TEST(none_policy_connect) {
 END_TEST
 
 START_TEST(none_policy_connect_fail) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     server->config.allowNonePolicyPassword = false;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval =
@@ -132,7 +135,9 @@ START_TEST(none_policy_connect_fail) {
 END_TEST
 
 START_TEST(none_policy_createSession_serverCertWithoutClientCert) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     server->config.allowNonePolicyPassword = false;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval =
@@ -244,7 +249,9 @@ noneChannelWithEncryption(UA_ClientConfig *cc) {
 /* OPC UA Part 4, 5.7.2.2: with SecurityPolicy None and no encrypted token the
  * client ignores the server certificate, also an untrusted one */
 START_TEST(none_policy_unencrypted_token_ignores_untrusted_certificate) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     server->config.allowNonePolicyPassword = true;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *cc = UA_Client_getConfig(client);
     strictVerification(cc, false);
@@ -260,7 +267,9 @@ END_TEST
 /* A password encrypted with the server certificate needs a trusted one, also
  * when the endpoint is selected after GetEndpoints on the #None channel */
 START_TEST(none_policy_username_rejects_untrusted_certificate) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     server->config.allowNonePolicyPassword = false;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client *client = UA_Client_newForUnitTest();
     noneChannelWithEncryption(UA_Client_getConfig(client));
     strictVerification(UA_Client_getConfig(client), false);
@@ -273,7 +282,9 @@ START_TEST(none_policy_username_rejects_untrusted_certificate) {
 END_TEST
 
 START_TEST(none_policy_username_trusted_certificate) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     server->config.allowNonePolicyPassword = false;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client *client = UA_Client_newForUnitTest();
     noneChannelWithEncryption(UA_Client_getConfig(client));
     strictVerification(UA_Client_getConfig(client), true);

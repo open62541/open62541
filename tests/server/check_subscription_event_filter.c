@@ -178,8 +178,7 @@ static void setup(void){
 
 static void teardown(void) {
     /* Delete Server */
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 
@@ -234,8 +233,10 @@ static void
 createTestEvent(void) {
     UA_UInt16 severity = 100;
     UA_LocalizedText message = UA_LOCALIZEDTEXT("en-US", "Generated Event");
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType,
                                               severity, message, NULL, NULL, NULL);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 }
 

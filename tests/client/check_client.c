@@ -86,10 +86,17 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
+}
+
+static UA_UInt32
+serverSessionCount(void) {
+    SERVER_THREAD_PAUSE(server_thread, running);
+    UA_UInt32 count = server->sessionCount;
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
+    return count;
 }
 
 START_TEST(ClientConfig_Copy){
@@ -697,12 +704,12 @@ START_TEST(Client_activateSessionClose) {
     // restart server
     teardown();
     setup();
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     UA_Variant val;
     UA_NodeId nodeId = UA_NODEID_STRING(1, "my.variable");
@@ -714,7 +721,7 @@ START_TEST(Client_activateSessionClose) {
 
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     nodeId = UA_NODEID_STRING(1, "my.variable");
     retval = UA_Client_readValueAttribute(client, nodeId, &val);
@@ -723,7 +730,7 @@ START_TEST(Client_activateSessionClose) {
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 }
 END_TEST
 
@@ -731,13 +738,13 @@ START_TEST(Client_activateSessionTimeout) {
     // restart server
     teardown();
     setup();
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     UA_Variant val;
     UA_Variant_init(&val);
@@ -759,7 +766,7 @@ START_TEST(Client_activateSessionTimeout) {
 
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     retval = UA_Client_readValueAttribute(client, nodeId, &val);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -767,7 +774,7 @@ START_TEST(Client_activateSessionTimeout) {
 
     UA_Client_delete(client);
 
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 }
 END_TEST
 
@@ -775,7 +782,7 @@ START_TEST(Client_activateSessionLocaleIds) {
     // restart server
     teardown();
     setup();
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
@@ -788,6 +795,7 @@ START_TEST(Client_activateSessionLocaleIds) {
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(server->sessionCount, 1);
 
     UA_QualifiedName key = {0, UA_STRING_STATIC("localeIds")};
@@ -799,10 +807,11 @@ START_TEST(Client_activateSessionLocaleIds) {
     UA_String *localeIds = (UA_String*)locales.data;
     ck_assert(UA_String_equal(&localeIds[0], &config->sessionLocaleIds[0]));
     ck_assert(UA_String_equal(&localeIds[1], &config->sessionLocaleIds[1]));
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client_delete(client);
 
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 }
 END_TEST
 
@@ -813,6 +822,7 @@ START_TEST(Client_closes_on_server_error) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Serialize the internal send buffer with the server's network callbacks. */
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     ck_assert_uint_eq(server->sessionCount, 1);
     UA_SecureChannel *channel = server->sessions.lh_first->session.channel;
@@ -822,6 +832,7 @@ START_TEST(Client_closes_on_server_error) {
                                  .reason = UA_STRING_NULL};
     UA_SecureChannel_sendERR(channel, &errMsg);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     // client should disconnect and close TCP connections, although err was received
     // note: if it fails to do so the tests might hang here
@@ -1294,7 +1305,7 @@ START_TEST(Client_connectTimeoutRecovery) {
      * that blocks the next connect attempt. */
     teardown();
     setup();
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *cconfig = UA_Client_getConfig(client);
@@ -1329,7 +1340,7 @@ START_TEST(Client_connectTimeoutRecovery) {
     cconfig->timeout = 5000;
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     UA_Variant val;
     UA_Variant_init(&val);
@@ -1339,24 +1350,24 @@ START_TEST(Client_connectTimeoutRecovery) {
     UA_Variant_clear(&val);
 
     UA_Client_delete(client);
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 }
 END_TEST
 
 START_TEST(Client_activateSessionSameUserAllowed) {
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval =
         UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "user1", "password");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     /* Re-activate the same Session on a new SecureChannel with the same user */
     UA_Client_disconnectSecureChannel(client);
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     UA_Variant val;
     UA_Variant_init(&val);
@@ -1366,24 +1377,25 @@ START_TEST(Client_activateSessionSameUserAllowed) {
     UA_Variant_clear(&val);
 
     UA_Client_delete(client);
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 }
 END_TEST
 
 START_TEST(Client_activateSessionUserChangeRejected) {
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval =
         UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "user1", "password");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     /* Try to re-activate the Session on a new SecureChannel for another user */
     UA_Client_disconnectSecureChannel(client);
     retval = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
                                        "user2", "password1");
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADIDENTITYCHANGENOTSUPPORTED);
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(server->sessionCount, 1);
 
     /* Rejection preserves the identity of the server's original Session.
@@ -1394,18 +1406,19 @@ START_TEST(Client_activateSessionUserChangeRejected) {
     ck_assert(UA_String_equal(&session->clientUserIdOfSession, &expectedUser));
     ck_assert_uint_eq(session->state, UA_SESSIONSTATE_ACTIVATED);
     UA_UNLOCK(&server->serviceMutex);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     UA_Client_delete(client);
 }
 END_TEST
 
 START_TEST(Client_activateSessionAnonymousUserChangeRejected) {
-    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(serverSessionCount(), 0);
 
     UA_Client *client = UA_Client_newForUnitTest();
     UA_ClientConfig *config = UA_Client_getConfig(client);
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     /* Try to re-activate the anonymous Session for a named user. The client
      * does not select a new UserTokenPolicy for the existing Session. */
@@ -1422,7 +1435,7 @@ START_TEST(Client_activateSessionAnonymousUserChangeRejected) {
     retval = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
                                        "user1", "password");
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADIDENTITYCHANGENOTSUPPORTED);
-    ck_assert_uint_eq(server->sessionCount, 1);
+    ck_assert_uint_eq(serverSessionCount(), 1);
 
     /* The client has no activated Session that it could close */
     UA_Client_delete(client);

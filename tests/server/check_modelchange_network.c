@@ -148,8 +148,7 @@ static void
 teardown(void) {
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(serverThread);
+    SERVER_THREAD_STOP(serverThread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -183,7 +182,9 @@ START_TEST(modelChangeRequestCoalescingAndPartialFailure) {
     items[1].targetNodeId.nodeId = UA_NODEID_NUMERIC(testNs, 1402);
     items[2].targetNodeId.nodeId = UA_NODEID_NUMERIC(testNs, 1499);
 
+    SERVER_THREAD_PAUSE(serverThread, running);
     UA_Int64 versionBefore = server->nodeVersionCounter;
+    SERVER_THREAD_RESUME(serverThread, running, serverLoop);
     UA_AddReferencesRequest request;
     UA_AddReferencesRequest_init(&request);
     request.referencesToAddSize = 3;

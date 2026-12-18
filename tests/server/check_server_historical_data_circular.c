@@ -43,8 +43,6 @@ THREAD_CALLBACK(serverloop) {
 }
 
 static void setup(void) {
-    UA_atomic_store(&running, true);
-
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     UA_ServerConfig *config = UA_Server_getConfig(server);
@@ -60,7 +58,6 @@ static void setup(void) {
         exit(1);
     }
 
-    THREAD_CREATE(server_thread, serverloop);
     /* Define the attribute of the uint32 variable node */
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     UA_UInt32 myUint32 = 40;
@@ -89,6 +86,8 @@ static void setup(void) {
         exit(1);
     }
 
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
     client = UA_Client_newForUnitTest();
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     if(retval != UA_STATUSCODE_GOOD) {
@@ -104,8 +103,7 @@ static void teardown(void) {
     /* cleanup */
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_NodeId_clear(&parentNodeId);
     UA_NodeId_clear(&parentReferenceNodeId);
     UA_NodeId_clear(&outNodeId);
@@ -171,9 +169,11 @@ START_TEST(Server_HistorizingStrategyValueSet) {
     setting.historizingBackend = UA_HistoryDataBackend_Memory_Circular(3, 10);
     setting.maxHistoryDataResponseSize = 10;
     setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_VALUESET;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     retval = gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 
     // Fill the data overcoming the buffer size and starting to write new values replacing the old ones.
@@ -194,6 +194,7 @@ START_TEST(Server_HistorizingStrategyValueSet) {
     // request
     UA_HistoryReadResponse response;
     UA_HistoryReadResponse_init(&response);
+    SERVER_THREAD_PAUSE(server_thread, running);
     requestHistory(start, end, &response, 0, false, NULL);
 
     // test the response
@@ -223,6 +224,7 @@ START_TEST(Server_HistorizingStrategyValueSet) {
     }
     UA_HistoryReadResponse_clear(&response);
     UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -231,10 +233,12 @@ START_TEST(Server_HistorizingRejectsForgedContinuationPoint) {
     setting.historizingBackend = UA_HistoryDataBackend_Memory_Circular(1, 10);
     setting.maxHistoryDataResponseSize = 1;
     setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_VALUESET;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = gathering->registerNodeId(server, gathering->context,
                                                      &outNodeId, setting);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     retval = setUInt32(client, outNodeId, 1);
@@ -249,6 +253,7 @@ START_TEST(Server_HistorizingRejectsForgedContinuationPoint) {
 
     UA_HistoryReadResponse response;
     UA_HistoryReadResponse_init(&response);
+    SERVER_THREAD_PAUSE(server_thread, running);
     requestHistory(0, 0, &response, 0, false, &continuationPoint);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -259,6 +264,7 @@ START_TEST(Server_HistorizingRejectsForgedContinuationPoint) {
     UA_ByteString_clear(&continuationPoint);
     UA_HistoryReadResponse_clear(&response);
     UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -314,10 +320,12 @@ START_TEST(Server_HistorizingDeleteThenOverwrite) {
     setting.historizingBackend = UA_HistoryDataBackend_Memory_Circular(1, 4);
     setting.maxHistoryDataResponseSize = 10;
     setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_VALUESET;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = gathering->registerNodeId(server, gathering->context,
                                                      &outNodeId, setting);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Fill the buffer */
@@ -336,9 +344,11 @@ START_TEST(Server_HistorizingDeleteThenOverwrite) {
     details.nodeId = outNodeId;
     details.startTime = first - 1;
     details.endTime = first + 1;
+    SERVER_THREAD_PAUSE(server_thread, running);
     retval = updateHistory(&details, &UA_TYPES[UA_TYPES_DELETERAWMODIFIEDDETAILS], NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(checkHistoryEntries(start, UA_DateTime_now_fake(NULL), 1), 3);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* Wrap around the buffer. The remaining entries are overwritten. */
     for(UA_UInt32 i = 4; i < 8; ++i) {
@@ -346,9 +356,11 @@ START_TEST(Server_HistorizingDeleteThenOverwrite) {
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
         UA_fakeSleep(100);
     }
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(checkHistoryEntries(start, UA_DateTime_now_fake(NULL), 4), 4);
 
     UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -357,10 +369,12 @@ START_TEST(Server_HistorizingInsertIntoFullBuffer) {
     setting.historizingBackend = UA_HistoryDataBackend_Memory_Circular(1, 4);
     setting.maxHistoryDataResponseSize = 20;
     setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_VALUESET;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = gathering->registerNodeId(server, gathering->context,
                                                      &outNodeId, setting);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* Fill the buffer */
@@ -388,7 +402,9 @@ START_TEST(Server_HistorizingInsertIntoFullBuffer) {
     details.updateValuesSize = 1;
     details.updateValues = &dv;
     UA_StatusCode opResult = UA_STATUSCODE_BADINTERNALERROR;
+    SERVER_THREAD_PAUSE(server_thread, running);
     retval = updateHistory(&details, &UA_TYPES[UA_TYPES_UPDATEDATADETAILS], &opResult);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(opResult, UA_STATUSCODE_GOOD);
 
@@ -398,9 +414,11 @@ START_TEST(Server_HistorizingInsertIntoFullBuffer) {
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
         UA_fakeSleep(100);
     }
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_gt(checkHistoryEntries(start, UA_DateTime_now_fake(NULL), 0), 0);
 
     UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 

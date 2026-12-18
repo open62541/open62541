@@ -43,8 +43,7 @@ static void setup(void) {
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -658,7 +657,9 @@ START_TEST(session_diagnosticsMultipleSessions) {
     /* Read session diagnostics array - should have at least 2 entries */
     UA_Variant out;
     UA_Variant_init(&out);
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = readNodeValue(UA_NODEID_NUMERIC(0, 3707), &out);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(out.type == &UA_TYPES[UA_TYPES_SESSIONDIAGNOSTICSDATATYPE]);
     /* At minimum, we should have the two client sessions. The admin session may also be present */
@@ -680,6 +681,7 @@ START_TEST(session_diagnostics_browseNames) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
     UA_QualifiedName bn;
+    SERVER_THREAD_PAUSE(server_thread, running);
     res = UA_Server_readBrowseName(server, client->sessionId, &bn);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(bn.namespaceIndex, 1);
@@ -702,6 +704,7 @@ START_TEST(session_diagnostics_browseNames) {
         ck_assert_uint_eq(bpr.targetsSize, 1);
         UA_BrowsePathResult_clear(&bpr);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);
@@ -1314,6 +1317,7 @@ START_TEST(subscription_diagnostic_reads) {
     /* Read subscription diagnostics array from server */
     UA_Variant out;
     UA_Variant_init(&out);
+    SERVER_THREAD_PAUSE(server_thread, running);
     res = UA_Server_readValue(server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY), &out);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -1324,6 +1328,7 @@ START_TEST(subscription_diagnostic_reads) {
     res = UA_Server_readValue(server, UA_NODEID_NUMERIC(0, 3707), &out);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_Variant_clear(&out);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* Cleanup */
     UA_Client_Subscriptions_deleteSingle(client, subId);
@@ -1348,6 +1353,7 @@ START_TEST(subscription_diagnostic_entry_valueRank_scalar) {
     ck_assert((size_t)written < sizeof(subIdStr));
 
     UA_QualifiedName bp = UA_QUALIFIEDNAME(1, subIdStr);
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(
         server,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY),
@@ -1369,6 +1375,7 @@ START_TEST(subscription_diagnostic_entry_valueRank_scalar) {
     UA_BrowsePathResult_clear(&cbpr);
 
     UA_BrowsePathResult_clear(&bpr);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_Client_Subscriptions_deleteSingle(client, subId);
     UA_Client_disconnect(client);
