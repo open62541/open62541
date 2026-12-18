@@ -1233,7 +1233,7 @@ START_TEST(privateKeyFormatsDefault) {
 static UA_StatusCode
 callUpdateCertificateWithEncoding(UA_String privateKeyFormat, UA_Boolean pem);
 
-/* Without supported formats, a PrivateKey cannot be pushed (Part 12, 7.10.4).
+/* Without supported formats, a PrivateKey cannot be pushed (Part 12, 7.10.3).
  * A certificate for the key of the Server is still accepted. */
 START_TEST(privateKeyFormatsEmpty) {
     setPrivateKeyFormats(NULL, 0);

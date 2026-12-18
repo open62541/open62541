@@ -63,7 +63,7 @@
  *    The PrivateKey formats that the UpdateCertificate Method accepts, out of
  *    "PEM" and "PKCS8" (default: both). Published as the
  *    SupportedPrivateKeyFormats of the ServerConfiguration. An empty array
- *    disables pushing a PrivateKey (Part 12, 7.10.4), for example when the
+ *    disables pushing a PrivateKey (Part 12, 7.10.3), for example when the
  *    key is kept in a TPM or HSM. UpdateCertificate then returns
  *    Bad_NotSupported for a PrivateKey and accepts only a certificate for a
  *    key of the Server, such as the key of the last CreateSigningRequest.

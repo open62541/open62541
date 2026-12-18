@@ -819,7 +819,7 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
 
     /* The PrivateKey must be in a supported format. Without supported formats,
-     * a PrivateKey cannot be pushed (Part 12, 7.10.4). */
+     * a PrivateKey cannot be pushed (Part 12, 7.10.3). */
     const UA_Boolean hasPrivateKey = (privateKey && privateKey->length > 0);
     if(hasPrivateKey && !privateKeyFormatSupported(ctx, privateKeyFormat))
         return UA_STATUSCODE_BADNOTSUPPORTED;
