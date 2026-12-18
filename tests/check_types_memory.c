@@ -441,6 +441,48 @@ START_TEST(diagnosticInfo_copy) {
     UA_clear(&dst, &UA_TYPES[UA_TYPES_DIAGNOSTICINFO]);
 } END_TEST
 
+START_TEST(Array_appendCopyLargeType) {
+    typedef struct {
+        UA_DataValue fields[10];
+    } LargeStruct;
+
+    ck_assert_uint_gt(sizeof(LargeStruct), 512);
+
+    UA_DataTypeMember members[10];
+    memset(members, 0, sizeof(members));
+    for(size_t i = 0; i < 10; i++) {
+        members[i].memberType = &UA_TYPES[UA_TYPES_DATAVALUE];
+    }
+
+    UA_DataType largeType;
+    memset(&largeType, 0, sizeof(UA_DataType));
+    largeType.typeId = UA_NODEID_NUMERIC(1, 99999);
+    largeType.memSize = sizeof(LargeStruct);
+    largeType.typeKind = UA_DATATYPEKIND_STRUCTURE;
+    largeType.pointerFree = false;
+    largeType.membersSize = 10;
+    largeType.members = members;
+
+    LargeStruct elem;
+    memset(&elem, 0, sizeof(LargeStruct));
+    UA_String str = UA_STRING("large-struct-test");
+    UA_Variant_setScalarCopy(&elem.fields[0].value, &str, &UA_TYPES[UA_TYPES_STRING]);
+    elem.fields[0].hasValue = true;
+    UA_Int32 num = 42;
+    UA_Variant_setScalarCopy(&elem.fields[9].value, &num, &UA_TYPES[UA_TYPES_INT32]);
+    elem.fields[9].hasValue = true;
+
+    LargeStruct *arr = NULL;
+    size_t arrSize = 0;
+    UA_StatusCode res = UA_Array_appendCopy((void**)&arr, &arrSize, &elem, &largeType);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(arrSize, 1);
+    ck_assert(UA_equal(&arr[0], &elem, &largeType));
+
+    UA_clear(&elem, &largeType);
+    UA_Array_delete(arr, arrSize, &largeType);
+} END_TEST
+
 int main(void) {
     int number_failed = 0;
     SRunner *sr;
@@ -483,6 +525,7 @@ int main(void) {
     tcase_add_test(tc, dataValue_copy_with_value);
     tcase_add_test(tc, diagnosticInfo_copy);
     suite_add_tcase(s, tc);
+    tcase_add_test(tc, Array_appendCopyLargeType);
 
     sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);
