@@ -1230,6 +1230,9 @@ START_TEST(privateKeyFormatsDefault) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
+static UA_StatusCode
+callUpdateCertificateWithEncoding(UA_String privateKeyFormat, UA_Boolean pem);
+
 /* Without supported formats, a PrivateKey cannot be pushed (Part 12, 7.10.4).
  * A certificate for the key of the Server is still accepted. */
 START_TEST(privateKeyFormatsEmpty) {
@@ -1239,13 +1242,9 @@ START_TEST(privateKeyFormatsEmpty) {
     ck_assert_uint_eq(readSupportedPrivateKeyFormats(formats, 2), 0);
     /* The application itself can still set the key */
     ck_assert_uint_eq(updateCertificate(), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
-                                            &rsaSha256CertificateType),
+    ck_assert_uint_eq(callUpdateCertificateWithEncoding(UA_STRING("PKCS8"), false),
                       UA_STATUSCODE_BADNOTSUPPORTED);
-    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
-    ck_assert_uint_eq(callUpdateCertificateWithKey(&defaultApplicationGroup,
-                                                   &rsaSha256CertificateType,
-                                                   UA_STRING("PEM"), privateKey),
+    ck_assert_uint_eq(callUpdateCertificateWithEncoding(UA_STRING("PEM"), true),
                       UA_STATUSCODE_BADNOTSUPPORTED);
     ck_assert_uint_eq(callUpdateCertificateWithKey(&defaultApplicationGroup,
                                                    &rsaSha256CertificateType,
