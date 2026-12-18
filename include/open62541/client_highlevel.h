@@ -471,6 +471,17 @@ typedef UA_StatusCode
 (*UA_ClientNodeIteratorCallback)(UA_NodeId childId, UA_Boolean isInverse,
                                  UA_NodeId referenceTypeId, void *handle);
 
+typedef struct{
+    UA_BrowseDirection direction;
+    UA_Boolean includeSubtypes;
+    UA_NodeId* refType;
+} UA_BrowseOptions;
+
+UA_StatusCode UA_EXPORT
+UA_Client_forEachChildNodeCall_Ex(UA_Client *client, UA_NodeId parentNodeId,
+                               UA_ClientNodeIteratorCallback callback, void *handle,
+                               const UA_BrowseOptions* options);
+
 UA_StatusCode UA_EXPORT
 UA_Client_forEachChildNodeCall(
     UA_Client *client, UA_NodeId parentNodeId,
