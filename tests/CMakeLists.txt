@@ -318,6 +318,9 @@ ua_add_test(check_types_builtin_binary.c)
 ua_add_test(check_utils_url_kvm.c)
 ua_add_test(check_securechannel.c)
 ua_add_test(check_securechannel_unit.c)
+if(UA_ENABLE_MALLOC_SINGLETON)
+    ua_add_test(check_securitypolicy_none_alloc.c)
+endif()
 ua_add_test(check_timer.c)
 ua_add_test(check_eventloop.c)
 ua_add_test(check_eventloop_tcp.c)
@@ -427,11 +430,22 @@ if (UA_MULTITHREADING GREATER_EQUAL 100)
     ua_add_test(multithreading/check_mt_addVariableNode.c)
     ua_add_test(multithreading/check_mt_addVariableTypeNode.c)
     ua_add_test(multithreading/check_mt_addObjectNode.c)
-    ua_add_test(multithreading/check_mt_readValueAttribute.c)
-    ua_add_test(multithreading/check_mt_writeValueAttribute.c)
+    # Valgrind CI runs every sixth test on the same shard (ctest -I).
+    # Keep these two slow tests at positions 5 and 6 of the 10 multithreading
+    # tests so neither shares a shard with another multithreading test.
+    # Pairing readWriteDeleteCallback with addVariableNode took 77 minutes
+    # of the 90-minute job limit in PR #8849.
     ua_add_test(multithreading/check_mt_readWriteDelete.c)
     ua_add_test(multithreading/check_mt_readWriteDeleteCallback.c)
+    ua_add_test(multithreading/check_mt_readValueAttribute.c)
+    ua_add_test(multithreading/check_mt_writeValueAttribute.c)
     ua_add_test(multithreading/check_mt_addDeleteObject.c)
+    ua_add_test(multithreading/check_mt_random.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Exercise initialization in the same clock tick on every run.
+        target_link_options(check_mt_random PRIVATE "LINKER:--wrap=UA_DateTime_now")
+        target_compile_definitions(check_mt_random PRIVATE UA_TEST_WRAP_DATETIME_NOW)
+    endif()
     ua_add_test(server/check_server_asyncop.c)
 endif()
 
@@ -649,6 +663,11 @@ if(UA_ENABLE_ENCRYPTION)
 
     if(UA_ENABLE_DRIVER_GDS_RECEIVER)
         ua_add_test(encryption/check_gds_informationmodel.c)
+        if(UA_ENABLE_MALLOC_SINGLETON)
+            ua_add_test(encryption/check_gds_transaction_alloc.c)
+            target_include_directories(check_gds_transaction_alloc PRIVATE
+                                       ${PROJECT_SOURCE_DIR}/drivers/gds_receiver)
+        endif()
         ua_add_test(encryption/check_gds_common.c)
         target_include_directories(check_gds_common PRIVATE
                                    ${PROJECT_SOURCE_DIR}/drivers/gds_common)

@@ -747,37 +747,75 @@ UA_KeyValueMap_validate(const UA_KeyValueMap *map,
 /* Random Number Generator */
 /***************************/
 
-/* TODO is this safe for multithreading? */
-static pcg32_random_t UA_rng = PCG32_INITIALIZER;
+/* PCG makes inc odd when seeded, so zero marks an uninitialized generator. */
+#if UA_HAVE_THREAD_LOCAL
+UA_STATIC_THREAD_LOCAL pcg32_random_t UA_rng;
+#else
+static pcg32_random_t UA_rng;
+#endif
+
+/* Only seeding touches the shared 63-bit stream counter. Use pointer-sized
+ * atomics so this also works on 32-bit platforms without 64-bit atomics. */
+static UA_atomic(uintptr_t) rngLock;
+static u64 rngStream;
+
+static void
+lockRng(void) {
+    uintptr_t busy;
+    do {
+        UA_atomic_xchg(&rngLock, 1, &busy);
+    } while(busy);
+}
 
 void
 UA_random_seed(u64 seed) {
-    pcg32_srandom_r(&UA_rng, seed, (u64)UA_DateTime_now());
+    seed += (u64)UA_DateTime_now();
+    lockRng();
+    pcg32_srandom_r(&UA_rng, seed, ++rngStream);
+    UA_atomic_store(&rngLock, 0);
 }
 
 void
 UA_random_seed_deterministic(UA_UInt64 seed) {
+#if UA_MULTITHREADING >= 100 && !UA_HAVE_THREAD_LOCAL
+    lockRng();
+#endif
     pcg32_srandom_r(&UA_rng, seed, 0);
+#if UA_MULTITHREADING >= 100 && !UA_HAVE_THREAD_LOCAL
+    UA_atomic_store(&rngLock, 0);
+#endif
 }
 
 u32
 UA_UInt32_random(void) {
+#if UA_MULTITHREADING >= 100 && !UA_HAVE_THREAD_LOCAL
+    /* Without thread-local storage, serialize access to the shared state. */
+    lockRng();
+    if(UA_rng.inc == 0)
+        pcg32_srandom_r(&UA_rng, (u64)UA_DateTime_now(), ++rngStream);
+    u32 value = (u32)pcg32_random_r(&UA_rng);
+    UA_atomic_store(&rngLock, 0);
+    return value;
+#else
+    if(UA_rng.inc == 0)
+        UA_random_seed(0);
     return (u32)pcg32_random_r(&UA_rng);
+#endif
 }
 
 UA_Guid
 UA_Guid_random(void) {
     UA_Guid result;
-    result.data1 = (u32)pcg32_random_r(&UA_rng);
-    u32 r = (u32)pcg32_random_r(&UA_rng);
+    result.data1 = UA_UInt32_random();
+    u32 r = UA_UInt32_random();
     result.data2 = (u16) r;
     result.data3 = (u16) (r >> 16);
-    r = (u32)pcg32_random_r(&UA_rng);
+    r = UA_UInt32_random();
     result.data4[0] = (u8)r;
     result.data4[1] = (u8)(r >> 4);
     result.data4[2] = (u8)(r >> 8);
     result.data4[3] = (u8)(r >> 12);
-    r = (u32)pcg32_random_r(&UA_rng);
+    r = UA_UInt32_random();
     result.data4[4] = (u8)r;
     result.data4[5] = (u8)(r >> 4);
     result.data4[6] = (u8)(r >> 8);

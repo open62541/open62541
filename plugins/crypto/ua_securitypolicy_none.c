@@ -135,7 +135,8 @@ setLocalCertificate_none(UA_SecurityPolicy *policy,
         UA_OpenSSL_LoadLocalCertificate(&certificate, &policy->localCertificate,
                                         EVP_PKEY_NONE);
 #endif
-    if(retval == UA_STATUSCODE_GOOD)
+    if(retval != UA_STATUSCODE_BADINVALIDARGUMENT &&
+       retval != UA_STATUSCODE_BADCERTIFICATEINVALID)
         return retval;
     /* #None never uses the certificate cryptographically. Store a certificate
      * the backend cannot parse (e.g. EdDSA) verbatim instead of failing. */

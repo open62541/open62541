@@ -132,15 +132,21 @@ int main(void) {
                                &dataSetWriterConfig, &dataSetWriterIdent);
 
     /* Print the Offset Table */
-    UA_PubSubOffsetTable ot;
-    UA_Server_computeWriterGroupOffsetTable(server, writerGroupIdent, &ot);
+    UA_PubSubOffsetTable ot = {0};
+    UA_StatusCode retval =
+        UA_Server_computeWriterGroupOffsetTable(server, writerGroupIdent, &ot);
+    if(retval != UA_STATUSCODE_GOOD)
+        printf("Error: Could not compute the offset table: %s\n",
+               UA_StatusCode_name(retval));
     for(size_t i = 0; i < ot.offsetsSize; i++) {
         UA_String out = UA_STRING_NULL;
         if(ot.offsets[i].offsetType >= UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE) {
             /* For writers the component is the NodeId is the DataSetField.
              * Instead print the source node that contains the data */
             UA_DataSetFieldConfig dsfc;
-            UA_Server_getDataSetFieldConfig(server, ot.offsets[i].component, &dsfc);
+            retval = UA_Server_getDataSetFieldConfig(server, ot.offsets[i].component, &dsfc);
+            if(retval != UA_STATUSCODE_GOOD)
+                break;
             UA_NodeId_print(&dsfc.field.variable.publishParameters.publishedVariable, &out);
             UA_DataSetFieldConfig_clear(&dsfc);
         } else {
@@ -156,6 +162,6 @@ int main(void) {
     /* Cleanup */
     UA_PubSubOffsetTable_clear(&ot);
     UA_Server_delete(server);
-    return EXIT_SUCCESS;
+    return retval == UA_STATUSCODE_GOOD ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
