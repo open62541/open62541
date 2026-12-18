@@ -410,8 +410,10 @@ Before, the PublishedDataSet was freed even when removing a connected writer fai
 
 These changes apply to every AccessControl plugin, also without RBAC:
 
-- AddNodes calls `allowAddReference` with the parent as source and the new
-  NodeId as target, before the Node is created.
+- Before creating a Node, AddNodes calls `allowAddReference` with the parent
+  as source and the requested NodeId as target. The server no longer calls
+  this hook for the inverse parent reference, HasTypeDefinition or references
+  created while instantiating children.
 - DeleteNodes removes the references to the deleted Nodes without calling
   `allowDeleteReference` for the referencing Nodes. Before, a refusal left
   references to Nodes that no longer exist.

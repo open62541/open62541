@@ -56,12 +56,18 @@ UserWriteMask and UserExecutable never exceed the Node's own attributes.
      - Call, needed on the Object and on the Method; UserExecutable of the
        Method.
    * - ``ADDREFERENCE``, ``REMOVEREFERENCE``, ``DELETENODE``
-     - AddReferences / DeleteReferences on the source Node (AddNodes also on
-       the parent), DeleteNodes on every deleted Node and child.  The
-       references to deleted Nodes are removed without ``REMOVEREFERENCE``.
+     - AddReferences / DeleteReferences on the source Node, DeleteNodes on
+       every deleted Node and child.  References to deleted Nodes are
+       removed without ``REMOVEREFERENCE``.
    * - ``ADDNODE``
-     - AddNodes, checked in the DefaultRolePermissions of the namespace of the
-       new Node.  Part 3 defines this permission only for namespaces.
+     - AddNodes checks ``ADDNODE`` in the DefaultRolePermissions of the new
+       Node's namespace (Part 3, 8.55) and ``ADDREFERENCE`` on the requested
+       parent.
+
+The server creates the inverse parent reference, ``HasTypeDefinition`` and
+the references for instance children as part of AddNodes.  These require no
+additional ``ADDREFERENCE`` permission on the new Nodes.  A subsequent
+AddReferences request still requires ``ADDREFERENCE`` on its source Node.
 
 MonitoredItems are sampled with the rights of the subscribing Session, also
 when a write of another Session triggers the sample.
