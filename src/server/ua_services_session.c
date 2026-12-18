@@ -1068,17 +1068,17 @@ checkCertificateSignature(const UA_Server *server, const UA_SecurityPolicy *toke
         return UA_STATUSCODE_BADAPPLICATIONSIGNATUREINVALID;
     }
 
-    /* Data to verify is calculated by appending the serverNonce to the local
-     * certificate */
-    const UA_ByteString *localCertificate = &tokenSp->localCertificate;
+    /* The client signs the leaf certificate followed by the server nonce. */
+    UA_ByteString localCertificate = getLeafCertificate(tokenSp->localCertificate);
     UA_ByteString dataToVerify;
-    size_t dataToVerifySize = localCertificate->length + serverNonce->length;
+    size_t dataToVerifySize = localCertificate.length + serverNonce->length;
     UA_StatusCode res = UA_ByteString_allocBuffer(&dataToVerify, dataToVerifySize);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    memcpy(dataToVerify.data, localCertificate->data, localCertificate->length);
-    memcpy(dataToVerify.data + localCertificate->length, serverNonce->data, serverNonce->length);
+    if(localCertificate.length > 0)
+        memcpy(dataToVerify.data, localCertificate.data, localCertificate.length);
+    memcpy(dataToVerify.data + localCertificate.length, serverNonce->data, serverNonce->length);
 
  check_certificate:
     res = tokenSp->asymSignatureAlgorithm.
@@ -1097,8 +1097,8 @@ checkCertificateSignature(const UA_Server *server, const UA_SecurityPolicy *toke
      * ApplicationInstanceCertificate of the server (maybe it was in the
      * EndpointDescription) or not. If the MessageSecurityMode is #None, then
      * retry with an empty server certificate. */
-    if(res != UA_STATUSCODE_GOOD && localCertificate->length > 0 && allowEmptyLocalCert) {
-        localCertificate = &UA_BYTESTRING_NULL;
+    if(res != UA_STATUSCODE_GOOD && localCertificate.length > 0 && allowEmptyLocalCert) {
+        localCertificate = UA_BYTESTRING_NULL;
         dataToVerify = *serverNonce;
         goto check_certificate;
     }
@@ -1165,20 +1165,26 @@ selectTokenPolicy(UA_Server *server, UA_SecureChannel *channel,
         UA_AnonymousIdentityToken *token = (UA_AnonymousIdentityToken*)
             identityToken->content.decoded.data;
 
-        /* In setCurrentEndpointsArray we prepend the PolicyId with the
-         * SecurityMode of the endpoint and the postfix of the
-         * SecurityPolicyUri to make it unique. Check the PolicyId. */
-        if(pol->policyId.length > token->policyId.length)
-            continue;
-        UA_String policyPrefix = token->policyId;
-        policyPrefix.length = pol->policyId.length;
-        if(!UA_String_equal(&policyPrefix, &pol->policyId))
-            continue;
-
-        /* Get the SecurityPolicy for the endpoint from the postfix */
-        UA_String utPolPostfix = securityPolicyUriPostfix(token->policyId);
-        UA_SecurityPolicy *candidateSp =
-            getSecurityPolicyByPostfix(server, utPolPostfix);
+        UA_SecurityPolicy *candidateSp;
+        if(ed->userIdentityTokensSize > 0) {
+            /* Manually configured IDs are opaque and advertised verbatim,
+             * even when they contain a '#'. */
+            if(!UA_String_equal(&token->policyId, &pol->policyId))
+                continue;
+            candidateSp = pol->securityPolicyUri.length > 0 ?
+                getSecurityPolicyByUri(server, &pol->securityPolicyUri) :
+                channel->securityPolicy;
+        } else {
+            /* GetEndpoints appends the mode and policy to generated IDs. */
+            if(pol->policyId.length > token->policyId.length)
+                continue;
+            UA_String policyPrefix = token->policyId;
+            policyPrefix.length = pol->policyId.length;
+            if(!UA_String_equal(&policyPrefix, &pol->policyId))
+                continue;
+            UA_String postfix = securityPolicyUriPostfix(token->policyId);
+            candidateSp = getSecurityPolicyByPostfix(server, postfix);
+        }
         if(!candidateSp) {
             UA_LOG_WARNING_SESSION(server->config.logging, session,
                                    "ActivateSession: The UserTokenPolicy of "

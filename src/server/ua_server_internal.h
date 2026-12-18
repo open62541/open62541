@@ -1082,6 +1082,7 @@ typedef struct {
     UA_ConnectionState state;
     uintptr_t connectionId;
     UA_ConnectionManager *connectionManager;
+    UA_String serverUrl; /* Points into the server config */
 } UA_ServerConnection;
 
 typedef struct UA_BinaryProtocolManager UA_BinaryProtocolManager;
@@ -1091,6 +1092,7 @@ typedef UA_StatusCode
 
 typedef void
 (*UA_BinaryProtocolManagerAddDiscoveryUrl)(UA_BinaryProtocolManager *bpm,
+                                           const UA_ServerConnection *sc,
                                            const UA_KeyValueMap *params);
 
 struct UA_BinaryProtocolManager {
@@ -1102,6 +1104,11 @@ struct UA_BinaryProtocolManager {
 
     UA_ServerConnection serverConnections[UA_MAXSERVERCONNECTIONS];
     size_t serverConnectionsSize;
+    UA_String openingUrl; /* For the server sockets currently being opened */
+
+    /* Discovery urls to be removed when the server sockets are closed */
+    UA_String *discoveryUrls;
+    size_t discoveryUrlsSize;
 
     /* SecureChannels */
     TAILQ_HEAD(, UA_SecureChannel) channels;

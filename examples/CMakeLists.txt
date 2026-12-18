@@ -20,6 +20,13 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     # Define empty function. We don't need it in standalone
     function(assign_source_group)
     endfunction(assign_source_group)
+
+    # Build the C++ example if a C++ compiler is available
+    include(CheckLanguage)
+    check_language(CXX)
+    if(CMAKE_CXX_COMPILER)
+        enable_language(CXX)
+    endif()
 endif()
 
 #####################
@@ -117,6 +124,37 @@ add_example(server_inheritance server_inheritance.c)
 add_example(server_loglevel server_loglevel.c)
 add_example(custom_datatype_client custom_datatype/client_types_custom.c)
 add_example(custom_datatype_server custom_datatype/server_types_custom.c)
+
+# C++ example. Checks that the public headers can be used from C++. Enabled
+# only if a C++ compiler was found.
+get_property(UA_EXAMPLES_LANGUAGES GLOBAL PROPERTY ENABLED_LANGUAGES)
+if("CXX" IN_LIST UA_EXAMPLES_LANGUAGES AND
+   CMAKE_CXX_COMPILER_ID STREQUAL CMAKE_C_COMPILER_ID)
+    add_example(server_cpp server.cpp)
+    set_target_properties(server_cpp PROPERTIES CXX_STANDARD 98
+                                                CXX_STANDARD_REQUIRED ON)
+    if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(server_cpp PRIVATE -Wall -Wextra -Wpedantic
+                                                  -Wno-unused-parameter)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            # As for the C sources: Clang 22 flags __COUNTER__ (used by
+            # UA_STATIC_ASSERT) as -Wc2y-extensions under -Wpedantic
+            include(CheckCXXCompilerFlag)
+            check_cxx_compiler_flag(-Wno-c2y-extensions CXX_HAS_NO_C2Y_EXTENSIONS)
+            if(CXX_HAS_NO_C2Y_EXTENSIONS)
+                target_compile_options(server_cpp PRIVATE -Wno-c2y-extensions)
+            endif()
+        endif()
+        if(UA_FORCE_WERROR)
+            target_compile_options(server_cpp PRIVATE -Werror)
+        endif()
+    endif()
+    if(UA_ENABLE_COVERAGE AND NOT MSVC)
+        # The library is compiled with --coverage. The C++ linker does not get
+        # the C flags, so it must link the coverage runtime explicitly.
+        target_link_options(server_cpp PRIVATE --coverage)
+    endif()
+endif()
 
 if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
     add_example(server_events_random events/server_random_events.c)

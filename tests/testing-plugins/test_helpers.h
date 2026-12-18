@@ -40,6 +40,12 @@ UA_ClientConfig_newForUnitTestWithEncryption(UA_ClientConfig *config,
                                               const UA_ByteString certificate,
                                               const UA_ByteString privateKey);
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+/* Track the net number of allocations on this thread until the matching stop. */
+void startCountingAllocations(void);
+long stopCountingAllocations(void);
+#endif
+
 _UA_END_DECLS
 
 #endif /* TEST_HELPERS_H_ */

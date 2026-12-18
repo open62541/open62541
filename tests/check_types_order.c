@@ -520,6 +520,26 @@ START_TEST(datetime_parse_empty) {
     ck_assert(res != UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(datetime_parse_year_sign) {
+    UA_DateTime dt = 0;
+    static const UA_String invalid[] = {
+        UA_STRING_STATIC("--999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("+-999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("-+999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("++999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("--0999-01-02T01:02:03.005Z")
+    };
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        ck_assert_uint_eq(UA_DateTime_parse(&dt, invalid[i]), UA_STATUSCODE_BADDECODINGERROR);
+
+    ck_assert_uint_eq(UA_DateTime_parse(&dt, UA_STRING("-999-01-02T01:02:03.005Z")),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(UA_DateTime_toStruct(dt).year, -999);
+    ck_assert_uint_eq(UA_DateTime_parse(&dt, UA_STRING("+0999-01-02T01:02:03.005Z")),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(UA_DateTime_toStruct(dt).year, 999);
+} END_TEST
+
 START_TEST(datetime_parse_invalid) {
     UA_DateTime dt = 0;
     UA_StatusCode res = UA_DateTime_parse(&dt, UA_STRING("not-a-date"));
@@ -861,6 +881,7 @@ static Suite *testSuite_types_order(void) {
     tcase_add_test(tc_datetime, datetime_parse_epochBoundary);
     tcase_add_test(tc_datetime, datetime_parse_with_fractional);
     tcase_add_test(tc_datetime, datetime_parse_empty);
+    tcase_add_test(tc_datetime, datetime_parse_year_sign);
     tcase_add_test(tc_datetime, datetime_parse_invalid);
     tcase_add_test(tc_datetime, datetime_parse_just_date);
     tcase_add_test(tc_datetime, datetime_parse_truncatedYear);

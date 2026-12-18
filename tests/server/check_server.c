@@ -1410,9 +1410,11 @@ START_TEST(listenerStateUpdates) {
     UA_KeyValueMap map = {2, params};
 
     void *listener = NULL;
+    bpm->openingUrl = UA_STRING("opc.tcp://:0/plant");
     if(_i & 1) {
         serverNetworkCallback(cm, 1, bpm, &listener, UA_CONNECTIONSTATE_OPENING,
                               &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
+        bpm->openingUrl = UA_STRING_NULL; /* openConnection has returned */
         ck_assert_ptr_eq(listener, &bpm->serverConnections[0]);
         ck_assert_uint_eq(bpm->serverConnectionsSize, 1);
         ck_assert_uint_eq(bpm->serverConnections[0].state, UA_CONNECTIONSTATE_OPENING);
@@ -1432,8 +1434,8 @@ START_TEST(listenerStateUpdates) {
         ck_assert_uint_eq(server->secureChannelStatistics.currentChannelCount, 0);
         ck_assert(TAILQ_EMPTY(&bpm->channels));
         ck_assert_uint_eq(description->discoveryUrlsSize, 1);
-        UA_String expected = UA_STRING((_i & 2) ? "opc.tcp://localhost:4841" :
-                                                "opc.tcp://127.0.0.1:4841");
+        UA_String expected = UA_STRING((_i & 2) ? "opc.tcp://localhost:4841/plant" :
+                                                "opc.tcp://127.0.0.1:4841/plant");
         ck_assert(UA_String_equal(&description->discoveryUrls[0], &expected));
     }
 

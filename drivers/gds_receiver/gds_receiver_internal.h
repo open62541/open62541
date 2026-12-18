@@ -105,6 +105,10 @@ UA_StatusCode
 UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
                        const UA_NodeId sessionId);
 
+UA_CertificateGroup *
+UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
+                                      const UA_CertificateGroup *certGroup);
+
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
 

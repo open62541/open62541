@@ -636,11 +636,12 @@ serverNetworkCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
         sc->state = state;
         sc->connectionId = connectionId;
         sc->connectionManager = cm;
+        sc->serverUrl = bpm->openingUrl;
         *connectionContext = (void*)sc; /* Set the context pointer in the connection */
 
         /* An opening listener may not have its bound endpoint metadata yet. */
         if(state == UA_CONNECTIONSTATE_ESTABLISHED && bpm->addDiscoveryUrl)
-            bpm->addDiscoveryUrl(bpm, params);
+            bpm->addDiscoveryUrl(bpm, sc, params);
         return;
     }
 
@@ -679,7 +680,7 @@ serverNetworkCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
        sc->connectionId == connectionId) {
         sc->state = state;
         if(state == UA_CONNECTIONSTATE_ESTABLISHED && bpm->addDiscoveryUrl)
-            bpm->addDiscoveryUrl(bpm, params);
+            bpm->addDiscoveryUrl(bpm, sc, params);
         return;
     }
 
@@ -823,6 +824,14 @@ UA_BinaryProtocolManager_start(UA_Driver *drv) {
 }
 
 static void
+clearDiscoveryUrls(UA_BinaryProtocolManager *bpm) {
+    UA_Array_delete(bpm->discoveryUrls, bpm->discoveryUrlsSize,
+                    &UA_TYPES[UA_TYPES_STRING]);
+    bpm->discoveryUrls = NULL;
+    bpm->discoveryUrlsSize = 0;
+}
+
+static void
 UA_BinaryProtocolManager_stop(UA_Driver *drv) {
     UA_BinaryProtocolManager *bpm = (UA_BinaryProtocolManager*)drv;
 
@@ -844,6 +853,11 @@ UA_BinaryProtocolManager_stop(UA_Driver *drv) {
             cm->closeConnection(cm, sc->connectionId);
     }
 
+    /* Remove the discovery urls. Dynamic ports change with the next start. */
+    for(size_t i = 0; i < bpm->discoveryUrlsSize; i++)
+        removeServerDiscoveryUrl(bpm->drv.server, &bpm->discoveryUrls[i]);
+    clearDiscoveryUrls(bpm);
+
     /* If open sockets remain, set to STOPPING */
     if(bpm->serverConnectionsSize == 0 && TAILQ_EMPTY(&bpm->channels)) {
         setBinaryProtocolManagerState(bpm, UA_LIFECYCLESTATE_STOPPED);
@@ -860,6 +874,7 @@ UA_BinaryProtocolManager_free(UA_Driver *drv) {
                      "it is not stopped");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
+    clearDiscoveryUrls((UA_BinaryProtocolManager*)drv);
     UA_free(drv);
     return UA_STATUSCODE_GOOD;
 }
@@ -908,8 +923,57 @@ isTcpUrl(const UA_String *url) {
         memcmp(url->data, prefix.data, prefix.length) == 0;
 }
 
+/* Listening on all interfaces? */
+static UA_Boolean
+isWildcardHostname(const UA_String *hostname) {
+    const UA_String ipv4 = UA_STRING_STATIC("0.0.0.0");
+    const UA_String ipv6 = UA_STRING_STATIC("::");
+    return hostname->length == 0 || UA_String_equal(hostname, &ipv4) ||
+        UA_String_equal(hostname, &ipv6);
+}
+
+/* Is there a server socket that accepts connections for the hostname and port? */
+static UA_Boolean
+hasServerSocket(const UA_BinaryProtocolManager *bpm, const UA_String *hostname,
+                UA_UInt16 port) {
+    for(size_t i = 0; i < UA_MAXSERVERCONNECTIONS; i++) {
+        const UA_ServerConnection *sc = &bpm->serverConnections[i];
+        UA_String scHostname = UA_STRING_NULL;
+        UA_UInt16 scPort = 4840; /* default */
+        if(sc->connectionId != 0 &&
+           UA_parseEndpointUrl(&sc->serverUrl, &scHostname, &scPort,
+                               NULL) == UA_STATUSCODE_GOOD &&
+           scPort == port &&
+           (isWildcardHostname(&scHostname) || UA_String_equal(&scHostname, hostname)))
+            return true;
+    }
+    return false;
+}
+
+static void
+addTcpUrl(UA_BinaryProtocolManager *bpm, const UA_String *hostname,
+          UA_UInt16 port, const UA_String *path) {
+    /* Only IPv6 addresses contain a colon. They need brackets in the url. */
+    UA_Boolean ipv6 = hostname->length > 0 &&
+        memchr(hostname->data, ':', hostname->length) != NULL;
+    UA_String url = UA_STRING_NULL;
+    UA_StatusCode res =
+        UA_String_format(&url, "opc.tcp://%s%S%s:%u%s%S", ipv6 ? "[" : "",
+                         *hostname, ipv6 ? "]" : "", (unsigned)port,
+                         path->length > 0 ? "/" : "", *path);
+    if(res == UA_STATUSCODE_GOOD && addServerDiscoveryUrl(bpm->drv.server, &url))
+        res = UA_Array_append((void**)&bpm->discoveryUrls, &bpm->discoveryUrlsSize,
+                              &url, &UA_TYPES[UA_TYPES_STRING]);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(bpm->logging, UA_LOGCATEGORY_SERVER,
+                       "Could not register DiscoveryUrl (%s)",
+                       UA_StatusCode_name(res));
+    UA_String_clear(&url);
+}
+
 static void
 addTcpDiscoveryUrl(UA_BinaryProtocolManager *bpm,
+                   const UA_ServerConnection *sc,
                    const UA_KeyValueMap *params) {
     const UA_UInt16 *port = (const UA_UInt16*)
         UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "listen-port"),
@@ -920,12 +984,13 @@ addTcpDiscoveryUrl(UA_BinaryProtocolManager *bpm,
     if(!port || !address)
         return;
 
-    char urlstr[1024];
-    mp_snprintf(urlstr, 1024, "opc.tcp://%S:%d", *address, *port);
-    UA_String discoveryServerUrl = UA_STRING(urlstr);
-    UA_Server *server = bpm->drv.server;
-
-    addServerDiscoveryUrl(server, &discoveryServerUrl);
+    /* The hostname and port in the server url can be undefined. Use only the
+     * path from there. */
+    UA_String urlHostname = UA_STRING_NULL;
+    UA_String urlPath = UA_STRING_NULL;
+    UA_UInt16 urlPort = 0;
+    UA_parseEndpointUrl(&sc->serverUrl, &urlHostname, &urlPort, &urlPath);
+    addTcpUrl(bpm, address, *port, &urlPath);
 }
 
 static UA_StatusCode
@@ -985,9 +1050,12 @@ createServerConnection(UA_BinaryProtocolManager *bpm,
         paramsMap.map = params;
         paramsMap.mapSize = paramsSize;
 
-        /* Open the server connection */
+        /* Open the server connection. The callback for every new server socket
+         * is called from within openConnection and takes over the url. */
+        bpm->openingUrl = *serverUrl;
         res = cm->openConnection(cm, &paramsMap, bpm, NULL,
                                  serverNetworkCallback);
+        bpm->openingUrl = UA_STRING_NULL;
         if(res == UA_STATUSCODE_GOOD)
             return res;
     }
@@ -1043,19 +1111,28 @@ startTcpTransport(UA_BinaryProtocolManager *bpm) {
 
     /* Update the application description to include the server urls for
      * discovery. Don't add the urls with an empty host (listening on all
-     * interfaces) */
+     * interfaces) or with a dynamic port (port 0). For them, the listen sockets
+     * add the url with the hostname and port that are used. */
     for(size_t i = 0; i < config->serverUrlsSize; i++) {
         if(!isTcpUrl(&config->serverUrls[i]))
             continue;
         UA_String hostname = UA_STRING_NULL;
         UA_String path = UA_STRING_NULL;
-        UA_UInt16 port = 0;
+        UA_UInt16 port = 4840; /* default */
         retVal = UA_parseEndpointUrl(&config->serverUrls[i],
                                      &hostname, &port, &path);
-        if(retVal != UA_STATUSCODE_GOOD || hostname.length == 0)
+        if(retVal != UA_STATUSCODE_GOOD || hostname.length == 0 || port == 0)
             continue;
 
-        addServerDiscoveryUrl(server, &config->serverUrls[i]);
+        /* Don't add the url if no server socket accepts its connections. That
+         * can be the socket of another url. For example with different paths for
+         * the same port. Or for an external hostname when listening on all
+         * interfaces. */
+        if(isWildcardHostname(&hostname) ||
+           !hasServerSocket(bpm, &hostname, port))
+            continue;
+
+        addTcpUrl(bpm, &hostname, port, &path);
     }
 
     return UA_STATUSCODE_GOOD;

@@ -103,7 +103,9 @@ removeAllFilesFromDir(const char *const path, bool removeSubDirs) {
             char file_name[UA_FILENAME_MAX];
             mp_snprintf(file_name, UA_FILENAME_MAX, "%s/%s", path,
                         (char *)dirent->d_name);
-            UA_remove(file_name);
+            /* A file that remains would stay in the trust list */
+            if(UA_remove(file_name) != 0)
+                retval = UA_STATUSCODE_BADINTERNALERROR;
         }
         if(dirent->d_type == UA_DT_DIR && removeSubDirs == true) {
             char *directory = (char*)dirent->d_name;
@@ -116,7 +118,9 @@ removeAllFilesFromDir(const char *const path, bool removeSubDirs) {
             if(strlen(directory) == 2 && directory[0] == '.' && directory[1] == '.')
                 continue;
 
-            retval = removeAllFilesFromDir(dir_name, removeSubDirs);
+            UA_StatusCode res = removeAllFilesFromDir(dir_name, removeSubDirs);
+            if(res != UA_STATUSCODE_GOOD)
+                retval = res;
         }
     }
     UA_closedir(dir);
