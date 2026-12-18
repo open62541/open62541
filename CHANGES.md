@@ -428,12 +428,13 @@ The default AccessControl plugin checks `UA_PERMISSIONTYPE_ADDNODE` in the
 DefaultRolePermissions of the new Node's namespace (Part 3, 8.55), no longer
 on the parent Node. The parent needs `UA_PERMISSIONTYPE_ADDREFERENCE`.
 
-### Audit events omit the secrets of Method arguments
+### Method audit events hide argument values by default
 
-The AuditUpdateMethodEvents of UpdateCertificate, UpdateCredential, AddUser,
-ModifyUser, ChangePassword, GetSecurityKeys and SetSecurityKeys omit
-passwords, private keys, credential secrets and security keys. Method copies
-made with `copyMethodsOnInstances` are not covered.
+AuditUpdateMethodEvents and audit notifications now use empty Variants for
+input and output values, preserving their positions. Only explicitly allowed
+arguments of standard Namespace Zero Methods are visible. Application Methods,
+copies made with `copyMethodsOnInstances` and calls with unexpected argument
+counts have all values hidden.
 
 ### PubSub message security with OpenSSL and LibreSSL
 

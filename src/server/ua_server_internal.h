@@ -602,8 +602,8 @@ void
 auditMethodUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
                        UA_Boolean status, const UA_NodeId *sourceNode,
                        const UA_NodeId *methodNode, UA_StatusCode statusCodeId,
-                       size_t inputsSize, UA_Variant *inputs,
-                       size_t outputsSize, UA_Variant *outputs);
+                       size_t inputsSize, const UA_Variant *inputs,
+                       size_t outputsSize, const UA_Variant *outputs);
 #endif
 
 void setServerLifecycleState(UA_Server *server, UA_LifecycleState state);

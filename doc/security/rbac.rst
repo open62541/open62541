@@ -90,9 +90,22 @@ Auditing
 --------
 
 With ``UA_ENABLE_AUDITING`` and ``UA_ServerConfig::auditingEnabled``, the
-AuditActivateSessionEvent omits the password and the issued token data.  The
-AuditUpdateMethodEvents of UpdateCertificate, UpdateCredential, AddUser,
-ModifyUser, ChangePassword, GetSecurityKeys and SetSecurityKeys omit their
-secret arguments.  The redaction is keyed on the Namespace Zero NodeIds of
-these Methods and of their ObjectType declarations.  Method copies made with
-``copyMethodsOnInstances`` have other NodeIds and are not covered.
+AuditActivateSessionEvent omits the password and the issued token data.
+
+With ``auditMethodUpdateEnabled``, synchronous Method calls generate an
+AuditUpdateMethodEvent.  The event and the audit notification retain the
+MethodId, status and argument positions.  By default each input and output
+is an empty Variant.  This also applies to application Methods, copies made
+with ``copyMethodsOnInstances`` and ChangePassword.  The Method and its
+caller still receive the original values.
+
+An allowlist matches the resolved Namespace Zero MethodId and both argument
+counts.  If either count differs, all values stay hidden.  The exceptions
+cover the following standard Methods and their ObjectType declarations.
+
+- AddUser and ModifyUser publish only UserName.
+- UpdateCertificate publishes the first five inputs and ApplyChangesRequired.
+- UpdateCredential publishes CredentialId, CertificateThumbprint and SecurityPolicyUri.
+- GetSecurityKeys and SetSecurityKeys publish the group, policy, token,
+  count and timing arguments where present.  Key material stays hidden.
+- GetMonitoredItems publishes SubscriptionId, ServerHandles and ClientHandles.

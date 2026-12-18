@@ -2938,7 +2938,8 @@ struct UA_ServerConfig {
     UA_Boolean auditingEnabled;
 #ifdef UA_ENABLE_AUDITING
     UA_Boolean auditWriteUpdateEnabled;  /* Mind the runtime overhead */
-    UA_Boolean auditMethodUpdateEnabled; /* Synchronous calls only; mind the overhead */
+    UA_Boolean auditMethodUpdateEnabled; /* Synchronous calls only. Argument values
+                                          * are hidden by default. */
 #endif
 
     /* Historical Access
