@@ -522,12 +522,12 @@ START_TEST(datetime_parse_empty) {
 
 START_TEST(datetime_parse_year_sign) {
     UA_DateTime dt = 0;
-    UA_String invalid[] = {
-        UA_STRING("--999-01-02T01:02:03.005Z"),
-        UA_STRING("+-999-01-02T01:02:03.005Z"),
-        UA_STRING("-+999-01-02T01:02:03.005Z"),
-        UA_STRING("++999-01-02T01:02:03.005Z"),
-        UA_STRING("--0999-01-02T01:02:03.005Z")
+    static const UA_String invalid[] = {
+        UA_STRING_STATIC("--999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("+-999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("-+999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("++999-01-02T01:02:03.005Z"),
+        UA_STRING_STATIC("--0999-01-02T01:02:03.005Z")
     };
     for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
         ck_assert_uint_eq(UA_DateTime_parse(&dt, invalid[i]), UA_STATUSCODE_BADDECODINGERROR);
