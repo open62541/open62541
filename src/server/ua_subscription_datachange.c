@@ -183,8 +183,7 @@ detectValueChange(UA_Server *server, UA_MonitoredItem *mon, const UA_DataValue *
     }
 
     /* Has the value changed? */
-    return !UA_equal(&dv->value, &mon->lastValue.value,
-                     &UA_TYPES[UA_TYPES_VARIANT]);
+    return !UA_Variant_equalDataChange(&dv->value, &mon->lastValue.value);
 }
 
 UA_StatusCode

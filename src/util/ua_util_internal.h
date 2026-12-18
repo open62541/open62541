@@ -378,6 +378,12 @@ typedef union {
 UA_Boolean
 UA_String_equal_ignorecase(const UA_String *s1, const UA_String *s2);
 
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+/* Compare monitored values using the Part 4 DataChange rules. */
+UA_Boolean
+UA_Variant_equalDataChange(const UA_Variant *p1, const UA_Variant *p2);
+#endif
+
 /* Make a deep copy of val and clear+replace orig.
  * orig is not touched when the deep copy fails. */
 UA_StatusCode
