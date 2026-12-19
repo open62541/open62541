@@ -1886,7 +1886,7 @@ decodeXmlVariantValue(ParseCtxXml *ctx, UA_Variant *dst) {
         dst->data = UA_new(dst->type);
         if(!dst->data) {
             ctx->depth--;
-            return UA_STATUSCODE_BADDECODINGERROR;
+            return UA_STATUSCODE_BADOUTOFMEMORY;
         }
         ret = decodeXmlJumpTable[dst->type->typeKind](ctx, dst->data, dst->type);
     } else {
