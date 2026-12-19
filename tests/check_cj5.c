@@ -421,6 +421,21 @@ START_TEST(parseStringEscapes) {
     ck_assert(strchr(buf, '\t') != NULL);
 } END_TEST
 
+START_TEST(parseStringControlByte) {
+    /* An unescaped control character inside a string is rejected in the first
+     * pass. Otherwise it ends up in the raw token content of a number that is
+     * encoded as a string. */
+    const char *json = "{'a':'12\x01'}";
+    cj5_token tokens[32];
+    cj5_result r = cj5_parse(json, (unsigned int)strlen(json), tokens, 32, NULL);
+    ck_assert(r.error == CJ5_ERROR_INVALID);
+
+    /* Non-ascii utf8 bytes are still allowed */
+    const char *utf8 = "{'a':'12\xc3\xa9'}";
+    r = cj5_parse(utf8, (unsigned int)strlen(utf8), tokens, 32, NULL);
+    ck_assert(r.error == CJ5_ERROR_NONE);
+} END_TEST
+
 START_TEST(parseGetBoolWrongType) {
     const char *json = "42";
     cj5_token tokens[32];
@@ -588,6 +603,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_parse, parseExponentNumber);
     tcase_add_test(tc_parse, parseHexNumber);
     tcase_add_test(tc_parse, parseStringEscapes);
+    tcase_add_test(tc_parse, parseStringControlByte);
     tcase_add_test(tc_parse, parseGetBoolWrongType);
     tcase_add_test(tc_parse, parseGetFloatWrongType);
     tcase_add_test(tc_parse, parseFindOnNonObject);
