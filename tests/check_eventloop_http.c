@@ -12,7 +12,6 @@
 #include "open62541/util.h"
 #include "eventloop_posix_http_compression.h"
 
-#include "testing_clock.h"
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
@@ -26,11 +25,9 @@
 # include <unistd.h>
 #endif
 
-#include "testing-plugins/testing_clock.h"
-
 #define COUNT 2
 
-unsigned int messageCount = 0;
+static size_t messageCount;
 static UA_UInt16 httpPort = 8000;
 
 static void
@@ -62,16 +59,32 @@ loadFile(const char *path) {
     return out;
 }
 
+/* LWS timers and pending work can wake run() early. Express the timeout in
+ * 20 ms polling intervals, but measure it with the monotonic clock. */
+static UA_DateTime
+pollDeadline(UA_UInt32 intervals) {
+    return UA_DateTime_nowMonotonic() + intervals * (20 * UA_DATETIME_MSEC);
+}
+
+static void
+runUntilCount(UA_EventLoop *eventLoop, const size_t *value,
+              size_t expected, UA_UInt32 intervals) {
+    UA_DateTime deadline = pollDeadline(intervals);
+    while(*value < expected && UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ge(*value, expected);
+}
+
 static void
 stopEventLoop(UA_EventLoop *eventLoop) {
     eventLoop->stop(eventLoop);
-    for(size_t i = 0; i < 200 &&
-        eventLoop->state != UA_EVENTLOOPSTATE_STOPPED; i++)
-        eventLoop->run(eventLoop, 20);
+    UA_DateTime deadline = pollDeadline(200);
+    while(eventLoop->state != UA_EVENTLOOPSTATE_STOPPED &&
+          UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(eventLoop->state, UA_EVENTLOOPSTATE_STOPPED);
     eventLoop->free(eventLoop);
 }
-
 
 static void
 connectionCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
@@ -156,9 +169,7 @@ START_TEST(sendGetRequest) {
         ck_assert(res == UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(messageCount, 0);
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
+    runUntilCount(el, &messageCount, COUNT, 100);
     ck_assert_uint_eq(messageCount, COUNT);
 
     for(int i = 0; i < COUNT; i++) {
@@ -166,22 +177,7 @@ START_TEST(sendGetRequest) {
         ck_assert(res == UA_STATUSCODE_GOOD);
     }
 
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
-
-    /* Stop the EventLoop */
-    int max_stop_iteration_count = 20;
-    int iteration = 0;
-    el->stop(el);
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED && iteration < max_stop_iteration_count) {
-        UA_DateTime next = el->run(el, 1);
-        UA_fakeSleep((UA_UInt32)((next - UA_DateTime_now()) / UA_DATETIME_MSEC));
-        iteration++;
-    }
-    ck_assert(el->state == UA_EVENTLOOPSTATE_STOPPED);
-    el->free(el);
-    el = NULL;
+    stopEventLoop(el);
 } END_TEST
 
 START_TEST(sendPostRequest) {
@@ -232,30 +228,13 @@ START_TEST(sendPostRequest) {
         ck_assert(res == UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(messageCount, 0);
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
+    runUntilCount(el, &messageCount, COUNT, 100);
     ck_assert_uint_eq(messageCount, COUNT);
 
     res = cm->closeConnection(cm, connectionId);
     ck_assert(res == UA_STATUSCODE_GOOD);
 
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
-
-    /* Stop the EventLoop */
-    int max_stop_iteration_count = 20;
-    int iteration = 0;
-    el->stop(el);
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED && iteration < max_stop_iteration_count) {
-        UA_DateTime next = el->run(el, 1);
-        UA_fakeSleep((UA_UInt32)((next - UA_DateTime_now()) / UA_DATETIME_MSEC));
-        iteration++;
-    }
-    ck_assert(el->state == UA_EVENTLOOPSTATE_STOPPED);
-    el->free(el);
-    el = NULL;
+    stopEventLoop(el);
 } END_TEST
 
 typedef struct {
@@ -442,8 +421,9 @@ START_TEST(serverBinaryRoundtrip) {
     ck_assert_uint_eq(cm->sendWithConnection(cm, ctx.clientId, &sendMap, &request),
                       UA_STATUSCODE_GOOD);
 
-    for(size_t i = 0; i < 200 && !ctx.responseReceived; i++)
-        eventLoop->run(eventLoop, 20);
+    UA_DateTime deadline = pollDeadline(200);
+    while(!ctx.responseReceived && UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     ck_assert(ctx.requestReceived);
     ck_assert(ctx.responseReceived);
     ck_assert_uint_eq(ctx.responseStatus, 201);
@@ -453,12 +433,7 @@ START_TEST(serverBinaryRoundtrip) {
     ck_assert(closeStatus == UA_STATUSCODE_GOOD ||
               closeStatus == UA_STATUSCODE_BADNOTFOUND);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId), UA_STATUSCODE_GOOD);
-    eventLoop->stop(eventLoop);
-    for(size_t i = 0; i < 100 &&
-        eventLoop->state != UA_EVENTLOOPSTATE_STOPPED; i++)
-        eventLoop->run(eventLoop, 20);
-    ck_assert_uint_eq(eventLoop->state, UA_EVENTLOOPSTATE_STOPPED);
-    eventLoop->free(eventLoop);
+    stopEventLoop(eventLoop);
 } END_TEST
 
 typedef enum {
@@ -712,15 +687,15 @@ advancedHTTPCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     ctx->clientBodyBytes += msg.length;
 }
 
+#ifndef _WIN32
 static void
-runUntilCount(UA_EventLoop *eventLoop, const size_t *value,
-              size_t expected, size_t iterations) {
-    for(size_t i = 0; i < iterations && *value < expected; i++)
-        eventLoop->run(eventLoop, 20);
-    ck_assert_uint_ge(*value, expected);
+runFor(UA_EventLoop *eventLoop, UA_UInt32 durationMs) {
+    UA_DateTime deadline =
+        UA_DateTime_nowMonotonic() + durationMs * UA_DATETIME_MSEC;
+    while(UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
 }
 
-#ifndef _WIN32
 static int
 connectHttpRaw(UA_UInt16 port) {
     struct sockaddr_in address = {0};
@@ -735,22 +710,24 @@ connectHttpRaw(UA_UInt16 port) {
 }
 
 static void
-runUntilSocketReadable(UA_EventLoop *eventLoop, int fd, size_t iterations) {
-    for(size_t i = 0; i < iterations; i++) {
+runUntilSocketReadable(UA_EventLoop *eventLoop, int fd, UA_UInt32 intervals) {
+    UA_DateTime deadline = pollDeadline(intervals);
+    while(UA_DateTime_nowMonotonic() < deadline) {
         char byte;
         ssize_t received = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
         if(received >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
             return;
-        eventLoop->run(eventLoop, 20);
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     }
     ck_abort_msg("HTTP socket did not become readable");
 }
 
 static ssize_t
 readSocketUntilClosed(UA_EventLoop *eventLoop, int fd, UA_Byte *buffer,
-                      size_t capacity, size_t iterations) {
+                      size_t capacity, UA_UInt32 intervals) {
     size_t total = 0;
-    for(size_t i = 0; i < iterations && total < capacity; i++) {
+    UA_DateTime deadline = pollDeadline(intervals);
+    while(total < capacity && UA_DateTime_nowMonotonic() < deadline) {
         ssize_t received = recv(fd, &buffer[total], capacity - total,
                                 MSG_DONTWAIT);
         if(received > 0) {
@@ -761,7 +738,7 @@ readSocketUntilClosed(UA_EventLoop *eventLoop, int fd, UA_Byte *buffer,
             return (ssize_t)total;
         if(errno != EAGAIN && errno != EWOULDBLOCK)
             return total > 0 ? (ssize_t)total : -1;
-        eventLoop->run(eventLoop, 20);
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     }
     return (ssize_t)total;
 }
@@ -1155,7 +1132,9 @@ START_TEST(clientSynchronousConnectionFailure) {
     UA_String address = UA_STRING("open62541.invalid");
     openHTTPClientAt(cm, &ctx, &address, 80);
     sendHandledRequest(cm, &ctx, "/dns-failure");
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 100);
+    /* The asynchronous resolver of libwebsockets 5.x retries five times, one
+     * second apart, when the DNS server itself fails. */
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 400);
     ck_assert_uint_eq(ctx.badRequestCompletions, 1);
 
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
@@ -1599,8 +1578,7 @@ START_TEST(serverReceiveAndKeepAliveTimeouts) {
     const char partialHeader[] = "POST /slow HTTP/1.1\r\nHost:";
     ck_assert_int_eq(send(fd, partialHeader, sizeof(partialHeader) - 1, 0),
                      (ssize_t)(sizeof(partialHeader) - 1));
-    for(size_t i = 0; i < 75; i++)
-        eventLoop->run(eventLoop, 20);
+    runUntilSocketReadable(eventLoop, fd, 75);
     char byte;
     ssize_t received = recv(fd, &byte, 1, MSG_DONTWAIT);
     ck_assert(received == 0 ||
@@ -1641,10 +1619,8 @@ START_TEST(serverReceiveAndKeepAliveTimeouts) {
                      (ssize_t)(sizeof(progressHeader) - 1));
     for(UA_Byte value = 0; value < 3; value++) {
         ck_assert_int_eq(send(fd, &value, 1, 0), 1);
-        if(value < 2) {
-            for(size_t i = 0; i < 15; i++)
-                eventLoop->run(eventLoop, 20);
-        }
+        if(value < 2)
+            runFor(eventLoop, 300);
     }
     runUntilCount(eventLoop, &ctx.requestCount, 1, 100);
     ck_assert_uint_eq(ctx.requestCount, 1);
@@ -1658,8 +1634,7 @@ START_TEST(serverReceiveAndKeepAliveTimeouts) {
         eventLoop->run(eventLoop, 10);
         while(recv(fd, response, sizeof(response), MSG_DONTWAIT) > 0) {}
     }
-    for(size_t i = 0; i < 75; i++)
-        eventLoop->run(eventLoop, 20);
+    runUntilSocketReadable(eventLoop, fd, 75);
     received = recv(fd, &byte, 1, MSG_DONTWAIT);
     ck_assert(received == 0 ||
               (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK));
@@ -1713,11 +1688,9 @@ START_TEST(serverConnectionCapAndRequestDeadline) {
     const char fragment[] = "GET /";
     ck_assert_int_eq(send(first, fragment, sizeof(fragment) - 1, 0),
                      (ssize_t)(sizeof(fragment) - 1));
-    for(size_t i = 0; i < 20; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 400);
     ck_assert_int_eq(send(first, "slow", 4, 0), 4);
-    for(size_t i = 0; i < 20; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 400);
     const char finalFragment[] = " HTTP/1.1\r\nHost:";
     ck_assert_int_eq(send(first, finalFragment,
                           sizeof(finalFragment) - 1, 0),

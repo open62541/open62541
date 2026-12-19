@@ -16,6 +16,13 @@
 
 #include "server/ua_server_internal.h"
 
+/* From arch/posix/eventloop_posix_lws.h. That header needs a GNU C dialect
+ * with libwebsockets 5.x; the tests are built as strict C99. */
+struct lws_context *
+UA_LWS_acquireContext(UA_EventLoop *eventLoop);
+void
+UA_LWS_releaseContext(UA_EventLoop *eventLoop);
+
 static UA_ByteString loadFile(const char *path) {
     UA_ByteString out = UA_BYTESTRING_NULL;
     FILE *f = fopen(path, "rb");
@@ -128,8 +135,9 @@ static void callback(UA_ConnectionManager *cm, uintptr_t id, void *application,
 }
 
 static void run(UA_EventLoop *el, UA_Boolean *done) {
-    for(size_t i = 0; i < 200 && !*done; i++)
-        el->run(el, 50);
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 10 * UA_DATETIME_SEC;
+    while(!*done && UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
     ck_assert(*done);
 }
 
@@ -202,6 +210,40 @@ START_TEST(defaultsRequireExplicitWebTransports) {
     ck_assert_uint_eq(UA_Client_getConfig(client)->webSocketMaxQueueSize, 1U << 20);
     UA_Client_delete(client);
     UA_Server_delete(server);
+}
+END_TEST
+
+static UA_Boolean scheduledEventDone;
+
+static void
+scheduledEvent(lws_sorted_usec_list_t *sul) {
+    (void)sul;
+    scheduledEventDone = true;
+}
+
+/* LWS runs timeouts, retries and its asynchronous DNS resolver from scheduled
+ * events. They must run while no socket is active. */
+START_TEST(scheduledEventsRunWithoutSocketActivity) {
+    UA_ConnectionManager *ws =
+        UA_ConnectionManager_new_LWS_WebSocket(UA_STRING("ws-timer"), NULL);
+    UA_EventLoop *el = UA_EventLoop_new_POSIX(UA_Log_Stdout);
+    ck_assert_ptr_nonnull(ws); ck_assert_ptr_nonnull(el);
+    ck_assert_uint_eq(el->registerEventSource(el, &ws->eventSource),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    struct lws_context *context = UA_LWS_acquireContext(el);
+    ck_assert_ptr_nonnull(context);
+    lws_sorted_usec_list_t sul;
+    memset(&sul, 0, sizeof(sul));
+    scheduledEventDone = false;
+    lws_sul_schedule(context, 0, &sul, scheduledEvent, 100 * LWS_US_PER_MS);
+    run(el, &scheduledEventDone);
+    lws_sul_cancel(&sul);
+    UA_LWS_releaseContext(el);
+
+    stopEventLoop(el);
+    el->free(el);
 }
 END_TEST
 
@@ -1093,6 +1135,7 @@ int main(void) {
     Suite *s = suite_create("LWS WebSocket ConnectionManager");
     TCase *tc = tcase_create("integration");
     tcase_add_test(tc, defaultsRequireExplicitWebTransports);
+    tcase_add_test(tc, scheduledEventsRunWithoutSocketActivity);
     tcase_add_test(tc, clientConnectionFailureIsNotReentrant);
     tcase_add_test(tc, clientServerBinary);
     tcase_add_test(tc, rejectsInvalidConnectionParameters);
