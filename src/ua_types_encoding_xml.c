@@ -650,6 +650,7 @@ Array_encodeXml(CtxXml *ctx, const void *ptr, size_t length,
                 const UA_DataType *type) {
     char arrName[128];
     UA_ExtensionObject eo;
+    const size_t elementSize = type->memSize;
 
     if(type->typeKind == UA_DATATYPEKIND_ENUM)
         type = &UA_TYPES[UA_TYPES_INT32];
@@ -675,7 +676,7 @@ Array_encodeXml(CtxXml *ctx, const void *ptr, size_t length,
             eo.content.decoded.data = (void*)uptr;
             ret |= writeXmlElement(ctx, type->typeName, &eo, type);
         }
-        uptr += type->memSize;
+        uptr += elementSize;
     }
     ret |= writeXmlElemNameEnd(ctx, arrName);
     return ret;
