@@ -58,6 +58,20 @@ static void teardown(void) {
     for(size_t i = 0; i < 1024; i++) free(owned[i]);
 }
 
+START_TEST(binaryUnknownTypeBodyFailure) {
+    /* String NodeId "foo", followed by a one-byte binary body. The second
+     * allocation is for the body, after the NodeId moves into the result. */
+    UA_Byte bytes[] = {0x03, 0, 0, 3, 0, 0, 0, 'f', 'o', 'o',
+                       0x01, 1, 0, 0, 0, 'x'};
+    UA_ByteString wire = {sizeof(bytes), bytes};
+    UA_ExtensionObject decoded;
+    failingAllocation = 1;
+    UA_StatusCode ret = UA_decodeBinary(&wire, &decoded,
+                                       &UA_TYPES[UA_TYPES_EXTENSIONOBJECT], NULL);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(live, 0);
+} END_TEST
+
 /* Exercise all empty representations: null, sentinel and owned storage. */
 static UA_String
 emptyString(int mode) {
@@ -222,6 +236,7 @@ int main(void) {
 #ifdef UA_ENABLE_MALLOC_SINGLETON
     TCase *strings = tcase_create("String ownership and allocation failures");
     tcase_add_checked_fixture(strings, setup, teardown);
+    tcase_add_test(strings, binaryUnknownTypeBodyFailure);
     tcase_add_loop_test(strings, stringAppendEmptyOwnership, 0, 3);
     tcase_add_loop_test(strings, stringFormatEmptyOwnership, 0, 3);
     tcase_add_loop_test(strings, stringAllocationFailure, 0, 2);
