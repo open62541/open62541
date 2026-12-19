@@ -1,53 +1,46 @@
 name: CIFuzz
 on: [pull_request]
+permissions:
+  contents: read
+  actions: read
 jobs:
   Fuzzing:
     runs-on: ubuntu-latest
     steps:
+    - uses: actions/checkout@v5
+      with:
+        # The ClusterFuzzLite runner looks here for the repository when
+        # checking whether a crash also affects an earlier build.
+        path: storage/open62541
+        fetch-depth: 0
     - name: Build Fuzzers
       id: build
-      uses: google/oss-fuzz/infra/cifuzz/actions/build_fuzzers@master
-      with:
-        oss-fuzz-project-name: 'open62541'
-        dry-run: false
-        # OSS-Fuzz coverage maps describe other branches, not necessarily 1.4.
-        keep-unaffected-fuzz-targets: true
-    - name: Select fuzzers built from the pull request
-      shell: bash
+      working-directory: storage/open62541
       run: |
-        # The OSS-Fuzz image builds two checkouts of this repository. CIFuzz
-        # replaces only one with GITHUB_SHA; do not test the other branch here.
-        matches=0
-        suffix=
-        for checkout in open62541 open62541_15; do
-          revision=$(git -c safe.directory="$PWD/storage/$checkout" \
-            -C "storage/$checkout" rev-parse HEAD 2>/dev/null) || continue
-          if [[ "$revision" == "$GITHUB_SHA" ]]; then
-            matches=$((matches + 1))
-            suffix=${checkout#open62541}
-          fi
-        done
-        if [[ "$matches" != 1 ]]; then
-          echo "Expected exactly one OSS-Fuzz checkout at $GITHUB_SHA, found $matches"
-          exit 1
-        fi
-        selected=0
-        for target in build-out/fuzz_*; do
-          [[ -f "$target" && -x "$target" ]] || continue
-          if { [[ "$suffix" == _15 && "$target" == *_15 ]]; } ||
-             { [[ -z "$suffix" && "$target" != *_15 ]]; }; then
-            selected=$((selected + 1))
-          else
-            # Build output belongs to the root user in the builder container.
-            sudo rm -- "$target"
-          fi
-        done
-        echo "Selected $selected fuzz targets built from $GITHUB_SHA (suffix '$suffix')"
-        test "$selected" -gt 0
+        docker build -t open62541-fuzzers \
+          -f tools/ci/clusterfuzzlite/Dockerfile .
+        mkdir -p "$GITHUB_WORKSPACE/build-out" "$GITHUB_WORKSPACE/work"
+        fuzz_env=(
+          -e FUZZING_ENGINE=libfuzzer
+          -e SANITIZER=address
+          -e ARCHITECTURE=x86_64
+          -e FUZZING_LANGUAGE=c++
+          -e CIFUZZ=True
+        )
+        docker run --rm "${fuzz_env[@]}" \
+          -v "$GITHUB_WORKSPACE/build-out:/out" \
+          -v "$GITHUB_WORKSPACE/work:/work" \
+          open62541-fuzzers compile
+        docker run --rm "${fuzz_env[@]}" \
+          -e 'FUZZER_ARGS=-rss_limit_mb=2560 -timeout=25' \
+          -v "$GITHUB_WORKSPACE/build-out:/out" \
+          gcr.io/oss-fuzz-base/base-runner:v1 test_all.py
     - name: Run Fuzzers
-      uses: google/oss-fuzz/infra/cifuzz/actions/run_fuzzers@master
+      uses: google/clusterfuzzlite/actions/run_fuzzers@v1
       with:
-        oss-fuzz-project-name: 'open62541'
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        sanitizer: address
+        mode: code-change
         fuzz-seconds: 600
         dry-run: false
     - name: Upload Crash

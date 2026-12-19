@@ -56,7 +56,9 @@ endif()
 #set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} $ENV{CFLAGS}")
 #link_libraries("-fsanitize-coverage=trace-pc-guard")
 list(APPEND LIBS "${open62541_LIBRARIES}")
-link_libraries("-fsanitize=fuzzer")
+if(NOT UA_BUILD_OSS_FUZZ)
+    link_libraries("-fsanitize=fuzzer")
+endif()
 
 # Use different plugins for testing
 set(fuzzing_plugin_sources
