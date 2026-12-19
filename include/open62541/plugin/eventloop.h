@@ -1046,10 +1046,13 @@ UA_ConnectionManager_new_HTTP(const UA_String eventSourceName,
  * 0:send-max-message-size [uint32]
  *    Maximum size of one outgoing WebSocket message. Zero or omission means
  *    unlimited. For ``opcua+uacp`` this is the negotiated send buffer size.
+ *    ``allocNetworkBuffer`` returns BadOutOfRange for larger requests.
  *
  * 0:send-max-queue-size [uint32]
  *    Maximum total payload size queued for sending on one connection. Zero or
- *    omission means unlimited.
+ *    omission means unlimited. ``sendWithConnection`` returns BadOutOfRange
+ *    if the message alone exceeds the limit and BadWouldBlock if queued
+ *    messages leave too little space. Both errors consume the buffer.
  *
  * 0:validate [boolean]
  *    Validate parameters without opening a connection.
