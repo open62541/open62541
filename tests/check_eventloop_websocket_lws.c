@@ -309,7 +309,8 @@ START_TEST(clientServerBinary) {
     memcpy(msg.data, "xx", 2);
     ck_assert_uint_eq(
         ws->sendWithConnection(ws, ctx.clientId, &UA_KEYVALUEMAP_NULL, &msg),
-        UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+        UA_STATUSCODE_BADWOULDBLOCK);
+    ck_assert_ptr_null(msg.data);
     UA_Boolean gotServer = false;
     for(size_t i = 0; i < 200 && !gotServer; i++) { el->run(el, 50); gotServer = ctx.serverMessages == 1; }
     ck_assert(gotServer);
@@ -323,7 +324,24 @@ START_TEST(clientServerBinary) {
 
     ck_assert_uint_eq(
         ws->allocNetworkBuffer(ws, ctx.acceptedId, &msg, 5),
-        UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+        UA_STATUSCODE_BADOUTOFRANGE);
+
+    /* A message larger than the queue cannot fit even after it drains. */
+    ck_assert_uint_eq(ws->allocNetworkBuffer(ws, ctx.clientId, &msg, 6),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(
+        ws->sendWithConnection(ws, ctx.clientId, &UA_KEYVALUEMAP_NULL, &msg),
+        UA_STATUSCODE_BADOUTOFRANGE);
+    ck_assert_ptr_null(msg.data);
+
+    /* The caller can shorten the allocated message but cannot extend it. */
+    ck_assert_uint_eq(ws->allocNetworkBuffer(ws, ctx.clientId, &msg, 4),
+                      UA_STATUSCODE_GOOD);
+    msg.length++;
+    ck_assert_uint_eq(
+        ws->sendWithConnection(ws, ctx.clientId, &UA_KEYVALUEMAP_NULL, &msg),
+        UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_ptr_null(msg.data);
 
     ck_assert_uint_eq(ws->allocNetworkBuffer(ws, ctx.clientId, &msg, 5),
                       UA_STATUSCODE_GOOD);
