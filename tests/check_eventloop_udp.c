@@ -749,9 +749,7 @@ START_TEST(udpTalkerAndListenerDifferentDestination) {
 } END_TEST
 
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
+#include "testing_loopback.h"
 
 START_TEST(validationDoesNotBindOccupiedDestination) {
     int listener = socket(AF_INET, SOCK_DGRAM, 0);
@@ -785,6 +783,139 @@ START_TEST(validationDoesNotBindOccupiedDestination) {
     el = NULL;
     ck_assert_int_eq(close(listener), 0);
 } END_TEST
+
+/* With a dynamic port (port 0), sockets are assigned ports by the kernel. These
+ * should be equal for IPv4 and IPv6 sockets of the same hostname, otherwise
+ * listen-address/listen-port pairs are ambiguous. Different hostnames get their
+ * own port. */
+
+#define MAX_DYNAMIC_LISTENERS 8
+
+typedef struct {
+    size_t count;
+    uintptr_t ids[MAX_DYNAMIC_LISTENERS];
+    UA_Byte received;
+} DynamicListeners;
+
+static void
+dynamicListenerCallback(UA_ConnectionManager *manager, uintptr_t id,
+                        void *application, void **context,
+                        UA_ConnectionState state, const UA_KeyValueMap *params,
+                        UA_ByteString msg) {
+    (void)manager; (void)context; (void)params;
+    if(state != UA_CONNECTIONSTATE_ESTABLISHED)
+        return;
+    DynamicListeners *listeners = (DynamicListeners*)application;
+    if(msg.length == 1)
+        listeners->received = msg.data[0];
+    else if(msg.length == 0 && listeners->count < MAX_DYNAMIC_LISTENERS)
+        listeners->ids[listeners->count++] = id;
+}
+
+static UA_UInt16
+boundPort(uintptr_t fd) {
+    struct sockaddr_storage address;
+    memset(&address, 0, sizeof(address));
+    socklen_t size = sizeof(address);
+    ck_assert_int_eq(getsockname((int)fd, (struct sockaddr*)&address, &size), 0);
+    if(address.ss_family == AF_INET6)
+        return ntohs(((struct sockaddr_in6*)&address)->sin6_port);
+    ck_assert_int_eq(address.ss_family, AF_INET);
+    return ntohs(((struct sockaddr_in*)&address)->sin_port);
+}
+
+/* Open listen sockets with port 0. addresses == NULL listens on all
+ * interfaces. */
+static void
+openDynamicListeners(const UA_String *addresses, size_t addressesSize,
+                     DynamicListeners *listeners) {
+    setupEL();
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
+    UA_UInt16 port = 0;
+    UA_Boolean listen = true;
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"),
+                             &port, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"),
+                             &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    if(addresses) {
+        UA_Variant addressVariant;
+        UA_Variant_setArray(&addressVariant, (void*)(uintptr_t)addresses,
+                            addressesSize, &UA_TYPES[UA_TYPES_STRING]);
+        UA_KeyValueMap_set(&params, UA_QUALIFIEDNAME(0, "address"),
+                           &addressVariant);
+    }
+
+    memset(listeners, 0, sizeof(*listeners));
+    ck_assert_uint_eq(cm->openConnection(cm, &params, listeners, NULL,
+                                         dynamicListenerCallback),
+                      UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&params);
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
+                "%u listen sockets opened with port 0", (unsigned)listeners->count);
+}
+
+static void
+closeDynamicListeners(void) {
+    el->stop(el);
+    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
+        el->run(el, 1);
+    ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
+    ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
+    el = NULL;
+}
+
+/* A UDP connect alone does not establish that a receiver exists. */
+static void
+checkLoopbackDatagram(DynamicListeners *listeners, int family, UA_UInt16 port) {
+    int fd = connectLoopback(family, SOCK_DGRAM, port);
+    if(fd < 0)
+        return;
+    UA_Byte marker = (family == AF_INET6) ? 6 : 4;
+    ck_assert_int_eq(send(fd, &marker, sizeof(marker), 0), 1);
+    ck_assert_int_eq(close(fd), 0);
+    for(unsigned i = 0; i < 100 && listeners->received != marker; i++)
+        el->run(el, 1);
+    ck_assert_msg(listeners->received == marker,
+                  "No IPv%u datagram received on port %u", (unsigned)marker,
+                  (unsigned)port);
+}
+
+START_TEST(listenUDPDynamicPortAllInterfacesSharesPort) {
+    DynamicListeners listeners;
+    openDynamicListeners(NULL, 0, &listeners);
+
+    ck_assert_uint_ge(listeners.count, 1);
+    UA_UInt16 firstPort = boundPort(listeners.ids[0]);
+    ck_assert_uint_ne(firstPort, 0);
+    for(size_t i = 1; i < listeners.count; i++)
+        ck_assert_uint_eq(boundPort(listeners.ids[i]), firstPort);
+
+    checkLoopbackDatagram(&listeners, AF_INET, firstPort);
+    checkLoopbackDatagram(&listeners, AF_INET6, firstPort);
+
+    closeDynamicListeners();
+} END_TEST
+
+/* Every entry of the address list gets its own port. Use the same address twice:
+ * If the port of the first entry was reused, it would be occupied for the second
+ * entry and the listen socket would be missing. */
+START_TEST(listenUDPDynamicPortAddressListSeparatePorts) {
+    UA_String addresses[2] = {UA_STRING_STATIC("127.0.0.1"),
+                              UA_STRING_STATIC("127.0.0.1")};
+    DynamicListeners listeners;
+    openDynamicListeners(addresses, 2, &listeners);
+
+    ck_assert_uint_eq(listeners.count, 2);
+    UA_UInt16 firstPort = boundPort(listeners.ids[0]);
+    UA_UInt16 secondPort = boundPort(listeners.ids[1]);
+    ck_assert_uint_ne(firstPort, 0);
+    ck_assert_uint_ne(secondPort, 0);
+    ck_assert_uint_ne(firstPort, secondPort);
+
+    closeDynamicListeners();
+} END_TEST
 #endif
 
 int main(void) {
@@ -792,6 +923,8 @@ int main(void) {
     TCase *tc = tcase_create("test cases");
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
     tcase_add_test(tc, validationDoesNotBindOccupiedDestination);
+    tcase_add_test(tc, listenUDPDynamicPortAllInterfacesSharesPort);
+    tcase_add_test(tc, listenUDPDynamicPortAddressListSeparatePorts);
 #endif
     tcase_add_test(tc, listenUDP);
     tcase_add_test(tc, listenUDPAddressArrayUsesPerElementLength);

@@ -615,42 +615,47 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
                            &kvm, UA_BYTESTRING_NULL);
 }
 
+typedef struct {
+    const char *hostname; /* NULL -> listen on all interfaces */
+    void *application;
+    void *context;
+    UA_ConnectionManager_connectionCallback connectionCallback;
+    UA_Boolean validate;
+    UA_Boolean reuseaddr;
+} TCP_ListenArgs;
+
+static UA_Boolean
+TCP_hasSocketCapacity(UA_POSIXConnectionManager *pcm, size_t pending) {
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
+    const UA_UInt32 *maxSockets = (const UA_UInt32*)UA_KeyValueMap_getScalar(
+        &pcm->cm.eventSource.params, UA_QUALIFIEDNAME(0, "max-connections"),
+        &UA_TYPES[UA_TYPES_UINT32]);
+    if(!el->maxSocketsLimitReached &&
+       (!maxSockets || *maxSockets == 0 || pcm->fdsSize + pending < *maxSockets))
+        return true;
+    UA_LOG_ERROR(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP\t| Unable to establish connection: no available sockets");
+    return false;
+}
+
+/* See UA_BindListenSocketCallback */
 static UA_StatusCode
-TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
-                         const char *hostname, UA_UInt16 port,
-                         void *application, void *context,
-                         UA_ConnectionManager_connectionCallback connectionCallback,
-                         UA_Boolean validate, UA_Boolean reuseaddr) {
+TCP_bindListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
+                     UA_UInt16 *port, size_t bound, const void *listenArgs,
+                     UA_FD *outSocket, UA_Boolean *addrInUse) {
+    const TCP_ListenArgs *args = (const TCP_ListenArgs*)listenArgs;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
-    /* Check that the maximum number of sockets has not been exceeded */
-    const UA_UInt32 *maxSockets = (const UA_UInt32 *)UA_KeyValueMap_getScalar(
-        &pcm->cm.eventSource.params, UA_QUALIFIEDNAME(0, "max-connections"),
-        &UA_TYPES[UA_TYPES_UINT32]);
-    if(el->maxSocketsLimitReached || (maxSockets && *maxSockets != 0 && pcm->fdsSize >= (size_t)*maxSockets)) {
-        UA_LOG_ERROR(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP\t| Unable to establish connection: no available sockets");
+    /* Count sockets that will start listening before registration. */
+    if(!TCP_hasSocketCapacity(pcm, args->validate ? 0 : bound))
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
 
-    /* Translate INADDR_ANY to IPv4/IPv6 address */
-    UA_RESET_ERRNO;
+    /* Numeric address for logging (without a DNS lookup) */
     char addrstr[UA_MAXHOSTNAME_LENGTH];
-    int get_res = UA_getnameinfo(ai->ai_addr, ai->ai_addrlen,
-                                 addrstr, sizeof(addrstr), NULL, 0, 0);
-    if(get_res != 0) {
-        get_res = UA_getnameinfo(ai->ai_addr, ai->ai_addrlen,
-                                 addrstr, sizeof(addrstr),
-                                 NULL, 0, NI_NUMERICHOST);
-        if(get_res != 0) {
-            addrstr[0] = 0;
-            UA_LOG_SOCKET_ERRNO_WRAP(
-                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                               "TCP\t| getnameinfo(...) could not resolve the "
-                               "hostname (%s)", errno_str));
-        }
-    }
+    if(UA_getnameinfo(ai->ai_addr, ai->ai_addrlen, addrstr, sizeof(addrstr),
+                      NULL, 0, NI_NUMERICHOST) != 0)
+        addrstr[0] = 0;
 
     /* Create the server socket */
     UA_RESET_ERRNO;
@@ -659,7 +664,7 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                           "TCP | Error opening the listen socket for "
-                          "\"%s\" on port %u (%s)", addrstr, port, errno_str));
+                          "\"%s\" on port %u (%s)", addrstr, *port, errno_str));
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -682,7 +687,7 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
      * setReusable(), do not also enable SO_REUSEPORT: a TCP listener must not
      * silently share an occupied port with another server. */
     int reuseAddress = 1;
-    if(reuseaddr &&
+    if(args->reuseaddr &&
        UA_setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR,
                      (const char*)&reuseAddress, sizeof(reuseAddress)) != 0) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
@@ -708,33 +713,82 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
     }
 
     /* Bind socket to address */
+    UA_EventLoopPOSIX_setPort(ai->ai_addr, *port);
     UA_RESET_ERRNO;
-    int ret = UA_bind(listenSocket, ai->ai_addr, (socklen_t)ai->ai_addrlen);
+    if(UA_bind(listenSocket, ai->ai_addr, (socklen_t)ai->ai_addrlen) < 0) {
+        *addrInUse = (UA_ERRNO == EADDRINUSE); /* Before logging resets errno */
+        UA_LOG_SOCKET_ERRNO_WRAP(
+           UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                          "TCP | Error binding the socket to the address %s "
+                          "on port %u (%s)", addrstr, *port, errno_str));
+        UA_close(listenSocket);
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    }
 
-    /* Query the assigned port only after a successful bind. */
-    if(port == 0 && ret == 0) {
-        struct sockaddr_storage local;
-        memset(&local, 0, sizeof(local));
-        socklen_t len = sizeof(local);
-        UA_RESET_ERRNO;
-        if(UA_getsockname(listenSocket, (struct sockaddr*)&local, &len) != 0) {
+    /* Get the port being used if dynamic porting was used */
+    UA_RESET_ERRNO;
+    if(*port == 0 &&
+       UA_EventLoopPOSIX_getPort(listenSocket, port) != UA_STATUSCODE_GOOD) {
+        UA_LOG_SOCKET_ERRNO_WRAP(
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "TCP | Could not get the dynamic port of the listen "
+                           "socket for \"%s\" (%s)", addrstr, errno_str));
+        UA_close(listenSocket);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+
+    *outSocket = listenSocket;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* With SO_REUSEADDR a collision can first become visible here. */
+static UA_StatusCode
+TCP_startListening(UA_POSIXConnectionManager *pcm, UA_FD fd, UA_Boolean *addrInUse) {
+    UA_RESET_ERRNO;
+    if(UA_listen(fd, UA_MAXBACKLOG) == 0)
+        return UA_STATUSCODE_GOOD;
+    *addrInUse = (UA_ERRNO == EADDRINUSE);
+    UA_LOG_SOCKET_ERRNO_WRAP(
+        UA_LOG_WARNING(pcm->cm.eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP | Error listening on the socket (%s)", errno_str));
+    return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+}
+
+/* See UA_RegisterListenSocketCallback */
+static UA_StatusCode
+TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
+                         UA_UInt16 port, const void *listenArgs, UA_FD listenSocket) {
+    const TCP_ListenArgs *args = (const TCP_ListenArgs*)listenArgs;
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
+    UA_LOCK_ASSERT(&el->elMutex);
+
+    /* An earlier callback may have opened more connections. */
+    if(!TCP_hasSocketCapacity(pcm, 0)) {
+        UA_close(listenSocket);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+
+    /* Translate INADDR_ANY to IPv4/IPv6 address */
+    UA_RESET_ERRNO;
+    char addrstr[UA_MAXHOSTNAME_LENGTH];
+    int get_res = UA_getnameinfo(ai->ai_addr, ai->ai_addrlen,
+                                 addrstr, sizeof(addrstr), NULL, 0, 0);
+    if(get_res != 0) {
+        get_res = UA_getnameinfo(ai->ai_addr, ai->ai_addrlen,
+                                 addrstr, sizeof(addrstr),
+                                 NULL, 0, NI_NUMERICHOST);
+        if(get_res != 0) {
+            addrstr[0] = 0;
             UA_LOG_SOCKET_ERRNO_WRAP(
                 UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                               "TCP %u\t| getsockname failed (%s)",
-                               (unsigned)listenSocket, errno_str));
-            UA_close(listenSocket);
-            return UA_STATUSCODE_BADINTERNALERROR;
+                               "TCP\t| getnameinfo(...) could not resolve the "
+                               "hostname (%s)", errno_str));
         }
-#if UA_IPV6
-        if(local.ss_family == AF_INET6)
-            port = ntohs(((struct sockaddr_in6*)&local)->sin6_port);
-        else
-#endif
-            port = ntohs(((struct sockaddr_in*)&local)->sin_port);
     }
 
     /* If the INADDR_ANY is used, use the local hostname */
     char hoststr[UA_MAXHOSTNAME_LENGTH];
+    const char *hostname = args->hostname;
     if(hostname) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                     "TCP | Creating listen socket for \"%s\" on port %u", hostname, port);
@@ -746,30 +800,11 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
                     "(with local hostname \"%s\") on port %u", addrstr, hostname, port);
     }
 
-    if(ret < 0) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-           UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP | Error binding the socket to the address %s (%s)", hostname, errno_str));
-        UA_close(listenSocket);
-        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
-    }
-
     /* Only validate, don't actually start listening */
-    if(validate) {
+    if(args->validate) {
         UA_EventLoopPOSIX_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
         return UA_STATUSCODE_GOOD;
-    }
-
-    /* Start listening */
-    UA_RESET_ERRNO;
-    if(UA_listen(listenSocket, UA_MAXBACKLOG) < 0) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-           UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP | Error listening on the socket (%s)", errno_str));
-        UA_EventLoopPOSIX_setReusable(listenSocket); /* Ensure reuse is possible */
-        UA_close(listenSocket);
-        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
 
     /* Allocate the connection */
@@ -786,14 +821,14 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
     newConn->rfd.listenEvents = UA_FDEVENT_IN;
     newConn->rfd.es = &pcm->cm.eventSource;
     newConn->rfd.eventSourceCB = TCP_listenSocketCallback;
-    newConn->applicationCB = connectionCallback;
-    newConn->application = application;
-    newConn->context = context;
+    newConn->applicationCB = args->connectionCallback;
+    newConn->application = args->application;
+    newConn->context = args->context;
 
     /* Information to reopen listen socket */
     newConn->rfd.hostname = UA_String_fromChars(hostname);
     newConn->rfd.port = port;
-    newConn->rfd.reuseaddr = reuseaddr;
+    newConn->rfd.reuseaddr = args->reuseaddr;
 
     /* Register in the EventLoop */
     UA_StatusCode res = UA_EventLoopPOSIX_registerFD(el, &newConn->rfd);
@@ -836,22 +871,24 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
 
     if(el->maxSocketsLimitReached) {
         /* Announce the reopening of the listen-socket in the application */
-        connectionCallback(&pcm->cm, newConn->rfd.connectionId,
-                           application, &newConn->context,
-                           UA_CONNECTIONSTATE_REOPENING,
-                           &paramMap, UA_BYTESTRING_NULL);
+        args->connectionCallback(&pcm->cm, newConn->rfd.connectionId,
+                                 args->application, &newConn->context,
+                                 UA_CONNECTIONSTATE_REOPENING,
+                                 &paramMap, UA_BYTESTRING_NULL);
         return UA_STATUSCODE_GOOD;
     }
 
     /* Announce the listen-socket in the application */
-    connectionCallback(&pcm->cm, newConn->rfd.connectionId,
-                       application, &newConn->context,
-                       UA_CONNECTIONSTATE_ESTABLISHED,
-                       &paramMap, UA_BYTESTRING_NULL);
+    args->connectionCallback(&pcm->cm, newConn->rfd.connectionId,
+                             args->application, &newConn->context,
+                             UA_CONNECTIONSTATE_ESTABLISHED,
+                             &paramMap, UA_BYTESTRING_NULL);
 
     return UA_STATUSCODE_GOOD;
 }
 
+/* Listen on all addresses of the hostname. For a dynamic port (port 0), the port
+ * chosen by the OS is shared by all addresses (IPv4 and IPv6) of the hostname. */
 static UA_StatusCode
 TCP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
                           UA_UInt16 port, void *application, void *context,
@@ -879,32 +916,21 @@ TCP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
     UA_RESET_ERRNO;
     int retcode = UA_getaddrinfo(hostname, portstr, &hints, &res);
     if(retcode != 0) {
-       UA_LOG_SOCKET_ERRNO_GAI_WRAP(
-       UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                      "TCP\t| Lookup for \"%s\" on port %u failed (%s)",
-                      hostname, port, errno_str));
+        UA_LOG_SOCKET_ERRNO_GAI_WRAP(
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "TCP\t| Lookup for \"%s\" on port %u failed (%s)",
+                           hostname, port, errno_str));
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Add listen sockets. Report success if at least one listen socket was
-     * established; otherwise report the first failure so the caller sees the real
-     * status code (e.g. a bind failure on an occupied port) instead of a value
-     * merged bit-by-bit across the addresses. */
-    UA_Boolean anyListenSocket = false;
-    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
-    struct addrinfo *ai = res;
-    while(ai) {
-        UA_StatusCode rv = TCP_registerListenSocket(pcm, ai, hostname, port, application, context,
-                                                    connectionCallback, validate, reuseaddr);
-        if(rv == UA_STATUSCODE_GOOD)
-            anyListenSocket = true;
-        else if(firstError == UA_STATUSCODE_GOOD)
-            firstError = rv;
-        ai = ai->ai_next;
-    }
+    TCP_ListenArgs args = {hostname, application, context,
+                           connectionCallback, validate, reuseaddr};
+    UA_StatusCode rv =
+        UA_EventLoopPOSIX_openListenSockets(pcm, res, port, TCP_bindListenSocket,
+                                            validate ? NULL : TCP_startListening,
+                                            TCP_registerListenSocket, &args);
     UA_freeaddrinfo(res);
-
-    return anyListenSocket ? UA_STATUSCODE_GOOD : firstError;
+    return rv;
 }
 
 /* Close the connection via a delayed callback */
@@ -1077,7 +1103,8 @@ TCP_openPassiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *
     /* Iterate over the configured hostnames. Report success if a listen socket
      * was established for at least one of them; otherwise report the first
      * failure so the caller sees the real status code (e.g. a bind failure on an
-     * occupied port) instead of a generic BadInternalError. */
+     * occupied port) instead of a generic BadInternalError. With a dynamic
+     * port, every hostname gets its own port. */
     UA_Boolean anyListener = false;
     UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_String *hostStrings = (UA_String*)addrs->data;
@@ -1108,15 +1135,8 @@ TCP_openActiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *p
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
-    /* Check that the maximum number of sockets has not been exceeded */
-    const UA_UInt32 *maxSockets = (const UA_UInt32 *)UA_KeyValueMap_getScalar(
-        &pcm->cm.eventSource.params, UA_QUALIFIEDNAME(0, "max-connections"),
-        &UA_TYPES[UA_TYPES_UINT32]);
-    if(el->maxSocketsLimitReached || (maxSockets && *maxSockets != 0 && pcm->fdsSize >= (size_t)*maxSockets)) {
-        UA_LOG_ERROR(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP\t| Unable to establish connection: no available sockets");
+    if(!TCP_hasSocketCapacity(pcm, 0))
         return UA_STATUSCODE_BADINTERNALERROR;
-    }
 
     /* Get the connection parameters */
     char hostname[UA_MAXHOSTNAME_LENGTH];

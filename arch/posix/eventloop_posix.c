@@ -749,6 +749,177 @@ UA_EventLoopPOSIX_setReusable(UA_FD sockfd) {
     return (res == 0) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
 }
 
+UA_StatusCode
+UA_EventLoopPOSIX_getPort(UA_FD sockfd, UA_UInt16 *port) {
+    struct sockaddr_storage addr;
+    memset(&addr, 0, sizeof(addr));
+    socklen_t len = sizeof(addr);
+    if(UA_getsockname(sockfd, (struct sockaddr*)&addr, &len) != 0)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    switch(addr.ss_family) {
+    case AF_INET:
+        *port = ntohs(((struct sockaddr_in*)&addr)->sin_port);
+        return UA_STATUSCODE_GOOD;
+    case AF_INET6:
+        *port = ntohs(((struct sockaddr_in6*)&addr)->sin6_port);
+        return UA_STATUSCODE_GOOD;
+    default:
+        errno = EAFNOSUPPORT;
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+}
+
+/* Try at most this many candidate ports for one hostname. */
+#define UA_MAXDYNAMICPORTATTEMPTS 5
+
+typedef struct {
+    struct addrinfo *ai;
+    UA_FD fd;
+} ListenSocket;
+
+typedef struct {
+    ListenSocket *sockets;
+    size_t capacity;
+    size_t size;
+    UA_UInt16 port;
+    UA_StatusCode firstError;
+} ListenAttempt;
+
+typedef enum {
+    LISTEN_READY,
+    LISTEN_COLLISION,
+    LISTEN_NONE_BOUND
+} ListenResult;
+
+/* Try one port without announcing any sockets. On the final attempt a
+ * collision only rules out the affected address. */
+static ListenResult
+prepareListenSockets(UA_POSIXConnectionManager *pcm, struct addrinfo *addresses,
+                     UA_BindListenSocketCallback bindSocket,
+                     UA_ListenSocketCallback startListening, const void *listenArgs,
+                     ListenAttempt *attempt, UA_Boolean canRetry) {
+    for(struct addrinfo *ai = addresses; ai && attempt->size < attempt->capacity;
+        ai = ai->ai_next) {
+        ListenSocket *s = &attempt->sockets[attempt->size];
+        UA_Boolean addrInUse = false;
+        UA_StatusCode res = bindSocket(pcm, ai, &attempt->port, attempt->size,
+                                       listenArgs, &s->fd, &addrInUse);
+        if(res == UA_STATUSCODE_GOOD) {
+            s->ai = ai;
+            attempt->size++;
+            continue;
+        }
+        if(canRetry && addrInUse && attempt->size > 0)
+            return LISTEN_COLLISION;
+        if(attempt->firstError == UA_STATUSCODE_GOOD)
+            attempt->firstError = res;
+    }
+    if(attempt->size == 0)
+        return LISTEN_NONE_BOUND;
+    if(!startListening)
+        return LISTEN_READY;
+
+    /* TCP can still report a collision in listen(). Start the first bound
+     * socket last so it can reserve a rejected port without accepting clients. */
+    for(size_t i = attempt->size; i > 0;) {
+        ListenSocket *s = &attempt->sockets[--i];
+        UA_Boolean addrInUse = false;
+        UA_StatusCode res = startListening(pcm, s->fd, &addrInUse);
+        if(res == UA_STATUSCODE_GOOD)
+            continue;
+        if(canRetry && addrInUse)
+            return LISTEN_COLLISION;
+        if(attempt->firstError == UA_STATUSCODE_GOOD)
+            attempt->firstError = res;
+
+        /* Keep the remaining sockets in resolver order for registration. */
+        UA_close(s->fd);
+        attempt->size--;
+        if(i < attempt->size)
+            memmove(s, s + 1, (attempt->size - i) * sizeof(ListenSocket));
+    }
+    return LISTEN_READY;
+}
+
+static void
+closeRejectedSockets(UA_FD *rejected, size_t *rejectedSize) {
+    while(*rejectedSize > 0) {
+        (*rejectedSize)--;
+        UA_close(rejected[*rejectedSize]);
+    }
+}
+
+/* Registration takes ownership of each socket, even on failure. */
+static UA_StatusCode
+registerListenSockets(UA_POSIXConnectionManager *pcm, const ListenAttempt *attempt,
+                      UA_RegisterListenSocketCallback registerSocket,
+                      const void *listenArgs) {
+    UA_StatusCode firstError = attempt->firstError;
+    UA_Boolean anyListenSocket = false;
+    for(size_t i = 0; i < attempt->size; i++) {
+        const ListenSocket *s = &attempt->sockets[i];
+        UA_StatusCode res = registerSocket(pcm, s->ai, attempt->port, listenArgs, s->fd);
+        if(res == UA_STATUSCODE_GOOD)
+            anyListenSocket = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = res;
+    }
+
+    if(anyListenSocket)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
+}
+
+UA_StatusCode
+UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
+                                    struct addrinfo *addresses, UA_UInt16 port,
+                                    UA_BindListenSocketCallback bindSocket,
+                                    UA_ListenSocketCallback startListening,
+                                    UA_RegisterListenSocketCallback registerSocket,
+                                    const void *listenArgs) {
+    UA_LOCK_ASSERT(&((UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop)->elMutex);
+
+    ListenAttempt attempt = {0};
+    for(struct addrinfo *ai = addresses; ai; ai = ai->ai_next)
+        attempt.capacity++;
+    attempt.sockets = (ListenSocket*)UA_malloc(attempt.capacity * sizeof(ListenSocket));
+    if(!attempt.sockets)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    UA_FD rejected[UA_MAXDYNAMICPORTATTEMPTS];
+    size_t rejectedSize = 0;
+    unsigned remaining = port ? 1 : UA_MAXDYNAMICPORTATTEMPTS;
+    for(;;) {
+        attempt.size = 0;
+        attempt.port = port;
+        attempt.firstError = UA_STATUSCODE_GOOD;
+        ListenResult result = prepareListenSockets(pcm, addresses, bindSocket,
+                                                   startListening, listenArgs,
+                                                   &attempt, remaining > 1);
+        if(result == LISTEN_COLLISION) {
+            /* Keep one socket bound so the OS cannot pick this port again. */
+            rejected[rejectedSize++] = attempt.sockets[0].fd;
+            for(size_t i = 1; i < attempt.size; i++)
+                UA_close(attempt.sockets[i].fd);
+            remaining--;
+            continue;
+        }
+        if(result == LISTEN_NONE_BOUND && rejectedSize > 0) {
+            /* The reservations may hold the only available ports. */
+            closeRejectedSockets(rejected, &rejectedSize);
+            remaining = 1;
+            continue;
+        }
+        break;
+    }
+    closeRejectedSockets(rejected, &rejectedSize);
+
+    UA_StatusCode res = registerListenSockets(pcm, &attempt, registerSocket, listenArgs);
+    UA_free(attempt.sockets);
+    return res;
+}
+
 /************************/
 /* Select / epoll Logic */
 /************************/

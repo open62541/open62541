@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <check.h>
 
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+# include "testing_loopback.h"
+#endif
+
 #ifdef UA_ARCHITECTURE_WIN32
 # define UA_TEST_EVENTLOOP_NEW UA_EventLoop_new_WIN32
 # define UA_TEST_TCP_MANAGER_NEW UA_ConnectionManager_new_WIN32_TCP
@@ -416,6 +420,120 @@ START_TEST(listenTCPReuseRejectsDuplicateAndAllowsRestart) {
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
     el = NULL;
 } END_TEST
+
+/* With a dynamic port (port 0), sockets are assigned ports by the kernel. These
+ * should be equal for IPv4 and IPv6 sockets of the same hostname, otherwise
+ * listen-address/listen-port pairs are ambiguous. Different hostnames get their
+ * own port. */
+
+#define MAX_DYNAMIC_LISTENERS 8
+
+typedef struct {
+    size_t count;
+    UA_UInt16 ports[MAX_DYNAMIC_LISTENERS];
+    UA_Boolean allInterfaces;
+} DynamicListeners;
+
+static void
+dynamicListenerCallback(UA_ConnectionManager *manager, uintptr_t id,
+                        void *application, void **context,
+                        UA_ConnectionState state, const UA_KeyValueMap *params,
+                        UA_ByteString msg) {
+    (void)manager; (void)id; (void)context; (void)msg;
+    if(state != UA_CONNECTIONSTATE_ESTABLISHED)
+        return;
+    DynamicListeners *listeners = (DynamicListeners*)application;
+    const UA_UInt16 *port = (const UA_UInt16*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "listen-port"), &UA_TYPES[UA_TYPES_UINT16]);
+    if(!port || listeners->count >= MAX_DYNAMIC_LISTENERS)
+        return;
+    listeners->ports[listeners->count++] = *port;
+
+    /* Both families must be reachable as soon as the port is announced. */
+    if(listeners->allInterfaces && listeners->count == 1) {
+        int fd = connectLoopback(AF_INET, SOCK_STREAM, *port);
+        if(fd >= 0)
+            ck_assert_int_eq(close(fd), 0);
+        fd = connectLoopback(AF_INET6, SOCK_STREAM, *port);
+        if(fd >= 0)
+            ck_assert_int_eq(close(fd), 0);
+    }
+}
+
+/* Open listen sockets with port 0. addresses == NULL listens on all
+ * interfaces. */
+static void
+openDynamicListeners(const UA_String *addresses, size_t addressesSize,
+                     DynamicListeners *listeners) {
+    /* No max-connections limit: every address must get a listen socket */
+    el = UA_TEST_EVENTLOOP_NEW(UA_Log_Stdout);
+    cm = UA_TEST_TCP_MANAGER_NEW(UA_STRING("tcpCM"));
+    el->registerEventSource(el, &cm->eventSource);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
+    UA_UInt16 port = 0;
+    UA_Boolean listen = true;
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"),
+                             &port, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"),
+                             &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    if(addresses) {
+        UA_Variant addressVariant;
+        UA_Variant_setArray(&addressVariant, (void*)(uintptr_t)addresses,
+                            addressesSize, &UA_TYPES[UA_TYPES_STRING]);
+        UA_KeyValueMap_set(&params, UA_QUALIFIEDNAME(0, "address"),
+                           &addressVariant);
+    }
+
+    memset(listeners, 0, sizeof(*listeners));
+    listeners->allInterfaces = (addresses == NULL);
+    ck_assert_uint_eq(cm->openConnection(cm, &params, listeners, NULL,
+                                         dynamicListenerCallback),
+                      UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&params);
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
+                "%u listen sockets opened with port 0", (unsigned)listeners->count);
+}
+
+static void
+closeDynamicListeners(void) {
+    el->stop(el);
+    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
+        el->run(el, 1);
+    ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
+    ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
+    el = NULL;
+}
+
+START_TEST(listenTCPDynamicPortAllInterfacesSharesPort) {
+    DynamicListeners listeners;
+    openDynamicListeners(NULL, 0, &listeners);
+
+    ck_assert_uint_ge(listeners.count, 1);
+    ck_assert_uint_ne(listeners.ports[0], 0);
+    for(size_t i = 1; i < listeners.count; i++)
+        ck_assert_uint_eq(listeners.ports[i], listeners.ports[0]);
+
+    closeDynamicListeners();
+} END_TEST
+
+/* Every entry of the address list gets its own port. Use the same address twice:
+ * If the port of the first entry was reused, it would be occupied for the second
+ * entry and the listen socket would be missing. */
+START_TEST(listenTCPDynamicPortAddressListSeparatePorts) {
+    UA_String addresses[2] = {UA_STRING_STATIC("127.0.0.1"),
+                              UA_STRING_STATIC("127.0.0.1")};
+    DynamicListeners listeners;
+    openDynamicListeners(addresses, 2, &listeners);
+
+    ck_assert_uint_eq(listeners.count, 2);
+    ck_assert_uint_ne(listeners.ports[0], 0);
+    ck_assert_uint_ne(listeners.ports[1], 0);
+    ck_assert_uint_ne(listeners.ports[0], listeners.ports[1]);
+
+    closeDynamicListeners();
+} END_TEST
 #endif
 
 int main(void) {
@@ -423,6 +541,8 @@ int main(void) {
     TCase *tc = tcase_create("test cases");
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
     tcase_add_test(tc, listenTCPReuseRejectsDuplicateAndAllowsRestart);
+    tcase_add_test(tc, listenTCPDynamicPortAllInterfacesSharesPort);
+    tcase_add_test(tc, listenTCPDynamicPortAddressListSeparatePorts);
 #endif
     tcase_add_test(tc, listenTCP);
     tcase_add_test(tc, listenTCPAddressArrayUsesPerElementLength);
