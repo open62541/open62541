@@ -462,13 +462,19 @@ UA_EventLoopPOSIX_setPort(struct sockaddr *addr, UA_UInt16 port) {
 UA_StatusCode
 UA_EventLoopPOSIX_getPort(UA_FD sockfd, UA_UInt16 *port);
 
-/* Create a socket for the address and bind it to the port. For a dynamic port
- * (port 0), the port chosen by the OS is returned in port. addrInUse is set if
+/* Bind a socket. bound is the number of sockets already bound in this attempt.
+ * For port 0, return the port chosen by the OS in port. Set addrInUse if
  * the port is already in use for the address. */
 typedef UA_StatusCode
 (*UA_BindListenSocketCallback)(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
-                               UA_UInt16 *port, const void *listenArgs,
+                               UA_UInt16 *port, size_t bound, const void *listenArgs,
                                UA_FD *outSocket, UA_Boolean *addrInUse);
+
+/* Optional for protocols that need to listen after binding. The caller
+ * retains ownership of the socket, including on failure. */
+typedef UA_StatusCode
+(*UA_ListenSocketCallback)(UA_POSIXConnectionManager *pcm, UA_FD fd,
+                           UA_Boolean *addrInUse);
 
 /* Register a bound socket and announce it in the application. Takes ownership
  * of the socket, also if this fails. */
@@ -488,6 +494,7 @@ UA_StatusCode
 UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
                                     struct addrinfo *addresses, UA_UInt16 port,
                                     UA_BindListenSocketCallback bindSocket,
+                                    UA_ListenSocketCallback startListening,
                                     UA_RegisterListenSocketCallback registerSocket,
                                     const void *listenArgs);
 

@@ -692,8 +692,9 @@ typedef struct {
 /* See UA_BindListenSocketCallback */
 static UA_StatusCode
 UDP_bindListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *info,
-                     UA_UInt16 *port, const void *listenArgs,
+                     UA_UInt16 *port, size_t bound, const void *listenArgs,
                      UA_FD *outSocket, UA_Boolean *addrInUse) {
+    (void)bound;
     const UDP_ListenArgs *args = (const UDP_ListenArgs*)listenArgs;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
@@ -909,7 +910,7 @@ UDP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
 
     UDP_ListenArgs args = {params, application, context, connectionCallback, validate};
     UA_StatusCode rv =
-        UA_EventLoopPOSIX_openListenSockets(pcm, res, port, UDP_bindListenSocket,
+        UA_EventLoopPOSIX_openListenSockets(pcm, res, port, UDP_bindListenSocket, NULL,
                                             UDP_registerListenSocket, &args);
     UA_freeaddrinfo(res);
     return rv;

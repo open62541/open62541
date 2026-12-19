@@ -12,8 +12,9 @@
 #define MAX_ATTEMPTS 5 /* UA_MAXDYNAMICPORTATTEMPTS */
 #define MAX_SOCKETS 8  /* More than are open at the same time */
 
-static unsigned collisions;     /* Remaining collisions of the second address */
-static UA_Boolean singlePort;   /* The OS has only one dynamic port */
+static unsigned collisions;    /* Remaining bind collisions */
+static int exhaustionError;    /* Single available port if nonzero */
+static unsigned listenCalls, failListenAt;
 static UA_UInt16 chosen[MAX_ATTEMPTS + 1]; /* Port chosen in every attempt */
 static size_t attempts;
 static UA_UInt16 registered[2];
@@ -38,8 +39,10 @@ bindLoopback(UA_UInt16 port) {
 
 static UA_StatusCode
 bindSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai, UA_UInt16 *port,
-           const void *listenArgs, UA_FD *outSocket, UA_Boolean *addrInUse) {
+           size_t bound, const void *listenArgs, UA_FD *outSocket,
+           UA_Boolean *addrInUse) {
     (void)pcm; (void)ai; (void)listenArgs;
+    ck_assert_uint_eq(bound, (*port != 0) ? 1 : 0);
 
     /* Second address. Any socket will do if there is no collision. */
     if(*port != 0) {
@@ -54,17 +57,29 @@ bindSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai, UA_UInt16 *port,
 
     /* First address. The rejected ports must still be in use, so that the OS
      * cannot choose them again. */
-    for(size_t i = 0; i < attempts && !singlePort; i++)
+    for(size_t i = 0; i < attempts && !exhaustionError; i++)
         ck_assert_int_eq(bindLoopback(chosen[i]), UA_INVALID_FD);
 
-    *outSocket = bindLoopback((singlePort && attempts > 0) ? chosen[0] : 0);
+    *outSocket = bindLoopback((exhaustionError && attempts > 0) ? chosen[0] : 0);
     if(*outSocket == UA_INVALID_FD) {
-        *addrInUse = true;
+        *addrInUse = (exhaustionError == EADDRINUSE);
         return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
     ck_assert_uint_eq(UA_EventLoopPOSIX_getPort(*outSocket, port), UA_STATUSCODE_GOOD);
     ck_assert_uint_lt(attempts, MAX_ATTEMPTS + 1);
     chosen[attempts++] = *port;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+startListening(UA_POSIXConnectionManager *pcm, UA_FD fd, UA_Boolean *addrInUse) {
+    (void)pcm;
+    ck_assert_uint_eq(registeredSize, 0);
+    if(++listenCalls == failListenAt) {
+        *addrInUse = true;
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    }
+    ck_assert_int_eq(listen(fd, 1), 0);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -92,9 +107,11 @@ getUnusedDescriptors(UA_FD *fds) {
 
 /* Open listen sockets for two addresses and a dynamic port */
 static void
-openListenSockets(unsigned injectedCollisions, UA_Boolean onePort) {
+openListenSockets(unsigned injectedCollisions, int bindError, unsigned listenFailure) {
     collisions = injectedCollisions;
-    singlePort = onePort;
+    exhaustionError = bindError;
+    listenCalls = 0;
+    failListenAt = listenFailure;
     attempts = 0;
     registeredSize = 0;
 
@@ -113,6 +130,7 @@ openListenSockets(unsigned injectedCollisions, UA_Boolean onePort) {
     UA_LOCK(&el.elMutex);
     UA_StatusCode res =
         UA_EventLoopPOSIX_openListenSockets(&manager, addresses, 0, bindSocket,
+                                            failListenAt ? startListening : NULL,
                                             registerSocket, NULL);
     UA_UNLOCK(&el.elMutex);
     UA_LOCK_DESTROY(&el.elMutex);
@@ -128,14 +146,23 @@ openListenSockets(unsigned injectedCollisions, UA_Boolean onePort) {
 /* Every collision leads to an attempt with another port. Both addresses get the
  * port of the last attempt. */
 START_TEST(retryWithAnotherPort) {
-    openListenSockets((unsigned)_i, false);
+    openListenSockets((unsigned)_i, 0, 0);
     ck_assert_uint_eq(attempts, (size_t)_i + 1);
+    ck_assert_uint_eq(registeredSize, 2);
+} END_TEST
+
+/* Either listen() can fail with EADDRINUSE after both binds succeeded.
+ * Announce only the sockets from the new attempt. */
+START_TEST(retryListenCollision) {
+    openListenSockets(0, 0, (unsigned)_i);
+    ck_assert_uint_eq(attempts, 2);
+    ck_assert_uint_eq(listenCalls, (unsigned)_i + 2);
     ck_assert_uint_eq(registeredSize, 2);
 } END_TEST
 
 /* The number of attempts is limited. Then only the first address is opened. */
 START_TEST(retryLimit) {
-    openListenSockets(MAX_ATTEMPTS, false);
+    openListenSockets(MAX_ATTEMPTS, 0, 0);
     ck_assert_uint_eq(attempts, MAX_ATTEMPTS);
     ck_assert_uint_eq(registeredSize, 1);
 } END_TEST
@@ -143,7 +170,8 @@ START_TEST(retryLimit) {
 /* Keeping the rejected port in use must not prevent that the first address is
  * opened when there is no other port */
 START_TEST(retryWithoutAnotherPort) {
-    openListenSockets(MAX_ATTEMPTS, true);
+    /* Port exhaustion can report EADDRNOTAVAIL on macOS and FreeBSD. */
+    openListenSockets(MAX_ATTEMPTS, _i ? EADDRNOTAVAIL : EADDRINUSE, 0);
     ck_assert_uint_eq(attempts, 2);
     ck_assert_uint_eq(registeredSize, 1);
 } END_TEST
@@ -152,8 +180,9 @@ int main(void) {
     Suite *suite = suite_create("Listen sockets with a dynamic port");
     TCase *tc = tcase_create("port collisions");
     tcase_add_loop_test(tc, retryWithAnotherPort, 0, MAX_ATTEMPTS);
+    tcase_add_loop_test(tc, retryListenCollision, 1, 3);
     tcase_add_test(tc, retryLimit);
-    tcase_add_test(tc, retryWithoutAnotherPort);
+    tcase_add_loop_test(tc, retryWithoutAnotherPort, 0, 2);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);
