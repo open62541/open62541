@@ -123,6 +123,7 @@ monitoredItemLifecycleCallback(UA_Server *thisServer,
 
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_DELETED &&
        deleteAtMonitoredItemDelete) {
+        ck_assert_ptr_eq(currentSession(thisServer), &thisServer->adminSession);
         deleteAtMonitoredItemDelete = false;
         const UA_UInt32 *monitoredItemId =
             (const UA_UInt32*)payload.map[2].value.data;
@@ -135,6 +136,7 @@ monitoredItemLifecycleCallback(UA_Server *thisServer,
        !deleteAtMonitoredItemCreated)
         return;
 
+    ck_assert_ptr_eq(currentSession(thisServer), &thisServer->adminSession);
     deleteAtMonitoredItemCreated = false;
     const UA_UInt32 *monitoredItemId =
         (const UA_UInt32*)payload.map[2].value.data;
@@ -156,10 +158,12 @@ START_TEST(Server_LocalMonitoredItem_deleteFromCreatedNotification) {
     request.monitoringMode = UA_MONITORINGMODE_REPORTING;
     request.requestedParameters.samplingInterval = 0.0;
 
+    ASSERT_STATUSCODE(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
     UA_MonitoredItemCreateResult result =
         UA_Server_createDataChangeMonitoredItem(
             server, UA_TIMESTAMPSTORETURN_BOTH, request, NULL,
             dataChangeNotificationCallback);
+    ASSERT_STATUSCODE(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(result.statusCode, UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(deleteAtMonitoredItemCreatedResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(callbackCount, 0);
@@ -189,8 +193,10 @@ START_TEST(Server_LocalMonitoredItem_deleteFromDeleteNotification) {
     deleteAtMonitoredItemDelete = true;
     deleteAtMonitoredItemDeleteResult = UA_STATUSCODE_BADINTERNALERROR;
 
+    ASSERT_STATUSCODE(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(UA_Server_deleteMonitoredItem(
         server, result.monitoredItemId), UA_STATUSCODE_GOOD);
+    ASSERT_STATUSCODE(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(deleteAtMonitoredItemDeleteResult,
                       UA_STATUSCODE_BADMONITOREDITEMIDINVALID);
 
@@ -567,6 +573,12 @@ static void
 checkImmediateReferences(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
                          const UA_NodeId *nodeId, void *nodeContext,
                          const UA_NumericRange *range, const UA_DataValue *value) {
+    ck_assert_ptr_nonnull(sessionId);
+    ck_assert(UA_NodeId_equal(sessionId, &s->adminSession.sessionId));
+    UA_NodeId current;
+    ASSERT_STATUSCODE(UA_Server_getCurrentSessionId(s, &current), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(sessionId, &current));
+    UA_NodeId_clear(&current);
     for(size_t i = 0; i < 20; i++)
         ck_assert_uint_gt(immediateItems[i]->outstandingAsyncReads, 0);
     immediateReads++;
@@ -593,7 +605,18 @@ START_TEST(Server_LocalMonitoredItem_immediateBatch) {
     UA_UInt32 number = 42;
     UA_Variant value;
     UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    /* The writer differs from the session of all twenty local items. */
+    UA_Session writer;
+    UA_Session_init(&writer);
+    writer.sessionId = UA_NODEID_GUID(1, UA_Guid_random());
+    writer.state = UA_SESSIONSTATE_ACTIVATED;
+    lockServer(server);
+    ASSERT_STATUSCODE(pushSession(server, &writer), UA_STATUSCODE_GOOD);
     ASSERT_STATUSCODE(UA_Server_writeValue(server, outNodeId, value), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(server), &writer);
+    popSession(server);
+    UA_Session_clear(&writer, server);
+    unlockServer(server);
     ck_assert_uint_eq(immediateReads, 20);
     for(size_t i = 0; i < 20; i++)
         ck_assert_uint_eq(immediateItems[i]->outstandingAsyncReads, 0);
@@ -752,12 +775,16 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
     UA_Session *session = NULL;
     ASSERT_STATUSCODE(UA_Session_create(server, NULL, &sessionRequest, &session),
                       UA_STATUSCODE_GOOD);
+    session->state = UA_SESSIONSTATE_ACTIVATED;
+    server->activeSessionCount++;
     UA_CreateSubscriptionRequest subRequest;
     UA_CreateSubscriptionRequest_init(&subRequest);
     subRequest.requestedPublishingInterval = 10000;
     UA_CreateSubscriptionResponse subResponse;
     UA_CreateSubscriptionResponse_init(&subResponse);
-    Service_CreateSubscription(server, session, &subRequest, &subResponse);
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    Service_CreateSubscription(server, &subRequest, &subResponse);
+    popSession(server);
     ASSERT_STATUSCODE(subResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 subscriptionId = subResponse.subscriptionId;
     UA_CreateSubscriptionResponse_clear(&subResponse);
@@ -773,7 +800,9 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
     monRequest.itemsToCreate = &item;
     UA_CreateMonitoredItemsResponse monResponse;
     UA_CreateMonitoredItemsResponse_init(&monResponse);
-    Service_CreateMonitoredItems(server, session, &monRequest, &monResponse);
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    Service_CreateMonitoredItems(server, &monRequest, &monResponse);
+    popSession(server);
     ASSERT_STATUSCODE(monResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(monResponse.resultsSize, 1);
     ASSERT_STATUSCODE(monResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
@@ -804,6 +833,8 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
         UA_Session *target = NULL;
         ASSERT_STATUSCODE(UA_Session_create(server, NULL, &sessionRequest, &target),
                           UA_STATUSCODE_GOOD);
+        target->state = UA_SESSIONSTATE_ACTIVATED;
+        server->activeSessionCount++;
         server->config.accessControl.allowTransferSubscription = allowReadSubscriptionTransfer;
         UA_TransferSubscriptionsRequest transfer;
         UA_TransferSubscriptionsRequest_init(&transfer);
@@ -811,7 +842,9 @@ START_TEST(Server_MonitoredItem_readAfterSessionRemoval) {
         transfer.subscriptionIds = &subscriptionId;
         UA_TransferSubscriptionsResponse response;
         UA_TransferSubscriptionsResponse_init(&response);
-        Service_TransferSubscriptions(server, target, &transfer, &response);
+        ck_assert_uint_eq(pushSession(server, target), UA_STATUSCODE_GOOD);
+        Service_TransferSubscriptions(server, &transfer, &response);
+        popSession(server);
         ASSERT_STATUSCODE(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(response.resultsSize, 1);
         ASSERT_STATUSCODE(response.results[0].statusCode, UA_STATUSCODE_GOOD);

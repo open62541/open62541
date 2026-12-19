@@ -382,8 +382,8 @@ findOrCreateRolePermissions(UA_Server *server,
 }
 
 /* Decrement refCount for a permission index. Must be called with lock held. */
-static void
-decrementRefCount(UA_Server *server, UA_PermissionIndex index) {
+void
+decrementRolePermissionsRefCount(UA_Server *server, UA_PermissionIndex index) {
     if(index == UA_PERMISSION_INDEX_INVALID ||
        index >= server->rolePermissionsSize)
         return;
@@ -472,7 +472,7 @@ initializeStandardRoles(UA_Server *server) {
         }
 
         UA_NodeId outId;
-        UA_StatusCode res = UA_Server_addRole(server, &role, &outId);
+        UA_StatusCode res = addRoleToServer(server, &role, &outId);
         /* Clean up allocated identity array since addRole copies */
         UA_free(role.identityMappingRules);
         if(res != UA_STATUSCODE_GOOD)
@@ -497,7 +497,7 @@ initializeRolesFromConfig(UA_Server *server) {
 
     for(size_t i = 0; i < config->rolesSize; i++) {
         UA_NodeId outId;
-        UA_StatusCode res = UA_Server_addRole(server, &config->roles[i], &outId);
+        UA_StatusCode res = addRoleToServer(server, &config->roles[i], &outId);
         if(res == UA_STATUSCODE_BADALREADYEXISTS) {
             UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                            "RBAC: Config role '%.*s' (ns=%u) skipped - "
@@ -569,7 +569,8 @@ UA_Server_initRBAC(UA_Server *server) {
     if(server->config.allPermissionsForAnonymous) {
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
                        "RBAC: allPermissionsForAnonymous is enabled. "
-                       "All permissions are granted regardless of roles. "
+                       "Nodes without own or namespace-default RolePermissions "
+                       "grant all permissions regardless of roles. "
                        "Disable for production use.");
     }
 
@@ -660,58 +661,41 @@ findRoleById(UA_Server *server, const UA_NodeId *roleId) {
 /************************************/
 
 UA_StatusCode
-UA_Server_addRole(UA_Server *server, const UA_Role *role,
-                  UA_NodeId *outRoleNodeId) {
-    if(!server || !role)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
-
+addRoleToServer(UA_Server *server, const UA_Role *role, UA_NodeId *outRoleNodeId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     /* Check for duplicate roleName (BrowseName uniqueness per Part 18 v1.05 §4.2.2) */
-    if(findRoleByName(server, &role->roleName)) {
-        unlockServer(server);
+    if(findRoleByName(server, &role->roleName))
         return UA_STATUSCODE_BADALREADYEXISTS;
-    }
 
     /* Check for duplicate roleId (if the caller provided one) */
     if(!UA_NodeId_isNull(&role->roleId) &&
-       findRoleById(server, &role->roleId)) {
-        unlockServer(server);
+       findRoleById(server, &role->roleId))
         return UA_STATUSCODE_BADALREADYEXISTS;
-    }
 
     /* Enforce the registry quota to bound memory use (DoS mitigation) */
-    if(server->rolesSize >= UA_RBAC_MAX_ROLES) {
-        unlockServer(server);
+    if(server->rolesSize >= UA_RBAC_MAX_ROLES)
         return UA_STATUSCODE_BADTOOMANYOPERATIONS;
-    }
 
     /* Grow the arrays */
     UA_Role *newRoles = (UA_Role*)
         UA_realloc(server->roles,
                    (server->rolesSize + 1) * sizeof(UA_Role));
-    if(!newRoles) {
-        unlockServer(server);
+    if(!newRoles)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
     server->roles = newRoles;
 
     UA_Boolean *newProtected = (UA_Boolean*)
         UA_realloc(server->rolesProtected,
                    (server->rolesSize + 1) * sizeof(UA_Boolean));
-    if(!newProtected) {
-        unlockServer(server);
+    if(!newProtected)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
     server->rolesProtected = newProtected;
 
     /* Deep-copy the role */
     UA_Role *newRole = &server->roles[server->rolesSize];
     UA_StatusCode res = UA_Role_copy(role, newRole);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(res != UA_STATUSCODE_GOOD)
         return res;
-    }
 
     /* Auto-assign a numeric roleId if the caller passed a null NodeId */
     if(UA_NodeId_isNull(&newRole->roleId))
@@ -753,17 +737,16 @@ UA_Server_addRole(UA_Server *server, const UA_Role *role,
     UA_NodeId roleSetId =
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET);
     UA_QualifiedName probe;
-    if(UA_Server_readBrowseName(server, roleSetId, &probe) == UA_STATUSCODE_GOOD) {
+    if(readAttribute(server, &roleSetId, UA_ATTRIBUTEID_BROWSENAME, &probe) == UA_STATUSCODE_GOOD) {
         UA_QualifiedName_clear(&probe);
-        if(UA_Server_readBrowseName(server, newRole->roleId, &probe) ==
+        if(readAttribute(server, &newRole->roleId, UA_ATTRIBUTEID_BROWSENAME, &probe) ==
            UA_STATUSCODE_GOOD) {
             UA_QualifiedName_clear(&probe); /* node already exists -> keep it */
         } else {
-            res = addRoleRepresentation(server, newRole);
+            UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, res = addRoleRepresentation(server, newRole));
             if(res != UA_STATUSCODE_GOOD) {
                 UA_Role_clear(newRole);
                 server->rolesSize--;
-                unlockServer(server);
                 return res;
             }
         }
@@ -777,13 +760,22 @@ UA_Server_addRole(UA_Server *server, const UA_Role *role,
             removeRoleRepresentation(server, &newRole->roleId);
             server->rolesSize--;
             UA_Role_clear(newRole);
-            unlockServer(server);
             return res;
         }
     }
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_addRole(UA_Server *server, const UA_Role *role,
+                  UA_NodeId *outRoleNodeId) {
+    if(!server || !role)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = addRoleToServer(server, role, outRoleNodeId);
+    unlockServer(server);
+    return res;
 }
 
 /* Remove every UA_RolePermission entry that references roleId from a
@@ -829,26 +821,17 @@ purgeRoleFromPermissions(UA_Server *server, const UA_NodeId *roleId) {
 }
 
 UA_StatusCode
-UA_Server_removeRole(UA_Server *server,
-                     const UA_QualifiedName roleName) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
-
+removeRole(UA_Server *server, const UA_QualifiedName roleName) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_Role *role = findRoleByName(server, &roleName);
-    if(!role) {
-        unlockServer(server);
+    if(!role)
         return UA_STATUSCODE_BADNOTFOUND;
-    }
 
     size_t roleIndex = (size_t)(role - server->roles);
 
     /* Protected roles (from config) cannot be removed */
-    if(server->rolesProtected[roleIndex]) {
-        unlockServer(server);
+    if(server->rolesProtected[roleIndex])
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    }
 
     /* Remove the published Role Object from the AddressSpace before dropping the
      * registry entry, so the two stay consistent. A role added without the NS0
@@ -859,7 +842,6 @@ UA_Server_removeRole(UA_Server *server,
     UA_StatusCode repRes = removeRoleRepresentation(server, &removedRoleId);
     if(repRes != UA_STATUSCODE_GOOD && repRes != UA_STATUSCODE_BADNODEIDUNKNOWN) {
         UA_NodeId_clear(&removedRoleId);
-        unlockServer(server);
         return repRes;
     }
 
@@ -899,8 +881,18 @@ UA_Server_removeRole(UA_Server *server,
         server->rolesProtected = NULL;
     }
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_removeRole(UA_Server *server,
+                     const UA_QualifiedName roleName) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = removeRole(server, roleName);
+    unlockServer(server);
+    return res;
 }
 
 UA_StatusCode
@@ -988,7 +980,7 @@ setNodePermissionIndexLocked(UA_Server *server, const UA_NodeId *nodeId,
     }
 
     /* Update refCounts */
-    decrementRefCount(server, currentIndex);
+    decrementRolePermissionsRefCount(server, currentIndex);
     incrementRefCount(server, newIndex);
 
     /* Set the new index */
@@ -998,9 +990,7 @@ setNodePermissionIndexLocked(UA_Server *server, const UA_NodeId *nodeId,
     return UA_STATUSCODE_GOOD;
 }
 
-/* Internal helper: recursively set permissionIndex on a node and its children.
- * The server lock is released for the browse call and re-acquired for
- * each node edit. */
+/* Set the permission index on a node and its hierarchical children. */
 static UA_StatusCode
 setPermissionIndexRecursive(UA_Server *server, const UA_NodeId *nodeId,
                             UA_PermissionIndex index) {
@@ -1008,10 +998,6 @@ setPermissionIndexRecursive(UA_Server *server, const UA_NodeId *nodeId,
     UA_StatusCode res = setNodePermissionIndexLocked(server, nodeId, index);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-
-    /* Browse for hierarchical children - need to release lock since
-     * UA_Server_browse does its own locking */
-    unlockServer(server);
 
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
@@ -1021,9 +1007,7 @@ setPermissionIndexRecursive(UA_Server *server, const UA_NodeId *nodeId,
     bd.includeSubtypes = true;
     bd.resultMask = UA_BROWSERESULTMASK_TARGETINFO;
 
-    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
-
-    lockServer(server);
+    UA_BrowseResult br = browse(server, 0, &bd);
 
     if(br.statusCode != UA_STATUSCODE_GOOD) {
         res = br.statusCode;
@@ -1154,17 +1138,22 @@ isMandatoryWellKnownRole(const UA_NodeId *roleId) {
 /************************************/
 
 UA_StatusCode
+getRoleById(UA_Server *server, UA_NodeId roleId, UA_Role *outRole) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Role *role = findRoleById(server, &roleId);
+    if(!role)
+        return UA_STATUSCODE_BADNOTFOUND;
+    UA_StatusCode res = UA_Role_copy(role, outRole);
+    return res;
+}
+
+UA_StatusCode
 UA_Server_getRoleById(UA_Server *server, UA_NodeId roleId,
                       UA_Role *outRole) {
     if(!server || !outRole)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_Role *role = findRoleById(server, &roleId);
-    if(!role) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-    UA_StatusCode res = UA_Role_copy(role, outRole);
+    UA_StatusCode res = getRoleById(server, roleId, outRole);
     unlockServer(server);
     return res;
 }
@@ -1173,48 +1162,37 @@ UA_Server_getRoleById(UA_Server *server, UA_NodeId roleId,
 /* Public API: Role Update          */
 /************************************/
 
-UA_StatusCode UA_EXPORT
-UA_Server_updateRole(UA_Server *server, const UA_Role *role) {
-    if(!server || !role)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
+UA_StatusCode
+updateRole(UA_Server *server, const UA_Role *role) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_Boolean hasId = !UA_NodeId_isNull(&role->roleId);
     UA_Boolean hasName = (role->roleName.name.length > 0);
     if(!hasId && !hasName)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    lockServer(server);
 
     UA_Role *existing = NULL;
     if(hasId && hasName) {
         existing = findRoleById(server, &role->roleId);
         if(!existing ||
-           !UA_QualifiedName_equal(&existing->roleName, &role->roleName)) {
-            unlockServer(server);
+           !UA_QualifiedName_equal(&existing->roleName, &role->roleName))
             return UA_STATUSCODE_BADNOTFOUND;
-        }
     } else if(hasId) {
         existing = findRoleById(server, &role->roleId);
     } else {
         existing = findRoleByName(server, &role->roleName);
     }
-    if(!existing) {
-        unlockServer(server);
+    if(!existing)
         return UA_STATUSCODE_BADNOTFOUND;
-    }
 
-    if(isMandatoryWellKnownRole(&existing->roleId)) {
-        unlockServer(server);
+    if(isMandatoryWellKnownRole(&existing->roleId))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    }
 
     /* Deep copy the incoming role */
     UA_Role copy;
     UA_StatusCode res = UA_Role_copy(role, &copy);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(res != UA_STATUSCODE_GOOD)
         return res;
-    }
 
     /* Clear old mutable fields */
     for(size_t i = 0; i < existing->identityMappingRulesSize; i++)
@@ -1274,8 +1252,17 @@ UA_Server_updateRole(UA_Server *server, const UA_Role *role) {
         }
     }
 
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode UA_EXPORT
+UA_Server_updateRole(UA_Server *server, const UA_Role *role) {
+    if(!server || !role)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = updateRole(server, role);
+    unlockServer(server);
+    return res;
 }
 
 /************************************/
@@ -1287,10 +1274,10 @@ UA_Server_updateRole(UA_Server *server, const UA_Role *role) {
  * SecureChannel requirement, hence the explicit SecurityMode check.
  * Must be called with the server lock held. */
 UA_StatusCode
-checkRBACMethodAccess(UA_Server *server, const UA_NodeId *sessionId) {
+checkRBACMethodAccess(UA_Server *server) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    UA_Session *session = sessionId ? getSessionById(server, sessionId) : NULL;
+    UA_Session *session = currentSessionIfLive(server);
     if(!session)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
@@ -1740,14 +1727,14 @@ addRolePermissionsInternal(UA_Server *server, const UA_NodeId *nodeId,
 
     /* Update refcounts and node's permissionIndex if changed */
     if(targetIndex != currentIndex) {
-        decrementRefCount(server, currentIndex);
+        decrementRolePermissionsRefCount(server, currentIndex);
         incrementRefCount(server, targetIndex);
 
         /* Update node's permission index */
         UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
         if(!editNode) {
             /* Rollback refcount changes */
-            decrementRefCount(server, targetIndex);
+            decrementRolePermissionsRefCount(server, targetIndex);
             incrementRefCount(server, currentIndex);
             return UA_STATUSCODE_BADNODEIDUNKNOWN;
         }
@@ -1773,26 +1760,18 @@ addRolePermissionsCallback(UA_Server *server, const UA_NodeId *nodeId, void *con
 }
 
 UA_StatusCode
-UA_Server_addRolePermissions(UA_Server *server, const UA_NodeId nodeId,
-                             const UA_NodeId roleId, UA_PermissionType permissions,
-                             UA_Boolean overwriteExisting, UA_Boolean recursive) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
-
+addRolePermissions(UA_Server *server, const UA_NodeId nodeId,
+                   const UA_NodeId roleId, UA_PermissionType permissions,
+                   UA_Boolean overwriteExisting, UA_Boolean recursive) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     const UA_Role *role = findRoleById(server, &roleId);
-    if(!role) {
-        unlockServer(server);
+    if(!role)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    }
 
     UA_StatusCode res = addRolePermissionsInternal(server, &nodeId, &roleId,
                                                    permissions, overwriteExisting);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(res != UA_STATUSCODE_GOOD)
         return res;
-    }
 
     if(recursive) {
         struct AddRolePermissionsContext ctx;
@@ -1802,6 +1781,18 @@ UA_Server_addRolePermissions(UA_Server *server, const UA_NodeId nodeId,
         res = applyToHierarchicalChildren(server, &nodeId, addRolePermissionsCallback, &ctx);
     }
 
+    return res;
+}
+
+UA_StatusCode
+UA_Server_addRolePermissions(UA_Server *server, const UA_NodeId nodeId,
+                             const UA_NodeId roleId, UA_PermissionType permissions,
+                             UA_Boolean overwriteExisting, UA_Boolean recursive) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = addRolePermissions(server, nodeId, roleId, permissions,
+                                           overwriteExisting, recursive);
     unlockServer(server);
     return res;
 }
@@ -1897,14 +1888,14 @@ removeRolePermissionsInternal(UA_Server *server, const UA_NodeId *nodeId,
 
     /* Update refcounts and node's permissionIndex if changed */
     if(targetIndex != currentIndex) {
-        decrementRefCount(server, currentIndex);
+        decrementRolePermissionsRefCount(server, currentIndex);
         if(targetIndex != UA_PERMISSION_INDEX_INVALID)
             incrementRefCount(server, targetIndex);
 
         UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
         if(!editNode) {
             if(targetIndex != UA_PERMISSION_INDEX_INVALID)
-                decrementRefCount(server, targetIndex);
+                decrementRolePermissionsRefCount(server, targetIndex);
             incrementRefCount(server, currentIndex);
             return UA_STATUSCODE_BADNODEIDUNKNOWN;
         }
@@ -1982,14 +1973,14 @@ setNodePermissionIndexDirect(UA_Server *server, const UA_NodeId *nodeId,
     if(currentIndex == permissionIndex)
         return UA_STATUSCODE_GOOD;
 
-    decrementRefCount(server, currentIndex);
+    decrementRolePermissionsRefCount(server, currentIndex);
     if(permissionIndex != UA_PERMISSION_INDEX_INVALID)
         incrementRefCount(server, permissionIndex);
 
     UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
     if(!editNode) {
         if(permissionIndex != UA_PERMISSION_INDEX_INVALID)
-            decrementRefCount(server, permissionIndex);
+            decrementRolePermissionsRefCount(server, permissionIndex);
         incrementRefCount(server, currentIndex);
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     }
@@ -2179,11 +2170,40 @@ UA_Server_updateRolePermissionConfig(UA_Server *server, UA_PermissionIndex index
 /* Effective Permission Queries     */
 /************************************/
 
-/* Compute effective permissions for a set of roles on a node.
- * Falls back to namespace DefaultRolePermissions if none are set. */
+/* The permissions that the RolePermission entries grant the session's roles */
 static UA_PermissionType
-computeEffectivePermissions(UA_Server *server, const UA_Node *node,
-                            size_t rolesSize, const UA_NodeId *roles) {
+sessionRolePermissions(UA_Server *server, const UA_Session *session,
+                       const UA_RolePermission *entries, size_t entriesSize) {
+    /* If no permissions configured, check allPermissionsForAnonymous.
+     * When true (the default), un-configured nodes are fully permissive.
+     * When false, only explicitly configured nodes grant access. */
+    if(!entries || entriesSize == 0) {
+        if(server->config.allPermissionsForAnonymous)
+            return UA_PERMISSIONTYPE_ALL; /* All permissions granted */
+        return 0; /* Strict: deny unless explicitly configured */
+    }
+
+    /* Compute logical OR of permissions for all session roles */
+    UA_PermissionType effectivePerms = 0;
+
+    for(size_t i = 0; i < session->rolesSize; i++) {
+        for(size_t j = 0; j < entriesSize; j++) {
+            if(UA_NodeId_equal(&session->roles[i], &entries[j].roleId)) {
+                effectivePerms |= entries[j].permissions;
+                break;
+            }
+        }
+    }
+
+    return effectivePerms;
+}
+
+/* Compute effective permissions for a session on a node.
+ * Falls back to namespace DefaultRolePermissions if none are set. */
+UA_PermissionType
+computeEffectivePermissions(UA_Server *server, const UA_Node *node, const UA_Session *session) {
+    if(session == &server->nullSession)
+        return 0;
     UA_PermissionIndex permIdx = node->head.permissionIndex;
     const UA_RolePermission *entries = NULL;
     size_t entriesSize = 0;
@@ -2204,28 +2224,19 @@ computeEffectivePermissions(UA_Server *server, const UA_Node *node,
         }
     }
 
-    /* If no permissions configured, check allPermissionsForAnonymous.
-     * When true (the default), un-configured nodes are fully permissive.
-     * When false, only explicitly configured nodes grant access. */
-    if(!entries || entriesSize == 0) {
-        if(server->config.allPermissionsForAnonymous)
-            return UA_PERMISSIONTYPE_ALL; /* All permissions granted */
-        return 0; /* Strict: deny unless explicitly configured */
-    }
+    return sessionRolePermissions(server, session, entries, entriesSize);
+}
 
-    /* Compute logical OR of permissions for all session roles */
-    UA_PermissionType effectivePerms = 0;
-
-    for(size_t i = 0; i < rolesSize; i++) {
-        for(size_t j = 0; j < entriesSize; j++) {
-            if(UA_NodeId_equal(&roles[i], &entries[j].roleId)) {
-                effectivePerms |= entries[j].permissions;
-                break;
-            }
-        }
-    }
-
-    return effectivePerms;
+/* Access-control callbacks normally query the caller already on the stack. */
+static const UA_Session *
+getSessionForPermissions(UA_Server *server, const UA_NodeId *id) {
+    if(!id || UA_NodeId_isNull(id))
+        return &server->nullSession;
+    const UA_Session *session = currentSession(server);
+    if(session->state == UA_SESSIONSTATE_ACTIVATED && UA_NodeId_equal(&session->sessionId, id))
+        return session;
+    session = getSessionById(server, id);
+    return session ? session : &server->nullSession;
 }
 
 UA_StatusCode
@@ -2243,138 +2254,103 @@ UA_Server_getEffectivePermissions(UA_Server *server, const UA_NodeId *sessionId,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     }
 
-    /* Get session roles */
-    size_t rolesSize = 0;
-    UA_NodeId *roles = NULL;
-
-    if(sessionId) {
-        UA_Session *session = getSessionById(server, sessionId);
-        if(session && session->rolesSize > 0) {
-            rolesSize = session->rolesSize;
-            roles = session->roles;
-        }
-    }
-
-    *effectivePermissions = computeEffectivePermissions(server, node, rolesSize, roles);
-
+    const UA_Session *session = getSessionForPermissions(server, sessionId);
+    *effectivePermissions = computeEffectivePermissions(server, node, session);
     UA_NODESTORE_RELEASE(server, node);
 
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
-/* Internal helper. Caller holds the lock.
- * Missing node -> UA_PERMISSIONTYPE_ALL (permissive sentinel). */
 UA_StatusCode
-getEffectivePermissions(UA_Server *server,
-                        const UA_Session *session,
-                        const UA_NodeId *nodeId,
-                        UA_PermissionType *effectivePermissions) {
-    if(!server || !nodeId || !effectivePermissions)
+UA_Server_getEffectiveNamespacePermissions(UA_Server *server,
+                                           const UA_NodeId *sessionId,
+                                           UA_UInt16 namespaceIndex,
+                                           UA_PermissionType *effectivePermissions) {
+    if(!server || !effectivePermissions)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
-    const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
-    if(!node) {
-        *effectivePermissions = UA_PERMISSIONTYPE_ALL;
-        return UA_STATUSCODE_GOOD;
+    lockServer(server);
+    if(namespaceIndex >= server->namespacesSize) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINDEXRANGEINVALID;
     }
 
-    size_t rolesSize = 0;
-    const UA_NodeId *roles = NULL;
-    if(session && session->rolesSize > 0) {
-        rolesSize = session->rolesSize;
-        roles = session->roles;
+    const UA_Session *session = getSessionForPermissions(server, sessionId);
+    const UA_RolePermission *entries = NULL;
+    size_t entriesSize = 0;
+    if(server->namespaceMetadata && namespaceIndex < server->namespaceMetadataSize) {
+        entries = server->namespaceMetadata[namespaceIndex].entries;
+        entriesSize = server->namespaceMetadata[namespaceIndex].entriesSize;
     }
+    *effectivePermissions = (session == &server->nullSession) ? 0 :
+        sessionRolePermissions(server, session, entries, entriesSize);
 
-    *effectivePermissions = computeEffectivePermissions(server, node, rolesSize, roles);
-    UA_NODESTORE_RELEASE(server, node);
+    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
 
-UA_StatusCode
-UA_Server_getUserRolePermissions(UA_Server *server, const UA_NodeId *sessionId,
-                                 const UA_NodeId *nodeId,
-                                 size_t *entriesSize,
-                                 UA_RolePermissionType **entries) {
-    if(!server || !nodeId || !entriesSize || !entries)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+UA_PermissionType
+getEffectivePermissions(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_Session *session = currentSession(server);
+    if(session == &server->nullSession)
+        return 0;
+    const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
+    if(!node)
+        return UA_PERMISSIONTYPE_ALL;
+    UA_PermissionType permissions = computeEffectivePermissions(server, node, session);
+    UA_NODESTORE_RELEASE(server, node);
+    return permissions;
+}
 
+UA_StatusCode
+getUserRolePermissions(UA_Server *server, const UA_Session *session, const UA_Node *node,
+                       size_t *entriesSize,
+                       UA_RolePermissionType **entries) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     *entriesSize = 0;
     *entries = NULL;
 
-    lockServer(server);
-
-    const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
-    if(!node) {
-        unlockServer(server);
+    if(!node)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    }
-
-    /* If node has no permission configuration, return empty array */
-    if(node->head.permissionIndex == UA_PERMISSION_INDEX_INVALID ||
-       node->head.permissionIndex >= server->rolePermissionsSize) {
-        UA_NODESTORE_RELEASE(server, node);
-        unlockServer(server);
+    if(session->rolesSize == 0 || session->state == UA_SESSIONSTATE_CLOSED ||
+       node->head.permissionIndex == UA_PERMISSION_INDEX_INVALID ||
+       node->head.permissionIndex >= server->rolePermissionsSize)
         return UA_STATUSCODE_GOOD;
-    }
 
     const UA_RolePermissionEntry *rp = &server->rolePermissions[node->head.permissionIndex];
-    if(!rp->rolePermissions || rp->rolePermissionsSize == 0) {
-        UA_NODESTORE_RELEASE(server, node);
-        unlockServer(server);
+    if(!rp->rolePermissions || rp->rolePermissionsSize == 0)
         return UA_STATUSCODE_GOOD;
-    }
-
-    /* Get session roles */
-    size_t rolesSize = 0;
-    UA_NodeId *roles = NULL;
-
-    if(sessionId) {
-        UA_Session *session = getSessionById(server, sessionId);
-        if(session && session->rolesSize > 0) {
-            rolesSize = session->rolesSize;
-            roles = session->roles;
-        }
-    }
 
     /* Count how many roles the session has that also have permissions on this node */
     size_t matchCount = 0;
-    for(size_t i = 0; i < rolesSize; i++) {
+    for(size_t i = 0; i < session->rolesSize; i++) {
         for(size_t j = 0; j < rp->rolePermissionsSize; j++) {
-            if(UA_NodeId_equal(&roles[i], &rp->rolePermissions[j].roleId)) {
+            if(UA_NodeId_equal(&session->roles[i], &rp->rolePermissions[j].roleId)) {
                 matchCount++;
                 break;
             }
         }
     }
 
-    if(matchCount == 0) {
-        UA_NODESTORE_RELEASE(server, node);
-        unlockServer(server);
+    if(matchCount == 0)
         return UA_STATUSCODE_GOOD;
-    }
 
     /* Allocate result array */
     UA_RolePermissionType *result = (UA_RolePermissionType*)
         UA_Array_new(matchCount, &UA_TYPES[UA_TYPES_ROLEPERMISSIONTYPE]);
-    if(!result) {
-        UA_NODESTORE_RELEASE(server, node);
-        unlockServer(server);
+    if(!result)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
 
     /* Fill result array */
     size_t resultIdx = 0;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < rolesSize && resultIdx < matchCount; i++) {
+    for(size_t i = 0; i < session->rolesSize && resultIdx < matchCount; i++) {
         for(size_t j = 0; j < rp->rolePermissionsSize; j++) {
-            if(UA_NodeId_equal(&roles[i], &rp->rolePermissions[j].roleId)) {
-                res = UA_NodeId_copy(&roles[i], &result[resultIdx].roleId);
+            if(UA_NodeId_equal(&session->roles[i], &rp->rolePermissions[j].roleId)) {
+                res = UA_NodeId_copy(&session->roles[i], &result[resultIdx].roleId);
                 if(res != UA_STATUSCODE_GOOD) {
                     UA_Array_delete(result, resultIdx, &UA_TYPES[UA_TYPES_ROLEPERMISSIONTYPE]);
-                    UA_NODESTORE_RELEASE(server, node);
-                    unlockServer(server);
                     return res;
                 }
                 result[resultIdx].permissions = rp->rolePermissions[j].permissions;
@@ -2387,10 +2363,24 @@ UA_Server_getUserRolePermissions(UA_Server *server, const UA_NodeId *sessionId,
     *entriesSize = matchCount;
     *entries = result;
 
-    UA_NODESTORE_RELEASE(server, node);
-
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_getUserRolePermissions(UA_Server *server, const UA_NodeId *sessionId,
+                                 const UA_NodeId *nodeId,
+                                 size_t *entriesSize,
+                                 UA_RolePermissionType **entries) {
+    if(!server || !nodeId || !entriesSize || !entries)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    const UA_Session *session = getSessionForPermissions(server, sessionId);
+    const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
+    UA_StatusCode res = getUserRolePermissions(server, session, node, entriesSize, entries);
+    if(node)
+        UA_NODESTORE_RELEASE(server, node);
+    unlockServer(server);
+    return res;
 }
 
 /********************************************/
@@ -2486,20 +2476,6 @@ UA_Server_getNamespaceDefaultRolePermissions(UA_Server *server,
 
     unlockServer(server);
     return res;
-}
-
-/************************************/
-/* RefCount helper                  */
-/************************************/
-
-void
-UA_Server_decrementRolePermissionsRefCount(UA_Server *server,
-                                           UA_PermissionIndex index) {
-    if(!server)
-        return;
-    lockServer(server);
-    decrementRefCount(server, index);
-    unlockServer(server);
 }
 
 #endif /* UA_ENABLE_RBAC */

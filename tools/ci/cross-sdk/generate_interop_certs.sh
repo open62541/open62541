@@ -155,7 +155,7 @@ generate_ecc_cert() {
         -subj "/C=DE/O=open62541/CN=${cn}" \
         -addext "subjectAltName=URI:${uri},DNS:localhost,IP:127.0.0.1" \
         -addext "basicConstraints=critical,CA:TRUE" \
-        -addext "keyUsage=critical,digitalSignature,nonRepudiation,keyAgreement,keyCertSign" \
+        -addext "keyUsage=critical,digitalSignature,keyCertSign" \
         -addext "extendedKeyUsage=serverAuth,clientAuth" \
         2>/dev/null
 

@@ -209,6 +209,16 @@ Most options can be changed manually in :file:`ua_config.h` (:file:`open62541.h`
 for the single-file release) after the code generation. But usually there is no
 need to adjust them.
 
+Custom platform header
+^^^^^^^^^^^^^^^^^^^^^^
+
+To supply platform definitions before open62541 includes its system and
+architecture headers, define the compiler macro ``UA_ARCH_HEADER`` to a quoted
+header name. For example, with GCC or Clang, add
+``-DUA_ARCH_HEADER='"my_platform.h"'`` to the compiler flags for both the
+library and applications that include its headers. Put the header on the
+compiler's include path. The same flag works with the amalgamated build.
+
 .. _build_options:
 
 Main Build Options

@@ -487,6 +487,7 @@ UA_CommonVariableNode_copy(const UA_VariableNode *src, UA_VariableNode *dst) {
 static UA_StatusCode
 UA_VariableNode_copy(const UA_VariableNode *src, UA_VariableNode *dst) {
     dst->accessLevel = src->accessLevel;
+    dst->accessLevelExFlags = src->accessLevelExFlags;
     dst->minimumSamplingInterval = src->minimumSamplingInterval;
     dst->historizing = src->historizing;
     dst->isDynamic = src->isDynamic;
@@ -590,7 +591,9 @@ UA_Node_copy(const UA_Node *src, UA_Node *dst) {
 
     dsthead->writeMask = srchead->writeMask;
     dsthead->context = srchead->context;
+    dsthead->ownerIndex = srchead->ownerIndex;
     dsthead->constructed = srchead->constructed;
+    dsthead->lockMask = srchead->lockMask;
 #ifdef UA_ENABLE_RBAC
     dsthead->permissionIndex = srchead->permissionIndex;
 #endif

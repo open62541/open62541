@@ -23,7 +23,7 @@ jobs:
 
     - name: Install Dependencies
       run: |
-        sudo apt-get update
+        bash tools/ci/linux/update_package_index.sh
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
           build-essential cmake curl pkg-config libssl-dev \
           python3-sphinx graphviz check libxml2-dev libpcap-dev

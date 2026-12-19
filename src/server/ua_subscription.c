@@ -153,9 +153,7 @@ void
 UA_Notification_enqueueAndTrigger(UA_Server *server, UA_Notification *n) {
     UA_MonitoredItem *mon = n->mon;
     UA_Subscription *sub = mon->subscription;
-    UA_assert(sub); /* A MonitoredItem is always attached to a subscription. Can
-                     * be a local MonitoredItem that gets published immediately
-                     * with a callback. */
+    UA_assert(sub); /* Local MonitoredItems belong to the admin subscription. */
 
     /* If reporting or (sampled+triggered), enqueue into the Subscription first
      * and then into the MonitoredItem. UA_MonitoredItem_ensureQueueSpace
@@ -694,6 +692,12 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
     UA_Server *server = (UA_Server*)application;
     UA_Subscription *sub = (UA_Subscription*)context;
     lockServer(server);
+    if(pushSession(server, sub->session) != UA_STATUSCODE_GOOD) {
+        UA_EventLoop *el = server->config.eventLoop;
+        el->addDelayedCallback(el, &sub->delayedMoreNotifications);
+        unlockServer(server);
+        return;
+    }
     sub->delayedCallbackRegistered = false;
 
     while(!TAILQ_EMPTY(&sub->notificationQueue)) {
@@ -721,19 +725,21 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
             }
 
             /* Call the callback */
-            localMon->callback.
-                eventCallback(server, mon->monitoredItemId, localMon->context,
-                              localMon->eventFields);
+            UA_SESSION_CALLBACK(server,
+                localMon->callback.
+                    eventCallback(server, mon->monitoredItemId, localMon->context,
+                                  localMon->eventFields));
             break;
 #endif
         default:
             getNodeContext(server, mon->itemToMonitor.nodeId, &nodeContext);
-            localMon->callback.
-                dataChangeCallback(server, mon->monitoredItemId,
-                                   localMon->context,
-                                   &mon->itemToMonitor.nodeId, nodeContext,
-                                   mon->itemToMonitor.attributeId,
-                                   &n->data.dataChange.value);
+            UA_SESSION_CALLBACK(server,
+                localMon->callback.
+                    dataChangeCallback(server, mon->monitoredItemId,
+                                       localMon->context,
+                                       &mon->itemToMonitor.nodeId, nodeContext,
+                                       mon->itemToMonitor.attributeId,
+                                       &n->data.dataChange.value));
             break;
         }
 
@@ -746,6 +752,7 @@ UA_Subscription_localPublish(void *application /* UA_Server */,
             break;
     }
 
+    popSession(server);
     unlockServer(server);
 }
 
@@ -762,8 +769,8 @@ delayedPublishNotifications(void *application /* UA_Server */,
 
 /* Try to publish now. Enqueue a "next publish" as a delayed callback if not
  * done. */
-void
-UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
+static void
+publishSubscription(UA_Server *server, UA_Subscription *sub) {
     UA_EventLoop *el = server->config.eventLoop;
 
     /* Get a response */
@@ -1008,6 +1015,16 @@ UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
     }
 }
 
+/* A timer or a transfer can publish outside the subscription's session.
+ * A detached subscription has no session. */
+void
+UA_Subscription_publish(UA_Server *server, UA_Subscription *sub) {
+    if(pushSession(server, sub->session) != UA_STATUSCODE_GOOD)
+        return; /* The publishing timer will retry. */
+    publishSubscription(server, sub);
+    popSession(server);
+}
+
 static void *
 resendDataMonitoredItemVisitor(void *context, UA_MonitoredItem *mon) {
     UA_Server *server = (UA_Server*)context;
@@ -1195,11 +1212,6 @@ createEventOverflowNotification(UA_Server *server, UA_Subscription *sub,
     n->mon = mon;
     n->data.event.clientHandle = mon->parameters.clientHandle;
 
-    /* The session is needed to evaluate the select-clause. But used only for
-     * limited reads on the source node. So we can use the admin-session here if
-     * the subscription is detached. */
-    UA_Session *session = (sub->session) ? sub->session : &server->adminSession;
-
     /* Set up the context for the filter evaluation */
     static UA_String sourceName = UA_STRING_STATIC("Internal/EventQueueOverflow");
     UA_KeyValuePair fields[1];
@@ -1210,7 +1222,6 @@ createEventOverflowNotification(UA_Server *server, UA_Subscription *sub,
     UA_FilterEvalContext ctx;
     UA_FilterEvalContext_init(&ctx);
     ctx.server = server;
-    ctx.session = session;
     ctx.filter = *ef;
     ctx.ed.sourceNode = UA_NS0ID(SERVER);
     ctx.ed.eventType = UA_NS0ID(EVENTQUEUEOVERFLOWEVENTTYPE);
@@ -1219,9 +1230,14 @@ createEventOverflowNotification(UA_Server *server, UA_Subscription *sub,
     ctx.ed.eventFields = &fieldMap;
 
     /* Evaluate the select clause to populate the notification */
-    UA_StatusCode res = evaluateSelectClause(&ctx, &n->data.event);
+    UA_StatusCode res = pushSession(server, sub->session);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = evaluateSelectClause(&ctx, &n->data.event);
+        popSession(server);
+    }
     UA_FilterEvalContext_reset(&ctx);
     if(res != UA_STATUSCODE_GOOD) {
+        UA_EventFieldList_clear(&n->data.event);
         UA_free(n);
         return res;
     }
@@ -1332,8 +1348,7 @@ UA_MonitoredItem_init(UA_MonitoredItem *mon) {
 }
 
 static UA_StatusCode
-addMonitoredItemBackpointer(UA_Server *server, UA_Session *session,
-                            UA_Node *node, void *data) {
+addMonitoredItemBackpointer(UA_Node *node, void *data) {
     UA_MonitoredItem *mon = (UA_MonitoredItem*)data;
     UA_assert(mon != (UA_MonitoredItem*)~0);
 
@@ -1350,8 +1365,7 @@ addMonitoredItemBackpointer(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-removeMonitoredItemBackPointer(UA_Server *server, UA_Session *session,
-                               UA_Node *node, void *data) {
+removeMonitoredItemBackPointer(UA_Node *node, void *data) {
     UA_MonitoredItem *remove = (UA_MonitoredItem*)data;
     UA_MonitoredItem **pos = &node->head.monitoredItems;
     while(*pos && *pos != remove)
@@ -1372,7 +1386,6 @@ UA_MonitoredItem_register(UA_Server *server, UA_MonitoredItem *mon) {
     /* Register in Subscription and Server */
     UA_Subscription *sub = mon->subscription;
     mon->monitoredItemId = ++sub->lastMonitoredItemId;
-    mon->subscription = sub;
     ZIP_INSERT(UA_MonitoredItemIdTree, &sub->monitoredItemsById, mon);
     sub->monitoredItemsSize++;
     server->monitoredItemsSize++;
@@ -1743,8 +1756,7 @@ UA_MonitoredItem_registerSampling(UA_Server *server, UA_MonitoredItem *mon) {
 
     /* Index every MonitoredItem at its node. Besides event dispatch and
      * zero-interval sampling, this permits targeted status notifications. */
-    UA_StatusCode res = editNode(server, sub->session,
-                                 &mon->itemToMonitor.nodeId, 0,
+    UA_StatusCode res = editNode(server, &mon->itemToMonitor.nodeId, 0,
                                  UA_REFERENCETYPESET_NONE,
                                  UA_BROWSEDIRECTION_INVALID,
                                  addMonitoredItemBackpointer, mon);
@@ -1804,7 +1816,7 @@ UA_MonitoredItem_unregisterSampling(UA_Server *server, UA_MonitoredItem *mon) {
 
     /* Removing is always done with the AdminSession. So it also works when
      * the Subscription has been detached from its Session. */
-    editNode(server, &server->adminSession, &mon->itemToMonitor.nodeId, 0,
+    editNode(server, &mon->itemToMonitor.nodeId, 0,
              UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
              removeMonitoredItemBackPointer, mon);
 

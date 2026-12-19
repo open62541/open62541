@@ -28,7 +28,7 @@ static struct {
 } probe;
 
 THREAD_CALLBACK(shutdownCallback) {
-    size_t index = 0;
+    UA_UInt16 index = 0;
     UA_String uri = UA_STRING("http://opcfoundation.org/UA/");
     /* This public API acquires the server mutex. */
     UA_StatusCode result = UA_Server_getNamespaceByName(probe.server, uri, &index);

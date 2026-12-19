@@ -435,7 +435,7 @@ selectHttpChannel(UA_HttpListener *listener, UA_SecurityPolicy *policy,
 /* Physical HTTPS connections have an unpredictable lifetime. The opaque
  * AuthenticationToken binds later requests to the logical client channel. */
 static UA_StatusCode
-setHttpAuthenticationToken(UA_Session *session,
+setHttpAuthenticationToken(UA_Server *server, UA_Session *session,
                             UA_CreateSessionResponse *response,
                             const UA_ByteString *requestRandom) {
     if(!requestRandom || requestRandom->length < 32)
@@ -444,23 +444,12 @@ setHttpAuthenticationToken(UA_Session *session,
     UA_NodeId token = UA_NODEID_NULL;
     token.namespaceIndex = 1;
     token.identifierType = UA_NODEIDTYPE_BYTESTRING;
-    UA_ByteString random = {32, requestRandom->data};
-    UA_StatusCode res =
-        UA_ByteString_copy(&random, &token.identifier.byteString);
+    token.identifier.byteString = (UA_ByteString){32, requestRandom->data};
+    UA_NodeId_clear(&response->authenticationToken);
+    UA_StatusCode res = UA_NodeId_copy(&token, &response->authenticationToken);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-
-    UA_NodeId responseAuthenticationToken = UA_NODEID_NULL;
-    res = UA_NodeId_copy(&token, &responseAuthenticationToken);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_NodeId_clear(&token);
-        return res;
-    }
-    UA_NodeId_clear(&session->authenticationToken);
-    session->authenticationToken = token;
-    UA_NodeId_clear(&response->authenticationToken);
-    response->authenticationToken = responseAuthenticationToken;
-    return UA_STATUSCODE_GOOD;
+    return replaceSessionAuthenticationToken(server, session, &token);
 }
 
 /* Service-message decoding */
@@ -502,7 +491,7 @@ processDecodedHttpRequest(UA_HttpListener *listener,
                     UA_STATUSCODE_BADINTERNALERROR;
             } else {
                 UA_StatusCode tokenResult =
-                    setHttpAuthenticationToken(session, csr, requestRandom);
+                    setHttpAuthenticationToken(server, session, csr, requestRandom);
                 if(tokenResult != UA_STATUSCODE_GOOD)
                     UA_Session_remove(server, session,
                                       UA_SHUTDOWNREASON_REJECT);

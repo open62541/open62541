@@ -195,6 +195,8 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connection);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
+    if(c->deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
     /* Validate messageSettings type */
     UA_StatusCode res = validateWriterGroupConfig(psm, &c->head, config);
@@ -227,10 +229,10 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
 
     /* Add representation / create unique identifier */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    res = addWriterGroupRepresentation(psm->drv.server, wg);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, res,
+        addWriterGroupRepresentation(psm->drv.server, wg));
     if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
         return res;
     }
 #else
@@ -248,8 +250,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg,
                             "Could not validate the connection parameters");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
         return res;
     }
 
@@ -259,28 +260,15 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
         res = writerGroupAttachSKSKeystorage(psm, wg);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
+            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
             return res;
         }
     }
 #endif
 
-    /* Notify the application that a new WriterGroup was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, wg->head.identifier,
-                                       UA_PUBSUBCOMPONENT_WRITERGROUP, false);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the group). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, wg, UA_PUBSUBCOMPONENT_WRITERGROUP);
-            return res;
-        }
-    }
+    res = UA_PubSubComponent_finishCreate(psm, &wg->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     UA_LOG_INFO_PUBSUB(psm->logging, wg, "WriterGroup created (State: %s)",
                        UA_PubSubState_name(wg->head.state));
@@ -301,6 +289,22 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     return UA_STATUSCODE_GOOD;
 }
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+checkWriterGroupRemoval(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+    UA_StatusCode res = checkPubSubNodeRemoval(psm, wg->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry) {
+        res = checkPubSubNodeRemoval(psm, dsw->head.identifier);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+#endif
+
 UA_StatusCode
 UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
@@ -308,13 +312,21 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     UA_PubSubConnection *connection = wg->linkedConnection;
     UA_assert(connection);
 
+    UA_StatusCode res;
+    if(wg->deleteFlag == UA_WG_DELETE_WAIT_CHANNEL)
+        goto finalize;
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(!connection->deleteFlag) {
+        res = checkWriterGroupRemoval(psm, wg);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+#endif
+
     /* Ask only once for the group. Remaining writers still need to be removed
      * when a channel-close callback or an explicit retry resumes deletion. */
-    UA_Server *server = psm->drv.server;
-    if(!wg->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, wg->head.identifier,
-                                       UA_PUBSUBCOMPONENT_WRITERGROUP, true);
+    if(!wg->deleteFlag) {
+        res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &wg->head, true);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -322,19 +334,33 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     /* Disable (and disconnect) and set the deleteFlag. This prevents a
      * reconnect and triggers the deletion when the last open socket is
      * closed. */
-    wg->deleteFlag = true;
-    UA_StatusCode res = UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
-    if(res != UA_STATUSCODE_GOOD)
+    wg->deleteFlag = UA_WG_DELETE_WRITERS;
+    res = UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
+    if(res != UA_STATUSCODE_GOOD) {
+        wg->deleteFlag = UA_WG_DELETE_NONE;
         return res;
+    }
 
     /* A veto must leave the group linked so the writer remains reachable and
      * can release its PublishedDataSet's configuration freeze on a later retry. */
     UA_DataSetWriter *dsw, *dsw_tmp;
     LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, dsw_tmp) {
         res = UA_DataSetWriter_remove(psm, dsw);
-        if(res != UA_STATUSCODE_GOOD)
+        if(res != UA_STATUSCODE_GOOD) {
+            /* Only an admin request may retry a veto from a channel callback. */
+            if(currentSession(psm->drv.server) != &psm->drv.server->adminSession)
+                wg->deleteFlag = UA_WG_DELETE_NONE;
             return res;
+        }
     }
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    res = deletePubSubNode(psm, wg->head.identifier);
+    if(res != UA_STATUSCODE_GOOD) {
+        wg->deleteFlag = UA_WG_DELETE_NONE;
+        return res;
+    }
+#endif
+    wg->deleteFlag = UA_WG_DELETE_WAIT_CHANNEL;
 
     if(wg->config.securityPolicy && wg->securityPolicyContext) {
         UA_PubSubSecurityPolicy *sp = wg->config.securityPolicy;
@@ -349,16 +375,12 @@ UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     }
 #endif
 
+ finalize:
     if(wg->sendChannel == 0) {
         /* Unlink from the connection */
         LIST_REMOVE(wg, listEntry);
         connection->writerGroupsSize--;
         wg->linkedConnection = NULL;
-
-        /* Actually remove the WriterGroup */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-        deleteNode(psm->drv.server, wg->head.identifier, true);
-#endif
 
         UA_LOG_INFO_PUBSUB(psm->logging, wg, "WriterGroup deleted");
 
@@ -494,10 +516,7 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, wg->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &wg->head, &targetState);
 
     /* Are we doing a top-level state update or recursively? */
     UA_Boolean isTransient = wg->head.transientState;
@@ -509,8 +528,9 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
 
     /* Custom state machine */
     if(wg->config.customStateMachine) {
-        ret = wg->config.customStateMachine(server, wg->head.identifier, wg->config.context,
-                                            &wg->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            ret = wg->config.customStateMachine(server, wg->head.identifier, wg->config.context,
+                                                &wg->head.state, targetState));
         goto finalize_state_machine;
     }
 
@@ -598,9 +618,7 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
                        UA_PubSubState_name(wg->head.state));
 
     /* Inform the application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, wg->head.identifier, wg->head.state, ret);
+    UA_PubSubComponent_notifyStateChange(server, &wg->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */

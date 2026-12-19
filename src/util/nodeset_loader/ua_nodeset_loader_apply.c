@@ -376,7 +376,7 @@ finishNode(NodeSet *nodeset, NL_Node *node) {
     if(res == UA_STATUSCODE_GOOD) {
         node->addState = NL_NODE_FINISHED;
     } else {
-        node->addState = NL_NODE_REJECTED;
+        discardBegunNode(nodeset, node);
         UA_LOG_WARNING(nodeset->logger, UA_LOGCATEGORY_SERVER,
                        "NodeSetLoader: Could not finish node %N (%s)", node->id,
                        UA_StatusCode_name(res));

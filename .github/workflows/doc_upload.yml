@@ -19,7 +19,7 @@ jobs:
           architecture: 'x64' # optional x64 or x86. Defaults to x64 if not specified
       - name: Install Dependencies
         run: |
-          sudo apt-get update
+          bash tools/ci/linux/update_package_index.sh
           sudo apt-get install -y -qq texlive-fonts-recommended texlive-latex-extra texlive-plain-generic texlive-latex-recommended latexmk texlive-fonts-extra texlive-luatex graphviz
           pip install -r doc/requirements.txt
       - name: Build Documentation

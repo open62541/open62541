@@ -4281,6 +4281,26 @@ START_TEST(UA_DateTime_json_decode_max) {
 }
 END_TEST
 
+/* JSON requires an unsigned four-digit year. */
+START_TEST(UA_DateTime_json_decode_double_sign) {
+    const char *invalid[] = {
+        "\"--999-01-02T01:02:03.005Z\"",
+        "\"+-999-01-02T01:02:03.005Z\"",
+        "\"-+999-01-02T01:02:03.005Z\"",
+        "\"++999-01-02T01:02:03.005Z\"",
+        "\"--0999-01-02T01:02:03.005Z\""
+    };
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        UA_DateTime out = 0;
+        UA_ByteString buf = UA_STRING((char*)(uintptr_t)invalid[i]);
+        UA_StatusCode retval =
+            UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+        ck_assert_msg(retval == UA_STATUSCODE_BADDECODINGERROR,
+                      "%s was not rejected", invalid[i]);
+    }
+}
+END_TEST
+
 START_TEST(UA_DateTime_micro_json_decode) {
     // given
     UA_DateTime out;
@@ -5767,6 +5787,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_DateTime_json_decode_negative);
     tcase_add_test(tc_json_decode, UA_DateTime_json_decode_min);
     tcase_add_test(tc_json_decode, UA_DateTime_json_decode_max);
+    tcase_add_test(tc_json_decode, UA_DateTime_json_decode_double_sign);
     tcase_add_test(tc_json_decode, UA_DateTime_micro_json_decode);
 
     //Guid

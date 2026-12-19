@@ -36,16 +36,24 @@ static void setup(void) {
 #endif
 }
 
-static void teardown(void) {
 #ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
-    /* Tests with Sessions start the server */
-    if(UA_Server_getLifecycleState(server_ac) != UA_LIFECYCLESTATE_STOPPED)
-        ck_assert_uint_eq(UA_Server_run_shutdown(server_ac), UA_STATUSCODE_GOOD);
+static void freeTestDriver(void) {
     acDriver_ac->drv.stop(&acDriver_ac->drv);
     ck_assert_uint_eq(UA_Server_removeDriver(server_ac, &acDriver_ac->drv),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(acDriver_ac->drv.free(&acDriver_ac->drv),
                       UA_STATUSCODE_GOOD);
+    acDriver_ac = NULL;
+}
+#endif
+
+static void teardown(void) {
+#ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
+    /* Tests with Sessions start the server */
+    if(UA_Server_getLifecycleState(server_ac) != UA_LIFECYCLESTATE_STOPPED)
+        ck_assert_uint_eq(UA_Server_run_shutdown(server_ac), UA_STATUSCODE_GOOD);
+    if(acDriver_ac)
+        freeTestDriver();
 #endif
     UA_Server_delete(server_ac);
 }
@@ -201,6 +209,14 @@ START_TEST(splitCreation) {
         &var);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
+    UA_QualifiedName idName = UA_QUALIFIEDNAME(0, "Id");
+    UA_BrowsePathResult id = UA_Server_browseSimplifiedBrowsePath(server_ac, var, 1, &idName);
+    ck_assert_uint_eq(id.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(id.targetsSize, 1);
+    UA_NodeId field = id.targets[0].targetId.nodeId;
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ac, field, UA_NODELOCK_CONTEXT),
+                      UA_STATUSCODE_GOOD);
+
     retval = acDriver_ac->addConditionFinish(acDriver_ac,
         actualId,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER),
@@ -225,6 +241,19 @@ START_TEST(splitCreation) {
         actualId,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER));
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_NodeLockMask locks = 0;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ac, field, &locks), UA_STATUSCODE_GOOD);
+    /* EnabledState belongs to the application. Its captured Id property
+     * remains with the driver until the driver is freed. */
+    ck_assert_uint_eq(locks, UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS);
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ac, field, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, &acDriver_ac->drv);
+    freeTestDriver();
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ac, field, &owner), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ac, var, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, NULL);
+    UA_BrowsePathResult_clear(&id);
 }
 END_TEST
 
@@ -1303,6 +1332,37 @@ START_TEST(limitAlarm_limitGetter_regression) {
     }
 } END_TEST
 
+/* A limit Property that does not hold a Double must not be read as one */
+START_TEST(limitAlarm_wrongTypeLimitValue) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createConfiguredExclusiveLimitAlarm(
+        server_ac, "LimitWrongType", source);
+
+    /* Replace the value source of the limit with a Boolean (smaller than a
+     * Double). The internal value source is not type-checked. */
+    UA_QualifiedName qn = UA_QUALIFIEDNAME(0, "HighHighLimit");
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server_ac, cond, 1, &qn);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    UA_Boolean wrong = true;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_Variant_setScalar(&dv.value, &wrong, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    dv.hasValue = true;
+    UA_StatusCode retval =
+        UA_Server_setVariableNode_internalValueSource(
+            server_ac, bpr.targets[0].targetId.nodeId, &dv, NULL);
+    UA_BrowsePathResult_clear(&bpr);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* The mismatch is reported as an error */
+    retval = acDriver_ac->setLimitState(acDriver_ac, cond, 110.0);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
 /* Test reading Comment field on condition */
 START_TEST(conditionField_comment) {
     UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
@@ -2078,6 +2138,62 @@ START_TEST(conditionRefresh_callbackValidation) {
 }
 END_TEST
 
+START_TEST(conditionDriver_freeDeletesNodesAndReferences) {
+    UA_NodeId source;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server_ac, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Source"), UA_NS0ID(BASEOBJECTTYPE),
+        UA_ObjectAttributes_default, NULL, &source), UA_STATUSCODE_GOOD);
+    UA_NodeId type = UA_NS0ID(OFFNORMALALARMTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, type, "Owned", source);
+    UA_NodeId pending;
+    ck_assert_uint_eq(acDriver_ac->addConditionBegin(acDriver_ac, UA_NODEID_NULL, type,
+        UA_QUALIFIEDNAME(1, "Pending"), &pending), UA_STATUSCODE_GOOD);
+    UA_NodeId reused;
+    ck_assert_uint_eq(acDriver_ac->addConditionBegin(acDriver_ac, UA_NODEID_NULL, type,
+        UA_QUALIFIEDNAME(1, "Reused"), &reused), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server_ac, reused, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server_ac, reused, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Replacement"), UA_NS0ID(FOLDERTYPE),
+        UA_ObjectAttributes_default, NULL, NULL), UA_STATUSCODE_GOOD);
+    UA_QualifiedName name = UA_QUALIFIEDNAME(0, "EnabledState");
+    UA_BrowsePathResult br = UA_Server_browseSimplifiedBrowsePath(server_ac, cond, 1, &name);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(br.targetsSize, 1);
+    ck_assert_uint_eq(UA_Server_addReference(server_ac, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+        br.targets[0].targetId, true), UA_STATUSCODE_GOOD);
+    UA_Driver *drv = &acDriver_ac->drv;
+    drv->stop(drv);
+    ck_assert_uint_eq(UA_Server_removeDriver(server_ac, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ac, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ac, cond, UA_NODELOCK_DELETE), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ac), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(drv->free(drv), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ac, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ac, cond, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ac), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(drv->free(drv), UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, cond, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, pending, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, br.targets[0].targetId.nodeId, &cls),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, source, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteReference(server_ac, source, UA_NS0ID(HASCONDITION), true,
+        UA_EXPANDEDNODEID_NODEID(type), true), UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED);
+    ck_assert_uint_eq(UA_Server_deleteReference(server_ac, UA_NS0ID(SERVER), UA_NS0ID(HASEVENTSOURCE),
+        true, UA_EXPANDEDNODEID_NODEID(source), true), UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED);
+    UA_BrowsePathResult_clear(&br);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ac, reused, &cls), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&reused);
+    UA_NodeId_clear(&pending);
+    UA_NodeId_clear(&cond);
+    UA_NodeId_clear(&source);
+    /* Reinstall the fixture driver for teardown. */
+    acDriver_ac = UA_AlarmsConditionsDriver(UA_KEYVALUEMAP_NULL);
+    ck_assert_ptr_nonnull(acDriver_ac);
+    ck_assert_uint_eq(UA_Server_addDriver(server_ac, &acDriver_ac->drv), UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(conditionDriver_rejectInvalidLifecycle) {
     UA_AlarmConditionsDriver *unattached = UA_AlarmsConditionsDriver(UA_KEYVALUEMAP_NULL);
     ck_assert_ptr_ne(unattached, NULL);
@@ -2422,6 +2538,10 @@ createTestSession(const char *userId) {
     UA_Session *session = NULL;
     lockServer(server_ac);
     UA_StatusCode retval = UA_Session_create(server_ac, NULL, &request, &session);
+    if(retval == UA_STATUSCODE_GOOD) {
+        session->state = UA_SESSIONSTATE_ACTIVATED;
+        server_ac->activeSessionCount++;
+    }
     if(retval == UA_STATUSCODE_GOOD && userId) {
         UA_String_clear(&session->clientUserIdOfSession);
         session->clientUserIdOfSession = UA_STRING_ALLOC(userId);
@@ -2442,7 +2562,9 @@ createTestSubscription(UA_Session *session, UA_Boolean eventItem) {
     UA_CreateSubscriptionResponse subResponse;
     UA_CreateSubscriptionResponse_init(&subResponse);
     lockServer(server_ac);
-    Service_CreateSubscription(server_ac, session, &subRequest, &subResponse);
+    ck_assert_uint_eq(pushSession(server_ac, session), UA_STATUSCODE_GOOD);
+    Service_CreateSubscription(server_ac, &subRequest, &subResponse);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(subResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 subscriptionId = subResponse.subscriptionId;
@@ -2483,7 +2605,9 @@ createTestSubscription(UA_Session *session, UA_Boolean eventItem) {
     UA_CreateMonitoredItemsResponse response;
     UA_CreateMonitoredItemsResponse_init(&response);
     lockServer(server_ac);
-    Service_CreateMonitoredItems(server_ac, session, &request, &response);
+    ck_assert_uint_eq(pushSession(server_ac, session), UA_STATUSCODE_GOOD);
+    Service_CreateMonitoredItems(server_ac, &request, &response);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -2533,8 +2657,10 @@ callMethod(UA_Session *session, const UA_NodeId objectId, UA_UInt32 methodId,
     UA_CallMethodResult result;
     UA_CallMethodResult_init(&result);
     lockServer(server_ac);
-    Operation_CallMethod(server_ac, session ? session : &server_ac->adminSession,
-                         &request, &result);
+    ck_assert_uint_eq(pushSession(server_ac, session ? session : &server_ac->adminSession),
+                      UA_STATUSCODE_GOOD);
+    Operation_CallMethod(server_ac, &request, &result);
+    popSession(server_ac);
     unlockServer(server_ac);
     UA_StatusCode retval = result.statusCode;
     UA_CallMethodResult_clear(&result);
@@ -2616,7 +2742,9 @@ START_TEST(conditionRefresh_transferredSubscription) {
     UA_TransferSubscriptionsResponse response;
     UA_TransferSubscriptionsResponse_init(&response);
     lockServer(server_ac);
-    Service_TransferSubscriptions(server_ac, newSession, &request, &response);
+    ck_assert_uint_eq(pushSession(server_ac, newSession), UA_STATUSCODE_GOOD);
+    Service_TransferSubscriptions(server_ac, &request, &response);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -2648,7 +2776,9 @@ START_TEST(conditionRefresh_transferredSubscription) {
     UA_DeleteSubscriptionsResponse delResponse;
     UA_DeleteSubscriptionsResponse_init(&delResponse);
     lockServer(server_ac);
-    Service_DeleteSubscriptions(server_ac, newSession, &delRequest, &delResponse);
+    ck_assert_uint_eq(pushSession(server_ac, newSession), UA_STATUSCODE_GOOD);
+    Service_DeleteSubscriptions(server_ac, &delRequest, &delResponse);
+    popSession(server_ac);
     unlockServer(server_ac);
     ck_assert_uint_eq(delResponse.resultsSize, 1);
     ck_assert_uint_eq(delResponse.results[0], UA_STATUSCODE_GOOD);
@@ -2987,6 +3117,7 @@ int main(void) {
     tcase_add_test(tc_limit, limitAlarm_exactBoundaries);
     tcase_add_test(tc_limit, setLimitState_nonLimitCondition);
     tcase_add_test(tc_limit, limitAlarm_limitGetter_regression);
+    tcase_add_test(tc_limit, limitAlarm_wrongTypeLimitValue);
     tcase_add_test(tc_limit, exclusiveLimitAlarm_test);
 #endif
     tcase_add_checked_fixture(tc_limit, setup, teardown);
@@ -3030,6 +3161,7 @@ int main(void) {
     TCase *tc_driver = tcase_create("Condition driver lifecycle");
 #ifdef UA_TEST_ENABLE_ALARMS_CONDITIONS
     tcase_add_test(tc_driver, conditionDriver_rejectInvalidLifecycle);
+    tcase_add_test(tc_driver, conditionDriver_freeDeletesNodesAndReferences);
     tcase_add_test(tc_driver, conditionDriver_stoppedOperationsPreserveState);
     tcase_add_test(tc_driver, conditionOptionalField_objectTypeAndChildren);
     tcase_add_test(tc_driver, conditionOptionalField_rejectMethod);

@@ -9,6 +9,8 @@
 
 #include <open62541/plugin/accesscontrol_default.h>
 
+#include "../src/server/ua_session_attributes.h"
+
 #ifdef UA_ENABLE_RBAC
 /* Internal RBAC API; not declared in public plugin headers. */
 UA_StatusCode
@@ -16,6 +18,11 @@ UA_Server_getEffectivePermissions(UA_Server *server,
                                   const UA_NodeId *sessionId,
                                   const UA_NodeId *nodeId,
                                   UA_PermissionType *effectivePermissions);
+UA_StatusCode
+UA_Server_getEffectiveNamespacePermissions(UA_Server *server,
+                                           const UA_NodeId *sessionId,
+                                           UA_UInt16 namespaceIndex,
+                                           UA_PermissionType *effectivePermissions);
 #endif
 
 /* Example access control management. Anonymous and username / password login.
@@ -138,7 +145,7 @@ activateSession_default(UA_Server *server, UA_AccessControl *ac,
         UA_Variant_setScalar(&spUri, (void*)(uintptr_t)&endpointDescription->securityPolicyUri,
                              &UA_TYPES[UA_TYPES_STRING]);
         UA_Server_setSessionAttribute(server, sessionId,
-                                      UA_QUALIFIEDNAME(0, "channelSecurityPolicyUri"),
+                                      sessionAttributes[SESSIONATTR_CHANNELSECURITYPOLICYURI].key,
                                       &spUri);
     }
 
@@ -274,16 +281,17 @@ getUserExecutableOnObject_default(UA_Server *server, UA_AccessControl *ac,
 #endif
 }
 
-/* AddNode permission is checked on the parent node. */
+/* AddNode is a permission of the namespace of the new Node (Part 3, 8.55).
+ * The server checks AddReference on the parent separately. */
 static UA_Boolean
 allowAddNode_default(UA_Server *server, UA_AccessControl *ac,
                      const UA_NodeId *sessionId, void *sessionContext,
                      const UA_AddNodesItem *item) {
 #ifdef UA_ENABLE_RBAC
     UA_PermissionType effectivePerms = 0;
-    UA_StatusCode res = UA_Server_getEffectivePermissions(server, sessionId,
-                                                          &item->parentNodeId.nodeId,
-                                                          &effectivePerms);
+    UA_StatusCode res = UA_Server_getEffectiveNamespacePermissions(
+        server, sessionId, item->requestedNewNodeId.nodeId.namespaceIndex,
+        &effectivePerms);
     if(res != UA_STATUSCODE_GOOD || effectivePerms == 0xFFFFFFFF)
         return true;
     return (effectivePerms & UA_PERMISSIONTYPE_ADDNODE) != 0;
@@ -384,12 +392,12 @@ allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
     UA_Variant session1UserId;
     UA_Variant_init(&session1UserId);
     UA_Server_getSessionAttribute(server, oldSessionId,
-                                  UA_QUALIFIEDNAME(0, "clientUserId"),
+                                  sessionAttributes[SESSIONATTR_CLIENTUSERID].key,
                                   &session1UserId);
     UA_Variant session2UserId;
     UA_Variant_init(&session2UserId);
     UA_Server_getSessionAttribute(server, newSessionId,
-                                  UA_QUALIFIEDNAME(0, "clientUserId"),
+                                  sessionAttributes[SESSIONATTR_CLIENTUSERID].key,
                                   &session2UserId);
 
     /* clientUserId is always a String type */
@@ -417,12 +425,12 @@ allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
             UA_Variant session1SpUri;
             UA_Variant_init(&session1SpUri);
             UA_Server_getSessionAttribute(server, oldSessionId,
-                                          UA_QUALIFIEDNAME(0, "channelSecurityPolicyUri"),
+                                          sessionAttributes[SESSIONATTR_CHANNELSECURITYPOLICYURI].key,
                                           &session1SpUri);
             UA_Variant session2SpUri;
             UA_Variant_init(&session2SpUri);
             UA_Server_getSessionAttribute(server, newSessionId,
-                                          UA_QUALIFIEDNAME(0, "channelSecurityPolicyUri"),
+                                          sessionAttributes[SESSIONATTR_CHANNELSECURITYPOLICYURI].key,
                                           &session2SpUri);
 
             UA_Boolean bothSecure = false;
@@ -448,12 +456,12 @@ allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
                 UA_Variant session1Desc;
                 UA_Variant_init(&session1Desc);
                 UA_Server_getSessionAttribute(server, oldSessionId,
-                                              UA_QUALIFIEDNAME(0, "clientDescription"),
+                                              sessionAttributes[SESSIONATTR_CLIENTDESCRIPTION].key,
                                               &session1Desc);
                 UA_Variant session2Desc;
                 UA_Variant_init(&session2Desc);
                 UA_Server_getSessionAttribute(server, newSessionId,
-                                              UA_QUALIFIEDNAME(0, "clientDescription"),
+                                              sessionAttributes[SESSIONATTR_CLIENTDESCRIPTION].key,
                                               &session2Desc);
 
                 if(session1Desc.type == &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION] &&

@@ -15,6 +15,11 @@
 #define UA_OPEN62541_VER_COMMIT "${OPEN62541_VER_COMMIT}"
 #define UA_OPEN62541_VERSION "${OPEN62541_VERSION}"
 
+/* Include application-provided definitions before the platform headers. */
+#ifdef UA_ARCH_HEADER
+# include UA_ARCH_HEADER
+#endif
+
 /**
  * Feature Options
  * ---------------
@@ -159,7 +164,10 @@
 #  define UA_STATIC_THREAD_LOCAL static __thread
 # endif
 #endif
-#ifndef UA_STATIC_THREAD_LOCAL
+#ifdef UA_STATIC_THREAD_LOCAL
+# define UA_HAVE_THREAD_LOCAL 1
+#else
+# define UA_HAVE_THREAD_LOCAL 0
 # define UA_STATIC_THREAD_LOCAL /* No __thread and (ALSO!!) no static */
 #endif
 

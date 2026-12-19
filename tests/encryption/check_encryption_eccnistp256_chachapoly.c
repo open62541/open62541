@@ -32,6 +32,7 @@
 #include "certificates.h"
 #include "check.h"
 #include "testing_clock.h"
+#include "testing_ecc_renewal.h"
 #include "testing_networklayers.h"
 #include "thread_wrapper.h"
 
@@ -139,16 +140,17 @@ static void setup_filestore(void) {
 }
 #endif
 
-static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
-    UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
+static void pauseServer(void) {
+    if(UA_atomic_load(&running)) {
+        UA_atomic_store(&running, false);
+        THREAD_JOIN(server_thread);
+    }
 }
 
-static void pauseServer(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+static void teardown(void) {
+    pauseServer();
+    UA_Server_run_shutdown(server);
+    UA_Server_delete(server);
 }
 
 static void runServer(void) {
@@ -350,10 +352,10 @@ START_TEST(chachapoly_renew_multiple) {
          * valgrind and is a test-harness artifact, not a protocol issue - the
          * token-overlap and live .NET-interop renewals validate the logic.) */
         pauseServer();
+        UA_UInt32 oldToken = client->channel.securityToken.tokenId;
         UA_fakeSleep((UA_UInt32)(client->channel.securityToken.revisedLifetime * 0.8));
         UA_Client_run_iterate(client, 1);     /* client sends the RenewSecureChannel OPN */
-        UA_Server_run_iterate(server, false); /* server issues the new token + responds */
-        UA_Client_run_iterate(client, 1);     /* client adopts the new token */
+        awaitRenewal(server, client, oldToken);
         runServer();
 
         UA_Variant val;
@@ -392,9 +394,7 @@ START_TEST(chachapoly_renew_twice_without_traffic) {
         UA_UInt32 oldToken = client->channel.securityToken.tokenId;
         UA_fakeSleep((UA_UInt32)(client->channel.securityToken.revisedLifetime * 0.8));
         UA_Client_run_iterate(client, 1);     /* client sends the RenewSecureChannel OPN */
-        UA_Server_run_iterate(server, false); /* server issues the new token + responds */
-        UA_Client_run_iterate(client, 1);     /* client adopts the new token */
-        ck_assert_uint_ne(oldToken, client->channel.securityToken.tokenId);
+        awaitRenewal(server, client, oldToken);
     }
     runServer();
 
@@ -435,9 +435,7 @@ START_TEST(chachapoly_renew_twice_before_token_expiry) {
             retval = UA_Client_renewSecureChannel(client);
             ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
         }
-        UA_Server_run_iterate(server, false); /* server issues the new token + responds */
-        UA_Client_run_iterate(client, 1);     /* client adopts the new token */
-        ck_assert_uint_ne(oldToken, client->channel.securityToken.tokenId);
+        awaitRenewal(server, client, oldToken);
     }
     runServer();
 
@@ -508,20 +506,11 @@ START_TEST(chachapoly_renew_token_overlap) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_Client_run_iterate(client, 1); /* flush the old-token Read */
 
-    /* The server processes the OPN (issues T2, responds with T2) and then the
-     * in-flight Read (still answered with the old token T1). */
-    UA_Server_run_iterate(server, false);
-
-    /* The client processes the OPN response (-> channel holds T2) and then the
-     * T1-secured Read response. */
-    UA_Client_run_iterate(client, 1);
-    UA_Client_run_iterate(client, 1);
-
+    awaitReadResponse(server, client, &overlapReadDone);
     runServer();
 
     /* The token rolled over and the old-token response still verified. */
     ck_assert_uint_ne(oldToken, client->channel.securityToken.tokenId);
-    ck_assert(overlapReadDone);
     ck_assert_uint_eq(overlapReadStatus, UA_STATUSCODE_GOOD);
 
     UA_Client_disconnect(client);

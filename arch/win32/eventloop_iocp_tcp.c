@@ -853,6 +853,20 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
         closesocket(socket);
         return UA_STATUSCODE_BADCOMMUNICATIONERROR;
     }
+    if(port == 0) {
+        SOCKADDR_STORAGE local;
+        memset(&local, 0, sizeof(local));
+        int localLength = sizeof(local);
+        if(getsockname(socket, (struct sockaddr*)&local, &localLength) != 0) {
+            result = UA_IOCP_statusFromSocketError((DWORD)WSAGetLastError());
+            closesocket(socket);
+            return result;
+        }
+        if(local.ss_family == AF_INET)
+            port = ntohs(((SOCKADDR_IN*)&local)->sin_port);
+        else
+            port = ntohs(((SOCKADDR_IN6*)&local)->sin6_port);
+    }
     if(validate) {
         closesocket(socket);
         return UA_STATUSCODE_GOOD;
@@ -892,18 +906,6 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
     }
     listener->registeredSocket.delayedClose.callback = listenerDelayedClose;
     listener->registeredSocket.delayedClose.application = listener;
-
-    if(port == 0) {
-        SOCKADDR_STORAGE local;
-        int localLength = sizeof(local);
-        if(getsockname(socket, (struct sockaddr*)&local, &localLength) == 0) {
-            if(local.ss_family == AF_INET)
-                listener->port = ntohs(((SOCKADDR_IN*)&local)->sin_port);
-            else
-                listener->port = ntohs(((SOCKADDR_IN6*)&local)->sin6_port);
-        }
-    }
-
 
     for(size_t i = 0; i < UA_IOCP_ACCEPT_DEPTH; i++) {
         result = submitAccept(listener, &listener->accepts[i]);

@@ -44,8 +44,8 @@ auditEvent(UA_Server *server, UA_ApplicationNotificationType type,
      * pointer to the current RequestHeader is set in processRequest. */
     UA_Byte entryIdBuf[521];
     UA_String auditEntryId;
-    if(server->currentRequest && server->currentRequest->auditEntryId.length > 0) {
-        auditEntryId = server->currentRequest->auditEntryId;
+    if(server->currentRequest.header && server->currentRequest.header->auditEntryId.length > 0) {
+        auditEntryId = server->currentRequest.header->auditEntryId;
     } else {
         auditEntryId.length = 512;
         auditEntryId.data = entryIdBuf;
@@ -682,12 +682,72 @@ auditWriteUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *
                      channel, session, sourceNode, "Write", status, payload);
 }
 
+/* Only these Namespace Zero Methods publish argument values. Bit i permits
+ * argument i. A different argument count or a Method copy with its own
+ * NodeId hides all values. */
+typedef struct {
+    UA_UInt32 methodId;
+    UA_Byte inputsSize, outputsSize;
+    UA_Byte allowedInputs, allowedOutputs;
+} MethodAuditRule;
+
+static const MethodAuditRule methodAuditRules[] = {
+    /* CertificateGroupId, CertificateTypeId, Certificate, IssuerCertificates,
+     * PrivateKeyFormat and the ApplyChangesRequired output */
+    {UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,     6, 1, 0x1f, 0x01},
+    {UA_NS0ID_SERVERCONFIGURATIONTYPE_UPDATECERTIFICATE, 6, 1, 0x1f, 0x01},
+    /* CredentialId, CertificateThumbprint, SecurityPolicyUri */
+    {UA_NS0ID_KEYCREDENTIALCONFIGURATIONTYPE_UPDATECREDENTIAL, 4, 0, 0x0d, 0},
+    /* UserName only */
+    {UA_NS0ID_USERMANAGEMENT_ADDUSER,        4, 0, 0x01, 0},
+    {UA_NS0ID_USERMANAGEMENTTYPE_ADDUSER,    4, 0, 0x01, 0},
+    {UA_NS0ID_USERMANAGEMENT_MODIFYUSER,     7, 0, 0x01, 0},
+    {UA_NS0ID_USERMANAGEMENTTYPE_MODIFYUSER, 7, 0, 0x01, 0},
+    /* SecurityGroupId, StartingTokenId, RequestedKeyCount and the outputs
+     * SecurityPolicyUri, FirstTokenId, TimeToNextKey, KeyLifetime */
+    {UA_NS0ID_PUBLISHSUBSCRIBE_GETSECURITYKEYS,     3, 5, 0x07, 0x1b},
+    {UA_NS0ID_PUBSUBKEYSERVICETYPE_GETSECURITYKEYS, 3, 5, 0x07, 0x1b},
+    /* SecurityGroupId, SecurityPolicyUri, CurrentTokenId, TimeToNextKey, KeyLifetime */
+    {UA_NS0ID_PUBLISHSUBSCRIBE_SETSECURITYKEYS,     7, 0, 0x67, 0},
+    {UA_NS0ID_PUBLISHSUBSCRIBETYPE_SETSECURITYKEYS, 7, 0, 0x67, 0},
+    /* SubscriptionId and both outputs, ServerHandles and ClientHandles */
+    {UA_NS0ID_SERVER_GETMONITOREDITEMS,     1, 2, 0x01, 0x03},
+    {UA_NS0ID_SERVERTYPE_GETMONITOREDITEMS, 1, 2, 0x01, 0x03}
+};
+
+static const MethodAuditRule *
+getMethodAuditRule(const UA_NodeId *methodNode, size_t inputsSize, size_t outputsSize) {
+    if(methodNode->namespaceIndex != 0 ||
+       methodNode->identifierType != UA_NODEIDTYPE_NUMERIC)
+        return NULL;
+    size_t count = sizeof(methodAuditRules) / sizeof(methodAuditRules[0]);
+    for(size_t i = 0; i < count; i++) {
+        const MethodAuditRule *rule = &methodAuditRules[i];
+        if(rule->methodId == methodNode->identifier.numeric &&
+           rule->inputsSize == inputsSize && rule->outputsSize == outputsSize)
+            return rule;
+    }
+    return NULL;
+}
+
+/* Shallow copies live only for the synchronous audit notification. */
+static void
+filterMethodArguments(UA_Variant *dst, const UA_Variant *src,
+                      size_t size, UA_Byte allowed) {
+    for(size_t i = 0; i < size; i++, allowed >>= 1) {
+        if(allowed & 1u)
+            dst[i] = src[i];
+        else
+            UA_Variant_init(&dst[i]);
+    }
+}
+
 void
 auditMethodUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
                        UA_Boolean status, const UA_NodeId *sourceNode,
                        const UA_NodeId *methodNode, UA_StatusCode statusCodeId,
-                       size_t inputsSize, UA_Variant *inputs,
-                       size_t outputsSize, UA_Variant *outputs) {
+                       size_t inputsSize, const UA_Variant *inputs,
+                       size_t outputsSize, const UA_Variant *outputs) {
     UA_STATIC_THREAD_LOCAL UA_KeyValuePair methodUpdatePayload[10] = {
         {{0, UA_STRING_STATIC("/ActionTimeStamp")}, {0}},             /* 0 */
         {{0, UA_STRING_STATIC("/Status")}, {0}},                      /* 1 */
@@ -709,13 +769,20 @@ auditMethodUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session 
     UA_Variant_setScalar(&methodUpdatePayload[7].value, &statusCodeId,
                          &UA_TYPES[UA_TYPES_STATUSCODE]);
 
-    /* /InputArguments */
-    UA_Variant_setArray(&methodUpdatePayload[8].value, inputs, inputsSize,
-                         &UA_TYPES[UA_TYPES_VARIANT]);
-
-    /* /OutputArguments */
-    UA_Variant_setArray(&methodUpdatePayload[9].value, outputs, outputsSize,
-                         &UA_TYPES[UA_TYPES_VARIANT]);
+    /* The Call service bounds both lists. Preserve each position with an
+     * empty Variant unless its value is explicitly allowed. */
+    if(inputsSize > UA_MAX_METHOD_ARGUMENTS || outputsSize > UA_MAX_METHOD_ARGUMENTS)
+        inputsSize = outputsSize = 0;
+    const MethodAuditRule *rule = getMethodAuditRule(methodNode, inputsSize, outputsSize);
+    size_t total = inputsSize + outputsSize;
+    UA_STACKARRAY(UA_Variant, args, total > 0 ? total : 1);
+    filterMethodArguments(args, inputs, inputsSize, rule ? rule->allowedInputs : 0);
+    filterMethodArguments(args + inputsSize, outputs, outputsSize,
+                          rule ? rule->allowedOutputs : 0);
+    UA_Variant_setArray(&methodUpdatePayload[8].value, args, inputsSize,
+                        &UA_TYPES[UA_TYPES_VARIANT]);
+    UA_Variant_setArray(&methodUpdatePayload[9].value, args + inputsSize, outputsSize,
+                        &UA_TYPES[UA_TYPES_VARIANT]);
 
     UA_KeyValueMap payload = {10, methodUpdatePayload};
     auditUpdateEvent(server, UA_APPLICATIONNOTIFICATIONTYPE_AUDIT_UPDATE_METHOD,
