@@ -26,6 +26,8 @@ _UA_BEGIN_DECLS
 /* Binary Encoding */
 /*******************/
 
+/* On success the callback provides a nonempty writable range. The status
+ * BADENCODINGLIMITSEXCEEDED is reserved for the encoder's internal retry. */
 typedef UA_StatusCode
 (*UA_exchangeEncodeBuffer)(void *handle, UA_Byte **bufPos,
                            const UA_Byte **bufEnd);
