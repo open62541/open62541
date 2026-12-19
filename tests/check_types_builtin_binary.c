@@ -587,12 +587,23 @@ START_TEST(binary_calcsize) {
 
     UA_String str = UA_STRING("hello");
     size = UA_calcSizeBinary(&str, &UA_TYPES[UA_TYPES_STRING], NULL);
-    ck_assert(size > 5); /* 4 bytes length + 5 bytes data */
+    ck_assert_uint_eq(size, 9); /* 4 bytes length + 5 bytes data */
 
     UA_Variant v;
     UA_Variant_init(&v);
     size = UA_calcSizeBinary(&v, &UA_TYPES[UA_TYPES_VARIANT], NULL);
     ck_assert(size >= 1);
+} END_TEST
+
+START_TEST(binary_calcsize_overflow) {
+    Ctx ctx = {0};
+    ctx.encodedSize = SIZE_MAX - 1;
+    UA_Byte value = 0;
+    encodeBinarySignature encode = encodeBinaryJumpTable[UA_DATATYPEKIND_BYTE];
+    ck_assert_uint_eq(encode(&ctx, &value, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(ctx.encodedSize, SIZE_MAX);
+    ck_assert_uint_eq(encode(&ctx, &value, NULL), UA_STATUSCODE_BADENCODINGERROR);
+    ck_assert_uint_eq(ctx.encodedSize, SIZE_MAX);
 } END_TEST
 
 /* ========== UA_encodeBinary / calcSizeBinary NULL arg error paths ========== */
@@ -623,10 +634,6 @@ START_TEST(binary_encode_nullType_rejected) {
 } END_TEST
 
 START_TEST(binary_calcSize_null_returnsZero) {
-    /* src/ua_types_encoding_binary.c:1945-1946:
-     *   if(res != UA_STATUSCODE_GOOD) return 0;
-     * UA_calcSizeBinary calls UA_encodeBinaryInternal which returns
-     * BADENCODINGERROR for NULL src or type, so calcSize returns 0. */
     UA_Int32 val = 42;
     size_t size = UA_calcSizeBinary(NULL, &UA_TYPES[UA_TYPES_INT32], NULL);
     ck_assert_uint_eq(size, 0);
@@ -675,7 +682,7 @@ START_TEST(binary_encode_preAllocBufferTooSmall_clearsBuffer) {
     /* Pre-allocated buffer (length > 0) bypasses the alloc path, so
      * encode must not free the buffer on error. */
     res = UA_encodeBinary(&val, &UA_TYPES[UA_TYPES_INT32], &outBuf, NULL);
-    ck_assert(res != UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADENCODINGERROR);
     /* The caller still owns the buffer; the library did not free it */
     ck_assert_ptr_nonnull(outBuf.data);
     UA_ByteString_clear(&outBuf);
@@ -1393,6 +1400,7 @@ int main(void) {
 
     TCase *tc_misc = tcase_create("Misc");
     tcase_add_test(tc_misc, binary_calcsize);
+    tcase_add_test(tc_misc, binary_calcsize_overflow);
     tcase_add_test(tc_misc, binary_find_datatype_by_binary);
     tcase_add_test(tc_misc, binary_decode_truncated);
     tcase_add_test(tc_misc, binary_decode_empty_structure_from_null_buffer);
