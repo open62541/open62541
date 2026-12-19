@@ -9,6 +9,8 @@
 
 #include <open62541/plugin/accesscontrol_default.h>
 
+#include "../src/server/ua_session_attributes.h"
+
 #ifdef UA_ENABLE_RBAC
 /* Internal RBAC API; not declared in public plugin headers. */
 UA_StatusCode
@@ -138,7 +140,7 @@ activateSession_default(UA_Server *server, UA_AccessControl *ac,
         UA_Variant_setScalar(&spUri, (void*)(uintptr_t)&endpointDescription->securityPolicyUri,
                              &UA_TYPES[UA_TYPES_STRING]);
         UA_Server_setSessionAttribute(server, sessionId,
-                                      UA_QUALIFIEDNAME(0, "channelSecurityPolicyUri"),
+                                      sessionAttributes[SESSIONATTR_CHANNELSECURITYPOLICYURI].key,
                                       &spUri);
     }
 
@@ -384,12 +386,12 @@ allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
     UA_Variant session1UserId;
     UA_Variant_init(&session1UserId);
     UA_Server_getSessionAttribute(server, oldSessionId,
-                                  UA_QUALIFIEDNAME(0, "clientUserId"),
+                                  sessionAttributes[SESSIONATTR_CLIENTUSERID].key,
                                   &session1UserId);
     UA_Variant session2UserId;
     UA_Variant_init(&session2UserId);
     UA_Server_getSessionAttribute(server, newSessionId,
-                                  UA_QUALIFIEDNAME(0, "clientUserId"),
+                                  sessionAttributes[SESSIONATTR_CLIENTUSERID].key,
                                   &session2UserId);
 
     /* clientUserId is always a String type */
@@ -417,12 +419,12 @@ allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
             UA_Variant session1SpUri;
             UA_Variant_init(&session1SpUri);
             UA_Server_getSessionAttribute(server, oldSessionId,
-                                          UA_QUALIFIEDNAME(0, "channelSecurityPolicyUri"),
+                                          sessionAttributes[SESSIONATTR_CHANNELSECURITYPOLICYURI].key,
                                           &session1SpUri);
             UA_Variant session2SpUri;
             UA_Variant_init(&session2SpUri);
             UA_Server_getSessionAttribute(server, newSessionId,
-                                          UA_QUALIFIEDNAME(0, "channelSecurityPolicyUri"),
+                                          sessionAttributes[SESSIONATTR_CHANNELSECURITYPOLICYURI].key,
                                           &session2SpUri);
 
             UA_Boolean bothSecure = false;
@@ -448,12 +450,12 @@ allowTransferSubscription_default(UA_Server *server, UA_AccessControl *ac,
                 UA_Variant session1Desc;
                 UA_Variant_init(&session1Desc);
                 UA_Server_getSessionAttribute(server, oldSessionId,
-                                              UA_QUALIFIEDNAME(0, "clientDescription"),
+                                              sessionAttributes[SESSIONATTR_CLIENTDESCRIPTION].key,
                                               &session1Desc);
                 UA_Variant session2Desc;
                 UA_Variant_init(&session2Desc);
                 UA_Server_getSessionAttribute(server, newSessionId,
-                                              UA_QUALIFIEDNAME(0, "clientDescription"),
+                                              sessionAttributes[SESSIONATTR_CLIENTDESCRIPTION].key,
                                               &session2Desc);
 
                 if(session1Desc.type == &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION] &&

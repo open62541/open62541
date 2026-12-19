@@ -472,6 +472,17 @@ removeListenSockets(void *application, UA_RegisteredFD *rfd) {
     return NULL;
 }
 
+static UA_Boolean
+isWildcardAddress(const struct sockaddr *addr) {
+    if(addr->sa_family == AF_INET)
+        return ((const struct sockaddr_in*)addr)->sin_addr.s_addr == htonl(INADDR_ANY);
+#if UA_IPV6
+    if(addr->sa_family == AF_INET6)
+        return IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6*)addr)->sin6_addr);
+#endif
+    return false;
+}
+
 /* Gets called when a new connection opens or if the listenSocket is closed */
 static void
 TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) {
@@ -700,13 +711,26 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
     UA_RESET_ERRNO;
     int ret = UA_bind(listenSocket, ai->ai_addr, (socklen_t)ai->ai_addrlen);
 
-    /* Get the port being used if dynamic porting was used */
-    if(port == 0) {
-        struct sockaddr_in sin;
-        memset(&sin, 0, sizeof(sin));
-        socklen_t len = sizeof(sin);
-        UA_getsockname(listenSocket, (struct sockaddr *)&sin, &len);
-        port = ntohs(sin.sin_port);
+    /* Query the assigned port only after a successful bind. */
+    if(port == 0 && ret == 0) {
+        struct sockaddr_storage local;
+        memset(&local, 0, sizeof(local));
+        socklen_t len = sizeof(local);
+        UA_RESET_ERRNO;
+        if(UA_getsockname(listenSocket, (struct sockaddr*)&local, &len) != 0) {
+            UA_LOG_SOCKET_ERRNO_WRAP(
+                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                               "TCP %u\t| getsockname failed (%s)",
+                               (unsigned)listenSocket, errno_str));
+            UA_close(listenSocket);
+            return UA_STATUSCODE_BADINTERNALERROR;
+        }
+#if UA_IPV6
+        if(local.ss_family == AF_INET6)
+            port = ntohs(((struct sockaddr_in6*)&local)->sin6_port);
+        else
+#endif
+            port = ntohs(((struct sockaddr_in*)&local)->sin_port);
     }
 
     /* If the INADDR_ANY is used, use the local hostname */
@@ -794,6 +818,12 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
                 "TCP %" PRIuPTR " | Listening on %s%s%s:%u", newConn->rfd.connectionId,
                 strchr(addrstr, ':') ? "[" : "", addrstr,
                 strchr(addrstr, ':') ? "]" : "", (unsigned)port);
+
+    /* Clients cannot connect to a wildcard address. Announce the local hostname. */
+    if(isWildcardAddress(ai->ai_addr)) {
+        UA_gethostname(hoststr, UA_MAXHOSTNAME_LENGTH);
+        hostname = hoststr;
+    }
 
     /* Set up the callback parameters */
     UA_String listenAddress = UA_STRING((char*)(uintptr_t)hostname);

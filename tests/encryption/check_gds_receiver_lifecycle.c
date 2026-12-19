@@ -230,11 +230,94 @@ START_TEST(helpersBeforeStartupAndDuringShutdown) {
     ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
 } END_TEST
 
+START_TEST(partialReceiverVariableTransfer) {
+    UA_NodeId formats = UA_NS0ID(SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS);
+    UA_NodeId types =
+        UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES);
+    UA_String custom = UA_STRING("Custom");
+    UA_Variant value;
+    UA_Variant_setArray(&value, &custom, 1, &UA_TYPES[UA_TYPES_STRING]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, formats, value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, types, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_BADINVALIDSTATE);
+
+    /* Only the first Variable was acquired. It returns with the NS0 default. */
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, types, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(owner);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, formats, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, server);
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Server_readValue(server, formats, &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_STRING]));
+    ck_assert_uint_eq(value.arrayLength, 0);
+    UA_Variant_clear(&value);
+} END_TEST
+
+START_TEST(lockedMethodRollsBackReceiverStartup) {
+    UA_NodeId first = UA_NS0ID(SERVERCONFIGURATION_UPDATECERTIFICATE);
+    UA_NodeId locked = UA_NS0ID(SERVERCONFIGURATION_APPLYCHANGES);
+    UA_NodeLockMask mask;
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, first, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, locked, UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(receiver->drv.start(&receiver->drv), UA_STATUSCODE_BADNOTWRITABLE);
+    const void *owner;
+    UA_NodeId formats = UA_NS0ID(SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, formats, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, server);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, locked, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, UA_NODELOCK_CALLBACKS);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, first, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, 0);
+    void *context;
+    ck_assert_uint_eq(UA_Server_getNodeContext(server, first, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(context, &mask);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, locked, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    startup();
+} END_TEST
+
+START_TEST(retryReceiverCleanup) {
+    startup();
+    UA_NodeId method = UA_NS0ID(SERVERCONFIGURATION_APPLYCHANGES);
+    for(size_t i = 0; i < UA_NODEOWNERSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushNodeOwner(server, NULL), UA_STATUSCODE_GOOD);
+    receiver->drv.stop(&receiver->drv);
+    ck_assert_uint_eq(UA_Server_removeDriver(server, &receiver->drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(receiver->drv.free(&receiver->drv), UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    void *context;
+    ck_assert_uint_eq(UA_Server_getNodeContext(server, method, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(context, receiver);
+    for(size_t i = 0; i < UA_NODEOWNERSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(receiver->drv.free(&receiver->drv), UA_STATUSCODE_GOOD);
+    receiver = NULL;
+    ck_assert_uint_eq(UA_Server_getNodeContext(server, method, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(context);
+    UA_MethodCallback callback;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, method, &callback), UA_STATUSCODE_GOOD);
+    ck_assert(!callback);
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, UA_NS0ID(FILETYPE_OPEN), &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(!callback);
+} END_TEST
+
 START_TEST(removeStoppedReceiver) {
     startup();
+    UA_NodeId methodId = UA_NS0ID(SERVERCONFIGURATION_APPLYCHANGES);
+    UA_NodeLockMask mask;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, methodId, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS);
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
     serverStarted = false;
     ck_assert_uint_eq(receiver->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, methodId, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, 0);
     void *methodContext = receiver;
     ck_assert_uint_eq(UA_Server_getNodeContext(
                           server,
@@ -1105,6 +1188,9 @@ main(void) {
     tcase_add_test(tc, updateCertificateArguments);
     tcase_add_test(tc, rejectDuplicateReceiver);
     tcase_add_test(tc, helpersBeforeStartupAndDuringShutdown);
+    tcase_add_test(tc, partialReceiverVariableTransfer);
+    tcase_add_test(tc, lockedMethodRollsBackReceiverStartup);
+    tcase_add_test(tc, retryReceiverCleanup);
     tcase_add_test(tc, removeStoppedReceiver);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);

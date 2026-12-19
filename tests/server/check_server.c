@@ -122,13 +122,27 @@ START_TEST(addDriverPropagatesStartFailure) {
     ck_assert_ptr_eq(UA_Server_getDrivers(server), previous);
 } END_TEST
 
+START_TEST(driverWithoutOwnerSlot) {
+    /* Simulate a driver list entry missing from the owner table. */
+    UA_Driver driver;
+    memset(&driver, 0, sizeof(driver));
+    driver.next = server->drivers;
+    server->drivers = &driver;
+    ck_assert_uint_eq(UA_Server_removeDriver(server, &driver), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(server->drivers, &driver);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(server->drivers, &driver);
+    ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPED);
+    server->drivers = driver.next;
+} END_TEST
+
 START_TEST(checkGetNamespaceByName) {
-    size_t notFoundIndex = 62541;
+    UA_UInt16 notFoundIndex = 62541;
     UA_StatusCode notFound = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/invalid"), &notFoundIndex);
     ck_assert_uint_eq(notFoundIndex, 62541); // not changed
     ck_assert_uint_eq(notFound, UA_STATUSCODE_BADNOTFOUND);
 
-    size_t foundIndex = 62541;
+    UA_UInt16 foundIndex = 62541;
     UA_StatusCode found = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/"), &foundIndex);
     ck_assert_uint_eq(foundIndex, 0); // this namespace always has index 0 (defined by the standard)
     ck_assert_uint_eq(found, UA_STATUSCODE_GOOD);
@@ -571,7 +585,7 @@ countNoneEndpointTokens(UA_UserTokenType tokenType) {
     UA_GetEndpointsResponse response;
     UA_GetEndpointsResponse_init(&response);
     lockServer(server);
-    Service_GetEndpoints(server, &server->adminSession, &request, &response);
+    Service_GetEndpoints(server, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
 
@@ -766,7 +780,7 @@ START_TEST(checkServerAddRemoveNamespace) {
     ck_assert_uint_gt(nsIdx, 0);
 
     /* Find it */
-    size_t foundIdx = 0;
+    UA_UInt16 foundIdx = 0;
     UA_StatusCode retval = UA_Server_getNamespaceByName(server,
         UA_STRING("http://test.example.com"), &foundIdx);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -1038,7 +1052,7 @@ START_TEST(checkMultipleNamespaces) {
     ck_assert_uint_gt(ns3, ns2);
 
     /* Verify they can be found */
-    size_t foundIdx;
+    UA_UInt16 foundIdx;
     UA_StatusCode ret = UA_Server_getNamespaceByName(server,
         UA_STRING("http://ns2.example.com"), &foundIdx);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
@@ -1396,9 +1410,11 @@ START_TEST(listenerStateUpdates) {
     UA_KeyValueMap map = {2, params};
 
     void *listener = NULL;
+    bpm->openingUrl = UA_STRING("opc.tcp://:0/plant");
     if(_i & 1) {
         serverNetworkCallback(cm, 1, bpm, &listener, UA_CONNECTIONSTATE_OPENING,
                               &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
+        bpm->openingUrl = UA_STRING_NULL; /* openConnection has returned */
         ck_assert_ptr_eq(listener, &bpm->serverConnections[0]);
         ck_assert_uint_eq(bpm->serverConnectionsSize, 1);
         ck_assert_uint_eq(bpm->serverConnections[0].state, UA_CONNECTIONSTATE_OPENING);
@@ -1418,8 +1434,8 @@ START_TEST(listenerStateUpdates) {
         ck_assert_uint_eq(server->secureChannelStatistics.currentChannelCount, 0);
         ck_assert(TAILQ_EMPTY(&bpm->channels));
         ck_assert_uint_eq(description->discoveryUrlsSize, 1);
-        UA_String expected = UA_STRING((_i & 2) ? "opc.tcp://localhost:4841" :
-                                                "opc.tcp://127.0.0.1:4841");
+        UA_String expected = UA_STRING((_i & 2) ? "opc.tcp://localhost:4841/plant" :
+                                                "opc.tcp://127.0.0.1:4841/plant");
         ck_assert(UA_String_equal(&description->discoveryUrls[0], &expected));
     }
 
@@ -1496,6 +1512,7 @@ int main(void) {
     tcase_add_test(tc_call, checkGetConfig);
     tcase_add_test(tc_call, checkTcpDisabled);
     tcase_add_test(tc_call, addDriverPropagatesStartFailure);
+    tcase_add_test(tc_call, driverWithoutOwnerSlot);
     tcase_add_test(tc_call, checkGetNamespaceByName);
     tcase_add_test(tc_call, checkGetNamespaceById);
     tcase_add_test(tc_call, checkServer_run);

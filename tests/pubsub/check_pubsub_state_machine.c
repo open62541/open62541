@@ -389,7 +389,7 @@ START_TEST(WriterGroup_EnableWhenDeleteFlagSet_Fails) {
     UA_PubSubManager *psm = getPSM(server);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupIdent);
     ck_assert_ptr_ne(wg, NULL);
-    wg->deleteFlag = true;
+    wg->deleteFlag = UA_WG_DELETE_WRITERS;
 
     UA_StatusCode res =
         UA_Server_enableWriterGroup(server, writerGroupIdent);

@@ -2017,6 +2017,202 @@ START_TEST(dirReadOnlyMount) {
     UA_NodeId_clear(&fsId);
 } END_TEST
 
+static UA_Boolean
+denyFilePropertyDeletion(UA_Server *server, UA_AccessControl *ac,
+                         const UA_NodeId *sessionId, void *context,
+                         const UA_DeleteNodesItem *item) {
+    return context && !UA_NodeId_equal((UA_NodeId*)context, &item->nodeId);
+}
+
+START_TEST(dirDeniedRemovalPreservesFiles) {
+    UA_NodeId fsId = mountTree(NULL);
+    UA_Driver *driver = driverForRoot(fsId);
+    UA_NodeId docs, file, size;
+    ck_assert(tryResolveChild(server_ft, fsId, "docs", &docs));
+    ck_assert(tryResolveChild(server_ft, docs, "a.txt", &file));
+    ck_assert(tryResolveChild(server_ft, file, "Size", &size));
+
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ft, size, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, size, locks | UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+    callDelete(fsId, docs, UA_STATUSCODE_BADNODELETERIGHTS);
+    callMoveOrCopy(fsId, docs, fsId, false, "renamed", UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, size, locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+
+    /* Recursive deletion also checks the session rights on the Property. */
+    UA_NodeId session;
+    UA_Server_getConfig(server_ft)->accessControl.allowDeleteNode = denyFilePropertyDeletion;
+    ck_assert_uint_eq(UA_Server_createSession(server_ft, &size, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server_ft, &session), UA_STATUSCODE_GOOD);
+    callDelete(fsId, docs, UA_STATUSCODE_BADUSERACCESSDENIED);
+    callMoveOrCopy(fsId, docs, fsId, false, "renamed", UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(UA_Server_popSession(server_ft), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ft, &session), UA_STATUSCODE_GOOD);
+
+    /* Read through the original Object and backend path, then retry. */
+    UA_ByteString data = readFileContent(file);
+    ck_assert_uint_eq(data.length, 9);
+    ck_assert_int_eq(memcmp(data.data, "content-a", 9), 0);
+    UA_ByteString_clear(&data);
+    callDelete(fsId, docs, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(testRemove(driver, fsId), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&size);
+    UA_NodeId_clear(&file);
+    UA_NodeId_clear(&docs);
+    UA_NodeId_clear(&fsId);
+} END_TEST
+
+START_TEST(dirDeleteSharedFile) {
+    UA_NodeId root = mountTree(NULL);
+    UA_NodeId docs = resolveChild(server_ft, root, "docs");
+    UA_NodeId file = resolveChild(server_ft, docs, "a.txt");
+    UA_Driver *driver = driverForRoot(root);
+    FileTransferDriver *ftd = (FileTransferDriver*)driver;
+    MemBackendContext *mem = (MemBackendContext*)ftd->backend.file.context;
+    ck_assert_uint_eq(UA_Server_addReference(server_ft, root, UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(file), true), UA_STATUSCODE_GOOD);
+
+    /* The second parent keeps the Object out of the directory's deletion set. */
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, file, UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+    callDelete(root, docs, UA_STATUSCODE_BADNODELETERIGHTS);
+    callMoveOrCopy(root, docs, root, false, "renamed", UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_ptr_nonnull(memFind(mem, UA_STRING("docs/a.txt")));
+    ck_assert_ptr_nonnull(findFTEntry(ftd, &file));
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, file, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+
+    /* A Property can also have another same-driver parent. */
+    UA_NodeId size = resolveChild(server_ft, file, "Size");
+    ck_assert_uint_eq(UA_Server_addReference(server_ft, root, UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(size), true), UA_STATUSCODE_GOOD);
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ft, size, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, size, locks | UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+    callDelete(root, docs, UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_ptr_nonnull(memFind(mem, UA_STRING("docs/a.txt")));
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, size, locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+    callDelete(root, docs, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(memFind(mem, UA_STRING("docs/a.txt")));
+    ck_assert_ptr_null(findFTEntry(ftd, &file));
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, size, &cls),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    UA_NodeId_clear(&size);
+    ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&file);
+    UA_NodeId_clear(&docs);
+    UA_NodeId_clear(&root);
+} END_TEST
+
+START_TEST(dirTransferRoot) {
+    UA_NodeId root = mountTree(NULL);
+    UA_NodeId docs = resolveChild(server_ft, root, "docs");
+    UA_NodeId file = resolveChild(server_ft, docs, "a.txt");
+    UA_NodeId size = resolveChild(server_ft, file, "Size");
+    UA_Driver *driver = driverForRoot(root);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server_ft, root, driver),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server_ft, file, driver),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
+
+    /* Transfer affects only the named Objects. Their children still belong
+     * to the driver, including the Properties of the transferred file. */
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ft, root, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(owner);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ft, file, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(owner);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ft, docs, &owner),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ft, size, &owner),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    UA_NodeId_clear(&size);
+    UA_NodeId_clear(&file);
+    UA_NodeId_clear(&docs);
+    UA_NodeId_clear(&root);
+} END_TEST
+
+START_TEST(retryTransferredPropertyCleanup) {
+    UA_NodeId root = mountTree(NULL);
+    UA_NodeId file = resolveChild(server_ft, root, "readme.txt");
+    UA_NodeId size = resolveChild(server_ft, file, "Size");
+    UA_Driver *driver = driverForRoot(root);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server_ft, size, driver),
+                      UA_STATUSCODE_GOOD);
+    driver->stop(driver);
+
+    /* A transferred Property survives deletion of the file. The driver
+     * needs an owner scope to release the Property's locks. */
+    for(size_t i = 0; i < UA_NODEOWNERSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, server_ft), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    void *context;
+    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, size, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_nonnull(context);
+    for(size_t i = 0; i < UA_NODEOWNERSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, size, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(context);
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ft, size, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(locks, 0);
+    UA_Variant value;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Server_readValue(server_ft, size, &value),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+    UA_Variant_clear(&value);
+    UA_NodeId_clear(&size);
+    UA_NodeId_clear(&file);
+    UA_NodeId_clear(&root);
+} END_TEST
+
+START_TEST(dirLockedChildBlocksDriverCleanup) {
+    UA_NodeId fsId = mountTree(NULL);
+    UA_Driver *driver = driverForRoot(fsId);
+    UA_NodeId file;
+    ck_assert(tryResolveChild(server_ft, fsId, "readme.txt", &file));
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ft, file, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, file, locks | UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+
+    UA_NodeId size = resolveChild(server_ft, file, "Size");
+    void *before, *after;
+    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, size, &before), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_nonnull(before);
+    ck_assert_uint_eq(testRemove(driver, fsId), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, size, &after), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(before, after);
+    UA_NodeId_clear(&size);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, file, locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&file);
+    UA_NodeId_clear(&fsId);
+} END_TEST
+
 START_TEST(dirDelete) {
     UA_NodeId fsId = mountTree(NULL);
 
@@ -2493,12 +2689,12 @@ START_TEST(localFileMount) {
     UA_NodeId nodeId;
     ck_assert_uint_eq(UA_FileTransferDriver_newFile(server_ft, &backend, UA_STRING_NULL,
         NULL, &nodeId, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     UA_QualifiedName name;
     ck_assert_uint_eq(UA_Server_readBrowseName(server_ft, nodeId, &name), UA_STATUSCODE_GOOD);
     UA_String expectedName = UA_STRING("single.txt");
     ck_assert(UA_String_equal(&name.name, &expectedName));
     UA_QualifiedName_clear(&name);
-    registerTestDriver(driver);
     handle = callOpen(nodeId, UA_OPENFILEMODE_WRITE, UA_STATUSCODE_GOOD);
     callWrite(nodeId, handle, "single file", UA_STATUSCODE_GOOD);
     callClose(nodeId, handle, UA_STATUSCODE_GOOD);
@@ -2600,25 +2796,28 @@ START_TEST(instanceHasMandatoryProperties) {
 START_TEST(stopReleasesTypeMethodCallbacks) {
     UA_NodeId file = addTestFile("File", "data", NULL);
     UA_NodeId_clear(&file);
+    UA_NodeId openId = UA_NS0ID(FILETYPE_OPEN);
     UA_MethodCallback cb = NULL;
-    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(
-                          server_ft, UA_NODEID_NUMERIC(0, UA_NS0ID_FILETYPE_OPEN),
-                          &cb), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server_ft, openId, &cb), UA_STATUSCODE_GOOD);
     ck_assert(cb != NULL);
 
+    /* The application owns the context lock across driver stops and starts. */
+    UA_NodeLockMask both = UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS;
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server_ft, server_ft), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server_ft, openId, both), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server_ft), UA_STATUSCODE_GOOD);
     ftDriver->stop(ftDriver);
-    cb = NULL;
-    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(
-                          server_ft, UA_NODEID_NUMERIC(0, UA_NS0ID_FILETYPE_OPEN),
-                          &cb), UA_STATUSCODE_GOOD);
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ft, openId, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(locks, UA_NODELOCK_CONTEXT);
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server_ft, openId, &cb), UA_STATUSCODE_GOOD);
     ck_assert(cb == NULL);
 
     /* Restarting claims them again, so the fixture teardown is unaffected */
     ck_assert_uint_eq(ftDriver->start(ftDriver), UA_STATUSCODE_GOOD);
-    cb = NULL;
-    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(
-                          server_ft, UA_NODEID_NUMERIC(0, UA_NS0ID_FILETYPE_OPEN),
-                          &cb), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server_ft, openId, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(locks, both);
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server_ft, openId, &cb), UA_STATUSCODE_GOOD);
     ck_assert(cb != NULL);
 } END_TEST
 
@@ -3824,7 +4023,7 @@ START_TEST(multipleDriversHaveIndependentLifecycle) {
 /* A namespaceIndex that does not resolve in the server's namespace array is
  * rejected instead of producing Objects in a namespace no client can read. */
 START_TEST(mountRejectsUnknownNamespace) {
-    size_t nsSize = 0;
+    UA_UInt16 nsSize = 0;
     UA_String uri = UA_STRING_NULL;
     while(UA_Server_getNamespaceByIndex(server_ft, nsSize, &uri) ==
           UA_STATUSCODE_GOOD) {
@@ -3835,7 +4034,7 @@ START_TEST(mountRejectsUnknownNamespace) {
 
     FTConfig options;
     memset(&options, 0, sizeof(options));
-    options.namespaceIndex = (UA_UInt16)nsSize; /* one past the last index */
+    options.namespaceIndex = nsSize; /* one past the last index */
 
     UA_NodeId fsId = UA_NODEID_NULL;
     ck_assert_uint_eq(testAddDirectory(UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
@@ -3860,16 +4059,13 @@ callObjectMethod(const UA_NodeId objectId, const char *name,
     return result;
 }
 
-/* Deleting a node keeps a child that has another hierarchical parent. The
- * driver deletes every Object explicitly and releases the value sources of the
- * Properties, which point to its registry entries. */
-START_TEST(removalReleasesValueSources) {
+/* Extra hierarchical parents do not acquire ownership of file Properties. */
+START_TEST(removalDeletesOwnedProperties) {
     UA_NodeId fsId = mountTree(NULL);
     UA_NodeId readmeId = resolveChild(server_ft, fsId, "readme.txt");
     UA_NodeId docsId = resolveChild(server_ft, fsId, "docs");
     UA_NodeId aId = resolveChild(server_ft, docsId, "a.txt");
     const char *properties[] = {"Size", "OpenCount", "MaxByteStringLength"};
-    const size_t types[] = {UA_TYPES_UINT64, UA_TYPES_UINT16, UA_TYPES_UINT32};
     UA_NodeId propertyIds[3];
     for(size_t i = 0; i < 3; i++)
         propertyIds[i] = resolveChild(server_ft, aId, properties[i]);
@@ -3886,21 +4082,13 @@ START_TEST(removalReleasesValueSources) {
             UA_NS0ID(ORGANIZES), target, true), UA_STATUSCODE_GOOD);
     }
 
-    /* Surviving Properties keep typed values and no driver context. */
     callDelete(fsId, docsId, UA_STATUSCODE_GOOD);
     UA_NodeClass nodeClass;
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, aId, &nodeClass),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
     for(size_t i = 0; i < 3; i++) {
-        UA_Variant value;
-        ck_assert_uint_eq(UA_Server_readValue(server_ft, propertyIds[i], &value),
-                          UA_STATUSCODE_GOOD);
-        ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[types[i]]));
-        UA_Variant_clear(&value);
-        void *context;
-        ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, propertyIds[i], &context),
-                          UA_STATUSCODE_GOOD);
-        ck_assert_ptr_null(context);
+        ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, propertyIds[i], &nodeClass),
+                          UA_STATUSCODE_BADNODEIDUNKNOWN);
         UA_NodeId_clear(&propertyIds[i]);
     }
 
@@ -3981,16 +4169,30 @@ START_TEST(copiedMethodsServedAfterStart) {
     config->copyMethodsOnInstances = true;
     UA_NodeId fileId = addTestFile("CopiedFile", "copied", NULL);
     UA_NodeId fsId = mountTree(NULL);
-    config->copyMethodsOnInstances = false;
     for(UA_Driver *drv = UA_Server_getDrivers(server_ft); drv; drv = drv->next) {
         if(isFileTransferDriver(drv))
             ck_assert_uint_eq(drv->start(drv), UA_STATUSCODE_GOOD);
     }
 
+    config->copyMethodsOnInstances = false;
     UA_NodeId openId = resolveChild(server_ft, fileId, "Open");
     UA_NodeId typeOpenId = UA_NS0ID(FILETYPE_OPEN);
     ck_assert(!UA_NodeId_equal(&openId, &typeOpenId));
-    UA_NodeId_clear(&openId);
+    UA_RelativePathElement element = {UA_NS0ID(HASPROPERTY), false, false,
+                                      UA_QUALIFIEDNAME(0, "InputArguments")};
+    UA_BrowsePath path = {openId, {1, &element}};
+    UA_BrowsePathResult arguments = UA_Server_translateBrowsePathToNodeIds(server_ft, &path);
+    ck_assert_uint_eq(arguments.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(arguments.targetsSize, 1);
+    UA_NodeId args = arguments.targets[0].targetId.nodeId;
+    UA_NodeId app;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server_ft, UA_NODEID_NULL, fileId, UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Application child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, &app), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server_ft, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                             UA_EXPANDEDNODEID_NODEID(openId), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server_ft, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                             UA_EXPANDEDNODEID_NODEID(args), true), UA_STATUSCODE_GOOD);
 
     /* The Methods of a standalone file, a mirrored file and a directory */
     UA_Byte mode = UA_OPENFILEMODE_READ;
@@ -4011,10 +4213,33 @@ START_TEST(copiedMethodsServedAfterStart) {
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
     UA_CallMethodResult_clear(&result);
 
+    ck_assert_uint_eq(UA_Server_deleteReference(server_ft, fileId, UA_NS0ID(HASCOMPONENT),
+        true, UA_EXPANDEDNODEID_NODEID(openId), true), UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    ck_assert_uint_eq(UA_Server_deleteReference(server_ft, openId, UA_NS0ID(HASPROPERTY),
+        true, UA_EXPANDEDNODEID_NODEID(args), true), UA_STATUSCODE_BADREFERENCENOTALLOWED);
+
+    /* The replacement shares the NodeId of a driver-created Property. */
+    UA_NodeId size = resolveChild(server_ft, fileId, "Size");
+    ck_assert_uint_eq(UA_Server_deleteNode(server_ft, size, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server_ft, size, fileId, UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Replacement"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, NULL), UA_STATUSCODE_GOOD);
+
     ck_assert_uint_eq(testRemove(driverForRoot(fileId), fileId),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(testRemove(driverForRoot(fsId), fsId),
                       UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, openId, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, args, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, typeOpenId, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, app, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, size, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(cls, UA_NODECLASS_OBJECT);
+    UA_NodeId_clear(&size);
+    UA_NodeId_clear(&openId);
+    UA_BrowsePathResult_clear(&arguments);
+    UA_NodeId_clear(&app);
     UA_NodeId_clear(&readmeId);
     UA_NodeId_clear(&fileId);
     UA_NodeId_clear(&fsId);
@@ -4910,22 +5135,23 @@ START_TEST(backendLivesUntilDriverFree) {
             .browseName = UA_QUALIFIEDNAME(1, "File"),
             .typeDefinition = UA_NS0ID(FILETYPE),
             .attributes = attr}, NULL, &driver), UA_STATUSCODE_GOOD);
-    /* The Object already exists before the driver is registered. */
+    ck_assert_uint_eq(driver->start(driver), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    registerTestDriver(driver);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
     void *actualContext = NULL;
     ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, root, &actualContext), UA_STATUSCODE_GOOD);
-    ck_assert_ptr_eq(actualContext, driver);
+    ck_assert_ptr_null(actualContext);
     UA_LocalizedText actual;
     ck_assert_uint_eq(UA_Server_readDisplayName(server_ft, root, &actual), UA_STATUSCODE_GOOD);
     ck_assert(UA_LocalizedText_equal(&actual, &attr.displayName));
     UA_LocalizedText_clear(&actual);
-    registerTestDriver(driver);
     UA_UInt32 handle = callOpen(root, UA_OPENFILEMODE_READ, UA_STATUSCODE_GOOD);
     driver->stop(driver);
     ck_assert_uint_eq(readOpenCount(root), 0);
     ck_assert_uint_eq(backendClearCount, 0);
     ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, root, &actualContext), UA_STATUSCODE_GOOD);
-    ck_assert_ptr_eq(actualContext, driver);
+    ck_assert_ptr_null(actualContext);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(driver->start(driver), UA_STATUSCODE_GOOD);
     callClose(root, handle, UA_STATUSCODE_BADINVALIDARGUMENT);
@@ -5341,17 +5567,17 @@ START_TEST(constructorFailureLeavesBackendAndOutputs) {
             .browseName = UA_QUALIFIEDNAME(1, "BadParent"),
             .typeDefinition = UA_NS0ID(FILETYPE),
             .attributes = UA_ObjectAttributes_default}, &out, &driver);
-    ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
-    ck_assert_ptr_null(driver);
-    ck_assert_uint_eq(out.identifier.numeric, 54323);
-    ck_assert_uint_eq(backendClearCount, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&out, &root));
+    ck_assert_uint_eq(UA_Server_addDriver(server_ft, driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(driver->start(driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
-    driver = newTestFile(server_ft, &backend.file, "Retry", NULL);
+    ck_assert_uint_eq(UA_Server_removeDriver(server_ft, driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(backendClearCount, 1);
 } END_TEST
 
-START_TEST(failedRegistrationRetainsObjects) {
+START_TEST(failedRegistrationCanRetry) {
     UA_Server_getConfig(server_ft)->tcpEnabled = false;
     ck_assert_uint_eq(UA_Server_run_startup(server_ft), UA_STATUSCODE_GOOD);
     backendClearCount = 0;
@@ -5367,8 +5593,8 @@ START_TEST(failedRegistrationRetainsObjects) {
     ck_assert_uint_eq(driver->state, UA_LIFECYCLESTATE_STOPPED);
     ck_assert_uint_eq(backendClearCount, 0);
     UA_NodeClass cls;
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
-    /* Configure the constructed driver and retry without recreating its Object. */
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    /* Configure the constructed driver and retry registration. */
     UA_Boolean readOnly = true;
     ck_assert_uint_eq(UA_KeyValueMap_setScalar(&driver->params,
         UA_QUALIFIEDNAME(0, "read-only"), &readOnly, &UA_TYPES[UA_TYPES_BOOLEAN]), UA_STATUSCODE_GOOD);
@@ -5394,8 +5620,7 @@ START_TEST(directoryLifetimeAndAutomaticRefresh) {
     ck_assert_uint_eq(UA_KeyValueMap_setScalar(&driver->params,
         UA_QUALIFIEDNAME(0, "refresh-interval"), &interval, &UA_TYPES[UA_TYPES_DOUBLE]), UA_STATUSCODE_GOOD);
     UA_NodeClass cls;
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
-    ck_assert(!tryResolveChild(server_ft, root, "readme.txt", NULL));
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     /* Adding to a running server performs the first scan. */
     ck_assert_uint_eq(UA_Server_addDriver(server_ft, driver), UA_STATUSCODE_GOOD);
     UA_NodeId file = resolveChild(server_ft, root, "readme.txt");
@@ -5662,6 +5887,7 @@ START_TEST(defaultNodeDescriptions) {
     UA_NodeId file;
     ck_assert_uint_eq(UA_FileTransferDriver_newFile(server_ft, &backend.file,
         UA_STRING("docs/a.txt"), NULL, &file, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     UA_QualifiedName name;
     ck_assert_uint_eq(UA_Server_readBrowseName(server_ft, file, &name), UA_STATUSCODE_GOOD);
     UA_QualifiedName expected = UA_QUALIFIEDNAME(1, "a.txt");
@@ -5672,7 +5898,6 @@ START_TEST(defaultNodeDescriptions) {
     ck_assert_uint_eq(UA_Server_readDisplayName(server_ft, file, &display), UA_STATUSCODE_GOOD);
     ck_assert(UA_String_equal(&display.text, &expected.name));
     UA_LocalizedText_clear(&display);
-    registerTestDriver(driver);
     UA_ByteString data = readFileContent(file);
     ck_assert_uint_eq(data.length, 9);
     UA_ByteString_clear(&data);
@@ -5683,11 +5908,12 @@ START_TEST(defaultNodeDescriptions) {
     UA_NodeId root;
     ck_assert_uint_eq(UA_FileTransferDriver_newDirectory(server_ft, &backend,
         NULL, &root, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     ck_assert_uint_eq(UA_Server_readBrowseName(server_ft, root, &name), UA_STATUSCODE_GOOD);
     expected = UA_QUALIFIEDNAME(0, "FileSystem");
     ck_assert(UA_QualifiedName_equal(&name, &expected));
     UA_QualifiedName_clear(&name);
-    ck_assert_uint_eq(driver->free(driver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&root);
 } END_TEST
 
@@ -5701,7 +5927,7 @@ originalSizeSource(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
     return UA_Variant_setScalarCopy(&value->value, nodeContext, &UA_TYPES[UA_TYPES_UINT64]);
 }
 
-START_TEST(reuseFileRestoresProperties) {
+START_TEST(captureFileDeletesManagedProperties) {
     UA_NodeId file = addFileTypeInstance(server_ft, "Existing");
     UA_NodeId size = resolveChild(server_ft, file, "Size");
     int objectContext = 42;
@@ -5749,7 +5975,15 @@ START_TEST(reuseFileRestoresProperties) {
     ck_assert_ptr_eq(context, &objectContext);
     registerTestDriver(driver);
     ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, file, &context), UA_STATUSCODE_GOOD);
-    ck_assert_ptr_eq(context, driver);
+    ck_assert_ptr_eq(context, &objectContext);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server_ft, file, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server_ft, size, NULL), UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setVariableNode_callbackValueSource(server_ft, size, source),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server_ft, UA_NS0ID(FILETYPE_OPEN), NULL),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, file, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(context);
     readProperty(file, "Size", &value);
     ck_assert_uint_eq(*(UA_UInt64*)value.data, 4);
     UA_Variant_clear(&value);
@@ -5759,48 +5993,12 @@ START_TEST(reuseFileRestoresProperties) {
     ck_assert(tryResolveChild(server_ft, file, "MaxByteStringLength", NULL));
     ck_assert_uint_eq(testRemove(driver, file), UA_STATUSCODE_GOOD);
     UA_NodeClass cls;
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_GOOD);
-    ck_assert(!tryResolveChild(server_ft, file, "MaxByteStringLength", NULL));
-    ck_assert(!tryResolveChild(server_ft, file, "LastModifiedTime", NULL));
-    readProperty(file, "Size", &value);
-    ck_assert_uint_eq(*(UA_UInt64*)value.data, 99);
-    UA_Variant_clear(&value);
-    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, file, &context), UA_STATUSCODE_GOOD);
-    ck_assert_ptr_eq(context, &objectContext);
-    ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, size, &context), UA_STATUSCODE_GOOD);
-    ck_assert_ptr_eq(context, &originalSize);
-    ck_assert(!readBooleanProperty(file, "Writable"));
-    originalWritable = true; /* The restored source is still the external pointer. */
-    ck_assert(readBooleanProperty(file, "Writable"));
-    ck_assert_uint_eq(readOpenCount(file), 7);
-
-    /* A setup error after installing the value sources restores them, too. */
-    UA_String originalLimit = UA_STRING("unchanged");
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.dataType = UA_TYPES[UA_TYPES_STRING].typeId;
-    attr.valueRank = UA_VALUERANK_SCALAR;
-    UA_Variant_setScalar(&attr.value, &originalLimit, &UA_TYPES[UA_TYPES_STRING]);
-    UA_NodeId invalidLimit;
-    ck_assert_uint_eq(UA_Server_addVariableNode(server_ft, UA_NODEID_NULL, file,
-        UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, "MaxByteStringLength"),
-        UA_NS0ID(PROPERTYTYPE), attr, NULL, &invalidLimit), UA_STATUSCODE_GOOD);
-    backend = memBackendWithFile("f.bin", "data");
-    ck_assert_uint_eq(UA_FileTransferDriver_newFile(server_ft, &backend.file,
-        UA_STRING("f.bin"), &description, NULL, &driver), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_addDriver(server_ft, driver), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(driver->start(driver), UA_STATUSCODE_BADTYPEMISMATCH);
-    readProperty(file, "Size", &value);
-    ck_assert_uint_eq(*(UA_UInt64*)value.data, 99);
-    UA_Variant_clear(&value);
-    readProperty(file, "MaxByteStringLength", &value);
-    ck_assert(UA_String_equal((UA_String*)value.data, &originalLimit));
-    UA_Variant_clear(&value);
-    ck_assert(!tryResolveChild(server_ft, file, "LastModifiedTime", NULL));
-    ck_assert_uint_eq(testRemove(driver, file), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_deleteNode(server_ft, file, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, size, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, writable, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, countId, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_NodeId_clear(&writable);
     UA_NodeId_clear(&countId);
-    UA_NodeId_clear(&invalidLimit);
     UA_NodeId_clear(&file);
     UA_NodeId_clear(&size);
 } END_TEST
@@ -5851,10 +6049,9 @@ START_TEST(reuseDerivedPropertyDataTypes) {
         ck_assert_uint_eq(*(UA_UInt32*)value.data, 1u << 20);
         UA_Variant_clear(&value);
         ck_assert_uint_eq(testRemove(driver, file), UA_STATUSCODE_GOOD);
-        readProperty(file, "MaxByteStringLength", &value);
-        ck_assert_uint_eq(*(UA_UInt32*)value.data, original);
-        UA_Variant_clear(&value);
-        ck_assert_uint_eq(UA_Server_deleteNode(server_ft, file, true), UA_STATUSCODE_GOOD);
+        UA_NodeClass cls;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, limit, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+        ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
         UA_NodeId_clear(&limit);
         UA_NodeId_clear(&file);
     }
@@ -5954,7 +6151,7 @@ checkObjectDestructions(void) {
 
 /* Delete, both kinds of move and ordinary release must preserve application
  * contexts for type/global destructors, including mixed-ownership subtrees. */
-START_TEST(reusedObjectsRestoreDestructorContexts) {
+START_TEST(reusedObjectsKeepDestructorContexts) {
     UA_NodeId fileType = typeWithObjectContext(UA_NS0ID(FILETYPE), "OwnedFile");
     UA_NodeId dirType = typeWithObjectContext(UA_NS0ID(FILEDIRECTORYTYPE), "OwnedDirectory");
     static UA_GlobalNodeLifecycle lifecycle;
@@ -6012,13 +6209,12 @@ START_TEST(reusedObjectsRestoreDestructorContexts) {
                 ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, created, &cls),
                                   UA_STATUSCODE_BADNODEIDUNKNOWN);
         }
-        /* The surviving root still serves calls and survives driver cleanup. */
+        /* The root serves calls until the driver is freed. */
         UA_NodeId readme = resolveChild(server_ft, root, "readme.txt");
         UA_ByteString data = readFileContent(readme);
         UA_ByteString_clear(&data);
         ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(objectLifecycleRecords[0].globalDestructions, 0);
-        ck_assert_uint_eq(UA_Server_deleteNode(server_ft, root, true), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(objectLifecycleRecords[0].globalDestructions, 1);
         checkObjectDestructions();
         if(operation == 2)
             ck_assert_uint_eq(testRemove(driverForRoot(target), target), UA_STATUSCODE_GOOD);
@@ -6035,7 +6231,7 @@ START_TEST(reusedObjectsRestoreDestructorContexts) {
 } END_TEST
 
 /* Driver-created subtypes may also allocate a context during construction. */
-START_TEST(createdObjectRestoresDestructorContext) {
+START_TEST(createdObjectKeepsDestructorContext) {
     UA_NodeId type = typeWithObjectContext(UA_NS0ID(FILETYPE), "OwnedFile");
     static UA_GlobalNodeLifecycle lifecycle;
     memset(&lifecycle, 0, sizeof(lifecycle));
@@ -6091,7 +6287,7 @@ START_TEST(deleteRemovesReusedObjects) {
     ck_assert(tryResolveChild(server_ft, target, "readme.txt", NULL));
 
     ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_NodeId_clear(&root);
     UA_NodeId_clear(&docs);
     UA_NodeId_clear(&file);
@@ -6124,22 +6320,18 @@ START_TEST(reuseNestedDirectoryStructure) {
     ck_assert_uint_eq(created.namespaceIndex, ns);
     ck_assert_uint_eq(createdFile.namespaceIndex, ns);
     UA_NodeId objects[5] = {root, docs, file, created, createdFile};
-    void *context = NULL;
     for(size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); i++) {
-        ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, objects[i], &context), UA_STATUSCODE_GOOD);
-        ck_assert_ptr_eq(context, driver);
+        const void *owner;
+        ck_assert_uint_eq(UA_Server_getNodeOwner(server_ft, objects[i], &owner), UA_STATUSCODE_GOOD);
+        ck_assert_ptr_eq(owner, driver);
     }
     ck_assert_uint_eq(testRefresh(driver, root), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
     UA_NodeClass cls;
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, docs, &cls), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, docs, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, unrelated, &cls), UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 3; i++) {
-        ck_assert_uint_eq(UA_Server_getNodeContext(server_ft, objects[i], &context), UA_STATUSCODE_GOOD);
-        ck_assert_ptr_null(context);
-    }
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, created, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, createdFile, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_NodeId_clear(&root);
@@ -6149,20 +6341,25 @@ START_TEST(reuseNestedDirectoryStructure) {
     UA_NodeId_clear(&created);
     UA_NodeId_clear(&createdFile);
 
-    /* Application-owned children also survive a driver-created parent. */
-    backend = memBackendWithTree();
+    /* Add application Objects below the driver-created root before the backend
+     * lists matching entries. Refresh captures them when they appear. */
+    ck_assert_uint_eq(memBackend(&backend), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_FileTransferDriver_newDirectory(server_ft, &backend,
         NULL, &root, &driver), UA_STATUSCODE_GOOD);
+    registerTestDriver(driver);
     docs = modelObject(root, UA_NS0ID(FILEDIRECTORYTYPE), ns, "docs");
     file = modelObject(docs, UA_NS0ID(FILETYPE), ns, "a.txt");
-    registerTestDriver(driver);
-    data = readFileContent(file);
-    ck_assert_uint_eq(data.length, 9);
-    UA_ByteString_clear(&data);
+    UA_FileTransferBackend *mounted = &((FileTransferDriver*)driver)->backend;
+    ck_assert_uint_eq(createEntry(mounted, UA_STRING("docs"), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(createEntry(mounted, UA_STRING("docs/a.txt"), false), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(testRefresh(driver, root), UA_STATUSCODE_GOOD);
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server_ft, file, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, driver);
     ck_assert_uint_eq(testRemove(driver, root), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, root, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, docs, &cls), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, docs, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server_ft, file, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
     UA_NodeId_clear(&root);
     UA_NodeId_clear(&docs);
     UA_NodeId_clear(&file);
@@ -7460,7 +7657,13 @@ START_TEST(temporaryHidingFailureRollsBack) {
         ck_assert_uint_eq(backendGetInfo(&ftd->backend.file, path, &info), UA_STATUSCODE_BADNOTFOUND);
         for(size_t i = 0; i < 6; i++) {
             ck_assert(!UA_NodeId_isNull(&deepTransferNodes[i]));
-            ck_assert(!nodeExists(deepTransferNodes[i]));
+            /* The constructor creates application-owned children. Only the
+             * temporary File itself belongs to the failing driver operation. */
+            ck_assert_int_eq(nodeExists(deepTransferNodes[i]), i != 0);
+        }
+        ck_assert_uint_eq(UA_Server_deleteNode(server_ft, deepTransferNodes[1], true),
+                          UA_STATUSCODE_GOOD);
+        for(size_t i = 0; i < 6; i++) {
             UA_NodeId_clear(&deepTransferNodes[i]);
         }
     }
@@ -7523,8 +7726,8 @@ START_TEST(temporaryReuseObject) {
     ck_assert_uint_eq(UA_FileTransferDriver_newTemporary(server_ft, &options, &description,
                           NULL, &second), UA_STATUSCODE_BADNODEIDEXISTS);
     ck_assert_uint_eq(testRemove(driver, existing), UA_STATUSCODE_GOOD);
-    ck_assert(nodeExists(existing));
-    ck_assert(readTimeoutValue(existing) == 5.0);
+    ck_assert(!nodeExists(existing));
+    ck_assert(!nodeExists(timeoutId));
 
     /* Other types are rejected */
     UA_NodeId plainFile = addFileTypeInstance(server_ft, "PlainFile");
@@ -8090,7 +8293,7 @@ int main(void) {
     tcase_add_test(tc_lifecycle, backendLivesUntilDriverFree);
     tcase_add_test(tc_lifecycle, constructorServesSharedSubtypeMethods);
     tcase_add_test(tc_lifecycle, constructorFailureLeavesBackendAndOutputs);
-    tcase_add_test(tc_lifecycle, failedRegistrationRetainsObjects);
+    tcase_add_test(tc_lifecycle, failedRegistrationCanRetry);
     tcase_add_test(tc_lifecycle, directoryLifetimeAndAutomaticRefresh);
     tcase_add_test(tc_lifecycle, disabledPeriodicRefresh);
     tcase_add_test(tc_lifecycle, activityTimeoutClosesIdleHandles);
@@ -8100,12 +8303,12 @@ int main(void) {
     tcase_add_test(tc_lifecycle, directoryBackendCastsFileBackend);
     tcase_add_test(tc_lifecycle, defaultNodeDescriptions);
     tcase_add_test(tc_lifecycle, entriesUseRootNamespace);
-    tcase_add_test(tc_lifecycle, reuseFileRestoresProperties);
+    tcase_add_test(tc_lifecycle, captureFileDeletesManagedProperties);
     tcase_add_test(tc_lifecycle, reuseDerivedPropertyDataTypes);
     tcase_add_test(tc_lifecycle, reuseNestedDirectoryStructure);
     tcase_add_test(tc_lifecycle, deleteRemovesReusedObjects);
-    tcase_add_test(tc_lifecycle, reusedObjectsRestoreDestructorContexts);
-    tcase_add_test(tc_lifecycle, createdObjectRestoresDestructorContext);
+    tcase_add_test(tc_lifecycle, reusedObjectsKeepDestructorContexts);
+    tcase_add_test(tc_lifecycle, createdObjectKeepsDestructorContext);
     tcase_add_test(tc_lifecycle, reuseRejectsConflictingDriversAndTypes);
     tcase_add_test(tc_lifecycle, driverLimitsAndSessionCleanupAreIndependent);
     tcase_add_test(tc_lifecycle, crossDriverCopyUsesDestinationPolicyAndBudget);
@@ -8162,6 +8365,11 @@ int main(void) {
     tcase_add_test(tc_dir, changedListingDoesNotBypassAccessCallbacks);
     tcase_add_test(tc_dir, unmirroredEntriesDoNotBypassAccessCallbacks);
     tcase_add_test(tc_dir, dirDelete);
+    tcase_add_test(tc_dir, dirDeleteSharedFile);
+    tcase_add_test(tc_dir, dirTransferRoot);
+    tcase_add_test(tc_dir, dirDeniedRemovalPreservesFiles);
+    tcase_add_test(tc_dir, retryTransferredPropertyCleanup);
+    tcase_add_test(tc_dir, dirLockedChildBlocksDriverCleanup);
     tcase_add_test(tc_dir, dirMoveOrCopy);
     tcase_add_test(tc_dir, crossMountMoveCopy);
     tcase_add_test(tc_dir, crossMountReadOnlySource);
@@ -8180,7 +8388,7 @@ int main(void) {
     tcase_add_test(tc_dir, mountRejectsUnknownNamespace);
     tcase_add_test(tc_dir, mountSkipsUnreadableEntries);
     tcase_add_test(tc_dir, scanSummaryLoggedOnChange);
-    tcase_add_test(tc_dir, removalReleasesValueSources);
+    tcase_add_test(tc_dir, removalDeletesOwnedProperties);
     tcase_add_test(tc_dir, copyFailsOnDestinationClose);
     tcase_add_test(tc_dir, maxNodesCountsRoot);
     tcase_add_test(tc_dir, failedListingKeepsTree);

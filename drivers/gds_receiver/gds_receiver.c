@@ -86,7 +86,7 @@ UA_GDSTransaction_findCertificateGroup(UA_GDSTransaction *transaction,
 
 /* Returns the appropriate CertificateGroup from the transaction.
  * If the CertificateGroup does not exist in the transaction, it will be created. */
-static UA_CertificateGroup*
+UA_CertificateGroup *
 UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
                                       const UA_CertificateGroup *certGroup) {
     if(!transaction || !certGroup || !UA_GDSReceiver_hasTrustList(certGroup))
@@ -1776,8 +1776,14 @@ static void
 UA_GDSReceiver_stop(UA_Driver *drv) {
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
     if(ctx->initialized) {
-        UA_GDSReceiver_stopTrustLists(ctx);
-        clearNS0PushManagement(ctx);
+        UA_StatusCode res = UA_GDSReceiver_stopTrustLists(ctx);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_WARNING(UA_Server_getConfig(drv->server)->logging, UA_LOGCATEGORY_SERVER,
+                           "GDS TrustList cleanup deferred: %s", UA_StatusCode_name(res));
+        res = clearNS0PushManagement(ctx);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_WARNING(UA_Server_getConfig(drv->server)->logging, UA_LOGCATEGORY_SERVER,
+                           "GDS PushManagement cleanup deferred: %s", UA_StatusCode_name(res));
         ctx->initialized = false;
     }
     if(ctx->pendingDelayedCallbacks > 0)
@@ -1799,8 +1805,12 @@ UA_GDSReceiver_free(UA_Driver *drv) {
     }
 
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)drv;
-    UA_GDSReceiver_stopTrustLists(ctx);
-    UA_GDSReceiver_clearSavedVariables(ctx);
+    UA_StatusCode res = UA_GDSReceiver_stopTrustLists(ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = clearNS0PushManagement(ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     UA_GDSTransaction_clear(&ctx->transaction);
     UA_KeyValueMap_clear(&drv->params);
 

@@ -3,6 +3,40 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Extended access flags in the nodestore
+
+`UA_VariableNode` now stores bits 8 through 31 of `AccessLevelEx` in
+`accessLevelExFlags`. The low byte remains in `accessLevel`. Rebuild custom
+nodestores with the updated header, initialize the new field to zero and
+preserve it when copying nodes.
+
+### Node ownership and locking
+
+Node constructors use the current owner, which defaults to the application
+(`NULL`). Use `UA_Server_pushNodeOwner` and `UA_Server_popNodeOwner` to create
+nodes for a registered driver or the server. `UA_Server_getCurrentNodeOwner`
+returns the active owner. The current session still determines access rights.
+
+`UA_Server_getNodeOwner` returns a node's owner. `UA_Server_transferNodeOwnership`
+checks the expected previous owner and transfers one node to the current
+owner, preserving its locks. Only the current owner can use
+`UA_Server_setNodeLocks` to replace the mask read by `UA_Server_getNodeLocks`.
+Locks protect the context, callbacks and deletion, including through the C API.
+Custom nodestores must preserve `UA_NodeHead.ownerIndex` and
+`UA_NodeHead.lockMask` when copying nodes.
+
+Recursive deletion stops at ownership boundaries and preserves children
+with another surviving parent of the same owner. The server checks delete
+access and locks for every node selected for removal before running any
+destructors. Access control plugins can now receive `allowDeleteNode` for
+descendants and during `UA_Server_checkDeleteNode`.
+
+Register drivers before they create or capture nodes. A driver must delete
+or transfer its nodes before being freed. In particular, FileTransfer can
+take ownership of existing application nodes at first start and delete them
+when the driver is freed. Use `UA_Server_getNodeOwner` to identify the driver
+of a captured Object. Its context remains available to the application.
+
 ### Optional Nodestore callbacks for editing and browsing references
 
 `UA_Nodestore` has a new optional callback. `editReference` adds or removes
@@ -12,11 +46,13 @@ server uses `getEditNode` as before. Custom nodestores can omit the callback
 from a designated initializer or leave it unset after zero-initialization.
 When filling uninitialized storage field by field, set it to `NULL` if unused.
 
-The optional `browseReferences` callback adds references to Browse and
-BrowseNext results after the references stored on the node. A nodestore can
-use it to expose references maintained separately by `editReference`. The
-server keeps the callback's opaque token in the session's continuation point.
-Leave `browseReferences` set to `NULL` to browse only the node's references.
+The optional `getAdditionalReferences` callback replaces `browseReferences`.
+Browse and BrowseNext call it after processing the references stored on the
+node. Custom nodestores return one array-backed `UA_NodeReferenceKind` per
+call and use a `UA_Guid` to resume within or between kinds. The server
+resolves local targets, filters by node class and builds the requested
+reference descriptions. For remote targets it can return the ExpandedNodeId,
+reference type and direction.
 
 ### Policy-provided certificate hash for session signatures
 

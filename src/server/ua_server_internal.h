@@ -104,9 +104,16 @@ typedef struct RegisteredServerRecord {
 
 typedef struct session_list_entry {
     UA_DelayedCallback cleanupCallback;
+    UA_Boolean cleanupAfterPop;
+    UA_Boolean notifyingCreation;
     LIST_ENTRY(session_list_entry) pointers;
+    ZIP_ENTRY(session_list_entry) idTreeEntry;
+    ZIP_ENTRY(session_list_entry) tokenTreeEntry;
     UA_Session session;
 } session_list_entry;
+
+ZIP_HEAD(UA_SessionIdTree, session_list_entry);
+ZIP_HEAD(UA_SessionTokenTree, session_list_entry);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 
@@ -128,6 +135,32 @@ typedef struct {
 } UA_ModelChangeAccumulator;
 
 #endif
+
+/* Transport metadata for the request being dispatched. Local calls start with
+ * an empty context. A nested request saves and restores the entire context. */
+typedef struct {
+    const UA_RequestHeader *header;
+    UA_SecureChannel *channel;
+    UA_UInt64 responseToken;
+    UA_UInt32 uacpRequestId;
+} UA_RequestContext;
+
+/* Driver slots remain valid through detach while nodes still refer to them. */
+typedef struct {
+    const void *owner;
+    size_t uses; /* Registration, live nodes and in-progress operations */
+    UA_Boolean registered;
+} UA_NodeOwnerSlot;
+
+#ifndef UA_MAX_NODE_OWNERS
+# define UA_MAX_NODE_OWNERS 64
+#endif
+#if UA_MAX_NODE_OWNERS < 2 || UA_MAX_NODE_OWNERS > 256
+# error UA_MAX_NODE_OWNERS must be between 2 and 256
+#endif
+#define UA_NODEOWNER_SERVER      0
+#define UA_NODEOWNER_APPLICATION 1
+#define UA_NODEOWNER_FIRSTDRIVER 2
 
 struct UA_Server {
     /* Config */
@@ -162,8 +195,18 @@ struct UA_Server {
     UA_DataTypeArray *customTypes_internal;
     size_t customTypes_internalSize;
 
+    /* Node ownership. Internal scopes save the previous index locally. */
+#define UA_NODEOWNERSTACK_MAX 16
+    UA_NodeOwnerSlot nodeOwners[UA_MAX_NODE_OWNERS];
+    UA_Byte currentOwner;
+    UA_Byte ownerStack[UA_NODEOWNERSTACK_MAX];
+    UA_Byte ownerStackDepth;
+    UA_Byte ownerPopLimit;
+
     /* Session Management */
-    LIST_HEAD(session_list, session_list_entry) sessions;
+    LIST_HEAD(session_list, session_list_entry) sessions; /* Live sessions, newest first */
+    struct UA_SessionIdTree sessionsById;
+    struct UA_SessionTokenTree sessionsByToken;
     UA_UInt32 sessionCount;
     UA_UInt32 activeSessionCount;
     UA_UInt32 sessionCleanupPending;
@@ -171,9 +214,18 @@ struct UA_Server {
     /* Session for local access to the services for upkeep and the C API. Comes
      * equipped with all possible access rights (Session Id: 1). */
     UA_Session adminSession;
+    UA_Session nullSession; /* Unregistered, never activated, with a null NodeId */
 
-    /* Non-NULL during the processing of a request */
-    const UA_RequestHeader *currentRequest;
+#define UA_SESSIONSTACK_MAX 16
+    /* Slot zero holds admin. The last slot is reserved for notification callbacks. */
+    UA_Session *sessionStack[UA_SESSIONSTACK_MAX + 2];
+    UA_Byte sessionStackDepth;
+    /* First depth public pop can remove. Zero is the unscoped base.
+     * Each push saves the enclosing limit for restoration on pop. */
+    UA_Byte sessionPopLimit;
+    UA_Byte savedPopLimits[UA_SESSIONSTACK_MAX];
+
+    UA_RequestContext currentRequest;
 
     /* All server-side SecureChannels. Direct transports remain outside the
      * hard UASC token lifecycle and statistics. */
@@ -408,10 +460,10 @@ UA_SecureChannel_getBuiltinAttribute(UA_SecureChannel *channel,
 
 UA_StatusCode
 getNamespaceByName(UA_Server *server, const UA_String namespaceUri,
-                   size_t *foundIndex);
+                   UA_UInt16 *foundIndex);
 
 UA_StatusCode
-getNamespaceByIndex(UA_Server *server, const size_t namespaceIndex,
+getNamespaceByIndex(UA_Server *server, const UA_UInt16 namespaceIndex,
                     UA_String *foundUri);
 
 UA_StatusCode
@@ -430,15 +482,34 @@ UA_Session_remove(UA_Server *server, UA_Session *session,
 void
 cleanupSessions(UA_Server *server, UA_DateTime nowMonotonic);
 
+/* Registered sessions, without timeout or channel-binding checks. */
 UA_Session *
-getSessionByToken(UA_Server *server, const UA_NodeId *token);
+findSessionById(UA_Server *server, const UA_NodeId *sessionId);
 
-/* Lookup without applying lifetime or channel-binding checks. */
 UA_Session *
 findSessionByToken(UA_Server *server, const UA_NodeId *token);
 
+/* Update a network session and its token index together under the server lock. */
+UA_StatusCode
+replaceSessionAuthenticationToken(UA_Server *server, UA_Session *session,
+                                  const UA_NodeId *token);
+
+/* Return the current session if it is registered (or admin) and still live. */
+UA_Session *
+currentSessionIfLive(UA_Server *server);
+
+/* Apply the session timeout as well. */
 UA_Session *
 getSessionById(UA_Server *server, const UA_NodeId *sessionId);
+
+UA_Session *
+getSessionByToken(UA_Server *server, const UA_NodeId *token);
+
+/* Session management in the public C API accepts NULL for the admin session. */
+static UA_INLINE UA_Session *
+getSessionByIdOrAdmin(UA_Server *server, const UA_NodeId *sessionId) {
+    return sessionId ? getSessionById(server, sessionId) : &server->adminSession;
+}
 
 /*****************/
 /* Node Handling */
@@ -447,10 +518,9 @@ getSessionById(UA_Server *server, const UA_NodeId *sessionId);
 /* Calls the callback with the node retrieved from the nodestore on top of the
  * stack. Either a copy or the original node for in-situ editing. Depends on
  * multithreading and the nodestore.*/
-typedef UA_StatusCode (*UA_EditNodeCallback)(UA_Server*, UA_Session*,
-                                             UA_Node *node, void*);
+typedef UA_StatusCode (*UA_EditNodeCallback)(UA_Node *node, void *data);
 UA_StatusCode
-editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+editNode(UA_Server *server, const UA_NodeId *nodeId,
          UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
          UA_BrowseDirection referenceDirections,
          UA_EditNodeCallback callback, void *data);
@@ -458,8 +528,8 @@ editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
 /* Search for a child with a given browseNamee. Returns the first match. Does
  * not touch outChildNodeId if no child is found. */
 UA_StatusCode
-findChildByBrowsename(UA_Server *server, UA_Session *session,
-                      const UA_NodeId parentId, UA_NodeClass nodeClassMask,
+findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
+                      UA_NodeClass nodeClassMask,
                       const UA_Byte refType, const UA_NodeId refTypeId,
                       const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId);
@@ -614,6 +684,16 @@ isNodeInTree_singleRef(UA_Server *server, const UA_NodeId *leafNode,
 /* Returns an array with the hierarchy of nodes. The start nodes can be returned
  * as well. The returned array starts at the leaf and continues "upwards" or
  * "downwards". Duplicate entries are removed. */
+UA_BrowseResult
+browse(UA_Server *server, UA_UInt32 maxReferences, const UA_BrowseDescription *bd);
+
+UA_StatusCode
+browseRecursiveInternal(UA_Server *server, UA_Boolean checkAccess,
+                        size_t startNodesSize, const UA_NodeId *startNodes,
+                        UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
+                        UA_UInt32 nodeClassMask, UA_Boolean includeStartNodes,
+                        size_t *resultsSize, UA_ExpandedNodeId **results);
+
 UA_StatusCode
 browseRecursive(UA_Server *server, size_t startNodesSize, const UA_NodeId *startNodes,
                 UA_BrowseDirection browseDirection, const UA_ReferenceTypeSet *refTypes,
@@ -673,21 +753,17 @@ sendResponse(UA_Server *server, UA_SecureChannel *channel,
              UA_UInt64 responseToken, UA_Response *response,
              const UA_DataType *responseType);
 
-typedef void (*UA_ServiceOperation)(UA_Server *server, UA_Session *session,
-                                    const void *context,
-                                    const void *requestOperation,
-                                    void *responseOperation);
+typedef void (*UA_ServiceOperation)(UA_Server *server, const void *context,
+                                    const void *request, void *response);
 
-/* Many services come as an array of operations. This function generalizes the
- * processing of the operations. */
 UA_StatusCode
-allocProcessServiceOperations(UA_Server *server, UA_Session *session,
-                              UA_ServiceOperation operationCallback,
-                              const void *context,
-                              const size_t *requestOperations,
-                              const UA_DataType *requestOperationsType,
-                              size_t *responseOperations,
-                              const UA_DataType *responseOperationsType)
+processServiceOperations(UA_Server *server,
+                         UA_ServiceOperation operationCallback,
+                         const void *context,
+                         const size_t *requestOperations,
+                         const UA_DataType *requestOperationsType,
+                         size_t *responseOperations,
+                         const UA_DataType *responseOperationsType)
     UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT;
 
 /*********************/
@@ -700,12 +776,88 @@ allocProcessServiceOperations(UA_Server *server, UA_Session *session,
 void lockServer(UA_Server *server);
 void unlockServer(UA_Server *server);
 
+/* All stack operations require the server lock. Pushing NULL masks the caller with nullSession. */
+static UA_INLINE UA_Session *
+currentSession(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    return server->sessionStack[server->sessionStackDepth];
+}
+
+UA_StatusCode pushSession(UA_Server *server, UA_Session *session);
+void popSession(UA_Server *server);
+
+/* Internal owner scopes use the C stack. Pin the slot across callbacks. */
+#define UA_WITH_NODEOWNER(server, index, call) do {                  \
+    UA_Byte savedOwner = (server)->currentOwner;                     \
+    (server)->currentOwner = (index);                                \
+    retainNodeOwner(server, (server)->currentOwner);                 \
+    (void)(call);                                                    \
+    releaseNodeOwner(server, (server)->currentOwner);                \
+    (server)->currentOwner = savedOwner;                             \
+} while(0)
+
+/* Hide both stacks from public pop and unwind pushes left by a callback. */
+void unwindSessionCallback(UA_Server *server);
+void unwindNodeOwners(UA_Server *server);
+
+typedef struct {
+    UA_Byte sessionLimit;
+    UA_Byte ownerLimit;
+    UA_Byte owner;
+} UA_CallbackContext;
+
+static UA_INLINE UA_CallbackContext
+enterSessionCallback(UA_Server *server) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_CallbackContext saved = {server->sessionPopLimit, server->ownerPopLimit,
+                                server->currentOwner};
+    server->sessionPopLimit = (UA_Byte)(server->sessionStackDepth + 1);
+    server->ownerPopLimit = server->ownerStackDepth;
+    server->currentOwner = UA_NODEOWNER_APPLICATION;
+    return saved;
+}
+
+static UA_INLINE void
+leaveSessionCallback(UA_Server *server, UA_CallbackContext saved) {
+    if(server->ownerStackDepth > server->ownerPopLimit)
+        unwindNodeOwners(server);
+    if(server->sessionStackDepth >= server->sessionPopLimit)
+        unwindSessionCallback(server);
+    server->currentOwner = saved.owner;
+    server->ownerPopLimit = saved.ownerLimit;
+    server->sessionPopLimit = saved.sessionLimit;
+}
+
+#define UA_SESSION_CALLBACK(server, call) do {                       \
+    UA_CallbackContext savedContext = enterSessionCallback(server);  \
+    (void)(call);                                                    \
+    leaveSessionCallback(server, savedContext);                      \
+} while(0)
+
+/* Return the active caller, or NULL with the session error in status. */
+UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
+
 /******************************************/
 /* Internal function calls, without locks */
 /******************************************/
+/* With a driver, skip roots that have disappeared or changed owner. */
+UA_StatusCode
+checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
+                const UA_Driver *driver);
+
+UA_StatusCode
+deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
+                             UA_Boolean deleteReferences, const UA_Driver *driver);
+
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences);
+
+UA_StatusCode
+addReference(UA_Server *server, const UA_NodeId sourceId,
+             const UA_NodeId refTypeId,
+             const UA_ExpandedNodeId targetId,
+             UA_Boolean isForward);
 
 UA_StatusCode
 addRef(UA_Server *server, const UA_NodeId sourceId,
@@ -724,8 +876,23 @@ addRefWithSession(UA_Server *server, UA_Session *session, const UA_NodeId *sourc
                   UA_Boolean forward);
 
 UA_StatusCode
-setVariableNode_callbackValueSource(UA_Server *server, const UA_NodeId nodeId,
-                                    const UA_CallbackValueSource evs);
+addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
+                                   UA_NodeId requestedNewNodeId, UA_NodeId parentNodeId,
+                                   UA_NodeId referenceTypeId, UA_QualifiedName browseName,
+                                   UA_NodeId typeDefinition, const UA_VariableAttributes *attr,
+                                   UA_CallbackValueSource evs, void *nodeContext,
+                                   UA_NodeId *outNewNodeId);
+
+/* If requested, lock the callback and any supplied context in the same edit. */
+UA_StatusCode
+setVariableNode_callbackValueSourceEx(UA_Server *server, const UA_NodeId nodeId,
+                                      UA_CallbackValueSource evs, void *nodeContext,
+                                      UA_Boolean lock);
+
+static UA_INLINE UA_StatusCode
+setServerCallbackValueSource(UA_Server *server, UA_NodeId id, UA_CallbackValueSource source) {
+    return setVariableNode_callbackValueSourceEx(server, id, source, NULL, true);
+}
 
 UA_StatusCode
 setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
@@ -733,8 +900,8 @@ setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
                                     const UA_ValueSourceNotifications *notifications);
 
 UA_StatusCode
-setMethodNode_callback(UA_Server *server, const UA_NodeId methodNodeId,
-                       UA_MethodCallback methodCallback);
+setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
+                         UA_MethodCallback methodCallback, UA_Boolean lock);
 
 /* OutputArguments metadata is resolved dynamically and may have changed. */
 static UA_INLINE UA_StatusCode
@@ -750,74 +917,83 @@ UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle);
 
+#ifdef UA_ENABLE_PUBSUB
 UA_StatusCode
-writeAttribute(UA_Server *server, UA_Session *session,
-               const UA_NodeId *nodeId, const UA_AttributeId attributeId,
-               const void *attr, const UA_DataType *attr_type);
+checkTargetVariables(UA_Server *server, const UA_TargetVariablesDataType *targets);
+#endif
 
-#define UA_WRITEATTRIBUTEFUNCS(ATTR, ATTRID, TYPE, TYPENAME)            \
-    static UA_INLINE UA_StatusCode                                      \
-    write##ATTR##Attribute(UA_Server *server, const UA_NodeId nodeId,   \
-                           const TYPE value) {                          \
-        return writeAttribute(server, &server->adminSession, &nodeId,   \
-                              ATTRID, &value, &UA_TYPES[UA_TYPES_##TYPENAME]); \
-    }                                                                   \
-    static UA_INLINE UA_StatusCode                                      \
-    write##ATTR##AttributeWithSession(UA_Server *server, UA_Session *session, \
-                                      const UA_NodeId nodeId, const TYPE value) { \
-        return writeAttribute(server, session, &nodeId, ATTRID, &value, \
-                              &UA_TYPES[UA_TYPES_##TYPENAME]);          \
-    }
+UA_Boolean
+Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
+               UA_DataValue *dv, UA_Boolean *nonNullable);
 
-static UA_INLINE UA_StatusCode
-writeValueAttribute(UA_Server *server, const UA_NodeId nodeId,
-                    const UA_Variant *value) {
-    return writeAttribute(server, &server->adminSession, &nodeId,
-                          UA_ATTRIBUTEID_VALUE, value, &UA_TYPES[UA_TYPES_VARIANT]);
+UA_Boolean
+Operation_ReadWithNode(UA_Server *server, const UA_Node *node, UA_TimestampsToReturn ttr,
+                       const UA_ReadValueId *rvi, UA_DataValue *dv, UA_Boolean *nonNullable);
+
+/* Synchronous facades. Initialize the result before calling. The caller holds
+ * the service mutex and keeps any supplied node alive for the entire read. */
+void
+readNoAsyncWithNode(UA_Server *server, const UA_Node *node, UA_TimestampsToReturn ttr,
+                    const UA_ReadValueId *rvi, UA_DataValue *result);
+
+static UA_INLINE void
+readNoAsync(UA_Server *server, UA_TimestampsToReturn ttr,
+            const UA_ReadValueId *rvi, UA_DataValue *result) {
+    readNoAsyncWithNode(server, NULL, ttr, rvi, result);
 }
 
-UA_WRITEATTRIBUTEFUNCS(IsAbstract, UA_ATTRIBUTEID_ISABSTRACT, UA_Boolean, BOOLEAN)
-UA_WRITEATTRIBUTEFUNCS(ValueRank, UA_ATTRIBUTEID_VALUERANK, UA_Int32, INT32)
-UA_WRITEATTRIBUTEFUNCS(AccessLevel, UA_ATTRIBUTEID_ACCESSLEVEL, UA_Byte, BYTE)
-UA_WRITEATTRIBUTEFUNCS(MinimumSamplingInterval, UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
-                       UA_Double, DOUBLE)
-
-UA_DataValue
-readWithSession(UA_Server *server, UA_Session *session,
-                const UA_ReadValueId *item,
-                UA_TimestampsToReturn timestampsToReturn);
-
-/* Execute attribute operations for a node that is already borrowed from the
- * nodestore. These are the pointer-based cores of Operation_Read and
- * Operation_Write. The caller must hold the service mutex and keep the node
- * alive for the duration of the call. */
-UA_Boolean
-Operation_ReadWithNode(UA_Server *server, UA_Session *session,
-                       const UA_Node *node, UA_TimestampsToReturn ttr,
-                       const UA_ReadValueId *rvi, UA_DataValue *dv,
-                       UA_Boolean *nonNullable);
-
-UA_Boolean
-Operation_WriteWithNode(UA_Server *server, UA_Session *session,
-                        UA_Node *node, const UA_WriteValue *wv,
-                        UA_StatusCode *result);
-
-/* Synchronous facades. Results must be initialized. The optional node is
- * borrowed for the duration of the read. All require the service mutex. */
-void
-readNoAsync(UA_Server *server, UA_Session *session, const UA_Node *node,
-            UA_TimestampsToReturn ttr, const UA_ReadValueId *rvi,
-            UA_DataValue *result);
+/* Attribute service entry points for callers holding the service mutex.
+ * They use the current session, just like the public API. */
+UA_StatusCode
+readAttribute(UA_Server *server, const UA_NodeId *id, UA_AttributeId attrId, void *out);
 
 UA_StatusCode
-writeNoAsync(UA_Server *server, UA_Session *session, const UA_WriteValue *value);
+writeAttribute(UA_Server *server, const UA_NodeId *id, UA_AttributeId attrId,
+               const void *value, const UA_DataType *type, UA_WriteOrigin origin);
 
-void
-callNoAsync(UA_Server *server, UA_Session *session,
-            const UA_CallMethodRequest *request, UA_CallMethodResult *result);
+static UA_INLINE UA_StatusCode
+writeValueAttribute(UA_Server *server, UA_NodeId id, const UA_Variant *value) {
+    return writeAttribute(server, &id, UA_ATTRIBUTEID_VALUE, value,
+                          &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_SERVICE);
+}
+
+#define UA_WRITEATTRIBUTEFUNC(ATTR, ATTRID, TYPE, TYPENAME)             \
+    static UA_INLINE UA_StatusCode                                      \
+    write##ATTR##Attribute(UA_Server *server, UA_NodeId id, TYPE value) { \
+        return writeAttribute(server, &id, ATTRID, &value,               \
+                              &UA_TYPES[UA_TYPES_##TYPENAME], UA_WRITE_SERVICE); \
+    }
+
+UA_WRITEATTRIBUTEFUNC(ValueRank, UA_ATTRIBUTEID_VALUERANK, UA_Int32, INT32)
+UA_WRITEATTRIBUTEFUNC(AccessLevel, UA_ATTRIBUTEID_ACCESSLEVEL, UA_Byte, BYTE)
+UA_WRITEATTRIBUTEFUNC(MinimumSamplingInterval, UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
+                      UA_Double, DOUBLE)
+#undef UA_WRITEATTRIBUTEFUNC
 
 UA_StatusCode
-readValueAttributeRaw(UA_Server *server, UA_Session *session,
+readObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                   UA_Variant *value);
+
+UA_StatusCode
+writeObjectProperty(UA_Server *server, UA_NodeId objectId, UA_QualifiedName propertyName,
+                    const UA_Variant *value, UA_WriteOrigin origin);
+
+UA_StatusCode
+writeNoAsync(UA_Server *server, const UA_WriteValue *value, UA_WriteOrigin origin);
+
+/* Only for values maintained by the server, including read-only properties. */
+static UA_INLINE UA_StatusCode
+writeServerProperty(UA_Server *server, UA_NodeId id, const UA_Variant *value) {
+    return writeAttribute(server, &id, UA_ATTRIBUTEID_VALUE, value,
+                          &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_SERVER_PROPERTY);
+}
+
+void
+callNoAsync(UA_Server *server, const UA_CallMethodRequest *request,
+            UA_CallMethodResult *result);
+
+UA_StatusCode
+readValueAttributeRaw(UA_Server *server,
                       const UA_VariableNode *node, UA_DataValue *result);
 
 void
@@ -825,17 +1001,16 @@ Operation_Read_complete(UA_Server *server, UA_DataValue *value,
                         UA_TimestampsToReturn ttr, UA_UInt32 attributeId,
                         UA_Boolean nonNullable);
 
-UA_StatusCode
-readWithReadValue(UA_Server *server, const UA_NodeId *nodeId,
-                  const UA_AttributeId attributeId, void *v);
-
-UA_StatusCode
-readObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                   const UA_QualifiedName propertyName,
-                   UA_Variant *value);
+UA_Boolean
+canBrowseNode(UA_Server *server, const UA_Node *node);
 
 UA_BrowsePathResult
 translateBrowsePathToNodeIds(UA_Server *server, const UA_BrowsePath *browsePath);
+
+/* Return the first matching node along one forward reference. */
+UA_StatusCode
+browseSingleTarget(UA_Server *server, UA_NodeId origin, UA_NodeId referenceType,
+                   UA_QualifiedName targetName, UA_NodeId *target);
 
 /* Translate from a node that is already borrowed from the nodestore. The
  * caller must hold the service mutex and keep the node alive for the duration
@@ -868,14 +1043,10 @@ UA_BrowsePathResult
 browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath);
 
-UA_StatusCode
-writeObjectProperty(UA_Server *server, const UA_NodeId objectId,
-                    const UA_QualifiedName propertyName, const UA_Variant value);
-
-UA_StatusCode
-writeObjectProperty_scalar(UA_Server *server, const UA_NodeId objectId,
-                                     const UA_QualifiedName propertyName,
-                                     const void *value, const UA_DataType *type);
+static UA_INLINE UA_Boolean
+nodeHasAnyLock(const UA_NodeHead *head, UA_NodeLockMask locks) {
+    return (head->lockMask & locks) != 0;
+}
 
 UA_StatusCode
 getNodeContext(UA_Server *server, UA_NodeId nodeId, void **nodeContext);
@@ -911,6 +1082,7 @@ typedef struct {
     UA_ConnectionState state;
     uintptr_t connectionId;
     UA_ConnectionManager *connectionManager;
+    UA_String serverUrl; /* Points into the server config */
 } UA_ServerConnection;
 
 typedef struct UA_BinaryProtocolManager UA_BinaryProtocolManager;
@@ -920,6 +1092,7 @@ typedef UA_StatusCode
 
 typedef void
 (*UA_BinaryProtocolManagerAddDiscoveryUrl)(UA_BinaryProtocolManager *bpm,
+                                           const UA_ServerConnection *sc,
                                            const UA_KeyValueMap *params);
 
 struct UA_BinaryProtocolManager {
@@ -931,6 +1104,11 @@ struct UA_BinaryProtocolManager {
 
     UA_ServerConnection serverConnections[UA_MAXSERVERCONNECTIONS];
     size_t serverConnectionsSize;
+    UA_String openingUrl; /* For the server sockets currently being opened */
+
+    /* Discovery urls to be removed when the server sockets are closed */
+    UA_String *discoveryUrls;
+    size_t discoveryUrlsSize;
 
     /* SecureChannels */
     TAILQ_HEAD(, UA_SecureChannel) channels;
@@ -992,6 +1170,9 @@ deleteServerSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 #ifdef UA_ENABLE_PUBSUB
 UA_Driver * UA_PubSubManager_new(UA_Server *server);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode initPubSubNS0(UA_Server *server);
+#endif
 #endif
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
@@ -1061,8 +1242,7 @@ browseRecursiveRefTree(UA_Server *server, RefTree *rt,
 /***************************************/
 
 UA_StatusCode
-readValueAttribute(UA_Server *server, UA_Session *session,
-                   const UA_VariableNode *vn, UA_DataValue *v);
+readValueAttribute(UA_Server *server, const UA_VariableNode *vn, UA_DataValue *v);
 
 /* Test whether the value matches a variable definition given by
  * - datatype
@@ -1074,7 +1254,7 @@ readValueAttribute(UA_Server *server, UA_Session *session,
  *
  * The reason is set whenever the return value is false */
 UA_Boolean
-compatibleValue(UA_Server *server, UA_Session *session, const UA_NodeId *targetDataTypeId,
+compatibleValue(UA_Server *server, const UA_NodeId *targetDataTypeId,
                 UA_Int32 targetValueRank, size_t targetArrayDimensionsSize,
                 const UA_UInt32 *targetArrayDimensions, const UA_Variant *value,
                 const UA_NumericRange *range, const char **reason);
@@ -1107,7 +1287,7 @@ compatibleValueArrayDimensions(const UA_Variant *value, size_t targetArrayDimens
                                const UA_UInt32 *targetArrayDimensions);
 
 UA_Boolean
-compatibleValueRankArrayDimensions(UA_Server *server, UA_Session *session,
+compatibleValueRankArrayDimensions(UA_Server *server,
                                    UA_Int32 valueRank, size_t arrayDimensionsSize);
 
 UA_Boolean
@@ -1120,13 +1300,12 @@ struct BrowseOpts {
 
 /* Return all matching references without creating a continuation point. */
 UA_BrowseResult
-browseAll(UA_Server *server, UA_Session *session, const UA_BrowseDescription *bd);
+browseAll(UA_Server *server, const UA_BrowseDescription *bd);
 
 /* Browse a node already borrowed from the nodestore. The caller must hold the
  * service mutex and keep the node alive for the duration of the operation. */
 void
-Operation_BrowseWithNode(UA_Server *server, UA_Session *session,
-                         const UA_Node *node,
+Operation_BrowseWithNode(UA_Server *server, const UA_Node *node,
                          const void *context /* UA_UInt32 */,
                          const void *request /* UA_BrowseDescription */,
                          void *response /* UA_BrowseResult */);
@@ -1151,7 +1330,8 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass,
         void *nodeContext, UA_NodeId *outNewNodeId);
 
 UA_StatusCode
-addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
+addMethodNode(UA_Server *server, UA_Boolean lock,
+              const UA_NodeId requestedNewNodeId,
               const UA_NodeId parentNodeId, const UA_NodeId referenceTypeId,
               const UA_QualifiedName browseName,
               const UA_MethodAttributes *attr, UA_MethodCallback method,
@@ -1173,12 +1353,12 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
 
 /* Creates a new node in the nodestore. */
 UA_StatusCode
-addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
+addNode_raw(UA_Server *server, void *nodeContext,
             const UA_AddNodesItem *item, UA_NodeId *outNewNodeId);
 
 /* Check the reference to the parent node; Add references. */
 UA_StatusCode
-addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId);
 
@@ -1186,19 +1366,18 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
  * defining references and runs the early constructors. Deletes the raw node
  * on failure. */
 UA_StatusCode
-addNode_prepare(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId);
 
 /* Type-check type-definition; Run the constructors */
 UA_StatusCode
-addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId);
+addNode_finish(UA_Server *server, const UA_NodeId *nodeId);
 
 /* Call the global early constructor after the defining references have been
  * added and before automatic child instantiation. */
 UA_StatusCode
-callEarlyConstructors(UA_Server *server, UA_Session *session,
-                      const UA_NodeId *nodeId);
+callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId);
 
 /**********************/
 /* Create Namespace 0 */
@@ -1226,8 +1405,7 @@ UA_StatusCode writeNs0MaxTrustListSize(UA_Server *server);
 #ifdef UA_ENABLE_DIAGNOSTICS
 void createSessionObject(UA_Server *server, UA_Session *session);
 
-void createSubscriptionObject(UA_Server *server, UA_Session *session,
-                              UA_Subscription *sub);
+void createSubscriptionObject(UA_Server *server, UA_Subscription *sub);
 
 UA_StatusCode
 readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
@@ -1310,14 +1488,32 @@ UA_NODESTORE_GETFROMREF(UA_Server *server, UA_NodePointer target) {
 #define UA_NODESTORE_GETCOPY(server, nodeid, outnode)                      \
     server->config.nodestore->getNodeCopy(server->config.nodestore, nodeid, outnode)
 
-#define UA_NODESTORE_INSERT(server, node, addedNodeId)                    \
-    server->config.nodestore->insertNode(server->config.nodestore, node, addedNodeId)
+UA_StatusCode
+getDriverOwnerIndex(UA_Server *server, const UA_Driver *driver, UA_Byte *index);
+
+static UA_INLINE const void *
+nodeOwnerPointer(UA_Server *server, UA_Byte index) {
+    return server->nodeOwners[index].owner;
+}
+
+static UA_INLINE void
+retainNodeOwner(UA_Server *server, UA_Byte index) {
+    if(index >= UA_NODEOWNER_FIRSTDRIVER)
+        server->nodeOwners[index].uses++;
+}
+
+static UA_INLINE void
+releaseNodeOwner(UA_Server *server, UA_Byte index) {
+    if(index < UA_NODEOWNER_FIRSTDRIVER)
+        return;
+    UA_NodeOwnerSlot *slot = &server->nodeOwners[index];
+    UA_assert(slot->uses > 0);
+    if(--slot->uses == 0)
+        slot->owner = NULL;
+}
 
 #define UA_NODESTORE_REPLACE(server, node)                              \
     server->config.nodestore->replaceNode(server->config.nodestore, node)
-
-#define UA_NODESTORE_REMOVE(server, nodeId)                             \
-    server->config.nodestore->removeNode(server->config.nodestore, nodeId)
 
 #define UA_NODESTORE_GETREFERENCETYPEID(server, index)                  \
     server->config.nodestore->getReferenceTypeId(server->config.nodestore, index)

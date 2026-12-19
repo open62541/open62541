@@ -30,10 +30,10 @@ loadTypesA(UA_Server *server, UA_Boolean copy) {
     UA_UInt16 indexes[sizeof(namespace_runtime_a_generated_namespaceUris) / sizeof(UA_String)] = {0};
     for(size_t i = 0; i < sizeof(indexes) / sizeof(UA_UInt16); i++) {
         if(!namespace_runtime_a_generated_namespaceUris[i].length) continue;
-        size_t index;
+        UA_UInt16 index;
         UA_StatusCode res = UA_Server_getNamespaceByName(server, namespace_runtime_a_generated_namespaceUris[i], &index);
         if(res) return res;
-        indexes[i] = (UA_UInt16)index;
+        indexes[i] = index;
     }
     UA_NamespaceMapping mapping = {0};
     mapping.local2remote = indexes;
@@ -43,10 +43,10 @@ loadTypesA(UA_Server *server, UA_Boolean copy) {
 
 static UA_UInt16
 namespaceIndex(UA_Server *server, const char *uri) {
-    size_t index = 0;
+    UA_UInt16 index = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(
         server, UA_STRING((char*)(uintptr_t)uri), &index), UA_STATUSCODE_GOOD);
-    return (UA_UInt16)index;
+    return index;
 }
 
 static const UA_DataType *

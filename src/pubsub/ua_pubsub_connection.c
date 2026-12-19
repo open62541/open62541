@@ -96,7 +96,13 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     /* Assign the connection identifier */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     /* Internally create a unique id */
-    addPubSubConnectionRepresentation(psm->drv.server, c);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, ret,
+        addPubSubConnectionRepresentation(psm->drv.server, c));
+    if(ret != UA_STATUSCODE_GOOD && UA_NodeId_isNull(&c->head.identifier)) {
+        UA_PubSubConnectionConfig_clear(&c->config);
+        UA_free(c);
+        return ret;
+    }
 #else
     /* Create a unique NodeId that does not correspond to a Node */
     UA_PubSubManager_generateUniqueNodeId(psm, &c->head.identifier);
@@ -113,8 +119,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
                      "Could not create the PubSubConnection. "
                      "The connection parameters did not validate.");
         /* The lifecycle callback has not run yet; free without invoking it. */
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, c, UA_PUBSUBCOMPONENT_CONNECTION);
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &c->head);
         return ret;
     }
 
@@ -123,21 +128,9 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     mp_snprintf(tmpLogIdStr, 128, "PubSubConnection %N\t| ", c->head.identifier);
     c->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    /* Notify the application that a new Connection was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, c->head.identifier,
-                                       UA_PUBSUBCOMPONENT_CONNECTION, false);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the node). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, c, UA_PUBSUBCOMPONENT_CONNECTION);
-            return res;
-        }
-    }
+    ret = UA_PubSubComponent_finishCreate(psm, &c->head);
+    if(ret != UA_STATUSCODE_GOOD)
+        return ret;
 
     UA_LOG_INFO_PUBSUB(psm->logging, c, "Connection created (State: %s)",
                        UA_PubSubState_name(c->head.state));
@@ -160,6 +153,7 @@ delayedPubSubConnection_delete(void *application, void *context) {
     UA_Server *server = psm->drv.server;
     UA_PubSubConnection *c = (UA_PubSubConnection*)context;
     lockServer(server);
+    c->dc.callback = NULL;
     UA_PubSubConnection_delete(psm, c);
     unlockServer(server);
 }
@@ -171,16 +165,36 @@ UA_StatusCode
 UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    /* Check with the application if we can remove. A deferred deletion calls
-     * this again when the channels are closed. Ask only on the first pass. */
-    UA_Server *server = psm->drv.server;
-    if(!c->deleteFlag && server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, c->head.identifier,
-                                       UA_PUBSUBCOMPONENT_CONNECTION, true);
+    if(c->dc.callback)
+        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
+
+    /* The caller removes the information model. Channel callbacks only
+     * complete the teardown after the last socket and group have gone. */
+    UA_StatusCode res;
+    if(c->deleteFlag)
+        goto finalize;
+    UA_ReaderGroup *rg, *tmpRg;
+    UA_WriterGroup *wg, *tmpWg;
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    /* Check every component before disabling the connection. Another
+     * hierarchical parent can keep it out of the parent's deletion set. */
+    res = checkPubSubNodeRemoval(psm, c->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    LIST_FOREACH(rg, &c->readerGroups, listEntry) {
+        res = checkReaderGroupRemoval(psm, rg);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
+    LIST_FOREACH(wg, &c->writerGroups, listEntry) {
+        res = checkWriterGroupRemoval(psm, wg);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+#endif
+    res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &c->head, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Disable (and disconnect) and set the deleteFlag. This prevents a
      * reconnect and triggers the deletion when the last open socket is
@@ -188,30 +202,32 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     c->deleteFlag = true;
     UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED);
 
-    /* Stop and all ReaderGroupds and WriterGroups attached to the Connection.
-     * We need to disable all to remove the Connection.*/
-    UA_ReaderGroup *rg, *tmpRg;
-    LIST_FOREACH(rg, &c->readerGroups, listEntry) {
+    /* Disable all groups before removing them. */
+    LIST_FOREACH(rg, &c->readerGroups, listEntry)
         UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED);
-    }
-
-    UA_WriterGroup *wg, *tmpWg;
-    LIST_FOREACH(wg, &c->writerGroups, listEntry) {
+    LIST_FOREACH(wg, &c->writerGroups, listEntry)
         UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
-    }
 
-    /* Remove all ReaderGorups and WriterGroups */
     LIST_FOREACH_SAFE(rg, &c->readerGroups, listEntry, tmpRg) {
-        UA_ReaderGroup_remove(psm, rg);
+        res = UA_ReaderGroup_remove(psm, rg);
+        if(res != UA_STATUSCODE_GOOD)
+            goto failed;
     }
-
     LIST_FOREACH_SAFE(wg, &c->writerGroups, listEntry, tmpWg) {
-        UA_WriterGroup_remove(psm, wg);
+        res = UA_WriterGroup_remove(psm, wg);
+        if(res != UA_STATUSCODE_GOOD)
+            goto failed;
     }
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    res = deletePubSubNode(psm, c->head.identifier);
+    if(res != UA_STATUSCODE_GOOD)
+        goto failed;
+#endif
 
+ finalize:
     /* Not all sockets are closed. This method will be called again */
     if(c->sendChannel != 0 || c->recvChannelsSize > 0)
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
 
     /* The WriterGroups / ReaderGroups are not deleted. Try again in the next
      * iteration of the event loop.*/
@@ -221,13 +237,8 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
         c->dc.application = psm;
         c->dc.context = c;
         el->addDelayedCallback(el, &c->dc);
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
     }
-
-    /* Remove from the information model */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    deleteNode(psm->drv.server, c->head.identifier, true);
-#endif
 
     /* Unlink from the server */
     TAILQ_REMOVE(&psm->connections, c, listEntry);
@@ -244,6 +255,10 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
         UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPING);
 
     return UA_STATUSCODE_GOOD;
+
+ failed:
+    c->deleteFlag = false;
+    return res;
 }
 
 void
@@ -313,10 +328,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
     /* Callback to modify the WriterGroup config and change the targetState
      * before the state machine executes */
     UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, c->head.identifier, &targetState);
-    }
+    UA_PubSubComponent_beforeStateChange(server, &c->head, &targetState);
 
     /* Are we doing a top-level state update or recursively? */
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
@@ -326,8 +338,9 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
 
     /* Custom state machine */
     if(c->config.customStateMachine) {
-        ret = c->config.customStateMachine(server, c->head.identifier, c->config.context,
-                                           &c->head.state, targetState);
+        UA_SESSION_CALLBACK(server,
+            ret = c->config.customStateMachine(server, c->head.identifier, c->config.context,
+                                               &c->head.state, targetState));
         goto finalize_state_machine;
     }
 
@@ -394,10 +407,7 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
                        UA_PubSubState_name(c->head.state));
 
     /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback) {
-        server->config.pubSubConfig.
-            stateChangeCallback(server, c->head.identifier, c->head.state, ret);
-    }
+    UA_PubSubComponent_notifyStateChange(server, &c->head, ret);
 
     /* Children evaluate their state machine after the state change of the parent.
      * Keep the current child state as the target state for the child. */
@@ -897,20 +907,24 @@ UA_Server_addPubSubConnection(UA_Server *server,
 }
 
 UA_StatusCode
+removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
+    if(!c)
+        return UA_STATUSCODE_BADNOTFOUND;
+    UA_StatusCode res = UA_PubSubConnection_delete(psm, c);
+    return res == UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY ? UA_STATUSCODE_GOOD : res;
+}
+
+UA_StatusCode
 UA_Server_removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
     if(!server)
         return UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
-    if(!c) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-    UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED);
-    UA_PubSubConnection_delete(psm, c);
+    UA_StatusCode res = removePubSubConnection(server, cId);
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_StatusCode

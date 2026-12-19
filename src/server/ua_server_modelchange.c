@@ -69,7 +69,7 @@ writeNodeVersion(UA_Server *server, const UA_NodeId propertyId,
     UA_String_format(&version, "%lld", (long long)nodeVersion);
     UA_Variant value;
     UA_Variant_setScalar(&value, &version, &UA_TYPES[UA_TYPES_STRING]);
-    return writeValueAttribute(server, propertyId, &value);
+    return writeServerProperty(server, propertyId, &value);
 }
 
 struct TypeDefinitionContext {

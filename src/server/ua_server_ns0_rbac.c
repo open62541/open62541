@@ -20,8 +20,7 @@
 /* Resolve the Role Object owning a property (inverse HasProperty), so the data
  * source callbacks need no per-node context to release on node deletion. */
 static UA_StatusCode
-getRoleIdOfProperty(UA_Server *server, const UA_NodeId *propertyId,
-                    UA_NodeId *roleId) {
+getRoleOfProperty(UA_Server *server, const UA_NodeId *propertyId, UA_Role *role) {
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = *propertyId;
@@ -31,42 +30,13 @@ getRoleIdOfProperty(UA_Server *server, const UA_NodeId *propertyId,
     bd.nodeClassMask = UA_NODECLASS_OBJECT;
     bd.resultMask = UA_BROWSERESULTMASK_NONE;
 
-    UA_BrowseResult br = UA_Server_browse(server, 1, &bd);
+    UA_BrowseResult br = browse(server, 1, &bd);
     UA_StatusCode res = br.statusCode;
     if(res == UA_STATUSCODE_GOOD) {
         if(br.referencesSize > 0)
-            res = UA_NodeId_copy(&br.references[0].nodeId.nodeId, roleId);
+            res = getRoleById(server, br.references[0].nodeId.nodeId, role);
         else
             res = UA_STATUSCODE_BADNOTFOUND;
-    }
-    UA_BrowseResult_clear(&br);
-    return res;
-}
-
-/* Find the Variable child with the given BrowseName name */
-static UA_StatusCode
-findPropertyChild(UA_Server *server, const UA_NodeId parentId,
-                  const char *name, UA_NodeId *childId) {
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = parentId;
-    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY);
-    bd.includeSubtypes = false;
-    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-    bd.nodeClassMask = UA_NODECLASS_VARIABLE;
-    bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
-
-    UA_BrowseResult br = UA_Server_browse(server, 100, &bd);
-    UA_StatusCode res = br.statusCode;
-    if(res == UA_STATUSCODE_GOOD) {
-        res = UA_STATUSCODE_BADNOTFOUND;
-        UA_String nameStr = UA_STRING((char*)(uintptr_t)name);
-        for(size_t i = 0; i < br.referencesSize; i++) {
-            if(UA_String_equal(&br.references[i].browseName.name, &nameStr)) {
-                res = UA_NodeId_copy(&br.references[i].nodeId.nodeId, childId);
-                break;
-            }
-        }
     }
     UA_BrowseResult_clear(&br);
     return res;
@@ -79,23 +49,17 @@ readRoleIdentities(UA_Server *server, const UA_NodeId *sessionId,
                    UA_Boolean includeSourceTimeStamp,
                    const UA_NumericRange *range,
                    UA_DataValue *value) {
-    UA_NodeId roleId;
-    UA_StatusCode res = getRoleIdOfProperty(server, nodeId, &roleId);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     UA_Role role;
-    res = UA_Server_getRoleById(server, roleId, &role);
-    UA_NodeId_clear(&roleId);
+    UA_StatusCode res = getRoleOfProperty(server, nodeId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_Variant_setArrayCopy(&value->value, role.identityMappingRules,
-                            role.identityMappingRulesSize,
-                            &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]);
-    value->hasValue = true;
+    res = UA_Variant_setArrayCopy(&value->value, role.identityMappingRules,
+                                  role.identityMappingRulesSize,
+                                  &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]);
+    value->hasValue = (res == UA_STATUSCODE_GOOD);
     UA_Role_clear(&role);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -105,23 +69,16 @@ readRoleApplications(UA_Server *server, const UA_NodeId *sessionId,
                      UA_Boolean includeSourceTimeStamp,
                      const UA_NumericRange *range,
                      UA_DataValue *value) {
-    UA_NodeId roleId;
-    UA_StatusCode res = getRoleIdOfProperty(server, nodeId, &roleId);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     UA_Role role;
-    res = UA_Server_getRoleById(server, roleId, &role);
-    UA_NodeId_clear(&roleId);
+    UA_StatusCode res = getRoleOfProperty(server, nodeId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_Variant_setArrayCopy(&value->value, role.applications,
-                            role.applicationsSize,
-                            &UA_TYPES[UA_TYPES_STRING]);
-    value->hasValue = true;
+    res = UA_Variant_setArrayCopy(&value->value, role.applications, role.applicationsSize,
+                                  &UA_TYPES[UA_TYPES_STRING]);
+    value->hasValue = (res == UA_STATUSCODE_GOOD);
     UA_Role_clear(&role);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -131,23 +88,56 @@ readRoleEndpoints(UA_Server *server, const UA_NodeId *sessionId,
                   UA_Boolean includeSourceTimeStamp,
                   const UA_NumericRange *range,
                   UA_DataValue *value) {
-    UA_NodeId roleId;
-    UA_StatusCode res = getRoleIdOfProperty(server, nodeId, &roleId);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     UA_Role role;
-    res = UA_Server_getRoleById(server, roleId, &role);
-    UA_NodeId_clear(&roleId);
+    UA_StatusCode res = getRoleOfProperty(server, nodeId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_Variant_setArrayCopy(&value->value, role.endpoints,
-                            role.endpointsSize,
-                            &UA_TYPES[UA_TYPES_ENDPOINTTYPE]);
-    value->hasValue = true;
+    res = UA_Variant_setArrayCopy(&value->value, role.endpoints, role.endpointsSize,
+                                  &UA_TYPES[UA_TYPES_ENDPOINTTYPE]);
+    value->hasValue = (res == UA_STATUSCODE_GOOD);
     UA_Role_clear(&role);
-    return UA_STATUSCODE_GOOD;
+    return res;
+}
+
+/* Standard roles can be present without an Identities property. */
+static UA_StatusCode
+setRoleIdentitiesSource(UA_Server *server, UA_NodeId roleId, UA_Boolean required) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = roleId;
+    bd.referenceTypeId = UA_NS0ID(HASPROPERTY);
+    bd.nodeClassMask = UA_NODECLASS_VARIABLE;
+    bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
+    UA_BrowseResult br = browseAll(server, &bd);
+    UA_StatusCode res = br.statusCode;
+    if(res == UA_STATUSCODE_GOOD) {
+        res = required ? UA_STATUSCODE_BADNOTFOUND : UA_STATUSCODE_GOOD;
+        UA_QualifiedName name = UA_QUALIFIEDNAME(0, "Identities");
+        UA_CallbackValueSource source = {readRoleIdentities, NULL};
+        for(size_t i = 0; i < br.referencesSize; i++) {
+            UA_ReferenceDescription *ref = &br.references[i];
+            if(UA_QualifiedName_equal(&ref->browseName, &name)) {
+                res = setServerCallbackValueSource(server, ref->nodeId.nodeId, source);
+                break;
+            }
+        }
+    }
+    UA_BrowseResult_clear(&br);
+    return res;
+}
+
+static UA_StatusCode
+addRoleProperty(UA_Server *server, UA_NodeId roleId, char *name,
+                const UA_DataType *type, UA_CallbackValueSource source) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", name);
+    attr.dataType = type->typeId;
+    attr.valueRank = UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ;
+    return addCallbackValueSourceVariableNode(server, true, UA_NODEID_NULL, roleId,
+                                               UA_NS0ID(HASPROPERTY), UA_QUALIFIEDNAME(0, name),
+                                               UA_NS0ID(PROPERTYTYPE), &attr, source, NULL, NULL);
 }
 
 /* Add Role object to NS0. The role->roleId must already be set by the
@@ -169,76 +159,26 @@ addRoleRepresentation(UA_Server *server, UA_Role *role) {
     oAttr.displayName.text = role->roleName.name;
     oAttr.description = UA_LOCALIZEDTEXT("en-US", "");
 
-    res = UA_Server_addObjectNode(server, role->roleId,
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET),
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-                                  role->roleName,
-                                  UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE),
-                                  oAttr, NULL, NULL);
+    res = addNode(server, UA_NODECLASS_OBJECT, role->roleId,
+                  UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET),
+                  UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                  role->roleName,
+                  UA_NS0ID(ROLETYPE), &oAttr,
+                  &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* Back the mandatory Identities property with the role registry */
-    UA_NodeId identitiesNodeId;
-    res = findPropertyChild(server, role->roleId, "Identities", &identitiesNodeId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_Server_deleteNode(server, role->roleId, true);
-        return res;
-    }
-
-    UA_DataSource identitiesDataSource;
-    identitiesDataSource.read = readRoleIdentities;
-    identitiesDataSource.write = NULL;
-
-    res = UA_Server_setVariableNode_dataSource(server, identitiesNodeId,
-                                               identitiesDataSource);
-    UA_NodeId_clear(&identitiesNodeId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_Server_deleteNode(server, role->roleId, true);
-        return res;
-    }
-
-    /* Add optional Applications property with DataSource */
-    UA_VariableAttributes vAttr = UA_VariableAttributes_default;
-    vAttr.displayName = UA_LOCALIZEDTEXT("en-US", "Applications");
-    vAttr.dataType = UA_TYPES[UA_TYPES_STRING].typeId;
-    vAttr.valueRank = UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
-    vAttr.accessLevel = UA_ACCESSLEVELMASK_READ;
-
-    UA_DataSource applicationsDataSource;
-    applicationsDataSource.read = readRoleApplications;
-    applicationsDataSource.write = NULL;
-
-    res = UA_Server_addDataSourceVariableNode(server, UA_NODEID_NULL,
-                                              role->roleId,
-                                              UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
-                                              UA_QUALIFIEDNAME(0, "Applications"),
-                                              UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE),
-                                              vAttr, applicationsDataSource,
-                                              NULL, NULL);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_Server_deleteNode(server, role->roleId, true);
-        return res;
-    }
-
-    /* Add optional Endpoints property with DataSource */
-    vAttr.displayName = UA_LOCALIZEDTEXT("en-US", "Endpoints");
-    vAttr.dataType = UA_TYPES[UA_TYPES_ENDPOINTTYPE].typeId;
-    vAttr.valueRank = UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
-
-    UA_DataSource endpointsDataSource;
-    endpointsDataSource.read = readRoleEndpoints;
-    endpointsDataSource.write = NULL;
-
-    res = UA_Server_addDataSourceVariableNode(server, UA_NODEID_NULL,
-                                              role->roleId,
-                                              UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
-                                              UA_QUALIFIEDNAME(0, "Endpoints"),
-                                              UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE),
-                                              vAttr, endpointsDataSource,
-                                              NULL, NULL);
+    UA_CallbackValueSource applications = {readRoleApplications, NULL};
+    UA_CallbackValueSource endpoints = {readRoleEndpoints, NULL};
+    res = setRoleIdentitiesSource(server, role->roleId, true);
+    if(res == UA_STATUSCODE_GOOD)
+        res = addRoleProperty(server, role->roleId, "Applications",
+                              &UA_TYPES[UA_TYPES_STRING], applications);
+    if(res == UA_STATUSCODE_GOOD)
+        res = addRoleProperty(server, role->roleId, "Endpoints",
+                              &UA_TYPES[UA_TYPES_ENDPOINTTYPE], endpoints);
     if(res != UA_STATUSCODE_GOOD)
-        UA_Server_deleteNode(server, role->roleId, true);
+        deleteNodeWithCurrentSession(server, role->roleId, true, NULL);
     return res;
 }
 
@@ -247,7 +187,7 @@ UA_StatusCode
 removeRoleRepresentation(UA_Server *server, const UA_NodeId *roleId) {
     if(!server || !roleId)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    return UA_Server_deleteNode(server, *roleId, true);
+    return deleteNodeWithCurrentSession(server, *roleId, true, NULL);
 }
 
 /* Method callbacks */
@@ -263,7 +203,7 @@ addRoleMethodCallback(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 2 ||
@@ -280,19 +220,19 @@ addRoleMethodCallback(UA_Server *server,
 
     /* Per specification, use NS1 if no namespaceUri is given */
     if(namespaceUri->length > 0) {
-        size_t nsIdx = 0;
-        res = UA_Server_getNamespaceByName(server, *namespaceUri, &nsIdx);
+        UA_UInt16 nsIdx = 0;
+        res = getNamespaceByName(server, *namespaceUri, &nsIdx);
         if(res != UA_STATUSCODE_GOOD) {
             UA_Role_clear(&role);
             return UA_STATUSCODE_BADINVALIDARGUMENT;
         }
-        role.roleName.namespaceIndex = (UA_UInt16)nsIdx;
+        role.roleName.namespaceIndex = nsIdx;
     } else {
         role.roleName.namespaceIndex = 1;
     }
 
     UA_NodeId newRoleId = UA_NODEID_NULL;
-    UA_StatusCode retval = UA_Server_addRole(server, &role, &newRoleId);
+    UA_StatusCode retval = addRoleToServer(server, &role, &newRoleId);
     UA_Role_clear(&role);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
@@ -312,7 +252,7 @@ removeRoleMethodCallback(UA_Server *server,
                          const UA_NodeId *objectId, void *objectContext,
                          size_t inputSize, const UA_Variant *input,
                          size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_NODEID])
@@ -320,7 +260,7 @@ removeRoleMethodCallback(UA_Server *server,
 
     UA_NodeId roleId = *(UA_NodeId*)input[0].data;
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, roleId, &role);
+    UA_StatusCode res = getRoleById(server, roleId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
 
@@ -332,7 +272,7 @@ removeRoleMethodCallback(UA_Server *server,
 
     /* UA_Server_removeRole also drops the published Role Object from the
      * AddressSpace (Part 18 §4.2.3, §4.3). */
-    res = UA_Server_removeRole(server, roleName);
+    res = removeRole(server, roleName);
     UA_QualifiedName_clear(&roleName);
     return res;
 }
@@ -344,7 +284,7 @@ addIdentityMethodCallback(UA_Server *server,
                           const UA_NodeId *objectId, void *objectContext,
                           size_t inputSize, const UA_Variant *input,
                           size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_EXTENSIONOBJECT])
@@ -359,7 +299,7 @@ addIdentityMethodCallback(UA_Server *server,
         (UA_IdentityMappingRuleType*)extObj->content.decoded.data;
 
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, *objectId, &role);
+    UA_StatusCode res = getRoleById(server, *objectId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -380,7 +320,7 @@ addIdentityMethodCallback(UA_Server *server,
     }
     role.identityMappingRulesSize++;
 
-    res = UA_Server_updateRole(server, &role);
+    res = updateRole(server, &role);
     UA_Role_clear(&role);
     return res;
 }
@@ -392,7 +332,7 @@ removeIdentityMethodCallback(UA_Server *server,
                              const UA_NodeId *objectId, void *objectContext,
                              size_t inputSize, const UA_Variant *input,
                              size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_EXTENSIONOBJECT])
@@ -407,7 +347,7 @@ removeIdentityMethodCallback(UA_Server *server,
         (UA_IdentityMappingRuleType*)extObj->content.decoded.data;
 
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, *objectId, &role);
+    UA_StatusCode res = getRoleById(server, *objectId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -433,7 +373,7 @@ removeIdentityMethodCallback(UA_Server *server,
                 sizeof(UA_IdentityMappingRuleType));
     role.identityMappingRulesSize--;
 
-    res = UA_Server_updateRole(server, &role);
+    res = updateRole(server, &role);
     UA_Role_clear(&role);
     return res;
 }
@@ -445,14 +385,14 @@ addApplicationMethodCallback(UA_Server *server,
                              const UA_NodeId *objectId, void *objectContext,
                              size_t inputSize, const UA_Variant *input,
                              size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_STRING])
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, *objectId, &role);
+    UA_StatusCode res = getRoleById(server, *objectId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -472,7 +412,7 @@ addApplicationMethodCallback(UA_Server *server,
     }
     role.applicationsSize++;
 
-    res = UA_Server_updateRole(server, &role);
+    res = updateRole(server, &role);
     UA_Role_clear(&role);
     return res;
 }
@@ -484,7 +424,7 @@ removeApplicationMethodCallback(UA_Server *server,
                                 const UA_NodeId *objectId, void *objectContext,
                                 size_t inputSize, const UA_Variant *input,
                                 size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_STRING])
@@ -493,7 +433,7 @@ removeApplicationMethodCallback(UA_Server *server,
     UA_String *uri = (UA_String*)input[0].data;
 
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, *objectId, &role);
+    UA_StatusCode res = getRoleById(server, *objectId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -515,7 +455,7 @@ removeApplicationMethodCallback(UA_Server *server,
                 (role.applicationsSize - idx - 1) * sizeof(UA_String));
     role.applicationsSize--;
 
-    res = UA_Server_updateRole(server, &role);
+    res = updateRole(server, &role);
     UA_Role_clear(&role);
     return res;
 }
@@ -527,7 +467,7 @@ addEndpointMethodCallback(UA_Server *server,
                           const UA_NodeId *objectId, void *objectContext,
                           size_t inputSize, const UA_Variant *input,
                           size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_EXTENSIONOBJECT])
@@ -539,7 +479,7 @@ addEndpointMethodCallback(UA_Server *server,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, *objectId, &role);
+    UA_StatusCode res = getRoleById(server, *objectId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -559,7 +499,7 @@ addEndpointMethodCallback(UA_Server *server,
     }
     role.endpointsSize++;
 
-    res = UA_Server_updateRole(server, &role);
+    res = updateRole(server, &role);
     UA_Role_clear(&role);
     return res;
 }
@@ -571,7 +511,7 @@ removeEndpointMethodCallback(UA_Server *server,
                              const UA_NodeId *objectId, void *objectContext,
                              size_t inputSize, const UA_Variant *input,
                              size_t outputSize, UA_Variant *output) {
-    UA_StatusCode access = checkRBACMethodAccess(server, sessionId);
+    UA_StatusCode access = checkRBACMethodAccess(server);
     if(access != UA_STATUSCODE_GOOD)
         return access;
     if(inputSize != 1 || input[0].type != &UA_TYPES[UA_TYPES_EXTENSIONOBJECT])
@@ -585,7 +525,7 @@ removeEndpointMethodCallback(UA_Server *server,
     UA_EndpointType *ep = (UA_EndpointType*)extObj->content.decoded.data;
 
     UA_Role role;
-    UA_StatusCode res = UA_Server_getRoleById(server, *objectId, &role);
+    UA_StatusCode res = getRoleById(server, *objectId, &role);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -607,7 +547,7 @@ removeEndpointMethodCallback(UA_Server *server,
                 (role.endpointsSize - idx - 1) * sizeof(UA_EndpointType));
     role.endpointsSize--;
 
-    res = UA_Server_updateRole(server, &role);
+    res = updateRole(server, &role);
     UA_Role_clear(&role);
     return res;
 }
@@ -621,7 +561,7 @@ initRoleSetRolePermissions(UA_Server *server) {
     UA_NodeId roleSetId =
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET);
     UA_QualifiedName bn;
-    if(UA_Server_readBrowseName(server, roleSetId, &bn) != UA_STATUSCODE_GOOD)
+    if(readAttribute(server, &roleSetId, UA_ATTRIBUTEID_BROWSENAME, &bn) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_GOOD; /* no NS0 RBAC model -> nothing to protect */
     UA_QualifiedName_clear(&bn);
 
@@ -654,7 +594,7 @@ initRoleSetRolePermissions(UA_Server *server) {
     UA_StatusCode retval;
 
     /* Admin may additionally read the RolePermissions attribute of the RoleSet */
-    retval = UA_Server_addRolePermissions(server, roleSetId, secAdmin,
+    retval = addRolePermissions(server, roleSetId, secAdmin,
                                           UA_PERMISSIONTYPE_READROLEPERMISSIONS,
                                           false, false);
     if(retval != UA_STATUSCODE_GOOD && retval != UA_STATUSCODE_BADNODEIDUNKNOWN)
@@ -664,7 +604,7 @@ initRoleSetRolePermissions(UA_Server *server) {
         UA_NodeId nodeId = UA_NODEID_NUMERIC(0, callNodes[i]);
 
         /* SecurityAdmin: browse + call */
-        retval = UA_Server_addRolePermissions(server, nodeId, secAdmin,
+        retval = addRolePermissions(server, nodeId, secAdmin,
                                               UA_PERMISSIONTYPE_BROWSE |
                                               UA_PERMISSIONTYPE_CALL,
                                               false, false);
@@ -673,7 +613,7 @@ initRoleSetRolePermissions(UA_Server *server) {
 
         /* Public Roles: browse only (visible but not callable) */
         for(size_t j = 0; j < sizeof(publicRoles) / sizeof(publicRoles[0]); j++) {
-            retval = UA_Server_addRolePermissions(server, nodeId, publicRoles[j],
+            retval = addRolePermissions(server, nodeId, publicRoles[j],
                                                   UA_PERMISSIONTYPE_BROWSE,
                                                   false, false);
             if(retval != UA_STATUSCODE_GOOD && retval != UA_STATUSCODE_BADNODEIDUNKNOWN)
@@ -691,7 +631,7 @@ initNS0RBAC(UA_Server *server) {
     UA_NodeId roleSetTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ROLESETTYPE);
     UA_QualifiedName typebn;
     UA_Boolean hasFullRbacNS0 =
-        (UA_Server_readBrowseName(server, roleSetTypeId, &typebn) == UA_STATUSCODE_GOOD);
+        (readAttribute(server, &roleSetTypeId, UA_ATTRIBUTEID_BROWSENAME, &typebn) == UA_STATUSCODE_GOOD);
     if(hasFullRbacNS0)
         UA_QualifiedName_clear(&typebn);
 
@@ -708,16 +648,15 @@ initNS0RBAC(UA_Server *server) {
     /* Ensure the RoleSet instance node exists */
     UA_NodeId roleSetId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET);
     UA_QualifiedName bn;
-    if(UA_Server_readBrowseName(server, roleSetId, &bn) != UA_STATUSCODE_GOOD) {
+    if(readAttribute(server, &roleSetId, UA_ATTRIBUTEID_BROWSENAME, &bn) != UA_STATUSCODE_GOOD) {
         UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
         oAttr.displayName = UA_LOCALIZEDTEXT("", "RoleSet");
-        retval |= UA_Server_addObjectNode(
-            server, roleSetId,
-            UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES),
-            UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-            UA_QUALIFIEDNAME(0, "RoleSet"),
-            UA_NODEID_NUMERIC(0, UA_NS0ID_ROLESETTYPE),
-            oAttr, NULL, NULL);
+        retval |= addNode(server, UA_NODECLASS_OBJECT, roleSetId,
+                          UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES),
+                          UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                          UA_QUALIFIEDNAME(0, "RoleSet"),
+                          UA_NS0ID(ROLESETTYPE), &oAttr,
+                          &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
     } else {
         UA_QualifiedName_clear(&bn);
     }
@@ -741,64 +680,38 @@ initNS0RBAC(UA_Server *server) {
     };
     for(size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); i++) {
         UA_NodeId rId = UA_NODEID_NUMERIC(0, roles[i].id);
-        if(UA_Server_readBrowseName(server, rId, &bn) != UA_STATUSCODE_GOOD) {
+        if(readAttribute(server, &rId, UA_ATTRIBUTEID_BROWSENAME, &bn) != UA_STATUSCODE_GOOD) {
             UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
             oAttr.displayName = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)roles[i].name);
-            retval |= UA_Server_addObjectNode(
-                server, rId, roleSetId,
-                UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-                UA_QUALIFIEDNAME(0, (char*)(uintptr_t)roles[i].name),
-                UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE),
-                oAttr, NULL, NULL);
+            retval |= addNode(server, UA_NODECLASS_OBJECT, rId, roleSetId,
+                              UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                              UA_QUALIFIEDNAME(0, (char*)(uintptr_t)roles[i].name),
+                              UA_NS0ID(ROLETYPE), &oAttr,
+                              &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
         } else {
             UA_QualifiedName_clear(&bn);
         }
 
-        /* Back the Identities property with the role registry so that reads
-         * return the currently configured identity mapping rules */
-        UA_NodeId identitiesId;
-        if(findPropertyChild(server, rId, "Identities",
-                             &identitiesId) == UA_STATUSCODE_GOOD) {
-            UA_DataSource identitiesDataSource;
-            identitiesDataSource.read = readRoleIdentities;
-            identitiesDataSource.write = NULL;
-            retval |= UA_Server_setVariableNode_dataSource(server, identitiesId,
-                                                           identitiesDataSource);
-            UA_NodeId_clear(&identitiesId);
-        }
+        retval |= setRoleIdentitiesSource(server, rId, false);
     }
 
-    /* The method callbacks must be attached to the RoleSet *instance* methods.
-     * A Call resolves the object's own HasComponent method (the instance node),
-     * not the type method, so a callback on the type node would never fire. */
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET_ADDROLE),
-        addRoleMethodCallback);
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET_REMOVEROLE),
-        removeRoleMethodCallback);
-
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE_ADDIDENTITY),
-        addIdentityMethodCallback);
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE_REMOVEIDENTITY),
-        removeIdentityMethodCallback);
-
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE_ADDAPPLICATION),
-        addApplicationMethodCallback);
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE_REMOVEAPPLICATION),
-        removeApplicationMethodCallback);
-
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE_ADDENDPOINT),
-        addEndpointMethodCallback);
-    retval |= UA_Server_setMethodNode_callback(
-        server, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLETYPE_REMOVEENDPOINT),
-        removeEndpointMethodCallback);
-
+    /* Attach the RoleSet methods to the instance used by Call. */
+    static const struct {
+        UA_UInt32 id;
+        UA_MethodCallback callback;
+    } methods[] = {
+        {UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET_ADDROLE, addRoleMethodCallback},
+        {UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET_REMOVEROLE, removeRoleMethodCallback},
+        {UA_NS0ID_ROLETYPE_ADDIDENTITY, addIdentityMethodCallback},
+        {UA_NS0ID_ROLETYPE_REMOVEIDENTITY, removeIdentityMethodCallback},
+        {UA_NS0ID_ROLETYPE_ADDAPPLICATION, addApplicationMethodCallback},
+        {UA_NS0ID_ROLETYPE_REMOVEAPPLICATION, removeApplicationMethodCallback},
+        {UA_NS0ID_ROLETYPE_ADDENDPOINT, addEndpointMethodCallback},
+        {UA_NS0ID_ROLETYPE_REMOVEENDPOINT, removeEndpointMethodCallback}
+    };
+    for(size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
+        retval |= setMethodNode_callbackEx(server, UA_NODEID_NUMERIC(0, methods[i].id),
+                                            methods[i].callback, true);
     return retval;
 }
 

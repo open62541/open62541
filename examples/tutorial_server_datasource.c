@@ -28,6 +28,8 @@
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server.h>
 
+#include <stdlib.h>
+
 static void
 updateCurrentTime(UA_Server *server) {
     UA_DateTime now = UA_DateTime_now();
@@ -84,13 +86,12 @@ afterWriteTime(UA_Server *server,
                 "The variable was updated");
 }
 
-static void
+static UA_StatusCode
 addValueCallbackToCurrentTimeVariable(UA_Server *server) {
     UA_NodeId currentNodeId = UA_NODEID_STRING(1, "current-time-value-callback");
-    UA_ValueCallback callback ;
-    callback.onRead = beforeReadTime;
-    callback.onWrite = afterWriteTime;
-    UA_Server_setVariableNode_valueCallback(server, currentNodeId, callback);
+    UA_ValueSourceNotifications callback = {beforeReadTime, afterWriteTime};
+    return UA_Server_setVariableNode_internalValueSource(server, currentNodeId,
+                                                         NULL, &callback);
 }
 
 /**
@@ -153,7 +154,13 @@ int main(void) {
     UA_Server *server = UA_Server_new();
 
     addCurrentTimeVariable(server);
-    addValueCallbackToCurrentTimeVariable(server);
+    UA_StatusCode res = addValueCallbackToCurrentTimeVariable(server);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
+                     "Could not set the value callback: %s", UA_StatusCode_name(res));
+        UA_Server_delete(server);
+        return EXIT_FAILURE;
+    }
     addCurrentTimeDataSourceVariable(server);
 
     UA_Server_runUntilInterrupt(server);

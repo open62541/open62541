@@ -135,6 +135,26 @@ typedef struct {
     UA_Boolean transientState; /* We are in the middle of a state update */
 } UA_PubSubComponentHead;
 
+void
+UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+                                     UA_PubSubState *target);
+void
+UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+                                     UA_StatusCode status);
+UA_StatusCode
+UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
+                                   UA_Boolean removing);
+
+/* Notify the application and roll back the component if creation is vetoed. */
+UA_StatusCode
+UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+/* Roll back creation without invoking the lifecycle callback again.
+ * Components with open EventLoop channels defer deletion until they close. */
+void
+UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
+                                                UA_PubSubComponentHead *head);
+
 #define UA_LOG_PUBSUB_INTERNAL(LOGGER, LEVEL, COMPONENT, MSG, ...)      \
     if(UA_LOGLEVEL <= UA_LOGLEVEL_##LEVEL) {                            \
         UA_LOG_##LEVEL(LOGGER, UA_LOGCATEGORY_PUBSUB, "%S" MSG "%.0s",  \
@@ -191,6 +211,9 @@ UA_PublishedDataSet_create(UA_PubSubManager *psm,
                            UA_NodeId *pdsIdentifier);
 
 UA_StatusCode
+removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
+
+UA_StatusCode
 UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds);
 
 /*********************/
@@ -214,7 +237,7 @@ UA_SubscribedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
 UA_SubscribedDataSet *
 UA_SubscribedDataSet_findByName(UA_PubSubManager *psm, const UA_String name);
 
-void
+UA_StatusCode
 UA_SubscribedDataSet_remove(UA_PubSubManager *psm, UA_SubscribedDataSet *sds);
 
 /**********************************************/
@@ -347,6 +370,12 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw);
 /*               WriterGroup                  */
 /**********************************************/
 
+typedef enum {
+    UA_WG_DELETE_NONE,
+    UA_WG_DELETE_WRITERS,
+    UA_WG_DELETE_WAIT_CHANNEL
+} UA_WriterGroupDeleteState;
+
 struct UA_WriterGroup {
     UA_PubSubComponentHead head;
     LIST_ENTRY(UA_WriterGroup) listEntry;
@@ -364,7 +393,7 @@ struct UA_WriterGroup {
      * are either stored here or in the Connection, but never both. */
     UA_PubSubConnection *linkedConnection;
     uintptr_t sendChannel;
-    UA_Boolean deleteFlag;
+    UA_WriterGroupDeleteState deleteFlag;
 
     UA_UInt32 securityTokenId;
     UA_UInt32 nonceSequenceNumber; /* To be part of the MessageNonce */
@@ -520,6 +549,19 @@ UA_StatusCode
 UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr);
 
 UA_StatusCode
+loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer);
+
+UA_StatusCode
+updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
+                          const UA_DataSetReaderConfig *config);
+
+UA_StatusCode
+removePubSubConnection(UA_Server *server, const UA_NodeId cId);
+
+UA_StatusCode
+DataSetReader_setTargetVariables(UA_DataSetReader *dsr, const UA_TargetVariablesDataType *targets);
+
+UA_StatusCode
 DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                     size_t targetsSize, const UA_FieldTargetDataType *targets);
 
@@ -664,7 +706,7 @@ UA_SecurityGroup_findByName(UA_PubSubManager *psm, const UA_String name);
 UA_SecurityGroup *
 UA_SecurityGroup_find(UA_PubSubManager *psm, const UA_NodeId id);
 
-void
+UA_StatusCode
 UA_SecurityGroup_remove(UA_PubSubManager *psm, UA_SecurityGroup *sg);
 
 #endif /* UA_ENABLE_PUBSUB_SKS */
@@ -720,7 +762,13 @@ struct UA_PubSubManager {
     TAILQ_HEAD(, UA_SecurityGroup) securityGroups;
 #endif
 
-#ifndef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+    UA_NodeId loadConfigMethod, deleteConfigMethod;
+    UA_DelayedCallback *pendingConfigDelete;
+#endif
+    UA_Byte ns0References;
+#else
     UA_UInt32 uniqueIdCount;
 #endif
 };
@@ -740,9 +788,12 @@ UA_PubSubManager_setState(UA_PubSubManager *psm,
 UA_PubSubState
 UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
 
+/* Find a component with a state machine in the connection hierarchy. */
+UA_PubSubComponentHead *
+UA_PubSubComponent_find(UA_PubSubManager *psm, const UA_NodeId *id);
+
 UA_StatusCode
-UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, void *component,
-                                  UA_PubSubComponentType componentType,
+UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, UA_PubSubComponentHead *component,
                                   UA_PubSubState targetState,
                                   UA_StatusCode errorReason);
 
@@ -778,12 +829,40 @@ UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL /* conditional compilation */
 
 UA_StatusCode
-initPubSubNS0(UA_Server *server);
+clearPubSubNodes(UA_PubSubManager *psm);
+
+UA_StatusCode
+configurePubSubMethod(UA_Server *server, UA_NodeId id,
+                      UA_MethodCallback callback, UA_Boolean install);
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 UA_StatusCode
-initPubSubNS0_SKS(UA_Server *server);
+configurePubSubSKSMethods(UA_Server *server, UA_Boolean install);
 #endif
+
+UA_StatusCode
+checkWriterGroupRemoval(UA_PubSubManager *psm, UA_WriterGroup *wg);
+
+UA_StatusCode
+checkReaderGroupRemoval(UA_PubSubManager *psm, UA_ReaderGroup *rg);
+
+static UA_INLINE UA_StatusCode
+checkPubSubNodeRemoval(UA_PubSubManager *psm, UA_NodeId id) {
+    return checkDeleteNode(psm->drv.server, id, true, &psm->drv);
+}
+
+static UA_INLINE UA_StatusCode
+deletePubSubNode(UA_PubSubManager *psm, UA_NodeId id) {
+    return deleteNodeWithCurrentSession(psm->drv.server, id, true, &psm->drv);
+}
+
+/* Create the component and its children in the caller's session. */
+#define UA_WITH_PUBSUB_OWNER(srv, result, call) do {                \
+    UA_Byte index;                                                  \
+    (result) = getDriverOwnerIndex(srv, (srv)->pubSubDriver, &index); \
+    if((result) == UA_STATUSCODE_GOOD)                              \
+        UA_WITH_NODEOWNER(srv, index, (result) = (call));           \
+} while(0)
 
 UA_StatusCode
 addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connection);
@@ -843,14 +922,6 @@ typeContainsString(const UA_DataType *type, size_t depth) {
 }
 
 #endif /* UA_ENABLE_PUBSUB */
-
-/* Free a partially-constructed component without re-asking the lifecycle
- * callback. Used by create() on abort paths; the existing remove/delete
- * defers free via deleteFlag for components with EventLoop channels. */
-void
-UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
-                                                void *component,
-                                                UA_PubSubComponentType type);
 
 _UA_END_DECLS
 

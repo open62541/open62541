@@ -15,6 +15,7 @@ typedef enum {
 } ReadKind;
 
 static UA_Server *server;
+static UA_Session caller;
 static struct {
     ReadKind kind;
     UA_HistoryReadRequest *request;
@@ -42,8 +43,8 @@ checkRead(ReadKind kind, UA_Server *s, void *context,
     ck_assert_ptr_eq(context, &readProbe);
     ck_assert_uint_eq(kind, readProbe.kind);
     ck_assert_uint_eq(readProbe.calls++, 0);
-    ck_assert(UA_NodeId_equal(sessionId, &server->adminSession.sessionId));
-    ck_assert_ptr_eq(sessionContext, server->adminSession.context);
+    ck_assert(UA_NodeId_equal(sessionId, &caller.sessionId));
+    ck_assert_ptr_eq(sessionContext, caller.context);
     ck_assert_ptr_eq(header, &readProbe.request->requestHeader);
     ck_assert_ptr_eq(details, readProbe.request->historyReadDetails.content.decoded.data);
     ck_assert_uint_eq(timestamps, readProbe.request->timestampsToReturn);
@@ -120,6 +121,10 @@ readAtTime(UA_Server *s, void *context, const UA_NodeId *sessionId, void *sessio
 
 static void
 setup(void) {
+    UA_Session_init(&caller);
+    caller.state = UA_SESSIONSTATE_ACTIVATED;
+    caller.sessionId = UA_NODEID_NUMERIC(1, 42);
+    caller.context = &caller;
     memset(&readProbe, 0, sizeof(readProbe));
     server = UA_Server_newForUnitTest();
     ck_assert_ptr_nonnull(server);
@@ -173,7 +178,9 @@ callRead(UA_HistoryReadRequest *request) {
     UA_HistoryReadResponse response;
     UA_HistoryReadResponse_init(&response);
     lockServer(server);
-    UA_Boolean done = Service_HistoryRead(server, &server->adminSession, request, &response);
+    ck_assert_uint_eq(pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    UA_Boolean done = Service_HistoryRead(server, request, &response);
+    popSession(server);
     unlockServer(server);
     ck_assert(done);
     return response;
@@ -323,8 +330,8 @@ checkUpdate(UA_Server *s, void *context, const UA_NodeId *sessionId,
             const UA_NodeId *nodeId, UA_HistoryUpdateResult *result) {
     ck_assert_ptr_eq(s, server);
     ck_assert_ptr_eq(context, &readProbe);
-    ck_assert(UA_NodeId_equal(sessionId, &server->adminSession.sessionId));
-    ck_assert_ptr_eq(sessionContext, server->adminSession.context);
+    ck_assert(UA_NodeId_equal(sessionId, &caller.sessionId));
+    ck_assert_ptr_eq(sessionContext, caller.context);
     ck_assert_ptr_eq(header, &updateProbe.request->requestHeader);
     size_t index;
     for(index = 0; index < updateProbe.request->historyUpdateDetailsSize; index++) {
@@ -427,7 +434,9 @@ START_TEST(historyUpdateKeepsMixedResultsInOrder) {
     updateProbe.request = &request;
     updateProbe.response = &response;
     lockServer(server);
-    UA_Boolean done = Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    ck_assert_uint_eq(pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    UA_Boolean done = Service_HistoryUpdate(server, &request, &response);
+    popSession(server);
     unlockServer(server);
     ck_assert(done);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);

@@ -85,8 +85,8 @@ UA_Server_new(void);
 UA_EXPORT UA_Server *
 UA_Server_newWithConfig(UA_ServerConfig *config);
 
-/* Delete the server and its configuration. Requires a fully stopped server;
- * otherwise, return an error without deleting it. See the shutdown APIs below. */
+/* Delete the server and its configuration. Requires a fully stopped server.
+ * End any current session scope first. See the shutdown APIs below. */
 UA_EXPORT UA_StatusCode
 UA_Server_delete(UA_Server *server);
 
@@ -175,7 +175,8 @@ UA_Server_run_iterate(UA_Server *server, UA_Boolean waitInternal);
  * @param server The server object.
  * @return GOOD once fully stopped, or an EventLoop error if shutdown could not
  *         complete. Returns BADINVALIDARGUMENT for NULL and BADINVALIDSTATE
- *         from an initiating callback, cancellation notification or result callback. */
+ *         from an initiating callback, cancellation notification or result
+ *         callback, or while a session scope is active. */
 UA_EXPORT UA_StatusCode
 UA_Server_run_shutdown(UA_Server *server);
 
@@ -189,8 +190,9 @@ UA_Server_run_shutdown_async(UA_Server *server);
 /**
  * Timed Callbacks
  * ---------------
- * Timed callback are executed at their defined timestamp. The callback can also
- * be registered with a cyclic repetition interval. */
+ * The EventLoop invokes timed callbacks directly, either once or at a cyclic
+ * interval. A timer callback that pushes a session or node owner must pop
+ * it before returning. */
 
 typedef void (*UA_ServerCallback)(UA_Server *server, void *data);
 
@@ -245,6 +247,7 @@ UA_Server_removeCallback(UA_Server *server, UA_UInt64 callbackId);
  * ------------------------
  * The server defines callbacks to notify the application on defined triggering
  * points. These callbacks are executed with the (re-entrant) server-mutex held.
+ * The current session for a notification callback is the admin session.
  *
  * The different types of callback are disambiguated by their type enum. Besides
  * the global notification callback (which is always triggered), the server
@@ -275,7 +278,7 @@ UA_Server_closeSecureChannel(UA_Server *server, UA_UInt32 channelId,
 
 /**
  * A SecureChannel carries application-defined attributes in a key-value map,
- * mirroring the :ref:`session attributes <server-session-handling>` below.
+ * mirroring the :ref:`session-attributes` below.
  * This lets the application attach its own per-channel state, for example
  * from the secureChannelNotificationCallback once it has looked at the
  * channel's SecurityMode.
@@ -349,43 +352,94 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  *
  * Session Handling
  * ----------------
- * Sessions are managed via the OPC UA Session Service Set (CreateSession,
- * ActivateSession, CloseSession). Session identifiers are Guid-NodeIds.
+ * A session determines whose access rights apply to a server operation.
+ * In addition to local and network sessions, each server has two built-in
+ * sessions.
  *
- * The creation of sessions is passed to the :ref:`access-control`. There, the
- * authentication information is evaluated and a context-pointer is attached to
- * the new session. The context pointer (and the session identifier) are then
- * forwarded to all user-defined callbacks that can be triggere by a session.
+ * - The **admin session** has all rights and bypasses user access checks.
+ *   Local C API operations run as admin by default. A NULL session ID pointer
+ *   selects admin. Its NodeId is ``g=00000001-0000-0000-0000-000000000000``.
+ * - The **null session** has no access rights. The server uses it to dispatch
+ *   network requests that can run without a bound session. To run local code
+ *   with no session rights, call ``UA_Server_pushNullSession``, or pass
+ *   ``&UA_NODEID_NULL`` to ``UA_Server_pushSession``. Closing the null session
+ *   or accessing its context or attributes returns ``BadSessionIdInvalid``.
  *
- * When the operations from the OPC UA Services are invoked locally via the
- * C-API, this implies that the operations are executed with the access rights
- * of the "admin-session" that is always present in a server. Any AccessControl
- * checks are omitted for the admin-session.
- *
- * The admin-session has the identifier
- * ``g=00000001-0000-0000-0000-000000000000``. Its session context pointer needs
- * to be manually set (NULL by default). */
+ * Session lifecycle
+ * ~~~~~~~~~~~~~~~~~
+ * Network clients use the OPC UA Session Service Set to create, activate and
+ * close sessions. During activation the :ref:`access-control` plugin
+ * authenticates the user. Network sessions expire after their negotiated
+ * timeout if the client makes no requests. Applications can also create a
+ * local session with the C API. Both kinds of session have a GUID NodeId. */
 
-void UA_EXPORT
-UA_Server_setAdminSessionContext(UA_Server *server, void *context);
+/* Create an active local session and return its id. The optional context is
+ * available to callbacks from creation onwards. Push the id to run local
+ * services under this session's access rights. Local sessions count towards
+ * maxSessions and live until explicit close or server shutdown. They have no
+ * network authentication token. The application owns the context.
+ *
+ * With RBAC enabled, assign registered role NodeIds to the session using
+ * UA_Server_setSessionAttribute with the qualified name "0:roles". */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_createSession(UA_Server *server, void *sessionContext,
+                        UA_NodeId *outSessionId);
 
-/* Close a session and reject new requests immediately. While the server is
+/* Close a local or network session and reject new requests immediately.
+ * Closing the admin session returns BadInvalidState. While the server is
  * running, final notifications and session-context cleanup occur asynchronously,
  * after outstanding service responses. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_closeSession(UA_Server *server, const UA_NodeId *sessionId);
 
 /**
- * Besides the session context pointer from the AccessControl plugin, a session
- * carries attributes in a key-value map. Always defined (and read-only) session
- * attributes are:
+ * Session context
+ * ~~~~~~~~~~~~~~~
+ * Each session carries an application-owned context pointer. Method and
+ * Variable callbacks receive it alongside the session id. For a local
+ * session, pass the initial pointer to ``UA_Server_createSession``. For a
+ * network session, the access control plugin can set it during activation.
+ * Coordinate replacements with the plugin, which receives the current
+ * pointer on reactivation and close.
  *
- * - ``0:localeIds`` (``UA_String``): List of preferred languages
- * - ``0:clientDescription`` (``UA_ApplicationDescription``): Client description
- * - ``0:sessionName`` (``String``): Client-defined name of the session
- * - ``0:clientUserId`` (``String``): User identifier used to activate the session
+ * The admin session's context defaults to NULL. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getSessionContext(UA_Server *server, const UA_NodeId *sessionId,
+                            void **context);
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_setSessionContext(UA_Server *server, const UA_NodeId *sessionId,
+                            void *context);
+
+#define UA_Server_setAdminSessionContext(server, context) \
+    ((void)UA_Server_setSessionContext((server), NULL, (context)))
+
+/**
+ * .. _session-attributes:
  *
- * Additional attributes can be set manually with the API below. */
+ * Session attributes
+ * ~~~~~~~~~~~~~~~~~~
+ * Session attributes are addressed by qualified name. The following keys in
+ * namespace zero have a meaning defined by the server or its default plugins.
+ *
+ * - ``0:localeIds`` (String array, read-only) contains the preferred locales in
+ *   order of preference.
+ * - ``0:clientDescription`` (ApplicationDescription, read-only) describes the
+ *   client application.
+ * - ``0:sessionName`` (String, read-only) contains the name supplied by the
+ *   client.
+ * - ``0:clientUserId`` (String, read-only) identifies the user who activated
+ *   the session.
+ * - ``0:roles`` (NodeId array, read/write with RBAC enabled) contains the roles
+ *   assigned to the session. Writing replaces the entire list. Each NodeId must
+ *   identify a registered role. Deleting the attribute clears the assignment.
+ *   With RBAC disabled, this key behaves like a custom attribute.
+ * - ``0:channelSecurityPolicyUri`` (String, read/write) is set by the default
+ *   access control plugin during network session activation. The plugin uses
+ *   the stored endpoint security policy URI when transferring subscriptions.
+ *
+ * Setting or deleting a read-only attribute returns BadNotWritable.
+ * Applications can store additional attributes under their own qualified
+ * names. */
 
 /* Returns a shallow copy of the attribute (don't _clear or _delete manually).
  * While the method is thread-safe, the returned value is not protected. Only
@@ -423,16 +477,80 @@ UA_Server_deleteSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                                  const UA_QualifiedName key);
 
 /**
+ * .. _server-current-session:
+ *
+ * Current session
+ * ~~~~~~~~~~~~~~~
+ * The server maintains a stack with the admin session at its base. The session
+ * at the top is the current session. Every operation that checks session
+ * access rights uses the rights of the current session.
+ *
+ * Before dispatching a network service request, the server uses the request's
+ * authentication token and SecureChannel to identify the session that sent it
+ * and pushes that session onto the stack. For a service that can run without
+ * a bound session, the server pushes the null session if none is bound.
+ * In that scope, local services requiring an activated session return
+ * ``BadSessionIdInvalid``.
+ * When dispatch ends, the server pops the session, restoring the previous one.
+ *
+ * Method and Variable callbacks inherit the current session. For example,
+ * when a client calls a Method and its callback calls
+ * ``UA_Server_writeValue``, the write checks the client's permissions on the
+ * Variable. Use ``UA_Server_getCurrentSessionId`` to identify the current
+ * session. */
+
+/* Copy the current session id into outSessionId. The null session yields
+ * UA_NODEID_NULL. Outside a session scope this returns the admin session id. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getCurrentSessionId(UA_Server *server, UA_NodeId *outSessionId);
+
+/**
+ * A callback running in a client or null session can push the admin session
+ * when it needs to perform server administration. Check the push result.
+ * On return from a server-dispatched application callback, the server pops
+ * any sessions that callback pushed. To restore the previous session earlier,
+ * call ``UA_Server_popSession``. Nested callbacks can only pop their own
+ * pushes. Functions called directly by application code share the enclosing
+ * scope.
+ *
+ * An application thread enters the server in the admin session by default.
+ * To queue work on behalf of a client, copy its session id in the callback.
+ * On the worker thread, push that id and check the result before doing the
+ * work. A push fails if the session has closed or expired.
+ *
+ * A successful push holds the server lock until the matching pop. Keep the
+ * scope short. Outside a server-dispatched callback, pop on the same thread
+ * on every exit. The server holds its lock while dispatching a callback.
+ * Return from that callback before waiting for a thread that needs the
+ * server. */
+
+/* Push a session by id. Pass NULL for admin or &UA_NODEID_NULL for the null
+ * session. A successful push holds the server lock until its matching pop.
+ * Pair calls on the same thread unless the enclosing callback returns first.
+ * Returns BadSessionIdInvalid for an unknown, closed or expired session, or
+ * BadTooManyOperations when the stack is full. Pushing a session leaves its
+ * activation state unchanged. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_pushSession(UA_Server *server, const UA_NodeId *sessionId);
+
+#define UA_Server_pushAdminSession(server) \
+    UA_Server_pushSession((server), NULL)
+
+#define UA_Server_pushNullSession(server) \
+    UA_Server_pushSession((server), &UA_NODEID_NULL)
+
+/* Pop the most recent session pushed by this callback or application thread.
+ * Returns BadInvalidState if there is no such push. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_popSession(UA_Server *server);
+
+/**
  * Attribute Service Set
  * ---------------------
  * Read and write node attributes locally.
  *
- * The following attributes cannot be read, since the local "admin" user always
- * has full rights.
- *
- * - UserWriteMask
- * - UserAccessLevel
- * - UserExecutable */
+ * Local reads of UserWriteMask, UserAccessLevel and UserExecutable return
+ * the permissions of the :ref:`server-current-session` for the node. */
 
 /* Read an attribute of a node. Returns a deep copy. */
 UA_DataValue UA_EXPORT UA_THREADSAFE
@@ -786,9 +904,10 @@ UA_Server_forEachChildNodeCall(UA_Server *server, UA_NodeId parentNodeId,
  * MonitoredItem Service Set
  * -------------------------
  * MonitoredItems are used with the Subscription mechanism of OPC UA to
- * transported notifications for data changes and events. MonitoredItems can
+ * transport notifications for data changes and events. MonitoredItems can
  * also be registered locally. Notifications are then forwarded to a
- * user-defined callback instead of a remote client.
+ * user-defined callback instead of a remote client. The local creation and
+ * deletion functions use the admin session, even inside another session scope.
  *
  * Local notifications are delivered asynchronously when control next returns
  * to the EventLoop. */
@@ -920,7 +1039,8 @@ UA_Server_createEventMonitoredItemEx(UA_Server *server,
  * ``NULL`` pointer if this result is not needed.
  *
  * See the Section :ref:`node-lifecycle` on constructors and on attaching
- * user-defined data to nodes.
+ * user-defined data to nodes. See :ref:`server-node-ownership` for the
+ * lifetime of a node and :ref:`server-node-deletion` for recursive deletion.
  *
  * The Section :ref:`default-node-attributes` contains useful starting points
  * for defining node attributes. Forgetting to set the ValueRank or the
@@ -1497,14 +1617,96 @@ UA_Server_setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                                UA_NodeTypeLifecycle lifecycle);
 
 /**
+ * .. _server-node-ownership:
+ *
+ * Node Ownership and Locking
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * Every node has an owner responsible for its lifetime. The application
+ * (``NULL``) is the default owner. The server uses its ``UA_Server`` pointer
+ * and registered drivers use their ``UA_Driver`` pointer. Ownership is
+ * independent of the current session and its access rights. Recursive
+ * :ref:`server-node-deletion` stops at ownership boundaries.
+ *
+ * The server keeps a stack of node owners. Node constructors use the current
+ * owner, even below a parent with a different owner. Network requests and
+ * callbacks invoked by the server start with application ownership.
+ * Children instantiated from a type and Method argument properties take
+ * the owner of the instance or Method. Referencing an existing node leaves
+ * its owner unchanged.
+ *
+ * Push the owner before creating or capturing nodes. A successful push holds
+ * the server lock until the matching pop on the same thread. Keep the scope
+ * short and pop on every exit. The server restores both stacks on return
+ * from a server-dispatched callback. A callback cannot pop its caller's
+ * owner. Functions invoked directly share their caller's scope.
+ *
+ * Pushing an unknown driver or popping an empty scope returns
+ * ``BadInvalidState``. A full stack returns ``BadTooManyOperations``.
+ *
+ * ``UA_Server_transferNodeOwnership`` transfers a single node to the current
+ * owner. The server compares the node's owner with ``expectedOwner`` and
+ * updates it atomically. A mismatch returns ``BadInvalidState``. Children
+ * keep their owners. Delete or transfer all owned nodes before freeing a
+ * driver. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_pushNodeOwner(UA_Server *server, const void *owner);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_popNodeOwner(UA_Server *server);
+
+UA_EXPORT UA_THREADSAFE const void *
+UA_Server_getCurrentNodeOwner(UA_Server *server);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwner);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
+                                const void *expectedOwner);
+
+/**
+ * Nodes start unlocked. Only the current owner can change a node's locks.
+ * The check and the update are atomic. An owner mismatch returns
+ * ``BadInvalidState``. Transferring ownership preserves the locks.
+ *
+ * ``UA_NODELOCK_CONTEXT`` protects the context pointer.
+ * ``UA_NODELOCK_CALLBACKS`` protects a Method's callback, a Variable's value
+ * source and notifications, or an ObjectType's or VariableType's lifecycle
+ * callbacks. Attempts to replace a protected field return ``BadNotWritable``.
+ * These locks do not prevent value writes or Method calls.
+ *
+ * ``UA_NODELOCK_DELETE`` prevents deletion through DeleteNodes and
+ * ``UA_Server_deleteNode``. Local deletion by the admin session during server
+ * shutdown ignores this bit.
+ *
+ * ``UA_Server_setNodeLocks`` replaces the entire mask. To unlock only the
+ * callbacks, read the mask with ``UA_Server_getNodeLocks`` and clear
+ * ``UA_NODELOCK_CALLBACKS`` before setting it again. Passing zero clears all
+ * locks. An invalid mask leaves the previous settings intact.
+ *
+ * The server and its drivers lock the callbacks they install. A driver that
+ * also supplies the node context locks that pointer. When releasing a callback
+ * on a node with an application-supplied context, the driver preserves the
+ * context and its lock. An application replacing either field must keep the
+ * callback and context compatible. */
+typedef UA_Byte UA_NodeLockMask;
+#define UA_NODELOCK_CONTEXT   0x01u
+#define UA_NODELOCK_CALLBACKS 0x02u
+#define UA_NODELOCK_DELETE    0x04u
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask locks);
+
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *outLocks);
+
+/**
  * Detailed Node Construction
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~
- * The method pair UA_Server_addNode_begin and _finish splits the AddNodes
- * service in two parts. This is useful if the node shall be modified before
- * finish the instantiation. For example to add children with specific NodeIds.
- * Otherwise, mandatory children (e.g. of an ObjectType) are added with
- * pseudo-random unique NodeIds. Existing children are detected during the
- * _finish part via their matching BrowseName.
+ * Use ``UA_Server_addNode_begin`` and ``UA_Server_addNode_finish`` to modify a
+ * node before instantiation completes. For example, add mandatory children
+ * with specific NodeIds between the two calls. The finish step matches
+ * existing children by BrowseName and generates NodeIds for missing ones.
  *
  * The _begin method:
  *  - creates the node
@@ -1514,14 +1716,15 @@ UA_Server_setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
  *  - calls the global and node-type earlyConstructors, if configured.
  *
  * You can add an object node without a parent if you set the parentNodeId and
- * referenceTypeId to UA_NODE_ID_NULL. Then you need to add the parent reference
+ * referenceTypeId to UA_NODEID_NULL. Then you need to add the parent reference
  * and hasTypeDef reference yourself before calling the _finish method.
- * Not that this is only allowed for object nodes.
+ * This is only allowed for Object nodes.
  *
  * The _finish method:
  *  - copies mandatory children
- *  - calls the node constructor(s) at the end
- *  - may remove the node if it encounters an error.
+ *  - calls the node constructor(s) at the end.
+ *
+ * If _finish fails, the caller can delete the node created by _begin.
  *
  * The special UA_Server_addMethodNode_finish method needs to be used for method
  * nodes, since there you need to explicitly specify the input and output
@@ -1544,22 +1747,49 @@ UA_Server_addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId);
 
-
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,
                          UA_MethodCallback method,
                          size_t inputArgumentsSize, const UA_Argument *inputArguments,
                          size_t outputArgumentsSize, const UA_Argument *outputArguments);
 
+/**
+ * .. _server-node-deletion:
+ *
+ * Node Deletion
+ * ~~~~~~~~~~~~~
+ * DeleteNodes and ``UA_Server_deleteNode`` recursively remove hierarchical
+ * children with the same owner as the requested node. A child survives if
+ * another hierarchical parent with that owner remains outside the deletion
+ * set. Recursion stops at a change of owner. For example, an application
+ * node added below a driver-owned directory survives removal of the directory.
+ *
+ * ``deleteReferences`` controls whether incoming references to the deleted
+ * nodes are removed. Deletion is recursive with either setting.
+ *
+ * For each requested node the server checks delete access and deletion locks
+ * on the entire deletion set before running any destructors. A denial leaves
+ * that set in place. A deletion lock returns ``BadNoDeleteRights``.
+ *
+ * ``UA_Server_checkDeleteNode`` runs the same checks for the current session
+ * without deleting nodes or running destructors. The result applies to the
+ * current address space. ``UA_Server_deleteNode`` repeats the checks. */
+UA_StatusCode UA_EXPORT UA_THREADSAFE
+UA_Server_checkDeleteNode(UA_Server *server, UA_NodeId nodeId,
+                          UA_Boolean deleteReferences);
 
-/* Deletes a node and optionally all references leading to the node. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
                      UA_Boolean deleteReferences);
 
 /**
  * Reference Management
- * ~~~~~~~~~~~~~~~~~~~~ */
+ * ~~~~~~~~~~~~~~~~~~~~
+ * Drivers rely on hierarchical references for recursive cleanup. Between
+ * nodes of the same driver, AddReferences rejects hierarchical cycles and
+ * DeleteReferences requires bidirectional removal and another parent owned
+ * by that driver. Reparent a child by adding the new reference first.
+ * These rules also apply to the C API. */
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
@@ -1691,7 +1921,9 @@ UA_Server_cancelAsyncCall(UA_Server *server, UA_Variant *output,
  *
  * Drive the EventLoop while requests are pending. For synchronous completion,
  * the result callback may run before the API returns; otherwise it runs on the
- * EventLoop.
+ * EventLoop. A deferred result callback runs with the session that submitted
+ * the request if it is still live, or with the null session if it has closed
+ * or expired. See :ref:`server-current-session`.
  *
  * Result data is borrowed for the result callback's duration; copy it to keep it.
  * Keep ``asyncOpContext`` valid until the result callback finishes, or longer if
@@ -2008,7 +2240,23 @@ UA_Server_deregisterServerOnNetwork(UA_Server *server,
  *
  * Drivers can use the server's public API to the full extent. For example
  * add/remove nodes, or register connections and timers in the server's
- * EventLoop. */
+ * EventLoop.
+ *
+ * Register a driver with ``UA_Server_addDriver`` before it creates or captures
+ * nodes (see :ref:`server-node-ownership`). By default the server has 62
+ * driver slots, including built-in drivers. Registration returns
+ * ``BadResourceUnavailable`` when all slots are occupied. A detached driver
+ * retains its slot while it owns nodes or is on the owner stack. It can
+ * unlock, delete or transfer its nodes and must register again before
+ * acquiring any more. Pop all its owner scopes before freeing it.
+ *
+ * A stopped driver may retain nodes for restart. Before freeing itself, the
+ * driver deletes every node it still owns in the order its resources require.
+ * Each driver keeps its own cleanup roots and starts recursive deletion there.
+ * When transferring a node, account for any children that become independent
+ * roots. Transfer their ownership too or keep them for separate deletion.
+ * On surviving nodes the driver releases callbacks and contexts that depend
+ * on it, and removes references it added between surviving nodes. */
 
 /* GENERIC permits multiple instances. Other driver types
  * can be added only once to a server. */
@@ -2063,9 +2311,8 @@ struct UA_Driver {
 
     /* Stopping is asynchronous and might need a few iterations of the eventloop
      * to succeed. All Drivers are stopped during the shutdown of the server.
-     * Once fully stopped, the Driver must no longer rely on the server
-     * backpointer. So it can be detached and _free'd at runtime of the
-     * server. */
+     * A fully stopped driver can be detached. The server must remain available
+     * until the driver has finished cleaning up its address-space resources. */
     void (*stop)(UA_Driver *sc);
 
     /* Clean up and delete the Driver. Can fail if it is not fully stopped. When
@@ -2077,7 +2324,8 @@ struct UA_Driver {
     UA_StatusCode (*free)(UA_Driver *sc);
 };
 
-/* Adds the Driver to the server. Starts the driver if the server is already
+/* Register the driver before it creates or captures address-space nodes.
+ * Adds the Driver to the server. Starts the driver if the server is already
  * started and returns the start result. A failed start rolls back registration
  * and leaves ownership with the caller. The server backpointer is retained
  * for cleanup; stop the driver if needed before freeing it. */
@@ -2168,11 +2416,11 @@ UA_Server_addNamespace(UA_Server *server, const char* name);
 /* Get namespace by name from the server. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_getNamespaceByName(UA_Server *server, const UA_String namespaceUri,
-                             size_t* foundIndex);
+                             UA_UInt16* foundIndex);
 
 /* Get namespace by id from the server. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
-UA_Server_getNamespaceByIndex(UA_Server *server, const size_t namespaceIndex,
+UA_Server_getNamespaceByIndex(UA_Server *server, const UA_UInt16 namespaceIndex,
                               UA_String *foundUri);
 
 /**
@@ -2550,8 +2798,8 @@ struct UA_ServerConfig {
      * ModellingRule of their InstanceDeclaration */
     UA_Boolean modellingRulesOnInstances;
 
-    /* Copy Method instance declarations into each Object instance instead of
-     * adding a reference to the Method on the ObjectType. Default is false. */
+    /* Copy Method declarations and their argument definitions into each Object
+     * instance. By default instances reference the Method on the ObjectType. */
     UA_Boolean copyMethodsOnInstances;
 
     /* Limits
@@ -2985,11 +3233,8 @@ UA_Server_updateRole(UA_Server *server, const UA_Role *role);
 /**
  * Session Role Management
  * ^^^^^^^^^^^^^^^^^^^^^^^
- * Session roles are managed via the generic session attribute API using the
- * key ``UA_QUALIFIEDNAME(0, "roles")``. The value is a ``UA_NodeId[]``
- * array of the roles assigned to the session.
- *
- * All role NodeIds are validated against the server's role registry on write.
+ * The following examples use the ``0:roles`` attribute described under
+ * :ref:`session-attributes`.
  *
  * **Set roles:**
  *

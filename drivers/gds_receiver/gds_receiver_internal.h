@@ -9,6 +9,7 @@
 #ifndef UA_DRIVER_GDS_RECEIVER_INTERNAL_H_
 #define UA_DRIVER_GDS_RECEIVER_INTERNAL_H_
 
+#include "../driver_util.h"
 #include <open62541/driver/gds_receiver.h>
 #include <open62541/plugin/certificategroup.h>
 #include "open62541_queue.h"
@@ -77,25 +78,24 @@ typedef struct {
     UA_NodeId certificateGroupId;
     UA_UtcTime lastUpdateTime;
     UA_Driver *driver;
+    UA_Byte serverNodes; /* File nodes to return to the server before freeing driver */
+    UA_Boolean serverActivityTimeout; /* Return this Property to the server */
     UA_UInt32 nextHandle;
     size_t handlesSize;  /* OpenCount */
     LIST_HEAD(, UA_GDSTrustListHandle) handles;
-    UA_Boolean activityTimeoutCreated; /* The receiver added the Property */
 } UA_GDSTrustList;
 
 #define UA_GDSRECEIVER_TRUSTLISTS 2
-
-/* ServerConfiguration Variables that the started receiver writes */
-#define UA_GDSRECEIVER_SAVEDVARIABLES 4
+#define UA_GDSRECEIVER_METHODS 12
 
 struct UA_GDSReceiverContext {
     UA_Driver drv;
     UA_Boolean initialized;
     UA_GDSTransaction transaction;
     UA_GDSTrustList trustLists[UA_GDSRECEIVER_TRUSTLISTS];
-    /* The values before the start. They are restored when the receiver stops.
-     * An empty Variant is not restored. */
-    UA_Variant savedVariables[UA_GDSRECEIVER_SAVEDVARIABLES];
+    size_t ownedVariables; /* Includes partial startup */
+    size_t installedMethods;
+    UA_SavedMethod savedMethods[UA_GDSRECEIVER_METHODS];
     LIST_HEAD(, ChannelMetadata) secureChannels;
     LIST_HEAD(, UA_GDSPendingCsr) pendingCsrs;
     size_t pendingDelayedCallbacks;
@@ -104,6 +104,10 @@ struct UA_GDSReceiverContext {
 UA_StatusCode
 UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
                        const UA_NodeId sessionId);
+
+UA_CertificateGroup *
+UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
+                                      const UA_CertificateGroup *certGroup);
 
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
@@ -127,7 +131,7 @@ UA_StatusCode
 UA_GDSReceiver_startTrustLists(UA_GDSReceiverContext *ctx);
 
 /* Stop, remove and free the file transfer drivers again */
-void
+UA_StatusCode
 UA_GDSReceiver_stopTrustLists(UA_GDSReceiverContext *ctx);
 
 UA_StatusCode
@@ -135,12 +139,8 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx);
 
 /* Removes the Method callbacks and restores the variables that
  * initNS0PushManagement wrote */
-void
+UA_StatusCode
 clearNS0PushManagement(UA_GDSReceiverContext *ctx);
-
-/* Free the saved variables without restoring them */
-void
-UA_GDSReceiver_clearSavedVariables(UA_GDSReceiverContext *ctx);
 
 #ifdef UA_ENABLE_RBAC
 /* Restrict the GDS PushManagement methods to the SecurityAdmin role
@@ -162,6 +162,10 @@ UA_GDSReceiver_hasTrustList(const UA_CertificateGroup *certGroup);
 UA_Boolean
 UA_GDSReceiver_certificateTypeSupported(UA_ServerConfig *sc,
                                         const UA_NodeId *certificateTypeId);
+
+/* Called with the server as current owner. */
+UA_StatusCode
+returnServerVariable(UA_GDSReceiverContext *ctx, UA_NodeId id, UA_Variant value);
 
 UA_StatusCode
 writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl);
