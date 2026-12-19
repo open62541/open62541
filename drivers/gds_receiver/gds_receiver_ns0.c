@@ -93,17 +93,33 @@ returnServerVariable(UA_GDSReceiverContext *ctx, UA_NodeId id, UA_Variant value)
 static UA_StatusCode
 setGroupVariables(UA_GDSReceiverContext *ctx, UA_Boolean install) {
     UA_Server *server = ctx->drv.server;
+    UA_ServerConfig *config = UA_Server_getConfig(server);
     UA_String formats[UA_GDSRECEIVER_PRIVATEKEYFORMATS];
     size_t formatsSize = install ? UA_GDSReceiver_getPrivateKeyFormats(ctx, formats) : 0;
-    UA_NodeId types[2];
+
+    /* Advertise only the supported certificate types, i.e., the types that have
+     * at least one associated endpoint. */
+    size_t policiesSize = install ? config->securityPoliciesSize : 0;
+    UA_NodeId *types = (UA_NodeId*)UA_Array_new(policiesSize, &UA_TYPES[UA_TYPES_NODEID]);
+    if(!types)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     size_t typesSize = 0;
-    /* Advertise only certificate types that can be updated. */
-    const UA_UInt32 knownTypes[] = {UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE,
-                                    UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE};
-    for(size_t i = 0; install && i < 2; i++) {
-        UA_NodeId type = UA_NODEID_NUMERIC(0, knownTypes[i]);
-        if(UA_GDSReceiver_certificateTypeSupported(UA_Server_getConfig(server), &type))
-            types[typesSize++] = type;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < policiesSize; i++) {
+        const UA_NodeId *typeId = &config->securityPolicies[i].certificateTypeId;
+        if(!UA_GDSReceiver_certificateTypeSupported(config, typeId))
+            continue;
+        size_t j = 0;
+        for(; j < typesSize; j++) {
+            if(UA_NodeId_equal(&types[j], typeId))
+                break;
+        }
+        if(j < typesSize)
+            continue;
+        res = UA_NodeId_copy(typeId, &types[typesSize]);
+        if(res != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        typesSize++;
     }
 
     /* Without a receiver the arrays are empty and both timestamps unknown. */
@@ -119,22 +135,24 @@ setGroupVariables(UA_GDSReceiverContext *ctx, UA_Boolean install) {
                            : ctx->ownedVariables;
     for(size_t i = 0; i < count; i++) {
         UA_NodeId id = UA_NODEID_NUMERIC(0, groupVariables[i]);
-        UA_StatusCode res;
         if(install) {
             res = UA_Server_transferNodeOwnership(server, id, server);
             if(res != UA_STATUSCODE_GOOD)
-                return res;
+                goto cleanup;
             ctx->ownedVariables++;
             res = UA_Server_writeValue(server, id, values[i]);
         } else {
             res = returnServerVariable(ctx, id, values[i]);
         }
         if(res != UA_STATUSCODE_GOOD)
-            return res;
+            goto cleanup;
     }
     if(!install)
         ctx->ownedVariables = 0;
-    return UA_STATUSCODE_GOOD;
+
+ cleanup:
+    UA_Array_delete(types, policiesSize, &UA_TYPES[UA_TYPES_NODEID]);
+    return res;
 }
 
 static UA_StatusCode
