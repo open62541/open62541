@@ -58,6 +58,18 @@ static void teardown(void) {
     for(size_t i = 0; i < 1024; i++) free(owned[i]);
 }
 
+#ifdef UA_ENABLE_XML_ENCODING
+START_TEST(xmlScalarVariantAllocationFailure) {
+    UA_ByteString wire = UA_STRING("<Variant><Value><Int32>42</Int32></Value></Variant>");
+    UA_Variant decoded;
+    failingAllocation = 0;
+    UA_StatusCode ret = UA_decodeXml(&wire, &decoded, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_ptr_null(decoded.data);
+    ck_assert_uint_eq(live, 0);
+} END_TEST
+#endif
+
 /* Exercise all empty representations: null, sentinel and owned storage. */
 static UA_String
 emptyString(int mode) {
@@ -222,6 +234,9 @@ int main(void) {
 #ifdef UA_ENABLE_MALLOC_SINGLETON
     TCase *strings = tcase_create("String ownership and allocation failures");
     tcase_add_checked_fixture(strings, setup, teardown);
+#ifdef UA_ENABLE_XML_ENCODING
+    tcase_add_test(strings, xmlScalarVariantAllocationFailure);
+#endif
     tcase_add_loop_test(strings, stringAppendEmptyOwnership, 0, 3);
     tcase_add_loop_test(strings, stringFormatEmptyOwnership, 0, 3);
     tcase_add_loop_test(strings, stringAllocationFailure, 0, 2);
