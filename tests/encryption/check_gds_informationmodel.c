@@ -969,9 +969,11 @@ isTrustedCertificate(const UA_ByteString *cert) {
     UA_TrustListDataType trustList;
     UA_TrustListDataType_init(&trustList);
     trustList.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->getTrustList(certGroup, &trustList);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_Boolean found = UA_TrustListDataType_contains(&trustList, cert,
                                                      UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES);
@@ -983,9 +985,11 @@ isTrustedCertificate(const UA_ByteString *cert) {
 static UA_StatusCode
 verifyCertificate(const UA_ByteString *cert) {
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->verifyCertificate(certGroup, cert);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     return retval;
 }
 
@@ -1023,9 +1027,11 @@ removeTrustedCas(void) {
     noCas.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES |
         UA_TRUSTLISTMASKS_ISSUERCERTIFICATES;
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->setTrustList(certGroup, &noCas);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 }
 
@@ -1223,6 +1229,7 @@ START_TEST(update_certificate_chain_stages_leaf) {
     UA_ServerConfig *config = UA_Server_getConfig(server);
     size_t leafEndpoints = 0;
     size_t chainEndpoints = 0;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     for(size_t i = 0; i < config->endpointsSize; i++) {
         if(UA_ByteString_equal(&config->endpoints[i].serverCertificate, &leaf))
@@ -1231,6 +1238,7 @@ START_TEST(update_certificate_chain_stages_leaf) {
             chainEndpoints++;
     }
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_gt(leafEndpoints, 0);
     ck_assert_uint_eq(chainEndpoints, 0);
 
@@ -1272,9 +1280,11 @@ trustPushCa(void) {
     trustList.trustedCrls = &crl;
     trustList.trustedCrlsSize = 1;
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->addToTrustList(certGroup, &trustList);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 }
 
@@ -1620,9 +1630,11 @@ START_TEST(add_certificate_reject_revoked) {
     crls.trustedCrls = &revokingCrl;
     crls.trustedCrlsSize = 1;
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->addToTrustList(certGroup, &crls);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_ByteString cert = {APPLICATION_CERT_DER_LENGTH, APPLICATION_CERT_DER_DATA};
@@ -1854,19 +1866,23 @@ START_TEST(remove_certificate_failure_clears_transaction) {
 
     /* Copying the TrustList into the transaction fails */
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode (*getTrustList)(UA_CertificateGroup *, UA_TrustListDataType *) =
         certGroup->getTrustList;
     certGroup->getTrustList = failingGetTrustList;
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     UA_String thumbprint = UA_STRING("0000000000000000000000000000000000000000");
     UA_StatusCode retval = callRemoveCertificate(client, &thumbprint, true);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADINTERNALERROR);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     certGroup->getTrustList = getTrustList;
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* No transaction is pending, so the TrustList can be changed again */
     UA_ByteString cert;
@@ -1902,11 +1918,13 @@ START_TEST(remove_issuer_certificate_removes_issuer_crls) {
     issuerCrls.issuerCrls = &intermediateCaCrl;
     issuerCrls.issuerCrlsSize = 1;
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->removeFromTrustList(certGroup, &trustedCrls);
     if(retval == UA_STATUSCODE_GOOD)
         retval = certGroup->addToTrustList(certGroup, &issuerCrls);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_Byte thumbprintBuf[40]; /* SHA1 = 20 bytes = 40 hex chars */
@@ -1920,9 +1938,11 @@ START_TEST(remove_issuer_certificate_removes_issuer_crls) {
     UA_TrustListDataType trustList;
     UA_TrustListDataType_init(&trustList);
     trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     retval = certGroup->getTrustList(certGroup, &trustList);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     /* The CA and its CRL are removed from the issuer lists */
@@ -2078,9 +2098,11 @@ START_TEST(open_continues_transaction) {
     UA_TrustListDataType trustList;
     UA_TrustListDataType_init(&trustList);
     trustList.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->getTrustList(certGroup, &trustList);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_ByteString encTrustList = UA_BYTESTRING_NULL;
     retval = UA_encodeBinary(&trustList, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE],
@@ -2244,9 +2266,11 @@ START_TEST(create_signing_request_reject_transaction_pending) {
      * is rejected while any transaction is active. */
     UA_NodeId typeId = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
     UA_ByteString csr = UA_BYTESTRING_NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_GDSReceiver_createSigningRequest(receiver, UA_NODEID_NULL,
                                                           typeId, NULL, NULL, NULL, &csr),
                       UA_STATUSCODE_BADTRANSACTIONPENDING);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(csr.length, 0);
 
     /* Closing the Session discards its transaction (Part 12 §7.10.9) */
@@ -2314,9 +2338,11 @@ START_TEST(open_trustlist_with_mask) {
     issuerCrls.issuerCrls = &intermediateCaCrl;
     issuerCrls.issuerCrlsSize = 1;
     UA_CertificateGroup *certGroup = &UA_Server_getConfig(server)->secureChannelPKI;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = certGroup->addToTrustList(certGroup, &issuerCrls);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_Client *client = createSecureClient();
@@ -2361,6 +2387,7 @@ START_TEST(add_certificate_requires_two_arguments) {
     UA_NodeId object = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
     UA_MethodCallback callback = NULL;
     void *context = NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, method, &callback),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_getNodeContext(server, method, &context), UA_STATUSCODE_GOOD);
@@ -2373,6 +2400,7 @@ START_TEST(add_certificate_requires_two_arguments) {
     UA_Variant_setScalar(&input[1], &trusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
     ck_assert_uint_eq(callback(server, NULL, NULL, &method, context, &object, NULL,
                                1, input, 0, NULL), UA_STATUSCODE_BADTYPEMISMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -2403,7 +2431,9 @@ START_TEST(trustlist_file_properties) {
     UA_Variant_clear(&value);
     UA_Client_disconnect(client);
     UA_Client_delete(client);
+    SERVER_THREAD_PAUSE(server_thread, running);
     retval = UA_Server_readValue(server, openCount, &value);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(*(UA_UInt16*)value.data, 0);
     UA_Variant_clear(&value);
@@ -2473,7 +2503,9 @@ assertReceiverValues(UA_Boolean started) {
 /* The ServerConfiguration returns to the values without the receiver when it
  * stops */
 START_TEST(certificate_groups_after_restart) {
+    SERVER_THREAD_PAUSE(server_thread, running);
     assertReceiverValues(true);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* Stop the server with the receiver */
     UA_atomic_store(&running, false);
@@ -2485,7 +2517,9 @@ START_TEST(certificate_groups_after_restart) {
     UA_atomic_store(&running, true);
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
     THREAD_CREATE(server_thread, serverloop);
+    SERVER_THREAD_PAUSE(server_thread, running);
     assertReceiverValues(true);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -2518,6 +2552,7 @@ START_TEST(gds_callback_argument_counts) {
     UA_Variant output[2];
     memset(input, 0, sizeof(input));
     memset(output, 0, sizeof(output));
+    SERVER_THREAD_PAUSE(server_thread, running);
     for(size_t i = 0; i < sizeof(contracts) / sizeof(contracts[0]); i++) {
         UA_NodeId methodId = UA_NODEID_NUMERIC(0, contracts[i].methodId);
         UA_NodeId objectId = UA_NODEID_NUMERIC(0, contracts[i].objectId);
@@ -2583,12 +2618,12 @@ START_TEST(gds_callback_argument_counts) {
             ck_assert(callback == typeCallback);
         }
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }

@@ -40,6 +40,18 @@ static UA_DataSetReaderConfig readerConfig;
 static UA_NodeId publishedDataSetIdent, dataSetFieldIdent, writerGroupIdent,
                  connectionIdentifier, readerGroupIdentifier, readerIdentifier;
 
+/* Without multithreading (UA_MULTITHREADING < 100) the server API is not
+ * thread-safe. Then the listen thread and the test thread take turns calling
+ * the server. */
+#if UA_MULTITHREADING < 100
+static pthread_mutex_t serverMutex = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_SERVER_ACCESS() pthread_mutex_lock(&serverMutex)
+#define UNLOCK_SERVER_ACCESS() pthread_mutex_unlock(&serverMutex)
+#else
+#define LOCK_SERVER_ACCESS() do { } while(0)
+#define UNLOCK_SERVER_ACCESS() do { } while(0)
+#endif
+
 static void setup(void) {
     UA_atomic_store(&listenThreadReady, false);
     listenThreadStarted = false;
@@ -360,7 +372,9 @@ listenUDP(void *_) {
     printf("XXX Listening on UDP multicast (%s, port %u)\n",
            hostnamebuf, (unsigned)port);
     UA_atomic_store(&listenThreadReady, true);
+    LOCK_SERVER_ACCESS();
     UA_Server_enablePubSubConnection(server, connectionIdentifier);
+    UNLOCK_SERVER_ACCESS();
 
     /* Poll with a bounded wait so cancellation needs no cross-thread close. */
     struct pollfd pfd;
@@ -381,7 +395,9 @@ listenUDP(void *_) {
             if(size > 0) {
                 printf("XXX Received a packet\n");
                 UA_ByteString packet = {(size_t)size, (UA_Byte*)buf};
+                LOCK_SERVER_ACCESS();
                 UA_Server_processPubSubConnectionReceive(server, connectionIdentifier, packet);
+                UNLOCK_SERVER_ACCESS();
             }
         }
     }
@@ -391,7 +407,9 @@ listenUDP(void *_) {
     /* Clean up and notify the state machine */
     close(listenSocket);
     UA_atomic_store(&listenThreadReady, false);
+    LOCK_SERVER_ACCESS();
     UA_Server_disablePubSubConnection(server, connectionIdentifier);
+    UNLOCK_SERVER_ACCESS();
     return NULL;
 }
 
@@ -613,14 +631,24 @@ START_TEST(CustomSubscriber) {
     addPubSubConnection(server);
     addReaderGroup(server);
     addDataSetReader(server);
+
+    /* The listen thread starts when the connection is enabled */
+    LOCK_SERVER_ACCESS();
     UA_Server_enableAllPubSubComponents(server);
+    UNLOCK_SERVER_ACCESS();
 
     UA_fakeSleep(PUBSUB_CONFIG_PUBLISH_CYCLE_MS);
+    LOCK_SERVER_ACCESS();
     UA_Server_run_iterate(server, true);
+    UNLOCK_SERVER_ACCESS();
     UA_fakeSleep(PUBSUB_CONFIG_PUBLISH_CYCLE_MS);
+    LOCK_SERVER_ACCESS();
     UA_Server_run_iterate(server, true);
+    UNLOCK_SERVER_ACCESS();
 
+    LOCK_SERVER_ACCESS();
     UA_Server_disablePubSubConnection(server, connectionIdentifier);
+    UNLOCK_SERVER_ACCESS();
     UA_atomic_store(&listenThreadStop, true);
 
     if(listenThreadStarted) {

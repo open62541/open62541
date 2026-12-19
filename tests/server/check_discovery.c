@@ -138,8 +138,7 @@ setup_lds(void) {
 
 static void
 teardown_lds(void) {
-    UA_atomic_store(&running_lds, false);
-    THREAD_JOIN(server_thread_lds);
+    SERVER_THREAD_STOP(server_thread_lds, running_lds);
     UA_Server_run_shutdown(server_lds);
     UA_Server_delete(server_lds);
     server_lds = NULL;
@@ -859,6 +858,7 @@ START_TEST(Server_registerServerCapabilities) {
 END_TEST
 
 START_TEST(Server_registerLimit) {
+    SERVER_THREAD_PAUSE(server_thread_lds, running_lds);
     lockServer(server_lds);
     server_lds->maxRegisteredServers = 1;
     unlockServer(server_lds);
@@ -911,6 +911,7 @@ START_TEST(Server_registerLimit) {
     unlockServer(server_lds);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_RegisterServerResponse_clear(&response);
+    SERVER_THREAD_RESUME(server_thread_lds, running_lds, serverloop_lds);
 } END_TEST
 
 START_TEST(Server_registerTimeout) {

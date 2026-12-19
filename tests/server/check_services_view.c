@@ -52,8 +52,7 @@ static void setup_server(void) {
 }
 
 static void teardown_server(void) {
-    UA_atomic_store(&running_translate_browse, false);
-    THREAD_JOIN(server_thread_translate_browse);
+    SERVER_THREAD_STOP(server_thread_translate_browse, running_translate_browse);
     UA_Server_run_shutdown(server_translate_browse);
     UA_Server_delete(server_translate_browse);
 }
@@ -555,6 +554,7 @@ END_TEST
 START_TEST(Service_TranslateBrowsePathsWithHashCollision) {
     UA_Byte browseNames[4] = {0, 0, 0, 0};
 
+    SERVER_THREAD_PAUSE(server_thread_translate_browse, running_translate_browse);
     for(size_t i = 0; i < 3; i++) {
         UA_VariableAttributes attr = UA_VariableAttributes_default;
         UA_QualifiedName browseName;
@@ -592,6 +592,8 @@ START_TEST(Service_TranslateBrowsePathsWithHashCollision) {
 
         UA_BrowsePathResult_clear(&bpr);
     }
+    SERVER_THREAD_RESUME(server_thread_translate_browse, running_translate_browse,
+                         serverloop_register);
 }
 END_TEST
 
@@ -607,6 +609,7 @@ START_TEST(Service_TranslateBrowsePathsNoMatches) {
     rpe.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
     rpe.targetName = UA_QUALIFIEDNAME(0, "NoMatchToBeFound");
 
+    SERVER_THREAD_PAUSE(server_thread_translate_browse, running_translate_browse);
     UA_BrowsePathResult bpr =
         UA_Server_translateBrowsePathToNodeIds(server_translate_browse, &browsePath);
 
@@ -614,11 +617,14 @@ START_TEST(Service_TranslateBrowsePathsNoMatches) {
     ck_assert_uint_eq(bpr.targetsSize, 0);
 
     UA_BrowsePathResult_clear(&bpr);
+    SERVER_THREAD_RESUME(server_thread_translate_browse, running_translate_browse,
+                         serverloop_register);
 }
 END_TEST
 
 START_TEST(BrowseSimplifiedBrowsePath) {
     UA_QualifiedName objectsName = UA_QUALIFIEDNAME(0, "Objects");
+    SERVER_THREAD_PAUSE(server_thread_translate_browse, running_translate_browse);
     UA_BrowsePathResult bpr =
         UA_Server_browseSimplifiedBrowsePath(server_translate_browse,
                                              UA_NODEID_NUMERIC(0, UA_NS0ID_ROOTFOLDER),
@@ -627,6 +633,8 @@ START_TEST(BrowseSimplifiedBrowsePath) {
     ck_assert_uint_eq(bpr.targetsSize, 1);
 
     UA_BrowsePathResult_clear(&bpr);
+    SERVER_THREAD_RESUME(server_thread_translate_browse, running_translate_browse,
+                         serverloop_register);
 }
 END_TEST
 
