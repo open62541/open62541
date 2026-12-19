@@ -36,6 +36,7 @@ typedef struct {
     /* Pointers to the current and last buffer position */
     UA_Byte *pos;
     const UA_Byte *end;
+    size_t encodedSize; /* Only used for sizing (end == NULL) */
 
     /* How often did we en-/decoding recurse? */
     UA_Byte depth;
