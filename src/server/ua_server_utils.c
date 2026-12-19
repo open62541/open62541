@@ -951,7 +951,7 @@ getAllInterfaces(UA_Server *server, const UA_NodeId *objectNode,
 
 /* Get the node, make the changes and release */
 UA_StatusCode
-editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+editNode(UA_Server *server, const UA_NodeId *nodeId,
          UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
          UA_BrowseDirection referenceDirections,
          UA_EditNodeCallback callback, void *data) {
@@ -960,7 +960,7 @@ editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                                         references, referenceDirections);
     if(!node)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    UA_StatusCode retval = callback(server, session, node, data);
+    UA_StatusCode retval = callback(node, data);
     UA_NODESTORE_RELEASE(server, node);
     return retval;
 }
@@ -972,35 +972,50 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
     UA_UInt64 filter = type & 0xFFFFFFFF00000000ULL; /* Only the high 32bit */
     for(UA_Driver *drv = server->drivers; drv; drv = drv->next) {
         if((drv->notificationFilter & filter) != 0 && drv->notificationCallback)
-            drv->notificationCallback(drv, type, payload);
+            UA_SESSION_CALLBACK(server, drv->notificationCallback(drv, type, payload));
+    }
+
+    /* Keep the caller on the stack while callbacks run, even if a callback
+     * closes its session. One slot is reserved for notification delivery. */
+    UA_Byte depth = server->sessionStackDepth;
+    if(currentSession(server) != &server->adminSession) {
+        UA_assert(depth <= UA_SESSIONSTACK_MAX);
+        server->sessionStack[++server->sessionStackDepth] = &server->adminSession;
     }
 
     /* Specialized application notification callbacks */
     UA_ServerConfig *config = &server->config;
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_LIFECYCLE) != 0 &&
        config->lifecycleNotificationCallback)
-        config->lifecycleNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server, config->lifecycleNotificationCallback(server, type, payload));
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL) != 0 &&
        config->secureChannelNotificationCallback)
-        config->secureChannelNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server,
+            config->secureChannelNotificationCallback(server, type, payload));
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_SESSION) != 0 &&
        config->sessionNotificationCallback)
-        config->sessionNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server, config->sessionNotificationCallback(server, type, payload));
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_SERVICE) != 0 &&
        config->serviceNotificationCallback)
-        config->serviceNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server, config->serviceNotificationCallback(server, type, payload));
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION) != 0 &&
        config->subscriptionNotificationCallback)
-        config->subscriptionNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server,
+            config->subscriptionNotificationCallback(server, type, payload));
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_DISCOVERY_SERVERONNETWORK &&
+       config->discoveryNotificationCallback)
+        UA_SESSION_CALLBACK(server, config->discoveryNotificationCallback(server, type, payload));
 #ifdef UA_ENABLE_AUDITING
     if((type & UA_APPLICATIONNOTIFICATIONTYPE_AUDIT) != 0 &&
        config->auditNotificationCallback)
-        config->auditNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server, config->auditNotificationCallback(server, type, payload));
 #endif
 
     /* Global application notification */
     if(config->globalNotificationCallback)
-        config->globalNotificationCallback(server, type, payload);
+        UA_SESSION_CALLBACK(server, config->globalNotificationCallback(server, type, payload));
+
+    server->sessionStackDepth = depth;
 }
 
 /**************************/

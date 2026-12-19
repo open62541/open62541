@@ -39,6 +39,7 @@
 #include "certificates.h"
 #include "check.h"
 #include "testing_clock.h"
+#include "testing_ecc_renewal.h"
 #include "testing_networklayers.h"
 #include "thread_wrapper.h"
 
@@ -210,17 +211,18 @@ static void (*rowSetups[])(void) = {
 };
 
 static void
-teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
-    UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
+pauseServer(void) {
+    if(UA_atomic_load(&running)) {
+        UA_atomic_store(&running, false);
+        THREAD_JOIN(server_thread);
+    }
 }
 
 static void
-pauseServer(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+teardown(void) {
+    pauseServer();
+    UA_Server_run_shutdown(server);
+    UA_Server_delete(server);
 }
 
 static void
@@ -285,9 +287,7 @@ renew(UA_Client *client, UA_Boolean beforeTokenExpiry) {
         UA_fakeSleep((UA_UInt32)(client->channel.securityToken.revisedLifetime * 0.8));
         UA_Client_run_iterate(client, 1);     /* client sends the RenewSecureChannel OPN */
     }
-    UA_Server_run_iterate(server, false);     /* server issues the new token + responds */
-    UA_Client_run_iterate(client, 1);         /* client adopts the new token */
-    ck_assert_uint_ne(oldToken, client->channel.securityToken.tokenId);
+    awaitRenewal(server, client, oldToken);
 }
 
 /**************/
@@ -501,13 +501,10 @@ START_TEST(renew_token_overlap) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     UA_Client_run_iterate(client, 1); /* the Read, still with the old token */
 
-    UA_Server_run_iterate(server, false); /* the OPN, then the Read */
-    UA_Client_run_iterate(client, 1);     /* the OPN response: new token */
-    UA_Client_run_iterate(client, 1);     /* the Read response: old token */
+    awaitReadResponse(server, client, &overlapReadDone);
     runServer();
 
     ck_assert_uint_ne(oldToken, client->channel.securityToken.tokenId);
-    ck_assert(overlapReadDone);
     ck_assert_uint_eq(overlapReadStatus, UA_STATUSCODE_GOOD);
     UA_Client_disconnect(client);
     UA_Client_delete(client);

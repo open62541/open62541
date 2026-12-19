@@ -53,15 +53,137 @@ getNodeContext(UA_Server *server, UA_NodeId nodeId,
 }
 
 static UA_StatusCode
-setDeconstructedNode(UA_Server *server, UA_Session *session,
-                     UA_Node *node, void *context /* unused */) {
-    node->head.constructed = false;
+validateNodeLocks(UA_NodeClass nodeClass, UA_NodeLockMask locks) {
+    if(locks & ~(UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS | UA_NODELOCK_DELETE))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if((locks & UA_NODELOCK_CALLBACKS) &&
+       !(nodeClass & (UA_NODECLASS_METHOD | UA_NODECLASS_VARIABLE |
+                      UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE)))
+        return UA_STATUSCODE_BADNODECLASSINVALID;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask locks) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &nodeId, UA_NODEATTRIBUTESMASK_NODECLASS,
+                                                    UA_REFERENCETYPESET_NONE,
+                                                    UA_BROWSEDIRECTION_INVALID);
+    UA_StatusCode res = UA_STATUSCODE_BADNODEIDUNKNOWN;
+    if(node) {
+        res = UA_STATUSCODE_BADINVALIDSTATE;
+        if(node->head.ownerIndex == server->currentOwner) {
+            res = validateNodeLocks(node->head.nodeClass, locks);
+            if(res == UA_STATUSCODE_GOOD)
+                node->head.lockMask = locks;
+        }
+        UA_NODESTORE_RELEASE(server, node);
+    }
+    unlockServer(server);
+    return res;
+}
+
+static UA_StatusCode
+getNodeLocks(UA_Server *server, const UA_NodeId *id, UA_NodeLockMask *outLocks) {
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, id, UA_NODEATTRIBUTESMASK_NONE,
+                                                     UA_REFERENCETYPESET_NONE,
+                                                     UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    *outLocks = node->head.lockMask;
+    UA_NODESTORE_RELEASE(server, node);
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *outLocks) {
+    if(!server || !outLocks)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_StatusCode res = getNodeLocks(server, &nodeId, outLocks);
+    unlockServer(server);
+    return res;
+}
+
+static UA_StatusCode
+getNodeOwnerIndex(UA_Server *server, const UA_NodeId *id, UA_Byte *index) {
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, id, UA_NODEATTRIBUTESMASK_NONE,
+                                                     UA_REFERENCETYPESET_NONE,
+                                                     UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    *index = node->head.ownerIndex;
+    UA_NODESTORE_RELEASE(server, node);
     return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
-setConstructedNodeContext(UA_Server *server, UA_Session *session,
-                          UA_Node *node, void *context /* nodeContext */) {
+insertNode(UA_Server *server, UA_Node *node, UA_NodeId *addedNodeId) {
+    UA_Byte index = node->head.ownerIndex;
+    if(!server->nodeOwners[index].registered) {
+        UA_NODESTORE_DELETE(server, node);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    retainNodeOwner(server, index);
+    UA_Nodestore *ns = server->config.nodestore;
+    UA_StatusCode res = ns->insertNode(ns, node, addedNodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        releaseNodeOwner(server, index);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_getNodeOwner(UA_Server *server, UA_NodeId nodeId, const void **outOwner) {
+    if(!server || !outOwner)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Byte index;
+    UA_StatusCode res = getNodeOwnerIndex(server, &nodeId, &index);
+    *outOwner = (res == UA_STATUSCODE_GOOD) ? nodeOwnerPointer(server, index) : NULL;
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
+                                const void *expectedOwner) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &nodeId, UA_NODEATTRIBUTESMASK_NONE,
+                                                    UA_REFERENCETYPESET_NONE,
+                                                    UA_BROWSEDIRECTION_INVALID);
+    UA_StatusCode res = UA_STATUSCODE_BADNODEIDUNKNOWN;
+    if(node) {
+        res = UA_STATUSCODE_BADINVALIDSTATE;
+        UA_Byte old = node->head.ownerIndex;
+        UA_Byte next = server->currentOwner;
+        if(nodeOwnerPointer(server, old) == expectedOwner &&
+           (old == next || server->nodeOwners[next].registered)) {
+            retainNodeOwner(server, next);
+            releaseNodeOwner(server, old);
+            node->head.ownerIndex = next;
+            res = UA_STATUSCODE_GOOD;
+        }
+        UA_NODESTORE_RELEASE(server, node);
+    }
+    unlockServer(server);
+    return res;
+}
+
+static UA_StatusCode
+setDeconstructedNode(UA_Node *node, void *owner) {
+    if(node->head.ownerIndex == *(UA_Byte*)owner)
+        node->head.constructed = false;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+setConstructedNodeContext(UA_Node *node, void *context /* nodeContext */) {
+    if(nodeHasAnyLock(&node->head, UA_NODELOCK_CONTEXT) && node->head.context != context)
+        return UA_STATUSCODE_BADNOTWRITABLE;
     node->head.context = context;
     node->head.constructed = true;
     return UA_STATUSCODE_GOOD;
@@ -75,6 +197,10 @@ setNodeContext(UA_Server *server, UA_NodeId nodeId, void *nodeContext) {
                                         UA_BROWSEDIRECTION_INVALID);
     if(!node)
         return UA_STATUSCODE_BADNODEIDINVALID;
+    if(nodeHasAnyLock(&node->head, UA_NODELOCK_CONTEXT)) {
+        UA_NODESTORE_RELEASE(server, node);
+        return UA_STATUSCODE_BADNOTWRITABLE;
+    }
     node->head.context = nodeContext;
     UA_NODESTORE_RELEASE(server, node);
     return UA_STATUSCODE_GOOD;
@@ -109,8 +235,8 @@ getNodeClass(UA_Server *server, const UA_NodeId *nodeId,
 /* Run the first lifecycle phase once the raw node and its defining references
  * are available, but before automatic child instantiation. */
 UA_StatusCode
-callEarlyConstructors(UA_Server *server, UA_Session *session,
-                      const UA_NodeId *nodeId) {
+callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_Session *session = currentSession(server);
     void *context = NULL;
     UA_NodeClass nodeClass;
     UA_StatusCode res = getNodeClass(server, nodeId, &nodeClass, &context);
@@ -121,9 +247,10 @@ callEarlyConstructors(UA_Server *server, UA_Session *session,
     UA_GlobalNodeLifecycle *global = server->config.nodeLifecycle;
     if(global && global->earlyConstructor) {
         called = true;
-        UA_StatusCode retval =
-            global->earlyConstructor(server, &session->sessionId,
-                                     session->context, nodeId, &context);
+        UA_StatusCode retval;
+        UA_SESSION_CALLBACK(server,
+            retval = global->earlyConstructor(server, &session->sessionId,
+                                         session->context, nodeId, &context));
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }
@@ -164,9 +291,11 @@ callEarlyConstructors(UA_Server *server, UA_Session *session,
                 &type->variableTypeNode.lifecycle;
             if(lifecycle->earlyConstructor) {
                 called = true;
-                UA_StatusCode retval = lifecycle->earlyConstructor(
-                    server, &session->sessionId, session->context,
-                    &type->head.nodeId, type->head.context, nodeId, &context);
+                UA_StatusCode retval;
+                UA_SESSION_CALLBACK(server,
+                    retval = lifecycle->earlyConstructor(
+                        server, &session->sessionId, session->context,
+                        &type->head.nodeId, type->head.context, nodeId, &context));
                 UA_NODESTORE_RELEASE(server, type);
                 if(retval != UA_STATUSCODE_GOOD)
                     return retval;
@@ -182,17 +311,19 @@ callEarlyConstructors(UA_Server *server, UA_Session *session,
     /* A lifecycle callback may re-enter the server. Do not apply the context to
      * a replacement node of a different class. */
     UA_NodeClass currentNodeClass;
-    res = getNodeClass(server, nodeId, &currentNodeClass, NULL);
+    void *currentContext;
+    res = getNodeClass(server, nodeId, &currentNodeClass, &currentContext);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     if(currentNodeClass != nodeClass)
         return UA_STATUSCODE_BADNODECLASSINVALID;
+    if(currentContext == context)
+        return UA_STATUSCODE_GOOD;
     return setNodeContext(server, *nodeId, context);
 }
 
 static UA_StatusCode
-checkSetIsDynamicVariable(UA_Server *server, UA_Session *session,
-                          const UA_NodeId *nodeId);
+checkSetIsDynamicVariable(UA_Server *server, const UA_NodeId *nodeId);
 
 /**********************/
 /* Consistency Checks */
@@ -206,17 +337,18 @@ static const UA_NodeId parentReferences[UA_PARENT_REFERENCES_COUNT] = {
 };
 
 static void
-logAddNode(const UA_Logger *logger, UA_Session *session,
-           const UA_NodeId *nodeId, const char *msg) {
-    UA_LOG_INFO_SESSION(logger, session, "AddNode (%N): %s", *nodeId, msg);
+logAddNode(UA_Server *server, const UA_NodeId *nodeId, const char *msg) {
+    UA_LOG_INFO_SESSION(server->config.logging, currentSession(server),
+                        "AddNode (%N): %s", *nodeId, msg);
 }
 
 /* Check if the requested parent node exists, has the right node class and is
  * referenced with an allowed (hierarchical) reference type. For "type" nodes,
  * only hasSubType references are allowed. */
 static UA_StatusCode
-checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *head,
+checkParentReference(UA_Server *server, const UA_NodeHead *head,
                      const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId) {
+    UA_Session *session = currentSession(server);
     UA_Boolean noParent = UA_NodeId_isNull(parentNodeId) &&
                           UA_NodeId_isNull(referenceTypeId);
 
@@ -290,13 +422,13 @@ checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *
        head->nodeClass == UA_NODECLASS_REFERENCETYPE) {
         /* Type needs hassubtype reference to the supertype */
         if(refTypeIndex != UA_REFERENCETYPEINDEX_HASSUBTYPE) {
-            logAddNode(server->config.logging, session, &head->nodeId,
+            logAddNode(server, &head->nodeId,
                        "Type nodes need to have a HasSubType reference to the parent");
             return UA_STATUSCODE_BADREFERENCENOTALLOWED;
         }
         /* Supertype needs to be of the same node type  */
         if(parentNodeClass != head->nodeClass) {
-            logAddNode(server->config.logging, session, &head->nodeId,
+            logAddNode(server, &head->nodeId,
                        "Type nodes needs to be of the same node "
                        "type as their parent");
             return UA_STATUSCODE_BADPARENTNODEIDINVALID;
@@ -308,7 +440,7 @@ checkParentReference(UA_Server *server, UA_Session *session, const UA_NodeHead *
     const UA_NodeId hierarchRefs = UA_NS0ID(HIERARCHICALREFERENCES);
     if(!isNodeInTree_singleRef(server, referenceTypeId, &hierarchRefs,
                                UA_REFERENCETYPEINDEX_HASSUBTYPE)) {
-        logAddNode(server->config.logging, session, &head->nodeId,
+        logAddNode(server, &head->nodeId,
                    "Reference type to the parent is not hierarchical");
         return UA_STATUSCODE_BADREFERENCETYPEIDINVALID;
     }
@@ -398,8 +530,8 @@ setDefaultValue(UA_Server *server, const UA_VariableNode *node) {
     }
 
     /* Write the value */
-    res = writeAttribute(server, &server->adminSession, &node->head.nodeId,
-                         UA_ATTRIBUTEID_VALUE, &val, &UA_TYPES[UA_TYPES_VARIANT]);
+    res = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                         &val, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
 
     /* Clean up */
     UA_Variant_clear(&val);
@@ -409,29 +541,30 @@ setDefaultValue(UA_Server *server, const UA_VariableNode *node) {
 /* valueDeferred: The value source answered asynchronously when it was read in
  * useVariableTypeAttributes. The value is then not available for checking. */
 static UA_StatusCode
-typeCheckVariableNode(UA_Server *server, UA_Session *session,
+typeCheckVariableNode(UA_Server *server,
                       const UA_VariableNode *node,
                       const UA_VariableTypeNode *vt,
                       UA_Boolean valueDeferred) {
+    UA_Session *session = currentSession(server);
     /* Check the datatype against the vt */
     if(!compatibleDataTypes(server, &node->dataType, &vt->dataType)) {
-        logAddNode(server->config.logging, session, &node->head.nodeId,
+        logAddNode(server, &node->head.nodeId,
                    "The value of is incompatible with "
                    "the datatype of the VariableType");
         return UA_STATUSCODE_BADTYPEMISMATCH;
     }
 
     /* Check valueRank against array dimensions */
-    if(!compatibleValueRankArrayDimensions(server, session, node->valueRank,
+    if(!compatibleValueRankArrayDimensions(server, node->valueRank,
                                            node->arrayDimensionsSize)) {
-        logAddNode(server->config.logging, session, &node->head.nodeId,
+        logAddNode(server, &node->head.nodeId,
                    "The value rank of is incompatible with its array dimensions");
         return UA_STATUSCODE_BADTYPEMISMATCH;
     }
 
     /* Check valueRank against the vt */
     if(!compatibleValueRanks(node->valueRank, vt->valueRank)) {
-        logAddNode(server->config.logging, session, &node->head.nodeId,
+        logAddNode(server, &node->head.nodeId,
                    "The value rank is incompatible "
                    "with the value rank of the VariableType");
         return UA_STATUSCODE_BADTYPEMISMATCH;
@@ -440,7 +573,7 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
     /* Check array dimensions against the vt */
     if(!compatibleArrayDimensions(vt->arrayDimensionsSize, vt->arrayDimensions,
                                   node->arrayDimensionsSize, node->arrayDimensions)) {
-        logAddNode(server->config.logging, session, &node->head.nodeId,
+        logAddNode(server, &node->head.nodeId,
                    "The array dimensions are incompatible with the "
                    "array dimensions of the VariableType");
         return UA_STATUSCODE_BADTYPEMISMATCH;
@@ -461,14 +594,14 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
      * regular read. */
     UA_DataValue value;
     UA_DataValue_init(&value);
-    UA_StatusCode retval = readValueAttribute(server, session, node, &value);
+    UA_StatusCode retval = readValueAttribute(server, node, &value);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     /* We have a value. Write it back to perform checks and adjustments. */
     const char *reason;
     if(node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL && value.hasValue) {
-        if(!compatibleValue(server, session, &node->dataType, node->valueRank,
+        if(!compatibleValue(server, &node->dataType, node->valueRank,
                             node->arrayDimensionsSize, node->arrayDimensions,
                             &value.value, NULL, &reason)) {
             /* This completes the AddNodes operation after its access check.
@@ -476,10 +609,8 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
              * Int32 to an enum and then performs the final type check. Do not
              * apply the new node's own write permissions while it is still
              * being initialized. */
-            retval = writeAttribute(server, &server->adminSession,
-                                    &node->head.nodeId,
-                                    UA_ATTRIBUTEID_VALUE, &value.value,
-                                    &UA_TYPES[UA_TYPES_VARIANT]);
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &value.value, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
         }
         UA_DataValue_clear(&value);
         return retval;
@@ -515,7 +646,7 @@ typeCheckVariableNode(UA_Server *server, UA_Session *session,
 
     /* Type-check the value */
     UA_Boolean compatible =
-        compatibleValue(server, session, &node->dataType,
+        compatibleValue(server, &node->dataType,
             node->valueRank, node->arrayDimensionsSize,
             node->arrayDimensions, &value.value, NULL, &reason);
     if(!compatible) {
@@ -542,7 +673,7 @@ static const UA_NodeId hasTypeDefinition =
     {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASTYPEDEFINITION}};
 
 static UA_Boolean
-compatibleVariableTypeValue(UA_Server *server, UA_Session *session,
+compatibleVariableTypeValue(UA_Server *server,
                             const UA_VariableNode *node,
                             const UA_VariableTypeNode *vt,
                             const UA_Variant *value) {
@@ -558,7 +689,7 @@ compatibleVariableTypeValue(UA_Server *server, UA_Session *session,
     }
 
     const char *reason;
-    return compatibleValue(server, session, dataType, node->valueRank,
+    return compatibleValue(server, dataType, node->valueRank,
                            arrayDimensionsSize, arrayDimensions, value,
                            NULL, &reason);
 }
@@ -577,7 +708,7 @@ adjustInitialEnumValue(UA_Server *server, UA_Variant *value, const UA_NodeId *da
  * changes were made. valueDeferred is set if a callback value source answers
  * the read asynchronously. */
 static UA_StatusCode
-useVariableTypeAttributes(UA_Server *server, UA_Session *session,
+useVariableTypeAttributes(UA_Server *server,
                           const UA_VariableNode *node,
                           const UA_VariableTypeNode *vt,
                           UA_Boolean *valueDeferred) {
@@ -586,7 +717,7 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
      * triggers a typecheck. */
     UA_DataValue origDv;
     UA_DataValue_init(&origDv);
-    UA_StatusCode retval = readValueAttribute(server, session, node, &origDv);
+    UA_StatusCode retval = readValueAttribute(server, node, &origDv);
 
     /* A callback value source may complete the read asynchronously. AddNodes
      * cannot wait for the result. The application still completes the read
@@ -595,7 +726,7 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
     *valueDeferred = (retval == UA_STATUSCODE_BADWAITINGFORRESPONSE &&
                       node->valueSourceType == UA_VALUESOURCETYPE_CALLBACK);
     if(*valueDeferred) {
-        logAddNode(server->config.logging, session, &node->head.nodeId,
+        logAddNode(server, &node->head.nodeId,
                    "The value source completes asynchronously. "
                    "The value is not type-checked.");
         UA_DataValue_clear(&origDv);
@@ -608,9 +739,8 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         if(node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL &&
            UA_NodeId_isNull(&node->dataType) &&
            adjustInitialEnumValue(server, &origDv.value, &vt->dataType))
-            retval = writeAttribute(server, &server->adminSession, &node->head.nodeId,
-                                    UA_ATTRIBUTEID_VALUE, &origDv,
-                                    &UA_TYPES[UA_TYPES_DATAVALUE]);
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &origDv, &UA_TYPES[UA_TYPES_DATAVALUE], UA_WRITE_ADDNODE);
         UA_DataValue_clear(&origDv);
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
@@ -618,20 +748,18 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         UA_DataValue_clear(&origDv);
         UA_DataValue v;
         UA_DataValue_init(&v);
-        retval = readValueAttribute(server, session, (const UA_VariableNode*)vt, &v);
+        retval = readValueAttribute(server, (const UA_VariableNode*)vt, &v);
         if(retval == UA_STATUSCODE_GOOD && v.hasValue &&
-           compatibleVariableTypeValue(server, session, node, vt, &v.value)) {
+           compatibleVariableTypeValue(server, node, vt, &v.value)) {
             /* Let the write path adjust equivalent wire types before it
              * performs the final compatibility check. */
-            retval = writeAttribute(server, &server->adminSession,
-                                    &node->head.nodeId,
-                                    UA_ATTRIBUTEID_VALUE, &v.value,
-                                    &UA_TYPES[UA_TYPES_VARIANT]);
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &v.value, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
         }
         UA_DataValue_clear(&v);
 
         if(retval != UA_STATUSCODE_GOOD) {
-            logAddNode(server->config.logging, session, &node->head.nodeId,
+            logAddNode(server, &node->head.nodeId,
                        "The default content of the VariableType could "
                        "not be used. This may happen if the VariableNode "
                        "makes additional restrictions.");
@@ -641,13 +769,11 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
 
     /* If no datatype is given, use the datatype of the vt */
     if(UA_NodeId_isNull(&node->dataType)) {
-        logAddNode(server->config.logging, session, &node->head.nodeId,
+        logAddNode(server, &node->head.nodeId,
                    "No datatype given; Copy the datatype attribute "
                    "from the TypeDefinition");
-        retval = writeAttribute(server, &server->adminSession,
-                                &node->head.nodeId,
-                                UA_ATTRIBUTEID_DATATYPE, &vt->dataType,
-                                &UA_TYPES[UA_TYPES_NODEID]);
+        retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_DATATYPE,
+                                &vt->dataType, &UA_TYPES[UA_TYPES_NODEID], UA_WRITE_ADDNODE);
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }
@@ -658,10 +784,8 @@ useVariableTypeAttributes(UA_Server *server, UA_Session *session,
         UA_Variant_init(&v);
         UA_Variant_setArray(&v, vt->arrayDimensions, vt->arrayDimensionsSize,
                             &UA_TYPES[UA_TYPES_UINT32]);
-        retval = writeAttribute(server, &server->adminSession,
-                                &node->head.nodeId,
-                                UA_ATTRIBUTEID_ARRAYDIMENSIONS, &v,
-                                &UA_TYPES[UA_TYPES_VARIANT]);
+        retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_ARRAYDIMENSIONS,
+                                &v, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
     }
 
     return retval;
@@ -712,8 +836,8 @@ findChildCallback(void *context, UA_ReferenceTarget *t) {
 }
 
 UA_StatusCode
-findChildByBrowsename(UA_Server *server, UA_Session *session,
-                      const UA_NodeId parentId, UA_NodeClass nodeClassMask,
+findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
+                      UA_NodeClass nodeClassMask,
                       const UA_Byte refType, const UA_NodeId refTypeId,
                       const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId) {
@@ -776,8 +900,7 @@ static const UA_ExpandedNodeId mandatoryId =
     {{0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_MODELLINGRULE_MANDATORY}}, {0, NULL}, 0};
 
 static UA_Boolean
-isMandatoryChild(UA_Server *server, UA_Session *session,
-                 const UA_NodeId *childNodeId) {
+isMandatoryChild(UA_Server *server, const UA_NodeId *childNodeId) {
     /* Get the child with its forward HasModellingRule references */
     const UA_Node *child =
         UA_NODESTORE_GET_SELECTIVE(server, childNodeId, 0,
@@ -808,9 +931,10 @@ isMandatoryChild(UA_Server *server, UA_Session *session,
 #define UA_MAX_NODE_INSTANTIATION_DEPTH 64
 
 static UA_StatusCode
-beginChildInstantiation(UA_Server *server, UA_Session *session,
+beginChildInstantiation(UA_Server *server,
                         const UA_NodeId *destinationNodeId,
                         const UA_NodeId *sourceNodeId) {
+    UA_Session *session = currentSession(server);
     if(server->nodeInstantiationDepth >= UA_MAX_NODE_INSTANTIATION_DEPTH) {
         UA_LOG_WARNING_SESSION(server->config.logging, session,
                                "AddNode (%N): Recursive child instantiation "
@@ -831,14 +955,12 @@ endChildInstantiation(UA_Server *server) {
 }
 
 static UA_StatusCode
-copyAllChildren(UA_Server *server, UA_Session *session,
-                const UA_NodeId *source, const UA_NodeId *destination);
+copyChildren(UA_Server *server,
+             const UA_NodeId *source, UA_NodeClass sourceClass, const UA_NodeId *destination);
 
 static void
-Operation_addReference(UA_Server *server, UA_Session *session,
-                       const void *context /* unused */,
-                       const void *request /* UA_AddReferencesItem */,
-                       void *response /* UA_StatusCode */);
+addReferenceItem(UA_Server *server, UA_Session *session,
+                 const UA_AddReferencesItem *item, UA_StatusCode *retval);
 
 UA_StatusCode
 addRefWithSession(UA_Server *server, UA_Session *session, const UA_NodeId *sourceId,
@@ -852,7 +974,7 @@ addRefWithSession(UA_Server *server, UA_Session *session, const UA_NodeId *sourc
     ref_item.targetNodeId.nodeId = *targetId;
 
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    Operation_addReference(server, session, NULL, &ref_item, &retval);
+    addReferenceItem(server, session, &ref_item, &retval);
     return retval;
 }
 
@@ -865,8 +987,7 @@ addRef(UA_Server *server, const UA_NodeId sourceId,
 }
 
 static UA_StatusCode
-addInterfaceChildren(UA_Server *server, UA_Session *session,
-                     const UA_NodeId *nodeId) {
+addInterfaceChildren(UA_Server *server, const UA_NodeId *nodeId) {
     /* Get the hierarchy of the type and all its supertypes */
     UA_NodeId *hierarchy = NULL;
     size_t hierarchySize = 0;
@@ -876,7 +997,7 @@ addInterfaceChildren(UA_Server *server, UA_Session *session,
 
     /* Copy members of the type and supertypes (and instantiate them) */
     for(size_t i = 0; i < hierarchySize; ++i) {
-        retval = copyAllChildren(server, session, &hierarchy[i], nodeId);
+        retval = copyChildren(server, &hierarchy[i], UA_NODECLASS_OBJECTTYPE, nodeId);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_Array_delete(hierarchy, hierarchySize, &UA_TYPES[UA_TYPES_NODEID]);
             return retval;
@@ -899,10 +1020,21 @@ addInterfaceChildren(UA_Server *server, UA_Session *session,
     return retval;
 }
 
+typedef enum {
+    DELETE_CHECK,    /* Validate without running destructors */
+    DELETE_NORMAL,
+    DELETE_ROLLBACK  /* Discard an unfinished root and skip locked children */
+} DeleteMode;
+
 static UA_StatusCode
-copyChildNode(UA_Server *server, UA_Session *session,
+deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
+                   DeleteMode mode);
+
+static UA_StatusCode
+copyChildNode(UA_Server *server,
               const UA_NodeId *destinationNodeId,
               const UA_ReferenceDescription *rd) {
+    UA_Session *session = currentSession(server);
     /* This creates a new logical node from an instance declaration. It is not
      * an editable replacement of the source node, so runtime associations such
      * as attached MonitoredItems must not be copied. */
@@ -926,6 +1058,7 @@ copyChildNode(UA_Server *server, UA_Session *session,
     /* Remove the context of the copied node */
     node->head.context = NULL;
     node->head.constructed = false;
+    node->head.lockMask = 0; /* New instances start unlocked */
 #ifdef UA_ENABLE_RBAC
     /* The new instance child starts without explicit RolePermissions (falls
      * back to the namespace defaults). Keeping the copied permissionIndex
@@ -956,10 +1089,11 @@ copyChildNode(UA_Server *server, UA_Session *session,
     node->head.nodeId.namespaceIndex = destinationNodeId->namespaceIndex;
     if(server->config.nodeLifecycle &&
        server->config.nodeLifecycle->generateChildNodeId) {
-        res = server->config.nodeLifecycle->
-            generateChildNodeId(server, &session->sessionId, session->context,
-                                &rd->nodeId.nodeId, destinationNodeId,
-                                &rd->referenceTypeId, &node->head.nodeId);
+        UA_SESSION_CALLBACK(server,
+            res = server->config.nodeLifecycle->
+                generateChildNodeId(server, &session->sessionId, session->context,
+                                    &rd->nodeId.nodeId, destinationNodeId,
+                                    &rd->referenceTypeId, &node->head.nodeId));
         if(res != UA_STATUSCODE_GOOD) {
             UA_NODESTORE_DELETE(server, node);
             return res;
@@ -979,13 +1113,6 @@ copyChildNode(UA_Server *server, UA_Session *session,
         UA_REFTYPESET(UA_REFERENCETYPEINDEX_AGGREGATES);
     UA_ReferenceTypeSet reftypes_skipped =
         UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASINTERFACE);
-    if(node->head.nodeClass == UA_NODECLASS_METHOD) {
-        /* InputArguments and OutputArguments describe the copied Method's
-         * signature. Keep those HasProperty references; the immutable
-         * argument metadata can remain shared with the declaration. */
-        UA_ReferenceTypeSet_add(&reftypes_skipped,
-                                UA_REFERENCETYPEINDEX_HASPROPERTY);
-    }
     if(server->config.modellingRulesOnInstances ||
        isNodeInTree(server, destinationNodeId,
                     &nodeId_typesFolder, &reftypes_aggregates)) {
@@ -997,24 +1124,30 @@ copyChildNode(UA_Server *server, UA_Session *session,
     UA_Node_deleteReferencesSubset(node, &reftypes_skipped);
 
     /* Add the node to the nodestore */
+    res = getNodeOwnerIndex(server, destinationNodeId, &node->head.ownerIndex);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_NODESTORE_DELETE(server, node);
+        return res;
+    }
+
     UA_NodeId newNodeId = UA_NODEID_NULL;
-    res = UA_NODESTORE_INSERT(server, node, &newNodeId);
+    res = insertNode(server, node, &newNodeId);
     /* node = NULL; The pointer is no longer valid */
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
     /* Add the node references */
-    res = addNode_addRefs(server, session, &newNodeId, destinationNodeId,
+    res = addNode_addRefs(server, &newNodeId, destinationNodeId,
                           &rd->referenceTypeId, &rd->typeDefinition.nodeId);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
 
-    res = callEarlyConstructors(server, session, &newNodeId);
+    res = callEarlyConstructors(server, &newNodeId);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
 
     if(rd->nodeClass == UA_NODECLASS_VARIABLE) {
-        res = checkSetIsDynamicVariable(server, session, &newNodeId);
+        res = checkSetIsDynamicVariable(server, &newNodeId);
         if(res != UA_STATUSCODE_GOOD)
             goto errout;
     }
@@ -1022,70 +1155,51 @@ copyChildNode(UA_Server *server, UA_Session *session,
     /* For the new child, recursively copy the members of the original. No
      * typechecking is performed here. Assuming that the original is
      * consistent. */
-    res = copyAllChildren(server, session, &rd->nodeId.nodeId, &newNodeId);
+    res = copyChildren(server, &rd->nodeId.nodeId, rd->nodeClass, &newNodeId);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
 
     /* Check if its a dynamic variable, add all type and/or interface
      * children and call the constructor */
-    res = addNode_finish(server, session, &newNodeId);
+    res = addNode_finish(server, &newNodeId);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
 
  errout:
     /* Clean up */
     if(res != UA_STATUSCODE_GOOD)
-        deleteNode(server, newNodeId, true);
+        deleteNodeInternal(server, newNodeId, true, DELETE_ROLLBACK);
     UA_NodeId_clear(&newNodeId);
     return res;
 }
 
 static UA_StatusCode
-copyChild(UA_Server *server, UA_Session *session,
-          const UA_NodeId *destinationNodeId,
-          const UA_ReferenceDescription *rd) {
-    UA_assert(session);
-    UA_LOCK_ASSERT(&server->serviceMutex);
+instantiateNewChild(UA_Server *server, const UA_NodeId *parent,
+                    const UA_ReferenceDescription *child) {
+    UA_StatusCode res = beginChildInstantiation(server, parent, &child->nodeId.nodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = copyChildNode(server, parent, child);
+    endChildInstantiation(server);
+    return res;
+}
 
-    /* Is there an existing child with the browsename? */
-    UA_NodeId existingChild = UA_NODEID_NULL;
-    UA_NodeClass childNodeClass = (UA_NodeClass)
-        (UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE | UA_NODECLASS_METHOD);
-    UA_StatusCode retval = findChildByBrowsename(server, session,
-                                                 *destinationNodeId, childNodeClass,
-                                                 UA_REFERENCETYPEINDEX_AGGREGATES,
-                                                 UA_NS0ID(AGGREGATES), &rd->browseName,
-                                                 &existingChild);
-
-    /* Existing child with that browseName. Deep-copy missing members. */
-    if(retval == UA_STATUSCODE_GOOD) {
-        if(rd->nodeClass == UA_NODECLASS_VARIABLE ||
-           rd->nodeClass == UA_NODECLASS_OBJECT) {
-            retval = beginChildInstantiation(server, session, destinationNodeId,
-                                             &rd->nodeId.nodeId);
-            if(retval == UA_STATUSCODE_GOOD) {
-                retval = copyAllChildren(server, session, &rd->nodeId.nodeId,
-                                         &existingChild);
-                endChildInstantiation(server);
-            }
-        }
-        UA_NodeId_clear(&existingChild);
-        return retval;
-    }
-
-    /* An error occurred (besides not finding an existing child) */
-    if(retval != UA_STATUSCODE_BADNOTFOUND)
-        return retval;
-
+static UA_StatusCode
+instantiateDeclaredChild(UA_Server *server,
+                         const UA_NodeId *destinationNodeId,
+                         const UA_ReferenceDescription *rd) {
+    UA_Session *session = currentSession(server);
     /* Is the child mandatory? If not, ask callback whether child should be instantiated.
      * If not, skip. */
-    if(!isMandatoryChild(server, session, &rd->nodeId.nodeId)) {
+    if(!isMandatoryChild(server, &rd->nodeId.nodeId)) {
         if(!server->config.nodeLifecycle ||
            !server->config.nodeLifecycle->createOptionalChild)
             return UA_STATUSCODE_GOOD;
-        UA_Boolean createChild = server->config.nodeLifecycle->
-            createOptionalChild(server, &session->sessionId, session->context,
-                                &rd->nodeId.nodeId, destinationNodeId, &rd->referenceTypeId);
+        UA_Boolean createChild;
+        UA_SESSION_CALLBACK(server,
+            createChild = server->config.nodeLifecycle->
+                createOptionalChild(server, &session->sessionId, session->context,
+                                    &rd->nodeId.nodeId, destinationNodeId, &rd->referenceTypeId));
         if(!createChild)
             return UA_STATUSCODE_GOOD;
     }
@@ -1102,29 +1216,44 @@ copyChild(UA_Server *server, UA_Session *session,
         newItem.isForward = true;
         newItem.targetNodeId = rd->nodeId;
         newItem.targetNodeClass = UA_NODECLASS_METHOD;
-        Operation_addReference(server, session, NULL, &newItem, &retval);
+        UA_StatusCode retval;
+        /* Sharing the Method is part of instantiating the parent. */
+        addReferenceItem(server, &server->adminSession, &newItem, &retval);
         return retval;
     }
-
-    /* Copy the child node into the instance. */
-    if(rd->nodeClass == UA_NODECLASS_VARIABLE ||
-       rd->nodeClass == UA_NODECLASS_OBJECT ||
-       rd->nodeClass == UA_NODECLASS_METHOD) {
-        retval = beginChildInstantiation(server, session, destinationNodeId,
-                                         &rd->nodeId.nodeId);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-        retval = copyChildNode(server, session, destinationNodeId, rd);
-        endChildInstantiation(server);
-    }
-
-    return retval;
+    return instantiateNewChild(server, destinationNodeId, rd);
 }
 
-/* Copy any children of Node sourceNodeId to another node destinationNodeId. */
 static UA_StatusCode
-copyAllChildren(UA_Server *server, UA_Session *session,
-                const UA_NodeId *source, const UA_NodeId *destination) {
+instantiateMethodChild(UA_Server *server, const UA_NodeId *parent,
+                       const UA_ReferenceDescription *child) {
+    if(child->nodeClass == UA_NODECLASS_VARIABLE) {
+        const UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
+        if(UA_NodeId_equal(&child->referenceTypeId, &hasProperty)) {
+            const UA_QualifiedName input = UA_QUALIFIEDNAME(0, "InputArguments");
+            const UA_QualifiedName output = UA_QUALIFIEDNAME(0, "OutputArguments");
+            /* The signature is copied even when it has no ModellingRule. */
+            if(UA_QualifiedName_equal(&child->browseName, &input) ||
+               UA_QualifiedName_equal(&child->browseName, &output))
+                return instantiateNewChild(server, parent, child);
+
+            /* Other properties are shared with the Method declaration. */
+            return addRef(server, *parent, child->referenceTypeId, child->nodeId.nodeId, true);
+        }
+
+        /* Includes HasOptionalInputArgumentDescription and its subtypes. */
+        const UA_NodeId description = UA_NS0ID(HASARGUMENTDESCRIPTION);
+        if(isNodeInTree_singleRef(server, &child->referenceTypeId, &description,
+                                  UA_REFERENCETYPEINDEX_HASSUBTYPE))
+            return instantiateNewChild(server, parent, child);
+    }
+    return instantiateDeclaredChild(server, parent, child);
+}
+
+/* Instantiate missing children and complete those already present on the destination. */
+static UA_StatusCode
+copyChildren(UA_Server *server,
+             const UA_NodeId *source, UA_NodeClass sourceClass, const UA_NodeId *destination) {
     /* Browse to get all children of the source */
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
@@ -1136,14 +1265,33 @@ copyAllChildren(UA_Server *server, UA_Session *session,
     bd.resultMask = UA_BROWSERESULTMASK_REFERENCETYPEID | UA_BROWSERESULTMASK_NODECLASS |
         UA_BROWSERESULTMASK_BROWSENAME | UA_BROWSERESULTMASK_TYPEDEFINITION;
 
-    UA_BrowseResult br = browseAll(server, session, &bd);
+    UA_BrowseResult br = browseAll(server, &bd);
     if(br.statusCode != UA_STATUSCODE_GOOD)
         return br.statusCode;
 
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < br.referencesSize; ++i) {
         UA_ReferenceDescription *rd = &br.references[i];
-        retval = copyChild(server, session, destination, rd);
+        UA_NodeId existing = UA_NODEID_NULL;
+        retval = findChildByBrowsename(server, *destination,
+                                       (UA_NodeClass)bd.nodeClassMask,
+                                       UA_REFERENCETYPEINDEX_AGGREGATES, bd.referenceTypeId,
+                                       &rd->browseName, &existing);
+        if(retval == UA_STATUSCODE_BADNOTFOUND) {
+            if(sourceClass == UA_NODECLASS_METHOD)
+                retval = instantiateMethodChild(server, destination, rd);
+            else
+                retval = instantiateDeclaredChild(server, destination, rd);
+        } else if(retval == UA_STATUSCODE_GOOD &&
+                  (rd->nodeClass == UA_NODECLASS_VARIABLE ||
+                   rd->nodeClass == UA_NODECLASS_OBJECT)) {
+            retval = beginChildInstantiation(server, destination, &rd->nodeId.nodeId);
+            if(retval == UA_STATUSCODE_GOOD) {
+                retval = copyChildren(server, &rd->nodeId.nodeId, rd->nodeClass, &existing);
+                endChildInstantiation(server);
+            }
+        }
+        UA_NodeId_clear(&existing);
         if(retval != UA_STATUSCODE_GOOD)
             break;
     }
@@ -1153,7 +1301,7 @@ copyAllChildren(UA_Server *server, UA_Session *session,
 }
 
 static UA_StatusCode
-addTypeChildren(UA_Server *server, UA_Session *session,
+addTypeChildren(UA_Server *server,
                 const UA_NodeId *nodeId, const UA_NodeId *typeId) {
     /* Get the hierarchy of the type and all its supertypes */
     UA_NodeId *hierarchy = NULL;
@@ -1166,7 +1314,8 @@ addTypeChildren(UA_Server *server, UA_Session *session,
 
     /* Copy members of the type and supertypes (and instantiate them) */
     for(size_t i = 0; i < hierarchySize; ++i) {
-        retval = copyAllChildren(server, session, &hierarchy[i], nodeId);
+        /* The hierarchy contains type and interface declarations. */
+        retval = copyChildren(server, &hierarchy[i], UA_NODECLASS_UNSPECIFIED, nodeId);
         if(retval != UA_STATUSCODE_GOOD)
             break;
     }
@@ -1182,9 +1331,10 @@ addTypeChildren(UA_Server *server, UA_Session *session,
 static const UA_NodeId hasSubtype = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASSUBTYPE}};
 
 UA_StatusCode
-addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId) {
+    UA_Session *session = currentSession(server);
     /* Parent validation and reference creation use the NodeClass and NodeId. */
     const UA_Node *type = NULL;
     const UA_Node *node =
@@ -1211,7 +1361,7 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     UA_StatusCode retval;
     /* Make sure newly created node does not have itself as parent */
     if(UA_NodeId_equal(nodeId, parentNodeId)) {
-        logAddNode(server->config.logging, session, nodeId,
+        logAddNode(server, nodeId,
                    "A node cannot have itself as parent");
         retval = UA_STATUSCODE_BADINVALIDARGUMENT;
         goto cleanup;
@@ -1219,9 +1369,9 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
 
 
     /* Check parent reference. Objects may have no parent. */
-    retval = checkParentReference(server, session, head, parentNodeId, referenceTypeId);
+    retval = checkParentReference(server, head, parentNodeId, referenceTypeId);
     if(retval != UA_STATUSCODE_GOOD) {
-        logAddNode(server->config.logging, session, nodeId,
+        logAddNode(server, nodeId,
                    "The parent reference is invalid");
         goto cleanup;
     }
@@ -1230,7 +1380,7 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     if((head->nodeClass == UA_NODECLASS_VARIABLE ||
         head->nodeClass == UA_NODECLASS_OBJECT) &&
        UA_NodeId_isNull(typeDefinitionId)) {
-        logAddNode(server->config.logging, session, nodeId,
+        logAddNode(server, nodeId,
                    "No TypeDefinition. Use the default "
                    "TypeDefinition for the Variable/Object");
         if(head->nodeClass == UA_NODECLASS_VARIABLE)
@@ -1281,7 +1431,7 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 typeOk = false;
         }
         if(!typeOk) {
-            logAddNode(server->config.logging, session, nodeId,
+            logAddNode(server, nodeId,
                        "Type does not match the NodeClass");
             retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
             goto cleanup;
@@ -1309,7 +1459,7 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
             if(!UA_NodeId_isNull(parentNodeId) &&
                !isNodeInTree(server, parentNodeId, &variableTypes, &refTypes) &&
                !isNodeInTree(server, parentNodeId, &objectTypes, &refTypes)) {
-                logAddNode(server->config.logging, session, nodeId,
+                logAddNode(server, nodeId,
                            "Type of variable node must be a "
                            "VariableType and cannot be abstract");
                 retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
@@ -1338,7 +1488,7 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
                 isNodeInTree(server, parentNodeId, &objectTypes, &refTypes);
 
             if(!isInBaseObjectType && !UA_NodeId_isNull(parentNodeId)) {
-                logAddNode(server->config.logging, session, nodeId,
+                logAddNode(server, nodeId,
                            "Type of ObjectNode must be ObjectType and not be abstract");
                 retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
                 goto cleanup;
@@ -1346,19 +1496,20 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
         }
     }
 
-    /* Add reference to the parent */
+    /* addNode_raw checked the requested parent. The inverse reference and
+     * HasTypeDefinition are part of construction, also for instance children.
+     * They do not require AddReference on the new node. */
     if(!UA_NodeId_isNull(parentNodeId)) {
         if(UA_NodeId_isNull(referenceTypeId)) {
-            logAddNode(server->config.logging, session, nodeId,
+            logAddNode(server, nodeId,
                        "Reference to parent cannot be null");
             retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
             goto cleanup;
         }
 
-        retval = addRefWithSession(server, session, &head->nodeId, referenceTypeId,
-                                   parentNodeId, false);
+        retval = addRef(server, head->nodeId, *referenceTypeId, *parentNodeId, false);
         if(retval != UA_STATUSCODE_GOOD) {
-            logAddNode(server->config.logging, session, nodeId,
+            logAddNode(server, nodeId,
                        "Adding reference to parent failed");
             goto cleanup;
         }
@@ -1368,10 +1519,9 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     if(head->nodeClass == UA_NODECLASS_VARIABLE ||
        head->nodeClass == UA_NODECLASS_OBJECT) {
         UA_assert(type != NULL); /* see above */
-        retval = addRefWithSession(server, session, &head->nodeId, &hasTypeDefinition,
-                                   typeDefinitionId, true);
+        retval = addRef(server, head->nodeId, hasTypeDefinition, *typeDefinitionId, true);
         if(retval != UA_STATUSCODE_GOOD) {
-            logAddNode(server->config.logging, session, nodeId,
+            logAddNode(server, nodeId,
                        "Adding a reference to the type definition failed");
         }
     }
@@ -1383,20 +1533,43 @@ addNode_addRefs(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     return retval;
 }
 
+/* Optional node-management hooks share the admin and null-session rules. */
+#define CHECK_NODE_CHANGE(server, session, hook, item, allowed) do {             \
+    (allowed) = ((session) != &(server)->nullSession);                          \
+    if((allowed) && (session) != &(server)->adminSession &&                     \
+       (server)->config.accessControl.hook)                                     \
+        UA_SESSION_CALLBACK(server, (allowed) = (server)->config.accessControl. \
+            hook(server, &(server)->config.accessControl, &(session)->sessionId,\
+                 (session)->context, item));                                    \
+} while(0)
+
 /* Create the node and add it to the nodestore. But don't typecheck and add
  * references so far */
 UA_StatusCode
-addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
+addNode_raw(UA_Server *server, void *nodeContext,
             const UA_AddNodesItem *item, UA_NodeId *outNewNodeId) {
+    UA_Session *session = currentSession(server);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Do not check access for server */
-    if(session != &server->adminSession && server->config.accessControl.allowAddNode) {
-        if(!server->config.accessControl.
-           allowAddNode(server, &server->config.accessControl,
-                        &session->sessionId, session->context, item)) {
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowAddNode, item, allowed);
+    if(!allowed) {
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    }
+
+    /* The reference from the parent modifies the parent: require AddReference
+     * there. Only for the requested Node, not for instantiated children. */
+    if(!UA_NodeId_isNull(&item->parentNodeId.nodeId)) {
+        UA_AddReferencesItem parentRef;
+        UA_AddReferencesItem_init(&parentRef);
+        parentRef.sourceNodeId = item->parentNodeId.nodeId;
+        parentRef.referenceTypeId = item->referenceTypeId;
+        parentRef.isForward = true;
+        parentRef.targetNodeId.nodeId = item->requestedNewNodeId.nodeId;
+        parentRef.targetNodeClass = item->nodeClass;
+        CHECK_NODE_CHANGE(server, session, allowAddReference, &parentRef, allowed);
+        if(!allowed)
             return UA_STATUSCODE_BADUSERACCESSDENIED;
-        }
     }
 
     /* Check the NamespaceIndex */
@@ -1461,10 +1634,12 @@ addNode_raw(UA_Server *server, UA_Session *session, void *nodeContext,
         }
     }
 
+    node->head.ownerIndex = server->currentOwner;
+
     /* Add the node to the Nodestore */
     if(!outNewNodeId)
         outNewNodeId = &tmpOutId;
-    retval = UA_NODESTORE_INSERT(server, node, outNewNodeId);
+    retval = insertNode(server, node, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
                             "AddNode (%N): Could not add the new node "
@@ -1488,32 +1663,11 @@ create_error:
     return retval;
 }
 
-static UA_StatusCode
-findDefaultInstanceBrowseNameNode(UA_Server *server, UA_NodeId startingNode,
-                                  UA_NodeId *foundId) {
-    UA_NodeId_init(foundId);
-    UA_RelativePathElement rpe;
-    UA_RelativePathElement_init(&rpe);
-    rpe.referenceTypeId = UA_NS0ID(HASPROPERTY);
-    rpe.targetName = UA_QUALIFIEDNAME(0, "DefaultInstanceBrowseName");
-    UA_BrowsePath bp;
-    UA_BrowsePath_init(&bp);
-    bp.startingNode = startingNode;
-    bp.relativePath.elementsSize = 1;
-    bp.relativePath.elements = &rpe;
-    UA_BrowsePathResult bpr = translateBrowsePathToNodeIds(server, &bp);
-    UA_StatusCode retval = bpr.statusCode;
-    if(retval == UA_STATUSCODE_GOOD && bpr.targetsSize > 0)
-        retval = UA_NodeId_copy(&bpr.targets[0].targetId.nodeId, foundId);
-    UA_BrowsePathResult_clear(&bpr);
-    return retval;
-}
-
 /* Check if we got a valid browse name for the new node. For object nodes the
  * BrowseName may only be null if the parent type has a
  * 'DefaultInstanceBrowseName' property. */
 static UA_StatusCode
-checkSetBrowseName(UA_Server *server, UA_Session *session, UA_AddNodesItem *item) {
+checkSetBrowseName(UA_Server *server, UA_AddNodesItem *item) {
     /* If the object node already has a browse name we are done here. */
     if(!UA_QualifiedName_isNull(&item->browseName))
         return UA_STATUSCODE_GOOD;
@@ -1524,17 +1678,10 @@ checkSetBrowseName(UA_Server *server, UA_Session *session, UA_AddNodesItem *item
 
     /* At this point we have an object with an empty browse name. Check the type
      * node if it has a DefaultInstanceBrowseName property. */
-    UA_NodeId defaultBrowseNameNode;
-    UA_StatusCode retval =
-        findDefaultInstanceBrowseNameNode(server, item->typeDefinition.nodeId,
-                                          &defaultBrowseNameNode);
-    if(retval != UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADBROWSENAMEINVALID;
-
     UA_Variant defaultBrowseName;
-    retval = readWithReadValue(server, &defaultBrowseNameNode,
-                               UA_ATTRIBUTEID_VALUE, &defaultBrowseName);
-    UA_NodeId_clear(&defaultBrowseNameNode);
+    UA_StatusCode retval =
+        readObjectProperty(server, item->typeDefinition.nodeId,
+                           UA_QUALIFIEDNAME(0, "DefaultInstanceBrowseName"), &defaultBrowseName);
     if(retval != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADBROWSENAMEINVALID;
 
@@ -1551,9 +1698,8 @@ checkSetBrowseName(UA_Server *server, UA_Session *session, UA_AddNodesItem *item
 
 /* Prepare the node, then add it to the nodestore */
 static UA_StatusCode
-Operation_addNode_begin(UA_Server *server, UA_Session *session, void *nodeContext,
-                        const UA_AddNodesItem *item, const UA_NodeId *parentNodeId,
-                        const UA_NodeId *referenceTypeId, UA_NodeId *outNewNodeId) {
+Operation_addNode_begin(UA_Server *server, void *nodeContext,
+                        const UA_AddNodesItem *item, UA_NodeId *outNewNodeId) {
     /* Create a temporary NodeId if none is returned */
     UA_NodeId newId;
     if(!outNewNodeId) {
@@ -1565,17 +1711,17 @@ Operation_addNode_begin(UA_Server *server, UA_Session *session, void *nodeContex
      * immutable afterwards. */
     UA_Boolean noBrowseName = UA_QualifiedName_isNull(&item->browseName);
     UA_StatusCode retval =
-        checkSetBrowseName(server, session, (UA_AddNodesItem*)(uintptr_t)item);
+        checkSetBrowseName(server, (UA_AddNodesItem*)(uintptr_t)item);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     /* Create the node and add it to the nodestore */
-    retval = addNode_raw(server, session, nodeContext, item, outNewNodeId);
+    retval = addNode_raw(server, nodeContext, item, outNewNodeId);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    retval = addNode_prepare(server, session, outNewNodeId, parentNodeId,
-                             referenceTypeId, &item->typeDefinition.nodeId);
+    retval = addNode_prepare(server, outNewNodeId, &item->parentNodeId.nodeId,
+                             &item->referenceTypeId, &item->typeDefinition.nodeId);
     if(retval != UA_STATUSCODE_GOOD || outNewNodeId == &newId)
         UA_NodeId_clear(outNewNodeId);
 
@@ -1586,23 +1732,24 @@ Operation_addNode_begin(UA_Server *server, UA_Session *session, void *nodeContex
 }
 
 UA_StatusCode
-addNode_prepare(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
+addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
                 const UA_NodeId *parentNodeId, const UA_NodeId *referenceTypeId,
                 const UA_NodeId *typeDefinitionId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_StatusCode retval = addNode_addRefs(server, session, nodeId, parentNodeId,
+    UA_StatusCode retval = addNode_addRefs(server, nodeId, parentNodeId,
                                            referenceTypeId, typeDefinitionId);
     if(retval == UA_STATUSCODE_GOOD)
-        retval = callEarlyConstructors(server, session, nodeId);
+        retval = callEarlyConstructors(server, nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        deleteNode(server, *nodeId, true);
+        deleteNodeInternal(server, *nodeId, true, DELETE_ROLLBACK);
     return retval;
 }
 
 /* Construct children first */
 static UA_StatusCode
-recursiveCallConstructors(UA_Server *server, UA_Session *session,
+recursiveCallConstructors(UA_Server *server,
                           const UA_NodeId *nodeId, const UA_Node *type) {
+    UA_Session *session = currentSession(server);
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Browse the children */
@@ -1613,7 +1760,7 @@ recursiveCallConstructors(UA_Server *server, UA_Session *session,
     bd.includeSubtypes = true;
     bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
 
-    UA_BrowseResult br = browseAll(server, session, &bd);
+    UA_BrowseResult br = browseAll(server, &bd);
     if(br.statusCode != UA_STATUSCODE_GOOD)
         return br.statusCode;
 
@@ -1651,7 +1798,7 @@ recursiveCallConstructors(UA_Server *server, UA_Session *session,
         }
 
         UA_NODESTORE_RELEASE(server, target);
-        retval = recursiveCallConstructors(server, session, &rd->nodeId.nodeId, targetType);
+        retval = recursiveCallConstructors(server, &rd->nodeId.nodeId, targetType);
 
         if(targetType)
             UA_NODESTORE_RELEASE(server, targetType);
@@ -1675,9 +1822,10 @@ recursiveCallConstructors(UA_Server *server, UA_Session *session,
     /* Call the global constructor */
     if(server->config.nodeLifecycle &&
        server->config.nodeLifecycle->constructor) {
-        retval = server->config.nodeLifecycle->
-            constructor(server, &session->sessionId,
-                        session->context, nodeId, &context);
+        UA_SESSION_CALLBACK(server,
+            retval = server->config.nodeLifecycle->
+                constructor(server, &session->sessionId,
+                            session->context, nodeId, &context));
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }
@@ -1689,15 +1837,16 @@ recursiveCallConstructors(UA_Server *server, UA_Session *session,
     else if(type && nodeClass == UA_NODECLASS_VARIABLE)
         lifecycle = &type->variableTypeNode.lifecycle;
     if(lifecycle && lifecycle->constructor) {
-        retval = lifecycle->constructor(server, &session->sessionId,
-                                        session->context, &type->head.nodeId,
-                                        type->head.context, nodeId, &context);
+        UA_SESSION_CALLBACK(server,
+            retval = lifecycle->constructor(server, &session->sessionId,
+                                            session->context, &type->head.nodeId,
+                                            type->head.context, nodeId, &context));
         if(retval != UA_STATUSCODE_GOOD)
             goto global_destructor;
     }
 
     /* Set the context *and* mark the node as constructed */
-    retval = editNode(server, &server->adminSession, nodeId,
+    retval = editNode(server, nodeId,
                       0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
                       setConstructedNodeContext, context);
     if(retval != UA_STATUSCODE_GOOD)
@@ -1709,22 +1858,23 @@ recursiveCallConstructors(UA_Server *server, UA_Session *session,
     /* Fail. Call the destructors. */
   local_destructor:
     if(lifecycle && lifecycle->destructor) {
-        lifecycle->destructor(server, &session->sessionId, session->context,
-                              &type->head.nodeId, type->head.context, nodeId, &context);
+        UA_SESSION_CALLBACK(server,
+            lifecycle->destructor(server, &session->sessionId, session->context,
+                                  &type->head.nodeId, type->head.context, nodeId, &context));
     }
 
   global_destructor:
     if(server->config.nodeLifecycle && server->config.nodeLifecycle->destructor) {
-        server->config.nodeLifecycle->destructor(server, &session->sessionId,
-                                                 session->context, nodeId, context);
+        UA_SESSION_CALLBACK(server,
+            server->config.nodeLifecycle->destructor(server, &session->sessionId,
+                                                     session->context, nodeId, context));
     }
     return retval;
 }
 
 /* Add new ReferenceType to the subtypes bitfield */
 static UA_StatusCode
-addReferenceTypeSubtype(UA_Server *server, UA_Session *session,
-                        UA_Node *node, void *context) {
+addReferenceTypeSubtype(UA_Node *node, void *context) {
     node->referenceTypeNode.subTypes =
         UA_ReferenceTypeSet_union(node->referenceTypeNode.subTypes,
                                   *(UA_ReferenceTypeSet*)context);
@@ -1747,7 +1897,7 @@ setReferenceTypeSubtypes(UA_Server *server, const UA_ReferenceTypeNode *node) {
     /* Add the ReferenceTypeIndex of this node */
     const UA_ReferenceTypeSet *newRefSet = &node->subTypes;
     for(size_t i = 0; i < parentsSize; i++) {
-        editNode(server, &server->adminSession, &parents[i].nodeId,
+        editNode(server, &parents[i].nodeId,
                  0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
                  addReferenceTypeSubtype, (void*)(uintptr_t)newRefSet);
     }
@@ -1775,8 +1925,7 @@ setVariableNodeDynamic(UA_Server *server, const UA_NodeId *nodeId,
 }
 
 static UA_StatusCode
-checkSetIsDynamicVariable(UA_Server *server, UA_Session *session,
-                          const UA_NodeId *nodeId) {
+checkSetIsDynamicVariable(UA_Server *server, const UA_NodeId *nodeId) {
     /* Get all hierarchical reference types */
     UA_ReferenceTypeSet reftypes_hierarchical;
     UA_ReferenceTypeSet_init(&reftypes_hierarchical);
@@ -1805,7 +1954,7 @@ checkSetIsDynamicVariable(UA_Server *server, UA_Session *session,
     bd.referenceTypeId = UA_NS0ID(HASPROPERTY);
     bd.includeSubtypes = false;
     bd.nodeClassMask = UA_NODECLASS_METHOD;
-    UA_BrowseResult br = browseAll(server, session, &bd);
+    UA_BrowseResult br = browseAll(server, &bd);
     UA_Boolean hasParentMethod = (br.referencesSize > 0);
     UA_BrowseResult_clear(&br);
     if(hasParentMethod)
@@ -1826,7 +1975,8 @@ UA_Server_setVariableNodeDynamic(UA_Server *server, const UA_NodeId nodeId,
 
 /* Children, references, type-checking, constructors. */
 UA_StatusCode
-addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) {
+addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_Session *session = currentSession(server);
     /* Get the node */
     const UA_Node *type = NULL;
     const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
@@ -1861,7 +2011,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
      * they fulfill some conditions. (Do this before replacing the default value
      * in a VariableNode. So that the sourceTimestamp is set in the Write service.) */
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
-        retval = checkSetIsDynamicVariable(server, session, nodeId);
+        retval = checkSetIsDynamicVariable(server, nodeId);
         if(retval != UA_STATUSCODE_GOOD)
             goto cleanup;
     }
@@ -1876,7 +2026,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
         if(!type) {
             if(server->bootstrapNS0)
                 goto constructor;
-            logAddNode(server->config.logging, session, &node->head.nodeId,
+            logAddNode(server, &node->head.nodeId,
                        "Node type not found");
             retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
             goto cleanup;
@@ -1889,7 +2039,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
         /* Use attributes from the type. The value and value constraints are the
          * same for the variable and variabletype attribute structs. */
         UA_Boolean valueDeferred = false;
-        retval = useVariableTypeAttributes(server, session,
+        retval = useVariableTypeAttributes(server,
                                            &node->variableNode,
                                            &type->variableTypeNode,
                                            &valueDeferred);
@@ -1915,7 +2065,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
         /* Check if all attributes hold the constraints of the type now. The initial
          * attributes must type-check. The constructor might change the attributes
          * again. Then, the changes are type-checked by the normal write service. */
-        retval = typeCheckVariableNode(server, session, &node->variableNode,
+        retval = typeCheckVariableNode(server, &node->variableNode,
                                        &type->variableTypeNode, valueDeferred);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_LOG_INFO_SESSION(server->config.logging, session,
@@ -1928,7 +2078,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
     /* Add (mandatory) child nodes from the type definition */
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE ||
        node->head.nodeClass == UA_NODECLASS_OBJECT) {
-        retval = addTypeChildren(server, session, nodeId, &type->head.nodeId);
+        retval = addTypeChildren(server, nodeId, &type->head.nodeId);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_LOG_INFO_SESSION(server->config.logging, session,
                                 "AddNode (%N): Adding child nodes "
@@ -1940,7 +2090,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
 
     /* Add (mandatory) child nodes from the HasInterface references */
     if(node->head.nodeClass == UA_NODECLASS_OBJECT) {
-        retval = addInterfaceChildren(server, session, nodeId);
+        retval = addInterfaceChildren(server, nodeId);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_LOG_INFO_SESSION(server->config.logging, session,
                                 "AddNode (%N): Adding child nodes "
@@ -1953,7 +2103,7 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
     /* Call the constructor(s) */
  constructor:
     if(!node->head.constructed)
-        retval = recursiveCallConstructors(server, session, nodeId, type);
+        retval = recursiveCallConstructors(server, nodeId, type);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
                             "AddNode (%N): Calling the node constructor(s) "
@@ -1965,35 +2115,11 @@ addNode_finish(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId) 
     UA_NODESTORE_RELEASE(server, node);
     if(type)
         UA_NODESTORE_RELEASE(server, type);
-    if(retval != UA_STATUSCODE_GOOD)
-        deleteNode(server, *nodeId, true);
     return retval;
 }
 
 static void
-Operation_addNode_inner(UA_Server *server, UA_Session *session, void *nodeContext,
-                        const UA_AddNodesItem *item, UA_AddNodesResult *result) {
-    result->statusCode =
-        Operation_addNode_begin(server, session, nodeContext,
-                                item, &item->parentNodeId.nodeId,
-                                &item->referenceTypeId, &result->addedNodeId);
-    if(result->statusCode != UA_STATUSCODE_GOOD)
-        return;
-
-    /* AddNodes_finish */
-    result->statusCode = addNode_finish(server, session, &result->addedNodeId);
-
-    /* If finishing failed, the node was deleted */
-    if(result->statusCode != UA_STATUSCODE_GOOD) {
-        UA_NodeId_clear(&result->addedNodeId);
-    } else {
-        recordModelChangeEvent(server, &result->addedNodeId,
-                          UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
-    }
-}
-
-static void
-Operation_addNode(UA_Server *server, UA_Session *session,
+Operation_addNode(UA_Server *server,
                   const void *context /* void *nodeContext */,
                   const void *request /* UA_AddNodesItem */,
                   void *response /* UA_AddNodesResult */) {
@@ -2001,17 +2127,30 @@ Operation_addNode(UA_Server *server, UA_Session *session,
     const UA_AddNodesItem *item = (const UA_AddNodesItem*)request;
     UA_AddNodesResult *result = (UA_AddNodesResult*)response;
     beginModelChange(server);
-    Operation_addNode_inner(server, session, nodeContext, item, result);
+    result->statusCode = Operation_addNode_begin(server, nodeContext, item,
+                                                 &result->addedNodeId);
+    if(result->statusCode == UA_STATUSCODE_GOOD) {
+        result->statusCode = addNode_finish(server, &result->addedNodeId);
+        if(result->statusCode == UA_STATUSCODE_GOOD)
+            recordModelChangeEvent(server, &result->addedNodeId,
+                                   UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
+        else {
+            deleteNodeInternal(server, result->addedNodeId, true, DELETE_ROLLBACK);
+            UA_NodeId_clear(&result->addedNodeId);
+        }
+    }
     endModelChange(server);
 }
 
 UA_Boolean
-Service_AddNodes(UA_Server *server, UA_Session *session,
+Service_AddNodes(UA_Server *server,
                  const void *request_, void *response_) {
     const UA_AddNodesRequest *request = (const UA_AddNodesRequest*)request_;
     UA_AddNodesResponse *response = (UA_AddNodesResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session, "Processing AddNodesRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(server->config.maxNodesPerNodeManagement != 0 &&
        request->nodesToAddSize > server->config.maxNodesPerNodeManagement) {
@@ -2020,12 +2159,11 @@ Service_AddNodes(UA_Server *server, UA_Session *session,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_addNode, NULL,
-                                      &request->nodesToAddSize,
-                                      &UA_TYPES[UA_TYPES_ADDNODESITEM],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_ADDNODESRESULT]);
+        processServiceOperations(server, Operation_addNode, NULL,
+                                 &request->nodesToAddSize,
+                                 &UA_TYPES[UA_TYPES_ADDNODESITEM],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_ADDNODESRESULT]);
 #ifdef UA_ENABLE_AUDITING
     UA_Boolean done = (response->responseHeader.serviceResult == UA_STATUSCODE_GOOD);
     auditAddNodesEvent(server, session->channel, session, done,
@@ -2057,7 +2195,8 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass, const UA_NodeId request
     /* Call the normal addnodes service */
     UA_AddNodesResult result;
     UA_AddNodesResult_init(&result);
-    Operation_addNode(server, &server->adminSession, nodeContext, &item, &result);
+    if(getServiceSession(server, &result.statusCode))
+        Operation_addNode(server, nodeContext, &item, &result);
     if(outNewNodeId)
         *outNewNodeId = result.addedNodeId;
     else
@@ -2186,11 +2325,15 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
     item.nodeClass = nodeClass;
     item.requestedNewNodeId.nodeId = requestedNewNodeId;
     item.browseName = browseName;
+    item.parentNodeId.nodeId = parentNodeId;
+    item.referenceTypeId = referenceTypeId;
     item.typeDefinition.nodeId = typeDefinition;
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         (void*)(uintptr_t)attr, attributeType);
-    return Operation_addNode_begin(server, &server->adminSession, nodeContext, &item,
-                                   &parentNodeId, &referenceTypeId, outNewNodeId);
+    UA_StatusCode res;
+    if(!getServiceSession(server, &res))
+        return res;
+    return Operation_addNode_begin(server, nodeContext, &item, outNewNodeId);
 }
 
 UA_StatusCode
@@ -2213,7 +2356,9 @@ UA_StatusCode
 UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId) {
     lockServer(server);
     beginModelChange(server);
-    UA_StatusCode retval = addNode_finish(server, &server->adminSession, &nodeId);
+    UA_StatusCode retval;
+    if(getServiceSession(server, &retval))
+        retval = addNode_finish(server, &nodeId);
     if(retval == UA_STATUSCODE_GOOD)
         recordModelChangeEvent(server, &nodeId,
                           UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
@@ -2227,10 +2372,9 @@ UA_Server_addNode_finish(UA_Server *server, const UA_NodeId nodeId) {
 /****************/
 
 static void
-Operation_deleteReference(UA_Server *server, UA_Session *session,
-                          const void *context /* unused */,
-                          const void *request /* UA_DeleteReferencesItem */,
-                          void *response /* UA_StatusCode */);
+deleteReferenceItem(UA_Server *server, UA_Session *session,
+                    const UA_DeleteReferencesItem *item, UA_StatusCode *retval,
+                    UA_Boolean deletingNode);
 
 struct RemoveIncomingContext {
     UA_Server *server;
@@ -2245,7 +2389,7 @@ removeIncomingReferencesCallback(void *context, UA_ReferenceTarget *t) {
         return NULL;
     UA_StatusCode dummy;
     ctx->item->sourceNodeId = UA_NodePointer_toNodeId(t->targetId);
-    Operation_deleteReference(ctx->server, ctx->session, NULL, ctx->item, &dummy);
+    deleteReferenceItem(ctx->server, ctx->session, ctx->item, &dummy, true);
     return NULL;
 }
 
@@ -2272,36 +2416,9 @@ removeIncomingReferences(UA_Server *server, UA_Session *session,
     }
 }
 
-static void *
-checkTargetInRefTree(void *context, UA_ReferenceTarget *t) {
-    RefTree *refTree = (RefTree*)context;
-    if(!UA_NodePointer_isLocal(t->targetId))
-        return NULL;
-    UA_NodeId tmpId = UA_NodePointer_toNodeId(t->targetId);
-    if(!RefTree_containsNodeId(refTree, &tmpId))
-        return (void*)0x1;
-    return NULL;
-}
-
-/* A node is auto-deleted if all its hierarchical parents are being deleted */
-static UA_Boolean
-hasParentRef(const UA_NodeHead *head, const UA_ReferenceTypeSet *refSet,
-             RefTree *refTree) {
-    for(size_t i = 0; i < head->referencesSize; i++) {
-        UA_NodeReferenceKind *rk = &head->references[i];
-        if(!rk->isInverse)
-            continue;
-        if(!UA_ReferenceTypeSet_contains(refSet, rk->referenceTypeIndex))
-            continue;
-        if(UA_NodeReferenceKind_iterate(rk, checkTargetInRefTree, refTree) != NULL)
-            return true;
-    }
-    return false;
-}
-
 static void
 deconstructNodeSet(UA_Server *server, UA_Session *session,
-                   UA_ReferenceTypeSet *hierarchRefsSet, RefTree *refTree) {
+                   UA_Byte owner, RefTree *refTree) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Deconstruct the nodes based on the RefTree entries, parent nodes first */
@@ -2315,6 +2432,14 @@ deconstructNodeSet(UA_Server *server, UA_Session *session,
                                        UA_BROWSEDIRECTION_FORWARD);
         if(!member)
             continue;
+
+        if(member->head.ownerIndex != owner) {
+            UA_NODESTORE_RELEASE(server, member);
+            continue;
+        }
+
+        recordModelChangeEvent(server, &refTree->targets[i].nodeId,
+                               UA_MODELCHANGESTRUCTUREVERBMASK_NODEDELETED);
 
         /* The type-level destructor only needs lifecycle state. */
         void *context = member->head.context; /* No longer needed after this function */
@@ -2333,10 +2458,11 @@ deconstructNodeSet(UA_Server *server, UA_Session *session,
 
                /* Call the destructor */
                if(lifecycle->destructor) {
-                  lifecycle->destructor(server,
-                                        &session->sessionId, session->context,
-                                        &type->head.nodeId, type->head.context,
-                                        &refTree->targets[i].nodeId, &context);
+                  UA_SESSION_CALLBACK(server,
+                      lifecycle->destructor(server,
+                                            &session->sessionId, session->context,
+                                            &type->head.nodeId, type->head.context,
+                                            &refTree->targets[i].nodeId, &context));
                }
 
                /* Release the type node */
@@ -2347,18 +2473,19 @@ deconstructNodeSet(UA_Server *server, UA_Session *session,
         /* Call the global destructor */
         if(server->config.nodeLifecycle &&
            server->config.nodeLifecycle->destructor) {
-            server->config.nodeLifecycle->destructor(server, &session->sessionId,
-                                                     session->context,
-                                                     &refTree->targets[i].nodeId, context);
+            UA_SESSION_CALLBACK(server,
+                server->config.nodeLifecycle->destructor(server, &session->sessionId,
+                                                         session->context,
+                                                         &refTree->targets[i].nodeId, context));
         }
 
         /* Release the node. Don't access the node context from here on. */
         UA_NODESTORE_RELEASE(server, member);
 
         /* Set the constructed flag to false */
-        editNode(server, &server->adminSession, &refTree->targets[i].nodeId,
+        editNode(server, &refTree->targets[i].nodeId,
                  0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
-                 setDeconstructedNode, NULL);
+                 setDeconstructedNode, &owner);
     }
 }
 
@@ -2366,8 +2493,37 @@ struct DeleteChildrenContext {
     UA_Server *server;
     const UA_ReferenceTypeSet *hierarchRefsSet;
     RefTree *refTree;
+    const UA_NodeId *excludedParent;
+    UA_Byte owner;
+    UA_Boolean rollback;
     UA_StatusCode res;
 };
+
+static void *
+isSurvivingParent(void *context, UA_ReferenceTarget *t) {
+    struct DeleteChildrenContext *ctx = (struct DeleteChildrenContext*)context;
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
+    UA_NodeId id = UA_NodePointer_toNodeId(t->targetId);
+    if((ctx->refTree && RefTree_containsNodeId(ctx->refTree, &id)) ||
+       (ctx->excludedParent && UA_NodeId_equal(ctx->excludedParent, &id)))
+        return NULL;
+    UA_Byte owner;
+    if(getNodeOwnerIndex(ctx->server, &id, &owner) == UA_STATUSCODE_GOOD && owner == ctx->owner)
+        return ctx;
+    return NULL;
+}
+
+static UA_Boolean
+hasSurvivingParent(struct DeleteChildrenContext *ctx, const UA_NodeHead *child) {
+    for(size_t i = 0; i < child->referencesSize; i++) {
+        UA_NodeReferenceKind *rk = &child->references[i];
+        if(rk->isInverse && UA_ReferenceTypeSet_contains(ctx->hierarchRefsSet, rk->referenceTypeIndex) &&
+           UA_NodeReferenceKind_iterate(rk, isSurvivingParent, ctx))
+            return true;
+    }
+    return false;
+}
 
 static void *
 deleteChildrenCallback(void *context, UA_ReferenceTarget *t) {
@@ -2381,199 +2537,205 @@ deleteChildrenCallback(void *context, UA_ReferenceTarget *t) {
     if(!child)
         return NULL;
 
-    /* Only delete child nodes that have no other parent */
-    if(!hasParentRef(&child->head, ctx->hierarchRefsSet, ctx->refTree))
+    if(!(ctx->rollback && nodeHasAnyLock(&child->head, UA_NODELOCK_DELETE)) &&
+       child->head.ownerIndex == ctx->owner &&
+       !hasSurvivingParent(ctx, &child->head))
         ctx->res = RefTree_addNodeId(ctx->refTree, &child->head.nodeId, NULL);
 
     UA_NODESTORE_RELEASE(ctx->server, child);
-    return (ctx->res == UA_STATUSCODE_GOOD) ? NULL : (void*)0x01;
+    return (ctx->res == UA_STATUSCODE_GOOD) ? NULL : ctx;
 }
 
-/* The processNodeLayer function searches all children's of the head node and
- * adds the children node to the RefTree if all incoming references sources are
- * contained in the RefTree (No callback references to this node --> node can be
- * deleted) */
+/* Add a child once all its same-owner parents are in the deletion set. */
 static UA_StatusCode
-autoDeleteChildren(UA_Server *server, UA_Session *session, RefTree *refTree,
-                   const UA_ReferenceTypeSet *hierarchRefsSet, const UA_NodeHead *head){
-    struct DeleteChildrenContext ctx;
-    ctx.server = server;
-    ctx.hierarchRefsSet = hierarchRefsSet;
-    ctx.refTree = refTree;
-    ctx.res = UA_STATUSCODE_GOOD;
-
+autoDeleteChildren(struct DeleteChildrenContext *ctx, const UA_NodeHead *head) {
     for(size_t i = 0; i < head->referencesSize; ++i) {
-        /* Check if the ReferenceType is hierarchical */
         UA_NodeReferenceKind *rk = &head->references[i];
-        if(!UA_ReferenceTypeSet_contains(hierarchRefsSet, rk->referenceTypeIndex))
+        if(rk->isInverse || !UA_ReferenceTypeSet_contains(ctx->hierarchRefsSet,
+                                                         rk->referenceTypeIndex))
             continue;
-
-        /* Check if the references are forward (to a child) */
-        if(rk->isInverse)
-            continue;
-
-        /* Loop over the references */
-        UA_NodeReferenceKind_iterate(rk, deleteChildrenCallback, &ctx);
-        if(ctx.res != UA_STATUSCODE_GOOD)
-            return ctx.res;
+        if(UA_NodeReferenceKind_iterate(rk, deleteChildrenCallback, ctx))
+            return ctx->res;
     }
     return UA_STATUSCODE_GOOD;
 }
 
-/* Build up an ordered set (tree) of all nodes that can be deleted. Step through
- * the ordered set in order to avoid recursion. */
+/* Already authorized. The incoming references are removed regardless of the
+ * RemoveReference right, they would dangle otherwise. */
 static UA_StatusCode
-buildDeleteNodeSet(UA_Server *server, UA_Session *session,
-                   const UA_ReferenceTypeSet *hierarchRefsSet,
-                   const UA_NodeId *initial, UA_Boolean removeTargetRefs,
-                   RefTree *refTree) {
-    /* Add the initial node to delete */
-    UA_StatusCode res = RefTree_addNodeId(refTree, initial, NULL);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    /* Find out which hierarchical children should also be deleted. We know
-     * there are no "callback" ExpandedNodeId in the RefTree. */
-    size_t pos = 0;
-    while(pos < refTree->size) {
-        /* autoDeleteChildren follows the forward hierarchical references */
-        const UA_Node *member =
-            UA_NODESTORE_GET_SELECTIVE(server, &refTree->targets[pos].nodeId, 0,
-                                       *hierarchRefsSet, UA_BROWSEDIRECTION_FORWARD);
-        pos++;
-        if(!member)
-            continue;
-        res |= autoDeleteChildren(server, session, refTree, hierarchRefsSet, &member->head);
-        UA_NODESTORE_RELEASE(server, member);
-    }
-    return res;
-}
-
-static void
-deleteNodeSet(UA_Server *server, UA_Session *session,
-              const UA_ReferenceTypeSet *hierarchRefsSet,
-              UA_Boolean removeTargetRefs, RefTree *refTree) {
+deleteNodeSet(UA_Server *server, UA_Byte owner, UA_Boolean removeTargetRefs,
+              RefTree *refTree) {
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
     /* Delete the nodes based on the RefTree entries */
     for(size_t i = refTree->size; i > 0; --i) {
         const UA_Node *member = UA_NODESTORE_GET(server, &refTree->targets[i-1].nodeId);
         if(!member)
             continue;
+        if(member->head.ownerIndex != owner) {
+            UA_NODESTORE_RELEASE(server, member);
+            continue;
+        }
 #ifdef UA_ENABLE_RBAC
         /* Release the reference of the deleted node on its shared
          * role-permission entry */
-        UA_Server_decrementRolePermissionsRefCount(server, member->head.permissionIndex);
+        UA_PermissionIndex permissions = member->head.permissionIndex;
 #endif
         /* Everything that dereferences member must happen before the node is
          * released; remove by the RefTree's own NodeId copy afterwards. */
         if(removeTargetRefs)
-            removeIncomingReferences(server, session, &member->head);
+            removeIncomingReferences(server, &server->adminSession, &member->head);
         UA_NODESTORE_RELEASE(server, member);
-        UA_NODESTORE_REMOVE(server, &refTree->targets[i-1].nodeId);
+        const UA_NodeId *id = &refTree->targets[i-1].nodeId;
+        UA_Nodestore *ns = server->config.nodestore;
+        UA_StatusCode ret = ns->removeNode(ns, id);
+        if(ret == UA_STATUSCODE_GOOD)
+            releaseNodeOwner(server, owner);
+#ifdef UA_ENABLE_RBAC
+        if(ret == UA_STATUSCODE_GOOD)
+            decrementRolePermissionsRefCount(server, permissions);
+#endif
+        if(res == UA_STATUSCODE_GOOD)
+            res = ret;
     }
+    return res;
 }
 
-static void
-deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
-                          const UA_DeleteNodesItem *item, UA_StatusCode *result) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+/* Check the requested root and its descendants in the same traversal. The
+ * RefTree grows as we discover children. A missing or transferred driver
+ * root leaves the set empty. */
+static UA_StatusCode
+buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
+                   const UA_DeleteNodesItem *item, const UA_Driver *driver) {
+    UA_Server *server = ctx->server;
+    RefTree *tree = ctx->refTree;
+    UA_ReferenceTypeSet refs = *ctx->hierarchRefsSet;
+    UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
+    UA_Boolean shutdown = session == &server->adminSession &&
+        server->state == UA_LIFECYCLESTATE_STOPPING;
 
-    /* Do not check access for server */
-    if(session != &server->adminSession && server->config.accessControl.allowDeleteNode) {
-        if(!server->config.accessControl.
-           allowDeleteNode(server, &server->config.accessControl,
-                           &session->sessionId, session->context, item)) {
-            *result = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
+    UA_DeleteNodesItem current = *item;
+    size_t pos = 0;
+    do {
+        if(pos > 0)
+            current.nodeId = tree->targets[pos].nodeId;
+        UA_Boolean allowed;
+        CHECK_NODE_CHANGE(server, session, allowDeleteNode, &current, allowed);
+        if(!allowed)
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
+        const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, &current.nodeId, 0,
+                                                         refs, UA_BROWSEDIRECTION_BOTH);
+        if(!node) {
+            if(pos == 0 && !driver)
+                return UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
         }
-    }
 
-    /* UA_Node_hasSubTypeOrInstances looks at the HasSubtype and
-     * HasTypeDefinition references */
-    UA_ReferenceTypeSet typeRefs =
-        UA_ReferenceTypeSet_union(UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASSUBTYPE),
-                                  UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION));
-    const UA_Node *node =
-        UA_NODESTORE_GET_SELECTIVE(server, &item->nodeId, 0, typeRefs,
-                                   UA_BROWSEDIRECTION_BOTH);
-    if(!node) {
-        *result = UA_STATUSCODE_BADNODEIDUNKNOWN;
-        return;
-    }
+        if(pos == 0) {
+            if(driver && nodeOwnerPointer(server, node->head.ownerIndex) != driver) {
+                UA_NODESTORE_RELEASE(server, node);
+                return UA_STATUSCODE_GOOD;
+            }
+            /* Access hooks and destructors can detach the driver and remove
+             * its last node. Pin the owner until the operation completes. */
+            ctx->owner = node->head.ownerIndex;
+            retainNodeOwner(server, ctx->owner);
+            ctx->rollback = ctx->rollback && !node->head.constructed;
+        } else if(node->head.ownerIndex != ctx->owner) {
+            /* The access hook transferred the child. Do not follow it. */
+            UA_NODESTORE_RELEASE(server, node);
+            continue;
+        }
 
-    if(UA_Node_hasSubTypeOrInstances(&node->head)) {
-        UA_LOG_INFO_SESSION(server->config.logging, session,
-                            "DeleteNode (%N): Cannot delete a type node with "
-                            "active instances or subtypes", item->nodeId);
+        UA_StatusCode res = UA_STATUSCODE_GOOD;
+        if(!ctx->rollback && !shutdown && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE)) {
+            res = UA_STATUSCODE_BADNODELETERIGHTS;
+        } else if(UA_Node_hasSubTypeOrInstances(&node->head)) {
+            UA_LOG_INFO_SESSION(server->config.logging, session,
+                                "DeleteNode (%N): Cannot delete a type node with "
+                                "active instances or subtypes", current.nodeId);
+            res = pos == 0 ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_BADINVALIDSTATE;
+        } else {
+            if(pos == 0)
+                res = RefTree_addNodeId(tree, &current.nodeId, NULL);
+            if(res == UA_STATUSCODE_GOOD)
+                res = autoDeleteChildren(ctx, &node->head);
+        }
         UA_NODESTORE_RELEASE(server, node);
-        *result = UA_STATUSCODE_BADINTERNALERROR;
-        return;
-    }
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    } while(++pos < tree->size);
+    return UA_STATUSCODE_GOOD;
+}
 
-    /* TODO: Check if the information model consistency is violated */
-    /* TODO: Check if the node is a mandatory child of a parent */
-
-    /* Release the node. Don't access the pointer after this! */
-    UA_NODESTORE_RELEASE(server, node);
-
-    /* A node can be referenced with hierarchical references from several
-     * parents in the information model. (But not in a circular way.) The
-     * hierarchical references are checked to see if a node can be deleted.
-     * Getting the type hierarchy can fail in case of low RAM. In that case the
-     * nodes are always deleted. */
-    UA_ReferenceTypeSet hierarchRefsSet;
+static UA_StatusCode
+deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
+                          const UA_DeleteNodesItem *item, DeleteMode mode,
+                          const UA_Driver *driver) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_ReferenceTypeSet refs;
     UA_NodeId hr = UA_NS0ID(HIERARCHICALREFERENCES);
-    *result = referenceTypeIndices(server, &hr, &hierarchRefsSet, true);
-    if(*result != UA_STATUSCODE_GOOD)
-        return;
+    UA_StatusCode res = referenceTypeIndices(server, &hr, &refs, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    RefTree tree;
+    res = RefTree_init(&tree);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    /* The list of childs is needed for the deconstructing and deleting phase.
-     * Within the processNodeLayer we generate a RefTree based set of childs
-     * which can be deleted beside the parent node. */
-    RefTree refTree;
-    *result = RefTree_init(&refTree);
-    if(*result != UA_STATUSCODE_GOOD)
-        return;
-    *result = buildDeleteNodeSet(server, session, &hierarchRefsSet, &item->nodeId,
-                                 item->deleteTargetReferences, &refTree);
-    if(*result != UA_STATUSCODE_GOOD) {
-        UA_LOG_WARNING_SESSION(server->config.logging, session,
-                               "DeleteNode: Incomplete lookup of nodes. "
-                               "Still deleting what we have.");
-        /* Continue, so the RefTree is cleaned up. Return the error message
-         * anyway. */
+    struct DeleteChildrenContext ctx = {server, &refs, &tree, NULL, UA_NODEOWNER_APPLICATION,
+                                        mode == DELETE_ROLLBACK, UA_STATUSCODE_GOOD};
+    res = buildDeleteNodeSet(&ctx, session, item, driver);
+    if(res == UA_STATUSCODE_GOOD && mode != DELETE_CHECK && tree.size > 0) {
+        deconstructNodeSet(server, session, ctx.owner, &tree);
+        res = deleteNodeSet(server, ctx.owner, item->deleteTargetReferences, &tree);
     }
+    releaseNodeOwner(server, ctx.owner);
+    RefTree_clear(&tree);
+    return res;
+}
 
-    /* Deconstruct, then delete, then clean up the set */
-    for(size_t i = 0; i < refTree.size; i++)
-        recordModelChangeEvent(server, &refTree.targets[i].nodeId,
-                               UA_MODELCHANGESTRUCTUREVERBMASK_NODEDELETED);
-    deconstructNodeSet(server, session, &hierarchRefsSet, &refTree);
-    deleteNodeSet(server, session, &hierarchRefsSet,
-                  item->deleteTargetReferences, &refTree);
-    RefTree_clear(&refTree);
+UA_StatusCode
+checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
+                const UA_Driver *driver) {
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
+    if(!session)
+        return res;
+    UA_DeleteNodesItem item = {nodeId, deleteReferences};
+    return deleteNodeOperation_inner(server, session, &item, DELETE_CHECK, driver);
+}
+
+UA_StatusCode
+UA_Server_checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences) {
+    lockServer(server);
+    UA_StatusCode res = checkDeleteNode(server, nodeId, deleteReferences, NULL);
+    unlockServer(server);
+    return res;
 }
 
 static void
-deleteNodeOperation(UA_Server *server, UA_Session *session,
-                    const void *context /* unused */,
+deleteNodeOperation(UA_Server *server,
+                    const void *context /* optional owning driver */,
                     const void *request /* UA_DeleteNodesItem */,
                     void *response /* UA_StatusCode */) {
     const UA_DeleteNodesItem *item = (const UA_DeleteNodesItem*)request;
     UA_StatusCode *result = (UA_StatusCode*)response;
-    (void)context;
     beginModelChange(server);
-    deleteNodeOperation_inner(server, session, item, result);
+    *result = deleteNodeOperation_inner(server, currentSession(server), item,
+                                        DELETE_NORMAL, (const UA_Driver*)context);
     endModelChange(server);
 }
 
 UA_Boolean
-Service_DeleteNodes(UA_Server *server, UA_Session *session,
+Service_DeleteNodes(UA_Server *server,
                     const void *request_, void *response_) {
     const UA_DeleteNodesRequest *request = (const UA_DeleteNodesRequest*)request_;
     UA_DeleteNodesResponse *response = (UA_DeleteNodesResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing DeleteNodesRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(server->config.maxNodesPerNodeManagement != 0 &&
        request->nodesToDeleteSize > server->config.maxNodesPerNodeManagement) {
@@ -2582,13 +2744,11 @@ Service_DeleteNodes(UA_Server *server, UA_Session *session,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      deleteNodeOperation,
-                                      NULL,
-                                      &request->nodesToDeleteSize,
-                                      &UA_TYPES[UA_TYPES_DELETENODESITEM],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, deleteNodeOperation, NULL,
+                                 &request->nodesToDeleteSize,
+                                 &UA_TYPES[UA_TYPES_DELETENODESITEM],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
 
 #ifdef UA_ENABLE_AUDITING
     UA_Boolean done = (response->responseHeader.serviceResult == UA_STATUSCODE_GOOD);
@@ -2599,35 +2759,46 @@ Service_DeleteNodes(UA_Server *server, UA_Session *session,
 }
 
 UA_StatusCode
+deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
+                             UA_Boolean deleteReferences, const UA_Driver *driver) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_DeleteNodesItem item = {nodeId, deleteReferences};
+    UA_StatusCode retval;
+    if(getServiceSession(server, &retval))
+        deleteNodeOperation(server, driver, &item, &retval);
+    return retval;
+}
+
+UA_StatusCode
 UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
                      UA_Boolean deleteReferences) {
     lockServer(server);
-    UA_DeleteNodesItem item;
-    item.deleteTargetReferences = deleteReferences;
-    item.nodeId = nodeId;
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    deleteNodeOperation(server, &server->adminSession, NULL, &item, &retval);
+    UA_StatusCode res = deleteNodeWithCurrentSession(server, nodeId, deleteReferences, NULL);
     unlockServer(server);
+    return res;
+}
+
+static UA_StatusCode
+deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
+                   DeleteMode mode) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_DeleteNodesItem item = {nodeId, deleteReferences};
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    server->modelChangeSuppressionDepth++;
+#endif
+    UA_StatusCode retval =
+        deleteNodeOperation_inner(server, &server->adminSession, &item, mode, NULL);
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    UA_assert(server->modelChangeSuppressionDepth > 0);
+    server->modelChangeSuppressionDepth--;
+#endif
     return retval;
 }
 
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_DeleteNodesItem item;
-    item.deleteTargetReferences = deleteReferences;
-    item.nodeId = nodeId;
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    server->modelChangeSuppressionDepth++;
-#endif
-    deleteNodeOperation_inner(server, &server->adminSession, &item, &retval);
-#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    UA_assert(server->modelChangeSuppressionDepth > 0);
-    server->modelChangeSuppressionDepth--;
-#endif
-    return retval;
+    return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL);
 }
 
 /******************/
@@ -2661,22 +2832,18 @@ editSingleReference(UA_Server *server, const UA_NodeId *nodeId, UA_Byte ri,
 }
 
 static void
-Operation_addReference_inner(UA_Server *server, UA_Session *session, void *context,
+Operation_addReference_inner(UA_Server *server, UA_Session *session,
                              const UA_AddReferencesItem *item, UA_StatusCode *retval) {
-    (void)context;
     UA_assert(session);
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_Boolean firstChanged = false;
     UA_Boolean secondChanged = false;
 
-    /* Check access rights */
-    if(session != &server->adminSession && server->config.accessControl.allowAddReference) {
-        if (!server->config.accessControl.
-                allowAddReference(server, &server->config.accessControl,
-                                  &session->sessionId, session->context, item)) {
-            *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
-        }
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowAddReference, item, allowed);
+    if(!allowed) {
+        *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
     }
 
     /* TODO: Currently no expandednodeids are allowed */
@@ -2781,6 +2948,24 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
         return;
     }
 
+    /* A cycle of same-driver parents could keep an entire subtree alive
+     * after deletion of its last external parent. */
+    if(targetNode && sourceNode->head.ownerIndex >= UA_NODEOWNER_FIRSTDRIVER &&
+       sourceNode->head.ownerIndex == targetNode->head.ownerIndex) {
+        UA_ReferenceTypeSet refs;
+        UA_NodeId hr = UA_NS0ID(HIERARCHICALREFERENCES);
+        *retval = referenceTypeIndices(server, &hr, &refs, true);
+        if(*retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        const UA_NodeId *source = &item->sourceNodeId, *target = &item->targetNodeId.nodeId;
+        if(UA_ReferenceTypeSet_contains(&refs, refTypeIndex) &&
+           isNodeInTree(server, item->isForward ? source : target,
+                        item->isForward ? target : source, &refs)) {
+            *retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+            goto cleanup;
+        }
+    }
+
     /* Add the first direction. Use hash 0 for non-local targets where
      * targetNode is NULL (their browse name is not available locally). */
     UA_UInt32 targetNameHash = targetNode ?
@@ -2840,27 +3025,30 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session, void *conte
 }
 
 static void
-Operation_addReference(UA_Server *server, UA_Session *session,
-                       const void *context /* unused */,
-                       const void *request /* UA_AddReferencesItem */,
-                       void *response /* UA_StatusCode */) {
-    void *operationContext = (void*)(uintptr_t)context;
-    const UA_AddReferencesItem *item = (const UA_AddReferencesItem*)request;
-    UA_StatusCode *retval = (UA_StatusCode*)response;
+addReferenceItem(UA_Server *server, UA_Session *session,
+                 const UA_AddReferencesItem *item, UA_StatusCode *retval) {
     beginModelChange(server);
-    Operation_addReference_inner(server, session, operationContext, item, retval);
+    Operation_addReference_inner(server, session, item, retval);
     endModelChange(server);
 }
 
+static void
+Operation_addReference(UA_Server *server, const void *context,
+                       const void *request, void *response) {
+    addReferenceItem(server, currentSession(server),
+                     (const UA_AddReferencesItem*)request, (UA_StatusCode*)response);
+}
+
 UA_Boolean
-Service_AddReferences(UA_Server *server, UA_Session *session,
+Service_AddReferences(UA_Server *server,
                       const void *request_, void *response_) {
     const UA_AddReferencesRequest *request = (const UA_AddReferencesRequest*)request_;
     UA_AddReferencesResponse *response = (UA_AddReferencesResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing AddReferencesRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_assert(session);
 
     if(server->config.maxNodesPerNodeManagement != 0 &&
        request->referencesToAddSize > server->config.maxNodesPerNodeManagement) {
@@ -2869,12 +3057,11 @@ Service_AddReferences(UA_Server *server, UA_Session *session,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_addReference,
-                                      NULL, &request->referencesToAddSize,
-                                      &UA_TYPES[UA_TYPES_ADDREFERENCESITEM],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, Operation_addReference, NULL,
+                                 &request->referencesToAddSize,
+                                 &UA_TYPES[UA_TYPES_ADDREFERENCESITEM],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
 #ifdef UA_ENABLE_AUDITING
     UA_Boolean done = (response->responseHeader.serviceResult == UA_STATUSCODE_GOOD);
     auditAddReferencesEvent(server, session->channel, session, done,
@@ -2884,10 +3071,11 @@ Service_AddReferences(UA_Server *server, UA_Session *session,
 }
 
 UA_StatusCode
-UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
-                       const UA_NodeId refTypeId,
-                       const UA_ExpandedNodeId targetId,
-                       UA_Boolean isForward) {
+addReference(UA_Server *server, const UA_NodeId sourceId,
+             const UA_NodeId refTypeId,
+             const UA_ExpandedNodeId targetId,
+             UA_Boolean isForward) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
     UA_AddReferencesItem item;
     UA_AddReferencesItem_init(&item);
     item.sourceNodeId = sourceId;
@@ -2895,32 +3083,72 @@ UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
     item.isForward = isForward;
     item.targetNodeId = targetId;
 
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    lockServer(server);
-    Operation_addReference(server, &server->adminSession, NULL, &item, &retval);
-    unlockServer(server);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
+    if(session)
+        addReferenceItem(server, session, &item, &retval);
     return retval;
+}
+
+UA_StatusCode
+UA_Server_addReference(UA_Server *server, const UA_NodeId sourceId,
+                       const UA_NodeId refTypeId,
+                       const UA_ExpandedNodeId targetId,
+                       UA_Boolean isForward) {
+    lockServer(server);
+    UA_StatusCode res = addReference(server, sourceId, refTypeId, targetId, isForward);
+    unlockServer(server);
+    return res;
 }
 
 /*********************/
 /* Delete References */
 /*********************/
 
+/* Driver cleanup follows hierarchical references. Allow reparenting, but
+ * never leave a driver-owned child without a path from a driver parent. */
+static UA_StatusCode
+checkDriverReference(UA_Server *server, const UA_DeleteReferencesItem *item,
+                     UA_Byte refTypeIndex) {
+    if(!UA_ExpandedNodeId_isLocal(&item->targetNodeId))
+        return UA_STATUSCODE_GOOD;
+    const UA_NodeId *source = &item->sourceNodeId, *target = &item->targetNodeId.nodeId;
+    const UA_NodeId *parent = item->isForward ? source : target;
+    const UA_NodeId *child = item->isForward ? target : source;
+    UA_Byte owner;
+    if(getNodeOwnerIndex(server, parent, &owner) != UA_STATUSCODE_GOOD ||
+       owner < UA_NODEOWNER_FIRSTDRIVER)
+        return UA_STATUSCODE_GOOD;
+    UA_NodeId hr = UA_NS0ID(HIERARCHICALREFERENCES);
+    UA_ReferenceTypeSet refs;
+    UA_StatusCode res = referenceTypeIndices(server, &hr, &refs, true);
+    if(res != UA_STATUSCODE_GOOD || !UA_ReferenceTypeSet_contains(&refs, refTypeIndex))
+        return res;
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, child, 0, refs,
+                                                     UA_BROWSEDIRECTION_INVERSE);
+    if(!node)
+        return UA_STATUSCODE_GOOD;
+    if(node->head.ownerIndex == owner) {
+        struct DeleteChildrenContext ctx = {server, &refs, NULL, parent, owner,
+                                             false, UA_STATUSCODE_GOOD};
+        if(!item->deleteBidirectional || !hasSurvivingParent(&ctx, &node->head))
+            res = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+    }
+    UA_NODESTORE_RELEASE(server, node);
+    return res;
+}
+
 static void
-Operation_deleteReference_inner(UA_Server *server, UA_Session *session, void *context,
+Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
                                 const UA_DeleteReferencesItem *item,
-                                UA_StatusCode *retval) {
+                                UA_StatusCode *retval, UA_Boolean deletingNode) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Do not check access for server */
-    if(session != &server->adminSession &&
-       server->config.accessControl.allowDeleteReference) {
-        if(!server->config.accessControl.
-           allowDeleteReference(server, &server->config.accessControl,
-                                &session->sessionId, session->context, item)) {
-            *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
-            return;
-        }
+    UA_Boolean allowed;
+    CHECK_NODE_CHANGE(server, session, allowDeleteReference, item, allowed);
+    if(!allowed) {
+        *retval = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
     }
 
     /* Check the ReferenceType and get the RefTypeIndex */
@@ -2943,6 +3171,12 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session, void *co
     UA_NODESTORE_RELEASE(server, refType);
 
     // TODO: Check consistency constraints, remove the references.
+
+    if(!deletingNode) {
+        *retval = checkDriverReference(server, item, refTypeIndex);
+        if(*retval != UA_STATUSCODE_GOOD)
+            return;
+    }
 
     /* Delete the reference in this direction */
     *retval = editSingleReference(server, &item->sourceNodeId, refTypeIndex,
@@ -2973,26 +3207,31 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session, void *co
 }
 
 static void
-Operation_deleteReference(UA_Server *server, UA_Session *session,
-                          const void *context /* unused */,
-                          const void *request /* UA_DeleteReferencesItem */,
-                          void *response /* UA_StatusCode */) {
-    void *operationContext = (void*)(uintptr_t)context;
-    const UA_DeleteReferencesItem *item = (const UA_DeleteReferencesItem*)request;
-    UA_StatusCode *retval = (UA_StatusCode*)response;
+deleteReferenceItem(UA_Server *server, UA_Session *session,
+                    const UA_DeleteReferencesItem *item, UA_StatusCode *retval,
+                    UA_Boolean deletingNode) {
     beginModelChange(server);
-    Operation_deleteReference_inner(server, session, operationContext, item, retval);
+    Operation_deleteReference_inner(server, session, item, retval, deletingNode);
     endModelChange(server);
 }
 
+static void
+Operation_deleteReference(UA_Server *server, const void *context,
+                          const void *request, void *response) {
+    deleteReferenceItem(server, currentSession(server),
+                        (const UA_DeleteReferencesItem*)request, (UA_StatusCode*)response, false);
+}
+
 UA_Boolean
-Service_DeleteReferences(UA_Server *server, UA_Session *session,
+Service_DeleteReferences(UA_Server *server,
                          const void *request_, void *response_) {
     const UA_DeleteReferencesRequest *request = (const UA_DeleteReferencesRequest*)request_;
     UA_DeleteReferencesResponse *response = (UA_DeleteReferencesResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing DeleteReferencesRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     if(server->config.maxNodesPerNodeManagement != 0 &&
        request->referencesToDeleteSize > server->config.maxNodesPerNodeManagement) {
@@ -3001,12 +3240,11 @@ Service_DeleteReferences(UA_Server *server, UA_Session *session,
     }
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_deleteReference,
-                                      NULL, &request->referencesToDeleteSize,
-                                      &UA_TYPES[UA_TYPES_DELETEREFERENCESITEM],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, Operation_deleteReference, NULL,
+                                 &request->referencesToDeleteSize,
+                                 &UA_TYPES[UA_TYPES_DELETEREFERENCESITEM],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
 #ifdef UA_ENABLE_AUDITING
     UA_Boolean done = (response->responseHeader.serviceResult == UA_STATUSCODE_GOOD);
     auditDeleteReferencesEvent(server, session->channel, session, done,
@@ -3027,8 +3265,10 @@ deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
     item.targetNodeId = targetNodeId;
     item.deleteBidirectional = deleteBidirectional;
 
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    Operation_deleteReference(server, &server->adminSession, NULL, &item, &retval);
+    UA_StatusCode retval;
+    UA_Session *session = getServiceSession(server, &retval);
+    if(session)
+        deleteReferenceItem(server, session, &item, &retval, false);
     return retval;
 }
 
@@ -3044,70 +3284,71 @@ UA_Server_deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
     return res;
 }
 
-/*****************************/
-/* Set Internal Value Source */
-/*****************************/
+/****************************/
+/* Node callback management */
+/****************************/
 
-struct SetInternalValueContext {
-    const UA_DataValue *value;
-    const UA_ValueSourceNotifications *notifications;
-};
-
+/* Check and optionally lock the fields in the same edit as the callback
+ * installation. The caller releases the editable node on success. */
 static UA_StatusCode
-setInternalValueSourceCB(UA_Server *server, UA_Session *session,
-                         UA_Node *node, void *context /* SetInternalValueContext */) {
-    const struct SetInternalValueContext *ivc =
-        (const struct SetInternalValueContext*)context;
-    UA_VariableNode *vn = &node->variableNode;
-
-    /* Check the node class */
-    if(node->head.nodeClass != UA_NODECLASS_VARIABLE)
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-
-    /* Make a copy of the supplied value */
-    UA_DataValue val;
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(ivc->value) {
-        res = UA_DataValue_copy(ivc->value, &val);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
+getNodeForCallbackEdit(UA_Server *server, const UA_NodeId *id, UA_UInt32 classes,
+                       UA_NodeLockMask fields, UA_Boolean lock, UA_Node **out) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_UInt32 attrs = UA_NODEATTRIBUTESMASK_NODECLASS;
+    if(classes == UA_NODECLASS_VARIABLE)
+        attrs |= UA_NODEATTRIBUTESMASK_VALUE;
+    UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, id, attrs,
+                                                    UA_REFERENCETYPESET_NONE,
+                                                    UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    UA_StatusCode res;
+    if(lock && node->head.ownerIndex != server->currentOwner)
+        res = UA_STATUSCODE_BADINVALIDSTATE;
+    else if(!(node->head.nodeClass & classes))
+        res = UA_STATUSCODE_BADNODECLASSINVALID;
+    else if(nodeHasAnyLock(&node->head, fields))
+        res = UA_STATUSCODE_BADNOTWRITABLE;
+    else {
+        if(lock)
+            node->head.lockMask |= fields;
+        *out = node;
+        return UA_STATUSCODE_GOOD;
     }
-
-    /* Replace the previous internal value */
-    if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL) {
-        if(ivc->value) {
-            UA_DataValue_clear(&vn->valueSource.internal.value);
-            vn->valueSource.internal.value = val;
-        }
-    } else {
-        if(ivc->value)
-            vn->valueSource.internal.value = val;
-        else
-            UA_DataValue_init(&vn->valueSource.internal.value);
-        vn->valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
-    }
-
-    /* Set the notification callbacks */
-    if(ivc->notifications)
-        vn->valueSource.internal.notifications = *ivc->notifications;
-    else
-        memset(&vn->valueSource.internal.notifications, 0,
-               sizeof(UA_ValueSourceNotifications));
-
-    return UA_STATUSCODE_GOOD;
+    UA_NODESTORE_RELEASE(server, node);
+    return res;
 }
 
 UA_StatusCode
 setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
                                     const UA_DataValue *value,
                                     const UA_ValueSourceNotifications *notifications) {
-    struct SetInternalValueContext ctx;
-    ctx.value = value;
-    ctx.notifications = notifications;
-    return editNode(server, &server->adminSession, &nodeId,
-                    UA_NODEATTRIBUTESMASK_VALUE, UA_REFERENCETYPESET_NONE,
-                    UA_BROWSEDIRECTION_INVALID,
-                    (UA_EditNodeCallback)setInternalValueSourceCB, &ctx);
+    UA_Node *node;
+    UA_StatusCode res = getNodeForCallbackEdit(server, &nodeId, UA_NODECLASS_VARIABLE,
+                                              UA_NODELOCK_CALLBACKS, false, &node);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    /* Keep an existing internal value when only changing notifications. */
+    UA_VariableNode *vn = &node->variableNode;
+    if(value) {
+        UA_DataValue copy;
+        res = UA_DataValue_copy(value, &copy);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_NODESTORE_RELEASE(server, node);
+            return res;
+        }
+        if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL)
+            UA_DataValue_clear(&vn->valueSource.internal.value);
+        vn->valueSource.internal.value = copy;
+    } else if(vn->valueSourceType != UA_VALUESOURCETYPE_INTERNAL) {
+        UA_DataValue_init(&vn->valueSource.internal.value);
+    }
+    vn->valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
+    UA_ValueSourceNotifications empty = {0};
+    vn->valueSource.internal.notifications = notifications ? *notifications : empty;
+    UA_NODESTORE_RELEASE(server, node);
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -3120,42 +3361,6 @@ UA_Server_setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId
     return res;
 }
 
-/*****************************/
-/* Set External Value Source */
-/*****************************/
-
-struct SetExternalValueContext {
-    UA_atomic(UA_DataValue *)* value;
-    const UA_ValueSourceNotifications *notifications;
-};
-
-static UA_StatusCode
-setExternalValueSourceCB(UA_Server *server, UA_Session *session,
-                         UA_Node *node, void *context /* SetExternalValueContext */) {
-    const struct SetExternalValueContext *evc =
-        (const struct SetExternalValueContext*)context;
-    UA_VariableNode *vn = &node->variableNode;
-
-    /* Check the node class */
-    if(node->head.nodeClass != UA_NODECLASS_VARIABLE)
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-
-    /* Clean the previous internal value */
-    if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL && evc->value)
-        UA_DataValue_clear(&vn->valueSource.internal.value);
-
-    /* Set the value */
-    vn->valueSourceType = UA_VALUESOURCETYPE_EXTERNAL;
-    vn->valueSource.external.value = evc->value;
-    if(evc->notifications)
-        vn->valueSource.external.notifications = *evc->notifications;
-    else
-        memset(&vn->valueSource.external.notifications, 0,
-               sizeof(UA_ValueSourceNotifications));
-
-    return UA_STATUSCODE_GOOD;
-}
-
 UA_StatusCode
 UA_Server_setVariableNode_externalValueSource(UA_Server *server, const UA_NodeId nodeId,
                                               UA_DataValue** value,
@@ -3163,51 +3368,44 @@ UA_Server_setVariableNode_externalValueSource(UA_Server *server, const UA_NodeId
     if(!server || !value || !*value)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    struct SetExternalValueContext ctx;
-    /* Cast through uintptr_t to silence a compiler warnings. We do not expose
-     * "value" as atomic in the public API. The fallout is too much atm. */
-    ctx.value = (UA_atomic(UA_DataValue*)*)(uintptr_t)value;
-    ctx.notifications = notifications;
-    UA_StatusCode res = editNode(server, &server->adminSession, &nodeId,
-                                 UA_NODEATTRIBUTESMASK_VALUE, UA_REFERENCETYPESET_NONE,
-                                 UA_BROWSEDIRECTION_INVALID,
-                                 setExternalValueSourceCB, &ctx);
+    UA_Node *node;
+    UA_StatusCode res = getNodeForCallbackEdit(server, &nodeId, UA_NODECLASS_VARIABLE,
+                                              UA_NODELOCK_CALLBACKS, false, &node);
+    if(res == UA_STATUSCODE_GOOD) {
+        UA_VariableNode *vn = &node->variableNode;
+        if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL)
+            UA_DataValue_clear(&vn->valueSource.internal.value);
+        vn->valueSourceType = UA_VALUESOURCETYPE_EXTERNAL;
+        vn->valueSource.external.value = (UA_atomic(UA_DataValue*)*)(uintptr_t)value;
+        UA_ValueSourceNotifications empty = {0};
+        vn->valueSource.external.notifications = notifications ? *notifications : empty;
+        UA_NODESTORE_RELEASE(server, node);
+    }
     unlockServer(server);
     return res;
 }
 
-/*****************************/
-/* Set Callback Value Source */
-/*****************************/
-
-static UA_StatusCode
-setCallbackValueSourceCB(UA_Server *server, UA_Session *session,
-                         UA_Node *node, void *context /* UA_CallbackValueSource */) {
-    const UA_CallbackValueSource *evs = (const UA_CallbackValueSource*)context;
+UA_StatusCode
+setVariableNode_callbackValueSourceEx(UA_Server *server, const UA_NodeId nodeId,
+                                      UA_CallbackValueSource evs, void *nodeContext,
+                                      UA_Boolean lock) {
+    UA_NodeLockMask fields = UA_NODELOCK_CALLBACKS;
+    if(nodeContext)
+        fields |= UA_NODELOCK_CONTEXT;
+    UA_Node *node;
+    UA_StatusCode res = getNodeForCallbackEdit(server, &nodeId, UA_NODECLASS_VARIABLE,
+                                              fields, lock, &node);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     UA_VariableNode *vn = &node->variableNode;
-
-    /* Check the node class */
-    if(node->head.nodeClass != UA_NODECLASS_VARIABLE)
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-
-    /* Clean up the internal value */
     if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL)
         UA_DataValue_clear(&vn->valueSource.internal.value);
-
-    /* Replace the value source */
-    vn->valueSource.callback = *evs;
     vn->valueSourceType = UA_VALUESOURCETYPE_CALLBACK;
-
+    vn->valueSource.callback = evs;
+    if(nodeContext)
+        node->head.context = nodeContext;
+    UA_NODESTORE_RELEASE(server, node);
     return UA_STATUSCODE_GOOD;
-}
-
-UA_StatusCode
-setVariableNode_callbackValueSource(UA_Server *server, const UA_NodeId nodeId,
-                                    const UA_CallbackValueSource evs) {
-    return editNode(server, &server->adminSession, &nodeId, UA_NODEATTRIBUTESMASK_VALUE,
-                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
-                    setCallbackValueSourceCB,
-                    (void*)(uintptr_t)&evs);
 }
 
 UA_StatusCode
@@ -3215,9 +3413,65 @@ UA_Server_setVariableNode_callbackValueSource(UA_Server *server,
                                               const UA_NodeId nodeId,
                                               const UA_CallbackValueSource evs) {
     lockServer(server);
-    UA_StatusCode res = setVariableNode_callbackValueSource(server, nodeId, evs);
+    UA_StatusCode res = setVariableNode_callbackValueSourceEx(server, nodeId, evs, NULL, false);
     unlockServer(server);
     return res;
+}
+
+UA_StatusCode
+addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
+                                   UA_NodeId requestedNewNodeId, UA_NodeId parentNodeId,
+                                   UA_NodeId referenceTypeId, UA_QualifiedName browseName,
+                                   UA_NodeId typeDefinition, const UA_VariableAttributes *attr,
+                                   UA_CallbackValueSource evs, void *nodeContext,
+                                   UA_NodeId *outNewNodeId) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_AddNodesItem item;
+    UA_AddNodesItem_init(&item);
+    item.nodeClass = UA_NODECLASS_VARIABLE;
+    item.requestedNewNodeId.nodeId = requestedNewNodeId;
+    item.browseName = browseName;
+    item.parentNodeId.nodeId = parentNodeId;
+    item.referenceTypeId = referenceTypeId;
+    item.typeDefinition.nodeId = typeDefinition;
+    UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)attr,
+                                        &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES]);
+    UA_NodeId newNodeId;
+    if(!outNewNodeId) {
+        newNodeId = UA_NODEID_NULL;
+        outNewNodeId = &newNodeId;
+    }
+
+    beginModelChange(server);
+
+    /* Create the node and add it to the nodestore */
+    UA_StatusCode retval;
+    if(!getServiceSession(server, &retval))
+        goto cleanup;
+    retval = addNode_raw(server, nodeContext, &item, outNewNodeId);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    retval = setVariableNode_callbackValueSourceEx(server, *outNewNodeId, evs, nodeContext, lock);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addNode_addRefs(server, outNewNodeId, &parentNodeId,
+                                 &referenceTypeId, &typeDefinition);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = callEarlyConstructors(server, outNewNodeId);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addNode_finish(server, outNewNodeId);
+    if(retval == UA_STATUSCODE_GOOD)
+        recordModelChangeEvent(server, outNewNodeId,
+                               UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
+    else
+        deleteNodeInternal(server, *outNewNodeId, true, DELETE_ROLLBACK);
+
+ cleanup:
+    endModelChange(server);
+    if(outNewNodeId == &newNodeId)
+        UA_NodeId_clear(&newNodeId);
+
+    return retval;
 }
 
 UA_StatusCode
@@ -3230,62 +3484,13 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
                                              const UA_VariableAttributes attr,
                                              const UA_CallbackValueSource evs,
                                              void *nodeContext, UA_NodeId *outNewNodeId) {
-    UA_AddNodesItem item;
-    UA_AddNodesItem_init(&item);
-    item.nodeClass = UA_NODECLASS_VARIABLE;
-    item.requestedNewNodeId.nodeId = requestedNewNodeId;
-    item.browseName = browseName;
-    UA_ExpandedNodeId typeDefinitionId;
-    UA_ExpandedNodeId_init(&typeDefinitionId);
-    typeDefinitionId.nodeId = typeDefinition;
-    item.typeDefinition = typeDefinitionId;
-    UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)&attr,
-                                        &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES]);
-    UA_NodeId newNodeId;
-    if(!outNewNodeId) {
-        newNodeId = UA_NODEID_NULL;
-        outNewNodeId = &newNodeId;
-    }
-
     lockServer(server);
-    beginModelChange(server);
-
-    /* Create the node and add it to the nodestore */
-    UA_StatusCode retval = addNode_raw(server, &server->adminSession, nodeContext,
-                                       &item, outNewNodeId);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    /* Set the value source */
-    retval = setVariableNode_callbackValueSource(server, *outNewNodeId, evs);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    /* Typecheck and add references to parent and type definition */
-    retval = addNode_addRefs(server, &server->adminSession, outNewNodeId, &parentNodeId,
-                             &referenceTypeId, &typeDefinition);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    retval = callEarlyConstructors(server, &server->adminSession, outNewNodeId);
-    if(retval != UA_STATUSCODE_GOOD) {
-        deleteNode(server, *outNewNodeId, true);
-        goto cleanup;
-    }
-
-    /* Call the constructors */
-    retval = addNode_finish(server, &server->adminSession, outNewNodeId);
-    if(retval == UA_STATUSCODE_GOOD)
-        recordModelChangeEvent(server, outNewNodeId,
-                               UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
-
- cleanup:
-    endModelChange(server);
+    UA_StatusCode res =
+        addCallbackValueSourceVariableNode(server, false, requestedNewNodeId, parentNodeId,
+                                           referenceTypeId, browseName, typeDefinition,
+                                           &attr, evs, nodeContext, outNewNodeId);
     unlockServer(server);
-    if(outNewNodeId == &newNodeId)
-        UA_NodeId_clear(&newNodeId);
-
-    return retval;
+    return res;
 }
 
 /************************************/
@@ -3297,16 +3502,41 @@ static const UA_NodeId hasproperty = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASPRO
 static const UA_NodeId propertytype = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_PROPERTYTYPE}};
 
 static UA_StatusCode
-UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
-                                 UA_MethodCallback method,
-                                 const size_t inputArgumentsSize,
-                                 const UA_Argument *inputArguments,
-                                 const UA_NodeId inputArgumentsRequestedNewNodeId,
-                                 UA_NodeId *inputArgumentsOutNewNodeId,
-                                 const size_t outputArgumentsSize,
-                                 const UA_Argument *outputArguments,
-                                 const UA_NodeId outputArgumentsRequestedNewNodeId,
-                                 UA_NodeId *outputArgumentsOutNewNodeId) {
+addArgumentProperty(UA_Server *server, UA_NodeId methodId, const char *name,
+                    size_t size, const UA_Argument *arguments,
+                    UA_NodeId requestedId, UA_NodeId *outId) {
+    UA_Byte index;
+    UA_StatusCode res = getNodeOwnerIndex(server, &methodId, &index);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)name);
+    attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
+    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    UA_UInt32 dimension = (UA_UInt32)size;
+    attr.arrayDimensions = &dimension;
+    attr.arrayDimensionsSize = 1;
+    UA_Variant_setArray(&attr.value, (void*)(uintptr_t)arguments,
+                        size, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    UA_WITH_NODEOWNER(server, index,
+        res = addNode(server, UA_NODECLASS_VARIABLE, requestedId, methodId,
+                      hasproperty, UA_QUALIFIEDNAME(0, (char*)(uintptr_t)name),
+                      propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
+                      NULL, outId));
+    return res;
+}
+
+static UA_StatusCode
+addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId, UA_Boolean lock,
+                       UA_MethodCallback method,
+                       const size_t inputArgumentsSize,
+                       const UA_Argument *inputArguments,
+                       const UA_NodeId inputArgumentsRequestedNewNodeId,
+                       UA_NodeId *inputArgumentsOutNewNodeId,
+                       const size_t outputArgumentsSize,
+                       const UA_Argument *outputArguments,
+                       const UA_NodeId outputArgumentsRequestedNewNodeId,
+                       UA_NodeId *outputArgumentsOutNewNodeId) {
     /* Browse to see which argument nodes exist */
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
@@ -3317,94 +3547,73 @@ UA_Server_addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId,
     bd.nodeClassMask = UA_NODECLASS_VARIABLE;
     bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
 
-    UA_BrowseResult br = browseAll(server, &server->adminSession, &bd);
+    UA_StatusCode retval;
+    if(!getServiceSession(server, &retval))
+        return retval;
+    UA_BrowseResult br = browseAll(server, &bd);
 
-    UA_StatusCode retval = br.statusCode;
+    retval = br.statusCode;
     if(retval != UA_STATUSCODE_GOOD) {
-        deleteNode(server, nodeId, true);
         UA_BrowseResult_clear(&br);
         return retval;
     }
 
     /* Filter out the argument nodes */
-    UA_NodeId inputArgsId = UA_NODEID_NULL;
-    UA_NodeId outputArgsId = UA_NODEID_NULL;
+    UA_NodeId newInputId = UA_NODEID_NULL, newOutputId = UA_NODEID_NULL;
+    const UA_NodeId *inputArgsId = &newInputId, *outputArgsId = &newOutputId;
     const UA_QualifiedName inputArgsName = UA_QUALIFIEDNAME(0, "InputArguments");
     const UA_QualifiedName outputArgsName = UA_QUALIFIEDNAME(0, "OutputArguments");
     for(size_t i = 0; i < br.referencesSize; i++) {
         UA_ReferenceDescription *rd = &br.references[i];
         if(rd->browseName.namespaceIndex == 0 &&
            UA_String_equal(&rd->browseName.name, &inputArgsName.name))
-            inputArgsId = rd->nodeId.nodeId;
+            inputArgsId = &rd->nodeId.nodeId;
         else if(rd->browseName.namespaceIndex == 0 &&
                 UA_String_equal(&rd->browseName.name, &outputArgsName.name))
-            outputArgsId = rd->nodeId.nodeId;
+            outputArgsId = &rd->nodeId.nodeId;
     }
 
-    /* Add the Input Arguments VariableNode */
-    if(inputArgumentsSize > 0 && UA_NodeId_isNull(&inputArgsId)) {
-        UA_VariableAttributes attr = UA_VariableAttributes_default;
-        char *name = "InputArguments";
-        attr.displayName = UA_LOCALIZEDTEXT("", name);
-        attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
-        attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
-        UA_UInt32 inputArgsSize32 = (UA_UInt32)inputArgumentsSize;
-        attr.arrayDimensions = &inputArgsSize32;
-        attr.arrayDimensionsSize = 1;
-        UA_Variant_setArray(&attr.value, (void *)(uintptr_t)inputArguments,
-                            inputArgumentsSize, &UA_TYPES[UA_TYPES_ARGUMENT]);
-        retval = addNode(server, UA_NODECLASS_VARIABLE, inputArgumentsRequestedNewNodeId,
-                         nodeId, hasproperty, UA_QUALIFIEDNAME(0, name),
-                         propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                         NULL, &inputArgsId);
+    if(inputArgumentsSize > 0 && UA_NodeId_isNull(inputArgsId)) {
+        retval = addArgumentProperty(server, nodeId, "InputArguments",
+                                     inputArgumentsSize, inputArguments,
+                                     inputArgumentsRequestedNewNodeId, &newInputId);
         if(retval != UA_STATUSCODE_GOOD)
-            goto error;
+            goto cleanup;
     }
-
-    /* Add the Output Arguments VariableNode */
-    if(outputArgumentsSize > 0 && UA_NodeId_isNull(&outputArgsId)) {
-        UA_VariableAttributes attr = UA_VariableAttributes_default;
-        char *name = "OutputArguments";
-        attr.displayName = UA_LOCALIZEDTEXT("", name);
-        attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
-        attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
-        UA_UInt32 outputArgsSize32 = (UA_UInt32)outputArgumentsSize;
-        attr.arrayDimensions = &outputArgsSize32;
-        attr.arrayDimensionsSize = 1;
-        UA_Variant_setArray(&attr.value, (void *)(uintptr_t)outputArguments,
-                            outputArgumentsSize, &UA_TYPES[UA_TYPES_ARGUMENT]);
-        retval = addNode(server, UA_NODECLASS_VARIABLE, outputArgumentsRequestedNewNodeId,
-                         nodeId, hasproperty, UA_QUALIFIEDNAME(0, name),
-                         propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                         NULL, &outputArgsId);
+    if(outputArgumentsSize > 0 && UA_NodeId_isNull(outputArgsId)) {
+        retval = addArgumentProperty(server, nodeId, "OutputArguments",
+                                     outputArgumentsSize, outputArguments,
+                                     outputArgumentsRequestedNewNodeId, &newOutputId);
         if(retval != UA_STATUSCODE_GOOD)
-            goto error;
+            goto cleanup;
     }
 
-    retval = setMethodNode_callback(server, nodeId, method);
+    retval = setMethodNode_callbackEx(server, nodeId, method, lock);
     if(retval != UA_STATUSCODE_GOOD)
-        goto error;
+        goto cleanup;
 
     /* Call finish to add the parent reference */
-    retval = addNode_finish(server, &server->adminSession, &nodeId);
+    retval = addNode_finish(server, &nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        goto error;
+        goto cleanup;
     recordModelChangeEvent(server, &nodeId,
                            UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
 
     if(inputArgumentsOutNewNodeId != NULL) {
-        UA_NodeId_copy(&inputArgsId, inputArgumentsOutNewNodeId);
+        UA_NodeId_copy(inputArgsId, inputArgumentsOutNewNodeId);
     }
     if(outputArgumentsOutNewNodeId != NULL) {
-        UA_NodeId_copy(&outputArgsId, outputArgumentsOutNewNodeId);
+        UA_NodeId_copy(outputArgsId, outputArgumentsOutNewNodeId);
     }
-    UA_BrowseResult_clear(&br);
-    return retval;
-
-error:
-    deleteNode(server, nodeId, true);
-    deleteNode(server, inputArgsId, true);
-    deleteNode(server, outputArgsId, true);
+ cleanup:
+    if(retval != UA_STATUSCODE_GOOD) {
+        if(!UA_NodeId_isNull(&newInputId))
+            deleteNodeInternal(server, newInputId, true, DELETE_ROLLBACK);
+        if(!UA_NodeId_isNull(&newOutputId))
+            deleteNodeInternal(server, newOutputId, true, DELETE_ROLLBACK);
+    }
+    UA_NodeId_clear(&newInputId);
+    UA_NodeId_clear(&newOutputId);
     UA_BrowseResult_clear(&br);
     return retval;
 }
@@ -3417,20 +3626,25 @@ UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,
                                size_t outputArgumentsSize,
                                const UA_Argument* outputArguments) {
     lockServer(server);
-    beginModelChange(server);
-    UA_StatusCode retval =
-        UA_Server_addMethodNodeEx_finish(server, nodeId, method,
-                                         inputArgumentsSize, inputArguments,
-                                         UA_NODEID_NULL, NULL,
-                                         outputArgumentsSize, outputArguments,
-                                         UA_NODEID_NULL, NULL);
-    endModelChange(server);
+    /* Fail before creating any argument nodes. */
+    UA_NodeLockMask locks;
+    UA_StatusCode res = getNodeLocks(server, &nodeId, &locks);
+    if(res == UA_STATUSCODE_GOOD && (locks & UA_NODELOCK_CALLBACKS))
+        res = UA_STATUSCODE_BADNOTWRITABLE;
+    if(res == UA_STATUSCODE_GOOD) {
+        beginModelChange(server);
+        res = addMethodNodeEx_finish(server, nodeId, false, method,
+                                     inputArgumentsSize, inputArguments, UA_NODEID_NULL, NULL,
+                                     outputArgumentsSize, outputArguments, UA_NODEID_NULL, NULL);
+        endModelChange(server);
+    }
     unlockServer(server);
-    return retval;
+    return res;
 }
 
 UA_StatusCode
-addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
+addMethodNode(UA_Server *server, UA_Boolean lock,
+              const UA_NodeId requestedNewNodeId,
               const UA_NodeId parentNodeId, const UA_NodeId referenceTypeId,
               const UA_QualifiedName browseName,
               const UA_MethodAttributes *attr, UA_MethodCallback method,
@@ -3441,33 +3655,26 @@ addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
               const UA_NodeId outputArgumentsRequestedNewNodeId,
               UA_NodeId *outputArgumentsOutNewNodeId,
               void *nodeContext, UA_NodeId *outNewNodeId) {
-    UA_AddNodesItem item;
-    UA_AddNodesItem_init(&item);
-    item.nodeClass = UA_NODECLASS_METHOD;
-    item.requestedNewNodeId.nodeId = requestedNewNodeId;
-    item.browseName = browseName;
-    UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)attr,
-                                        &UA_TYPES[UA_TYPES_METHODATTRIBUTES]);
-    UA_NodeId newId;
-    if(!outNewNodeId) {
-        UA_NodeId_init(&newId);
-        outNewNodeId = &newId;
+    UA_NodeId newId = UA_NODEID_NULL;
+    beginModelChange(server);
+    UA_StatusCode retval = addNode_begin(server, UA_NODECLASS_METHOD, requestedNewNodeId,
+                                         parentNodeId, referenceTypeId, browseName,
+                                         UA_NODEID_NULL, attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES],
+                                         nodeContext, &newId);
+    if(retval == UA_STATUSCODE_GOOD) {
+        retval = addMethodNodeEx_finish(server, newId, lock,
+                                        method, inputArgumentsSize, inputArguments,
+                                        inputArgumentsRequestedNewNodeId, inputArgumentsOutNewNodeId,
+                                        outputArgumentsSize, outputArguments,
+                                        outputArgumentsRequestedNewNodeId, outputArgumentsOutNewNodeId);
+        if(retval != UA_STATUSCODE_GOOD)
+            deleteNodeInternal(server, newId, true, DELETE_ROLLBACK);
     }
-    UA_StatusCode retval = Operation_addNode_begin(server, &server->adminSession,
-                                                   nodeContext, &item, &parentNodeId,
-                                                   &referenceTypeId, outNewNodeId);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
-    retval = UA_Server_addMethodNodeEx_finish(server, *outNewNodeId, method,
-                                              inputArgumentsSize, inputArguments,
-                                              inputArgumentsRequestedNewNodeId,
-                                              inputArgumentsOutNewNodeId,
-                                              outputArgumentsSize, outputArguments,
-                                              outputArgumentsRequestedNewNodeId,
-                                              outputArgumentsOutNewNodeId);
-    if(retval != UA_STATUSCODE_GOOD || outNewNodeId == &newId)
-        UA_NodeId_clear(outNewNodeId);
+    if(retval == UA_STATUSCODE_GOOD && outNewNodeId)
+        *outNewNodeId = newId;
+    else
+        UA_NodeId_clear(&newId);
+    endModelChange(server);
     return retval;
 }
 
@@ -3485,8 +3692,7 @@ UA_Server_addMethodNodeEx(UA_Server *server, const UA_NodeId requestedNewNodeId,
                           UA_NodeId *outputArgumentsOutNewNodeId,
                           void *nodeContext, UA_NodeId *outNewNodeId) {
     lockServer(server);
-    beginModelChange(server);
-    UA_StatusCode res = addMethodNode(server, requestedNewNodeId,
+    UA_StatusCode res = addMethodNode(server, false, requestedNewNodeId,
                                       parentNodeId, referenceTypeId,
                                       browseName, &attr, method,
                                       inputArgumentsSize, inputArguments,
@@ -3497,7 +3703,6 @@ UA_Server_addMethodNodeEx(UA_Server *server, const UA_NodeId requestedNewNodeId,
                                       outputArgumentsRequestedNewNodeId,
                                       outputArgumentsOutNewNodeId,
                                       nodeContext, outNewNodeId);
-    endModelChange(server);
     unlockServer(server);
     return res;
 }
@@ -3519,24 +3724,17 @@ UA_Server_addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
                                      nodeContext, outNewNodeId);
 }
 
-static UA_StatusCode
-editMethodCallback(UA_Server *server, UA_Session* session,
-                   UA_Node *node, void *context /* UA_MethodCallback */) {
-    UA_MethodCallback methodCallback = *(UA_MethodCallback*)context;
-    if(node->head.nodeClass != UA_NODECLASS_METHOD)
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-    node->methodNode.method = methodCallback;
-    return UA_STATUSCODE_GOOD;
-}
-
 UA_StatusCode
-setMethodNode_callback(UA_Server *server,
-                       const UA_NodeId methodNodeId,
-                       UA_MethodCallback methodCallback) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    return editNode(server, &server->adminSession, &methodNodeId,
-                    0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
-                    editMethodCallback, &methodCallback);
+setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
+                         UA_MethodCallback methodCallback, UA_Boolean lock) {
+    UA_Node *node;
+    UA_StatusCode res = getNodeForCallbackEdit(server, &methodNodeId, UA_NODECLASS_METHOD,
+                                              UA_NODELOCK_CALLBACKS, lock, &node);
+    if(res == UA_STATUSCODE_GOOD) {
+        node->methodNode.method = methodCallback;
+        UA_NODESTORE_RELEASE(server, node);
+    }
+    return res;
 }
 
 UA_StatusCode
@@ -3544,7 +3742,7 @@ UA_Server_setMethodNodeCallback(UA_Server *server,
                                 const UA_NodeId methodNodeId,
                                 UA_MethodCallback methodCallback) {
     lockServer(server);
-    UA_StatusCode retVal = setMethodNode_callback(server, methodNodeId, methodCallback);
+    UA_StatusCode retVal = setMethodNode_callbackEx(server, methodNodeId, methodCallback, false);
     unlockServer(server);
     return retVal;
 }
@@ -3579,33 +3777,21 @@ UA_Server_getMethodNodeCallback(UA_Server *server,
 /* Lifecycle Management */
 /************************/
 
-void UA_EXPORT
-UA_Server_setAdminSessionContext(UA_Server *server,
-                                 void *context) {
-    server->adminSession.context = context;
-}
-
-static UA_StatusCode
-setNodeTypeLifecycleCallback(UA_Server *server, UA_Session *session,
-                             UA_Node *node, void *context /* UA_NodeTypeLifecycle */) {
-    UA_NodeTypeLifecycle *lifecycle = (UA_NodeTypeLifecycle*)context;
-    if(node->head.nodeClass == UA_NODECLASS_OBJECTTYPE) {
-        node->objectTypeNode.lifecycle = *lifecycle;
-    } else if(node->head.nodeClass == UA_NODECLASS_VARIABLETYPE) {
-        node->variableTypeNode.lifecycle = *lifecycle;
-    } else {
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-    }
-    return UA_STATUSCODE_GOOD;
-}
-
 UA_StatusCode
 setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
                      UA_NodeTypeLifecycle lifecycle) {
-    return editNode(server, &server->adminSession, &nodeId, 0,
-                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
-                    setNodeTypeLifecycleCallback,
-                    &lifecycle);
+    UA_Node *node;
+    UA_StatusCode res = getNodeForCallbackEdit(server, &nodeId,
+                                              UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE,
+                                              UA_NODELOCK_CALLBACKS, false, &node);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(node->head.nodeClass == UA_NODECLASS_OBJECTTYPE)
+        node->objectTypeNode.lifecycle = lifecycle;
+    else
+        node->variableTypeNode.lifecycle = lifecycle;
+    UA_NODESTORE_RELEASE(server, node);
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode

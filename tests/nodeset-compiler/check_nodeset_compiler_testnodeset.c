@@ -32,10 +32,10 @@ static void teardown(void) {
 START_TEST(Server_addTestNodeset) {
     UA_StatusCode retval = namespace_tests_testnodeset_generated(server, true);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    size_t nsIndex = LONG_MAX;
+    UA_UInt16 nsIndex = UA_UINT16_MAX;
     retval = UA_Server_getNamespaceByName(server, UA_STRING("http://yourorganisation.org/test/"), &nsIndex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    testNamespaceIndex = (UA_UInt16) nsIndex;
+    testNamespaceIndex = nsIndex;
 }
 END_TEST
 
@@ -43,8 +43,12 @@ START_TEST(checkScalarValues) {
     UA_Variant out;
     UA_Variant_init(&out);
     // Point_scalar_Init
-    UA_Server_readValue(server, UA_NODEID_NUMERIC(testNamespaceIndex, 10002), &out);
-    ck_assert(UA_Variant_isScalar(&out));
+    UA_NodeId pointId = UA_NODEID_NUMERIC(testNamespaceIndex, 10001);
+    const UA_DataType *pointType = UA_Server_findDataType(server, &pointId);
+    ck_assert_ptr_ne(pointType, NULL);
+    ck_assert_uint_eq(UA_Server_readValue(server, UA_NODEID_NUMERIC(testNamespaceIndex, 10002),
+                                          &out), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&out, pointType));
     UA_Point *p = (UA_Point *)out.data;
     ck_assert(p->x == (UA_Double)1.0);
     ck_assert(p->y == (UA_Double)2.0);

@@ -1786,22 +1786,23 @@ START_TEST(recursivePermissions_onBuildInfo) {
                        buildInfoChildren[i]);
     }
 
-    /* Read RolePermissions attribute via read service */
-    UA_NodeId adminSessionId = UA_NODEID_GUID(0, (UA_Guid){1, 0, 0, {0,0,0,0,0,0,0,0}});
-    {
-        UA_Variant rv;
-        UA_Variant_setArray(&rv, &operatorRole, 1, &UA_TYPES[UA_TYPES_NODEID]);
-        res = UA_Server_setSessionAttribute(server, &adminSessionId,
-                                            UA_QUALIFIEDNAME(0, "roles"), &rv);
-        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    }
-
     UA_NodeId productUriId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_BUILDINFO_PRODUCTURI);
     UA_ReadValueId rvid;
     UA_ReadValueId_init(&rvid);
     rvid.nodeId = productUriId;
     rvid.attributeId = UA_ATTRIBUTEID_ROLEPERMISSIONS;
 
+    UA_NodeId sessionId;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &sessionId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &sessionId), UA_STATUSCODE_GOOD);
+    UA_DataValue denied = UA_Server_read(server, &rvid, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(denied.hasStatus);
+    ck_assert_uint_eq(denied.status, UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_DataValue_clear(&denied);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &sessionId), UA_STATUSCODE_GOOD);
+
+    /* Admin can inspect the permissions without assigning itself a role. */
     UA_DataValue dv = UA_Server_read(server, &rvid, UA_TIMESTAMPSTORETURN_NEITHER);
     ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
     ck_assert(dv.hasValue);

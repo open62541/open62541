@@ -3,6 +3,40 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Extended access flags in the nodestore
+
+`UA_VariableNode` now stores bits 8 through 31 of `AccessLevelEx` in
+`accessLevelExFlags`. The low byte remains in `accessLevel`. Rebuild custom
+nodestores with the updated header, initialize the new field to zero and
+preserve it when copying nodes.
+
+### Node ownership and locking
+
+Node constructors use the current owner, which defaults to the application
+(`NULL`). Use `UA_Server_pushNodeOwner` and `UA_Server_popNodeOwner` to create
+nodes for a registered driver or the server. `UA_Server_getCurrentNodeOwner`
+returns the active owner. The current session still determines access rights.
+
+`UA_Server_getNodeOwner` returns a node's owner. `UA_Server_transferNodeOwnership`
+checks the expected previous owner and transfers one node to the current
+owner, preserving its locks. Only the current owner can use
+`UA_Server_setNodeLocks` to replace the mask read by `UA_Server_getNodeLocks`.
+Locks protect the context, callbacks and deletion, including through the C API.
+Custom nodestores must preserve `UA_NodeHead.ownerIndex` and
+`UA_NodeHead.lockMask` when copying nodes.
+
+Recursive deletion stops at ownership boundaries and preserves children
+with another surviving parent of the same owner. The server checks delete
+access and locks for every node selected for removal before running any
+destructors. Access control plugins can now receive `allowDeleteNode` for
+descendants and during `UA_Server_checkDeleteNode`.
+
+Register drivers before they create or capture nodes. A driver must delete
+or transfer its nodes before being freed. In particular, FileTransfer can
+take ownership of existing application nodes at first start and delete them
+when the driver is freed. Use `UA_Server_getNodeOwner` to identify the driver
+of a captured Object. Its context remains available to the application.
+
 ### Optional Nodestore callbacks for editing and browsing references
 
 `UA_Nodestore` has a new optional callback. `editReference` adds or removes
@@ -12,11 +46,13 @@ server uses `getEditNode` as before. Custom nodestores can omit the callback
 from a designated initializer or leave it unset after zero-initialization.
 When filling uninitialized storage field by field, set it to `NULL` if unused.
 
-The optional `browseReferences` callback adds references to Browse and
-BrowseNext results after the references stored on the node. A nodestore can
-use it to expose references maintained separately by `editReference`. The
-server keeps the callback's opaque token in the session's continuation point.
-Leave `browseReferences` set to `NULL` to browse only the node's references.
+The optional `getAdditionalReferences` callback replaces `browseReferences`.
+Browse and BrowseNext call it after processing the references stored on the
+node. Custom nodestores return one array-backed `UA_NodeReferenceKind` per
+call and use a `UA_Guid` to resume within or between kinds. The server
+resolves local targets, filters by node class and builds the requested
+reference descriptions. For remote targets it can return the ExpandedNodeId,
+reference type and direction.
 
 ### Policy-provided certificate hash for session signatures
 
@@ -119,6 +155,16 @@ public key still matched the certificate.
 The new `UA_CertificateUtils_checkPrivateKey` in
 `open62541/plugin/certificategroup.h` performs this check.
 `UA_CertificateUtils_checkKeyPair` still compares only the public keys.
+
+### UpdateCertificate checks the encoding of the PrivateKey
+
+The UpdateCertificate Method returns `BadNotSupported` if the PrivateKey is not
+encoded in the PrivateKeyFormat of the call. `PEM` is a PKCS #8 key that begins
+with `-----BEGIN PRIVATE KEY-----` and `PKCS8` is a DER-encoded PKCS #8 key.
+Before, every encoding that the crypto library detects was accepted with either
+format, also PKCS #1 (`BEGIN RSA PRIVATE KEY`) and SEC 1 (`BEGIN EC PRIVATE KEY`)
+keys. `openssl pkcs8 -topk8 -nocrypt` converts them.
+`UA_GDSReceiver_updateCertificate` still accepts all encodings.
 
 ### A CertificateGroup without verifyCertificate accepts all certificates
 
@@ -370,6 +416,36 @@ it returns `Bad_ConfigurationError`. Otherwise, while the WriterGroup of a
 connected writer is enabled, it returns `Bad_InvalidState` and changes nothing.
 Before, the PublishedDataSet was freed even when removing a connected writer failed.
 
+### AccessControl: more Nodes are checked
+
+These changes apply to every AccessControl plugin, also without RBAC:
+
+- Before creating a Node, AddNodes calls `allowAddReference` with the parent
+  as source and the requested NodeId as target. The server no longer calls
+  this hook for the inverse parent reference, HasTypeDefinition or references
+  created while instantiating children.
+- DeleteNodes removes the references to the deleted Nodes without calling
+  `allowDeleteReference` for the referencing Nodes. Before, a refusal left
+  references to Nodes that no longer exist.
+- Browse omits the references whose target `allowBrowseNode` refuses, as
+  TranslateBrowsePathsToNodeIds already did.
+- CreateMonitoredItems for the EventNotifier returns the read error (e.g.
+  `Bad_UserAccessDenied`) instead of `Bad_InternalError`.
+
+### RBAC: AddNode is a namespace permission
+
+The default AccessControl plugin checks `UA_PERMISSIONTYPE_ADDNODE` in the
+DefaultRolePermissions of the new Node's namespace (Part 3, 8.55), no longer
+on the parent Node. The parent needs `UA_PERMISSIONTYPE_ADDREFERENCE`.
+
+### Method audit events hide argument values by default
+
+AuditUpdateMethodEvents and audit notifications now use empty Variants for
+input and output values, preserving their positions. Only explicitly allowed
+arguments of standard Namespace Zero Methods are visible. Application Methods,
+copies made with `copyMethodsOnInstances` and calls with unexpected argument
+counts have all values hidden.
+
 ### PubSub message security with OpenSSL and LibreSSL
 
 The PubSub SecurityPolicies `PubSub-Aes128-CTR` and `PubSub-Aes256-CTR`
@@ -377,6 +453,19 @@ The PubSub SecurityPolicies `PubSub-Aes128-CTR` and `PubSub-Aes256-CTR`
 now available with every `UA_ENABLE_ENCRYPTION` backend. They were limited to
 mbedTLS before. The PubSub security tests and the encrypted PubSub examples
 build with OpenSSL and LibreSSL as well.
+
+### Certificate identity helpers
+
+New `UA_CertificateUtils_getApplicationUri` (the only URI in the
+subjectAltName) and `UA_CertificateUtils_getNameAttributes` (the attributes of
+the subject or the issuer of a Certificate, as OID and UTF-8 value). Without
+encryption support, both return `Bad_NotSupported`.
+
+### UA_CreateCertificate takes the subject as UTF-8
+
+With OpenSSL, `UA_CreateCertificate` took the subject as Latin-1 and encoded
+non-ASCII characters twice. It now takes UTF-8, like the mbedTLS plugin and the
+OpenSSL CSR code, and fails for a subject that is not valid UTF-8.
 
 ### Async cancellation still requires completion
 

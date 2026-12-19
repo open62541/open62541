@@ -156,7 +156,7 @@ requestHistory(UA_DateTime start,
     request.nodesToRead = valueId;
 
     lockServer(server);
-    Service_HistoryRead(server, &server->adminSession, &request, response);
+    Service_HistoryRead(server, &request, response);
     unlockServer(server);
     UA_HistoryReadRequest_clear(&request);
 }
@@ -275,7 +275,7 @@ updateHistory(void *details, const UA_DataType *detailsType,
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.resultsSize, 1);

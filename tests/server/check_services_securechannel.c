@@ -97,11 +97,13 @@ setup(void) {
     testCM = TestConnectionManager_new("tcp", NULL);
     ck_assert_ptr_nonnull(testCM);
     ch.connectionManager = testCM;
-    /* state is intentionally set per-test */
+    /* Direct service and notification calls require the server lock. */
+    lockServer(server);
 }
 
 static void
 teardown(void) {
+    unlockServer(server);
     UA_SecureChannel_clear(&ch);
     UA_ConnectionManager *cm = testCM;
     testCM = NULL;

@@ -841,7 +841,8 @@ cleanup:
 
     /* Call user callback to notify about the status */
     if(ks->sksConfig.userNotifyCallback)
-        ks->sksConfig.userNotifyCallback(psm->drv.server, retval, ks->sksConfig.context);
+        UA_SESSION_CALLBACK(psm->drv.server,
+            ks->sksConfig.userNotifyCallback(psm->drv.server, retval, ks->sksConfig.context));
     ks->sksConfig.reqId = 0;
     UA_Client_disconnectAsync(client);
     addDelayedSksClientCleanupCb(client, ctx);
@@ -908,9 +909,13 @@ onConnect(UA_Client *client, UA_SecureChannelState channelState,
     }
     if(triggerSKSCleanup) {
         /* call user callback to notify about the status */
-        if(ks->sksConfig.userNotifyCallback)
-            ks->sksConfig.userNotifyCallback(ctx->psm->drv.server, connectStatus,
-                                             ks->sksConfig.context);
+        if(ks->sksConfig.userNotifyCallback) {
+            UA_Server *server = ctx->psm->drv.server;
+            lockServer(server);
+            UA_SESSION_CALLBACK(server,
+                ks->sksConfig.userNotifyCallback(server, connectStatus, ks->sksConfig.context));
+            unlockServer(server);
+        }
         UA_Client_disconnectAsync(client);
         addDelayedSksClientCleanupCb(client, ctx);
     }

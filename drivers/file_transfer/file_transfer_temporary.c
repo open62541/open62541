@@ -128,7 +128,10 @@ createTransferFile(UA_Server *server, FTEntry *root, const UA_NodeId *sessionId,
         res = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
 
     UA_NodeId nodeId = UA_NODEID_NULL;
-    if(res == UA_STATUSCODE_GOOD) {
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_pushNodeOwner(server, &ftd->driver);
+    UA_Boolean pushed = (res == UA_STATUSCODE_GOOD);
+    if(pushed) {
         UA_UInt16 nsIndex = ftd->config.namespaceIndex;
         UA_ObjectAttributes attr = UA_ObjectAttributes_default;
         attr.displayName.text = path;
@@ -145,7 +148,7 @@ createTransferFile(UA_Server *server, FTEntry *root, const UA_NodeId *sessionId,
     }
     if(file) {
         file->kind = FT_ENTRY_TRANSFERFILE;
-        file->created = true;
+
         file->transfer = (FTTransfer*)UA_calloc(1, sizeof(FTTransfer));
         if(!file->transfer)
             res = UA_STATUSCODE_BADOUTOFMEMORY;
@@ -160,13 +163,13 @@ createTransferFile(UA_Server *server, FTEntry *root, const UA_NodeId *sessionId,
             res = UA_Variant_copy(generateOptions, &file->transfer->generateOptions);
     }
     if(res == UA_STATUSCODE_GOOD)
-        res = bindObjectContext(server, file);
-    if(res == UA_STATUSCODE_GOOD)
         res = setupFileNode(server, file, &info);
     if(res == UA_STATUSCODE_GOOD)
         res = bindObjectMethods(server, file);
     if(res == UA_STATUSCODE_GOOD)
         res = hideTransferNode(server, nodeId, 0);
+    if(pushed)
+        UA_Server_popNodeOwner(server);
 
     if(res != UA_STATUSCODE_GOOD) {
         if(generated && ftd->temporary.endTransfer) {
@@ -176,7 +179,7 @@ createTransferFile(UA_Server *server, FTEntry *root, const UA_NodeId *sessionId,
         if(file)
             removeSubtree(server, file);
         else if(!UA_NodeId_isNull(&nodeId))
-            UA_Server_deleteNode(server, nodeId, true);
+            driverDeleteNode(&ftd->driver, nodeId);
         ftd->backend.remove(&ftd->backend, path);
         UA_NodeId_clear(&nodeId);
         return res;
@@ -305,9 +308,8 @@ transferLimitReached(FileTransferDriver *ftd, const UA_NodeId *sessionId) {
 }
 
 static FTEntry *
-resolveTemporaryRoot(UA_Server *server, const UA_NodeId *objectId,
-                     void *objectContext) {
-    FTEntry *root = resolveFTEntry(server, objectId, objectContext);
+resolveTemporaryRoot(UA_Server *server, const UA_NodeId *objectId) {
+    FTEntry *root = resolveFTEntry(server, objectId);
     return (root && root->kind == FT_ENTRY_TEMPORARY) ? root : NULL;
 }
 
@@ -345,10 +347,10 @@ generateTransfer(UA_Server *server, FTEntry *root, const UA_NodeId *sessionId,
  * fileHandle, GenerateFileForRead also a null completionStateMachine. */
 static UA_StatusCode
 generateFileMethod(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
-                   const UA_NodeId *objectId, void *objectContext, size_t inputSize,
+                   const UA_NodeId *objectId, size_t inputSize,
                    const UA_Variant *input, size_t outputSize, UA_Variant *output,
                    UA_Boolean forWrite) {
-    FTEntry *root = resolveTemporaryRoot(server, objectId, objectContext);
+    FTEntry *root = resolveTemporaryRoot(server, objectId);
     if(!root)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     if(inputSize < 1 || outputSize < (forWrite ? 2u : 3u))
@@ -381,7 +383,7 @@ generateFileForReadMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                                   const UA_Variant *input, size_t outputSize,
                                   UA_Variant *output) {
     return generateFileMethod(server, sessionId, sessionContext, objectId,
-                              objectContext, inputSize, input, outputSize, output, false);
+                              inputSize, input, outputSize, output, false);
 }
 
 static UA_StatusCode
@@ -392,7 +394,7 @@ generateFileForWriteMethodCallback(UA_Server *server, const UA_NodeId *sessionId
                                    const UA_Variant *input, size_t outputSize,
                                    UA_Variant *output) {
     return generateFileMethod(server, sessionId, sessionContext, objectId,
-                              objectContext, inputSize, input, outputSize, output, true);
+                              inputSize, input, outputSize, output, true);
 }
 
 static UA_StatusCode
@@ -402,7 +404,7 @@ closeAndCommitMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                              void *objectContext, size_t inputSize,
                              const UA_Variant *input, size_t outputSize,
                              UA_Variant *output) {
-    FTEntry *root = resolveTemporaryRoot(server, objectId, objectContext);
+    FTEntry *root = resolveTemporaryRoot(server, objectId);
     if(!root)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     if(inputSize < 1 || outputSize < 1 ||

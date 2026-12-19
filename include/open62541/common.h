@@ -220,7 +220,7 @@ typedef enum {
     UA_RULEHANDLING_DEFAULT = 0,
     UA_RULEHANDLING_ABORT,  /* Abort the operation and return an error code */
     UA_RULEHANDLING_WARN,   /* Print a message in the logs and continue */
-    UA_RULEHANDLING_ACCEPT, /* Continue and disregard the broken rule */
+    UA_RULEHANDLING_ACCEPT  /* Continue and disregard the broken rule */
 } UA_RuleHandling;
 
 /**
@@ -657,7 +657,7 @@ typedef enum {
     UA_SECURECHANNELSTATE_ACK_RECEIVED,
     UA_SECURECHANNELSTATE_OPN_SENT,
     UA_SECURECHANNELSTATE_OPEN,
-    UA_SECURECHANNELSTATE_CLOSING,
+    UA_SECURECHANNELSTATE_CLOSING
 } UA_SecureChannelState;
 
 typedef enum {

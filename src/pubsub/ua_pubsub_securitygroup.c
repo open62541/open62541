@@ -371,22 +371,22 @@ cleanup:
     return retval;
 }
 
-static void
+static UA_StatusCode
 clearSecurityGroupRuntime(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
     if(sg->callbackId > 0) {
         removeCallback(psm->drv.server, sg->callbackId);
         sg->callbackId = 0;
     }
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    UA_StatusCode res = deletePubSubNode(psm, sg->securityGroupNodeId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+#endif
     if(sg->keyStorage) {
         UA_PubSubKeyStorage_detachKeyStorage(psm, sg->keyStorage);
         sg->keyStorage = NULL;
     }
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    if(!UA_NodeId_isNull(&sg->securityGroupNodeId)) {
-        deleteNode(psm->drv.server, sg->securityGroupNodeId, true);
-        UA_NodeId_clear(&sg->securityGroupNodeId);
-    }
-#endif
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
@@ -445,34 +445,28 @@ addSecurityGroup(UA_PubSubManager *psm, UA_NodeId securityGroupFolderNodeId,
     }
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    retval = addSecurityGroupRepresentation(psm->drv.server, newSecurityGroup);
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_SERVER,
-                     "Add SecurityGroup failed with error: %s.",
-                     UA_StatusCode_name(retval));
-        clearSecurityGroupRuntime(psm, newSecurityGroup);
-        UA_SecurityGroup_delete(newSecurityGroup);
-        return retval;
-    }
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, retval,
+        addSecurityGroupRepresentation(psm->drv.server, newSecurityGroup));
 #else
     UA_PubSubManager_generateUniqueNodeId(psm, &newSecurityGroup->securityGroupNodeId);
+    retval = UA_STATUSCODE_GOOD;
 #endif
 
-    /* Only allocate keys and arm timers after the InformationModel
-     * representation has been committed. This keeps representation failures
-     * from mutating or leaking a shared key storage. */
-    retval = initializeKeyStorageWithKeys(psm, newSecurityGroup);
+    /* Install keys only after the information model representation is ready. */
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = initializeKeyStorageWithKeys(psm, newSecurityGroup);
+
     if(retval != UA_STATUSCODE_GOOD) {
-        clearSecurityGroupRuntime(psm, newSecurityGroup);
-        UA_SecurityGroup_delete(newSecurityGroup);
-        return retval;
+        if(clearSecurityGroupRuntime(psm, newSecurityGroup) == UA_STATUSCODE_GOOD) {
+            UA_SecurityGroup_delete(newSecurityGroup);
+            return retval;
+        }
+        /* Keep the component for a cleanup retry if deleting its node failed. */
+    } else if(securityGroupNodeId) {
+        UA_NodeId_copy(&newSecurityGroup->securityGroupNodeId, securityGroupNodeId);
     }
 
-    if(securityGroupNodeId)
-        UA_NodeId_copy(&newSecurityGroup->securityGroupNodeId, securityGroupNodeId);
-
     TAILQ_INSERT_TAIL(&psm->securityGroups, newSecurityGroup, listEntry);
-
     psm->securityGroupsSize++;
     return retval;
 }
@@ -491,13 +485,16 @@ UA_Server_addSecurityGroup(UA_Server *server, UA_NodeId securityGroupFolderNodeI
     return retval;
 }
 
-void
+UA_StatusCode
 UA_SecurityGroup_remove(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
+    UA_StatusCode res = clearSecurityGroupRuntime(psm, sg);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     /* Unlink from the server */
     TAILQ_REMOVE(&psm->securityGroups, sg, listEntry);
     psm->securityGroupsSize--;
-    clearSecurityGroupRuntime(psm, sg);
     UA_SecurityGroup_delete(sg);
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -509,7 +506,7 @@ UA_Server_removeSecurityGroup(UA_Server *server, const UA_NodeId securityGroup) 
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, securityGroup);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(sg)
-        UA_SecurityGroup_remove(psm, sg);
+        res = UA_SecurityGroup_remove(psm, sg);
     else
         res = UA_STATUSCODE_BADBOUNDNOTFOUND;
     unlockServer(server);

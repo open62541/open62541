@@ -112,11 +112,11 @@ static UA_StatusCode loadModule(const CompanionModule *module, UA_Server *server
 }
 static UA_StatusCode nodeId(UA_Server *server, const CompanionNode *node, UA_NodeId *id) {
     UA_StatusCode res = UA_NodeId_parse(id, UA_STRING((char *)(uintptr_t)node->identifier));
-    size_t ns = 0;
+    UA_UInt16 ns = 0;
     if(!res)
         res = UA_Server_getNamespaceByName(server, UA_STRING((char *)(uintptr_t)node->uri), &ns);
     if(!res)
-        id->namespaceIndex = (UA_UInt16)ns;
+        id->namespaceIndex = ns;
     return res;
 }
 static UA_StatusCode mappings(UA_Server *a, UA_Server *b, UA_NamespaceMapping *ma,
@@ -130,7 +130,7 @@ static UA_StatusCode mappings(UA_Server *a, UA_Server *b, UA_NamespaceMapping *m
         UA_NamespaceMapping *map = which ? mb : ma;
         for(size_t ns = 0;; ns++) {
             UA_String uri = UA_STRING_NULL;
-            if(UA_Server_getNamespaceByIndex(server, ns, &uri) != UA_STATUSCODE_GOOD)
+            if(UA_Server_getNamespaceByIndex(server, (UA_UInt16)ns, &uri) != UA_STATUSCODE_GOOD)
                 break;
             size_t index = 0;
             while(index < count && !UA_String_equal(&uri, &uris[index]))
@@ -271,10 +271,10 @@ failed:
 static int compareRegisteredTypes(UA_Server *a, UA_Server *b, const CompanionModule *module, UA_Boolean separate) {
     for(size_t t = 0; t < module->typesSize; t++) {
         UA_NodeId id = module->staticType(t)->typeId;
-        size_t compiledNs;
+        UA_UInt16 compiledNs;
         if(UA_Server_getNamespaceByName(a, companionNamespaceUris[id.namespaceIndex], &compiledNs))
             return 1;
-        id.namespaceIndex = (UA_UInt16)compiledNs;
+        id.namespaceIndex = compiledNs;
         const UA_DataType *type = UA_Server_findDataType(a, &id);
         if(!type) {
             fprintf(stderr, "Generated type %zu was not registered: %s\n", t, module->path);
@@ -282,13 +282,13 @@ static int compareRegisteredTypes(UA_Server *a, UA_Server *b, const CompanionMod
         }
         UA_NodeId otherId = UA_NODEID_NULL;
         UA_String uri = UA_STRING_NULL;
-        size_t ns = 0;
+        UA_UInt16 ns = 0;
         UA_StatusCode status = UA_NodeId_copy(&type->typeId, &otherId);
         if(!status)
             status = UA_Server_getNamespaceByIndex(a, type->typeId.namespaceIndex, &uri);
         if(!status)
             status = UA_Server_getNamespaceByName(b, uri, &ns);
-        otherId.namespaceIndex = (UA_UInt16)ns;
+        otherId.namespaceIndex = ns;
         const char *name = "generated descriptor";
 #ifdef UA_ENABLE_TYPEDESCRIPTION
         name = type->typeName;

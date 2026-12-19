@@ -36,7 +36,7 @@ START_TEST(Server_addAutoIDNodeset) {
     UA_StatusCode retval = namespace_tests_autoid_generated(server, true);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    size_t namespaceIndex = 0;
+    UA_UInt16 namespaceIndex = 0;
     retval = UA_Server_getNamespaceByName(
         server, UA_STRING("http://opcfoundation.org/UA/AutoID/"),
         &namespaceIndex);

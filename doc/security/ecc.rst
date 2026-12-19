@@ -63,12 +63,16 @@ server.  Each carries its own key pair.
 
 X.509 extensions to set when creating an ECC certificate:
 
-- **Key Usage** -- ``keyAgreement`` is required (for ECDH key exchange).
-  The recommended set for ECDSA curves is::
+- **Key Usage** -- ECC keys only sign. The key exchange uses ephemeral
+  keys, not the key of the certificate (OPC UA Part 6, 6.8.1). Part 6,
+  6.2.2 requires ``digitalSignature``, and ``keyCertSign`` for
+  self-signed certificates. It does not recommend other bits. The
+  recommended set for all ECC curves is::
 
-      digitalSignature, nonRepudiation, keyAgreement, keyCertSign
+      digitalSignature, keyCertSign
 
-  RSA certificates use ``keyEncipherment`` instead.
+  RSA certificates use ``nonRepudiation``, ``keyEncipherment`` and
+  ``dataEncipherment`` in addition.
 - **SubjectAltName** -- must include at least ``URI:<ApplicationUri>``
   and ``DNS:<hostname>`` (or ``IP:...``).
 
@@ -118,7 +122,7 @@ ECDSA curves (P-256, P-384, Brainpool):
        -subj "/C=DE/O=MyOrg/CN=OPC-UA-Server" \
        -addext "subjectAltName=URI:urn:my.app:server,DNS:localhost,IP:127.0.0.1" \
        -addext "basicConstraints=critical,CA:FALSE" \
-       -addext "keyUsage=critical,digitalSignature,nonRepudiation,keyAgreement" \
+       -addext "keyUsage=critical,digitalSignature,keyCertSign" \
        -addext "extendedKeyUsage=serverAuth,clientAuth"
    openssl x509  -in  server_nistP256.cert.pem -outform DER -out server_nistP256.cert.der
    openssl pkey  -in  server_nistP256.key.pem  -outform DER -out server_nistP256.key.der
@@ -136,7 +140,7 @@ EdDSA curves (Curve25519, Curve448):
        -subj "/C=DE/O=MyOrg/CN=OPC-UA-Server" \
        -addext "subjectAltName=URI:urn:my.app:server,DNS:localhost,IP:127.0.0.1" \
        -addext "basicConstraints=critical,CA:FALSE" \
-       -addext "keyUsage=critical,digitalSignature,nonRepudiation,keyAgreement" \
+       -addext "keyUsage=critical,digitalSignature,keyCertSign" \
        -addext "extendedKeyUsage=serverAuth,clientAuth"
    openssl x509 -in  server_curve25519.cert.pem -outform DER -out server_curve25519.cert.der
    openssl pkey -in  server_curve25519.key.pem  -outform DER -out server_curve25519.key.der

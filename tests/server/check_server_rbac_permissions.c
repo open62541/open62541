@@ -247,6 +247,11 @@ START_TEST(Server_getEffectivePermissions_NoPermissionsOnNode) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(effectivePerms, 0xFFFFFFFF);
 
+    /* The null session has zero rights even with permissive namespace defaults. */
+    retval = UA_Server_getEffectivePermissions(server, &UA_NODEID_NULL, &testNodeId, &effectivePerms);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(effectivePerms, 0);
+
     UA_Server_deleteNode(server, testNodeId, true);
 }
 END_TEST

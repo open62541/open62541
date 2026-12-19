@@ -46,14 +46,13 @@ START_TEST(Server_loadXmlElement) {
                          "</References></UAObject></UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(
         UA_Server_getNamespaceByName(server, UA_STRING("urn:open62541:loader:test"), &nsIndex),
         UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
     UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
     ck_assert_uint_eq(
-        UA_Server_readNodeClass(server, UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 1), &nodeClass),
+        UA_Server_readNodeClass(server, UA_NODEID_NUMERIC(nsIndex, 1), &nodeClass),
         UA_STATUSCODE_GOOD);
     ck_assert_int_eq(nodeClass, UA_NODECLASS_OBJECT);
 }
@@ -73,11 +72,10 @@ START_TEST(Server_loadNamespaceMapping) {
         "</References></UAObject></UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t newIndex = 0;
+    UA_UInt16 newIndex = 0;
     ck_assert_uint_eq(
         UA_Server_getNamespaceByName(server, UA_STRING("urn:open62541:loader:new"), &newIndex),
         UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(newIndex, UA_UINT16_MAX);
     ck_assert_uint_ne(newIndex, dependencyIndex);
 
     UA_QualifiedName browseName;
@@ -118,17 +116,16 @@ START_TEST(Server_loadForwardParentReferences) {
         "</UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(
                           server, UA_STRING("urn:open62541:loader:forward-parent"), &nsIndex),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
 
     const UA_NodeClass expected[] = {UA_NODECLASS_OBJECT, UA_NODECLASS_VARIABLE,
                                      UA_NODECLASS_METHOD, UA_NODECLASS_VIEW};
     for(size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
         UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
-        UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, (UA_UInt32)i + 2);
+        UA_NodeId id = UA_NODEID_NUMERIC(nsIndex, (UA_UInt32)i + 2);
         ck_assert_uint_eq(UA_Server_readNodeClass(server, id, &nodeClass), UA_STATUSCODE_GOOD);
         ck_assert_int_eq(nodeClass, expected[i]);
     }
@@ -150,23 +147,22 @@ START_TEST(Server_loadCustomHierarchicalParentReference) {
         "</References></UAObject></UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(
                           server, UA_STRING("urn:open62541:loader:custom-parent"), &nsIndex),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
 
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = UA_NS0ID(OBJECTSFOLDER);
     bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-    bd.referenceTypeId = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 1);
+    bd.referenceTypeId = UA_NODEID_NUMERIC(nsIndex, 1);
     bd.includeSubtypes = false;
     bd.resultMask = UA_BROWSERESULTMASK_ALL;
     UA_BrowseResult result = UA_Server_browse(server, 0, &bd);
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(result.referencesSize, 1);
-    UA_NodeId expected = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 2);
+    UA_NodeId expected = UA_NODEID_NUMERIC(nsIndex, 2);
     ck_assert(UA_NodeId_equal(&result.references[0].nodeId.nodeId, &expected));
     UA_BrowseResult_clear(&result);
 }
@@ -189,15 +185,14 @@ START_TEST(Server_ignoreMalformedArrayDimensions) {
         "</References></UAVariable></UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(
                           server, UA_STRING("urn:open62541:loader:dimensions"), &nsIndex),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
 
     UA_Variant dimensions;
     UA_Variant_init(&dimensions);
-    UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 1);
+    UA_NodeId id = UA_NODEID_NUMERIC(nsIndex, 1);
     ck_assert_uint_eq(UA_Server_readArrayDimensions(server, id, &dimensions), UA_STATUSCODE_GOOD);
     ck_assert(UA_Variant_hasArrayType(&dimensions, &UA_TYPES[UA_TYPES_UINT32]));
     ck_assert_uint_eq(dimensions.arrayLength, 2);
@@ -225,13 +220,12 @@ START_TEST(Server_loadMissingNodeAttributes) {
         "</References></UAVariableType></UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(
                           server, UA_STRING("urn:open62541:loader:attributes"), &nsIndex),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
 
-    UA_NodeId referenceTypeId = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 1);
+    UA_NodeId referenceTypeId = UA_NODEID_NUMERIC(nsIndex, 1);
     UA_Boolean isAbstract = false;
     ck_assert_uint_eq(UA_Server_readIsAbstract(server, referenceTypeId, &isAbstract),
                       UA_STATUSCODE_GOOD);
@@ -241,7 +235,7 @@ START_TEST(Server_loadMissingNodeAttributes) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(writeMask, 4);
 
-    UA_NodeId variableTypeId = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 2);
+    UA_NodeId variableTypeId = UA_NODEID_NUMERIC(nsIndex, 2);
     ck_assert_uint_eq(UA_Server_readWriteMask(server, variableTypeId, &writeMask),
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(writeMask, 12);
@@ -270,12 +264,11 @@ START_TEST(Server_loadLegacyChildAttributes) {
         "</References></UAVariable></UANodeSet>");
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(
                           server, UA_STRING("urn:open62541:loader:child-attributes"), &nsIndex),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
-    UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 1);
+    UA_NodeId id = UA_NODEID_NUMERIC(nsIndex, 1);
 
     UA_QualifiedName browseName;
     UA_QualifiedName_init(&browseName);
@@ -335,15 +328,14 @@ loadValidationNodes(const char *nodes) {
         "</Reference></References></UAObject></UANodeSet>", nodes), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_loadNodeset(server, xml), UA_STATUSCODE_GOOD);
     UA_String_clear(&xml);
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(server,
         UA_STRING("urn:open62541:loader:validation"), &nsIndex), UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(nsIndex, UA_UINT16_MAX);
     UA_NodeClass nodeClass = UA_NODECLASS_UNSPECIFIED;
     ck_assert_uint_eq(UA_Server_readNodeClass(server,
-        UA_NODEID_NUMERIC((UA_UInt16)nsIndex, 99), &nodeClass), UA_STATUSCODE_GOOD);
+        UA_NODEID_NUMERIC(nsIndex, 99), &nodeClass), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(nodeClass, UA_NODECLASS_OBJECT);
-    return (UA_UInt16)nsIndex;
+    return nsIndex;
 }
 
 START_TEST(Server_rejectWrongTypeDefinitionClasses) {
