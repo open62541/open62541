@@ -90,8 +90,12 @@ ctxClearNodeId(Ctx *ctx, UA_NodeId *p) {
 static status exchangeBuffer(Ctx *ctx) {
     if(!ctx->exchangeBufferCallback)
         return UA_STATUSCODE_BADENCODINGERROR;
-    return ctx->exchangeBufferCallback(ctx->exchangeBufferCallbackHandle,
-                                       &ctx->pos, &ctx->end);
+    status ret = ctx->exchangeBufferCallback(ctx->exchangeBufferCallbackHandle,
+                                             &ctx->pos, &ctx->end);
+    UA_assert(ret != UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    UA_assert(ret != UA_STATUSCODE_GOOD ||
+              (ctx->pos && ctx->end && ctx->pos < ctx->end));
+    return ret;
 }
 
 /* If encoding fails, exchange the buffer and try again. */
@@ -117,6 +121,8 @@ encodeWithExchangeBuffer(Ctx *ctx, const void *ptr, const UA_DataType *type) {
         ret = exchangeBuffer(ctx);
         UA_CHECK_STATUS(ret, return ret);
         ret = encodeBinaryJumpTable[type->typeKind](ctx, ptr, type);
+        if(ret == UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED)
+            return UA_STATUSCODE_BADENCODINGERROR;
     }
     return ret;
 }
