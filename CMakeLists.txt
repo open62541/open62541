@@ -1037,7 +1037,8 @@ if(UA_ENABLE_DRIVER_GDS_RECEIVER)
          ${PROJECT_SOURCE_DIR}/drivers/gds_common/gds_common.c
          ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver.c
          ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_ns0.c
-         ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_trustlist.c)
+         ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_trustlist.c
+         ${PROJECT_SOURCE_DIR}/drivers/gds_receiver/gds_receiver_managedapplication.c)
 endif()
 
 if(UA_ENABLE_RBAC)
