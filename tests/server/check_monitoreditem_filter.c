@@ -16,6 +16,15 @@
 
 #include <check.h>
 #include <stdlib.h>
+#include <math.h>
+#include <float.h>
+
+#ifndef INFINITY
+# define INFINITY ((double)(DBL_MAX+DBL_MAX))
+#endif
+#ifndef NAN
+# define NAN ((double)(INFINITY-INFINITY))
+#endif
 
 #include "testing_clock.h"
 #include "thread_wrapper.h"
@@ -1194,6 +1203,138 @@ START_TEST(Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange)
 END_TEST
 #endif /* UA_ENABLE_DA */
 
+START_TEST(Server_MonitoredItemsAbsoluteFilterNaNAndInfTransitions) {
+    UA_MonitoredItemCreateRequest item = UA_MonitoredItemCreateRequest_default(outNodeId);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    filter.deadbandValue = 5.0;
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    item.requestedParameters.filter.content.decoded.type = &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_MonitoredItemCreateResult createResult =
+        UA_Client_MonitoredItems_createDataChange(client, subId,
+            UA_TIMESTAMPSTORETURN_BOTH, item, NULL, dataChangeHandler, NULL);
+    ck_assert_uint_eq(createResult.statusCode, UA_STATUSCODE_GOOD);
+
+    /* Initial value 40.0 */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(fuzzyLastValueIsEqualTo(40.0));
+
+    /* Within deadband -> suppressed */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, 42.0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(0, 10), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 0);
+
+    /* Finite -> NaN must report once (Part 4 Table 130) */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, NAN), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(lastValue.hasValue && lastValue.value.type == &UA_TYPES[UA_TYPES_DOUBLE]);
+    ck_assert(*(UA_Double*)lastValue.value.data != *(UA_Double*)lastValue.value.data);
+
+    /* Repeated NaN -> NaN must NOT report a second time */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, NAN), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(0, 10), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 0);
+
+    /* NaN -> finite recovery must report even if close to the pre-NaN value */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, 40.5), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(fuzzyLastValueIsEqualTo(40.5));
+
+    /* Finite -> +Inf reports; repeated +Inf -> +Inf does not; +Inf -> -Inf reports */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, INFINITY), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(*(UA_Double*)lastValue.value.data == INFINITY);
+
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, INFINITY), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(0, 10), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 0);
+
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeId, -INFINITY), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(*(UA_Double*)lastValue.value.data == -INFINITY);
+
+    ck_assert_uint_eq(UA_Client_MonitoredItems_deleteSingle(client, subId,
+                                                          createResult.monitoredItemId),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+#ifdef UA_ENABLE_DA
+START_TEST(Server_MonitoredItemsPercentFilterNaNTransitions) {
+    /* AnalogItem has EURange [10, 120] -> 10% deadband = 11.0 absolute.
+     * Starting at NaN verifies that NaN -> finite is not permanently suppressed. */
+    ck_assert_uint_eq(setDouble(client, outNodeIdAnalogItem, NAN), UA_STATUSCODE_GOOD);
+
+    UA_MonitoredItemCreateRequest item =
+        UA_MonitoredItemCreateRequest_default(outNodeIdAnalogItem);
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_PERCENT;
+    filter.deadbandValue = 10.0;
+    item.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
+    item.requestedParameters.filter.content.decoded.type = &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
+    item.requestedParameters.filter.content.decoded.data = &filter;
+
+    UA_MonitoredItemCreateResult createResult =
+        UA_Client_MonitoredItems_createDataChange(client, subId,
+            UA_TIMESTAMPSTORETURN_BOTH, item, NULL, dataChangeHandler, NULL);
+    ck_assert_uint_eq(createResult.statusCode, UA_STATUSCODE_GOOD);
+
+    /* Initial NaN sample */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(lastValue.hasValue && lastValue.value.type == &UA_TYPES[UA_TYPES_DOUBLE]);
+    ck_assert(*(UA_Double*)lastValue.value.data != *(UA_Double*)lastValue.value.data);
+
+    /* NaN -> finite must report */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeIdAnalogItem, 50.0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(fuzzyLastValueIsEqualTo(50.0));
+
+    /* Finite -> NaN must report */
+    notificationReceived = false;
+    countNotificationReceived = 0;
+    ck_assert_uint_eq(setDouble(client, outNodeIdAnalogItem, NAN), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(waitForNotification(1, 100), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(countNotificationReceived, 1);
+    ck_assert(*(UA_Double*)lastValue.value.data != *(UA_Double*)lastValue.value.data);
+
+    ck_assert_uint_eq(UA_Client_MonitoredItems_deleteSingle(client, subId,
+                                                          createResult.monitoredItemId),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+#endif /* UA_ENABLE_DA */
+
 #endif /*UA_ENABLE_SUBSCRIPTIONS*/
 
 static Suite* testSuite_Client(void) {
@@ -1212,10 +1353,12 @@ static Suite* testSuite_Client(void) {
 
 
     tcase_add_test(tc_server, Server_MonitoredItemsAbsoluteFilterNULLValue);
+    tcase_add_test(tc_server, Server_MonitoredItemsAbsoluteFilterNaNAndInfTransitions);
 
 #ifdef UA_ENABLE_DA
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreate);
     tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterSetOnCreateDeadBandValueOutOfRange);
+    tcase_add_test(tc_server, Server_MonitoredItemsPercentFilterNaNTransitions);
 #endif /* UA_ENABLE_DA */
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
 
