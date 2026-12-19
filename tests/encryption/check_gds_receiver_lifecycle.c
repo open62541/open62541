@@ -3187,7 +3187,7 @@ START_TEST(managedApplicationUpdateCertificateFails) {
         expected = UA_STATUSCODE_BADNOTSUPPORTED;
         break;
     case 5: /* A private key of another certificate */
-        format = &pkcs8;
+        format = &privateKeyFormats[0]; /* APPLICATION_KEY_DER_DATA is PEM */
         key = &otherKey;
         expected = UA_STATUSCODE_BADCERTIFICATEINVALID;
         break;
