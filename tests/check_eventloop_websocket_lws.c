@@ -135,8 +135,9 @@ static void callback(UA_ConnectionManager *cm, uintptr_t id, void *application,
 }
 
 static void run(UA_EventLoop *el, UA_Boolean *done) {
-    for(size_t i = 0; i < 200 && !*done; i++)
-        el->run(el, 50);
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 10 * UA_DATETIME_SEC;
+    while(!*done && UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
     ck_assert(*done);
 }
 
