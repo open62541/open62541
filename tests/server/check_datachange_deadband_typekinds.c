@@ -280,6 +280,87 @@ START_TEST(Deadband_float) {
     ck_assert_uint_eq(lastReportedValue, expectedBits);
 } END_TEST
 
+static void
+matrixNotification(UA_Server *srv, UA_UInt32 monId, void *monCtx,
+                   const UA_NodeId *nodeId, void *nodeCtx,
+                   UA_UInt32 attrId, const UA_DataValue *value) {
+    (void)srv; (void)monId; (void)nodeId; (void)nodeCtx; (void)attrId;
+    ck_assert_uint_eq(value->status, UA_STATUSCODE_GOOD);
+    ck_assert(value->hasValue);
+    ck_assert(UA_Variant_equal(&value->value, (const UA_Variant *)monCtx));
+    callbackCount++;
+}
+
+static void
+writeAndCheckMatrix(UA_Variant *matrix, UA_UInt32 expectedCount) {
+    ck_assert_uint_eq(UA_Server_writeValue(server, outNodeId, *matrix),
+                      UA_STATUSCODE_GOOD);
+    UA_fakeSleep(150);
+    UA_Server_run_iterate(server, false);
+    UA_Server_run_iterate(server, false);
+    ck_assert_uint_eq(callbackCount, expectedCount);
+}
+
+START_TEST(Deadband_matrixDimensions) {
+    UA_UInt32 cells[] = {10, 20, 30, 40, 50, 60};
+    UA_UInt32 dims[] = {2, 3};
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    attr.valueRank = UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "Matrix");
+    UA_Variant_setArray(&attr.value, cells, 6, &UA_TYPES[UA_TYPES_UINT32]);
+    attr.value.arrayDimensions = dims;
+    attr.value.arrayDimensionsSize = 2;
+    attr.value.storageType = UA_VARIANT_DATA_NODELETE;
+    UA_StatusCode res = UA_Server_addVariableNode(
+        server, UA_NODEID_NUMERIC(1, 1234), UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Matrix"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, &outNodeId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_DataChangeFilter filter;
+    UA_DataChangeFilter_init(&filter);
+    filter.trigger = UA_DATACHANGETRIGGER_STATUSVALUE;
+    filter.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    filter.deadbandValue = 3.0;
+    UA_MonitoredItemCreateRequest req = UA_MonitoredItemCreateRequest_default(outNodeId);
+    req.requestedParameters.samplingInterval = 100.0;
+    UA_ExtensionObject_setValueNoDelete(&req.requestedParameters.filter, &filter,
+                                        &UA_TYPES[UA_TYPES_DATACHANGEFILTER]);
+    UA_MonitoredItemCreateResult result = UA_Server_createDataChangeMonitoredItem(
+        server, UA_TIMESTAMPSTORETURN_NEITHER, req, &attr.value, matrixNotification);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_fakeSleep(150);
+    UA_Server_run_iterate(server, false);
+    UA_Server_run_iterate(server, false);
+    ck_assert_uint_eq(callbackCount, 1);
+
+    /* Same six cells, but different axis lengths (Part 4, 7.22.2). */
+    dims[0] = 3;
+    dims[1] = 2;
+    writeAndCheckMatrix(&attr.value, 2);
+    writeAndCheckMatrix(&attr.value, 2);
+
+    /* A rank change and a later-axis change also report the entire value. */
+    UA_UInt32 cube[] = {3, 1, 2};
+    attr.value.arrayDimensions = cube;
+    attr.value.arrayDimensionsSize = 3;
+    writeAndCheckMatrix(&attr.value, 3);
+    cube[1] = 2;
+    cube[2] = 1;
+    writeAndCheckMatrix(&attr.value, 4);
+
+    /* An unchanged shape still uses the strict numerical threshold. */
+    cells[0] = 13;
+    writeAndCheckMatrix(&attr.value, 4);
+    cells[0] = 14;
+    writeAndCheckMatrix(&attr.value, 5);
+    ck_assert_uint_eq(UA_Server_deleteMonitoredItem(server, result.monitoredItemId),
+                      UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateResult_clear(&result);
+} END_TEST
+
 /* ==== Suite ==== */
 static Suite *
 testSuite(void) {
@@ -290,6 +371,7 @@ testSuite(void) {
     tcase_add_test(tc, Deadband_sbyte);
     tcase_add_test(tc, Deadband_uint16);
     tcase_add_test(tc, Deadband_float);
+    tcase_add_test(tc, Deadband_matrixDimensions);
     suite_add_tcase(s, tc);
     return s;
 }
