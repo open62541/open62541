@@ -650,6 +650,7 @@ Array_encodeXml(CtxXml *ctx, const void *ptr, size_t length,
                 const UA_DataType *type) {
     char arrName[128];
     UA_ExtensionObject eo;
+    const size_t elementSize = type->memSize;
 
     if(type->typeKind == UA_DATATYPEKIND_ENUM)
         type = &UA_TYPES[UA_TYPES_INT32];
@@ -675,7 +676,7 @@ Array_encodeXml(CtxXml *ctx, const void *ptr, size_t length,
             eo.content.decoded.data = (void*)uptr;
             ret |= writeXmlElement(ctx, type->typeName, &eo, type);
         }
-        uptr += type->memSize;
+        uptr += elementSize;
     }
     ret |= writeXmlElemNameEnd(ctx, arrName);
     return ret;
@@ -1885,7 +1886,7 @@ decodeXmlVariantValue(ParseCtxXml *ctx, UA_Variant *dst) {
         dst->data = UA_new(dst->type);
         if(!dst->data) {
             ctx->depth--;
-            return UA_STATUSCODE_BADDECODINGERROR;
+            return UA_STATUSCODE_BADOUTOFMEMORY;
         }
         ret = decodeXmlJumpTable[dst->type->typeKind](ctx, dst->data, dst->type);
     } else {
@@ -2124,6 +2125,9 @@ UA_decodeXml(const UA_ByteString *src, void *dst, const UA_DataType *type,
              const UA_DecodeXmlOptions *options) {
     if(!dst || !src || !type)
         return UA_STATUSCODE_BADARGUMENTSMISSING;
+
+    /* Initialize the destination even if tokenization fails. */
+    memset(dst, 0, type->memSize);
     if(src->length > UINT_MAX)
         return UA_STATUSCODE_BADDECODINGERROR;
 
@@ -2181,7 +2185,6 @@ UA_decodeXml(const UA_ByteString *src, void *dst, const UA_DataType *type,
     }
 
     /* Decode */
-    memset(dst, 0, type->memSize); /* Initialize the value */
     UA_StatusCode ret = decodeXmlJumpTable[type->typeKind](&ctx, dst, type);
     if(ret != UA_STATUSCODE_GOOD)
         UA_clear(dst, type);
