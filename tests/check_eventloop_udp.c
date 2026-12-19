@@ -749,9 +749,7 @@ START_TEST(udpTalkerAndListenerDifferentDestination) {
 } END_TEST
 
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
+#include "testing_loopback.h"
 
 START_TEST(validationDoesNotBindOccupiedDestination) {
     int listener = socket(AF_INET, SOCK_DGRAM, 0);
@@ -796,6 +794,7 @@ START_TEST(validationDoesNotBindOccupiedDestination) {
 typedef struct {
     size_t count;
     uintptr_t ids[MAX_DYNAMIC_LISTENERS];
+    UA_Byte received;
 } DynamicListeners;
 
 static void
@@ -804,10 +803,12 @@ dynamicListenerCallback(UA_ConnectionManager *manager, uintptr_t id,
                         UA_ConnectionState state, const UA_KeyValueMap *params,
                         UA_ByteString msg) {
     (void)manager; (void)context; (void)params;
-    if(state != UA_CONNECTIONSTATE_ESTABLISHED || msg.length > 0)
+    if(state != UA_CONNECTIONSTATE_ESTABLISHED)
         return;
     DynamicListeners *listeners = (DynamicListeners*)application;
-    if(listeners->count < MAX_DYNAMIC_LISTENERS)
+    if(msg.length == 1)
+        listeners->received = msg.data[0];
+    else if(msg.length == 0 && listeners->count < MAX_DYNAMIC_LISTENERS)
         listeners->ids[listeners->count++] = id;
 }
 
@@ -865,17 +866,34 @@ closeDynamicListeners(void) {
     el = NULL;
 }
 
+/* A UDP connect alone does not establish that a receiver exists. */
+static void
+checkLoopbackDatagram(DynamicListeners *listeners, int family, UA_UInt16 port) {
+    int fd = connectLoopback(family, SOCK_DGRAM, port);
+    if(fd < 0)
+        return;
+    UA_Byte marker = (family == AF_INET6) ? 6 : 4;
+    ck_assert_int_eq(send(fd, &marker, sizeof(marker), 0), 1);
+    ck_assert_int_eq(close(fd), 0);
+    for(unsigned i = 0; i < 100 && listeners->received != marker; i++)
+        el->run(el, 1);
+    ck_assert_msg(listeners->received == marker,
+                  "No IPv%u datagram received on port %u", (unsigned)marker,
+                  (unsigned)port);
+}
+
 START_TEST(listenUDPDynamicPortAllInterfacesSharesPort) {
     DynamicListeners listeners;
     openDynamicListeners(NULL, 0, &listeners);
 
-    /* Hosts without IPv6 have only one listen socket. Then the check below
-     * cannot fail. */
     ck_assert_uint_ge(listeners.count, 1);
     UA_UInt16 firstPort = boundPort(listeners.ids[0]);
     ck_assert_uint_ne(firstPort, 0);
     for(size_t i = 1; i < listeners.count; i++)
         ck_assert_uint_eq(boundPort(listeners.ids[i]), firstPort);
+
+    checkLoopbackDatagram(&listeners, AF_INET, firstPort);
+    checkLoopbackDatagram(&listeners, AF_INET6, firstPort);
 
     closeDynamicListeners();
 } END_TEST
