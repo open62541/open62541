@@ -80,11 +80,21 @@ ctxClearNodeId(Ctx *ctx, UA_NodeId *p) {
 #define ENCODE_DIRECT(SRC, TYPE) TYPE##_encodeBinary(ctx, (SRC), NULL)
 #define DECODE_DIRECT(DST, TYPE) TYPE##_decodeBinary(ctx, (DST), NULL)
 
-#define IF_CHECK_BUFSIZE(check)                             \
-    if(!UA_LIKELY(check)) {                                 \
-        if(ctx->end != NULL)                                \
-            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED; \
-    } else                                                  \
+static status
+addSize(Ctx *ctx, size_t count) {
+    if(count > SIZE_MAX - ctx->encodedSize)
+        return UA_STATUSCODE_BADENCODINGERROR;
+    ctx->encodedSize += count;
+    return UA_STATUSCODE_GOOD;
+}
+
+#define CHECK_ENCODE_SIZE(n)                                     \
+    do {                                                         \
+        if(!ctx->end)                                            \
+            return addSize(ctx, (n));                            \
+        if(UA_UNLIKELY((size_t)(ctx->end - ctx->pos) < (n)))     \
+            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;      \
+    } while(0)
 
 /* Send the current chunk and replace the buffer */
 static status exchangeBuffer(Ctx *ctx) {
@@ -188,16 +198,15 @@ UA_decode64(const u8 buf[8], u64 *v) {
  * is disabled in those cases. */
 FUNC_ENCODE_BINARY(Boolean) {
     const UA_Boolean *src = (const UA_Boolean*)_src;
-    IF_CHECK_BUFSIZE(ctx->pos + 1 <= ctx->end) {
-        *ctx->pos = *(const u8*)src;
-    }
+    CHECK_ENCODE_SIZE(1);
+    *ctx->pos = *(const u8*)src;
     ++ctx->pos;
     return UA_STATUSCODE_GOOD;
 }
 
 FUNC_DECODE_BINARY(Boolean) {
     UA_Boolean *dst = (UA_Boolean*)_dst;
-    UA_CHECK(ctx->pos + 1 <= ctx->end, return UA_STATUSCODE_BADDECODINGERROR);
+    UA_CHECK(ctx->pos != ctx->end, return UA_STATUSCODE_BADDECODINGERROR);
     *dst = (*ctx->pos > 0) ? true : false;
     ++ctx->pos;
     return UA_STATUSCODE_GOOD;
@@ -206,17 +215,15 @@ FUNC_DECODE_BINARY(Boolean) {
 /* Byte */
 FUNC_ENCODE_BINARY(Byte) {
     const UA_Byte *src = (const UA_Byte*)_src;
-    IF_CHECK_BUFSIZE(ctx->pos + sizeof(u8) <= ctx->end) {
-        *ctx->pos = *(const u8*)src;
-    }
+    CHECK_ENCODE_SIZE(1);
+    *ctx->pos = *(const u8*)src;
     ++ctx->pos;
     return UA_STATUSCODE_GOOD;
 }
 
 FUNC_DECODE_BINARY(Byte) {
     UA_Byte *dst = (UA_Byte*)_dst;
-    UA_CHECK(ctx->pos + sizeof(u8) <= ctx->end,
-             return UA_STATUSCODE_BADDECODINGERROR);
+    UA_CHECK(ctx->pos != ctx->end, return UA_STATUSCODE_BADDECODINGERROR);
     *dst = *ctx->pos;
     ++ctx->pos;
     return UA_STATUSCODE_GOOD;
@@ -225,20 +232,19 @@ FUNC_DECODE_BINARY(Byte) {
 /* UInt16 */
 FUNC_ENCODE_BINARY(UInt16) {
     const UA_UInt16 *src = (const UA_UInt16*)_src;
-    IF_CHECK_BUFSIZE(ctx->pos + sizeof(u16) <= ctx->end) {
+    CHECK_ENCODE_SIZE(2);
 #if UA_BINARY_OVERLAYABLE_INTEGER
-        memcpy(ctx->pos, src, sizeof(u16));
+    memcpy(ctx->pos, src, sizeof(u16));
 #else
-        UA_encode16(*src, ctx->pos);
+    UA_encode16(*src, ctx->pos);
 #endif
-    }
     ctx->pos += 2;
     return UA_STATUSCODE_GOOD;
 }
 
 FUNC_DECODE_BINARY(UInt16) {
     UA_UInt16 *dst = (UA_UInt16*)_dst;
-    UA_CHECK(ctx->pos + sizeof(u16) <= ctx->end,
+    UA_CHECK((size_t)(ctx->end - ctx->pos) >= 2,
              return UA_STATUSCODE_BADDECODINGERROR);
 #if UA_BINARY_OVERLAYABLE_INTEGER
     memcpy(dst, ctx->pos, sizeof(u16));
@@ -252,20 +258,19 @@ FUNC_DECODE_BINARY(UInt16) {
 /* UInt32 */
 FUNC_ENCODE_BINARY(UInt32) {
     const UA_UInt32 *src = (const UA_UInt32*)_src;
-    IF_CHECK_BUFSIZE(ctx->pos + sizeof(u32) <= ctx->end) {
+    CHECK_ENCODE_SIZE(4);
 #if UA_BINARY_OVERLAYABLE_INTEGER
-        memcpy(ctx->pos, src, sizeof(u32));
+    memcpy(ctx->pos, src, sizeof(u32));
 #else
-        UA_encode32(*src, ctx->pos);
+    UA_encode32(*src, ctx->pos);
 #endif
-    }
     ctx->pos += 4;
     return UA_STATUSCODE_GOOD;
 }
 
 FUNC_DECODE_BINARY(UInt32) {
     UA_UInt32 *dst = (UA_UInt32*)_dst;
-    UA_CHECK(ctx->pos + sizeof(u32) <= ctx->end,
+    UA_CHECK((size_t)(ctx->end - ctx->pos) >= 4,
              return UA_STATUSCODE_BADDECODINGERROR);
 #if UA_BINARY_OVERLAYABLE_INTEGER
     memcpy(dst, ctx->pos, sizeof(u32));
@@ -279,13 +284,12 @@ FUNC_DECODE_BINARY(UInt32) {
 /* UInt64 */
 FUNC_ENCODE_BINARY(UInt64) {
     const UA_UInt64 *src = (const UA_UInt64*)_src;
-    IF_CHECK_BUFSIZE(ctx->pos + sizeof(u64) <= ctx->end) {
+    CHECK_ENCODE_SIZE(8);
 #if UA_BINARY_OVERLAYABLE_INTEGER
-        memcpy(ctx->pos, src, sizeof(u64));
+    memcpy(ctx->pos, src, sizeof(u64));
 #else
-        UA_encode64(*src, ctx->pos);
+    UA_encode64(*src, ctx->pos);
 #endif
-    }
     ctx->pos += 8;
     return UA_STATUSCODE_GOOD;
 }
@@ -308,7 +312,7 @@ FUNC_ENCODE_BINARY(DateTime) {
 
 FUNC_DECODE_BINARY(UInt64) {
     UA_UInt64 *dst = (UA_UInt64*)_dst;
-    UA_CHECK(ctx->pos + sizeof(u64) <= ctx->end,
+    UA_CHECK((size_t)(ctx->end - ctx->pos) >= 8,
              return UA_STATUSCODE_BADDECODINGERROR);
 #if UA_BINARY_OVERLAYABLE_INTEGER
     memcpy(dst, ctx->pos, sizeof(u64));
@@ -461,14 +465,12 @@ FUNC_DECODE_BINARY(Double) {
 static status
 Array_encodeBinaryOverlayable(Ctx *ctx, uintptr_t ptr, size_t memSize) {
     /* CalcSize only */
-    if(ctx->end == NULL) {
-        ctx->pos += memSize;
-        return UA_STATUSCODE_GOOD;
-    }
+    if(ctx->end == NULL)
+        return addSize(ctx, memSize);
 
     /* Loop as long as more elements remain than fit into the chunk */
-    while(ctx->end < ctx->pos + memSize) {
-        size_t possible = ((uintptr_t)ctx->end - (uintptr_t)ctx->pos);
+    while(memSize > (size_t)(ctx->end - ctx->pos)) {
+        size_t possible = (size_t)(ctx->end - ctx->pos);
         memcpy(ctx->pos, (void*)ptr, possible);
         ctx->pos += possible;
         ptr += possible;
@@ -611,9 +613,9 @@ FUNC_ENCODE_BINARY(Guid) {
     ret |= ENCODE_DIRECT(&src->data1, UInt32);
     ret |= ENCODE_DIRECT(&src->data2, UInt16);
     ret |= ENCODE_DIRECT(&src->data3, UInt16);
-    IF_CHECK_BUFSIZE(ctx->pos + (8*sizeof(u8)) <= ctx->end) {
-        memcpy(ctx->pos, src->data4, 8*sizeof(u8));
-    }
+    UA_CHECK_STATUS(ret, return ret);
+    CHECK_ENCODE_SIZE(8);
+    memcpy(ctx->pos, src->data4, 8*sizeof(u8));
     ctx->pos += 8;
     return ret;
 }
@@ -624,7 +626,7 @@ FUNC_DECODE_BINARY(Guid) {
     ret |= DECODE_DIRECT(&dst->data1, UInt32);
     ret |= DECODE_DIRECT(&dst->data2, UInt16);
     ret |= DECODE_DIRECT(&dst->data3, UInt16);
-    UA_CHECK(ctx->pos + (8*sizeof(u8)) <= ctx->end,
+    UA_CHECK((size_t)(ctx->end - ctx->pos) >= 8,
              return UA_STATUSCODE_BADDECODINGERROR);
     memcpy(dst->data4, ctx->pos, 8*sizeof(u8));
     ctx->pos += 8;
@@ -807,7 +809,7 @@ FUNC_ENCODE_BINARY(ExpandedNodeId) {
 FUNC_DECODE_BINARY(ExpandedNodeId) {
     UA_ExpandedNodeId *dst = (UA_ExpandedNodeId*)_dst;
     /* Decode the encoding mask */
-    UA_CHECK(ctx->pos + 1 <= ctx->end, return UA_STATUSCODE_BADDECODINGERROR);
+    UA_CHECK(ctx->pos != ctx->end, return UA_STATUSCODE_BADDECODINGERROR);
     u8 encoding = *ctx->pos;
 
     /* Decode the NodeId */
@@ -1301,7 +1303,7 @@ Variant_decodeBinaryUnwrapExtensionObjectArray(Ctx *ctx, void *UA_RESTRICT *UA_R
 
     for(size_t i = 0; i < length; i++) {
         compare_header.data = ctx->pos;
-        UA_CHECK(compare_header.data + compare_header.length <= ctx->end,
+        UA_CHECK(compare_header.length <= (size_t)(ctx->end - ctx->pos),
                  return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
         if(!UA_ByteString_equal(&header, &compare_header)) {
             /* Different member types, decode as ExtensionObject array */
@@ -1824,6 +1826,7 @@ UA_encodeBinaryInternal(const void *src, const UA_DataType *type,
     memset(&ctx, 0, sizeof(Ctx));
     ctx.pos = *bufPos;
     ctx.end = *bufEnd;
+    UA_assert(ctx.pos && ctx.end && ctx.pos <= ctx.end);
     ctx.depth = 0;
     ctx.exchangeBufferCallback = exchangeCallback;
     ctx.exchangeBufferCallbackHandle = exchangeHandle;
@@ -1846,12 +1849,14 @@ UA_encodeBinaryInternal(const void *src, const UA_DataType *type,
 static status
 calcSizeBinaryInternal(const void *p, const UA_DataType *type,
                        UA_EncodeBinaryOptions *options, size_t *size) {
-    /* A non-null sentinel keeps sizing pointer arithmetic well-defined. */
-    u8 *pos = (u8*)(uintptr_t)1u;
-    const u8 *posEnd = NULL;
-    status res = UA_encodeBinaryInternal(p, type, &pos, &posEnd, options, NULL, NULL);
+    if(!p || !type)
+        return UA_STATUSCODE_BADENCODINGERROR;
+    Ctx ctx = {0};
+    if(options)
+        ctx.opts.namespaceMapping = options->namespaceMapping;
+    status res = encodeWithExchangeBuffer(&ctx, p, type);
     if(res == UA_STATUSCODE_GOOD)
-        *size = (size_t)((uintptr_t)pos - 1u);
+        *size = ctx.encodedSize;
     return res;
 }
 
@@ -2105,8 +2110,7 @@ UA_decodeBinary(const UA_ByteString *inBuf,
  * Compute the Message Size
  * ------------------------
  * The following methods are used to compute the length of a datum in binary
- * encoding. If the end-ptr is NULL, then the normal encoding functions do not
- * throw an error when the buffer limits are exceeded. */
+ * encoding. With a NULL end pointer the encoder counts bytes in encodedSize. */
 
 size_t
 UA_calcSizeBinary(const void *p, const UA_DataType *type,
