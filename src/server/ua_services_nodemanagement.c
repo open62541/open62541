@@ -1217,7 +1217,8 @@ instantiateDeclaredChild(UA_Server *server,
         newItem.targetNodeId = rd->nodeId;
         newItem.targetNodeClass = UA_NODECLASS_METHOD;
         UA_StatusCode retval;
-        addReferenceItem(server, session, &newItem, &retval);
+        /* Sharing the Method is part of instantiating the parent. */
+        addReferenceItem(server, &server->adminSession, &newItem, &retval);
         return retval;
     }
     return instantiateNewChild(server, destinationNodeId, rd);
@@ -1237,8 +1238,7 @@ instantiateMethodChild(UA_Server *server, const UA_NodeId *parent,
                 return instantiateNewChild(server, parent, child);
 
             /* Other properties are shared with the Method declaration. */
-            return addRefWithSession(server, currentSession(server), parent, &child->referenceTypeId,
-                                     &child->nodeId.nodeId, true);
+            return addRef(server, *parent, child->referenceTypeId, child->nodeId.nodeId, true);
         }
 
         /* Includes HasOptionalInputArgumentDescription and its subtypes. */
@@ -1496,7 +1496,9 @@ addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
         }
     }
 
-    /* Add reference to the parent */
+    /* addNode_raw checked the requested parent. The inverse reference and
+     * HasTypeDefinition are part of construction, also for instance children.
+     * They do not require AddReference on the new node. */
     if(!UA_NodeId_isNull(parentNodeId)) {
         if(UA_NodeId_isNull(referenceTypeId)) {
             logAddNode(server, nodeId,
@@ -1505,8 +1507,7 @@ addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
             goto cleanup;
         }
 
-        retval = addRefWithSession(server, session, &head->nodeId, referenceTypeId,
-                                   parentNodeId, false);
+        retval = addRef(server, head->nodeId, *referenceTypeId, *parentNodeId, false);
         if(retval != UA_STATUSCODE_GOOD) {
             logAddNode(server, nodeId,
                        "Adding reference to parent failed");
@@ -1518,8 +1519,7 @@ addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
     if(head->nodeClass == UA_NODECLASS_VARIABLE ||
        head->nodeClass == UA_NODECLASS_OBJECT) {
         UA_assert(type != NULL); /* see above */
-        retval = addRefWithSession(server, session, &head->nodeId, &hasTypeDefinition,
-                                   typeDefinitionId, true);
+        retval = addRef(server, head->nodeId, hasTypeDefinition, *typeDefinitionId, true);
         if(retval != UA_STATUSCODE_GOOD) {
             logAddNode(server, nodeId,
                        "Adding a reference to the type definition failed");
@@ -1555,6 +1555,21 @@ addNode_raw(UA_Server *server, void *nodeContext,
     CHECK_NODE_CHANGE(server, session, allowAddNode, item, allowed);
     if(!allowed) {
         return UA_STATUSCODE_BADUSERACCESSDENIED;
+    }
+
+    /* The reference from the parent modifies the parent: require AddReference
+     * there. Only for the requested Node, not for instantiated children. */
+    if(!UA_NodeId_isNull(&item->parentNodeId.nodeId)) {
+        UA_AddReferencesItem parentRef;
+        UA_AddReferencesItem_init(&parentRef);
+        parentRef.sourceNodeId = item->parentNodeId.nodeId;
+        parentRef.referenceTypeId = item->referenceTypeId;
+        parentRef.isForward = true;
+        parentRef.targetNodeId.nodeId = item->requestedNewNodeId.nodeId;
+        parentRef.targetNodeClass = item->nodeClass;
+        CHECK_NODE_CHANGE(server, session, allowAddReference, &parentRef, allowed);
+        if(!allowed)
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
     /* Check the NamespaceIndex */
@@ -1684,8 +1699,7 @@ checkSetBrowseName(UA_Server *server, UA_AddNodesItem *item) {
 /* Prepare the node, then add it to the nodestore */
 static UA_StatusCode
 Operation_addNode_begin(UA_Server *server, void *nodeContext,
-                        const UA_AddNodesItem *item, const UA_NodeId *parentNodeId,
-                        const UA_NodeId *referenceTypeId, UA_NodeId *outNewNodeId) {
+                        const UA_AddNodesItem *item, UA_NodeId *outNewNodeId) {
     /* Create a temporary NodeId if none is returned */
     UA_NodeId newId;
     if(!outNewNodeId) {
@@ -1706,8 +1720,8 @@ Operation_addNode_begin(UA_Server *server, void *nodeContext,
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    retval = addNode_prepare(server, outNewNodeId, parentNodeId,
-                             referenceTypeId, &item->typeDefinition.nodeId);
+    retval = addNode_prepare(server, outNewNodeId, &item->parentNodeId.nodeId,
+                             &item->referenceTypeId, &item->typeDefinition.nodeId);
     if(retval != UA_STATUSCODE_GOOD || outNewNodeId == &newId)
         UA_NodeId_clear(outNewNodeId);
 
@@ -2114,8 +2128,6 @@ Operation_addNode(UA_Server *server,
     UA_AddNodesResult *result = (UA_AddNodesResult*)response;
     beginModelChange(server);
     result->statusCode = Operation_addNode_begin(server, nodeContext, item,
-                                                 &item->parentNodeId.nodeId,
-                                                 &item->referenceTypeId,
                                                  &result->addedNodeId);
     if(result->statusCode == UA_STATUSCODE_GOOD) {
         result->statusCode = addNode_finish(server, &result->addedNodeId);
@@ -2313,14 +2325,15 @@ addNode_begin(UA_Server *server, const UA_NodeClass nodeClass,
     item.nodeClass = nodeClass;
     item.requestedNewNodeId.nodeId = requestedNewNodeId;
     item.browseName = browseName;
+    item.parentNodeId.nodeId = parentNodeId;
+    item.referenceTypeId = referenceTypeId;
     item.typeDefinition.nodeId = typeDefinition;
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes,
                                         (void*)(uintptr_t)attr, attributeType);
     UA_StatusCode res;
     if(!getServiceSession(server, &res))
         return res;
-    return Operation_addNode_begin(server, nodeContext, &item,
-                                   &parentNodeId, &referenceTypeId, outNewNodeId);
+    return Operation_addNode_begin(server, nodeContext, &item, outNewNodeId);
 }
 
 UA_StatusCode
@@ -2547,9 +2560,11 @@ autoDeleteChildren(struct DeleteChildrenContext *ctx, const UA_NodeHead *head) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* Already authorized. The incoming references are removed regardless of the
+ * RemoveReference right, they would dangle otherwise. */
 static UA_StatusCode
-deleteNodeSet(UA_Server *server, UA_Session *session,
-              UA_Byte owner, UA_Boolean removeTargetRefs, RefTree *refTree) {
+deleteNodeSet(UA_Server *server, UA_Byte owner, UA_Boolean removeTargetRefs,
+              RefTree *refTree) {
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     /* Delete the nodes based on the RefTree entries */
     for(size_t i = refTree->size; i > 0; --i) {
@@ -2568,16 +2583,9 @@ deleteNodeSet(UA_Server *server, UA_Session *session,
         /* Everything that dereferences member must happen before the node is
          * released; remove by the RefTree's own NodeId copy afterwards. */
         if(removeTargetRefs)
-            removeIncomingReferences(server, session, &member->head);
+            removeIncomingReferences(server, &server->adminSession, &member->head);
         UA_NODESTORE_RELEASE(server, member);
         const UA_NodeId *id = &refTree->targets[i-1].nodeId;
-        /* The access hook for incoming references can transfer the node. */
-        if(removeTargetRefs && session != &server->adminSession &&
-           server->config.accessControl.allowDeleteReference) {
-            UA_Byte current;
-            if(getNodeOwnerIndex(server, id, &current) != UA_STATUSCODE_GOOD || current != owner)
-                continue;
-        }
         UA_Nodestore *ns = server->config.nodestore;
         UA_StatusCode ret = ns->removeNode(ns, id);
         if(ret == UA_STATUSCODE_GOOD)
@@ -2679,7 +2687,7 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
     res = buildDeleteNodeSet(&ctx, session, item, driver);
     if(res == UA_STATUSCODE_GOOD && mode != DELETE_CHECK && tree.size > 0) {
         deconstructNodeSet(server, session, ctx.owner, &tree);
-        res = deleteNodeSet(server, session, ctx.owner, item->deleteTargetReferences, &tree);
+        res = deleteNodeSet(server, ctx.owner, item->deleteTargetReferences, &tree);
     }
     releaseNodeOwner(server, ctx.owner);
     RefTree_clear(&tree);
@@ -3423,10 +3431,9 @@ addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
     item.nodeClass = UA_NODECLASS_VARIABLE;
     item.requestedNewNodeId.nodeId = requestedNewNodeId;
     item.browseName = browseName;
-    UA_ExpandedNodeId typeDefinitionId;
-    UA_ExpandedNodeId_init(&typeDefinitionId);
-    typeDefinitionId.nodeId = typeDefinition;
-    item.typeDefinition = typeDefinitionId;
+    item.parentNodeId.nodeId = parentNodeId;
+    item.referenceTypeId = referenceTypeId;
+    item.typeDefinition.nodeId = typeDefinition;
     UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, (void*)(uintptr_t)attr,
                                         &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES]);
     UA_NodeId newNodeId;

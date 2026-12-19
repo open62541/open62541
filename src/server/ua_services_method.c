@@ -17,9 +17,6 @@
 #include "ua_services.h"
 #include "ua_server_internal.h"
 
-
-#define UA_MAX_METHOD_ARGUMENTS 64
-
 struct GetArgumentsNodeContext {
     UA_Server *server;
     UA_String withBrowseName;

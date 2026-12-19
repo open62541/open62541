@@ -99,13 +99,14 @@ callServerConfigurationMethod(UA_UInt32 methodId, size_t inputSize,
     return res;
 }
 
-/* The UpdateCertificate Method with the test certificate and key */
+/* The UpdateCertificate Method with the test certificate. An empty
+ * privateKey updates the certificate without a key. */
 static UA_StatusCode
-callUpdateCertificate(UA_NodeId *certificateGroupId,
-                      UA_NodeId *certificateTypeId) {
+callUpdateCertificateWithKey(UA_NodeId *certificateGroupId,
+                             UA_NodeId *certificateTypeId,
+                             UA_String privateKeyFormat,
+                             UA_ByteString privateKey) {
     UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
-    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
-    UA_String privateKeyFormat = UA_STRING_STATIC("PKCS8");
 
     UA_Variant input[6];
     memset(input, 0, sizeof(input));
@@ -122,6 +123,15 @@ callUpdateCertificate(UA_NodeId *certificateGroupId,
                          &UA_TYPES[UA_TYPES_BYTESTRING]);
     return callServerConfigurationMethod(
         UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE, 6, input);
+}
+
+/* The UpdateCertificate Method with the test certificate and key */
+static UA_StatusCode
+callUpdateCertificate(UA_NodeId *certificateGroupId,
+                      UA_NodeId *certificateTypeId) {
+    UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
+    return callUpdateCertificateWithKey(certificateGroupId, certificateTypeId,
+                                        UA_STRING("PKCS8"), privateKey);
 }
 
 static UA_StatusCode
@@ -1177,6 +1187,228 @@ START_TEST(signingRequestMethodReturnsMatchingPublicKey) {
         UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL), UA_STATUSCODE_BADNOTHINGTODO);
 } END_TEST
 
+/* The SupportedPrivateKeyFormats of the ServerConfiguration */
+static size_t
+readSupportedPrivateKeyFormats(UA_String *formats, size_t formatsSize) {
+    UA_Variant value;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Server_readValue(server, UA_NODEID_NUMERIC(0,
+                          UA_NS0ID_SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS),
+                          &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_STRING]));
+    size_t size = value.arrayLength;
+    ck_assert_uint_le(size, formatsSize);
+    for(size_t i = 0; i < size; i++)
+        ck_assert_uint_eq(UA_String_copy(&((UA_String*)value.data)[i],
+                                         &formats[i]), UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&value);
+    return size;
+}
+
+static void
+setPrivateKeyFormats(UA_String *formats, size_t formatsSize) {
+    UA_Variant value;
+    UA_Variant_setArray(&value, formats, formatsSize, &UA_TYPES[UA_TYPES_STRING]);
+    ck_assert_uint_eq(UA_KeyValueMap_set(&receiver->drv.params,
+                          UA_QUALIFIEDNAME(0, "private-key-formats"), &value),
+                      UA_STATUSCODE_GOOD);
+}
+
+/* By default, a PrivateKey can be pushed as PEM or PKCS8 */
+START_TEST(privateKeyFormatsDefault) {
+    startup();
+    UA_String pem = UA_STRING_STATIC("PEM");
+    UA_String pkcs8 = UA_STRING_STATIC("PKCS8");
+    UA_String formats[2];
+    ck_assert_uint_eq(readSupportedPrivateKeyFormats(formats, 2), 2);
+    ck_assert(UA_String_equal(&formats[0], &pem));
+    ck_assert(UA_String_equal(&formats[1], &pkcs8));
+    UA_String_clear(&formats[0]);
+    UA_String_clear(&formats[1]);
+    ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
+                                            &rsaSha256CertificateType),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+static UA_StatusCode
+callUpdateCertificateWithEncoding(UA_String privateKeyFormat, UA_Boolean pem);
+
+/* Without supported formats, a PrivateKey cannot be pushed (Part 12, 7.10.3).
+ * A certificate for the key of the Server is still accepted. */
+START_TEST(privateKeyFormatsEmpty) {
+    setPrivateKeyFormats(NULL, 0);
+    startup();
+    UA_String formats[2];
+    ck_assert_uint_eq(readSupportedPrivateKeyFormats(formats, 2), 0);
+    /* The application itself can still set the key */
+    ck_assert_uint_eq(updateCertificate(), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callUpdateCertificateWithEncoding(UA_STRING("PKCS8"), false),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(callUpdateCertificateWithEncoding(UA_STRING("PEM"), true),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(callUpdateCertificateWithKey(&defaultApplicationGroup,
+                                                   &rsaSha256CertificateType,
+                                                   UA_STRING_NULL,
+                                                   UA_BYTESTRING_NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Only the configured formats are accepted and advertised */
+START_TEST(privateKeyFormatsSubset) {
+    UA_String pem = UA_STRING_STATIC("PEM");
+    setPrivateKeyFormats(&pem, 1);
+    startup();
+    UA_String formats[2];
+    ck_assert_uint_eq(readSupportedPrivateKeyFormats(formats, 2), 1);
+    ck_assert(UA_String_equal(&formats[0], &pem));
+    UA_String_clear(&formats[0]);
+    ck_assert_uint_eq(callUpdateCertificate(&defaultApplicationGroup,
+                                            &rsaSha256CertificateType),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+} END_TEST
+
+/* PEM is the Base64 encoding of the DER between a header and a footer line */
+static UA_ByteString
+derToPem(UA_ByteString der, const char *header, const char *footer) {
+    const size_t lineLength = 64;
+    UA_String base64 = UA_STRING_NULL;
+    ck_assert_uint_eq(UA_ByteString_toBase64(&der, &base64), UA_STATUSCODE_GOOD);
+
+    UA_ByteString pem;
+    size_t lines = (base64.length + lineLength - 1) / lineLength;
+    ck_assert_uint_eq(UA_ByteString_allocBuffer(&pem, strlen(header) +
+                          base64.length + lines + strlen(footer)),
+                      UA_STATUSCODE_GOOD);
+    UA_Byte *pos = pem.data;
+    memcpy(pos, header, strlen(header));
+    pos += strlen(header);
+    for(size_t i = 0; i < base64.length; i += lineLength) {
+        size_t length = base64.length - i;
+        if(length > lineLength)
+            length = lineLength;
+        memcpy(pos, &base64.data[i], length);
+        pos += length;
+        *pos++ = '\n';
+    }
+    memcpy(pos, footer, strlen(footer));
+    pos += strlen(footer);
+    ck_assert_ptr_eq(pos, pem.data + pem.length);
+    UA_String_clear(&base64);
+    return pem;
+}
+
+/* UpdateCertificate with KEY_DER_DATA, a PKCS #8 PrivateKeyInfo, encoded as PEM
+ * or as PKCS8. The key always matches the certificate. Only its encoding and
+ * the PrivateKeyFormat argument differ. */
+static UA_StatusCode
+callUpdateCertificateWithEncoding(UA_String privateKeyFormat, UA_Boolean pem) {
+    UA_ByteString der = {KEY_DER_LENGTH, KEY_DER_DATA};
+    UA_ByteString privateKey;
+    if(pem)
+        privateKey = derToPem(der, "-----BEGIN PRIVATE KEY-----\n",
+                              "-----END PRIVATE KEY-----\n");
+    else
+        ck_assert_uint_eq(UA_ByteString_copy(&der, &privateKey),
+                          UA_STATUSCODE_GOOD);
+    UA_StatusCode res =
+        callUpdateCertificateWithKey(&defaultApplicationGroup,
+                                     &rsaSha256CertificateType,
+                                     privateKeyFormat, privateKey);
+    UA_ByteString_clear(&privateKey);
+    return res;
+}
+
+/* The combinations of the PrivateKeyFormat argument with the configured
+ * formats. The PrivateKeyFormat is supported in all of them. */
+static const struct {
+    const char *format;
+    UA_Boolean onlyFormat; /* The other format is not supported */
+} privateKeyFormatCases[4] = {
+    {"PEM", false}, {"PKCS8", false}, {"PEM", true}, {"PKCS8", true}
+};
+
+static UA_String
+startupWithPrivateKeyFormatCase(int i) {
+    UA_String format = UA_STRING((char*)(uintptr_t)privateKeyFormatCases[i].format);
+    if(privateKeyFormatCases[i].onlyFormat)
+        setPrivateKeyFormats(&format, 1);
+    startup();
+    return format;
+}
+
+/* A PrivateKey in the format of the PrivateKeyFormat argument is accepted */
+START_TEST(privateKeyFormatMatchesKey) {
+    UA_String format = startupWithPrivateKeyFormatCase(_i);
+    UA_String pem = UA_STRING_STATIC("PEM");
+    ck_assert_uint_eq(callUpdateCertificateWithEncoding(
+                          format, UA_String_equal(&format, &pem)),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* The PrivateKey is encoded in the PrivateKeyFormat (Part 12, 7.10.5). A key in
+ * the other format is refused, also if the other format is supported as well.
+ * Otherwise a key in a format that is not supported is accepted if the Client
+ * declares a supported one. */
+START_TEST(privateKeyFormatDiffersFromKey) {
+    UA_String format = startupWithPrivateKeyFormatCase(_i);
+    UA_String pem = UA_STRING_STATIC("PEM");
+    ck_assert_uint_eq(callUpdateCertificateWithEncoding(
+                          format, !UA_String_equal(&format, &pem)),
+                      UA_STATUSCODE_BADNOTSUPPORTED);
+    /* No transaction was started */
+    ck_assert_uint_eq(callServerConfigurationMethod(
+                          UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL),
+                      UA_STATUSCODE_BADNOTHINGTODO);
+} END_TEST
+
+/* Both formats stand for a PKCS #8 key (Part 12, 7.10.3). The PKCS #1 and SEC 1
+ * keys are valid and in the right encoding (DER or PEM), but refused. */
+START_TEST(privateKeyFormatRequiresPkcs8) {
+    startup();
+    /* The PKCS #1 key is the content of the last element of the PKCS #8 key */
+    UA_ByteString pkcs1 = {KEY_DER_LENGTH - 26, &KEY_DER_DATA[26]};
+    UA_ByteString sec1 = {KEY_P256_DER_LENGTH, KEY_P256_DER_DATA};
+    UA_ByteString der = (_i < 2) ? pkcs1 : sec1;
+    UA_ByteString pem = (_i < 2) ?
+        derToPem(pkcs1, "-----BEGIN RSA PRIVATE KEY-----\n",
+                 "-----END RSA PRIVATE KEY-----\n") :
+        derToPem(sec1, "-----BEGIN EC PRIVATE KEY-----\n",
+                 "-----END EC PRIVATE KEY-----\n");
+    UA_Boolean usePem = (_i % 2 == 1);
+    UA_ByteString privateKey = usePem ? pem : der;
+    ck_assert_uint_eq(UA_CertificateUtils_checkPrivateKey(&privateKey),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callUpdateCertificateWithKey(&defaultApplicationGroup,
+                          &rsaSha256CertificateType,
+                          usePem ? UA_STRING("PEM") : UA_STRING("PKCS8"),
+                          privateKey), UA_STATUSCODE_BADNOTSUPPORTED);
+    UA_ByteString_clear(&pem);
+} END_TEST
+
+/* An unknown format or a scalar parameter fails the start of the receiver.
+ * The PushManagement is then not available at all. */
+START_TEST(privateKeyFormatsInvalid) {
+    if(_i == 0) {
+        UA_String pfx = UA_STRING_STATIC("PFX");
+        setPrivateKeyFormats(&pfx, 1);
+    } else {
+        UA_String pem = UA_STRING_STATIC("PEM");
+        ck_assert_uint_eq(UA_KeyValueMap_setScalar(&receiver->drv.params,
+                              UA_QUALIFIEDNAME(0, "private-key-formats"), &pem,
+                              &UA_TYPES[UA_TYPES_STRING]), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    serverStarted = true;
+    ck_assert_uint_ne(receiver->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(updateCertificate(), UA_STATUSCODE_BADINVALIDSTATE);
+} END_TEST
+
 int
 main(void) {
     Suite *suite = suite_create("GDS Receiver lifecycle");
@@ -1192,6 +1424,13 @@ main(void) {
     tcase_add_test(tc, lockedMethodRollsBackReceiverStartup);
     tcase_add_test(tc, retryReceiverCleanup);
     tcase_add_test(tc, removeStoppedReceiver);
+    tcase_add_test(tc, privateKeyFormatsDefault);
+    tcase_add_test(tc, privateKeyFormatsEmpty);
+    tcase_add_test(tc, privateKeyFormatsSubset);
+    tcase_add_loop_test(tc, privateKeyFormatMatchesKey, 0, 4);
+    tcase_add_loop_test(tc, privateKeyFormatDiffersFromKey, 0, 4);
+    tcase_add_loop_test(tc, privateKeyFormatRequiresPkcs8, 0, 4);
+    tcase_add_loop_test(tc, privateKeyFormatsInvalid, 0, 2);
 #ifdef UA_ENABLE_RBAC
     tcase_add_test(tc, failedRoleSetupKeepsMethods);
 #endif

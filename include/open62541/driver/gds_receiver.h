@@ -59,6 +59,17 @@
  *    it and removes the Property the receiver added; otherwise at least
  *    0.0001. Another type fails the start with Bad_InvalidArgument.
  *
+ * 0:private-key-formats [String array]
+ *    The PrivateKey formats that the UpdateCertificate Method accepts, out of
+ *    "PEM" and "PKCS8" (default: both). Published as the
+ *    SupportedPrivateKeyFormats of the ServerConfiguration. An empty array
+ *    disables pushing a PrivateKey (Part 12, 7.10.3), for example when the
+ *    key is kept in a TPM or HSM. UpdateCertificate then returns
+ *    Bad_NotSupported for a PrivateKey and accepts only a certificate for a
+ *    key of the Server, such as the key of the last CreateSigningRequest.
+ *    UA_GDSReceiver_updateCertificate() is not restricted. An unknown format
+ *    or another type fails the start with Bad_InvalidArgument.
+ *
  * Create the driver with UA_GDSReceiver_new() and attach its ``drv`` member to
  * the server with UA_Server_addDriver() before calling
  * UA_Server_run_startup(). A server can have at most one GDS Receiver driver.

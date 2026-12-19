@@ -192,6 +192,8 @@ Service_HistoryUpdate(UA_Server *server,
 #endif
 
 /** Method Service Set **/
+#define UA_MAX_METHOD_ARGUMENTS 64
+
 UA_Boolean
 Service_Call(UA_Server *server,
              const void *request /* UA_CallRequest */, void *response /* UA_CallResponse */);

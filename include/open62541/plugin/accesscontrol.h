@@ -98,7 +98,10 @@ struct UA_AccessControl {
                                const UA_NodeId *sessionId, void *sessionContext,
                                const UA_AddNodesItem *item);
 
-    /* Allow adding a reference */
+    /* Check the source of an explicit AddReferences request. AddNodes also
+     * checks the requested parent as source before creating the node. The
+     * server creates the inverse parent reference, type definition and
+     * instance children without further calls to this hook. */
     UA_Boolean (*allowAddReference)(UA_Server *server, UA_AccessControl *ac,
                                     const UA_NodeId *sessionId, void *sessionContext,
                                     const UA_AddReferencesItem *item);
