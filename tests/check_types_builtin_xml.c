@@ -2429,16 +2429,25 @@ END_TEST
 
 // ---------------------------DECODE-------------------------------------
 
+START_TEST(UA_tokenizer_error_xml_decode) {
+    UA_ByteString buf = UA_STRING("<Boolean>");
+    UA_Boolean out = true;
+    UA_StatusCode ret = UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_BOOLEAN], NULL);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert(!out);
+} END_TEST
+
 #if SIZE_MAX > UINT_MAX
 START_TEST(UA_oversize_input_xml_decode) {
     UA_Byte dummy = 0;
     UA_ByteString buf = {(size_t)UINT_MAX + 1, &dummy};
-    UA_Boolean out = false;
+    UA_Boolean out = true;
 
     UA_StatusCode retval =
         UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_BOOLEAN], NULL);
 
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+    ck_assert(!out);
 }
 END_TEST
 #endif
@@ -4818,6 +4827,7 @@ static Suite *testSuite_builtin_xml(void) {
     suite_add_tcase(s, tc_xml_encode);
 
     TCase *tc_xml_decode = tcase_create("xml_decode");
+    tcase_add_test(tc_xml_decode, UA_tokenizer_error_xml_decode);
 
 #if SIZE_MAX > UINT_MAX
     tcase_add_test(tc_xml_decode, UA_oversize_input_xml_decode);
