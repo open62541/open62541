@@ -433,12 +433,11 @@ UA_CreateCertificate(const UA_Logger *logger, const UA_String *subject,
         goto cleanup;
     }
 
-    /* ECC certificates need keyAgreement for ECDH instead of keyEncipherment.
-     * The certificate is self-signed and therefore also includes keyCertSign
-     * (Part 6, 6.2.2). */
+    /* Part 6, 6.2.2 recommends only digitalSignature for ECC keys. The key
+     * agreement uses EphemeralKeys (Part 6, 6.8.1). The certificate is
+     * self-signed and therefore also includes keyCertSign. */
     unsigned int keyUsageFlags = keyTypeEC
-        ? (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
-           MBEDTLS_X509_KU_KEY_AGREEMENT | MBEDTLS_X509_KU_KEY_CERT_SIGN)
+        ? (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_CERT_SIGN)
         : (MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_NON_REPUDIATION |
            MBEDTLS_X509_KU_KEY_ENCIPHERMENT | MBEDTLS_X509_KU_DATA_ENCIPHERMENT |
            MBEDTLS_X509_KU_KEY_CERT_SIGN);
