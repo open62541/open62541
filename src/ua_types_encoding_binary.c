@@ -2055,10 +2055,15 @@ status
 UA_decodeBinaryInternal(const UA_ByteString *src, size_t *offset,
                         void *dst, const UA_DataType *type,
                         UA_DecodeBinaryOptions *options) {
-    /* Set up the context */
+    UA_assert(*offset <= src->length);
+    UA_assert(src->data || src->length == 0);
+
+    /* Use a valid base for pointer arithmetic even for an empty input. */
+    u8 empty;
+    u8 *data = src->length ? src->data : &empty;
     Ctx ctx;
-    ctx.pos = &src->data[*offset];
-    ctx.end = &src->data[src->length];
+    ctx.pos = data + *offset;
+    ctx.end = data + src->length;
     ctx.depth = 0;
     if(options)
         ctx.opts = *options;
@@ -2071,7 +2076,7 @@ UA_decodeBinaryInternal(const UA_ByteString *src, size_t *offset,
 
     if(UA_LIKELY(ret == UA_STATUSCODE_GOOD)) {
         /* Set the new offset */
-        *offset = (size_t)(ctx.pos - src->data) / sizeof(u8);
+        *offset = (size_t)(ctx.pos - data);
         if(options)
             options->decodedLength = *offset;
     } else {
