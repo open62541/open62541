@@ -150,12 +150,28 @@ START_TEST(encodeTwoStringsIntoTenChunksShallWork) {
     UA_String_clear(&string);
 } END_TEST
 
+START_TEST(exchangeBufferTooSmallForGuid) {
+    UA_Guid guid = {0};
+    UA_Byte first[8], second[8];
+    UA_ByteString chunks[] = {{sizeof(first), first}, {sizeof(second), second}};
+    buffers = chunks;
+    bufIndex = counter = dataCount = 0;
+    UA_Byte *pos = first;
+    const UA_Byte *end = first + sizeof(first);
+    UA_StatusCode ret = UA_encodeBinaryInternal(&guid, &UA_TYPES[UA_TYPES_GUID],
+                                                &pos, &end, NULL, sendChunkMockUp, NULL);
+    buffers = NULL;
+    ck_assert_uint_eq(counter, 1);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_BADENCODINGERROR);
+} END_TEST
+
 int main(void) {
     Suite *s = suite_create("Chunked encoding");
     TCase *tc_message = tcase_create("encode chunking");
     tcase_add_test(tc_message,encodeArrayIntoFiveChunksShallWork);
     tcase_add_test(tc_message,encodeStringIntoFiveChunksShallWork);
     tcase_add_test(tc_message,encodeTwoStringsIntoTenChunksShallWork);
+    tcase_add_test(tc_message, exchangeBufferTooSmallForGuid);
     suite_add_tcase(s, tc_message);
 
     SRunner *sr = srunner_create(s);

@@ -616,7 +616,7 @@ static UA_StatusCode allocBuffer(UA_ConnectionManager *cm, uintptr_t id,
                                  UA_ByteString *buf, size_t size) {
     WSConnection *c = findConnection((WSManager*)cm, id);
     if(c && c->sendMaxMessageSize > 0 && size > c->sendMaxMessageSize)
-        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        return UA_STATUSCODE_BADOUTOFRANGE;
     if(size > SIZE_MAX - sizeof(WSMessage) - LWS_PRE)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     WSMessage *msg = (WSMessage*)UA_malloc(sizeof(WSMessage) + LWS_PRE + size);
@@ -648,7 +648,7 @@ static UA_StatusCode sendConnection(UA_ConnectionManager *cm, uintptr_t id,
     WSMessage *msg = (WSMessage*)(buf->data - LWS_PRE) - 1;
     if(buf->length > msg->size) {
         freeBuffer(cm, id, buf);
-        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
     /* The caller can shorten the allocated buffer to the encoded message.
      * Send exactly that length as one WebSocket message. */
@@ -659,8 +659,11 @@ static UA_StatusCode sendConnection(UA_ConnectionManager *cm, uintptr_t id,
         UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
                        "WebSocket %lu\t| Outgoing queue limit exceeded",
                        (unsigned long)id);
+        /* BadEncodingLimitsExceeded is reserved for the encoder's chunk retry. */
+        UA_StatusCode ret = (msg->size > c->sendMaxQueueSize) ?
+            UA_STATUSCODE_BADOUTOFRANGE : UA_STATUSCODE_BADWOULDBLOCK;
         freeBuffer(cm, id, buf);
-        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        return ret;
     }
     *buf = UA_BYTESTRING_NULL;
     TAILQ_INSERT_TAIL(&c->outgoing, msg, next);
