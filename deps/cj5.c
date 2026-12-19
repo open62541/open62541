@@ -125,8 +125,11 @@ cj5__parse_string(cj5__parser *parser) {
             return;
         }
 
-        // Unescaped newlines are forbidden
-        if(c == '\n') {
+        // Unescaped control characters are forbidden. This includes the
+        // newline. cj5_get_str rejects the same set in the second pass. But
+        // the raw token content is also read without unescaping (for numbers
+        // that are encoded as a string). So reject them already here.
+        if((unsigned char)c < ' ' || (unsigned char)c == 127) {
             parser->error = CJ5_ERROR_INVALID;
             return;
         }
