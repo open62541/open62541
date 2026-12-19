@@ -97,8 +97,9 @@ UA_encodeBinaryInternal(const void *src, const UA_DataType *type,
  * reentrant and can be safely called from signal handlers or interrupts.
  *
  * @param src The buffer with the binary encoded value. Must not be NULL.
- * @param offset The current position in the buffer. Must not be NULL. The value
- *        is advanced as decoding progresses.
+ *        Only an empty buffer may have a NULL data pointer.
+ * @param offset The current position in the buffer. Must not be NULL and
+ *        *offset must not exceed src->length. Advanced on success.
  * @param dst The target value. Must not be NULL. The target is assumed to have
  *        size type->memSize. The value is reset to zero before decoding. If
  *        decoding fails, members are deleted and the value is reset (zeroed)

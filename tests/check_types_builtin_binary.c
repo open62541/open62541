@@ -1099,6 +1099,20 @@ START_TEST(binary_decode_truncated) {
     ck_assert(res != UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(binary_decode_empty_structure_from_null_buffer) {
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_DataType empty = {0};
+    empty.memSize = sizeof(UA_Byte);
+    empty.typeKind = UA_DATATYPEKIND_STRUCTURE;
+    UA_Byte dst = 42;
+    UA_DecodeBinaryOptions options = {0};
+    options.decodedLength = 1;
+    ck_assert_uint_eq(UA_decodeBinary(&buf, &dst, &empty, &options),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(options.decodedLength, 0);
+    ck_assert_uint_eq(dst, 0);
+} END_TEST
+
 START_TEST(binary_decode_empty) {
     UA_ByteString buf;
     UA_ByteString_init(&buf);
@@ -1381,6 +1395,7 @@ int main(void) {
     tcase_add_test(tc_misc, binary_calcsize);
     tcase_add_test(tc_misc, binary_find_datatype_by_binary);
     tcase_add_test(tc_misc, binary_decode_truncated);
+    tcase_add_test(tc_misc, binary_decode_empty_structure_from_null_buffer);
     tcase_add_test(tc_misc, binary_decode_empty);
     tcase_add_test(tc_misc, binary_array_strings);
     tcase_add_test(tc_misc, binary_encode_nullSource_rejected);
