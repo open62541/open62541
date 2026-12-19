@@ -347,6 +347,30 @@ START_TEST(Server_createEventMonitoredItemEx_noSelectClauses) {
     ck_assert_uint_eq(res.monitoredItemId, 0);
 } END_TEST
 
+START_TEST(eventFilterSelectBoundary) {
+    const size_t counts[] = {64, 65, 85, 128, 129};
+    for(size_t j = 0; j < sizeof(counts)/sizeof(counts[0]); ++j) {
+        UA_EventFilter filter;
+        UA_EventFilter_init(&filter);
+        filter.selectClausesSize = counts[j];
+        filter.selectClauses = (UA_SimpleAttributeOperand*)UA_Array_new(
+            counts[j], &UA_TYPES[UA_TYPES_SIMPLEATTRIBUTEOPERAND]);
+        ck_assert_ptr_ne(filter.selectClauses, NULL);
+        for(size_t i = 0; i < counts[j]; ++i) {
+            UA_StatusCode rc = UA_SimpleAttributeOperand_parse(
+                &filter.selectClauses[i], UA_STRING("i=2041/Severity"));
+            ck_assert_uint_eq(rc, UA_STATUSCODE_GOOD);
+        }
+        UA_MonitoredItemCreateResult result = UA_Server_createEventMonitoredItem(
+            server, UA_NS0ID(SERVER), filter, NULL, eventCallback);
+        UA_StatusCode expected = counts[j] <= 128 ? UA_STATUSCODE_GOOD :
+            UA_STATUSCODE_BADEVENTFILTERINVALID;
+        ck_assert_uint_eq(result.statusCode, expected);
+        UA_MonitoredItemCreateResult_clear(&result);
+        UA_EventFilter_clear(&filter);
+    }
+} END_TEST
+
 START_TEST(modelChangeFromLocalApi) {
     UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
     UA_NodeId affected = UA_NODEID_NUMERIC(1, 1234);
@@ -860,6 +884,7 @@ static Suite *testSuite_event(void) {
     tcase_add_test(tc_server, Server_createEventMonitoredItemEx_wrongAttribute);
     tcase_add_test(tc_server, Server_createEventMonitoredItemEx_wrongFilterType);
     tcase_add_test(tc_server, Server_createEventMonitoredItemEx_noSelectClauses);
+    tcase_add_test(tc_server, eventFilterSelectBoundary);
     tcase_add_test(tc_server, modelChangeFromLocalApi);
     tcase_add_test(tc_server, modelChangeReferenceDeleteAndNodeDelete);
     tcase_add_test(tc_server, modelChangeNodeAdded);
