@@ -544,10 +544,19 @@ deletePendingCsr(UA_GDSPendingCsr *pc) {
 
 static void
 removePendingCsr(UA_GDSReceiverContext *ctx, const UA_NodeId *certificateTypeId) {
-    UA_GDSPendingCsr *pc = findPendingCsr(ctx, certificateTypeId);
-    if(pc) {
-        LIST_REMOVE(pc, pointers);
+    UA_GDSPendingCsr **link = &ctx->pendingCsrs.lh_first;
+    while(*link) {
+        UA_GDSPendingCsr *pc = *link;
+        if(!UA_NodeId_equal(&pc->certificateTypeId, certificateTypeId)) {
+            link = &pc->pointers.le_next;
+            continue;
+        }
+
+        *link = pc->pointers.le_next;
+        if(*link)
+            (*link)->pointers.le_prev = link;
         deletePendingCsr(pc);
+        return;
     }
 }
 
