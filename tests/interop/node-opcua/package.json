@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "node-opcua": "2.187.26",
-    "ws": "8.21.1"
+    "ws": "8.23.0"
   },
   "overrides": {
     "hexy": "0.3.5"

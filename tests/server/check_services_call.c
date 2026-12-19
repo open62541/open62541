@@ -137,7 +137,7 @@ START_TEST(callMethodAndObjectExistsButMethodHasWrongNodeClass) {
 
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
     lockServer(server);
-    UA_Boolean finished = Service_Call(server, &server->adminSession, &request, &response);
+    UA_Boolean finished = Service_Call(server, &request, &response);
     unlockServer(server);
 
     ck_assert(finished);
@@ -466,12 +466,14 @@ START_TEST(callWithOptionalInputs) {
 START_TEST(callObjectTypeMethodOnInstance) {
 /* Minimal nodeset does not add any method nodes we may call here */
 #if defined(UA_GENERATED_NAMESPACE_ZERO_FULL) && defined(UA_ENABLE_SUBSCRIPTIONS)
-    /* replace callback function on target method with ours */
-    UA_Server_setMethodNodeCallback(
-        server,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS),
-        methodCallback
-    );
+    UA_NodeId method = UA_NS0ID(SERVER_GETMONITOREDITEMS);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, method, methodCallback),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, method, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setMethodNodeCallback(server, method, methodCallback),
+                      UA_STATUSCODE_GOOD);
 
     UA_Variant inputArgument;
     UA_Variant_init(&inputArgument);

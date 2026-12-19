@@ -182,6 +182,14 @@ START_TEST(AddReaderGroupWithValidConfiguration) {
     }
     /* Check readerGroup count */
     ck_assert_uint_eq(readerGroupCount, 1);
+    UA_NodeId *children = &localreaderGroup;
+    size_t childrenSize = 1;
+    retVal = UA_Server_getPubSubComponentChildren(server, localreaderGroup,
+                                                  &childrenSize, &children);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(childrenSize, 0);
+    ck_assert_ptr_null(children);
+
     /* To Do: RemoveReaderGroup operation should be carried out when UA_Server_delete has been called */
     UA_Server_removeReaderGroup(server, localreaderGroup);
 } END_TEST

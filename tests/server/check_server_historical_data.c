@@ -299,7 +299,7 @@ requestHistoryRange(UA_DateTime start, UA_DateTime end,
     request.nodesToRead = valueId;
 
     lockServer(server);
-    Service_HistoryRead(server, &server->adminSession, &request, response);
+    Service_HistoryRead(server, &request, response);
     unlockServer(server);
     UA_HistoryReadRequest_clear(&request);
 }
@@ -499,7 +499,7 @@ deleteHistory(UA_DateTime start, UA_DateTime end) {
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
     UA_HistoryUpdateRequest_clear(&request);
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
@@ -554,7 +554,7 @@ updateHistory(UA_PerformUpdateType updateType, UA_DateTime *updateData,
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
     UA_HistoryUpdateRequest_clear(&request);
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
@@ -621,8 +621,7 @@ START_TEST(Server_HistorizingUpdateEmptyRequest)
     UA_HistoryUpdateResponse response;
     UA_HistoryUpdateResponse_init(&response);
     lockServer(server);
-    UA_Boolean ok = Service_HistoryUpdate(server, &server->adminSession,
-                                          &request, &response);
+    UA_Boolean ok = Service_HistoryUpdate(server, &request, &response);
     unlockServer(server);
 
     ck_assert(ok);
@@ -691,7 +690,7 @@ START_TEST(Server_HistorizingReadHistoryDataOutOfMemory) {
     UA_callocSingleton = historyDataTestCalloc;
     failHistoryDataAllocation = true;
     historyReadBackendCalled = false;
-    Service_HistoryRead(server, &server->adminSession, &request, &response);
+    Service_HistoryRead(server, &request, &response);
     UA_callocSingleton = callocFunc;
     config->historyDatabase.readRaw = readRaw;
     unlockServer(server);
@@ -745,7 +744,7 @@ START_TEST(Server_HistorizingUpdateResultsOutOfMemory) {
     void *(*callocFunc)(size_t, size_t) = UA_callocSingleton;
     UA_callocSingleton = historyDataTestCalloc;
     failHistoryUpdateResultsAllocation = true;
-    Service_HistoryUpdate(server, &server->adminSession, &request, &response);
+    Service_HistoryUpdate(server, &request, &response);
     UA_callocSingleton = callocFunc;
     unlockServer(server);
 
@@ -1013,7 +1012,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 
     // fill the data
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
     retval = gathering->startPoll(server, gathering->context, &outNodeId);
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     for(size_t k = 0; k < 10; ++k) {
@@ -1021,11 +1024,11 @@ START_TEST(Server_HistorizingStrategyPoll) {
         THREAD_JOIN(server_thread);
         UA_fakeSleep(setting.pollingInterval);
         UA_Server_run_iterate(server, false);
-        UA_atomic_store(&running, true);
-        THREAD_CREATE(server_thread, serverloop);
         if(k == 5) {
             gathering->stopPoll(server, gathering->context, &outNodeId);
         }
+        UA_atomic_store(&running, true);
+        THREAD_CREATE(server_thread, serverloop);
         setUInt32(client, outNodeId, (unsigned int)k);
     }
 
@@ -1064,6 +1067,89 @@ START_TEST(Server_HistorizingStrategyPoll) {
             }
         }
     }
+    UA_HistoryReadResponse_clear(&response);
+    UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
+}
+END_TEST
+
+START_TEST(Server_HistorizingPauseResumePoll) {
+    UA_EventLoop *el = UA_Client_getConfig(client)->eventLoop;
+    UA_DateTime start = el->dateTime_now(el);
+
+    // init to a defined value
+    UA_StatusCode retval = setUInt32(client, outNodeId, 10);
+    ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
+
+    UA_HistorizingNodeIdSettings setting;
+    setting.historizingBackend = UA_HistoryDataBackend_Memory(3, 100);
+    setting.maxHistoryDataResponseSize = 100;
+    setting.pollingInterval = 100;
+    setting.historizingUpdateStrategy = UA_HISTORIZINGUPDATESTRATEGY_POLL;
+    retval = gathering->registerNodeId(server, gathering->context, &outNodeId, setting);
+    ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
+    retval = gathering->startPoll(server, gathering->context, &outNodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+#define PAUSE_POLL_CYCLE() do {                      \
+        UA_atomic_store(&running, false);            \
+        THREAD_JOIN(server_thread);                  \
+        UA_fakeSleep(setting.pollingInterval);       \
+        UA_Server_run_iterate(server, false);        \
+        UA_atomic_store(&running, true);             \
+        THREAD_CREATE(server_thread, serverloop);    \
+    } while(0)
+
+    // record the initial value (10) while recording is active
+    PAUSE_POLL_CYCLE();
+
+    // pause recording, then change the value: the paused value (20) must not be stored
+    gathering_default_pauseRecording(gathering, &outNodeId, true);
+    setUInt32(client, outNodeId, 20);
+    PAUSE_POLL_CYCLE();
+    PAUSE_POLL_CYCLE();
+
+    // resume recording, then change the value again: it must be stored (30)
+    gathering_default_pauseRecording(gathering, &outNodeId, false);
+    setUInt32(client, outNodeId, 30);
+    PAUSE_POLL_CYCLE();
+    PAUSE_POLL_CYCLE();
+
+    gathering->stopPoll(server, gathering->context, &outNodeId);
+#undef PAUSE_POLL_CYCLE
+
+    UA_DateTime end = el->dateTime_now(el);
+
+    // request
+    UA_HistoryReadResponse response;
+    UA_HistoryReadResponse_init(&response);
+    requestHistory(start, end, &response, 0, false, NULL);
+
+    // test the response
+    ck_assert_int_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_int_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.results[0].historyData.encoding,
+                      UA_EXTENSIONOBJECT_DECODED);
+    ck_assert_ptr_eq(response.results[0].historyData.content.decoded.type,
+                     &UA_TYPES[UA_TYPES_HISTORYDATA]);
+    UA_HistoryData *data = (UA_HistoryData *)
+        response.results[0].historyData.content.decoded.data;
+    UA_Boolean found10 = false, found30 = false;
+    for(size_t j = 0; j < data->dataValuesSize; ++j) {
+        ck_assert_uint_eq(data->dataValues[j].hasValue, true);
+        ck_assert(data->dataValues[j].value.type == &UA_TYPES[UA_TYPES_UINT32]);
+        UA_UInt32 v = *(UA_UInt32 *)data->dataValues[j].value.data;
+        // The value set while recording was paused must never reach the history.
+        ck_assert_uint_ne(v, 20);
+        if(v == 10)
+            found10 = true;
+        if(v == 30)
+            found30 = true;
+    }
+    // recording before the pause and after the resume must still be captured
+    ck_assert_uint_eq(found10, true);
+    ck_assert_uint_eq(found30, true);
+
     UA_HistoryReadResponse_clear(&response);
     UA_HistoryDataBackend_Memory_clear(&setting.historizingBackend);
 }
@@ -1545,6 +1631,7 @@ testSuite_Client(void) {
     TCase *tc_server = tcase_create("Server Historical Data Basic");
     tcase_add_checked_fixture(tc_server, setup, teardown);
     tcase_add_test(tc_server, Server_HistorizingStrategyPoll);
+    tcase_add_test(tc_server, Server_HistorizingPauseResumePoll);
     tcase_add_test(tc_server, Server_HistorizingStrategyUser);
     tcase_add_test(tc_server, Server_HistorizingReadIndexRange);
     tcase_add_test(tc_server, Server_HistorizingStrategyValueSet);

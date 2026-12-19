@@ -35,6 +35,11 @@ dataChangeCallback_gathering_default(UA_Server *server,
                                      const UA_DataValue *value)
 {
     UA_NodeIdStoreContextItem_gathering_default *context = (UA_NodeIdStoreContextItem_gathering_default*)monitoredItemContext;
+    /* Honor a paused node: gathering_default_pauseRecording() already stops the
+     * VALUESET path in setValue_gathering_default, but the POLL path samples via
+     * this monitored-item callback and must skip storing while paused too. */
+    if(context->paused)
+        return;
     context->setting.historizingBackend.serverSetHistoryData(server,
                                                              context->setting.historizingBackend.context,
                                                              NULL,

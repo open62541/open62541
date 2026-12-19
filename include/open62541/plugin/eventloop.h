@@ -63,7 +63,7 @@ typedef enum {
     UA_TIMERPOLICY_CURRENTTIME = 1, /* Repeated timer. Upon cycle miss, execute
                                      * "now" and wait exactly for the interval
                                      * until the next execution (new basetime). */
-    UA_TIMERPOLICY_BASETIME = 2,    /* Repeated timer. Upon cycle miss, execute
+    UA_TIMERPOLICY_BASETIME = 2     /* Repeated timer. Upon cycle miss, execute
                                      * "now" and fall back into the regular
                                      * cycle from the original basetime (the
                                      * next execution might come after less

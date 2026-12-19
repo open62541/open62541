@@ -81,8 +81,9 @@ setReverseConnectState(UA_Server *server, reverse_connect_context *context,
     context->scState = newState;
 
     if(context->stateCallback)
-        context->stateCallback(server, context->handle, context->scState,
-                               context->callbackContext);
+        UA_SESSION_CALLBACK(server,
+            context->stateCallback(server, context->handle, context->scState,
+                                   context->callbackContext));
 }
 
 static void

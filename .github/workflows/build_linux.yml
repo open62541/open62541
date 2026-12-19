@@ -32,7 +32,7 @@ jobs:
           submodules: recursive
       - name: Install dependencies
         run: |
-          sudo apt-get update
+          bash tools/ci/linux/update_package_index.sh
           sudo apt-get install -y -qq build-essential check cmake libsubunit-dev python3 valgrind libwebsockets-dev zlib1g-dev
       - name: Build mbedTLS
         run: |
@@ -84,10 +84,7 @@ jobs:
           - name: "Debug Build & Unit Tests (gcc)"
             cmd_action: unit_tests
           - name: "Debug Build & Unit Tests (gcc, 32bit)"
-            cmd_deps: |
-              sudo dpkg --add-architecture i386
-              sudo apt-get update
-              sudo apt-get install -y -qq gcc-multilib libsubunit-dev:i386 check:i386 libxml2-dev:i386 libcrypt-dev:i386
+            cmd_deps: sudo apt-get install -y -qq gcc-multilib libsubunit-dev:i386 check:i386 libxml2-dev:i386 libcrypt-dev:i386
             cmd_action: unit_tests_32
 
           - name: "Debug Build & Unit Tests without Subscriptions (gcc)"
@@ -425,16 +422,6 @@ jobs:
       image: ghcr.io/open62541/open62541-ci:${{ matrix.os }}
       options: --privileged
     steps:
-      - name: Work around disabled ipv6 on actions container networks
-        run: |
-          IPV6="$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6)"
-          echo "Current IPv6 status on eth0: $IPV6"
-          [ "$IPV6" = "1" ] || exit
-
-          echo 0 | sudo tee /proc/sys/net/ipv6/conf/eth0/disable_ipv6 > /dev/null
-          IPV6="$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6)"
-          echo "New IPv6 status on eth0: $IPV6"
-          [ "$IPV6" = "0" ] || { echo "Failed to enable IPv6 on eth0"; exit 1; }      
       - uses: actions/checkout@v7
         with:
           submodules: true
@@ -446,11 +433,10 @@ jobs:
           ref: mbedtls-3.6.4
           path: mbedtls-source
           submodules: recursive
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake curl libcap2-bin pkg-config libssl-dev python3-sphinx check libxml2-dev libpcap-dev libreadline-dev libcrypt-dev
-          ${{ matrix.build.cmd_deps }}
+      - uses: ./.github/actions/linux-ci-setup
+        with:
+          enable-i386: ${{ matrix.build.cmd_action == 'unit_tests_32' }}
+          extra-deps: ${{ matrix.build.cmd_deps }}
       - name: Build supported mbedTLS
         if: matrix.build.mbedtls
         run: |

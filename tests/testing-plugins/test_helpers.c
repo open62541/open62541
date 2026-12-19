@@ -132,3 +132,65 @@ UA_ClientConfig_newForUnitTestWithEncryption(UA_ClientConfig *config,
     config->globalNotificationCallback = testClientNotificationCallback;
     return UA_STATUSCODE_GOOD;
 }
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static UA_TEST_THREAD_LOCAL long liveAllocations;
+static UA_TEST_THREAD_LOCAL void *(*savedMalloc)(size_t);
+static UA_TEST_THREAD_LOCAL void *(*savedCalloc)(size_t, size_t);
+static UA_TEST_THREAD_LOCAL void *(*savedRealloc)(void *, size_t);
+static UA_TEST_THREAD_LOCAL void (*savedFree)(void *);
+
+static void *
+countMalloc(size_t size) {
+    void *p = savedMalloc(size);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countCalloc(size_t nelem, size_t elsize) {
+    void *p = savedCalloc(nelem, elsize);
+    if(p)
+        liveAllocations++;
+    return p;
+}
+
+static void *
+countRealloc(void *ptr, size_t size) {
+    UA_Boolean isNew = (ptr == NULL);
+    void *p = savedRealloc(ptr, size);
+    if(p && isNew)
+        liveAllocations++;
+    return p;
+}
+
+static void
+countFree(void *ptr) {
+    if(ptr)
+        liveAllocations--;
+    savedFree(ptr);
+}
+
+void
+startCountingAllocations(void) {
+    liveAllocations = 0;
+    savedMalloc = UA_mallocSingleton;
+    savedCalloc = UA_callocSingleton;
+    savedRealloc = UA_reallocSingleton;
+    savedFree = UA_freeSingleton;
+    UA_mallocSingleton = countMalloc;
+    UA_callocSingleton = countCalloc;
+    UA_reallocSingleton = countRealloc;
+    UA_freeSingleton = countFree;
+}
+
+long
+stopCountingAllocations(void) {
+    UA_mallocSingleton = savedMalloc;
+    UA_callocSingleton = savedCalloc;
+    UA_reallocSingleton = savedRealloc;
+    UA_freeSingleton = savedFree;
+    return liveAllocations;
+}
+#endif

@@ -579,12 +579,14 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
     size_t pos = 0;
     if(str.data[0] == '-' || str.data[0] == '+')
         pos++;
-    UA_Int64 year = 0;
+    UA_UInt64 yearDigits = 0;
     UA_CHECK(str.length - pos > 5, return UA_STATUSCODE_BADDECODINGERROR);
-    size_t len = parseInt64((char*)&str.data[pos], 5, &year);
+    /* The optional sign has already been consumed. */
+    size_t len = parseUInt64((char*)&str.data[pos], 5, &yearDigits);
     pos += len;
     UA_CHECK(len > 0 && pos < str.length, return UA_STATUSCODE_BADDECODINGERROR);
     UA_CHECK(len == 4 || str.data[pos] == '-', return UA_STATUSCODE_BADDECODINGERROR);
+    UA_Int64 year = (UA_Int64)yearDigits; /* At most five digits */
     if(str.data[0] == '-')
         year = -year;
     dts.tm_year = (int)year - 1900;

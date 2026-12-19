@@ -224,7 +224,12 @@ UA_MonitoredItem_setMonitoringMode(UA_Server *server, UA_MonitoredItem *mon,
                                    UA_MonitoringMode monitoringMode);
 
 void
-UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon);
+UA_MonitoredItem_sampleWithNode(UA_Server *server, UA_MonitoredItem *mon, const UA_Node *node);
+
+static UA_INLINE void
+UA_MonitoredItem_sample(UA_Server *server, UA_MonitoredItem *mon) {
+    UA_MonitoredItem_sampleWithNode(server, mon, NULL);
+}
 
 /* Do not use the value after calling this. It will be moved to mon or freed. */
 void
@@ -402,10 +407,6 @@ void
 notifySubscription(UA_Server *server, UA_Subscription *sub,
                    UA_ApplicationNotificationType type);
 
-/* Forward declaration for A&C used in ua_server_internal.h" */
-struct UA_ConditionSource;
-typedef struct UA_ConditionSource UA_ConditionSource;
-
 /* Event Handling */
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 
@@ -437,7 +438,6 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
 
 typedef struct {
     UA_Server *server;
-    UA_Session *session; /* may be NULL if no session is attached. */
     UA_EventDescription ed; /* shallow copy */
     UA_EventFilter filter;  /* shallow copy */
 

@@ -25,7 +25,8 @@ int main(int argc, char **argv)
     signal(SIGTERM, stopHandler);
 
     UA_Server *server = UA_Server_new();
-    UA_ServerConfig_setDefault(UA_Server_getConfig(server));
+    if(!server)
+        return EXIT_FAILURE;
 
     UA_StatusCode retval;
     /* create nodes from nodeset */
@@ -37,12 +38,28 @@ int main(int argc, char **argv)
     } else {
         UA_Variant out;
         UA_Variant_init(&out);
-        // this will just get the namespace index, since it is already added to the server
-        UA_UInt16 nsIdx = UA_Server_addNamespace(server, "http://yourorganisation.org/test/");
-        UA_Server_readValue(server, UA_NODEID_NUMERIC(nsIdx, 10002), &out);
-        UA_Point *p = (UA_Point *)out.data;
-        printf("point 2d x: %f y: %f \n", p->x, p->y);
-        retval = UA_Server_run(server, &running);
+        /* The generated loader copies the types into the server and remaps
+         * their namespace indexes. Look up the registered Point descriptor. */
+        UA_UInt16 nsIdx = 0;
+        retval = UA_Server_getNamespaceByName(server,
+                                              UA_STRING("http://yourorganisation.org/test/"),
+                                              &nsIdx);
+        UA_NodeId typeId = UA_TYPES_TESTNODESET[UA_TYPES_TESTNODESET_POINT].typeId;
+        typeId.namespaceIndex = nsIdx;
+        const UA_DataType *pointType = UA_Server_findDataType(server, &typeId);
+        if(retval == UA_STATUSCODE_GOOD)
+            retval = UA_Server_readValue(server, UA_NODEID_NUMERIC(nsIdx, 10002), &out);
+        if(retval == UA_STATUSCODE_GOOD && pointType &&
+           UA_Variant_hasScalarType(&out, pointType)) {
+            UA_Point *p = (UA_Point *)out.data;
+            printf("point 2d x: %f y: %f \n", p->x, p->y);
+            retval = UA_Server_run(server, &running);
+        } else {
+            UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_SERVER,
+                         "Could not read the point value");
+            if(retval == UA_STATUSCODE_GOOD)
+                retval = UA_STATUSCODE_BADTYPEMISMATCH;
+        }
         UA_Variant_clear(&out);
     }
 

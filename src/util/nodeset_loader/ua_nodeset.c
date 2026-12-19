@@ -188,9 +188,11 @@ alias2Id(const NodeSet *nodeset, char *name, UA_NodeId *out) {
 static UA_StatusCode
 updateNamespaceUris(NodeSet *nodeset) {
     for(;;) {
+        if(nodeset->namespaceMapping.namespaceUrisSize > UA_UINT16_MAX)
+            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
         UA_String nsUri = UA_STRING_NULL;
         UA_StatusCode res = UA_Server_getNamespaceByIndex(
-            nodeset->server, nodeset->namespaceMapping.namespaceUrisSize, &nsUri);
+            nodeset->server, (UA_UInt16)nodeset->namespaceMapping.namespaceUrisSize, &nsUri);
         if(res == UA_STATUSCODE_BADNOTFOUND)
             return UA_STATUSCODE_GOOD;
         if(res != UA_STATUSCODE_GOOD)
@@ -206,7 +208,7 @@ updateNamespaceUris(NodeSet *nodeset) {
 
 UA_StatusCode
 UA_NodeSet_addNamespace(NodeSet *nodeset, const UA_String nsUri) {
-    size_t serverIdx = 0;
+    UA_UInt16 serverIdx = 0;
     UA_StatusCode res = UA_Server_getNamespaceByName(nodeset->server, nsUri, &serverIdx);
     if(res != UA_STATUSCODE_GOOD && res != UA_STATUSCODE_BADNOTFOUND)
         return res;
@@ -224,9 +226,9 @@ UA_NodeSet_addNamespace(NodeSet *nodeset, const UA_String nsUri) {
 
         res = UA_Server_getNamespaceByName(nodeset->server, nsUri, &serverIdx);
     }
-    if(res != UA_STATUSCODE_GOOD || serverIdx > UA_UINT16_MAX)
-        return res != UA_STATUSCODE_GOOD ? res : UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
-    UA_UInt16 localIdx = (UA_UInt16)serverIdx;
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_UInt16 localIdx = serverIdx;
 
     res = updateNamespaceUris(nodeset);
     if(res != UA_STATUSCODE_GOOD)

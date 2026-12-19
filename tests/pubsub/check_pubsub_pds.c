@@ -517,6 +517,108 @@ setWriterRemovalVetoes(size_t count) {
         countAndVetoWriterRemoval;
 }
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+static UA_Boolean
+denyNodeDeletion(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                  void *context, const UA_DeleteNodesItem *item) {
+    return context && !UA_NodeId_equal((const UA_NodeId*)context, &item->nodeId);
+}
+
+/* Groups are removed in reverse creation order. If a later child vetoes
+ * removal, a group already released must also be gone from the model. */
+START_TEST(ConnectionRemovalStopsOnWriterVeto) {
+    UA_NodeId pdsId = addTestPds("PDS");
+    UA_NodeId connId = addTestConnection();
+    UA_NodeId kept = addTestWriterGroup(connId, "Kept", 1);
+    addTestWriter(kept, pdsId, "Writer", 1);
+    UA_NodeId released = addTestWriterGroup(connId, "Released", 2);
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    sc->pubSubConfig.componentLifecycleCallback = vetoWriterRemoval;
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connId),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    sc->pubSubConfig.componentLifecycleCallback = NULL;
+    UA_NodeClass cls;
+    ck_assert_ptr_null(UA_WriterGroup_find(getPSM(server), released));
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, released, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_ptr_nonnull(UA_WriterGroup_find(getPSM(server), kept));
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, kept, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connId), UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(DeniedRemovalPreservesWriters) {
+    UA_NodeId pdsId = addTestPds("PDS");
+    UA_NodeId connId = addTestConnection();
+    UA_NodeId wgId = addTestWriterGroup(connId, "WG", 1);
+    UA_NodeId first = addTestWriter(wgId, pdsId, "First", 1);
+    UA_NodeId second = addTestWriter(wgId, pdsId, "Second", 2);
+
+    /* A group lock must preserve its writers. A veto on the first writer
+     * must also preserve the second, which heads the removal list. */
+    UA_NodeId session;
+    UA_StatusCode expected;
+    if(_i == 0) {
+        expected = UA_STATUSCODE_BADNODELETERIGHTS;
+        ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setNodeLocks(server, wgId, UA_NODELOCK_DELETE),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    } else {
+        expected = UA_STATUSCODE_BADUSERACCESSDENIED;
+        ck_assert_uint_eq(UA_Server_createSession(server, &first, &session), UA_STATUSCODE_GOOD);
+        UA_Server_getConfig(server)->accessControl.allowDeleteNode = denyNodeDeletion;
+        ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, pdsId), expected);
+    }
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), expected);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connId), expected);
+    if(_i == 0) {
+        ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setNodeLocks(server, wgId, 0), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+    }
+
+    UA_NodeClass cls;
+    ck_assert_ptr_nonnull(UA_DataSetWriter_find(getPSM(server), first));
+    ck_assert_ptr_nonnull(UA_DataSetWriter_find(getPSM(server), second));
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, first, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, second, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, wgId, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, first, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, second, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, pdsId, &cls), UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(DeferredWriterGroupDeleteChecksCaller) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_NodeId connId = addTestConnection();
+    UA_NodeId wgId = addTestUnicastWriterGroup(connId);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    iteratePubSub();
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, wgId);
+    ck_assert(wg && wg->sendChannel != 0);
+
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, &wgId, &session), UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->accessControl.allowDeleteNode = denyNodeDeletion;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+
+    /* A denied request leaves the socket open and the group running. */
+    iteratePubSub();
+    ck_assert_ptr_eq(UA_WriterGroup_find(psm, wgId), wg);
+    ck_assert(wg->sendChannel != 0);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, wgId, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
+} END_TEST
+#endif
+
 /* The group has its own socket, so closing it really resumes removal. A
  * previously vetoed writer must be removed without asking about the group again. */
 START_TEST(DeferredWriterGroupDeleteRetriesVetoedWriter) {
@@ -713,6 +815,11 @@ int main(void) {
     tcase_add_test(tc_pds_extra, RemovePdsWithWriterInEnabledGroupFails);
     tcase_add_test(tc_pds_extra, RemovePdsStopsOnVetoedWriterRemoval);
     tcase_add_test(tc_pds_extra, RemovePdsRemovesWritersInDisabledGroups);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    tcase_add_test(tc_pds_extra, ConnectionRemovalStopsOnWriterVeto);
+    tcase_add_loop_test(tc_pds_extra, DeniedRemovalPreservesWriters, 0, 2);
+    tcase_add_test(tc_pds_extra, DeferredWriterGroupDeleteChecksCaller);
+#endif
     tcase_add_test(tc_pds_extra, DeferredWriterGroupDeleteRetriesVetoedWriter);
     tcase_add_loop_test(tc_pds_extra, WriterGroupDeletePreservesVetoedWriter, 0, 2);
     tcase_add_test(tc_pds_extra, DeferredWriterGroupDeleteRejectsNewWriters);
