@@ -4319,15 +4319,17 @@ START_TEST(UA_Variant_Matrix_xml_roundtrip) {
     UA_ByteString_clear(&encoded);
 } END_TEST
 
-START_TEST(UA_Variant_Matrix_structures_xml_roundtrip) {
+START_TEST(UA_Variant_structures_xml_roundtrip) {
     UA_String optional = UA_STRING("matrix element");
     XmlOptionalStructure elements[2] = {{1, &optional}, {2, NULL}};
     UA_UInt32 dimensions[] = {1, 2};
     UA_Variant value;
     UA_Variant_init(&value);
     UA_Variant_setArray(&value, elements, 2, &xmlOptionalStructureType);
-    value.arrayDimensions = dimensions;
-    value.arrayDimensionsSize = 2;
+    if(_i == 0) {
+        value.arrayDimensions = dimensions;
+        value.arrayDimensionsSize = 2;
+    }
     UA_ByteString encoded = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(UA_encodeXml(&value, &UA_TYPES[UA_TYPES_VARIANT], &encoded, NULL),
                       UA_STATUSCODE_GOOD);
@@ -4930,7 +4932,7 @@ static Suite *testSuite_builtin_xml(void) {
     tcase_add_test(tc_xml_decode, UA_Array_Variant_String_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Variant_String_xml_decode);
     tcase_add_test(tc_xml_encode, UA_Variant_Matrix_xml_roundtrip);
-    tcase_add_test(tc_xml_encode, UA_Variant_Matrix_structures_xml_roundtrip);
+    tcase_add_loop_test(tc_xml_encode, UA_Variant_structures_xml_roundtrip, 0, 2);
     tcase_add_test(tc_xml_encode, UA_Variant_Matrix_xml_invalid_dimensions);
     tcase_add_test(tc_xml_decode, UA_Variant_Matrix_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Variant_Matrix_EmptyElements_xml_decode);
