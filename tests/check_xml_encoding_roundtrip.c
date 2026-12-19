@@ -23,6 +23,7 @@ typedef struct {
 static UA_DataTypeMember testUnionMembers[2] = {
     {
         UA_TYPENAME("Number")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_DOUBLE],
         offsetof(TestUnion, fields.number),
         false,
@@ -30,6 +31,7 @@ static UA_DataTypeMember testUnionMembers[2] = {
     },
     {
         UA_TYPENAME("Text")
+        UA_TYPENAME(NULL) /* .description */
         &UA_TYPES[UA_TYPES_STRING],
         offsetof(TestUnion, fields.text),
         false,

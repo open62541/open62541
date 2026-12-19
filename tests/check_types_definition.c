@@ -424,9 +424,9 @@ START_TEST(definition_unionNativeAlignment) {
         union { UA_UInt32 number; UA_String text; } fields;
     } MixedUnion;
     UA_DataTypeMember members[2] = {
-        {UA_TYPENAME("First") &UA_TYPES[UA_TYPES_BYTE],
+        {UA_TYPENAME("First") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_BYTE],
          offsetof(SmallUnion, fields.byte), false, false},
-        {UA_TYPENAME("Second") &UA_TYPES[UA_TYPES_UINT16],
+        {UA_TYPENAME("Second") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_UINT16],
          offsetof(SmallUnion, fields.word), false, false}};
     UA_DataType original;
     memset(&original, 0, sizeof(original));
@@ -491,7 +491,7 @@ START_TEST(definition_copyOwnedNodeIds) {
 } END_TEST
 
 START_TEST(definition_negativeEnumRoundtrip) {
-    UA_DataTypeMember member = {UA_TYPENAME("Negative")
+    UA_DataTypeMember member = {UA_TYPENAME("Negative") UA_TYPENAME(NULL)
         (const UA_DataType*)(intptr_t)-7, 0, false, false};
     UA_DataType type;
     memset(&type, 0, sizeof(type));
@@ -533,8 +533,100 @@ START_TEST(definition_invalidStructureKindClearsOutput) {
     UA_DataType_clear(&output);
 } END_TEST
 
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+/* Store the description of a structure field. */
+START_TEST(definition_structureFieldDescription) {
+    UA_StructureField fields[2];
+    UA_StructureField_init(&fields[0]);
+    fields[0].name = UA_STRING("Described");
+    fields[0].description = UA_LOCALIZEDTEXT("en", "The first value");
+    fields[0].dataType = UA_NS0ID(INT32);
+    fields[0].valueRank = UA_VALUERANK_SCALAR;
+    UA_StructureField_init(&fields[1]);
+    fields[1].name = UA_STRING("Undescribed");
+    fields[1].dataType = UA_NS0ID(DOUBLE);
+    fields[1].valueRank = UA_VALUERANK_SCALAR;
+
+    UA_StructureDescription description = structureDescription(fields, 2);
+    UA_DataType type;
+    memset(&type, 0, sizeof(type));
+    ck_assert_uint_eq(fromStructureDescription(&type, &description, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_str_eq(type.members[0].description, "The first value");
+    ck_assert_ptr_null(type.members[1].description);
+
+    UA_DataType copied;
+    ck_assert_uint_eq(UA_DataType_copy(&type, &copied), UA_STATUSCODE_GOOD);
+    ck_assert_str_eq(copied.members[0].description, "The first value");
+    ck_assert_ptr_ne(copied.members[0].description, type.members[0].description);
+    ck_assert_ptr_null(copied.members[1].description);
+    UA_DataType_clear(&type);
+
+    UA_ExtensionObject regenerated;
+    ck_assert_uint_eq(UA_DataType_toDescription(&copied, &regenerated),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(regenerated.content.decoded.type,
+                     &UA_TYPES[UA_TYPES_STRUCTUREDESCRIPTION]);
+    const UA_StructureDescription *sd = (const UA_StructureDescription*)
+        regenerated.content.decoded.data;
+    ck_assert_uint_eq(sd->structureDefinition.fieldsSize, 2);
+    UA_String expected = UA_STRING("The first value");
+    ck_assert(UA_String_equal(&sd->structureDefinition.fields[0].description.text,
+                              &expected));
+    ck_assert_uint_eq(sd->structureDefinition.fields[1].description.text.length, 0);
+    UA_ExtensionObject_clear(&regenerated);
+    UA_DataType_clear(&copied);
+} END_TEST
+
+START_TEST(definition_enumFieldDescription) {
+    UA_EnumField fields[2];
+    UA_EnumField_init(&fields[0]);
+    fields[0].name = UA_STRING("On");
+    fields[0].value = 1;
+    fields[0].description = UA_LOCALIZEDTEXT("en", "Switched on");
+    UA_EnumField_init(&fields[1]);
+    fields[1].name = UA_STRING("Off");
+    fields[1].value = 0;
+
+    UA_EnumDescription description;
+    UA_EnumDescription_init(&description);
+    description.dataTypeId = UA_NODEID_NUMERIC(1, 8002);
+    description.name = UA_QUALIFIEDNAME(1, "Switch");
+    description.builtInType = UA_DATATYPEKIND_INT32 + 1;
+    description.enumDefinition.fields = fields;
+    description.enumDefinition.fieldsSize = 2;
+    UA_ExtensionObject descriptionObject;
+    UA_ExtensionObject_setValueNoDelete(&descriptionObject, &description,
+                                        &UA_TYPES[UA_TYPES_ENUMDESCRIPTION]);
+
+    UA_DataType type;
+    memset(&type, 0, sizeof(type));
+    ck_assert_uint_eq(UA_DataType_fromDescription(&type, &descriptionObject, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_str_eq(type.members[0].description, "Switched on");
+    ck_assert_ptr_null(type.members[1].description);
+
+    UA_ExtensionObject regenerated;
+    ck_assert_uint_eq(UA_DataType_toDescription(&type, &regenerated),
+                      UA_STATUSCODE_GOOD);
+    const UA_EnumDescription *ed = (const UA_EnumDescription*)
+        regenerated.content.decoded.data;
+    ck_assert_uint_eq(ed->enumDefinition.fieldsSize, 2);
+    UA_String expected = UA_STRING("Switched on");
+    ck_assert(UA_String_equal(&ed->enumDefinition.fields[0].description.text,
+                              &expected));
+    ck_assert_uint_eq(ed->enumDefinition.fields[1].description.text.length, 0);
+    UA_ExtensionObject_clear(&regenerated);
+    UA_DataType_clear(&type);
+} END_TEST
+#endif
+
 static Suite *testSuite_definition(void) {
     TCase *tc = tcase_create("DataTypeDefinition");
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    tcase_add_test(tc, definition_structureFieldDescription);
+    tcase_add_test(tc, definition_enumFieldDescription);
+#endif
     tcase_add_test(tc, definition_negativeEnumRoundtrip);
     tcase_add_loop_test(tc, definition_invalidStructureKindClearsOutput, 0, 2);
     tcase_add_test(tc, definition_copyOwnedNodeIds);

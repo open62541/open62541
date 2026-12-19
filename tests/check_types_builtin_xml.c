@@ -23,8 +23,8 @@ typedef struct {
     (offsetof(XmlOptionalStructure, optional) - sizeof(UA_Int32))
 
 static UA_DataTypeMember xmlOptionalStructureMembers[2] = {
-    {UA_TYPENAME("Required") &UA_TYPES[UA_TYPES_INT32], 0, false, false},
-    {UA_TYPENAME("Optional") &UA_TYPES[UA_TYPES_STRING],
+    {UA_TYPENAME("Required") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_INT32], 0, false, false},
+    {UA_TYPENAME("Optional") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_STRING],
      XML_OPTIONAL_PADDING, false, true}
 };
 

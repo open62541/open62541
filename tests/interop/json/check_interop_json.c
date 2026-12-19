@@ -19,14 +19,14 @@ typedef struct {
 } JsonInteropEnvelope;
 
 static UA_DataTypeMember envelopeMembers[3] = {
-    {UA_TYPENAME("ExtensionObject") &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
+    {UA_TYPENAME("ExtensionObject") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
      0, false, false},
-    {UA_TYPENAME("Variant") &UA_TYPES[UA_TYPES_VARIANT],
+    {UA_TYPENAME("Variant") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_VARIANT],
      offsetof(JsonInteropEnvelope, variant) -
          offsetof(JsonInteropEnvelope, extensionObject) -
          sizeof(UA_ExtensionObject),
      false, false},
-    {UA_TYPENAME("ExtensionObjects") &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
+    {UA_TYPENAME("ExtensionObjects") UA_TYPENAME(NULL) &UA_TYPES[UA_TYPES_EXTENSIONOBJECT],
      offsetof(JsonInteropEnvelope, extensionObjectsSize) -
          offsetof(JsonInteropEnvelope, variant) - sizeof(UA_Variant),
      true, false}
