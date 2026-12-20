@@ -564,7 +564,7 @@ START_TEST(DeniedRemovalPreservesWriters) {
         ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     } else {
         expected = UA_STATUSCODE_BADUSERACCESSDENIED;
-        ck_assert_uint_eq(UA_Server_createSession(server, &first, &session), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_createSession(server, &first, NULL, &session), UA_STATUSCODE_GOOD);
         UA_Server_getConfig(server)->accessControl.allowDeleteNode = denyNodeDeletion;
         ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, pdsId), expected);
@@ -602,7 +602,7 @@ START_TEST(DeferredWriterGroupDeleteChecksCaller) {
     ck_assert(wg && wg->sendChannel != 0);
 
     UA_NodeId session;
-    ck_assert_uint_eq(UA_Server_createSession(server, &wgId, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, &wgId, NULL, &session), UA_STATUSCODE_GOOD);
     UA_Server_getConfig(server)->accessControl.allowDeleteNode = denyNodeDeletion;
     ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_BADUSERACCESSDENIED);

@@ -45,26 +45,33 @@ THREAD_CALLBACK(serverloop) {
     return 0;
 }
 
+static void setupLocal(void) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+}
+
+static void teardownLocal(void) {
+    UA_Server_run_shutdown(server);
+    UA_Server_delete(server);
+    server = NULL;
+}
+
 static void setup(void) {
+    setupLocal();
     ck_assert(MUTEX_INIT(fixtureMutex));
     running = true;
-    server = UA_Server_newForUnitTest();
-    ck_assert(server != NULL);
-    UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    if(!server) {
-        (void)MUTEX_DESTROY(fixtureMutex);
-        return;
+    if(server) {
+        (void)MUTEX_LOCK(fixtureMutex);
+        running = false;
+        (void)MUTEX_UNLOCK(fixtureMutex);
+        THREAD_JOIN(server_thread);
+        teardownLocal();
     }
-    (void)MUTEX_LOCK(fixtureMutex);
-    running = false;
-    (void)MUTEX_UNLOCK(fixtureMutex);
-    THREAD_JOIN(server_thread);
-    UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
     (void)MUTEX_DESTROY(fixtureMutex);
 }
 
@@ -221,11 +228,10 @@ allowReadForTest(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
 }
 
 START_TEST(Session_localLifetimeAndContext) {
-    (void)MUTEX_LOCK(fixtureMutex);
     UA_NodeId localId;
     static int first, second;
     void *context = NULL;
-    ck_assert_uint_eq(UA_Server_createSession(server, &first, &localId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, &first, NULL, &localId), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_getSessionContext(server, &localId, &context), UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(context, &first);
     ck_assert_uint_eq(UA_Server_setSessionContext(server, &localId, &second), UA_STATUSCODE_GOOD);
@@ -300,7 +306,7 @@ START_TEST(Session_localLifetimeAndContext) {
 
     server->config.maxSessions = 1;
     UA_NodeId other;
-    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &other), UA_STATUSCODE_BADTOOMANYSESSIONS);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &other), UA_STATUSCODE_BADTOOMANYSESSIONS);
     ck_assert_uint_eq(UA_Server_pushSession(server, &localId), UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(currentSession(server)->context, &second);
     UA_Session_updateLifetime(currentSession(server), 1, 1);
@@ -315,8 +321,7 @@ START_TEST(Session_localLifetimeAndContext) {
                       UA_STATUSCODE_BADSESSIONIDINVALID);
     ck_assert_uint_eq(UA_Server_setSessionContext(server, NULL, NULL), UA_STATUSCODE_GOOD);
     /* Leave this session for normal server shutdown. */
-    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &other), UA_STATUSCODE_GOOD);
-    (void)MUTEX_UNLOCK(fixtureMutex);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &other), UA_STATUSCODE_GOOD);
 }
 END_TEST
 
@@ -335,20 +340,155 @@ unexpectedLocalPluginClose(UA_Server *s, UA_AccessControl *ac,
     ck_abort_msg("A local session must not invoke the network AccessControl close hook");
 }
 
+static unsigned localNotifications;
+
+static void
+observeLocalAttributes(UA_Server *s, UA_ApplicationNotificationType type,
+                       const UA_KeyValueMap payload) {
+    if(type != UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED &&
+       type != UA_APPLICATIONNOTIFICATIONTYPE_SESSION_ACTIVATED)
+        return;
+    const UA_NodeId *id = (const UA_NodeId*)UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "session-id"), &UA_TYPES[UA_TYPES_NODEID]);
+    const UA_UInt32 *value = (const UA_UInt32*)UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(1, "origin"), &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_ptr_nonnull(id);
+    ck_assert_ptr_nonnull(value);
+    ck_assert_uint_eq(*value, 42);
+    void *context = NULL;
+    ck_assert_uint_eq(UA_Server_getSessionContext(s, id, &context), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(context, &localNotifications);
+    localNotifications++;
+}
+
+START_TEST(Session_invalidAttributesPreservePendingClient) {
+    /* A network session waiting for ActivateSession occupies the last slot. */
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+    UA_CreateSessionResponse pending;
+    ck_assert_uint_eq(createSessionRaw(client, &pending), UA_STATUSCODE_GOOD);
+
+    (void)MUTEX_LOCK(fixtureMutex);
+    server->config.maxSessions = 1;
+    UA_KeyValuePair item = {0};
+    item.key = UA_QUALIFIEDNAME(0, "clientDescription");
+    UA_KeyValueMap attributes = {1, &item};
+    UA_NodeId id = UA_NODEID_NULL;
+    UA_StatusCode invalid = UA_Server_createSession(server, NULL, &attributes, &id);
+    UA_Boolean noId = UA_NodeId_isNull(&id);
+    void *context = NULL;
+    UA_StatusCode preserved = UA_Server_getSessionContext(server, &pending.sessionId, &context);
+    size_t before = server->sessionCount;
+
+    /* A valid local session can still reclaim the pending client's slot. */
+    UA_StatusCode valid = UA_Server_createSession(server, NULL, NULL, &id);
+    UA_StatusCode reclaimed = UA_Server_getSessionContext(server, &pending.sessionId, &context);
+    size_t after = server->sessionCount;
+    (void)MUTEX_UNLOCK(fixtureMutex);
+    UA_CreateSessionResponse_clear(&pending);
+    UA_Client_delete(client);
+    ck_assert_uint_eq(invalid, UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert(noId);
+    ck_assert_uint_eq(preserved, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(before, 1);
+    ck_assert_uint_eq(valid, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reclaimed, UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(after, 1);
+}
+END_TEST
+
+START_TEST(Session_attributeErrorPrecedence) {
+    UA_NodeId missing = UA_NODEID_NUMERIC(1, 12345);
+    UA_QualifiedName reserved = UA_QUALIFIEDNAME(0, "clientDescription");
+    UA_QualifiedName custom = UA_QUALIFIEDNAME(1, "clientDescription");
+    UA_Variant value = {0};
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &UA_NODEID_NULL, reserved, &value),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &missing, reserved, &value),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &missing, reserved),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &missing, custom, &value),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+}
+END_TEST
+
+START_TEST(Session_initialAttributes) {
+    UA_Server *s = UA_Server_newForUnitTest();
+    localNotifications = 0;
+    s->config.sessionNotificationCallback = observeLocalAttributes;
+    UA_UInt32 number = 42;
+    UA_KeyValuePair items[2];
+    items[0].key = UA_QUALIFIEDNAME(1, "origin");
+    UA_Variant_setScalar(&items[0].value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    items[1] = items[0];
+    items[1].key = UA_QUALIFIEDNAME(0, "clientDescription");
+    UA_KeyValueMap attributes = {2, items};
+    UA_NodeId id = UA_NODEID_NULL;
+    ck_assert_uint_eq(UA_Server_createSession(s, NULL, &attributes, &id),
+                      UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert(UA_NodeId_isNull(&id));
+    ck_assert_uint_eq(s->sessionCount, 0);
+    ck_assert_uint_eq(s->activeSessionCount, 0);
+    ck_assert_uint_eq(localNotifications, 0);
+
+    attributes.mapSize = 1;
+#ifdef UA_ENABLE_RBAC
+    items[1].key = UA_QUALIFIEDNAME(0, "roles");
+    attributes.mapSize = 2;
+    ck_assert_uint_eq(UA_Server_createSession(s, NULL, &attributes, &id),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    UA_NodeId role = UA_NS0ID(WELLKNOWNROLE_OBSERVER);
+    UA_Variant_setArray(&items[1].value, &role, 1, &UA_TYPES[UA_TYPES_NODEID]);
+#endif
+    ck_assert_uint_eq(UA_Server_createSession(s, &localNotifications, &attributes, &id),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(localNotifications, 2);
+    number = 0;
+    UA_UInt32 stored = 0;
+    ck_assert_uint_eq(UA_Server_getSessionAttribute_scalar(
+        s, &id, items[0].key, &UA_TYPES[UA_TYPES_UINT32], &stored), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(stored, 42);
+
+    /* Initial attributes remain ordinary session attributes. A failed
+     * replacement must leave the previous value intact. */
+    UA_QualifiedName key = items[0].key;
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(s, &id, key, &items[0].value),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(s, &id, key, NULL),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_Server_getSessionAttribute_scalar(
+        s, &id, key, &UA_TYPES[UA_TYPES_UINT32], &stored), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(stored, 0);
+    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(s, &id, key), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getSessionAttribute_scalar(
+        s, &id, key, &UA_TYPES[UA_TYPES_UINT32], &stored), UA_STATUSCODE_BADNOTFOUND);
+#ifdef UA_ENABLE_RBAC
+    UA_Variant roles;
+    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(s, &id, items[1].key, &roles),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(roles.arrayLength, 1);
+    ck_assert(UA_NodeId_equal(&role, (UA_NodeId*)roles.data));
+    UA_Variant_clear(&roles);
+#endif
+    ck_assert_uint_eq(UA_Server_delete(s), UA_STATUSCODE_GOOD);
+}
+END_TEST
+
 START_TEST(Session_localBeforeStartup) {
     UA_Server *s = UA_Server_newForUnitTest();
     UA_NodeId id;
     s->config.accessControl.closeSession = unexpectedLocalPluginClose;
     s->config.sessionNotificationCallback = closeLocalOnCreation;
-    ck_assert_uint_eq(UA_Server_createSession(s, NULL, &id), UA_STATUSCODE_BADSESSIONCLOSED);
+    ck_assert_uint_eq(UA_Server_createSession(s, NULL, NULL, &id), UA_STATUSCODE_BADSESSIONCLOSED);
     s->config.sessionNotificationCallback = NULL;
-    ck_assert_uint_eq(UA_Server_createSession(s, NULL, &id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(s, NULL, NULL, &id), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_delete(s), UA_STATUSCODE_GOOD);
 }
 END_TEST
 
 START_TEST(Session_nestedContext) {
-    (void)MUTEX_LOCK(fixtureMutex);
     UA_NodeId adminId, current;
     ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &adminId), UA_STATUSCODE_GOOD);
     ck_assert(!UA_NodeId_isNull(&adminId));
@@ -418,7 +558,6 @@ START_TEST(Session_nestedContext) {
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_BADINVALIDSTATE);
     UA_NodeId_clear(&current);
     UA_NodeId_clear(&adminId);
-    (void)MUTEX_UNLOCK(fixtureMutex);
 }
 END_TEST
 
@@ -523,13 +662,12 @@ checkFullStackNotification(UA_Server *s, UA_ApplicationNotificationType type,
 }
 
 START_TEST(Session_notificationAtStackLimit) {
-    (void)MUTEX_LOCK(fixtureMutex);
     for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
         ck_assert_uint_eq(UA_Server_pushNullSession(server), UA_STATUSCODE_GOOD);
     fullStackNotifications = 0;
     server->config.sessionNotificationCallback = checkFullStackNotification;
     UA_NodeId id;
-    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &id), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(fullStackNotifications, 2); /* Created and activated */
     ck_assert_ptr_eq(currentSession(server), &server->nullSession);
     server->config.sessionNotificationCallback = NULL;
@@ -537,7 +675,6 @@ START_TEST(Session_notificationAtStackLimit) {
         ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_closeSession(server, &id), UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&id);
-    (void)MUTEX_UNLOCK(fixtureMutex);
 }
 END_TEST
 
@@ -899,9 +1036,8 @@ START_TEST(Session_closedAttachedSessionDoesNotStallUacpTeardown) {
 END_TEST
 
 START_TEST(Session_builtinAttributes) {
-    (void)MUTEX_LOCK(fixtureMutex);
     UA_NodeId id;
-    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &id), UA_STATUSCODE_GOOD);
     static const struct {
         UA_QualifiedName key;
         const UA_DataType *type;
@@ -952,7 +1088,6 @@ START_TEST(Session_builtinAttributes) {
     }
     ck_assert_uint_eq(UA_Server_closeSession(server, &id), UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&id);
-    (void)MUTEX_UNLOCK(fixtureMutex);
 }
 END_TEST
 
@@ -1460,14 +1595,19 @@ static Suite* testSuite_Session(void) {
     Suite *s = suite_create("Session");
     TCase *tc_session = tcase_create("Core");
     tcase_add_checked_fixture(tc_session, setup, teardown);
+    TCase *tc_local = tcase_create("Local");
+    tcase_add_checked_fixture(tc_local, setupLocal, teardownLocal);
     tcase_add_test(tc_session, Session_close_before_activate);
-    tcase_add_test(tc_session, Session_init_ShallWork);
-    tcase_add_test(tc_session, Session_updateLifetime_ShallWork);
-    tcase_add_test(tc_session, Session_localLifetimeAndContext);
-    tcase_add_test(tc_session, Session_localBeforeStartup);
-    tcase_add_test(tc_session, Session_nestedContext);
+    tcase_add_test(tc_local, Session_init_ShallWork);
+    tcase_add_test(tc_local, Session_updateLifetime_ShallWork);
+    tcase_add_test(tc_local, Session_localLifetimeAndContext);
+    tcase_add_test(tc_local, Session_initialAttributes);
+    tcase_add_test(tc_local, Session_attributeErrorPrecedence);
+    tcase_add_test(tc_session, Session_invalidAttributesPreservePendingClient);
+    tcase_add_test(tc_local, Session_localBeforeStartup);
+    tcase_add_test(tc_local, Session_nestedContext);
     tcase_add_test(tc_session, Session_notificationCallback);
-    tcase_add_test(tc_session, Session_notificationAtStackLimit);
+    tcase_add_test(tc_local, Session_notificationAtStackLimit);
     tcase_add_test(tc_session,
                    Session_shutdownCleansSessionBeforeStopped);
     tcase_add_test(tc_session, Session_serviceBeginCallbackClosesCurrentSession);
@@ -1478,10 +1618,10 @@ static Suite* testSuite_Session(void) {
     tcase_add_test(tc_session, Session_accessControlCloseStopsMultiReadAndDefersContextClose);
     tcase_add_test(tc_session,
                    Session_closedAttachedSessionDoesNotStallUacpTeardown);
-    tcase_add_test(tc_session, Session_builtinAttributes);
-    tcase_add_test(tc_session, Session_setSessionAttribute_ShallWork);
+    tcase_add_test(tc_local, Session_builtinAttributes);
 
     TCase *tc_session_ext = tcase_create("Extended");
+    tcase_add_test(tc_session_ext, Session_setSessionAttribute_ShallWork);
     tcase_add_checked_fixture(tc_session_ext, setup, teardown);
     tcase_add_test(tc_session_ext, Session_activate_then_close);
     tcase_add_test(tc_session_ext, Session_create_multiple);
@@ -1497,6 +1637,7 @@ static Suite* testSuite_Session(void) {
     tcase_add_test(tc_session_ext, Session_secureChannel_mismatch);
     tcase_add_test(tc_session_ext, Session_closeSession_secureChannel_mismatch);
 
+    suite_add_tcase(s, tc_local);
     suite_add_tcase(s, tc_session);
     suite_add_tcase(s, tc_session_ext);
     return s;

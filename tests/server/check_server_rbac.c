@@ -1793,7 +1793,7 @@ START_TEST(recursivePermissions_onBuildInfo) {
     rvid.attributeId = UA_ATTRIBUTEID_ROLEPERMISSIONS;
 
     UA_NodeId sessionId;
-    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &sessionId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &sessionId), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_pushSession(server, &sessionId), UA_STATUSCODE_GOOD);
     UA_DataValue denied = UA_Server_read(server, &rvid, UA_TIMESTAMPSTORETURN_NEITHER);
     ck_assert(denied.hasStatus);

@@ -161,7 +161,7 @@ static UA_NodeId
 pushTargetSession(UA_Byte access) {
     ck_assert_uint_eq(UA_Server_writeAccessLevel(server, targetId, access), UA_STATUSCODE_GOOD);
     UA_NodeId session;
-    ck_assert_uint_eq(UA_Server_createSession(server, NULL, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
     return session;
 }

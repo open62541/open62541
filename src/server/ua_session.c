@@ -373,36 +373,54 @@ sessionAttributeId(const UA_QualifiedName *key) {
     return SESSIONATTR_CUSTOM;
 }
 
+/* Apply the same rules to initial attributes and later updates. Check
+ * reserved names before reporting an unknown session, as in the public API. */
+static UA_StatusCode
+applySessionAttribute(UA_Server *server, UA_Session *session, UA_QualifiedName key,
+                      const UA_Variant *value, UA_Boolean remove) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    SessionAttributeId id = sessionAttributeId(&key);
+    if(id != SESSIONATTR_CUSTOM && sessionAttributes[id].readOnly)
+        return UA_STATUSCODE_BADNOTWRITABLE;
+    if(!session)
+        return UA_STATUSCODE_BADSESSIONIDINVALID;
+#ifdef UA_ENABLE_RBAC
+    if(id == SESSIONATTR_ROLES) {
+        if(!value || UA_Variant_isEmpty(value))
+            return UA_Session_setRoles(server, session, NULL, 0);
+        if(!UA_Variant_hasArrayType(value, &UA_TYPES[UA_TYPES_NODEID]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        return UA_Session_setRoles(server, session, (const UA_NodeId*)value->data,
+                                   value->arrayLength);
+    }
+#endif
+    if(remove)
+        return UA_KeyValueMap_remove(&session->attributes, key);
+    return UA_KeyValueMap_set(&session->attributes, key, value);
+}
+
+UA_StatusCode
+UA_Session_initAttributes(UA_Server *server, UA_Session *session,
+                          const UA_KeyValueMap *attributes) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    for(size_t i = 0; i < attributes->mapSize; i++) {
+        const UA_KeyValuePair *kv = &attributes->map[i];
+        UA_StatusCode res = applySessionAttribute(server, session, kv->key, &kv->value, false);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode
 writeSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
                       UA_QualifiedName key, const UA_Variant *value,
                       UA_Boolean remove) {
     if(sessionId && UA_NodeId_isNull(sessionId))
         return UA_STATUSCODE_BADSESSIONIDINVALID;
-    SessionAttributeId id = sessionAttributeId(&key);
-    if(id != SESSIONATTR_CUSTOM && sessionAttributes[id].readOnly)
-        return UA_STATUSCODE_BADNOTWRITABLE;
-
     lockServer(server);
     UA_Session *session = getSessionByIdOrAdmin(server, sessionId);
-    UA_StatusCode res;
-    if(!session) {
-        res = UA_STATUSCODE_BADSESSIONIDINVALID;
-#ifdef UA_ENABLE_RBAC
-    } else if(id == SESSIONATTR_ROLES) {
-        if(!value || UA_Variant_isEmpty(value))
-            res = UA_Session_setRoles(server, session, NULL, 0);
-        else if(UA_Variant_hasArrayType(value, &UA_TYPES[UA_TYPES_NODEID]))
-            res = UA_Session_setRoles(server, session, (const UA_NodeId*)value->data,
-                                      value->arrayLength);
-        else
-            res = UA_STATUSCODE_BADINVALIDARGUMENT;
-#endif
-    } else if(remove) {
-        res = UA_KeyValueMap_remove(&session->attributes, key);
-    } else {
-        res = UA_KeyValueMap_set(&session->attributes, key, value);
-    }
+    UA_StatusCode res = applySessionAttribute(server, session, key, value, remove);
     unlockServer(server);
     return res;
 }
