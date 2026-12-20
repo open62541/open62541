@@ -103,8 +103,12 @@ jobs:
           - name: "Debug Build & Unit Tests with Alarms&Conditions (gcc)"
             cmd_action: unit_tests_alarms
 
-          - name: "Debug Build & Unit Tests (tcc)"
-            cmd_deps: sudo apt-get install -y -qq tcc
+          - name: "Debug Build & Unit Tests (tcc 0.9.28rc)"
+            cmd_deps: |
+              git clone https://github.com/TinyCC/tinycc.git /tmp/tinycc
+              git -C /tmp/tinycc checkout 3d75aa81765c1231b00a54249e3febb3619f0fb0
+              (cd /tmp/tinycc && ./configure --prefix=/usr/local && make -j"$(nproc)" && sudo make install)
+              tcc -v
             cmd_action: CC=tcc unit_tests
 
           - name: "Encryption (MbedTLS) Build & Unit Tests (gcc)"
