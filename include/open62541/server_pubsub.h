@@ -972,14 +972,11 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
 
-/* Decodes the information from the ByteString. If the decoded content is a
- * PubSubConfiguration in a UABinaryFileDataType-object. It will overwrite the
- * current PubSub configuration from the server. The added components are
- * enabled automatically if their enabled-flag is set in the config.
- * Child-components are enabled first.
- *
- * Note that you need to disable all components with
- * UA_Server_disableAllPubSubComponents before loading the config. */
+/* Load a binary PubSub configuration, replacing the current configuration.
+ * Disable all components with UA_Server_disableAllPubSubComponents before
+ * loading. If the configuration is enabled, activate the enabled components
+ * from parents to children. Enabled children of disabled parents wait in
+ * PAUSED until their parent is enabled. */
 UA_EXPORT UA_StatusCode
 UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
                                          const UA_ByteString buffer);

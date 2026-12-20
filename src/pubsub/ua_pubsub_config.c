@@ -91,6 +91,55 @@ extractPubSubConfigFromExtensionObject(UA_PubSubManager *psm,
     return UA_STATUSCODE_GOOD;
 }
 
+/* Activate parents first so a reader with an available parent never
+ * pauses and writes fallback values. Visit children of disabled parents
+ * too so they can resume when their parent is enabled. */
+static UA_StatusCode
+activateConfiguration(UA_PubSubManager *psm) {
+    UA_StatusCode res;
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry) {
+        if(c->config.enabled) {
+            res = UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_OPERATIONAL);
+            UA_CHECK_STATUS(res, return res);
+        }
+
+        UA_ReaderGroup *rg;
+        LIST_FOREACH(rg, &c->readerGroups, listEntry) {
+            if(rg->config.enabled) {
+                res = UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL);
+                UA_CHECK_STATUS(res, return res);
+            }
+
+            UA_DataSetReader *dsr;
+            LIST_FOREACH(dsr, &rg->readers, listEntry) {
+                if(!dsr->config.enabled)
+                    continue;
+                res = UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_PREOPERATIONAL,
+                                                      UA_STATUSCODE_GOOD);
+                UA_CHECK_STATUS(res, return res);
+            }
+        }
+
+        UA_WriterGroup *wg;
+        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
+            if(wg->config.enabled) {
+                res = UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL);
+                UA_CHECK_STATUS(res, return res);
+            }
+
+            UA_DataSetWriter *dsw;
+            LIST_FOREACH(dsw, &wg->writers, listEntry) {
+                if(!dsw->config.enabled)
+                    continue;
+                res = UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_OPERATIONAL);
+                UA_CHECK_STATUS(res, return res);
+            }
+        }
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 /* Configures with given PubSubConfigurationDataType object */
 static UA_StatusCode
 updatePubSubConfig(UA_PubSubManager *psm,
@@ -155,64 +204,36 @@ updatePubSubConfig(UA_PubSubManager *psm,
         return UA_STATUSCODE_GOOD;
     }
 
-    /* Phase 1: Create all components with enabled = false to avoid premature state changes */
-    UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                "[UA_PubSubManager_updatePubSubConfig] START CONNECTIONS (Phase 1: Creation)");
-
-    /* Store connection NodeIds for Phase 2 */
-    UA_NodeId *connectionIdents = (UA_NodeId*)UA_calloc(configurationParameters->connectionsSize, sizeof(UA_NodeId));
-    if(!connectionIdents) {
-        UA_free(publishedDataSetIdent);
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
+    /* Install the whole hierarchy disabled. Keep each configured flag on its
+     * component, since runtime lists may be ordered differently from the file. */
     for(size_t i = 0; i < configurationParameters->connectionsSize; i++) {
-        res = createPubSubConnection(psm, &configurationParameters->connections[i],
-                                     pdsCount, publishedDataSetIdent, &connectionIdents[i]);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_free(connectionIdents);
+        const UA_PubSubConnectionDataType *params = &configurationParameters->connections[i];
+        UA_NodeId id;
+        res = createPubSubConnection(psm, params, pdsCount, publishedDataSetIdent, &id);
+        if(res != UA_STATUSCODE_GOOD)
             break;
-        }
-    }
-    
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_free(publishedDataSetIdent);
-        UA_PubSubManager_clear(psm);
-        return res;
-    }
-    
-    /* Phase 2: Enable components based on original configuration */
-    UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                "[UA_PubSubManager_updatePubSubConfig] START COMPONENTS (Phase 2: Enabling)");
-    
-    /* Apply the configured desired state by component identity. The runtime
-     * lists do not preserve the order of the decoded arrays: groups are
-     * inserted at the list head and writers are sorted by DataSetWriterId. */
-    for(size_t i = 0; i < configurationParameters->connectionsSize; i++) {
-        const UA_PubSubConnectionDataType *connParams = &configurationParameters->connections[i];
-        UA_PubSubConnection *conn =
-            UA_PubSubConnection_find(psm, connectionIdents[i]);
-        if(!conn) {
+        UA_PubSubConnection *c = UA_PubSubConnection_find(psm, id);
+        if(!c) {
             res = UA_STATUSCODE_BADINTERNALERROR;
             break;
         }
-        conn->config.enabled = connParams->enabled;
+        c->config.enabled = params->enabled;
     }
 
-    if(res != UA_STATUSCODE_GOOD)
+    /* Start with all components disabled, then apply the saved flags once. */
+    if(res == UA_STATUSCODE_GOOD && configurationParameters->enabled) {
+        UA_assert(psm->drv.state == UA_LIFECYCLESTATE_STOPPED);
+        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
+        res = activateConfiguration(psm);
+        if(res != UA_STATUSCODE_GOOD)
+            psm->drv.stop(&psm->drv);
+    }
+
+    /* Open channels may still be closing asynchronously. In that case the
+     * next load clears the stopped configuration before installing its own. */
+    if(res != UA_STATUSCODE_GOOD && psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
         UA_PubSubManager_clear(psm);
 
-    /* Enable PubSubManager if specified */
-    if(res == UA_STATUSCODE_GOOD && configurationParameters->enabled) {
-        UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                       "[UA_PubSubManager_updatePubSubConfig] PubSubManager is enabled");
-        UA_assert(psm->drv.state == UA_LIFECYCLESTATE_STOPPED);
-        psm->pubSubInitialSetupMode = true;
-        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
-        psm->pubSubInitialSetupMode = false;
-    }
-    
-    UA_free(connectionIdents);
     UA_free(publishedDataSetIdent);
     return res;
 }
@@ -476,7 +497,6 @@ createDataSetWriter(UA_PubSubManager *psm,
     config.dataSetWriterProperties.map = dataSetWriterParameters->dataSetWriterProperties;
     config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
 
-    /* Create the DataSetWriter disabled. Enable later in Phase 2. */
     UA_NodeId localIdent;
     UA_NodeId *ident = dataSetWriterIdent ? dataSetWriterIdent : &localIdent;
     UA_StatusCode res =
