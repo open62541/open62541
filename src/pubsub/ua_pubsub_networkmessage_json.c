@@ -230,7 +230,7 @@ UA_NetworkMessage_encodeJsonInternal(PubSubEncodeJsonCtx *ctx,
         const UA_DataSetMessage *dsm = src->payload.dataSetMessages;
         for(size_t i = 0; i < count; i++) {
             const UA_DataSetMessage_EncodingMetaData *emd =
-                findEncodingMetaData(&ctx->eo, src->dataSetWriterIds[i]);
+                findEncodingMetaData(&ctx->eo, src, i);
             if(!src->jsonSingleDataSetMessage)
                 rv |= writeJsonBeforeElement(&ctx->ctx, true);
             rv |= UA_DataSetMessage_encodeJson_internal(&ctx->ctx, emd, &dsm[i]);
@@ -502,7 +502,7 @@ DataSetPayload_decodeJsonInternal(ParseCtx *ctx_, void *data, const UA_DataType 
         return UA_STATUSCODE_BADDECODINGERROR;
 
     const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, nm->dataSetWriterIds[pd->dsmIndex]);
+            findEncodingMetaData(&ctx->eo, nm, pd->dsmIndex);
     size_t fieldsSize = emd ? emd->fieldsSize : length;
     if(fieldsSize > UA_UINT16_MAX || length > fieldsSize)
         return UA_STATUSCODE_BADDECODINGERROR;

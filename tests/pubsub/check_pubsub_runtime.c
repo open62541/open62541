@@ -404,7 +404,8 @@ static UA_StatusCode captureMessage(UA_ConnectionManager *cm, uintptr_t id,
     return res;
 }
 
-static UA_WriterGroup *createPublisher(UA_UInt16 writers, UA_UInt16 configuredSize) {
+static UA_WriterGroup *
+createPublisherWithIds(UA_UInt16 writers, UA_UInt16 configuredSize, UA_UInt16 firstId) {
     UA_PublishedDataSetConfig pc;
     memset(&pc, 0, sizeof(pc));
     pc.name = UA_STRING("source");
@@ -437,7 +438,7 @@ static UA_WriterGroup *createPublisher(UA_UInt16 writers, UA_UInt16 configuredSi
         UA_DataSetWriterConfig dc;
         memset(&dc, 0, sizeof(dc));
         dc.name = UA_STRING("writer");
-        dc.dataSetWriterId = 17 + i;
+        dc.dataSetWriterId = firstId ? (UA_UInt16)(firstId + i) : 0;
         UA_ExtensionObject_setValue(&dc.messageSettings, &ds,
                                    &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
         ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wgId, pdsId, &dc, NULL), UA_STATUSCODE_GOOD);
@@ -448,6 +449,10 @@ static UA_WriterGroup *createPublisher(UA_UInt16 writers, UA_UInt16 configuredSi
         dsw->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     return wg;
+}
+
+static UA_WriterGroup *createPublisher(UA_UInt16 writers, UA_UInt16 configuredSize) {
+    return createPublisherWithIds(writers, configuredSize, 17);
 }
 
 static PublishCapture capturePublishes(UA_WriterGroup *wg, size_t cycles) {
@@ -477,6 +482,29 @@ static void clearCapture(PublishCapture *capture) {
     for(size_t i = 0; i < capture->count; i++)
         UA_ByteString_clear(&capture->messages[i]);
 }
+
+START_TEST(UnassignedWriterSizes) {
+    UA_WriterGroup *wg = createPublisherWithIds(2, 32, 0);
+    UA_DataSetWriter *second = LIST_NEXT(LIST_FIRST(&wg->writers), listEntry);
+    UA_UadpDataSetWriterMessageDataType *settings = (UA_UadpDataSetWriterMessageDataType*)
+        second->config.messageSettings.content.decoded.data;
+    settings->configuredSize = 48;
+    wg->config.maxEncapsulatedDataSetMessageCount = _i ? 2 : 1;
+
+    PublishCapture capture = capturePublishes(wg, 1);
+    if(_i) {
+        ck_assert_uint_eq(capture.count, 1);
+        /* Nine bytes of headers followed by two UInt16 payload sizes. */
+        const UA_ByteString *msg = &capture.messages[0];
+        ck_assert_uint_eq(msg->length, 13 + 32 + 48);
+        ck_assert_uint_eq(msg->data[9], 32);
+        ck_assert_uint_eq(msg->data[11], 48);
+    } else {
+        ck_assert_uint_eq(capture.count, 2);
+        ck_assert_uint_eq(capture.messages[1].length, capture.messages[0].length + 16);
+    }
+    clearCapture(&capture);
+} END_TEST
 
 START_TEST(PublishBaseTimeControlsSchedule) {
     /* Missing/wrongly typed properties retain the default policy. Both past
@@ -977,6 +1005,7 @@ int main(void) {
     tcase_add_loop_test(tc, ReaderFallbackRequiresWriteAccess, 0, 3);
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);
+    tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);
     tcase_add_test(tc, SequenceHistoriesArePerStream);
     tcase_add_test(tc, SequenceHistoryExpiresAfterTwoTimeouts);
     tcase_add_loop_test(tc, PublishBaseTimeControlsSchedule, 0, 4);

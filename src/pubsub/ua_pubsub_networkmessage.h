@@ -73,7 +73,7 @@ getFieldMetaData(const UA_DataSetMessage_EncodingMetaData *emd,
 
 const UA_DataSetMessage_EncodingMetaData *
 findEncodingMetaData(const UA_NetworkMessage_EncodingOptions *eo,
-                     UA_UInt16 dsWriterId);
+                     const UA_NetworkMessage *nm, size_t index);
 
 /******************/
 /* DataSetMessage */
