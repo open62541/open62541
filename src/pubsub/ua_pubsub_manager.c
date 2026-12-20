@@ -496,8 +496,8 @@ UA_Server_enableAllPubSubComponents(UA_Server *server) {
         LIST_FOREACH(rg, &c->readerGroups, listEntry) {
             UA_DataSetReader *dsr;
             LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_OPERATIONAL,
-                                                UA_STATUSCODE_GOOD);
+                res |= UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_OPERATIONAL,
+                                                       UA_STATUSCODE_GOOD);
             }
             res |= UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL);
         }
@@ -743,22 +743,7 @@ UA_PubSubManager_setState(UA_PubSubManager *psm, UA_LifecycleState state) {
     }
 
  set_state:
-    if(state == psm->drv.state)
-        return;
     psm->drv.state = state;
-
-    /* When we just started, trigger all connections to go from PAUSED to
-     * OPERATIONAL */
-    if(state == UA_LIFECYCLESTATE_STARTED) {
-        UA_PubSubConnection *c;
-        TAILQ_FOREACH(c, &psm->connections, listEntry) {
-            if (psm->pubSubInitialSetupMode) {
-                UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_OPERATIONAL);
-            } else {
-                UA_PubSubConnection_setPubSubState(psm, c, c->head.state);
-            }
-        }
-    }
 }
 
 UA_PubSubState
@@ -801,7 +786,15 @@ UA_PubSubManager_start(UA_Driver *drv) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    if(psm->drv.state == UA_LIFECYCLESTATE_STARTED)
+        return UA_STATUSCODE_GOOD;
     UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
+
+    /* Resume connections paused before server startup. File loading starts
+     * with a new, disabled hierarchy and applies the saved flags instead. */
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry)
+        UA_PubSubConnection_setPubSubState(psm, c, c->head.state);
 
     return UA_STATUSCODE_GOOD;
 }
