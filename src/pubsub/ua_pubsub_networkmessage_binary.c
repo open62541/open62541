@@ -310,9 +310,16 @@ UA_NetworkMessage_encodeHeaders(PubSubEncodeCtx *ctx,
 
 const UA_DataSetMessage_EncodingMetaData *
 findEncodingMetaData(const UA_NetworkMessage_EncodingOptions *eo,
-                     UA_UInt16 dsWriterId) {
+                     const UA_NetworkMessage *nm, size_t index) {
     if(!eo)
         return NULL;
+
+    /* WriterGroups supply metadata in payload order. Several writers can
+     * have the unassigned id zero. Fall back to an id lookup for callers
+     * that supply metadata in a different order. */
+    UA_UInt16 dsWriterId = nm->dataSetWriterIds[index];
+    if(index < eo->metaDataSize && eo->metaData[index].dataSetWriterId == dsWriterId)
+        return &eo->metaData[index];
     for(size_t i = 0; i < eo->metaDataSize; i++) {
         if(eo->metaData[i].dataSetWriterId == dsWriterId)
             return &eo->metaData[i];
@@ -344,7 +351,7 @@ UA_NetworkMessage_encodePayload(PubSubEncodeCtx *ctx,
         for(UA_Byte i = 0; i < count; i++) {
             UA_DataSetMessage *dsm = &src->payload.dataSetMessages[i];
             const UA_DataSetMessage_EncodingMetaData *emd =
-                findEncodingMetaData(&ctx->eo, src->dataSetWriterIds[i]);
+                findEncodingMetaData(&ctx->eo, src, i);
             size_t dsmSize = UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm, 0);
             /* Spec Table 161: "If the payload size exceeds 65535, the
              * DataSetMessages shall be allocated to separate NetworkMessages."
@@ -361,7 +368,7 @@ UA_NetworkMessage_encodePayload(PubSubEncodeCtx *ctx,
     for(UA_Byte i = 0; i < count; i++) {
         UA_DataSetMessage *dsm = &src->payload.dataSetMessages[i];
         const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, src->dataSetWriterIds[i]);
+            findEncodingMetaData(&ctx->eo, src, i);
         rv = UA_DataSetMessage_encodeBinary(ctx, emd, dsm);
         UA_CHECK_STATUS(rv, return rv);
     }
@@ -816,7 +823,7 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
      * the next one begins, however far the decoding got. Part 14, 7.2.4.5.3. */
     for(size_t i = 0; i < nm->messageCount; i++) {
         const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, nm->dataSetWriterIds[i]);
+            findEncodingMetaData(&ctx->eo, nm, i);
         UA_Byte *dsmBegin = ctx->ctx.pos;
         rv = UA_DataSetMessage_decodeBinary(ctx, emd,
                                             &nm->payload.dataSetMessages[i],
@@ -1108,7 +1115,7 @@ UA_NetworkMessage_calcSizeBinaryInternal(PubSubEncodeCtx *ctx,
          * UA_DataSetMessage_calcSizeBinary */
         UA_DataSetMessage *dsm = &p->payload.dataSetMessages[i];
         const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, p->dataSetWriterIds[i]);
+            findEncodingMetaData(&ctx->eo, p, i);
         size = UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm, size);
         if(size == 0)
             return 0;
