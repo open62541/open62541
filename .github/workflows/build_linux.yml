@@ -109,7 +109,7 @@ jobs:
               git -C /tmp/tinycc checkout 3d75aa81765c1231b00a54249e3febb3619f0fb0
               (cd /tmp/tinycc && ./configure --prefix=/usr/local && make -j"$(nproc)" && sudo make install)
               tcc -v
-            cmd_action: CC=tcc unit_tests
+            cmd_action: CC=tcc TCC_REQUIRE_MULTITHREADING=1 unit_tests
 
           - name: "Encryption (MbedTLS) Build & Unit Tests (gcc)"
             mbedtls: true
