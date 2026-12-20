@@ -2047,7 +2047,7 @@ START_TEST(dirDeniedRemovalPreservesFiles) {
     /* Recursive deletion also checks the session rights on the Property. */
     UA_NodeId session;
     UA_Server_getConfig(server_ft)->accessControl.allowDeleteNode = denyFilePropertyDeletion;
-    ck_assert_uint_eq(UA_Server_createSession(server_ft, &size, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server_ft, &size, NULL, &session), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_pushSession(server_ft, &session), UA_STATUSCODE_GOOD);
     callDelete(fsId, docs, UA_STATUSCODE_BADUSERACCESSDENIED);
     callMoveOrCopy(fsId, docs, fsId, false, "renamed", UA_STATUSCODE_BADUSERACCESSDENIED);

@@ -3,6 +3,12 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Local session attributes
+
+`UA_Server_createSession` now takes an initial attribute map before the
+output session id. Pass `NULL` for the previous behavior. The server copies
+and validates the attributes before the creation and activation notifications.
+
 ### Application certificate types
 
 The GDS Receiver advertises the certificate types used by endpoints in the
