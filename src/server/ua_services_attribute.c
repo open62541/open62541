@@ -575,19 +575,21 @@ readDataTypeSupertype(UA_Server *server, const UA_NodeId *dataTypeId,
                       UA_NodeId *supertypeId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     const UA_Node *node =
-        UA_NODESTORE_GET_SELECTIVE(server, dataTypeId, UA_NODEATTRIBUTESMASK_NONE,
+        UA_NODESTORE_GET_SELECTIVE(server, dataTypeId,
+                                   UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
                                    UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASSUBTYPE),
                                    UA_BROWSEDIRECTION_INVERSE);
     if(!node)
         return UA_STATUSCODE_GOOD;
-    const UA_Node *supertype =
-        getNodeType(server, &node->head, UA_NODEATTRIBUTESMASK_NODEID,
-                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    const UA_Node *supertype;
+    UA_StatusCode res = getNodeType(server, &node->head, UA_NODEATTRIBUTESMASK_NODEID,
+                                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
+                                    &supertype);
     UA_NODESTORE_RELEASE(server, node);
-    if(!supertype)
-        return UA_STATUSCODE_GOOD;
+    if(res != UA_STATUSCODE_GOOD || !supertype)
+        return res;
     UA_NodeId id;
-    UA_StatusCode res = UA_NodeId_copy(&supertype->head.nodeId, &id);
+    res = UA_NodeId_copy(&supertype->head.nodeId, &id);
     UA_NODESTORE_RELEASE(server, supertype);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1590,6 +1592,18 @@ typeCheckValue(UA_Server *server, const UA_Argument *definition,
 /* Write Service */
 /*****************/
 
+/* A VariableType with instances or subtypes cannot change its constraints. */
+static UA_StatusCode
+checkVariableTypeChange(UA_Server *server, const UA_NodeHead *head) {
+    if(head->nodeClass != UA_NODECLASS_VARIABLETYPE)
+        return UA_STATUSCODE_GOOD;
+    UA_Boolean used;
+    UA_StatusCode res = hasSubTypeOrInstances(server, head, &used);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return used ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode
 writeArrayDimensionsAttribute(UA_Server *server,
                               UA_VariableNode *node, const UA_VariableTypeNode *type,
@@ -1597,14 +1611,9 @@ writeArrayDimensionsAttribute(UA_Server *server,
     UA_assert(node != NULL);
     UA_assert(type != NULL);
 
-    /* If this is a variabletype, there must be no instances or subtypes of it
-     * when we do the change */
-    if(node->head.nodeClass == UA_NODECLASS_VARIABLETYPE &&
-       UA_Node_hasSubTypeOrInstances(&node->head)) {
-        UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_SERVER,
-                    "Cannot change a variable type with existing instances");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    UA_StatusCode res = checkVariableTypeChange(server, &node->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Check that the array dimensions match with the valuerank */
     if(!compatibleValueRankArrayDimensions(server, node->valueRank,
@@ -1665,11 +1674,9 @@ writeValueRank(UA_Server *server,
 
     UA_Int32 constraintValueRank = type->valueRank;
 
-    /* If this is a variabletype, there must be no instances or subtypes of it
-     * when we do the change */
-    if(node->head.nodeClass == UA_NODECLASS_VARIABLETYPE &&
-       UA_Node_hasSubTypeOrInstances(&node->head))
-        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode res = checkVariableTypeChange(server, &node->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Reject ValueRanks that are not defined by Part 3 (5.6.5): n > 0,
      * OneOrMoreDimensions (0), Scalar (-1), Any (-2), ScalarOrOneDimension
@@ -1717,11 +1724,9 @@ writeDataTypeAttribute(UA_Server *server,
     UA_assert(node != NULL);
     UA_assert(type != NULL);
 
-    /* If this is a variabletype, there must be no instances or subtypes of it
-       when we do the change */
-    if(node->head.nodeClass == UA_NODECLASS_VARIABLETYPE &&
-       UA_Node_hasSubTypeOrInstances(&node->head))
-        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode res = checkVariableTypeChange(server, &node->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Does the new type match the constraints of the variabletype? */
     if(!compatibleDataTypes(server, dataType, &type->dataType))
@@ -2020,14 +2025,15 @@ unsupportedAttributeWriteMask(UA_UInt32 attributeId) {
     }
 }
 
-#define GET_NODETYPE                                    \
-    type = (const UA_VariableTypeNode*)                 \
-        getNodeType(server, &node->head, ~(UA_UInt32)0, \
-                    UA_REFERENCETYPESET_NONE,           \
-                    UA_BROWSEDIRECTION_INVALID);        \
-    if(!type) {                                         \
-        retval = UA_STATUSCODE_BADTYPEMISMATCH;         \
-        break;                                          \
+#define GET_NODETYPE                                                           \
+    retval = getNodeType(server, &node->head, ~(UA_UInt32)0,                    \
+                         UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID, \
+                         &type);                                               \
+    if(retval != UA_STATUSCODE_GOOD)                                           \
+        break;                                                                 \
+    if(!type) {                                                                \
+        retval = UA_STATUSCODE_BADTYPEMISMATCH;                                \
+        break;                                                                 \
     }
 
 /* Update a localized text. Don't touch the target if copying fails
@@ -2126,7 +2132,7 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
                          "Write attribute %" PRIi32 " of Node %N",
                          wvalue->attributeId, node->head.nodeId);
 
-    const UA_VariableTypeNode *type;
+    const UA_Node *type;
 
     switch(wvalue->attributeId) {
     case UA_ATTRIBUTEID_NODEID:
@@ -2278,8 +2284,8 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
         CHECK_DATATYPE_SCALAR(NODEID);
         GET_NODETYPE;
         retval = writeDataTypeAttribute(server, &node->variableNode,
-                                        type, (const UA_NodeId*)value);
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)type);
+                                        &type->variableTypeNode, (const UA_NodeId*)value);
+        UA_NODESTORE_RELEASE(server, type);
         break;
     case UA_ATTRIBUTEID_VALUERANK:
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE | UA_NODECLASS_VARIABLETYPE);
@@ -2287,8 +2293,8 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
         CHECK_DATATYPE_SCALAR(INT32);
         GET_NODETYPE;
         retval = writeValueRank(server, &node->variableNode,
-                                type, *(const UA_Int32*)value);
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)type);
+                                &type->variableTypeNode, *(const UA_Int32*)value);
+        UA_NODESTORE_RELEASE(server, type);
         break;
     case UA_ATTRIBUTEID_ARRAYDIMENSIONS:
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE | UA_NODECLASS_VARIABLETYPE);
@@ -2296,9 +2302,10 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
         CHECK_DATATYPE_ARRAY(UINT32);
         GET_NODETYPE;
         retval = writeArrayDimensionsAttribute(server, &node->variableNode,
-                                               type, wvalue->value.value.arrayLength,
+                                               &type->variableTypeNode,
+                                               wvalue->value.value.arrayLength,
                                                (UA_UInt32 *)wvalue->value.value.data);
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)type);
+        UA_NODESTORE_RELEASE(server, type);
         break;
     case UA_ATTRIBUTEID_ACCESSLEVEL:
         CHECK_NODECLASS_WRITE(UA_NODECLASS_VARIABLE);

@@ -525,7 +525,25 @@ editNode(UA_Server *server, const UA_NodeId *nodeId,
          UA_BrowseDirection referenceDirections,
          UA_EditNodeCallback callback, void *data);
 
-/* Search for a child with a given browseNamee. Returns the first match. Does
+/* Visit stored and then nodestore-provided references. A non-NULL callback
+ * result stops iteration. Targets are borrowed only during the callback.
+ * A name hash selects candidates, callers still verify the QualifiedName.
+ * Access checks are the responsibility of the calling service. */
+UA_StatusCode
+iterateReferences(UA_Server *server, const UA_NodeHead *head,
+                  const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                  const UA_UInt32 *nameHash,
+                  UA_NodeReferenceKind_iterateCallback callback, void *context);
+
+/* Visit borrowed chunks of one type and direction. Return true to stop. */
+typedef UA_Boolean (*ReferenceChunkCallback)(void *context, UA_NodeReferenceKind *kind);
+
+UA_StatusCode
+iterateAdditionalReferences(UA_Nodestore *ns, const UA_NodeId *id,
+                            const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                            ReferenceChunkCallback callback, void *context);
+
+/* Search for a child with a given BrowseName. Returns the first match. Does
  * not touch outChildNodeId if no child is found. */
 UA_StatusCode
 findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
@@ -615,8 +633,15 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
 void setupNs1Uri(UA_Server *server);
 UA_UInt16 addNamespace(UA_Server *server, const UA_String name);
 
-UA_Boolean
-UA_Node_hasSubTypeOrInstances(const UA_NodeHead *head);
+UA_StatusCode
+getNodeTypeId(UA_Server *server, const UA_NodeHead *head, UA_NodeId *outTypeId);
+
+UA_StatusCode
+hasSubTypeOrInstances(UA_Server *server, const UA_NodeHead *head, UA_Boolean *found);
+
+UA_StatusCode
+hasReferenceOfKind(UA_Server *server, const UA_NodeHead *head, UA_Byte index,
+                   UA_BrowseDirection direction, UA_Boolean *found);
 
 /* Return the NodeVersion Property of the node. HasProperty subtypes are
  * included. The returned NodeId is a deep copy and has to be cleared by the
@@ -721,11 +746,12 @@ getAllInterfaces(UA_Server *server, const UA_NodeId *objectNode,
 /* Returns the first "HasTypeDefinition" or "HasSubtype" reference to the
  * (parent) type. Some types have very many instances. If the type is created
  * ad-hoc by the Nodestore, the attributeMask and reference characterization can
- * be used to return only relevant attributes/references. */
-const UA_Node *
+ * be used to return only relevant attributes/references. A missing type is
+ * GOOD with *type == NULL. Release a returned type via the nodestore. */
+UA_StatusCode
 getNodeType(UA_Server *server, const UA_NodeHead *nodeHead,
             UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
-            UA_BrowseDirection referenceDirections);
+            UA_BrowseDirection referenceDirections, const UA_Node **type);
 
 /* Returns whether the response is done (async call or not) */
 UA_Boolean
