@@ -1299,7 +1299,7 @@ UA_Server_readObjectProperty(UA_Server *server, const UA_NodeId objectId,
 /* Type Checking */
 /*****************/
 
-UA_Boolean
+static UA_Boolean
 compatibleValueDataType(UA_Server *server, const UA_DataType *dataType,
                         const UA_NodeId *constraintDataType) {
     if(compatibleDataTypes(server, &dataType->typeId, constraintDataType))
@@ -1387,75 +1387,17 @@ compatibleValueRankArrayDimensions(UA_Server *server,
 
 UA_Boolean
 compatibleValueRanks(UA_Int32 valueRank, UA_Int32 constraintValueRank) {
-    if(valueRank == constraintValueRank)
-        return true;
-
-    /* Check if the valuerank of the variabletype allows the change. */
     switch(constraintValueRank) {
-    case UA_VALUERANK_SCALAR_OR_ONE_DIMENSION: /* the value can be a scalar or a
-                                                  one dimensional array */
-        if(valueRank != UA_VALUERANK_SCALAR && valueRank != UA_VALUERANK_ONE_DIMENSION)
-            return false;
-        break;
-    case UA_VALUERANK_ANY: /* the value can be a scalar or an array with any
-                              number of dimensions */
-        break;
-    case UA_VALUERANK_SCALAR: /* the value is a scalar */
-        if(valueRank != UA_VALUERANK_SCALAR)
-            return false;
-        break;
-    case UA_VALUERANK_ONE_OR_MORE_DIMENSIONS: /* the value is an array with one
-                                                 or more dimensions */
-        if(valueRank < (UA_Int32) UA_VALUERANK_ONE_OR_MORE_DIMENSIONS)
-            return false;
-        break;
-    default: /* >= 1: the value is an array with the specified number of
-                 dimensions */
-        if(valueRank != constraintValueRank)
-            return false;
-        break;
-    }
-    return true;
-}
-
-/* Check if the ValueRank allows for the value dimension. This is more
- * permissive than checking for the ArrayDimensions attribute. Because the value
- * can have dimensions if the ValueRank < 0 */
-static UA_Boolean
-compatibleValueRankValue(UA_Int32 valueRank, const UA_Variant *value) {
-    /* Invalid ValueRank */
-    if(valueRank < UA_VALUERANK_SCALAR_OR_ONE_DIMENSION)
-        return false;
-
-    /* Empty arrays (-1) always match */
-    if(!value->data)
+    case UA_VALUERANK_ANY:
         return true;
-
-    size_t arrayDims = value->arrayDimensionsSize;
-    if(arrayDims == 0 && !UA_Variant_isScalar(value))
-        arrayDims = 1; /* array but no arraydimensions -> implicit array dimension 1 */
-
-    /* We cannot simply use compatibleValueRankArrayDimensions since we can have
-     * defined ArrayDimensions for the value if the ValueRank is -2 */
-    switch(valueRank) {
-    case UA_VALUERANK_SCALAR_OR_ONE_DIMENSION: /* The value can be a scalar or a
-                                                  one dimensional array */
-        return (arrayDims <= 1);
-    case UA_VALUERANK_ANY: /* The value can be a scalar or an array with any
-                              number of dimensions */
-        return true;
-    case UA_VALUERANK_SCALAR: /* The value is a scalar */
-        return (arrayDims == 0);
+    case UA_VALUERANK_SCALAR_OR_ONE_DIMENSION:
+        return valueRank == UA_VALUERANK_SCALAR_OR_ONE_DIMENSION ||
+               valueRank == UA_VALUERANK_SCALAR || valueRank == UA_VALUERANK_ONE_DIMENSION;
     case UA_VALUERANK_ONE_OR_MORE_DIMENSIONS:
-        return (arrayDims >= 1);
+        return valueRank >= UA_VALUERANK_ONE_OR_MORE_DIMENSIONS;
     default:
-        break;
+        return valueRank == constraintValueRank;
     }
-
-    UA_assert(valueRank >= UA_VALUERANK_ONE_OR_MORE_DIMENSIONS);
-
-    /* case 0:  the value is an array with one or more dimensions */
-    return (arrayDims == (UA_UInt32)valueRank);
 }
 
 UA_Boolean
@@ -1481,101 +1423,44 @@ compatibleArrayDimensions(size_t constraintArrayDimensionsSize,
     return true;
 }
 
-UA_Boolean
-compatibleValueArrayDimensions(const UA_Variant *value, size_t targetArrayDimensionsSize,
-                               const UA_UInt32 *targetArrayDimensions) {
-    size_t valueArrayDimensionsSize = value->arrayDimensionsSize;
-    UA_UInt32 const *valueArrayDimensions = value->arrayDimensions;
-    UA_UInt32 tempArrayDimensions;
-    if(!valueArrayDimensions && !UA_Variant_isScalar(value)) {
-        /* An empty array implicitly has array dimensions [0,0,...] with the
-         * correct number of dimensions. So it always matches. */
-        if(value->arrayLength == 0)
-            return true;
-
-        /* Arrays with content and without array dimensions have one implicit dimension */
-        valueArrayDimensionsSize = 1;
-        tempArrayDimensions = (UA_UInt32)value->arrayLength;
-        valueArrayDimensions = &tempArrayDimensions;
+/* Return the reason for a mismatch, or NULL. Infer a missing dimension
+ * locally so the Variant never borrows a pointer into this stack frame. */
+static const char *
+checkValueShape(const UA_Variant *value, UA_Int32 targetRank,
+                size_t boundsSize, const UA_UInt32 *bounds) {
+    if(!boundsSize) {
+        if(targetRank == UA_VALUERANK_ANY)
+            return NULL;
+        if(targetRank == UA_VALUERANK_SCALAR)
+            return (!value->arrayDimensionsSize && UA_Variant_isScalar(value)) ?
+                NULL : "ValueRank of the value is incompatible";
     }
-    UA_assert(valueArrayDimensionsSize == 0 || valueArrayDimensions != NULL);
-    return compatibleArrayDimensions(targetArrayDimensionsSize, targetArrayDimensions,
-                                     valueArrayDimensionsSize, valueArrayDimensions);
+
+    size_t dimsSize = value->arrayDimensionsSize;
+    const UA_UInt32 *dims = value->arrayDimensions;
+    UA_UInt32 length;
+    if(!dimsSize && !UA_Variant_isScalar(value)) {
+        dimsSize = 1;
+        length = (UA_UInt32)value->arrayLength;
+        dims = &length;
+        /* Empty arrays without explicit dimensions fit any bounds. */
+        if(!length)
+            boundsSize = 0;
+    }
+
+    if(boundsSize && (!dims || !compatibleArrayDimensions(boundsSize, bounds,
+                                                          dimsSize, dims)))
+        return "ArrayDimensions of the value are incompatible";
+
+    /* Null arrays have no fixed dimensions, but are never scalars. */
+    if(!value->data && targetRank != UA_VALUERANK_SCALAR &&
+       targetRank >= UA_VALUERANK_SCALAR_OR_ONE_DIMENSION)
+        return NULL;
+    UA_Int32 rank = dimsSize ? (UA_Int32)dimsSize : UA_VALUERANK_SCALAR;
+    if(!compatibleValueRanks(rank, targetRank))
+        return "ValueRank of the value is incompatible";
+    return NULL;
 }
-
-static const char *reason_EmptyType = "Empty value only allowed for BaseDataType";
-static const char *reason_ValueDataType = "DataType of the value is incompatible";
-static const char *reason_ValueArrayDimensions = "ArrayDimensions of the value are incompatible";
-static const char *reason_ValueValueRank = "ValueRank of the value is incompatible";
-
-UA_Boolean
-compatibleValue(UA_Server *server, const UA_NodeId *targetDataTypeId,
-                UA_Int32 targetValueRank, size_t targetArrayDimensionsSize,
-                const UA_UInt32 *targetArrayDimensions, const UA_Variant *value,
-                const UA_NumericRange *range, const char **reason) {
-    UA_Session *session = currentSession(server);
-    /* Empty value */
-    if(UA_Variant_isEmpty(value)) {
-        /* Empty value is allowed for BaseDataType */
-        if(UA_NodeId_equal(targetDataTypeId, &UA_TYPES[UA_TYPES_VARIANT].typeId) ||
-           UA_NodeId_equal(targetDataTypeId, &UA_NODEID_NULL))
-            return true;
-
-        /* Ignore if that is configured */
-        if(server->bootstrapNS0 ||
-           server->config.allowEmptyVariables == UA_RULEHANDLING_ACCEPT)
-            return true;
-
-        UA_LOG_INFO_SESSION(server->config.logging, session,
-                            "Only Variables with data type BaseDataType "
-                            "can contain an empty value");
-
-        /* Ignore if that is configured */
-        if(server->config.allowEmptyVariables == UA_RULEHANDLING_WARN)
-            return true;
-
-        /* Default handling is to abort */
-        *reason = reason_EmptyType;
-        return false;
-    }
-
-    /* Empty array of ExtensionObjects */
-    if(UA_Variant_hasArrayType(value, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]) &&
-       value->arrayLength == 0) {
-        /* There is no way to check type compatibility here. Leave it for the upper layers to
-         * decide, if empty array is okay. */
-        return true;        
-    }
-
-    /* Is the datatype compatible? */
-    if(!compatibleValueDataType(server, value->type, targetDataTypeId)) {
-        *reason = reason_ValueDataType;
-        return false;
-    }
-
-    /* Array dimensions are checked later when writing the range */
-    if(range)
-        return true;
-
-    /* See if the array dimensions match. */
-    if(!compatibleValueArrayDimensions(value, targetArrayDimensionsSize,
-                                       targetArrayDimensions)) {
-        *reason = reason_ValueArrayDimensions;
-        return false;
-    }
-
-    /* Check if the valuerank allows for the value dimension */
-    if(!compatibleValueRankValue(targetValueRank, value)) {
-        *reason = reason_ValueValueRank;
-        return false;
-    }
-
-    return true;
-}
-
-/*****************/
-/* Write Service */
-/*****************/
 
 static void
 freeWrapperArray(void *app, void *context) {
@@ -1584,10 +1469,7 @@ freeWrapperArray(void *app, void *context) {
 
 static void
 unwrapEOArray(UA_Server *server, UA_Variant *value) {
-    /* Only works on arrays of ExtensionObjects */
-    if(!UA_Variant_hasArrayType(value, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]) ||
-       value->arrayLength == 0)
-        return;
+    UA_assert(value->type == &UA_TYPES[UA_TYPES_EXTENSIONOBJECT] && value->arrayLength > 0);
 
     /* All eo need to be already decoded and have the same wrapped type */
     UA_ExtensionObject *eo = (UA_ExtensionObject*)value->data;
@@ -1629,30 +1511,84 @@ unwrapEOArray(UA_Server *server, UA_Variant *value) {
     el->addDelayedCallback(el, dc);
 }
 
-void
-adjustValueType(UA_Server *server, UA_Variant *value,
-                const UA_NodeId *targetDataTypeId) {
-    /* If the value is empty, there is nothing we can do here */
-    const UA_DataType *type = value->type;
-    if(!type)
-        return;
+const UA_Variant *
+typeCheckValue(UA_Server *server, const UA_Argument *definition,
+               const UA_DataType *type, const UA_Variant *value,
+               UA_Variant *adjusted, const char **reason) {
+    const UA_NodeId *targetId = &definition->dataType;
+    UA_Variant tmp;
+    const char *error;
 
-    /* The target type is already achieved. No adjustment needed. */
-    if(UA_NodeId_equal(&type->typeId, targetDataTypeId))
-        return;
+    /* The usual method call needs only the shape check. */
+    if(type && value->type == type)
+        goto checkShape;
 
-    /* Unwrap ExtensionObject arrays if they all contain the same DataType */
-    unwrapEOArray(server, value);
+    /* Empty values and untyped arrays cannot satisfy a scalar definition. */
+    if(definition->valueRank == UA_VALUERANK_SCALAR &&
+       (!value->data || value->data == UA_EMPTY_ARRAY_SENTINEL))
+        goto checkShape;
 
-    /* Find the target type */
-    const UA_DataType *targetType =
-        UA_findDataTypeWithCustom(targetDataTypeId, serverCustomTypes(server));
-    if(!targetType)
-        return;
+    if(UA_Variant_isEmpty(value)) {
+        if(UA_NodeId_equal(targetId, &UA_TYPES[UA_TYPES_VARIANT].typeId) ||
+           UA_NodeId_isNull(targetId) || server->bootstrapNS0 ||
+           server->config.allowEmptyVariables == UA_RULEHANDLING_ACCEPT)
+            return value;
 
-    /* Use the generic functionality shared by client and server */
-    adjustType(value, targetType);
+        UA_Session *session = currentSession(server);
+        UA_LOG_INFO_SESSION(server->config.logging, session,
+                            "Only Variables with data type BaseDataType "
+                            "can contain an empty value");
+        if(server->config.allowEmptyVariables == UA_RULEHANDLING_WARN)
+            return value;
+        error = "Empty value only allowed for BaseDataType";
+        goto fail;
+    }
+
+    /* Empty ExtensionObject arrays have no element type to check, but
+     * the same rank and dimension constraints still apply. */
+    if(value->type == &UA_TYPES[UA_TYPES_EXTENSIONOBJECT] &&
+       value->arrayLength == 0 && !UA_Variant_isScalar(value))
+        goto checkShape;
+
+    /* Stage changes until the converted value has passed all checks. This
+     * also permits adjusted to alias value. */
+    if(adjusted) {
+        tmp = *value;
+        if(value->type == &UA_TYPES[UA_TYPES_EXTENSIONOBJECT] && value->arrayLength)
+            unwrapEOArray(server, &tmp);
+        adjustType(&tmp, type);
+        if(tmp.type != value->type || tmp.data != value->data) {
+            value = &tmp;
+            if(tmp.type == type)
+                goto checkShape;
+        }
+    }
+
+    if(!compatibleValueDataType(server, value->type, targetId)) {
+        error = "DataType of the value is incompatible";
+        goto fail;
+    }
+
+ checkShape:
+    error = checkValueShape(value, definition->valueRank, definition->arrayDimensionsSize,
+                            definition->arrayDimensions);
+    if(error)
+        goto fail;
+    if(value != &tmp)
+        return value;
+    tmp.storageType = UA_VARIANT_DATA_NODELETE;
+    *adjusted = tmp;
+    return adjusted;
+
+ fail:
+    if(reason)
+        *reason = error;
+    return NULL;
 }
+
+/*****************/
+/* Write Service */
+/*****************/
 
 static UA_StatusCode
 writeArrayDimensionsAttribute(UA_Server *server,
@@ -1695,8 +1631,8 @@ writeArrayDimensionsAttribute(UA_Server *server,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     if(value.hasValue) {
-        if(!compatibleValueArrayDimensions(&value.value, arrayDimensionsSize,
-                                           arrayDimensions))
+        if(checkValueShape(&value.value, UA_VALUERANK_ANY, arrayDimensionsSize,
+                           arrayDimensions))
             retval = UA_STATUSCODE_BADTYPEMISMATCH;
         UA_DataValue_clear(&value);
         if(retval != UA_STATUSCODE_GOOD) {
@@ -1798,10 +1734,9 @@ writeDataTypeAttribute(UA_Server *server,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
     if(value.hasValue) {
-        const char *reason; /* temp value */
-        if(!compatibleValue(server, dataType, node->valueRank,
-                            node->arrayDimensionsSize, node->arrayDimensions,
-                            &value.value, NULL, &reason))
+        UA_Argument def = variableValueDefinition(node, &value.value);
+        def.dataType = *dataType;
+        if(!typeCheckValue(server, &def, NULL, &value.value, NULL, NULL))
             retval = UA_STATUSCODE_BADTYPEMISMATCH;
         UA_DataValue_clear(&value);
         if(retval != UA_STATUSCODE_GOOD) {
@@ -1891,13 +1826,18 @@ writeNodeValueAttribute(UA_Server *server,
     /* Type checking. May change the type of adjustedValue */
     const char *reason;
     if(value->hasValue && value->value.type) {
-        /* Try to correct the type */
-        adjustValueType(server, &adjustedValue.value, &node->dataType);
-
-        /* Check the type */
-        if(!compatibleValue(server, &node->dataType, node->valueRank,
-                            node->arrayDimensionsSize, node->arrayDimensions,
-                            &adjustedValue.value, rangeptr, &reason)) {
+        UA_Argument def = variableValueDefinition(node, &value->value);
+        if(rangeptr) {
+            /* The range write checks the slice against the stored value. */
+            def.valueRank = UA_VALUERANK_ANY;
+            def.arrayDimensionsSize = 0;
+            def.arrayDimensions = NULL;
+        }
+        const UA_DataType *type = value->value.type;
+        if(!UA_NodeId_equal(&type->typeId, &def.dataType))
+            type = UA_Server_findDataType(server, &def.dataType);
+        UA_Variant *v = &adjustedValue.value;
+        if(!typeCheckValue(server, &def, type, v, v, &reason)) {
             if(session == &server->adminSession) {
                 /* If the value is written via the local API, log a warning */
                 UA_LOG_WARNING_SESSION(server->config.logging, session,
