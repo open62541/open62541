@@ -147,6 +147,102 @@ START_TEST(UpdateWriterOrder) {
     clearCapture(&c);
 } END_TEST
 
+START_TEST(OffsetPacketLayout) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    UA_UadpWriterGroupMessageDataType *settings = uadpSettings(wg);
+    wg->config.maxEncapsulatedDataSetMessageCount = _i == 0 ? 1 : 2;
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    switch(_i) {
+    case 1:
+        promoteFirstField(wg);
+        break;
+    case 2:
+        settings->dataSetOrdering = UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE;
+        break;
+    case 3:
+        /* A heartbeat has the null class id. */
+        settings->networkMessageContentMask |= UA_UADPNETWORKMESSAGECONTENTMASK_DATASETCLASSID;
+        first->connectedDataSet->dataSetMetaData.dataSetClassId.data1 = 1;
+        second->connectedDataSet = NULL;
+        second->config.keyFrameCount = 1;
+        break;
+    case 4:
+        ck_assert_uint_eq(UA_Server_disableDataSetWriter(server, first->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        break;
+    default:
+        break;
+    }
+
+    /* Inspect before transmitting. Unsupported layouts must not sample. */
+    observePromotedReads(targetId);
+    UA_PubSubOffsetTable ot;
+    UA_StatusCode result =
+        UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot);
+    if(_i < 4) {
+        ck_assert_uint_eq(result, UA_STATUSCODE_BADCONFIGURATIONERROR);
+        ck_assert_uint_eq(ot.offsetsSize, 0);
+        ck_assert_uint_eq(ot.networkMessage.length, 0);
+        ck_assert_uint_eq(promotedReads, 0);
+    } else {
+        ck_assert_uint_eq(result, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(promotedReads, 1);
+        size_t messages = 0;
+        for(size_t i = 0; i < ot.offsetsSize; i++) {
+            if(ot.offsets[i].offsetType == UA_PUBSUBOFFSETTYPE_DATASETMESSAGE) {
+                ck_assert(UA_NodeId_equal(&ot.offsets[i].component, &second->head.identifier));
+                messages++;
+            }
+        }
+        ck_assert_uint_eq(messages, 1);
+    }
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, _i < 4 ? 2 : 1);
+    if(_i == 4) {
+        UA_NetworkMessage nm = {0};
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&ot.networkMessage, &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nm.messageCount, 1);
+        ck_assert_uint_eq(nm.dataSetWriterIds[0], 18);
+        UA_NetworkMessage_clear(&nm);
+    }
+    clearCapture(&c);
+    UA_PubSubOffsetTable_clear(&ot);
+} END_TEST
+
+START_TEST(MixedWriterOrder) {
+    UA_WriterGroup *wg = createPublisherWithIds(1, 0, 18);
+    promoteFirstField(wg);
+    wg->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_DataSetWriterConfig heartbeat = {0};
+    heartbeat.name = UA_STRING("heartbeat");
+    heartbeat.dataSetWriterId = 17;
+    heartbeat.keyFrameCount = 1;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wg->head.identifier, UA_NODEID_NULL,
+                                                &heartbeat, NULL), UA_STATUSCODE_GOOD);
+    LIST_FIRST(&wg->writers)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    wg->config.maxEncapsulatedDataSetMessageCount = 2;
+    UA_UadpWriterGroupMessageDataType *settings = uadpSettings(wg);
+    settings->dataSetOrdering = _i ? UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE :
+        UA_DATASETORDERINGTYPE_ASCENDINGWRITERID;
+
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 2);
+    for(size_t i = 0; i < c.count; i++) {
+        UA_NetworkMessage nm = {0};
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[i], &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nm.messageCount, 1);
+        ck_assert_uint_eq(nm.dataSetWriterIds[0], 17 + i);
+        ck_assert_uint_eq(nm.groupHeader.networkMessageNumber, i + 1);
+        ck_assert_uint_eq(nm.promotedFieldsSize, i);
+        UA_NetworkMessage_clear(&nm);
+    }
+    clearCapture(&c);
+} END_TEST
+
 START_TEST(WriterRestartAfterStackFailure) {
     server->config.pubSubConfig.enableDeltaFrames = true;
     UA_WriterGroup *wg = createPublisher(1, 0);
@@ -1081,6 +1177,8 @@ int main(void) {
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
     tcase_add_loop_test(tc, UpdateWriterOrder, 0, 3);
+    tcase_add_loop_test(tc, OffsetPacketLayout, 0, 5);
+    tcase_add_loop_test(tc, MixedWriterOrder, 0, 2);
     tcase_add_test(tc, WriterRestartAfterStackFailure);
     tcase_add_loop_test(tc, DeltaHistoryLifetime, 0, 3);
     tcase_add_loop_test(tc, DeltaFrameSizeBoundary, 0, 2);

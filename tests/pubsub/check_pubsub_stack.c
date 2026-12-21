@@ -119,7 +119,11 @@ addWriters(UA_WriterGroup *wg, size_t count) {
         writers[i].linkedWriterGroup = wg;
         writers[i].connectedDataSet = UA_PublishedDataSet_find(getPSM(server), dataSetId);
         writers[i].config.dataSetWriterId = (UA_UInt16)(i + 1);
-        LIST_INSERT_HEAD(&wg->writers, &writers[i], listEntry);
+        /* Match the sorted list maintained by DataSetWriter creation. */
+        if(i == 0)
+            LIST_INSERT_HEAD(&wg->writers, &writers[i], listEntry);
+        else
+            LIST_INSERT_AFTER(&writers[i - 1], &writers[i], listEntry);
     }
     wg->writersCount = (UA_UInt32)count;
     return writers;
@@ -272,6 +276,7 @@ START_TEST(offsetTableWriterLimits) {
                             UA_NETWORKMESSAGE_MAXMESSAGECOUNT + 1, 8192};
     UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), writerGroupId);
     UA_DataSetWriter *writers = addWriters(wg, counts[_i]);
+    wg->config.maxEncapsulatedDataSetMessageCount = UA_NETWORKMESSAGE_MAXMESSAGECOUNT;
     OffsetContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     runOnSmallStack(computeOffsets, &ctx);
@@ -284,7 +289,7 @@ START_TEST(offsetTableWriterLimits) {
         ck_assert_uint_eq(ctx.result, UA_STATUSCODE_GOOD);
         ck_assert_uint_gt(length, 0);
     } else {
-        ck_assert_uint_eq(ctx.result, UA_STATUSCODE_BADINTERNALERROR);
+        ck_assert_uint_eq(ctx.result, UA_STATUSCODE_BADCONFIGURATIONERROR);
         ck_assert(empty);
         /* Rejection must precede message generation as well as allocation. */
         ck_assert_uint_eq(generated, 0);

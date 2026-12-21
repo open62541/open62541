@@ -671,6 +671,7 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getWriterGroupState(UA_Server *server, const UA_NodeId wgId,
                               UA_PubSubState *state);
 
+/* Sample all Operational writers before sending. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_triggerWriterGroupPublish(UA_Server *server,
                                     const UA_NodeId wgId);
@@ -1248,9 +1249,13 @@ typedef struct {
 UA_EXPORT void
 UA_PubSubOffsetTable_clear(UA_PubSubOffsetTable *ot);
 
-/* Compute the offset table for a WriterGroup. Returns BADCONFIGURATIONERROR if
- * the DataSetMessages do not share one NetworkMessage or if one of them is
- * larger than the space reserved for it. */
+/* Compute the offsets of a single UADP key-frame packet. Use operational
+ * writers and those with a dataSetOffset, or all configured writers when none
+ * are operational (e.g. before startup). Returns BadConfigurationError if the
+ * DataSetMessages do not share one NetworkMessage or if one of them is larger
+ * than the space reserved for it. JSON returns BadNotSupported.
+ * Returns BadEncodingLimitsExceeded if the packet including its signature
+ * exceeds maxNetworkMessageSize. The offset table omits the signature. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
                                         const UA_NodeId writerGroupId,
