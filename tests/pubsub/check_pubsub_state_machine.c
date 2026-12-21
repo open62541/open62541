@@ -605,7 +605,7 @@ START_TEST(DeferredDeleteNotifiesOnce) {
     sc->pubSubConfig.componentLifecycleCallback = removeCountingCallback;
     res = UA_Server_removePubSubConnection(server, connectionIdent);
     ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 100 && psm->connectionsSize > 0; i++) {
+    while(psm->connectionsSize > 0) {
         UA_fakeSleep(50);
         UA_Server_run_iterate(server, false);
     }
