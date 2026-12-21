@@ -778,7 +778,7 @@ START_TEST(DeferredWriterGroupVetoCompletesManagerStop) {
     ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId),
                      UA_STATUSCODE_BADUSERACCESSDENIED);
     lockServer(server);
-    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+    UA_PubSubManager_asyncStop(psm);
     unlockServer(server);
     ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     iteratePubSub();

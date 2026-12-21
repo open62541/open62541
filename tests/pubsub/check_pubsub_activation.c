@@ -174,12 +174,13 @@ START_TEST(FileConfigurationActivation) {
         ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
         ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_DISABLED);
 
-        /* Explicit enable-all changes the two leaves only, and only once. */
+        /* Explicit enable-all changes the two leaves only, and only once.
+         * Readers come first, as in the propagation from the connection. */
         stateChanges = 0;
         ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(stateChanges, 2);
-        ck_assert_uint_eq(changedTypes[0], UA_PUBSUBCOMPONENT_DATASETWRITER);
-        ck_assert_uint_eq(changedTypes[1], UA_PUBSUBCOMPONENT_DATASETREADER);
+        ck_assert_uint_eq(changedTypes[0], UA_PUBSUBCOMPONENT_DATASETREADER);
+        ck_assert_uint_eq(changedTypes[1], UA_PUBSUBCOMPONENT_DATASETWRITER);
         stateChanges = 0;
         ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(stateChanges, 0);

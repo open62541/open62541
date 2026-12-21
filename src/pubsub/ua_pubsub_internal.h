@@ -28,10 +28,9 @@
  * PubSub State Machine
  * --------------------
  *
- * Read the _setPubSubState functions from the connection down to the
- * WriterGroup or ReaderGroup, then to the individual writers or readers.
- * Each function decides the state of one component. The application can
- * replace that decision with a custom state machine.
+ * UA_PubSubComponent_setState drives all components. The _start, _stop and
+ * _settle functions contain what is specific to a type. The application can
+ * replace the decision about the state with a custom state machine.
  *
  * The target state is a request. Disabled and Error stop a component.
  * Paused, PreOperational and Operational all mean that it is enabled.
@@ -150,31 +149,31 @@ typedef struct {
     UA_Byte stateChangeDepth; /* Bounded by the session stack */
 } UA_PubSubComponentHead;
 
+/* Bulk enable and resume collect the first failure across the hierarchy. A
+ * nested API call starts a separate operation. */
+static UA_INLINE void
+recordFirstFailure(UA_StatusCode *result, UA_StatusCode status) {
+    if(result && *result == UA_STATUSCODE_GOOD)
+        *result = status;
+}
+
 /* Resolve the current assignment on each use. Pair success with popSession. */
 UA_StatusCode
 UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head);
 
-/* No session was pushed. Leave disabled components alone. Otherwise
- * release resources locally and propagate only an outermost change to Error.
- * Never invoke callbacks or write targets in the wrong session. */
-static UA_INLINE UA_Boolean
-UA_PubSubComponent_failStateChange(UA_PubSubComponentHead *head) {
-    if(head->state == UA_PUBSUBSTATE_DISABLED)
-        return false;
-    UA_Boolean changed = !head->stateChangeDepth && head->state != UA_PUBSUBSTATE_ERROR;
-    head->state = UA_PUBSUBSTATE_ERROR;
-    return changed;
-}
+/* Accepts a NULL manager (no PubSub in the server configuration) */
+UA_PubSubComponentHead *
+UA_PubSubComponent_findByType(UA_PubSubManager *psm, UA_NodeId id,
+                              UA_PubSubComponentType type);
 
-/* Pair each successful entry with endStateChange. It restores the caller
- * before the children run and returns true for an outermost state change. */
+/* The state machine of every component. The target is a request. The type
+ * decides which state it can reach now and how to start and stop.
+ * Children re-evaluate their own state afterwards. The reason is reported to
+ * the application. The first failure of the cascade goes into result. */
 UA_StatusCode
-UA_PubSubComponent_beforeStateChange(UA_Server *server, UA_PubSubComponentHead *head,
-                                     UA_PubSubState *target);
-
-UA_Boolean
-UA_PubSubComponent_endStateChange(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
-                                  UA_PubSubState oldState, UA_StatusCode reason);
+UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                            UA_PubSubState target, UA_StatusCode reason,
+                            UA_StatusCode *result);
 
 UA_StatusCode
 UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
@@ -326,8 +325,10 @@ typedef struct UA_PubSubConnection {
     UA_DelayedCallback dc; /* For delayed freeing */
 } UA_PubSubConnection;
 
-UA_PubSubConnection *
-UA_PubSubConnection_find(UA_PubSubManager *psm, const UA_NodeId id);
+static UA_INLINE UA_PubSubConnection *
+UA_PubSubConnection_find(UA_PubSubManager *psm, const UA_NodeId id) {
+    return (UA_PubSubConnection*)UA_PubSubComponent_findByType(psm, id, UA_PUBSUBCOMPONENT_CONNECTION);
+}
 
 void
 UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
@@ -342,8 +343,16 @@ UA_StatusCode
 UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c);
 
 UA_StatusCode
+UA_PubSubConnection_start(UA_PubSubManager *psm, UA_PubSubConnection *c);
+
+void
+UA_PubSubConnection_disconnect(UA_PubSubConnection *c);
+
+static UA_INLINE UA_StatusCode
 UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c,
-                                   UA_PubSubState targetState);
+                                    UA_PubSubState target) {
+    return UA_PubSubComponent_setState(psm, &c->head, target, UA_STATUSCODE_GOOD, NULL);
+}
 
 /**********************************************/
 /*              DataSetWriter                 */
@@ -377,12 +386,23 @@ UA_StatusCode
 UA_DataSetWriterConfig_copy(const UA_DataSetWriterConfig *src,
                             UA_DataSetWriterConfig *dst);
 
-UA_DataSetWriter *
-UA_DataSetWriter_find(UA_PubSubManager *psm, const UA_NodeId id);
+static UA_INLINE UA_DataSetWriter *
+UA_DataSetWriter_find(UA_PubSubManager *psm, const UA_NodeId id) {
+    return (UA_DataSetWriter*)UA_PubSubComponent_findByType(psm, id, UA_PUBSUBCOMPONENT_DATASETWRITER);
+}
 
-UA_StatusCode
+void
+UA_DataSetWriter_stop(UA_DataSetWriter *dsw);
+
+/* Runs after the built-in and the custom state machine */
+void
+UA_DataSetWriter_settle(UA_DataSetWriter *dsw);
+
+static UA_INLINE UA_StatusCode
 UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
-                                UA_PubSubState targetState);
+                                 UA_PubSubState target) {
+    return UA_PubSubComponent_setState(psm, &dsw->head, target, UA_STATUSCODE_GOOD, NULL);
+}
 
 UA_StatusCode
 UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
@@ -477,12 +497,22 @@ UA_StatusCode
 UA_WriterGroupConfig_copy(const UA_WriterGroupConfig *src,
                           UA_WriterGroupConfig *dst);
 
-UA_WriterGroup *
-UA_WriterGroup_find(UA_PubSubManager *psm, const UA_NodeId id);
+static UA_INLINE UA_WriterGroup *
+UA_WriterGroup_find(UA_PubSubManager *psm, const UA_NodeId id) {
+    return (UA_WriterGroup*)UA_PubSubComponent_findByType(psm, id, UA_PUBSUBCOMPONENT_WRITERGROUP);
+}
 
 UA_StatusCode
+UA_WriterGroup_start(UA_PubSubManager *psm, UA_WriterGroup *wg);
+
+void
+UA_WriterGroup_stop(UA_PubSubManager *psm, UA_WriterGroup *wg);
+
+static UA_INLINE UA_StatusCode
 UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
-                              UA_PubSubState targetState);
+                               UA_PubSubState target) {
+    return UA_PubSubComponent_setState(psm, &wg->head, target, UA_STATUSCODE_GOOD, NULL);
+}
 
 void
 UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
@@ -583,8 +613,10 @@ struct UA_DataSetReader {
     size_t lastUsableValuesSize;
 };
 
-UA_DataSetReader *
-UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id);
+static UA_INLINE UA_DataSetReader *
+UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id) {
+    return (UA_DataSetReader*)UA_PubSubComponent_findByType(psm, id, UA_PUBSUBCOMPONENT_DATASETREADER);
+}
 
 /* Apply all matching DataSetMessages and commit the network sequence once. */
 UA_Boolean
@@ -633,10 +665,23 @@ UA_StatusCode
 DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                     size_t targetsSize, const UA_FieldTargetDataType *targets);
 
-/* The notification reason is independent of target write failures. */
 UA_StatusCode
+UA_DataSetReader_start(UA_PubSubManager *psm, UA_DataSetReader *dsr);
+
+void
+UA_DataSetReader_stop(UA_PubSubManager *psm, UA_DataSetReader *dsr);
+
+/* Runs after the built-in and the custom state machine */
+UA_StatusCode
+UA_DataSetReader_settle(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                        UA_PubSubState oldState);
+
+static UA_INLINE UA_StatusCode
 UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                                UA_PubSubState targetState, UA_StatusCode errorReason);
+                                 UA_PubSubState target,
+                                 UA_StatusCode reason) {
+    return UA_PubSubComponent_setState(psm, &dsr->head, target, reason, NULL);
+}
 
 /**********************************************/
 /*                ReaderGroup                 */
@@ -698,12 +743,22 @@ UA_StatusCode
 UA_ReaderGroupConfig_copy(const UA_ReaderGroupConfig *src,
                           UA_ReaderGroupConfig *dst);
 
-UA_ReaderGroup *
-UA_ReaderGroup_find(UA_PubSubManager *psm, const UA_NodeId id);
+static UA_INLINE UA_ReaderGroup *
+UA_ReaderGroup_find(UA_PubSubManager *psm, const UA_NodeId id) {
+    return (UA_ReaderGroup*)UA_PubSubComponent_findByType(psm, id, UA_PUBSUBCOMPONENT_READERGROUP);
+}
 
 UA_StatusCode
+UA_ReaderGroup_start(UA_PubSubManager *psm, UA_ReaderGroup *rg);
+
+void
+UA_ReaderGroup_disconnect(UA_ReaderGroup *rg);
+
+static UA_INLINE UA_StatusCode
 UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                              UA_PubSubState targetState);
+                               UA_PubSubState target) {
+    return UA_PubSubComponent_setState(psm, &rg->head, target, UA_STATUSCODE_GOOD, NULL);
+}
 
 UA_Boolean
 UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
@@ -838,6 +893,9 @@ getPSM(UA_Server *server) {
 UA_StatusCode
 UA_PubSubManager_clear(UA_PubSubManager *psm);
 
+UA_StatusCode
+UA_PubSubManager_setEnabled(UA_PubSubManager *psm, UA_Boolean enabled);
+
 /* Both groups pause until the server and their connection are ready. */
 static UA_INLINE UA_Boolean
 UA_PubSubConnection_isReady(const UA_PubSubManager *psm, const UA_PubSubConnection *c) {
@@ -845,15 +903,20 @@ UA_PubSubConnection_isReady(const UA_PubSubManager *psm, const UA_PubSubConnecti
         c->head.state == UA_PUBSUBSTATE_OPERATIONAL;
 }
 
+/* Returns immediately. The manager remains in STOPPING until the last transport
+ * channel has closed. */
 void
-UA_PubSubManager_setState(UA_PubSubManager *psm,
-                          UA_LifecycleState state);
+UA_PubSubManager_asyncStop(UA_PubSubManager *psm);
 
 void
 UA_PubSubManager_checkStopped(UA_PubSubManager *psm);
 
 UA_PubSubState
 UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
+
+UA_StatusCode
+UA_PubSubComponent_setEnabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                              UA_Boolean enabled);
 
 /* Find a component with a state machine in the connection hierarchy. */
 UA_PubSubComponentHead *

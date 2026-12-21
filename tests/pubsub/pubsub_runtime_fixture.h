@@ -62,6 +62,30 @@ acceptState(UA_Server *s, const UA_NodeId id, void *context,
     return UA_STATUSCODE_GOOD;
 }
 
+/* Only the transition propagated by the parent fails. The initial
+ * request succeeds while the child waits for its parent. */
+typedef struct {
+    UA_PubSubComponentHead *parent;
+    unsigned calls;
+} WaitingChild;
+
+static UA_StatusCode
+failOnResume(UA_Server *s, UA_NodeId id, void *context,
+             UA_PubSubState *state, UA_PubSubState target) {
+    WaitingChild *child = (WaitingChild*)context;
+    if(target == UA_PUBSUBSTATE_DISABLED) {
+        *state = target;
+        return UA_STATUSCODE_GOOD;
+    }
+    child->calls++;
+    if(child->parent->state != UA_PUBSUBSTATE_OPERATIONAL) {
+        *state = UA_PUBSUBSTATE_PAUSED;
+        return UA_STATUSCODE_GOOD;
+    }
+    *state = UA_PUBSUBSTATE_ERROR;
+    return UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+}
+
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert_ptr_nonnull(server);
