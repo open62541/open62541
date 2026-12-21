@@ -2764,6 +2764,239 @@ START_TEST(ShadowBrowse_TypeLookupFailure) {
     }
 } END_TEST
 
+static void
+addRefDuringDelete(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                   const UA_NodeId *id, void *context) {
+    if(UA_NodeId_equal(id, &hooksSource))
+        addShadowTestReference(hooksTarget, UA_EXPANDEDNODEID_NODEID(hooksSource));
+}
+
+START_TEST(ShadowBrowse_DeleteLateReference) {
+    setupReferenceHookNodes();
+    shadowSize = 0;
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+    lifecycle.destructor = addRefDuringDelete;
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+    lifecycle.destructor = NULL;
+
+    /* The surviving node must lose the link added by the destructor. */
+    ck_assert_uint_eq(shadowSize, 2);
+    ck_assert(UA_NodeId_equal(&shadowRefs[0].target.nodeId, &hooksSource));
+    ck_assert(UA_NodeId_isNull(&shadowRefs[0].source));
+} END_TEST
+
+static UA_StatusCode
+failInverseParent(UA_Nodestore *ns, const UA_NodeId *id, const UA_ReferenceTypeSet *types,
+                  UA_BrowseDirection direction, UA_Guid *token, size_t slots,
+                  UA_NodeReferenceKind *kind) {
+    if(UA_NodeId_equal(id, &hooksTarget) && direction == UA_BROWSEDIRECTION_INVERSE &&
+       UA_ReferenceTypeSet_contains(types, UA_REFERENCETYPEINDEX_HASCOMPONENT))
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(ShadowBrowse_DeleteParentLookupFailure) {
+    hooksSource = addObjInstance(UA_NS0ID(OBJECTSFOLDER), "parent");
+    hooksTarget = addObjInstance(hooksSource, "child");
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->getAdditionalReferences = failInverseParent;
+    unsigned calls = 0;
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, hooksSource, &calls), UA_STATUSCODE_GOOD);
+    lifecycle.destructor = countShadowDestructor;
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true),
+                      UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    lifecycle.destructor = NULL;
+    ck_assert_uint_eq(calls, 0);
+    ns->getAdditionalReferences = NULL;
+    UA_NodeClass cl;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &cl), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksTarget, &cl), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static UA_StatusCode
+makeChildAndFail(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                 const UA_NodeId *id, void **context) {
+    if(!UA_NodeId_equal(id, &hooksSource))
+        return UA_STATUSCODE_GOOD;
+    hooksTarget = addObjInstance(hooksSource, "child");
+    UA_Server_getConfig(s)->nodestore->getAdditionalReferences = failInverseParent;
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+START_TEST(ShadowBrowse_RollbackParentLookupFailure) {
+    hooksSource = UA_NODEID_NUMERIC(1, 905001);
+    lifecycle.earlyConstructor = makeChildAndFail;
+    UA_StatusCode res = UA_Server_addObjectNode(server, hooksSource, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Failed"), UA_NS0ID(BASEOBJECTTYPE),
+        UA_ObjectAttributes_default, NULL, NULL);
+    lifecycle.earlyConstructor = NULL;
+    UA_Server_getConfig(server)->nodestore->getAdditionalReferences = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDSTATE);
+
+    /* Discard the unfinished root. The child may have another parent. */
+    UA_NodeClass cl;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &cl),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksTarget, &cl), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Stored instances remain visible even when additional references fail. */
+static UA_StatusCode
+failRollbackSubtypeLookup(UA_Nodestore *ns, const UA_NodeId *id,
+                   const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                   UA_Guid *token, size_t slots, UA_NodeReferenceKind *kind) {
+    if(UA_NodeId_equal(id, &hooksSource))
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(ShadowBrowse_RollbackTypeLookupFailure) {
+    hooksSource = UA_NODEID_NUMERIC(1, 905002);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->getAdditionalReferences = failRollbackSubtypeLookup;
+    ck_assert_uint_eq(UA_Server_addObjectTypeNode(server, hooksSource, UA_NS0ID(BASEOBJECTTYPE),
+        UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "FailedType"),
+        UA_ObjectTypeAttributes_default, NULL, NULL), UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ns->getAdditionalReferences = NULL;
+    UA_NodeClass cl;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &cl),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_addObjectTypeNode(server, hooksSource, UA_NS0ID(BASEOBJECTTYPE),
+        UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "FailedType"),
+        UA_ObjectTypeAttributes_default, NULL, NULL), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static UA_StatusCode
+addInstanceAndFail(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                    const UA_NodeId *id, void **context) {
+    if(!UA_NodeId_equal(id, &hooksSource))
+        return UA_STATUSCODE_GOOD;
+    ck_assert_uint_eq(UA_Server_addObjectNode(s, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Instance"), hooksSource,
+        UA_ObjectAttributes_default, NULL, &hooksTarget), UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(s)->nodestore->getAdditionalReferences = failRollbackSubtypeLookup;
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+START_TEST(ShadowBrowse_RollbackTypeKeepsInstances) {
+    hooksSource = UA_NODEID_NUMERIC(1, 905003);
+    lifecycle.earlyConstructor = addInstanceAndFail;
+    ck_assert_uint_eq(UA_Server_addObjectTypeNode(server, hooksSource, UA_NS0ID(BASEOBJECTTYPE),
+        UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "UsedType"),
+        UA_ObjectTypeAttributes_default, NULL, NULL), UA_STATUSCODE_BADINVALIDSTATE);
+    lifecycle.earlyConstructor = NULL;
+    UA_Server_getConfig(server)->nodestore->getAdditionalReferences = NULL;
+    UA_NodeClass cl;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &cl), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksTarget, &cl), UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(ShadowBrowse_DeleteResumeFailure) {
+    setupShadowReferences();
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->getAdditionalReferences = failShadowResume;
+    unsigned calls = 0;
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, hooksSource, &calls), UA_STATUSCODE_GOOD);
+    lifecycle.destructor = countShadowDestructor;
+    ck_assert_uint_eq(UA_Server_checkDeleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(calls, 0);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+    lifecycle.destructor = NULL;
+    ck_assert_uint_eq(calls, 1);
+    UA_NodeClass cl;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &cl),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+
+    /* The second page failed. Inspect the first page's reverse link and
+     * the stored links directly since Browse hides missing targets. */
+    ck_assert(UA_NodeId_isNull(&shadowRefs[1].source));
+    UA_NodeId folder = UA_NS0ID(OBJECTTYPESFOLDER);
+    const UA_Node *node = UA_NODESTORE_GET(server, &folder);
+    ck_assert_ptr_ne(node, NULL);
+    UA_ExpandedNodeId target = UA_EXPANDEDNODEID_NODEID(hooksSource);
+    for(size_t i = 0; i < node->head.referencesSize; i++)
+        ck_assert_ptr_eq(UA_NodeReferenceKind_findTarget(&node->head.references[i], &target), NULL);
+    UA_NODESTORE_RELEASE(server, node);
+} END_TEST
+
+/* Resuming after an edit would invalidate this nodestore's position. */
+static UA_StatusCode
+resumeUntilEdit(UA_Nodestore *ns, const UA_NodeId *id, const UA_ReferenceTypeSet *types,
+                UA_BrowseDirection direction, UA_Guid *token, size_t slots,
+                UA_NodeReferenceKind *kind) {
+    if(token->data1) {
+        for(size_t i = 0; i < shadowSize; i++) {
+            if(UA_NodeId_isNull(&shadowRefs[i].source)) {
+                *token = UA_GUID_NULL;
+                return UA_STATUSCODE_BADCONTINUATIONPOINTINVALID;
+            }
+        }
+    }
+    return shadowBrowse(ns, id, types, direction, token, 1, kind);
+}
+
+START_TEST(ShadowBrowse_DeleteInvalidatesContinuation) {
+    setupShadowReferences();
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->getAdditionalReferences = resumeUntilEdit;
+    /* Each page holds just one link. Removal must consume the last page
+     * before the first edit, including when removing inverse references. */
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+    size_t removed = 0;
+    for(size_t i = 0; i < shadowSize; ++i) {
+        if(UA_NodeId_isNull(&shadowRefs[i].source)) {
+            ck_assert(UA_NodeId_equal(&shadowRefs[i].target.nodeId, &hooksSource));
+            ++removed;
+        }
+    }
+    ck_assert_uint_eq(removed, 2);
+} END_TEST
+
+START_TEST(ShadowBrowse_DeleteMethod) {
+    setupReferenceHookNodes();
+    shadowSize = 0;
+    hooksRefType = UA_NS0ID(HASPROPERTY);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+    UA_NodeId method, input;
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.dataType = UA_NS0ID(UINT32);
+    arg.valueRank = UA_VALUERANK_SCALAR;
+    ck_assert_uint_eq(UA_Server_addMethodNodeEx(server, UA_NODEID_NULL, hooksSource,
+        UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Method"), UA_MethodAttributes_default,
+        NULL, 1, &arg, UA_NODEID_NULL, &input, 0, NULL, UA_NODEID_NULL, NULL, NULL, &method),
+        UA_STATUSCODE_GOOD);
+    UA_NodeClass nodeClass;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, input, &nodeClass), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, method, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, input, &nodeClass),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
+START_TEST(ShadowBrowse_DeleteSharedChild) {
+    setupReferenceHookNodes();
+    UA_NodeId child = addObjInstance(hooksSource, "Shared");
+    shadowSize = 0;
+    hooksRefType = UA_NS0ID(ORGANIZES);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+    addShadowTestReference(hooksTarget, UA_EXPANDEDNODEID_NODEID(child));
+
+    /* The other parent exists only via the additional-reference hook. */
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+    UA_NodeClass nodeClass;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, child, &nodeClass), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, child, true), UA_STATUSCODE_GOOD);
+    /* Check storage directly. Browse would hide a dangling target. */
+    for(size_t i = 0; i < shadowSize; ++i)
+        ck_assert(!UA_NodeId_equal(&shadowRefs[i].source, &hooksTarget));
+} END_TEST
+
 START_TEST(ShadowBrowse_LateMatch) {
     setupShadowReferences();
     /* The first chunk has only hash collisions. Exercise owned target
@@ -3614,6 +3847,15 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ShadowBrowse_PathsAndRecursion);
     tcase_add_test(tc_referencehooks, ShadowBrowse_TypeDefinition);
     tcase_add_test(tc_referencehooks, ShadowBrowse_TypeLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteLateReference);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteParentLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_RollbackParentLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_RollbackTypeLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_RollbackTypeKeepsInstances);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteResumeFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteInvalidatesContinuation);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteMethod);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteSharedChild);
     tcase_add_test(tc_referencehooks, ShadowBrowse_LateMatch);
     tcase_add_test(tc_referencehooks, ReferenceHooks_PropagateLookupFailure);
     tcase_add_test(tc_referencehooks, ShadowBrowse_StopOrPropagate);

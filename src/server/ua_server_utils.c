@@ -511,10 +511,11 @@ hasSubTypeOrInstances(UA_Server *server, const UA_NodeHead *head, UA_Boolean *fo
     }
     UA_StatusCode res = hasReferenceOfKind(server, head, UA_REFERENCETYPEINDEX_HASSUBTYPE,
                                           UA_BROWSEDIRECTION_FORWARD, found);
-    if(res != UA_STATUSCODE_GOOD || *found)
+    if(*found)
         return res;
-    return hasReferenceOfKind(server, head, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION,
-                              UA_BROWSEDIRECTION_INVERSE, found);
+    UA_StatusCode instances = hasReferenceOfKind(server, head,
+        UA_REFERENCETYPEINDEX_HASTYPEDEFINITION, UA_BROWSEDIRECTION_INVERSE, found);
+    return res == UA_STATUSCODE_GOOD ? instances : res;
 }
 
 struct NodeVersionPropertyContext {

@@ -2255,7 +2255,6 @@ deleteReferenceItem(UA_Server *server, UA_Session *session,
 
 struct RemoveIncomingContext {
     UA_Server *server;
-    UA_Session *session;
     UA_DeleteReferencesItem *item;
 };
 
@@ -2266,31 +2265,60 @@ removeIncomingReferencesCallback(void *context, UA_ReferenceTarget *t) {
         return NULL;
     UA_StatusCode dummy;
     ctx->item->sourceNodeId = UA_NodePointer_toNodeId(t->targetId);
-    deleteReferenceItem(ctx->server, ctx->session, ctx->item, &dummy, true);
+    deleteReferenceItem(ctx->server, &ctx->server->adminSession, ctx->item, &dummy, true);
     return NULL;
 }
 
-/* Remove references to this node (in the other nodes) */
 static void
-removeIncomingReferences(UA_Server *server, UA_Session *session,
-                         const UA_NodeHead *head) {
+removeReverseLinks(UA_Server *server, const UA_NodeHead *head) {
     UA_DeleteReferencesItem item;
     UA_DeleteReferencesItem_init(&item);
     item.targetNodeId.nodeId = head->nodeId;
-    item.deleteBidirectional = false;
-
-    struct RemoveIncomingContext ctx;
-    ctx.server = server;
-    ctx.session = session;
-    ctx.item = &item;
-
+    struct RemoveIncomingContext ctx = {server, &item};
     for(size_t i = 0; i < head->referencesSize; ++i) {
         UA_NodeReferenceKind *rk = &head->references[i];
+        const UA_NodeId *type =
+            UA_NODESTORE_GETREFERENCETYPEID(server, rk->referenceTypeIndex);
+        if(!type)
+            continue;
         item.isForward = rk->isInverse;
-        item.referenceTypeId =
-            *UA_NODESTORE_GETREFERENCETYPEID(server, rk->referenceTypeIndex);
+        item.referenceTypeId = *type;
         UA_NodeReferenceKind_iterate(rk, removeIncomingReferencesCallback, &ctx);
     }
+}
+
+static UA_Boolean
+collectLocalLinks(void *context, UA_NodeReferenceKind *kind) {
+    UA_Node *links = (UA_Node*)context;
+    for(size_t i = 0; i < kind->targetsSize; i++) {
+        const UA_ReferenceTarget *t = &kind->targets.array[i];
+        if(!UA_NodePointer_isLocal(t->targetId))
+            continue;
+        UA_ExpandedNodeId id = UA_NodePointer_toExpandedNodeId(t->targetId);
+        UA_Node_addReference(links, kind->referenceTypeIndex, !kind->isInverse,
+                             &id, t->targetNameHash);
+    }
+    return false;
+}
+
+static void
+removeIncomingReferences(UA_Server *server, const UA_NodeHead *head) {
+    UA_Nodestore *ns = server->config.nodestore;
+    if(!ns->getAdditionalReferences) {
+        removeReverseLinks(server, head);
+        return;
+    }
+
+    /* A reverse-link edit can invalidate a continuation. Read this node's
+     * additional links before editing. On failure, clean up what we have. */
+    UA_Node links;
+    memset(&links, 0, sizeof(links));
+    links.head.nodeId = head->nodeId;
+    iterateAdditionalReferences(ns, &head->nodeId, &UA_REFERENCETYPESET_ALL,
+                                UA_BROWSEDIRECTION_BOTH, collectLocalLinks, &links);
+    removeReverseLinks(server, head);
+    removeReverseLinks(server, &links.head);
+    UA_Node_deleteReferences(&links);
 }
 
 static void
@@ -2364,6 +2392,7 @@ struct DeleteChildrenContext {
     UA_Byte owner;
     UA_Boolean rollback;
     UA_StatusCode res;
+    UA_Boolean survivingParent;
 };
 
 static void *
@@ -2376,25 +2405,25 @@ isSurvivingParent(void *context, UA_ReferenceTarget *t) {
        (ctx->excludedParent && UA_NodeId_equal(ctx->excludedParent, &id)))
         return NULL;
     UA_Byte owner;
-    if(getNodeOwnerIndex(ctx->server, &id, &owner) == UA_STATUSCODE_GOOD && owner == ctx->owner)
-        return ctx;
-    return NULL;
+    if(getNodeOwnerIndex(ctx->server, &id, &owner) != UA_STATUSCODE_GOOD || owner != ctx->owner)
+        return NULL;
+    ctx->survivingParent = true;
+    return ctx;
 }
 
-static UA_Boolean
-hasSurvivingParent(struct DeleteChildrenContext *ctx, const UA_NodeHead *child) {
-    for(size_t i = 0; i < child->referencesSize; i++) {
-        UA_NodeReferenceKind *rk = &child->references[i];
-        if(rk->isInverse && UA_ReferenceTypeSet_contains(ctx->hierarchRefsSet, rk->referenceTypeIndex) &&
-           UA_NodeReferenceKind_iterate(rk, isSurvivingParent, ctx))
-            return true;
-    }
-    return false;
+static UA_StatusCode
+checkSurvivingParent(struct DeleteChildrenContext *ctx, const UA_NodeHead *child) {
+    ctx->survivingParent = false;
+    return iterateReferences(ctx->server, child, ctx->hierarchRefsSet,
+                             UA_BROWSEDIRECTION_INVERSE, NULL, isSurvivingParent, ctx);
 }
 
 static void *
 deleteChildrenCallback(void *context, UA_ReferenceTarget *t) {
     struct DeleteChildrenContext *ctx = (struct DeleteChildrenContext*)context;
+
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
 
     /* Get the child with its inverse hierarchical references (its parents) */
     const UA_Node *child =
@@ -2404,10 +2433,15 @@ deleteChildrenCallback(void *context, UA_ReferenceTarget *t) {
     if(!child)
         return NULL;
 
-    if(!(ctx->rollback && nodeHasAnyLock(&child->head, UA_NODELOCK_DELETE)) &&
-       child->head.ownerIndex == ctx->owner &&
-       !hasSurvivingParent(ctx, &child->head))
-        ctx->res = RefTree_addNodeId(ctx->refTree, &child->head.nodeId, NULL);
+    if(child->head.ownerIndex == ctx->owner &&
+       !(ctx->rollback && nodeHasAnyLock(&child->head, UA_NODELOCK_DELETE))) {
+        /* During rollback, leave a child with unknown parents in place. */
+        UA_StatusCode res = checkSurvivingParent(ctx, &child->head);
+        if(res == UA_STATUSCODE_GOOD && !ctx->survivingParent)
+            ctx->res = RefTree_addNodeId(ctx->refTree, &child->head.nodeId, NULL);
+        else if(!ctx->rollback)
+            ctx->res = res;
+    }
 
     UA_NODESTORE_RELEASE(ctx->server, child);
     return (ctx->res == UA_STATUSCODE_GOOD) ? NULL : ctx;
@@ -2416,15 +2450,11 @@ deleteChildrenCallback(void *context, UA_ReferenceTarget *t) {
 /* Add a child once all its same-owner parents are in the deletion set. */
 static UA_StatusCode
 autoDeleteChildren(struct DeleteChildrenContext *ctx, const UA_NodeHead *head) {
-    for(size_t i = 0; i < head->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &head->references[i];
-        if(rk->isInverse || !UA_ReferenceTypeSet_contains(ctx->hierarchRefsSet,
-                                                         rk->referenceTypeIndex))
-            continue;
-        if(UA_NodeReferenceKind_iterate(rk, deleteChildrenCallback, ctx))
-            return ctx->res;
-    }
-    return UA_STATUSCODE_GOOD;
+    UA_StatusCode res =
+        iterateReferences(ctx->server, head, ctx->hierarchRefsSet,
+                          UA_BROWSEDIRECTION_FORWARD, NULL, deleteChildrenCallback, ctx);
+    /* A failing backend must not prevent discarding an unfinished root. */
+    return res == UA_STATUSCODE_GOOD || ctx->rollback ? ctx->res : res;
 }
 
 /* Already authorized. The incoming references are removed regardless of the
@@ -2450,7 +2480,7 @@ deleteNodeSet(UA_Server *server, UA_Byte owner, UA_Boolean removeTargetRefs,
         /* Everything that dereferences member must happen before the node is
          * released; remove by the RefTree's own NodeId copy afterwards. */
         if(removeTargetRefs)
-            removeIncomingReferences(server, &server->adminSession, &member->head);
+            removeIncomingReferences(server, &member->head);
         UA_NODESTORE_RELEASE(server, member);
         const UA_NodeId *id = &refTree->targets[i-1].nodeId;
         UA_Nodestore *ns = server->config.nodestore;
@@ -2520,6 +2550,9 @@ buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
             res = UA_STATUSCODE_BADNODELETERIGHTS;
         else
             res = hasSubTypeOrInstances(server, &node->head, &used);
+        /* Rollback is best-effort, but preserve any known instances. */
+        if(ctx->rollback && !used)
+            res = UA_STATUSCODE_GOOD;
         if(res == UA_STATUSCODE_GOOD && used) {
             UA_LOG_INFO_SESSION(server->config.logging, session,
                                 "DeleteNode (%N): Cannot delete a type node with "
@@ -2553,7 +2586,7 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
         return res;
 
     struct DeleteChildrenContext ctx = {server, &refs, &tree, NULL, UA_NODEOWNER_APPLICATION,
-                                        mode == DELETE_ROLLBACK, UA_STATUSCODE_GOOD};
+                                        mode == DELETE_ROLLBACK, UA_STATUSCODE_GOOD, false};
     res = buildDeleteNodeSet(&ctx, session, item, driver);
     if(res == UA_STATUSCODE_GOOD && mode != DELETE_CHECK && tree.size > 0) {
         deconstructNodeSet(server, session, ctx.owner, &tree);
@@ -2999,14 +3032,16 @@ checkDriverReference(UA_Server *server, const UA_DeleteReferencesItem *item,
     UA_StatusCode res = referenceTypeIndices(server, &hr, &refs, true);
     if(res != UA_STATUSCODE_GOOD || !UA_ReferenceTypeSet_contains(&refs, refTypeIndex))
         return res;
-    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, child, 0, refs,
+    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, child, UA_NODEATTRIBUTESMASK_NODEID, refs,
                                                      UA_BROWSEDIRECTION_INVERSE);
     if(!node)
         return UA_STATUSCODE_GOOD;
     if(node->head.ownerIndex == owner) {
         struct DeleteChildrenContext ctx = {server, &refs, NULL, parent, owner,
-                                             false, UA_STATUSCODE_GOOD};
-        if(!item->deleteBidirectional || !hasSurvivingParent(&ctx, &node->head))
+                                             false, UA_STATUSCODE_GOOD, false};
+        if(item->deleteBidirectional)
+            res = checkSurvivingParent(&ctx, &node->head);
+        if(res == UA_STATUSCODE_GOOD && !ctx.survivingParent)
             res = UA_STATUSCODE_BADREFERENCENOTALLOWED;
     }
     UA_NODESTORE_RELEASE(server, node);
