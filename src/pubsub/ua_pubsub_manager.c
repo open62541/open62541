@@ -72,6 +72,69 @@ UA_PubSubComponentHead_clear(UA_PubSubComponentHead *psch) {
     memset(psch, 0, sizeof(UA_PubSubComponentHead));
 }
 
+static UA_Session *
+activeSession(UA_Server *server, const UA_NodeId *id) {
+    if(UA_NodeId_isNull(id))
+        return NULL;
+    UA_Session *session = getSessionById(server, id);
+    return (session && session->state == UA_SESSIONSTATE_ACTIVATED) ? session : NULL;
+}
+
+static UA_Session *
+writerGroupSession(UA_Server *server, const UA_WriterGroup *wg) {
+    UA_Session *session = activeSession(server, &wg->config.sessionId);
+    if(session || !wg->linkedConnection)
+        return session;
+    return activeSession(server, &wg->linkedConnection->config.sessionId);
+}
+
+static UA_Session *
+readerGroupSession(UA_Server *server, const UA_ReaderGroup *rg) {
+    UA_Session *session = activeSession(server, &rg->config.sessionId);
+    if(session || !rg->linkedConnection)
+        return session;
+    return activeSession(server, &rg->linkedConnection->config.sessionId);
+}
+
+/* Resolve the live assignments before pushing anything. A linked DataSet
+ * takes precedence over the group. A missing or inactive session inherits. */
+UA_StatusCode
+UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head) {
+    UA_Session *session;
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_DATASETWRITER: {
+        const UA_DataSetWriter *writer = (const UA_DataSetWriter*)head;
+        session = activeSession(server, &writer->config.sessionId);
+        if(!session && writer->connectedDataSet)
+            session = activeSession(server, &writer->connectedDataSet->config.sessionId);
+        if(!session)
+            session = writerGroupSession(server, writer->linkedWriterGroup);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETREADER: {
+        const UA_DataSetReader *reader = (const UA_DataSetReader*)head;
+        session = activeSession(server, &reader->config.sessionId);
+        if(!session && reader->connectedDataSet)
+            session = activeSession(server, &reader->connectedDataSet->config.sessionId);
+        if(!session)
+            session = readerGroupSession(server, reader->linkedReaderGroup);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        session = writerGroupSession(server, (const UA_WriterGroup*)head);
+        break;
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        session = readerGroupSession(server, (const UA_ReaderGroup*)head);
+        break;
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        session = activeSession(server, &((const UA_PubSubConnection*)head)->config.sessionId);
+        break;
+    default:
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    }
+    return pushSession(server, session ? session : currentSession(server));
+}
+
 void
 UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
                                      UA_PubSubState *target) {

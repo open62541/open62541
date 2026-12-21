@@ -135,6 +135,10 @@ typedef struct {
     UA_Boolean transientState; /* We are in the middle of a state update */
 } UA_PubSubComponentHead;
 
+/* Resolve the current assignment on each use. Pair success with popSession. */
+UA_StatusCode
+UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head);
+
 void
 UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
                                      UA_PubSubState *target);
@@ -499,6 +503,7 @@ struct UA_DataSetReader {
 
     UA_DataSetReaderConfig config;
     UA_ReaderGroup *linkedReaderGroup;
+    UA_SubscribedDataSet *connectedDataSet;
 
     UA_ReaderSequence *sequences;
 
@@ -530,11 +535,6 @@ UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm,
                          UA_DataSetReader *dataSetReader,
                          UA_DataSetMessage *dataSetMsg);
-
-UA_StatusCode
-UA_DataSetReader_generateDataSetMessage(UA_Server *server,
-                                        UA_DataSetMessage *dsm,
-                                        UA_DataSetReader *dsr);
 
 UA_StatusCode
 UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,

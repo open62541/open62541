@@ -368,6 +368,7 @@ UA_WriterGroupConfig_copy(const UA_WriterGroupConfig *src,
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_String_copy(&src->name, &dst->name);
+    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     res |= UA_ExtensionObject_copy(&src->transportSettings, &dst->transportSettings);
     res |= UA_ExtensionObject_copy(&src->messageSettings, &dst->messageSettings);
     res |= UA_KeyValueMap_copy(&src->groupProperties, &dst->groupProperties);
@@ -446,6 +447,7 @@ UA_WriterGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_WriterGroup *wg,
 void
 UA_WriterGroupConfig_clear(UA_WriterGroupConfig *writerGroupConfig) {
     UA_String_clear(&writerGroupConfig->name);
+    UA_NodeId_clear(&writerGroupConfig->sessionId);
     UA_ExtensionObject_clear(&writerGroupConfig->transportSettings);
     UA_ExtensionObject_clear(&writerGroupConfig->messageSettings);
     UA_KeyValueMap_clear(&writerGroupConfig->groupProperties);
@@ -1752,12 +1754,7 @@ UA_Server_triggerWriterGroupPublish(UA_Server *server,
         unlockServer(server);
         return UA_STATUSCODE_BADNOTFOUND;
     }
-    /* Keep the lock held while calling the callback. The server mutex is
-     * recursive (PTHREAD_MUTEX_RECURSIVE / EnterCriticalSection), so the
-     * callback's own lockServer call is safe. This prevents a use-after-free
-     * where another thread could remove/free wg between unlock and the
-     * callback's re-lock. */
-    UA_WriterGroup_publishCallback(psm, wg);
+    publishWriterGroup(psm, wg);
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }

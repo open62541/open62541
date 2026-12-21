@@ -29,6 +29,7 @@ UA_DataSetWriterConfig_copy(const UA_DataSetWriterConfig *src,
     dst->dataSetWriterProperties = UA_KEYVALUEMAP_NULL;
     UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     retVal |= UA_String_copy(&src->name, &dst->name);
+    retVal |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     retVal |= UA_String_copy(&src->dataSetName, &dst->dataSetName);
     retVal |= UA_ExtensionObject_copy(&src->messageSettings, &dst->messageSettings);
     retVal |= UA_ExtensionObject_copy(&src->transportSettings, &dst->transportSettings);
@@ -59,6 +60,7 @@ UA_DataSetWriter_find(UA_PubSubManager *psm, const UA_NodeId id) {
 void
 UA_DataSetWriterConfig_clear(UA_DataSetWriterConfig *pdsConfig) {
     UA_String_clear(&pdsConfig->name);
+    UA_NodeId_clear(&pdsConfig->sessionId);
     UA_String_clear(&pdsConfig->dataSetName);
     UA_KeyValueMap_clear(&pdsConfig->dataSetWriterProperties);
     UA_ExtensionObject_clear(&pdsConfig->messageSettings);
@@ -750,18 +752,13 @@ dataSetMessageBinarySize(UA_DataSetWriter *dsw, UA_DataSetMessage *dsm) {
     return UA_DataSetMessage_calcSizeBinary(&ctx, &emd, dsm, 0);
 }
 
-/* Generate a DataSetMessage for the given writer. */
-UA_StatusCode
-UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
-                                        UA_DataSetWriter *dsw,
-                                        UA_DataSetMessage *dataSetMessage) {
+static UA_StatusCode
+generateWriterMessage(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+                      UA_DataSetMessage *dataSetMessage) {
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
 
     /* Heartbeat message if no pds is connected */
     UA_PublishedDataSet *pds = dsw->connectedDataSet;
-
-    /* Reset the message */
-    memset(dataSetMessage, 0, sizeof(UA_DataSetMessage));
 
     /* The configuration Flags are included
      * inside the std. defined UA_UadpDataSetWriterMessageDataType */
@@ -999,6 +996,21 @@ UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
         UA_PubSubDataSetWriter_generateKeyFrameMessage(psm, dataSetMessage, dsw);
     if(res == UA_STATUSCODE_GOOD)
         dsw->lastDataSetMessageTime = el->dateTime_nowMonotonic(el);
+    return res;
+}
+
+/* Publishing and offset computation sample in the writer's session. */
+UA_StatusCode
+UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
+                                        UA_DataSetWriter *dsw,
+                                        UA_DataSetMessage *dsm) {
+    memset(dsm, 0, sizeof(*dsm));
+    UA_Server *server = psm->drv.server;
+    UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsw->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = generateWriterMessage(psm, dsw, dsm);
+    popSession(server);
     return res;
 }
 

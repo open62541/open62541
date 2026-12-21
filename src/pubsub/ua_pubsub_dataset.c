@@ -31,6 +31,7 @@ UA_PublishedDataSetConfig_copy(const UA_PublishedDataSetConfig *src,
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     memcpy(dst, src, sizeof(UA_PublishedDataSetConfig));
     res |= UA_String_copy(&src->name, &dst->name);
+    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     switch(src->publishedDataSetType) {
         case UA_PUBSUB_DATASET_PUBLISHEDITEMS:
             /* no additional items */
@@ -95,6 +96,7 @@ void
 UA_PublishedDataSetConfig_clear(UA_PublishedDataSetConfig *pdsConfig) {
     /* delete pds config */
     UA_String_clear(&pdsConfig->name);
+    UA_NodeId_clear(&pdsConfig->sessionId);
     switch (pdsConfig->publishedDataSetType){
         case UA_PUBSUB_DATASET_PUBLISHEDITEMS:
             /* no additional items */
@@ -786,6 +788,7 @@ UA_SubscribedDataSetConfig_copy(const UA_SubscribedDataSetConfig *src,
     memcpy(dst, src, sizeof(UA_SubscribedDataSetConfig));
     res = UA_DataSetMetaDataType_copy(&src->dataSetMetaData, &dst->dataSetMetaData);
     res |= UA_String_copy(&src->name, &dst->name);
+    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     if(src->subscribedDataSetType == UA_PUBSUB_SDS_TARGET) {
         res |= UA_TargetVariablesDataType_copy(&src->subscribedDataSet.target,
                                                &dst->subscribedDataSet.target);
@@ -798,6 +801,7 @@ UA_SubscribedDataSetConfig_copy(const UA_SubscribedDataSetConfig *src,
 void
 UA_SubscribedDataSetConfig_clear(UA_SubscribedDataSetConfig *sdsConfig) {
     UA_String_clear(&sdsConfig->name);
+    UA_NodeId_clear(&sdsConfig->sessionId);
     UA_DataSetMetaDataType_clear(&sdsConfig->dataSetMetaData);
     UA_TargetVariablesDataType_clear(&sdsConfig->subscribedDataSet.target);
 }
@@ -1062,8 +1066,16 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
         res = UA_STATUSCODE_BADINVALIDARGUMENT; goto done;
     }
     if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
-       current->config.publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS)
+       current->config.publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS) {
+        /* Keep the existing fields when only the execution session changes. */
+        UA_NodeId sessionId;
+        res = UA_NodeId_copy(&config->sessionId, &sessionId);
+        if(res == UA_STATUSCODE_GOOD) {
+            UA_NodeId_clear(&current->config.sessionId);
+            current->config.sessionId = sessionId;
+        }
         goto done;
+    }
 
     /* Create a replacement under a temporary name so validation and
      * allocation can fail without changing the live dataset. */
@@ -1141,6 +1153,14 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
     return res;
 }
 
+static UA_Boolean
+sameSubscribedMapping(const UA_SubscribedDataSetConfig *a,
+                      const UA_SubscribedDataSetConfig *b) {
+    return UA_DataSetMetaDataType_equal(&a->dataSetMetaData, &b->dataSetMetaData) &&
+        UA_TargetVariablesDataType_equal(&a->subscribedDataSet.target,
+                                          &b->subscribedDataSet.target);
+}
+
 UA_StatusCode
 UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
                                        const UA_SubscribedDataSetConfig *config) {
@@ -1168,7 +1188,9 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
     res = UA_SubscribedDataSetConfig_copy(config, &copy);
     if(res != UA_STATUSCODE_GOOD)
         goto done;
-    if(dataset->connectedReader) {
+    /* Sessions are inherited at execution time. Only a change to the
+     * DataSet mapping should replace reader-specific targets and history. */
+    if(dataset->connectedReader && !sameSubscribedMapping(&dataset->config, &copy)) {
         UA_DataSetReaderConfig reader = dataset->connectedReader->config;
         reader.dataSetMetaData = copy.dataSetMetaData;
         reader.subscribedDataSet.target = copy.subscribedDataSet.target;

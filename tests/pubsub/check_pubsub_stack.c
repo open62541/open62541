@@ -115,6 +115,7 @@ addWriters(UA_WriterGroup *wg, size_t count) {
     UA_DataSetWriter *writers = (UA_DataSetWriter*)UA_calloc(count, sizeof(*writers));
     ck_assert_ptr_ne(writers, NULL);
     for(size_t i = 0; i < count; i++) {
+        writers[i].head.componentType = UA_PUBSUBCOMPONENT_DATASETWRITER;
         writers[i].linkedWriterGroup = wg;
         writers[i].connectedDataSet = UA_PublishedDataSet_find(getPSM(server), dataSetId);
         writers[i].config.dataSetWriterId = (UA_UInt16)(i + 1);
@@ -320,6 +321,7 @@ START_TEST(decodeManyReaders) {
     DecodeContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.json = (_i >= 3);
+    ctx.group.head.componentType = UA_PUBSUBCOMPONENT_READERGROUP;
     ctx.group.readersCount = (UA_UInt32)count;
     UA_DataSetReader *readers = (UA_DataSetReader*)UA_calloc(count, sizeof(*readers));
     ck_assert_ptr_ne(readers, NULL);
@@ -330,6 +332,7 @@ START_TEST(decodeManyReaders) {
     field.builtInType = UA_NS0ID_UINT32;
     field.valueRank = UA_VALUERANK_SCALAR;
     for(size_t i = 0; i < count; i++) {
+        readers[i].head.componentType = UA_PUBSUBCOMPONENT_DATASETREADER;
         readers[i].linkedReaderGroup = &ctx.group;
         readers[i].config.dataSetWriterId = (UA_UInt16)(i + 1);
         readers[i].config.dataSetMetaData.fields = &field;

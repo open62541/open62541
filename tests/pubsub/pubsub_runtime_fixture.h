@@ -25,6 +25,35 @@ newSession(void) {
     return id;
 }
 
+static void
+checkCurrentSession(UA_NodeId expected) {
+    ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId, &expected));
+}
+
+static UA_NodeId
+addStandalone(char *name, UA_NodeId sessionId) {
+    UA_SubscribedDataSetConfig data = {0};
+    data.sessionId = sessionId;
+    data.name = UA_STRING(name);
+    data.dataSetMetaData = reader->config.dataSetMetaData;
+    data.subscribedDataSet.target = reader->config.subscribedDataSet.target;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &data, &id), UA_STATUSCODE_GOOD);
+    return id;
+}
+
+static void
+linkSubscribedDataSet(UA_NodeId sessionId) {
+    /* Attach a standalone dataset through the public configuration API. */
+    addStandalone("standalone", sessionId);
+    reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_DataSetReaderConfig config = reader->config;
+    config.linkedStandaloneSubscribedDataSetName = UA_STRING("standalone");
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(server, reader->head.identifier,
+                                                         &config), UA_STATUSCODE_GOOD);
+    reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+}
+
 static UA_StatusCode
 acceptState(UA_Server *s, const UA_NodeId id, void *context,
             UA_PubSubState *state, UA_PubSubState target) {
@@ -104,7 +133,8 @@ static void teardown(void) {
     UA_Server_delete(server);
 }
 
-static void processValue(UA_Int32 value, UA_StatusCode status) {
+static void
+processValue(UA_Int32 value, UA_StatusCode status) {
     UA_DataValue field;
     UA_DataValue_init(&field);
     UA_Variant_setScalar(&field.value, &value, &UA_TYPES[UA_TYPES_INT32]);
