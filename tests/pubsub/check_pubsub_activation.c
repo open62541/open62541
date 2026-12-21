@@ -324,9 +324,14 @@ START_TEST(SynchronousTransportTransition) {
 
     UA_NodeId caller;
     ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &caller), UA_STATUSCODE_GOOD);
+    UA_NodeId *assigned = &c->config.sessionId;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, assigned),
+                      UA_STATUSCODE_GOOD);
+    if(_i == 3)
+        ck_assert_uint_eq(UA_Server_closeSession(server, assigned), UA_STATUSCODE_GOOD);
     if(_i == 1)
         cm->openConnection = rejectOpen;
-    expectedConnectionSession = caller;
+    expectedConnectionSession = _i == 3 ? caller : *assigned;
     beforeCount = afterCount = 0;
     transitionStatus = UA_STATUSCODE_BADINTERNALERROR;
     server->config.pubSubConfig.beforeStateChangeCallback = beforeConnectionTransition;
@@ -343,6 +348,21 @@ START_TEST(SynchronousTransportTransition) {
     ck_assert_uint_eq(c->head.state, _i == 1 ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(c->recvChannelsSize, _i == 1 ? 0 : 1);
 
+    /* A later event resolves the assignment again even under a non-admin caller. */
+    if(_i != 1) {
+        if(_i == 2) {
+            ck_assert_uint_eq(UA_Server_closeSession(server, assigned), UA_STATUSCODE_GOOD);
+            expectedConnectionSession = caller;
+        }
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, c->recvChannels[0],
+                                                       UA_CONNECTIONSTATE_ESTABLISHED,
+                                                       NULL, NULL), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(beforeCount, 2);
+        ck_assert_uint_eq(afterCount, 1);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_eq(c->recvChannelsSize, 1);
+        ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId, &caller));
+    }
     server->config.pubSubConfig.beforeStateChangeCallback = NULL;
     server->config.pubSubConfig.stateChangeCallback = NULL;
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
@@ -390,7 +410,10 @@ START_TEST(UnexpectedChannelClose) {
         cm->openConnection = rejectOpen;
 
     observedConnection = head->identifier;
-    expectedConnectionSession = server->adminSession.sessionId;
+    UA_NodeId *assigned = wg ? &wg->config.sessionId : &c->config.sessionId;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, assigned),
+                      UA_STATUSCODE_GOOD);
+    expectedConnectionSession = *assigned;
     beforeCount = afterCount = 0;
     transitionStatus = UA_STATUSCODE_GOOD;
     server->config.pubSubConfig.beforeStateChangeCallback = beforeConnectionTransition;
@@ -462,6 +485,79 @@ START_TEST(ReaderActivationWaitsForTransportClose) {
     TestConnectionManager_setContext(cm, NULL);
 } END_TEST
 
+static void
+shutdownOnReaderError(UA_Server *s, UA_NodeId id, UA_PubSubState state,
+                      UA_StatusCode reason) {
+    if(state != UA_PUBSUBSTATE_ERROR)
+        return;
+    UA_Session *session = currentSession(s);
+    ck_assert_ptr_ne(session, &s->adminSession);
+    ck_assert_uint_eq(UA_Server_run_shutdown_async(s), UA_LIFECYCLESTATE_STOPPING);
+    /* Shutdown closed the session but the active stack still pins it. */
+    ck_assert_ptr_eq(currentSession(s), session);
+    ck_assert_uint_eq(session->state, UA_SESSIONSTATE_CLOSED);
+}
+
+START_TEST(ShutdownWithComponentSession) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("udp", &pending);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+    UA_NodeId *id = &c->config.sessionId;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, id), UA_STATUSCODE_GOOD);
+
+    if(_i == 0) {
+        ck_assert_uint_eq(UA_Server_closeSession(server, id), UA_STATUSCODE_GOOD);
+    } else if(_i == 1) {
+        lockServer(server);
+        UA_Session *s = getSessionById(server, id);
+        ck_assert_ptr_nonnull(s);
+        s->validTill = UA_INT64_MIN;
+        unlockServer(server);
+    } else {
+        server->config.pubSubConfig.stateChangeCallback = shutdownOnReaderError;
+        lockServer(server);
+        ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR,
+                                                      UA_STATUSCODE_BADTIMEOUT), UA_STATUSCODE_GOOD);
+        unlockServer(server);
+        server->config.pubSubConfig.stateChangeCallback = NULL;
+        ck_assert_uint_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPING);
+    }
+
+    if(_i < 2) {
+        observedConnection = c->head.identifier;
+        expectedConnectionSession = server->adminSession.sessionId;
+        beforeCount = afterCount = 0;
+        server->config.pubSubConfig.beforeStateChangeCallback = beforeConnectionTransition;
+        server->config.pubSubConfig.stateChangeCallback = afterConnectionTransition;
+    }
+    ck_assert_uint_eq(UA_Server_run_shutdown_async(server), UA_LIFECYCLESTATE_STOPPING);
+    if(_i < 2) {
+        server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+        server->config.pubSubConfig.stateChangeCallback = NULL;
+        ck_assert_uint_eq(beforeCount, 1);
+        ck_assert_uint_eq(afterCount, 1);
+    }
+    ck_assert_uint_eq(server->sessionStackDepth, 0);
+    ck_assert_uint_eq(server->sessionCount, 0);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(rg->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_ne(pending, 0);
+
+    /* Deliver the last close after the assigned session is gone. */
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    TestConnectionManager_setContext(cm, NULL);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionCleanupPending, 0);
+} END_TEST
+
 int main(void) {
     Suite *s = suite_create("PubSub activation");
 
@@ -470,9 +566,10 @@ int main(void) {
     tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
     tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);
     tcase_add_loop_test(tc_validation, ReaderActivationReportsFailure, 0, 2);
-    tcase_add_loop_test(tc_validation, SynchronousTransportTransition, 0, 2);
+    tcase_add_loop_test(tc_validation, SynchronousTransportTransition, 0, 4);
     tcase_add_loop_test(tc_validation, UnexpectedChannelClose, 0, 4);
     tcase_add_test(tc_validation, ReaderActivationWaitsForTransportClose);
+    tcase_add_loop_test(tc_validation, ShutdownWithComponentSession, 0, 3);
     suite_add_tcase(s, tc_validation);
 
     SRunner *sr = srunner_create(s);

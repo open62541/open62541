@@ -85,12 +85,21 @@ UA_DataSetWriter_setConfigurationFrozen(UA_DataSetWriter *dsw, UA_Boolean frozen
 UA_StatusCode
 UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
                                 UA_PubSubState targetState) {
-    /* The application can change the target state in beforeStateChangeCallback
-     * and update the configuration while disabled. Read the state afterwards. */
+    /* Run beforeStateChangeCallback in the DataSetWriter's session.
+     * The application can change the target state and, if the component
+     * is disabled, its configuration. Take the state snapshot afterwards. */
     UA_Server *server = psm->drv.server;
-    UA_PubSubComponent_beforeStateChange(server, &dsw->head, &targetState);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_StatusCode res =
+        UA_PubSubComponent_beforeStateChange(server, &dsw->head, &targetState);
     UA_PubSubState oldState = dsw->head.state;
+
+    /* Stack exhaustion still requires local cleanup. */
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_PubSubComponent_failStateChange(&dsw->head);
+        if(dsw->head.state == UA_PUBSUBSTATE_ERROR)
+            UA_DataSetWriter_setConfigurationFrozen(dsw, false);
+        return res;
+    }
 
     UA_WriterGroup *wg = dsw->linkedWriterGroup;
     UA_assert(wg);
@@ -132,7 +141,7 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
      * still need the same DataSet after this writer releases it. */
     UA_DataSetWriter_setConfigurationFrozen(dsw, UA_PubSubState_isEnabled(dsw->head.state));
 
-    /* Notify the application only on a change. */
+    /* Notify the application only on a change, then restore the caller. */
     UA_PubSubComponent_endStateChange(psm, &dsw->head, oldState, res);
     return res;
 }

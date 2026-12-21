@@ -135,14 +135,28 @@ typedef struct {
     UA_PubSubComponentType componentType;
     UA_PubSubState state;
     UA_String logIdString; /* Precomputed logging prefix */
-    UA_Byte stateChangeDepth; /* Nested transitions of this component */
+    UA_Byte stateChangeDepth; /* Bounded by the session stack */
 } UA_PubSubComponentHead;
 
 /* Resolve the current assignment on each use. Pair success with popSession. */
 UA_StatusCode
 UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head);
 
-void
+/* No session was pushed. Leave disabled components alone. Otherwise
+ * release resources locally and propagate only an outermost change to Error.
+ * Never invoke callbacks or write targets in the wrong session. */
+static UA_INLINE UA_Boolean
+UA_PubSubComponent_failStateChange(UA_PubSubComponentHead *head) {
+    if(head->state == UA_PUBSUBSTATE_DISABLED)
+        return false;
+    UA_Boolean changed = !head->stateChangeDepth && head->state != UA_PUBSUBSTATE_ERROR;
+    head->state = UA_PUBSUBSTATE_ERROR;
+    return changed;
+}
+
+/* Pair each successful entry with endStateChange. It restores the caller
+ * before the children run and returns true for an outermost state change. */
+UA_StatusCode
 UA_PubSubComponent_beforeStateChange(UA_Server *server, UA_PubSubComponentHead *head,
                                      UA_PubSubState *target);
 

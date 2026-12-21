@@ -146,6 +146,11 @@ _UA_BEGIN_DECLS
  *    this, disable the affected components or assign a suitable long-lived
  *    session before the restricted session ends.
  *
+ * Each component resolves its own session on every state change, including
+ * explicit enable and disable. Both state callbacks, the state machine and
+ * any writes of status or fallback values use that session. Changes to
+ * ``sessionId`` take effect on the next lookup.
+ *
  * Management checks and ``componentLifecycleCallback`` use the caller's
  * session. Configuring a component does not assign that session. Authorize
  * callers before letting them trigger operations that may run with greater
@@ -269,7 +274,7 @@ UA_Server_disableAllPubSubComponents(UA_Server *server);
  * For example, a realtime application can supply its own state machine to
  * manage sockets and periodic callbacks outside the server's EventLoop.
  *
- * The callback receives the
+ * The callback runs in the component's execution session. It receives the
  * requested ``targetState`` and the current state in ``*state``. Store the
  * resulting state there. On failure, set it to Error and return a bad
  * status code.
@@ -309,15 +314,15 @@ typedef struct {
                                   const UA_PubSubComponentType componentType,
                                   UA_Boolean remove);
 
-    /* The callback is executed first thing in the state machine. The component
-     * config can be modified from within the beforeStateChangeCallback if the
-     * component is not enabled. Also the TargetState can be changed. For
-     * example to prevent a component that is not ready from getting enabled. */
+    /* Called in the component's execution session before the state machine
+     * runs. Change *targetState to redirect the transition, for example to
+     * prevent enabling a component that is not ready. The callback can also
+     * update the configuration of a disabled component. */
     void (*beforeStateChangeCallback)(UA_Server *server, const UA_NodeId id,
                                       UA_PubSubState *targetState);
 
-    /* Callback to notify the application about PubSub component state changes.
-     * The status code provides additional information. */
+    /* Called in the same execution session if the component changed state.
+     * The status code gives the reason for the change. */
     void (*stateChangeCallback)(UA_Server *server, const UA_NodeId id,
                                 UA_PubSubState state, UA_StatusCode status);
 
