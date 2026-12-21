@@ -1337,6 +1337,13 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass,
         void *nodeContext, UA_NodeId *outNewNodeId);
 
 UA_StatusCode
+getNodeForCallbackEdit(UA_Server *server, const UA_NodeId *id, UA_UInt32 classes,
+                       UA_NodeLockMask fields, UA_Boolean lock, UA_Node **out);
+
+void
+rollbackNode(UA_Server *server, UA_NodeId nodeId);
+
+UA_StatusCode
 addMethodNode(UA_Server *server, UA_Boolean lock,
               const UA_NodeId requestedNewNodeId,
               const UA_NodeId parentNodeId, const UA_NodeId referenceTypeId,

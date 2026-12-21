@@ -1007,10 +1007,6 @@ typedef enum {
 } DeleteMode;
 
 static UA_StatusCode
-deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
-                   DeleteMode mode);
-
-static UA_StatusCode
 copyChildNode(UA_Server *server,
               const UA_NodeId *destinationNodeId,
               const UA_ReferenceDescription *rd) {
@@ -1148,7 +1144,7 @@ copyChildNode(UA_Server *server,
  errout:
     /* Clean up */
     if(res != UA_STATUSCODE_GOOD)
-        deleteNodeInternal(server, newNodeId, true, DELETE_ROLLBACK);
+        rollbackNode(server, newNodeId);
     UA_NodeId_clear(&newNodeId);
     return res;
 }
@@ -1721,7 +1717,7 @@ addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
     if(retval == UA_STATUSCODE_GOOD)
         retval = callEarlyConstructors(server, nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        deleteNodeInternal(server, *nodeId, true, DELETE_ROLLBACK);
+        rollbackNode(server, *nodeId);
     return retval;
 }
 
@@ -2115,7 +2111,7 @@ Operation_addNode(UA_Server *server,
             recordModelChangeEvent(server, &result->addedNodeId,
                                    UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
         else {
-            deleteNodeInternal(server, result->addedNodeId, true, DELETE_ROLLBACK);
+            rollbackNode(server, result->addedNodeId);
             UA_NodeId_clear(&result->addedNodeId);
         }
     }
@@ -2775,6 +2771,11 @@ deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferen
     return retval;
 }
 
+void
+rollbackNode(UA_Server *server, UA_NodeId nodeId) {
+    deleteNodeInternal(server, nodeId, true, DELETE_ROLLBACK);
+}
+
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences) {
@@ -3270,7 +3271,7 @@ UA_Server_deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
 
 /* Check and optionally lock the fields in the same edit as the callback
  * installation. The caller releases the editable node on success. */
-static UA_StatusCode
+UA_StatusCode
 getNodeForCallbackEdit(UA_Server *server, const UA_NodeId *id, UA_UInt32 classes,
                        UA_NodeLockMask fields, UA_Boolean lock, UA_Node **out) {
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -3444,7 +3445,7 @@ addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
         recordModelChangeEvent(server, outNewNodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
     else
-        deleteNodeInternal(server, *outNewNodeId, true, DELETE_ROLLBACK);
+        rollbackNode(server, *outNewNodeId);
 
  cleanup:
     endModelChange(server);
@@ -3472,286 +3473,6 @@ UA_Server_addCallbackValueSourceVariableNode(UA_Server *server,
     unlockServer(server);
     return res;
 }
-
-/************************************/
-/* Special Handling of Method Nodes */
-/************************************/
-
-
-static const UA_NodeId hasproperty = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_HASPROPERTY}};
-static const UA_NodeId propertytype = {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_PROPERTYTYPE}};
-
-static UA_StatusCode
-addArgumentProperty(UA_Server *server, UA_NodeId methodId, const char *name,
-                    size_t size, const UA_Argument *arguments,
-                    UA_NodeId requestedId, UA_NodeId *outId) {
-    UA_Byte index;
-    UA_StatusCode res = getNodeOwnerIndex(server, &methodId, &index);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.displayName = UA_LOCALIZEDTEXT("", (char*)(uintptr_t)name);
-    attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
-    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
-    UA_UInt32 dimension = (UA_UInt32)size;
-    attr.arrayDimensions = &dimension;
-    attr.arrayDimensionsSize = 1;
-    UA_Variant_setArray(&attr.value, (void*)(uintptr_t)arguments,
-                        size, &UA_TYPES[UA_TYPES_ARGUMENT]);
-    UA_WITH_NODEOWNER(server, index,
-        res = addNode(server, UA_NODECLASS_VARIABLE, requestedId, methodId,
-                      hasproperty, UA_QUALIFIEDNAME(0, (char*)(uintptr_t)name),
-                      propertytype, &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
-                      NULL, outId));
-    return res;
-}
-
-static UA_StatusCode
-addMethodNodeEx_finish(UA_Server *server, const UA_NodeId nodeId, UA_Boolean lock,
-                       UA_MethodCallback method,
-                       const size_t inputArgumentsSize,
-                       const UA_Argument *inputArguments,
-                       const UA_NodeId inputArgumentsRequestedNewNodeId,
-                       UA_NodeId *inputArgumentsOutNewNodeId,
-                       const size_t outputArgumentsSize,
-                       const UA_Argument *outputArguments,
-                       const UA_NodeId outputArgumentsRequestedNewNodeId,
-                       UA_NodeId *outputArgumentsOutNewNodeId) {
-    /* Browse to see which argument nodes exist */
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = nodeId;
-    bd.referenceTypeId = UA_NS0ID(HASPROPERTY);
-    bd.includeSubtypes = false;
-    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-    bd.nodeClassMask = UA_NODECLASS_VARIABLE;
-    bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
-
-    UA_StatusCode retval;
-    if(!getServiceSession(server, &retval))
-        return retval;
-    UA_BrowseResult br = browseAll(server, &bd);
-
-    retval = br.statusCode;
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_BrowseResult_clear(&br);
-        return retval;
-    }
-
-    /* Filter out the argument nodes */
-    UA_NodeId newInputId = UA_NODEID_NULL, newOutputId = UA_NODEID_NULL;
-    const UA_NodeId *inputArgsId = &newInputId, *outputArgsId = &newOutputId;
-    const UA_QualifiedName inputArgsName = UA_QUALIFIEDNAME(0, "InputArguments");
-    const UA_QualifiedName outputArgsName = UA_QUALIFIEDNAME(0, "OutputArguments");
-    for(size_t i = 0; i < br.referencesSize; i++) {
-        UA_ReferenceDescription *rd = &br.references[i];
-        if(rd->browseName.namespaceIndex == 0 &&
-           UA_String_equal(&rd->browseName.name, &inputArgsName.name))
-            inputArgsId = &rd->nodeId.nodeId;
-        else if(rd->browseName.namespaceIndex == 0 &&
-                UA_String_equal(&rd->browseName.name, &outputArgsName.name))
-            outputArgsId = &rd->nodeId.nodeId;
-    }
-
-    if(inputArgumentsSize > 0 && UA_NodeId_isNull(inputArgsId)) {
-        retval = addArgumentProperty(server, nodeId, "InputArguments",
-                                     inputArgumentsSize, inputArguments,
-                                     inputArgumentsRequestedNewNodeId, &newInputId);
-        if(retval != UA_STATUSCODE_GOOD)
-            goto cleanup;
-    }
-    if(outputArgumentsSize > 0 && UA_NodeId_isNull(outputArgsId)) {
-        retval = addArgumentProperty(server, nodeId, "OutputArguments",
-                                     outputArgumentsSize, outputArguments,
-                                     outputArgumentsRequestedNewNodeId, &newOutputId);
-        if(retval != UA_STATUSCODE_GOOD)
-            goto cleanup;
-    }
-
-    retval = setMethodNode_callbackEx(server, nodeId, method, lock);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    /* Call finish to add the parent reference */
-    retval = addNode_finish(server, &nodeId);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    recordModelChangeEvent(server, &nodeId,
-                           UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
-
-    if(inputArgumentsOutNewNodeId != NULL) {
-        UA_NodeId_copy(inputArgsId, inputArgumentsOutNewNodeId);
-    }
-    if(outputArgumentsOutNewNodeId != NULL) {
-        UA_NodeId_copy(outputArgsId, outputArgumentsOutNewNodeId);
-    }
- cleanup:
-    if(retval != UA_STATUSCODE_GOOD) {
-        if(!UA_NodeId_isNull(&newInputId))
-            deleteNodeInternal(server, newInputId, true, DELETE_ROLLBACK);
-        if(!UA_NodeId_isNull(&newOutputId))
-            deleteNodeInternal(server, newOutputId, true, DELETE_ROLLBACK);
-    }
-    UA_NodeId_clear(&newInputId);
-    UA_NodeId_clear(&newOutputId);
-    UA_BrowseResult_clear(&br);
-    return retval;
-}
-
-UA_StatusCode
-UA_Server_addMethodNode_finish(UA_Server *server, const UA_NodeId nodeId,
-                               UA_MethodCallback method,
-                               size_t inputArgumentsSize,
-                               const UA_Argument* inputArguments,
-                               size_t outputArgumentsSize,
-                               const UA_Argument* outputArguments) {
-    lockServer(server);
-    /* Fail before creating any argument nodes. */
-    UA_NodeLockMask locks;
-    UA_StatusCode res = getNodeLocks(server, &nodeId, &locks);
-    if(res == UA_STATUSCODE_GOOD && (locks & UA_NODELOCK_CALLBACKS))
-        res = UA_STATUSCODE_BADNOTWRITABLE;
-    if(res == UA_STATUSCODE_GOOD) {
-        beginModelChange(server);
-        res = addMethodNodeEx_finish(server, nodeId, false, method,
-                                     inputArgumentsSize, inputArguments, UA_NODEID_NULL, NULL,
-                                     outputArgumentsSize, outputArguments, UA_NODEID_NULL, NULL);
-        endModelChange(server);
-    }
-    unlockServer(server);
-    return res;
-}
-
-UA_StatusCode
-addMethodNode(UA_Server *server, UA_Boolean lock,
-              const UA_NodeId requestedNewNodeId,
-              const UA_NodeId parentNodeId, const UA_NodeId referenceTypeId,
-              const UA_QualifiedName browseName,
-              const UA_MethodAttributes *attr, UA_MethodCallback method,
-              size_t inputArgumentsSize, const UA_Argument *inputArguments,
-              const UA_NodeId inputArgumentsRequestedNewNodeId,
-              UA_NodeId *inputArgumentsOutNewNodeId,
-              size_t outputArgumentsSize, const UA_Argument *outputArguments,
-              const UA_NodeId outputArgumentsRequestedNewNodeId,
-              UA_NodeId *outputArgumentsOutNewNodeId,
-              void *nodeContext, UA_NodeId *outNewNodeId) {
-    UA_NodeId newId = UA_NODEID_NULL;
-    beginModelChange(server);
-    UA_StatusCode retval = addNode_begin(server, UA_NODECLASS_METHOD, requestedNewNodeId,
-                                         parentNodeId, referenceTypeId, browseName,
-                                         UA_NODEID_NULL, attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES],
-                                         nodeContext, &newId);
-    if(retval == UA_STATUSCODE_GOOD) {
-        retval = addMethodNodeEx_finish(server, newId, lock,
-                                        method, inputArgumentsSize, inputArguments,
-                                        inputArgumentsRequestedNewNodeId, inputArgumentsOutNewNodeId,
-                                        outputArgumentsSize, outputArguments,
-                                        outputArgumentsRequestedNewNodeId, outputArgumentsOutNewNodeId);
-        if(retval != UA_STATUSCODE_GOOD)
-            deleteNodeInternal(server, newId, true, DELETE_ROLLBACK);
-    }
-    if(retval == UA_STATUSCODE_GOOD && outNewNodeId)
-        *outNewNodeId = newId;
-    else
-        UA_NodeId_clear(&newId);
-    endModelChange(server);
-    return retval;
-}
-
-UA_StatusCode
-UA_Server_addMethodNodeEx(UA_Server *server, const UA_NodeId requestedNewNodeId,
-                          const UA_NodeId parentNodeId,
-                          const UA_NodeId referenceTypeId,
-                          const UA_QualifiedName browseName,
-                          const UA_MethodAttributes attr, UA_MethodCallback method,
-                          size_t inputArgumentsSize, const UA_Argument *inputArguments,
-                          const UA_NodeId inputArgumentsRequestedNewNodeId,
-                          UA_NodeId *inputArgumentsOutNewNodeId,
-                          size_t outputArgumentsSize, const UA_Argument *outputArguments,
-                          const UA_NodeId outputArgumentsRequestedNewNodeId,
-                          UA_NodeId *outputArgumentsOutNewNodeId,
-                          void *nodeContext, UA_NodeId *outNewNodeId) {
-    lockServer(server);
-    UA_StatusCode res = addMethodNode(server, false, requestedNewNodeId,
-                                      parentNodeId, referenceTypeId,
-                                      browseName, &attr, method,
-                                      inputArgumentsSize, inputArguments,
-                                      inputArgumentsRequestedNewNodeId,
-                                      inputArgumentsOutNewNodeId,
-                                      outputArgumentsSize,
-                                      outputArguments,
-                                      outputArgumentsRequestedNewNodeId,
-                                      outputArgumentsOutNewNodeId,
-                                      nodeContext, outNewNodeId);
-    unlockServer(server);
-    return res;
-}
-
-UA_StatusCode
-UA_Server_addMethodNode(UA_Server *server, const UA_NodeId requestedNewNodeId,
-                        const UA_NodeId parentNodeId, const UA_NodeId referenceTypeId,
-                        const UA_QualifiedName browseName, const UA_MethodAttributes attr,
-                        UA_MethodCallback method,
-                        size_t inputArgumentsSize, const UA_Argument *inputArguments,
-                        size_t outputArgumentsSize, const UA_Argument *outputArguments,
-                        void *nodeContext, UA_NodeId *outNewNodeId) {
-    return UA_Server_addMethodNodeEx(server, requestedNewNodeId,  parentNodeId,
-                                     referenceTypeId, browseName, attr, method,
-                                     inputArgumentsSize, inputArguments,
-                                     UA_NODEID_NULL, NULL,
-                                     outputArgumentsSize, outputArguments,
-                                     UA_NODEID_NULL, NULL,
-                                     nodeContext, outNewNodeId);
-}
-
-UA_StatusCode
-setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
-                         UA_MethodCallback methodCallback, UA_Boolean lock) {
-    UA_Node *node;
-    UA_StatusCode res = getNodeForCallbackEdit(server, &methodNodeId, UA_NODECLASS_METHOD,
-                                              UA_NODELOCK_CALLBACKS, lock, &node);
-    if(res == UA_STATUSCODE_GOOD) {
-        node->methodNode.method = methodCallback;
-        UA_NODESTORE_RELEASE(server, node);
-    }
-    return res;
-}
-
-UA_StatusCode
-UA_Server_setMethodNodeCallback(UA_Server *server,
-                                const UA_NodeId methodNodeId,
-                                UA_MethodCallback methodCallback) {
-    lockServer(server);
-    UA_StatusCode retVal = setMethodNode_callbackEx(server, methodNodeId, methodCallback, false);
-    unlockServer(server);
-    return retVal;
-}
-
-UA_StatusCode
-UA_Server_getMethodNodeCallback(UA_Server *server,
-                                const UA_NodeId methodNodeId,
-                                UA_MethodCallback *outMethodCallback) {
-    lockServer(server);
-    const UA_Node *node =
-        UA_NODESTORE_GET_SELECTIVE(server, &methodNodeId, UA_NODEATTRIBUTESMASK_NODECLASS,
-                                   UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
-    if(!node) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    }
-
-    if(node->head.nodeClass != UA_NODECLASS_METHOD) {
-        UA_NODESTORE_RELEASE(server, node);
-        unlockServer(server);
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-    }
-
-    *outMethodCallback = node->methodNode.method;
-    UA_NODESTORE_RELEASE(server, node);
-    unlockServer(server);
-    return UA_STATUSCODE_GOOD;
-}
-
 
 /************************/
 /* Lifecycle Management */

@@ -464,12 +464,58 @@ START_TEST(Call_methodNode_wrongNodeClass_rejected) {
 
 /* ==== Suite ==== */
 
+static UA_NodeId
+beginMethod(void) {
+    UA_MethodAttributes methodAttr = UA_MethodAttributes_default;
+    methodAttr.executable = true;
+    UA_NodeId methodId;
+    UA_StatusCode res = UA_Server_addNode_begin(
+        server, UA_NODECLASS_METHOD, UA_NODEID_NULL, testObjectId,
+        UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "emptyInputs"),
+        UA_NODEID_NULL, (const UA_NodeAttributes*)&methodAttr,
+        &UA_TYPES[UA_TYPES_METHODATTRIBUTES], NULL, &methodId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    return methodId;
+}
+
+static size_t constructedChildren;
+
+static UA_StatusCode
+countConstructors(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void **context) {
+    constructedChildren++;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(finishLockedMethodSkipsChildren) {
+    UA_NodeId id = beginMethod();
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, id, UA_NODELOCK_CALLBACKS),
+                      UA_STATUSCODE_GOOD);
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.dataType = UA_NS0ID(UINT32);
+    arg.valueRank = UA_VALUERANK_SCALAR;
+    UA_GlobalNodeLifecycle lifecycle = {0};
+    lifecycle.constructor = countConstructors;
+    UA_GlobalNodeLifecycle *old = UA_Server_getConfig(server)->nodeLifecycle;
+    UA_Server_getConfig(server)->nodeLifecycle = &lifecycle;
+    constructedChildren = 0;
+    UA_StatusCode res = UA_Server_addMethodNode_finish(server, id, testMethodCallback,
+                                                       1, &arg, 0, NULL);
+    UA_Server_getConfig(server)->nodeLifecycle = old;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADNOTWRITABLE);
+    ck_assert_uint_eq(constructedChildren, 0);
+    UA_NodeId_clear(&id);
+} END_TEST
+
 static Suite *
 testSuite(void) {
     Suite *s = suite_create("Services Method Coverage");
     TCase *tc = tcase_create("Operation_CallMethod error paths");
     tcase_set_timeout(tc, 30);
     tcase_add_checked_fixture(tc, setup, teardown);
+    tcase_add_test(tc, finishLockedMethodSkipsChildren);
     tcase_add_test(tc, Call_noArgsMethod_withArgs_rejected);
     tcase_add_test(tc, Call_method_missingArgs_rejected);
     tcase_add_test(tc, Call_method_typeMismatch_rejected);
