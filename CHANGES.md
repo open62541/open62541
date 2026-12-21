@@ -41,10 +41,11 @@ argument arrays and the array of borrowed data type pointers.
 
 With `inputArguments == NULL`, Call reads the argument properties as needed
 on each invocation, including those supplied via `getAdditionalReferences`.
-Custom nodestores can leave `head.constructed` unset. Preserve
-`UA_EMPTY_ARRAY_SENTINEL` when copying a finished Method with zero inputs.
-With `copyMethodsOnInstances`, each copy freezes the signature read from
-the declaration during instantiation.
+Internal values, external values and read callbacks can supply the
+`UA_Argument` definitions synchronously. Custom nodestores can leave
+`head.constructed` unset. Preserve `UA_EMPTY_ARRAY_SENTINEL` when copying a
+finished Method with zero inputs. With `copyMethodsOnInstances`, each copy
+freezes the signature read from the declaration during instantiation.
 
 ### Node ownership and locking
 

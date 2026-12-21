@@ -428,6 +428,83 @@ addSignatureSource(UA_NodeId method, char *name, struct SignatureSource *source)
         callbacks), UA_STATUSCODE_GOOD);
 }
 
+START_TEST(Call_callbackPropertySignature) {
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = testObjectId;
+    req.methodId = insertPropertyMethod(testObjectId);
+    struct SignatureSource input = {0}, output = {0};
+    addSignatureSource(req.methodId, "InputArguments", &input);
+    addSignatureSource(req.methodId, "OutputArguments", &output);
+    UA_UInt32 number = 42;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = &value;
+    req.inputArgumentsSize = 1;
+    checkProjectedCall(&req, UA_STATUSCODE_GOOD, 1);
+    ck_assert_uint_eq(input.reads, 1);
+    ck_assert_uint_eq(output.reads, 1);
+
+    /* A changed input definition takes effect immediately. Invalid inputs
+     * and failed reads must short-circuit before the output callback. */
+    input.arg.dataType = UA_NS0ID(STRING);
+    checkProjectedCall(&req, UA_STATUSCODE_BADINVALIDARGUMENT, 0);
+    input.arg.dataType = UA_NS0ID(UINT32);
+    input.result = UA_STATUSCODE_BADNOTREADABLE;
+    checkProjectedCall(&req, input.result, 0);
+    ck_assert_uint_eq(input.reads, 3);
+    ck_assert_uint_eq(output.reads, 1);
+
+    /* A successful read can still return a bad DataValue status. */
+    input.result = UA_STATUSCODE_GOOD;
+    input.status = UA_STATUSCODE_BADINTERNALERROR;
+    checkProjectedCall(&req, input.status, 0);
+    ck_assert_uint_eq(output.reads, 1);
+    input.status = UA_STATUSCODE_GOOD;
+    output.status = UA_STATUSCODE_BADNODATA;
+    checkProjectedCall(&req, output.status, 0);
+    output.status = UA_STATUSCODE_GOOD;
+    checkProjectedCall(&req, UA_STATUSCODE_GOOD, 1);
+    ck_assert_uint_eq(output.reads, 3);
+    UA_NodeId_clear(&input.id);
+    UA_NodeId_clear(&output.id);
+} END_TEST
+
+static void
+onReadSignature(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                const UA_NodeId *nodeId, void *context, const UA_NumericRange *range,
+                const UA_DataValue *value) {
+    (void)s; (void)sessionId; (void)sessionContext; (void)nodeId; (void)range; (void)value;
+    (*(size_t*)context)++;
+}
+
+START_TEST(Call_externalPropertySignature) {
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = testObjectId;
+    req.methodId = insertPropertyMethod(testObjectId);
+    UA_NodeId id = addArgumentArray(req.methodId, "OutputArguments", NULL);
+    size_t reads = 0;
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, id, &reads), UA_STATUSCODE_GOOD);
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.dataType = UA_NS0ID(UINT32);
+    arg.valueRank = UA_VALUERANK_SCALAR;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    dv.hasValue = true;
+    UA_Variant_setArray(&dv.value, &arg, 1, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    dv.value.storageType = UA_VARIANT_DATA_NODELETE;
+    UA_DataValue *external = &dv;
+    UA_ValueSourceNotifications notifications = {onReadSignature, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_externalValueSource(server, id, &external,
+        &notifications), UA_STATUSCODE_GOOD);
+    checkProjectedCall(&req, UA_STATUSCODE_GOOD, 1);
+    ck_assert_uint_eq(reads, 1);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, id, true), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&id);
+} END_TEST
+
 static UA_NodeId
 addPropertyMethodType(UA_NodeId *outDeclaration, UA_Boolean copy) {
     UA_NodeId typeId = UA_NODEID_NUMERIC(1, 909001);
@@ -468,6 +545,48 @@ START_TEST(instantiateSharedPropertyMethod) {
     ck_assert_uint_eq(input.reads, _i);
     UA_Variant_clear(&value);
     UA_NodeId_clear(&input.id);
+} END_TEST
+
+START_TEST(Call_copiedCallbackSignature) {
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    UA_NodeId typeId = addPropertyMethodType(&req.methodId, true);
+    struct SignatureSource input = {0}, output = {0};
+    addSignatureSource(req.methodId, "InputArguments", &input);
+    addSignatureSource(req.methodId, "OutputArguments", &output);
+
+    /* A failed read must fail instantiation, not create a zero-output copy. */
+    UA_NodeId instance = UA_NODEID_NUMERIC(1, 909003);
+    output.result = UA_STATUSCODE_BADNOTREADABLE;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, instance, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Owner"), typeId,
+        UA_ObjectAttributes_default, NULL, NULL), UA_STATUSCODE_BADNOTREADABLE);
+    output.result = UA_STATUSCODE_GOOD;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, instance, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Owner"), typeId,
+        UA_ObjectAttributes_default, NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(input.reads, 2);
+    ck_assert_uint_eq(output.reads, 2);
+
+    /* The copy must no longer consult the declaration's callbacks. */
+    input.arg.dataType = UA_NS0ID(STRING);
+    output.result = UA_STATUSCODE_BADNOTREADABLE;
+    req.objectId = instance;
+    checkProjectedCall(&req, UA_STATUSCODE_BADARGUMENTSMISSING, 0);
+    UA_UInt32 number = 42;
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = &value;
+    req.inputArgumentsSize = 1;
+    checkProjectedCall(&req, UA_STATUSCODE_GOOD, 1);
+    ck_assert_uint_eq(input.reads, 2);
+    ck_assert_uint_eq(output.reads, 2);
+
+    req.objectId = typeId;
+    checkProjectedCall(&req, UA_STATUSCODE_BADINVALIDARGUMENT, 0);
+    ck_assert_uint_eq(input.reads, 3);
+    UA_NodeId_clear(&input.id);
+    UA_NodeId_clear(&output.id);
 } END_TEST
 
 START_TEST(Call_copiedPropertySignature) {
@@ -1251,7 +1370,10 @@ testSuite(void) {
     tcase_add_test(tc, Call_argumentPropertyProjectsImmutableSignature);
     tcase_add_test(tc, Call_selectivePropertySignature);
     tcase_add_loop_test(tc, instantiateSharedPropertyMethod, 0, 2);
+    tcase_add_test(tc, Call_callbackPropertySignature);
+    tcase_add_test(tc, Call_externalPropertySignature);
     tcase_add_test(tc, Call_copiedPropertySignature);
+    tcase_add_test(tc, Call_copiedCallbackSignature);
     tcase_add_test(tc, Call_lockedOutputLeavesInputsUntouched);
     tcase_add_test(tc, Call_emptyArgumentPropertyProjectsEmptyArray);
     tcase_add_test(tc, Call_outputArgumentsValueSourceLocked);

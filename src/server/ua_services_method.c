@@ -543,10 +543,7 @@ addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
 static UA_StatusCode
 readArgumentProperty(UA_Server *server, const UA_Node *property,
                      UA_DataValue *value, ArgumentList *list) {
-    const UA_VariableNode *vn = &property->variableNode;
-    if(vn->valueSourceType != UA_VALUESOURCETYPE_INTERNAL)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = UA_DataValue_copy(&vn->valueSource.internal.value, value);
+    UA_StatusCode res = readValueAttribute(server, &property->variableNode, value);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     return getArgumentList(value, UA_STATUSCODE_BADINTERNALERROR, list);
@@ -570,6 +567,7 @@ copyPropertySignature(UA_Server *server, const UA_NodeId *declarationId,
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 
+    /* Take the editable instance only after all read callbacks have run. */
     UA_Node *edit = UA_NODESTORE_GET_EDIT(server, instanceId);
     if(!edit) {
         res = UA_STATUSCODE_BADNODEIDUNKNOWN;
