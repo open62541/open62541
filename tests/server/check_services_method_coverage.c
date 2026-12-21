@@ -244,6 +244,114 @@ START_TEST(Call_method_correctArgs_succeeds) {
     UA_Variant_clear(&correctArg);
 } END_TEST
 
+static UA_StatusCode
+checkByteArrays(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                const UA_NodeId *methodId, void *methodContext,
+                const UA_NodeId *objectId, void *objectContext,
+                size_t inputSize, const UA_Variant *input,
+                size_t outputSize, UA_Variant *output) {
+    ck_assert_uint_eq(inputSize, 2);
+    for(size_t i = 0; i < inputSize; i++) {
+        ck_assert(UA_Variant_hasArrayType(&input[i], &UA_TYPES[UA_TYPES_BYTE]));
+        ck_assert_uint_eq(input[i].arrayLength, 3 - i);
+    }
+    lastMethodCalled++;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(Call_matchingTypesCheckRankAndDimensions) {
+    UA_Argument args[2];
+    UA_Argument_init(&args[0]);
+    args[0].name = UA_STRING("values");
+    args[0].dataType = UA_TYPES[UA_TYPES_BYTE].typeId;
+    args[0].valueRank = UA_VALUERANK_ONE_DIMENSION;
+    args[1] = args[0];
+    args[1].name = UA_STRING("limits");
+    UA_UInt32 maxLength = 2;
+    args[1].arrayDimensionsSize = 1;
+    args[1].arrayDimensions = &maxLength;
+
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = testObjectId;
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.executable = true;
+    UA_StatusCode res = UA_Server_addMethodNode(
+        server, UA_NODEID_NULL, req.objectId, UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "checkArrays"), attr, checkByteArrays,
+        2, args, 0, NULL, NULL, &req.methodId);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    /* Both types match. The first input is a scalar and the second is too long. */
+    UA_Byte data[3] = {1, 2, 3};
+    UA_Variant inputs[2];
+    UA_Variant_setScalar(&inputs[0], data, &UA_TYPES[UA_TYPES_BYTE]);
+    UA_Variant_setArray(&inputs[1], data, 3, &UA_TYPES[UA_TYPES_BYTE]);
+    req.inputArguments = inputs;
+    req.inputArgumentsSize = 2;
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(result.inputArgumentResultsSize, 2);
+    ck_assert_uint_eq(result.inputArgumentResults[0], UA_STATUSCODE_BADTYPEMISMATCH);
+    ck_assert_uint_eq(result.inputArgumentResults[1], UA_STATUSCODE_BADTYPEMISMATCH);
+    ck_assert_uint_eq(lastMethodCalled, 0);
+    UA_CallMethodResult_clear(&result);
+
+    UA_Variant_setArray(&inputs[0], data, 3, &UA_TYPES[UA_TYPES_BYTE]);
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(result.inputArgumentResultsSize, 2);
+    ck_assert_uint_eq(result.inputArgumentResults[0], UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.inputArgumentResults[1], UA_STATUSCODE_BADTYPEMISMATCH);
+    UA_CallMethodResult_clear(&result);
+
+    UA_Variant_setArray(&inputs[1], data, 2, &UA_TYPES[UA_TYPES_BYTE]);
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(result.inputArgumentResults, NULL);
+    ck_assert_uint_eq(lastMethodCalled, 1);
+    UA_CallMethodResult_clear(&result);
+
+    /* The same 1D shape can be explicit. A 2D array must not be flattened. */
+    UA_UInt32 dims[] = {2, 1};
+    inputs[1].arrayDimensions = dims;
+    inputs[1].arrayDimensionsSize = 1;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    inputs[1].arrayDimensionsSize = 2;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    UA_CallMethodResult_clear(&result);
+
+    /* Adjust a later input without modifying the request. */
+    UA_ByteString bytes = UA_BYTESTRING("ab");
+    UA_Variant_setScalar(&inputs[1], &bytes, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&inputs[1], &UA_TYPES[UA_TYPES_BYTESTRING]));
+    ck_assert_ptr_eq(inputs[1].data, &bytes);
+    UA_CallMethodResult_clear(&result);
+
+    /* Both conversions must reach the callback. Check bounds after conversion. */
+    UA_ByteString longer = UA_BYTESTRING("abc");
+    UA_Variant_setScalar(&inputs[0], &longer, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(lastMethodCalled, 4);
+    ck_assert_ptr_eq(inputs[0].data, &longer);
+    ck_assert_ptr_eq(inputs[1].data, &bytes);
+    UA_CallMethodResult_clear(&result);
+    UA_Variant_setScalar(&inputs[1], &longer, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(result.inputArgumentResultsSize, 2);
+    ck_assert_uint_eq(result.inputArgumentResults[1], UA_STATUSCODE_BADTYPEMISMATCH);
+    ck_assert_uint_eq(lastMethodCalled, 4);
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&req.methodId);
+} END_TEST
+
 START_TEST(Call_nonInternalOutputArguments_rejected) {
     UA_CallbackValueSource source = {NULL, NULL};
     UA_StatusCode res = UA_Server_setVariableNode_callbackValueSource(
@@ -366,6 +474,7 @@ testSuite(void) {
     tcase_add_test(tc, Call_method_missingArgs_rejected);
     tcase_add_test(tc, Call_method_typeMismatch_rejected);
     tcase_add_test(tc, Call_method_correctArgs_succeeds);
+    tcase_add_test(tc, Call_matchingTypesCheckRankAndDimensions);
     tcase_add_test(tc, Call_nonInternalOutputArguments_rejected);
     tcase_add_test(tc, Call_scalarOutputArgument_countsAsOne);
     tcase_add_test(tc, Check_methodOutputArgumentCount);

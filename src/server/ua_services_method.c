@@ -153,18 +153,10 @@ checkAdjustArguments(UA_Server *server, const UA_NodeHead *method,
     }
 
     /* Type-check the supplied arguments against the definition */
-    const char *reason;
     for(size_t i = 0; i < argsSize; ++i) {
-        /* Incompatible value. Try to correct the type if possible. */
-        adjustValueType(server, &args[i], &argReqs[i].dataType);
-
-        /* compatibleValue accepts empty arrays for any ValueRank. Method
-         * callbacks rely on scalar arguments pointing to a value. */
-        if(!compatibleValue(server, &argReqs[i].dataType, argReqs[i].valueRank,
-                            argReqs[i].arrayDimensionsSize, argReqs[i].arrayDimensions,
-                            &args[i], NULL, &reason) ||
-           (argReqs[i].valueRank == UA_VALUERANK_SCALAR &&
-            !UA_Variant_isEmpty(&args[i]) && !UA_Variant_isScalar(&args[i]))) {
+        const UA_Argument *req = &argReqs[i];
+        const UA_DataType *type = UA_Server_findDataType(server, &req->dataType);
+        if(!typeCheckValue(server, req, type, &args[i], &args[i], NULL)) {
             inputArgumentResults[i] = UA_STATUSCODE_BADTYPEMISMATCH;
             retval = UA_STATUSCODE_BADINVALIDARGUMENT;
         }

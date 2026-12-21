@@ -524,7 +524,7 @@ setDefaultValue(UA_Server *server, const UA_VariableNode *node) {
          * We automatically create a null array during the node creation when
          * required for the type-checking..
          *
-         * Also see the method 'compatibleValueArrayDimensions' where the
+         * Also see the function 'checkValueShape' where the
          * compatibility of the ArrayDimensions is checked. */
         UA_Variant_setArray(&val, NULL, 0, type);
     }
@@ -598,24 +598,6 @@ typeCheckVariableNode(UA_Server *server,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    /* We have a value. Write it back to perform checks and adjustments. */
-    const char *reason;
-    if(node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL && value.hasValue) {
-        if(!compatibleValue(server, &node->dataType, node->valueRank,
-                            node->arrayDimensionsSize, node->arrayDimensions,
-                            &value.value, NULL, &reason)) {
-            /* This completes the AddNodes operation after its access check.
-             * The write path first adjusts equivalent wire types such as
-             * Int32 to an enum and then performs the final type check. Do not
-             * apply the new node's own write permissions while it is still
-             * being initialized. */
-            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
-                                    &value.value, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
-        }
-        UA_DataValue_clear(&value);
-        return retval;
-    }
-
     /* Only BaseDataType (Variant) can have empty values */
     if(!value.hasValue &&
        !UA_NodeId_equal(&node->dataType, &UA_TYPES[UA_TYPES_VARIANT].typeId)) {
@@ -644,17 +626,21 @@ typeCheckVariableNode(UA_Server *server,
         return retval;
     }
 
-    /* Type-check the value */
-    UA_Boolean compatible =
-        compatibleValue(server, &node->dataType,
-            node->valueRank, node->arrayDimensionsSize,
-            node->arrayDimensions, &value.value, NULL, &reason);
-    if(!compatible) {
-        UA_LOG_INFO_SESSION(server->config.logging, session,
-                            "AddNode (%N): The VariableNode value has "
-                            "failed the type check with reason %s. ",
-                            node->head.nodeId, reason);
-        retval = UA_STATUSCODE_BADINTERNALERROR;
+    UA_Argument def = variableValueDefinition(node, &value.value);
+    const char *reason;
+    if(!typeCheckValue(server, &def, NULL, &value.value, NULL, &reason)) {
+        if(value.hasValue && node->valueSourceType == UA_VALUESOURCETYPE_INTERNAL) {
+            /* Retry via Write to adjust equivalent wire types such as Int32
+             * to an enum. AddNodes has already checked access permissions. */
+            retval = writeAttribute(server, &node->head.nodeId, UA_ATTRIBUTEID_VALUE,
+                                    &value.value, &UA_TYPES[UA_TYPES_VARIANT], UA_WRITE_ADDNODE);
+        } else {
+            UA_LOG_INFO_SESSION(server->config.logging, session,
+                                "AddNode (%N): The VariableNode value has "
+                                "failed the type check with reason %s. ",
+                                node->head.nodeId, reason);
+            retval = UA_STATUSCODE_BADINTERNALERROR;
+        }
     }
 
     UA_DataValue_clear(&value);
@@ -677,30 +663,24 @@ compatibleVariableTypeValue(UA_Server *server,
                             const UA_VariableNode *node,
                             const UA_VariableTypeNode *vt,
                             const UA_Variant *value) {
-    const UA_NodeId *dataType = &node->dataType;
-    if(UA_NodeId_isNull(dataType))
-        dataType = &vt->dataType;
-
-    size_t arrayDimensionsSize = node->arrayDimensionsSize;
-    const UA_UInt32 *arrayDimensions = node->arrayDimensions;
-    if(arrayDimensionsSize == 0 && vt->arrayDimensionsSize > 0) {
-        arrayDimensionsSize = vt->arrayDimensionsSize;
-        arrayDimensions = vt->arrayDimensions;
+    UA_Argument def = variableValueDefinition(node, value);
+    if(UA_NodeId_isNull(&def.dataType))
+        def.dataType = vt->dataType;
+    if(def.arrayDimensionsSize == 0) {
+        def.arrayDimensionsSize = vt->arrayDimensionsSize;
+        def.arrayDimensions = vt->arrayDimensions;
     }
 
-    const char *reason;
-    return compatibleValue(server, dataType, node->valueRank,
-                           arrayDimensionsSize, arrayDimensions, value,
-                           NULL, &reason);
+    return typeCheckValue(server, &def, NULL, value, NULL, NULL) != NULL;
 }
 
-/* Enums arrive as Int32 on the wire. For this input adjustValueType only
- * changes the type pointer, so it can also be used on an owned variant. */
+/* Enums arrive as Int32 on the wire. Only the type pointer changes. */
 static UA_Boolean
 adjustInitialEnumValue(UA_Server *server, UA_Variant *value, const UA_NodeId *dataType) {
-    if(value->type != &UA_TYPES[UA_TYPES_INT32])
+    if(value->type != &UA_TYPES[UA_TYPES_INT32] ||
+       UA_NodeId_equal(dataType, &value->type->typeId))
         return false;
-    adjustValueType(server, value, dataType);
+    adjustType(value, UA_Server_findDataType(server, dataType));
     return value->type != &UA_TYPES[UA_TYPES_INT32];
 }
 

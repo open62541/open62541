@@ -1244,47 +1244,54 @@ browseRecursiveRefTree(UA_Server *server, RefTree *rt,
 UA_StatusCode
 readValueAttribute(UA_Server *server, const UA_VariableNode *vn, UA_DataValue *v);
 
-/* Test whether the value matches a variable definition given by
- * - datatype
- * - valuerank
- * - array dimensions.
- * Sometimes it can be necessary to transform the content of the value, e.g.
- * byte array to bytestring or uint32 to some enum. If editableValue is non-NULL,
- * we try to create a matching variant that points to the original data.
+/* Borrow the Variable's constraints for typeCheckValue. Do not clear the
+ * returned Argument or use it after releasing the node. */
+static UA_INLINE UA_Argument
+variableValueDefinition(const UA_VariableNode *node, const UA_Variant *value) {
+    UA_Argument def = {0};
+    def.dataType = node->dataType;
+    def.valueRank = node->valueRank;
+    def.arrayDimensionsSize = node->arrayDimensionsSize;
+    def.arrayDimensions = node->arrayDimensions;
+
+    /* Variables permit a null array or an empty ExtensionObject array in
+     * place of a scalar. Keep this exception local to Variable constraints. */
+    if(def.valueRank == UA_VALUERANK_SCALAR &&
+       (!value->data || (value->type == &UA_TYPES[UA_TYPES_EXTENSIONOBJECT] &&
+                         value->data == UA_EMPTY_ARRAY_SENTINEL)))
+        def.valueRank = UA_VALUERANK_ANY;
+    return def;
+}
+
+/* A scalar definition requires a scalar after conversion. The caller supplies
+ * the resolved descriptor for definition->dataType, or NULL if unresolved.
  *
- * The reason is set whenever the return value is false */
-UA_Boolean
-compatibleValue(UA_Server *server, const UA_NodeId *targetDataTypeId,
-                UA_Int32 targetValueRank, size_t targetArrayDimensionsSize,
-                const UA_UInt32 *targetArrayDimensions, const UA_Variant *value,
-                const UA_NumericRange *range, const char **reason);
+ * The caller chooses whether and where to allow a conversion:
+ * - adjusted == NULL: validate only.
+ * - adjusted == value: adjust a writable, shallow copy of the Variant header
+ *   in place. Keep the original owning Variant for cleanup.
+ * - Otherwise, pass a spare Variant header with no owned contents. The input
+ *   stays unchanged. The spare header need not be initialized.
+ *
+ * Return value if no conversion was needed, or adjusted for a converted view.
+ * On failure return NULL and set *reason if requested. Only a successful
+ * conversion writes to adjusted. The view borrows its data and dimensions.
+ * Copy it to retain it and clear only the original owning Variant. */
+const UA_Variant *
+typeCheckValue(UA_Server *server, const UA_Argument *definition,
+               const UA_DataType *type, const UA_Variant *value,
+               UA_Variant *adjusted, const char **reason);
 
 /* Is the DataType compatible */
 UA_Boolean
 compatibleDataTypes(UA_Server *server, const UA_NodeId *dataType,
                     const UA_NodeId *constraintDataType);
 
-/* Set to the target type if compatible */
-void
-adjustValueType(UA_Server *server, UA_Variant *value,
-                const UA_NodeId *targetDataTypeId);
-
-/* Is the Value compatible with the DataType? Can perform additional checks
- * compared to compatibleDataTypes. */
-UA_Boolean
-compatibleValueDataType(UA_Server *server, const UA_DataType *dataType,
-                        const UA_NodeId *constraintDataType);
-
-
 UA_Boolean
 compatibleArrayDimensions(size_t constraintArrayDimensionsSize,
                           const UA_UInt32 *constraintArrayDimensions,
                           size_t testArrayDimensionsSize,
                           const UA_UInt32 *testArrayDimensions);
-
-UA_Boolean
-compatibleValueArrayDimensions(const UA_Variant *value, size_t targetArrayDimensionsSize,
-                               const UA_UInt32 *targetArrayDimensions);
 
 UA_Boolean
 compatibleValueRankArrayDimensions(UA_Server *server,
