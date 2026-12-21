@@ -345,16 +345,16 @@ static uint64_t
 pack754(long double f, unsigned bits, unsigned expbits) {
     unsigned significandbits = bits - expbits - 1;
     long double fnorm;
-    long long sign;
+    uint64_t sign;
     if(f < 0) { sign = 1; fnorm = -f; }
     else { sign = 0; fnorm = f; }
     int shift = 0;
     while(fnorm >= 2.0) { fnorm /= 2.0; ++shift; }
     while(fnorm < 1.0) { fnorm *= 2.0; --shift; }
     fnorm = fnorm - 1.0;
-    long long significand = (long long)(fnorm * ((float)(1LL<<significandbits) + 0.5f));
-    long long exponent = shift + ((1<<(expbits-1)) - 1);
-    return (uint64_t)((sign<<(bits-1)) | (exponent<<(bits-expbits-1)) | significand);
+    uint64_t significand = (uint64_t)(fnorm * ((float)(1ULL<<significandbits) + 0.5f));
+    uint64_t exponent = (uint64_t)(shift + ((1<<(expbits-1)) - 1));
+    return (sign<<(bits-1)) | (exponent<<(bits-expbits-1)) | significand;
 }
 
 static long double
