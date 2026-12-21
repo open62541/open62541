@@ -734,7 +734,8 @@ typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
     UA_UInt16 dataSetWriterId;
     UA_DataSetFieldContentMask dataSetFieldContentMask;
-    UA_UInt32 keyFrameCount;
+    UA_UInt32 keyFrameCount; /* Maximum publishing intervals between key
+                              * frames, including intervals without data. */
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
     UA_String dataSetName;

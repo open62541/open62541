@@ -451,6 +451,47 @@ UA_DataSetFieldConfig_clear(UA_DataSetFieldConfig *dataSetFieldConfig) {
     }
 }
 
+/* Replace the value with a zero-initialized scalar or array of the field's
+ * declared type. The caller supplies the quality for its particular use. */
+UA_StatusCode
+UA_PubSubField_defaultValue(UA_Server *server, const UA_FieldMetaData *fmd,
+                            UA_Variant *value) {
+    const UA_DataType *type =
+        UA_findDataTypeWithCustom(&fmd->dataType, server->config.customDataTypes);
+    if(!type)
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+
+    UA_Variant_clear(value);
+    if(fmd->valueRank == UA_VALUERANK_SCALAR) {
+        void *data = UA_new(type);
+        if(!data)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        UA_Variant_setScalar(value, data, type);
+        return UA_STATUSCODE_GOOD;
+    }
+
+    /* Preserve the declared shape, including zero-length dimensions. */
+    size_t count = fmd->arrayDimensionsSize ? 1 : 0;
+    for(size_t i = 0; i < fmd->arrayDimensionsSize; i++) {
+        UA_UInt32 dim = fmd->arrayDimensions[i];
+        if(dim && count > SIZE_MAX / dim)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        count *= dim;
+    }
+    void *data = UA_Array_new(count, type);
+    if(!data)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_Variant_setArray(value, data, count, type);
+    UA_StatusCode res = UA_Array_copy(fmd->arrayDimensions, fmd->arrayDimensionsSize,
+                                      (void**)&value->arrayDimensions, &UA_TYPES[UA_TYPES_UINT32]);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_Variant_clear(value);
+        return res;
+    }
+    value->arrayDimensionsSize = fmd->arrayDimensionsSize;
+    return UA_STATUSCODE_GOOD;
+}
+
 /* Obtain the latest value for a specific DataSetField. This method is currently
  * called inside the DataSetMessage generation process. */
 void

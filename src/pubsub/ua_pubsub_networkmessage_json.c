@@ -106,6 +106,13 @@ UA_DataSetMessage_encodeJson_internal(CtxJson *ctx,
             return rv;
     }
 
+    /* A JSON keep-alive has no Payload member (Part 14, 7.2.5.4.1). */
+    if(src->header.dataSetMessageType == UA_DATASETMESSAGE_KEEPALIVE) {
+        UA_String s = UA_STRING("ua-keepalive");
+        rv |= writeJsonObjElm(ctx, UA_DECODEKEY_MESSAGETYPE, &s, &UA_TYPES[UA_TYPES_STRING]);
+        return rv | writeJsonObjEnd(ctx);
+    }
+
     /* MessageType */
     if(src->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME) {
         UA_String s = UA_STRING("ua-keyframe");
@@ -615,8 +622,11 @@ DatasetMessage_Payload_decodeJsonInternal(PubSubDecodeJsonCtx *ctx, UA_NetworkMe
         ctx->ctx.index = objectIndex;
         UA_String keyFrame = UA_STRING("ua-keyframe");
         UA_String deltaFrame = UA_STRING("ua-deltaframe");
+        UA_String keepAlive = UA_STRING("ua-keepalive");
         if(ret == UA_STATUSCODE_GOOD && UA_String_equal(&messageType, &deltaFrame))
             dsm->header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+        else if(ret == UA_STATUSCODE_GOOD && UA_String_equal(&messageType, &keepAlive))
+            dsm->header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
         else if(ret == UA_STATUSCODE_GOOD && !UA_String_equal(&messageType, &keyFrame))
             ret = UA_STATUSCODE_BADNOTSUPPORTED;
         UA_String_clear(&messageType);
@@ -626,6 +636,7 @@ DatasetMessage_Payload_decodeJsonInternal(PubSubDecodeJsonCtx *ctx, UA_NetworkMe
     /* JSON uses UInt32 SequenceNumber and StatusCode. */
     UA_UInt32 sequenceNumber = 0;
     UA_StatusCode statusCode = UA_STATUSCODE_GOOD;
+    UA_Boolean keepAlive = dsm->header.dataSetMessageType == UA_DATASETMESSAGE_KEEPALIVE;
     DecodeEntry entries[7] = {
         {UA_DECODEKEY_DATASETWRITERID, &nm->dataSetWriterIds[dsmIndex], NULL, false, &UA_TYPES[UA_TYPES_UINT16]},
         {UA_DECODEKEY_SEQUENCENUMBER, &sequenceNumber, NULL, false, &UA_TYPES[UA_TYPES_UINT32]},
@@ -635,12 +646,12 @@ DatasetMessage_Payload_decodeJsonInternal(PubSubDecodeJsonCtx *ctx, UA_NetworkMe
          &StatusCode_decodeJsonInternal, false, NULL},
         /* MessageType was validated before Payload, which can precede it. */
         {UA_DECODEKEY_MESSAGETYPE, NULL, NULL, false, NULL},
-        {UA_DECODEKEY_PAYLOAD, &pd, DataSetPayload_decodeJsonInternal, false, NULL}
+        {UA_DECODEKEY_PAYLOAD, &pd, keepAlive ? NULL : DataSetPayload_decodeJsonInternal, false, NULL}
     };
     ret = decodeFieldsAllowUnknown(&ctx->ctx, entries, 7);
 
-    /* Error or no payload found */
-    if(ret != UA_STATUSCODE_GOOD || !entries[6].found)
+    /* Keep-alives omit Payload. All other supported types require it. */
+    if(ret != UA_STATUSCODE_GOOD || entries[6].found == keepAlive)
         return UA_STATUSCODE_BADDECODINGERROR;
 
     dsm->header.dataSetMessageSequenceNr = sequenceNumber;

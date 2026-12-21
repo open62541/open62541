@@ -23,10 +23,20 @@ after loading a serialized configuration.
 `UA_Server_enableDataSetReader` and `UA_Server_disableDataSetReader` return
 the transition result, including errors from callbacks and target writes.
 
+### PubSub publication
+
+Quiet intervals count toward the next key frame. Previously a DataSetWriter with
+delta frames sent no further key frame while its values did not change.
+Keep-alives announce the next data sequence number without consuming it.
+
 ### PubSub receive behavior
 
 Each DataSetReader becomes Operational with its own first compatible key
 frame. Other messages no longer start a waiting reader.
+The JSON codec accepts and emits keep-alives without a Payload field.
+
+The offset table of a DataSetReader follows an empty `dataSetMessageContentMask`.
+Previously the timestamp and the configuration version were assumed.
 
 Without a UADP payload header, each DataSetReader receives the message at its
 own position in the batch, in the order in which the readers were created.

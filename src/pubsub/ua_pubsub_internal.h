@@ -364,15 +364,13 @@ typedef struct UA_DataSetWriter {
     UA_ConfigurationVersionDataType connectedDataSetVersion;
 
     /* Deltaframes */
-    UA_UInt16 deltaFrameCounter; /* count of sent deltaFrames */
+    UA_UInt32 intervalsUntilKeyFrame; /* Includes quiet publishing intervals */
     size_t lastSamplesCount;
     UA_DataSetWriterSample *lastSamples;
 
-    /* JSON encodes the full UInt32. UADP uses the lower 16 bits. */
-    UA_UInt32 actualDataSetMessageSequenceCount;
+    UA_UInt32 nextSequenceNumber; /* UADP uses the low 16 bits */
     UA_DateTime lastDataSetMessageTime;
     UA_Boolean configurationFrozen;
-    UA_UInt64 pubSubStateTimerId;
 } UA_DataSetWriter;
 
 UA_StatusCode
@@ -392,9 +390,8 @@ UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
                                         UA_DataSetMessage *dsm);
 
 UA_StatusCode
-UA_PubSubDataSetWriter_generateDeltaFrameMessage(UA_PubSubManager *psm,
-                                                 UA_DataSetMessage *dsm,
-                                                 UA_DataSetWriter *dsw);
+UA_DataSetWriter_sampleKeyFrame(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+                                UA_DataSetMessage *dsm);
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 void
@@ -519,6 +516,25 @@ UA_DataSetFieldResult
 UA_DataSetField_create(UA_PubSubManager *psm, const UA_NodeId publishedDataSet,
                        const UA_DataSetFieldConfig *fieldConfig,
                        UA_NodeId *fieldIdentifier);
+
+UA_StatusCode
+UA_PubSubField_defaultValue(UA_Server *server, const UA_FieldMetaData *fmd,
+                            UA_Variant *value);
+
+/* Fill the enabled header fields after applying the encoding's content
+ * mask. Heartbeats have no DataSet and carry version zero. */
+static UA_INLINE void
+setHeaderVersionAndTime(UA_Server *server, UA_DataSetMessageHeader *header,
+                        const UA_ConfigurationVersionDataType *version) {
+    if(version && header->configVersionMajorVersionEnabled)
+        header->configVersionMajorVersion = version->majorVersion;
+    if(version && header->configVersionMinorVersionEnabled)
+        header->configVersionMinorVersion = version->minorVersion;
+    if(header->timestampEnabled) {
+        UA_EventLoop *el = server->config.eventLoop;
+        header->timestamp = el->dateTime_now(el);
+    }
+}
 
 void
 UA_PubSubDataSetField_sampleValue(UA_PubSubManager *psm,

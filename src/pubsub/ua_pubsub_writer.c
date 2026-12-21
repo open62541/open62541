@@ -82,6 +82,14 @@ UA_DataSetWriter_setConfigurationFrozen(UA_DataSetWriter *dsw, UA_Boolean frozen
         pds->configurationFreezeCounter--;
 }
 
+/* A stopped writer needs a fresh baseline, even if session entry failed.
+ * Keep the wire sequence number continuous across a restart. */
+static void
+UA_DataSetWriter_stop(UA_DataSetWriter *dsw) {
+    dsw->intervalsUntilKeyFrame = 0;
+    UA_DataSetWriter_setConfigurationFrozen(dsw, false);
+}
+
 UA_StatusCode
 UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
                                 UA_PubSubState targetState) {
@@ -97,7 +105,7 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     if(res != UA_STATUSCODE_GOOD) {
         UA_PubSubComponent_failStateChange(&dsw->head);
         if(dsw->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_DataSetWriter_setConfigurationFrozen(dsw, false);
+            UA_DataSetWriter_stop(dsw);
         return res;
     }
 
@@ -136,10 +144,12 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     }
 
  finalize_state_machine:
-    /* Both state machines keep the PublishedDataSet configuration frozen
-     * while the writer is enabled, even when paused. Other writers may
-     * still need the same DataSet after this writer releases it. */
-    UA_DataSetWriter_setConfigurationFrozen(dsw, UA_PubSubState_isEnabled(dsw->head.state));
+    /* Both state machines retain the baseline and the hold on the
+     * PublishedDataSet across a pause. Other writers have their own holds. */
+    if(UA_PubSubState_isEnabled(dsw->head.state))
+        UA_DataSetWriter_setConfigurationFrozen(dsw, true);
+    else
+        UA_DataSetWriter_stop(dsw);
 
     /* Notify the application only on a change, then restore the caller. */
     UA_PubSubComponent_endStateChange(psm, &dsw->head, oldState, res);
@@ -264,9 +274,6 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
     UA_CHECK_STATUS(res, UA_free(dsw); return res);
 
     if(pds) {
-        /* Save the current version of the connected PublishedDataSet */
-        dsw->connectedDataSetVersion = pds->dataSetMetaData.configurationVersion;
-
         /* Warn about structures containing strings with RawData encoding.
          * MaxStringLength padding is only applied for top-level
          * String/ByteString fields, not for strings nested inside
@@ -293,23 +300,6 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
             }
         }
 
-        if(psm->drv.server->config.pubSubConfig.enableDeltaFrames) {
-            /* Initialize the queue for the last values */
-            if(pds->fieldSize > 0) {
-                dsw->lastSamples = (UA_DataSetWriterSample*)
-                    UA_calloc(pds->fieldSize, sizeof(UA_DataSetWriterSample));
-                if(!dsw->lastSamples) {
-                    UA_DataSetWriterConfig_clear(&dsw->config);
-                    UA_free(dsw);
-                    return UA_STATUSCODE_BADOUTOFMEMORY;
-                }
-                dsw->lastSamplesCount = pds->fieldSize;
-                for(size_t i = 0; i < dsw->lastSamplesCount; i++) {
-                    UA_DataValue_init(&dsw->lastSamples[i].value);
-                    dsw->lastSamples[i].valueChanged = false;
-                }
-            }
-        }
         /* Connect PublishedDataSet with DataSetWriter */
         dsw->connectedDataSet = pds;
     } else {
@@ -360,6 +350,15 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
     return res;
 }
 
+static void
+clearLastSamples(UA_DataSetWriter *dsw) {
+    for(size_t i = 0; i < dsw->lastSamplesCount; i++)
+        UA_DataValue_clear(&dsw->lastSamples[i].value);
+    UA_free(dsw->lastSamples);
+    dsw->lastSamples = NULL;
+    dsw->lastSamplesCount = 0;
+}
+
 UA_StatusCode
 UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
@@ -404,16 +403,7 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
 
     UA_LOG_INFO_PUBSUB(psm->logging, dsw, "Writer deleted");
 
-    if(psm->drv.server->config.pubSubConfig.enableDeltaFrames) {
-        /* Delete lastSamples store */
-        for(size_t i = 0; i < dsw->lastSamplesCount; i++) {
-            UA_DataValue_clear(&dsw->lastSamples[i].value);
-        }
-        UA_free(dsw->lastSamples);
-        dsw->lastSamples = NULL;
-        dsw->lastSamplesCount = 0;
-    }
-
+    clearLastSamples(dsw);
     UA_DataSetWriterConfig_clear(&dsw->config);
     UA_PubSubComponentHead_clear(&dsw->head);
     UA_free(dsw);
@@ -424,49 +414,6 @@ UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
 /*********************************************************/
 /*               PublishValues handling                  */
 /*********************************************************/
-
-static UA_StatusCode
-syncLastSamples(UA_DataSetWriter *dsw, size_t fieldCount) {
-    if(dsw->lastSamplesCount == fieldCount)
-        return UA_STATUSCODE_GOOD;
-
-    UA_DataSetWriterSample *newSamples = NULL;
-    if(fieldCount > 0) {
-        newSamples = (UA_DataSetWriterSample *)
-            UA_calloc(fieldCount, sizeof(UA_DataSetWriterSample));
-        if(!newSamples)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
-    for(size_t i = 0; i < dsw->lastSamplesCount; i++)
-        UA_DataValue_clear(&dsw->lastSamples[i].value);
-    UA_free(dsw->lastSamples);
-    dsw->lastSamples = newSamples;
-    dsw->lastSamplesCount = fieldCount;
-    return UA_STATUSCODE_GOOD;
-}
-
-static void
-applyFieldContentMask(const UA_DataSetWriter *dsw, UA_DataValue *value) {
-    /* Deactivate statuscode? */
-    if(((u64)dsw->config.dataSetFieldContentMask &
-        (u64)UA_DATASETFIELDCONTENTMASK_STATUSCODE) == 0)
-        value->hasStatus = false;
-
-    /* Deactivate timestamps */
-    if(((u64)dsw->config.dataSetFieldContentMask &
-        (u64)UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP) == 0)
-        value->hasSourceTimestamp = false;
-    if(((u64)dsw->config.dataSetFieldContentMask &
-        (u64)UA_DATASETFIELDCONTENTMASK_SOURCEPICOSECONDS) == 0)
-        value->hasSourcePicoseconds = false;
-    if(((u64)dsw->config.dataSetFieldContentMask &
-        (u64)UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP) == 0)
-        value->hasServerTimestamp = false;
-    if(((u64)dsw->config.dataSetFieldContentMask &
-        (u64)UA_DATASETFIELDCONTENTMASK_SERVERPICOSECONDS) == 0)
-        value->hasServerPicoseconds = false;
-}
 
 /* RawData does not transmit the type. The receiver relies on the metadata. The
  * BuiltInType settles all but structures, which compare the DataType. Abstract
@@ -484,69 +431,15 @@ matchesRawType(const UA_FieldMetaData *fmd, const UA_DataType *type) {
     return UA_NodeId_equal(&type->typeId, &fmd->dataType);
 }
 
-/* RawData has no per-field status. Bad fields must still carry a value with
- * the shape and type described by the metadata (Part 14, Table 34). */
 static UA_StatusCode
-setRawDefaultValue(UA_PubSubManager *psm, const UA_DataSetField *field,
-                   UA_DataValue *value) {
-    /* Resolve the field type, including application-defined types, before
-     * replacing the unusable value. */
-    const UA_FieldMetaData *fmd = &field->fieldMetaData;
-    const UA_DataType *type = UA_findDataTypeWithCustom(
-        &fmd->dataType, psm->drv.server->config.customDataTypes);
-    if(!type)
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    /* Create a zero-initialized scalar or array with the metadata's shape. */
-    UA_Variant_clear(&value->value);
-    value->hasValue = false;
-    if(fmd->valueRank == UA_VALUERANK_SCALAR) {
-        void *data = UA_new(type);
-        if(!data)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-        UA_Variant_setScalar(&value->value, data, type);
-    } else {
-        size_t length = (fmd->arrayDimensionsSize > 0) ? 1 : 0;
-        for(size_t i = 0; i < fmd->arrayDimensionsSize; i++) {
-            UA_UInt32 dim = fmd->arrayDimensions[i];
-            if(dim > 0 && length > SIZE_MAX / dim)
-                return UA_STATUSCODE_BADOUTOFMEMORY;
-            length *= dim;
-        }
-
-        /* Attach owned element storage and a copy of the array dimensions. */
-        void *data = UA_Array_new(length, type);
-        if(!data)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-        UA_Variant_setArray(&value->value, data, length, type);
-        UA_StatusCode res = UA_Array_copy(
-            fmd->arrayDimensions, fmd->arrayDimensionsSize,
-            (void**)&value->value.arrayDimensions, &UA_TYPES[UA_TYPES_UINT32]);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-        value->value.arrayDimensionsSize = fmd->arrayDimensionsSize;
-    }
-    value->hasValue = true;
-    return UA_STATUSCODE_GOOD;
-}
-
-static UA_StatusCode
-UA_PubSubDataSetWriter_generateKeyFrameMessage(UA_PubSubManager *psm,
-                                               UA_DataSetMessage *dataSetMessage,
-                                               UA_DataSetWriter *dsw) {
-    UA_PublishedDataSet *pds = dsw->connectedDataSet;
-    if(!pds)
-        return UA_STATUSCODE_BADNOTFOUND;
-
-    if(psm->drv.server->config.pubSubConfig.enableDeltaFrames) {
-        UA_StatusCode res = syncLastSamples(dsw, pds->fieldSize);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
-    /* Prepare DataSetMessageContent */
+sampleKeyFrame(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+               UA_DataSetMessage *dataSetMessage) {
     dataSetMessage->header.dataSetMessageValid = true;
     dataSetMessage->header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    UA_PublishedDataSet *pds = dsw->connectedDataSet;
+    if(!pds)
+        return UA_STATUSCODE_GOOD; /* Heartbeat */
+
     dataSetMessage->fieldCount = pds->fieldSize;
     dataSetMessage->data.keyFrameFields = (UA_DataValue *)
             UA_Array_new(pds->fieldSize, &UA_TYPES[UA_TYPES_DATAVALUE]);
@@ -573,22 +466,18 @@ UA_PubSubDataSetWriter_generateKeyFrameMessage(UA_PubSubManager *psm,
         if(raw && (UA_StatusCode_isBad(fieldStatus) ||
                    !matchesRawType(&dsf->fieldMetaData, dfv->value.type))) {
             badFields++;
-            UA_StatusCode res = setRawDefaultValue(psm, dsf, dfv);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_DataSetMessage_clear(dataSetMessage);
+            /* RawData has no per-field status. Keep the declared type and
+             * shape for an unusable sample (Part 14, Table 34). */
+            UA_StatusCode res = UA_PubSubField_defaultValue(
+                psm->drv.server, &dsf->fieldMetaData, &dfv->value);
+            if(res != UA_STATUSCODE_GOOD)
                 return res;
-            }
+            dfv->hasValue = true;
         } else if((raw || jsonVariant) && UA_StatusCode_isUncertain(fieldStatus)) {
             dataSetMessage->header.status = UA_STATUSCODE_UNCERTAIN;
         }
 
-        applyFieldContentMask(dsw, dfv);
-
-        if(psm->drv.server->config.pubSubConfig.enableDeltaFrames) {
-            /* Update lastValue store */
-            UA_DataValue_clear(&dsw->lastSamples[counter].value);
-            UA_DataValue_copy(dfv, &dsw->lastSamples[counter].value);
-        }
+        applyFieldContentMask(dsw->config.dataSetFieldContentMask, dfv);
         counter++;
     }
 
@@ -600,414 +489,261 @@ UA_PubSubDataSetWriter_generateKeyFrameMessage(UA_PubSubManager *psm,
     return UA_STATUSCODE_GOOD;
 }
 
-/* the input message is already initialized and that the method 
- * must not be called twice for the same message */
-UA_StatusCode
-UA_PubSubDataSetWriter_generateDeltaFrameMessage(UA_PubSubManager *psm,
-                                                 UA_DataSetMessage *dsm,
-                                                 UA_DataSetWriter *dsw) {
-    UA_PublishedDataSet *pds = dsw->connectedDataSet;
-    if(!pds)
-        return UA_STATUSCODE_BADNOTFOUND;
+/* Compare only fields selected for transmission. Timestamps accompany a
+ * change but do not trigger one. A numeric deadband never hides a change
+ * in quality or the appearance or disappearance of a value. */
+static UA_Boolean
+fieldChanged(const UA_PublishedVariableDataType *params,
+             const UA_DataValue *previous, const UA_DataValue *sample) {
+    UA_StatusCode oldStatus = previous->hasStatus ? previous->status : UA_STATUSCODE_GOOD;
+    UA_StatusCode newStatus = sample->hasStatus ? sample->status : UA_STATUSCODE_GOOD;
+    if(oldStatus != newStatus || previous->hasValue != sample->hasValue)
+        return true;
+    if(UA_Variant_equal(&previous->value, &sample->value))
+        return false;
+    if(params->deadbandType != UA_DEADBANDTYPE_ABSOLUTE ||
+       !(params->deadbandValue >= 0.0) || !sample->value.type ||
+       sample->value.type != previous->value.type ||
+       !UA_Variant_isScalar(&sample->value) || !UA_Variant_isScalar(&previous->value))
+        return true;
 
-    UA_StatusCode res = syncLastSamples(dsw, pds->fieldSize);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
+    UA_Double difference;
+    if(!UA_numericDifference(previous->value.data, sample->value.data,
+                             sample->value.type, &difference))
+        return true;
+    /* NaN transitions remain observable. */
+    return !(difference <= params->deadbandValue);
+}
 
-    /* Prepare DataSetMessageContent */
-    dsm->header.dataSetMessageValid = true;
-    dsm->header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
-    /* Spec 7.2.4.5.11: "RawField encoding shall only be applied to Data Key
-     * Frame DataSetMessages." Force non-RawData encoding for delta frames
-     * even if the RawData content mask is set. */
-    if(dsw->config.dataSetFieldContentMask & (u64)UA_DATASETFIELDCONTENTMASK_RAWDATA) {
-        if(dsw->config.dataSetFieldContentMask &
-           ((u64)UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP |
-            (u64)UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP |
-            (u64)UA_DATASETFIELDCONTENTMASK_SERVERPICOSECONDS |
-            (u64)UA_DATASETFIELDCONTENTMASK_SOURCEPICOSECONDS |
-            (u64)UA_DATASETFIELDCONTENTMASK_STATUSCODE))
-            dsm->header.fieldEncoding = UA_FIELDENCODING_DATAVALUE;
-        else
-            dsm->header.fieldEncoding = UA_FIELDENCODING_VARIANT;
+/* Both frames have a field count and encode changed values identically.
+ * Compare just the delta indexes and extra flags byte against the fields
+ * omitted from the delta. Stop as soon as the delta wins (including ties).
+ * The header still describes a key frame here. */
+static UA_Boolean
+preferKeyFrame(const UA_DataSetWriter *dsw, const UA_DataSetMessageHeader *header,
+               UA_UInt16 changes) {
+    size_t overhead = sizeof(UA_UInt16) * (size_t)changes;
+    if(!UA_DataSetMessageHeader_DataSetFlags2Enabled(header))
+        overhead++;
+    for(size_t i = 0; i < dsw->lastSamplesCount; i++) {
+        const UA_DataSetWriterSample *sample = &dsw->lastSamples[i];
+        if(sample->valueChanged)
+            continue;
+        size_t size = header->fieldEncoding == UA_FIELDENCODING_VARIANT ?
+            UA_calcSizeBinary(&sample->value.value, &UA_TYPES[UA_TYPES_VARIANT], NULL) :
+            UA_calcSizeBinary(&sample->value, &UA_TYPES[UA_TYPES_DATAVALUE], NULL);
+        if(size >= overhead)
+            return false;
+        overhead -= size;
     }
-    if(pds->fieldSize == 0)
-        return UA_STATUSCODE_GOOD;
+    return true;
+}
 
-    UA_DataSetField *dsf;
-    UA_UInt16 counter = 0;
-    TAILQ_FOREACH(dsf, &pds->fields, listEntry) {
-        /* Sample the value */
+/* The cache owns the last published value of each field. Sample once,
+ * retain the old value within the deadband and copy only the chosen frame
+ * into the outgoing message. RawData never enters this path. */
+static UA_StatusCode
+sampleChanges(UA_PubSubManager *psm, UA_DataSetWriter *dsw, UA_DataSetMessage *dsm) {
+    UA_UInt16 changes = 0;
+    size_t index = 0;
+    UA_DataSetField *field;
+    TAILQ_FOREACH(field, &dsw->connectedDataSet->fields, listEntry) {
         UA_DataValue value;
         UA_DataValue_init(&value);
-        UA_PubSubDataSetField_sampleValue(psm, dsf, &value);
-
-        /* Check if the value has changed */
-        UA_DataSetWriterSample *ls = &dsw->lastSamples[counter];
-        UA_Boolean changed = !UA_Variant_equal(&ls->value.value, &value.value);
-        const UA_PublishedVariableDataType *params =
-            &dsf->config.field.variable.publishParameters;
-        if(changed && params->deadbandType == UA_DEADBANDTYPE_ABSOLUTE &&
-           params->deadbandValue >= 0.0 && value.value.type &&
-           value.value.type == ls->value.value.type &&
-           UA_Variant_isScalar(&value.value) &&
-           UA_Variant_isScalar(&ls->value.value)) {
-            UA_Double difference = 0.0;
-            UA_Boolean numeric = true;
-#define UA_PUBSUB_ABS_DIFF_INT(TYPE) do {                                  \
-    TYPE a = *(TYPE*)value.value.data;                                     \
-    TYPE b = *(TYPE*)ls->value.value.data;                                 \
-    UA_UInt64 magnitude = (a > b) ? (UA_UInt64)a - (UA_UInt64)b            \
-                                  : (UA_UInt64)b - (UA_UInt64)a;            \
-    difference = (UA_Double)magnitude;                                     \
-} while(false)
-#define UA_PUBSUB_ABS_DIFF_FLOAT(TYPE) do {                                \
-    TYPE a = *(TYPE*)value.value.data;                                     \
-    TYPE b = *(TYPE*)ls->value.value.data;                                 \
-    difference = (a > b) ? (UA_Double)a - (UA_Double)b                    \
-                         : (UA_Double)b - (UA_Double)a;                    \
-} while(false)
-            switch(value.value.type->typeKind) {
-            case UA_DATATYPEKIND_SBYTE:  UA_PUBSUB_ABS_DIFF_INT(UA_SByte); break;
-            case UA_DATATYPEKIND_BYTE:   UA_PUBSUB_ABS_DIFF_INT(UA_Byte); break;
-            case UA_DATATYPEKIND_INT16:  UA_PUBSUB_ABS_DIFF_INT(UA_Int16); break;
-            case UA_DATATYPEKIND_UINT16: UA_PUBSUB_ABS_DIFF_INT(UA_UInt16); break;
-            case UA_DATATYPEKIND_INT32:  UA_PUBSUB_ABS_DIFF_INT(UA_Int32); break;
-            case UA_DATATYPEKIND_UINT32: UA_PUBSUB_ABS_DIFF_INT(UA_UInt32); break;
-            case UA_DATATYPEKIND_INT64:  UA_PUBSUB_ABS_DIFF_INT(UA_Int64); break;
-            case UA_DATATYPEKIND_UINT64: UA_PUBSUB_ABS_DIFF_INT(UA_UInt64); break;
-            case UA_DATATYPEKIND_FLOAT:  UA_PUBSUB_ABS_DIFF_FLOAT(UA_Float); break;
-            case UA_DATATYPEKIND_DOUBLE: UA_PUBSUB_ABS_DIFF_FLOAT(UA_Double); break;
-            default: numeric = false; break;
-            }
-#undef UA_PUBSUB_ABS_DIFF_INT
-#undef UA_PUBSUB_ABS_DIFF_FLOAT
-            /* NaN transitions remain observable; a deadband only filters
-             * ordered numeric differences. */
-            changed = !numeric || !(difference <= params->deadbandValue);
-        }
-        if(changed) {
-            /* increase fieldCount for current delta message */
-            dsm->fieldCount++;
-            ls->valueChanged = true;
-
-            /* Update last stored sample */
-            UA_DataValue_clear(&ls->value);
-            ls->value = value;
-        } else {
+        UA_PubSubDataSetField_sampleValue(psm, field, &value);
+        applyFieldContentMask(dsw->config.dataSetFieldContentMask, &value);
+        UA_DataSetWriterSample *sample = &dsw->lastSamples[index++];
+        sample->valueChanged = fieldChanged(&field->config.field.variable.publishParameters,
+                                             &sample->value, &value);
+        if(!sample->valueChanged) {
             UA_DataValue_clear(&value);
-            ls->valueChanged = false;
+            continue;
         }
-
-        counter++;
+        UA_DataValue_clear(&sample->value);
+        sample->value = value;
+        changes++;
     }
 
-    /* Spec 6.2.4.3: "If no changes exist, the delta frame DataSetMessage shall
-     * not be sent." Skip the delta frame entirely if no values changed. */
-    if(dsm->fieldCount == 0)
+    /* Part 14, 6.2.4.3: suppress empty delta frames. */
+    if(changes == 0)
         return UA_STATUSCODE_GOODNODATA;
 
-    /* Allocate one entry per changed field. */
-    UA_DataSetMessage_DeltaFrameField *deltaFields = (UA_DataSetMessage_DeltaFrameField *)
-        UA_calloc(dsm->fieldCount, sizeof(UA_DataSetMessage_DeltaFrameField));
-    if(!deltaFields)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+    dsm->header.dataSetMessageValid = true;
+    UA_Boolean key = preferKeyFrame(dsw, &dsm->header, changes);
+    if(key) {
+        dsm->header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+        dsm->fieldCount = (UA_UInt16)dsw->lastSamplesCount;
+        dsm->data.keyFrameFields = (UA_DataValue*)
+            UA_Array_new(dsm->fieldCount, &UA_TYPES[UA_TYPES_DATAVALUE]);
+        if(!dsm->data.keyFrameFields)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+    } else {
+        dsm->header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+        dsm->fieldCount = changes;
+        dsm->data.deltaFrameFields = (UA_DataSetMessage_DeltaFrameField*)
+            UA_calloc(changes, sizeof(UA_DataSetMessage_DeltaFrameField));
+        if(!dsm->data.deltaFrameFields)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
 
-    dsm->data.deltaFrameFields = deltaFields;
-
-    size_t currentDeltaField = 0;
-    for(size_t i = 0; i < pds->fieldSize; i++) {
-        if(!dsw->lastSamples[i].valueChanged)
-            continue;
-
-        UA_DataSetMessage_DeltaFrameField *dff = &deltaFields[currentDeltaField];
-
-        dff->index = (UA_UInt16)i;
-        UA_DataValue_copy(&dsw->lastSamples[i].value, &dff->value);
-
-        /* Reset the changed flag */
-        dsw->lastSamples[i].valueChanged = false;
-
-        applyFieldContentMask(dsw, &dff->value);
-
-        currentDeltaField++;
+    size_t deltaIndex = 0;
+    for(size_t i = 0; i < dsw->lastSamplesCount; i++) {
+        const UA_DataSetWriterSample *sample = &dsw->lastSamples[i];
+        UA_DataValue *dst;
+        if(key) {
+            dst = &dsm->data.keyFrameFields[i];
+        } else {
+            if(!sample->valueChanged)
+                continue;
+            UA_DataSetMessage_DeltaFrameField *delta = &dsm->data.deltaFrameFields[deltaIndex++];
+            delta->index = (UA_UInt16)i;
+            dst = &delta->value;
+        }
+        UA_StatusCode res = UA_DataValue_copy(&sample->value, dst);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
     return UA_STATUSCODE_GOOD;
 }
 
 static void
-prepareKeepAliveMessage(UA_DataSetMessage *dsm) {
-    UA_DataSetMessageHeader header = dsm->header;
-    UA_DataSetMessage_clear(dsm);
-    dsm->header = header;
-    dsm->header.dataSetMessageValid = true;
-    dsm->header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+prepareHeader(UA_PubSubManager *psm, const UA_DataSetWriter *dsw,
+              UA_DataSetMessageHeader *header) {
+    header->fieldEncoding = fieldEncoding(dsw->config.dataSetFieldContentMask);
+    const UA_ExtensionObject *ms = &dsw->config.messageSettings;
+    if(UA_ExtensionObject_hasDecodedType(ms,
+           &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE])) {
+        const UA_JsonDataSetWriterMessageDataType *settings =
+            (const UA_JsonDataSetWriterMessageDataType*)ms->content.decoded.data;
+        UA_UInt32 mask = settings->dataSetMessageContentMask;
+        header->configVersionMajorVersionEnabled =
+            (mask & UA_JSONDATASETMESSAGECONTENTMASK_METADATAVERSION) != 0;
+        header->configVersionMinorVersionEnabled = header->configVersionMajorVersionEnabled;
+        header->dataSetMessageSequenceNrEnabled =
+            (mask & UA_JSONDATASETMESSAGECONTENTMASK_SEQUENCENUMBER) != 0;
+        header->timestampEnabled = (mask & UA_JSONDATASETMESSAGECONTENTMASK_TIMESTAMP) != 0;
+        header->statusEnabled = (mask & UA_JSONDATASETMESSAGECONTENTMASK_STATUS) != 0;
+    } else {
+        UA_UInt32 mask = UA_UADPDATASETMESSAGECONTENTMASK_TIMESTAMP |
+            UA_UADPDATASETMESSAGECONTENTMASK_MAJORVERSION |
+            UA_UADPDATASETMESSAGECONTENTMASK_MINORVERSION;
+        if(UA_ExtensionObject_hasDecodedType(ms,
+               &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE])) {
+            const UA_UadpDataSetWriterMessageDataType *settings =
+                (const UA_UadpDataSetWriterMessageDataType*)ms->content.decoded.data;
+            mask = settings->dataSetMessageContentMask;
+        }
+        prepareUadpHeader(header, mask);
+    }
+
+    const UA_ConfigurationVersionDataType *version = dsw->connectedDataSet ?
+        &dsw->connectedDataSet->dataSetMetaData.configurationVersion : NULL;
+    setHeaderVersionAndTime(psm->drv.server, header, version);
+    if(header->dataSetMessageSequenceNrEnabled)
+        header->dataSetMessageSequenceNr =
+            dsw->linkedWriterGroup->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON ?
+            dsw->nextSequenceNumber : (UA_UInt16)dsw->nextSequenceNumber;
 }
 
-static size_t
-dataSetMessageBinarySize(UA_DataSetWriter *dsw, UA_DataSetMessage *dsm) {
-    PubSubEncodeCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    UA_DataSetMessage_EncodingMetaData emd;
-    memset(&emd, 0, sizeof(emd));
-    if(dsw->connectedDataSet) {
-        emd.fields = dsw->connectedDataSet->dataSetMetaData.fields;
-        emd.fieldsSize = dsw->connectedDataSet->dataSetMetaData.fieldsSize;
-    }
-    emd.dataSetWriterId = dsw->config.dataSetWriterId;
-    return UA_DataSetMessage_calcSizeBinary(&ctx, &emd, dsm);
+/* Only multi-field UADP writers with a delta period need a baseline.
+ * Promoted fields on key frames come directly from the outgoing message. */
+static UA_Boolean
+usesDeltaFrames(const UA_PubSubManager *psm, const UA_DataSetWriter *dsw,
+                const UA_DataSetMessageHeader *header) {
+    return psm->drv.server->config.pubSubConfig.enableDeltaFrames &&
+        dsw->connectedDataSet && dsw->connectedDataSet->fieldSize > 1 &&
+        dsw->config.keyFrameCount > 1 &&
+        dsw->linkedWriterGroup->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP &&
+        header->fieldEncoding != UA_FIELDENCODING_RAWDATA;
 }
 
 static UA_StatusCode
-generateWriterMessage(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
-                      UA_DataSetMessage *dataSetMessage) {
-    UA_EventLoop *el = psm->drv.server->config.eventLoop;
-
-    /* Heartbeat message if no pds is connected */
-    UA_PublishedDataSet *pds = dsw->connectedDataSet;
-
-    /* The configuration Flags are included
-     * inside the std. defined UA_UadpDataSetWriterMessageDataType */
-    UA_UadpDataSetWriterMessageDataType defaultUadpConfiguration;
-    UA_UadpDataSetWriterMessageDataType *dsm = NULL;
-    UA_JsonDataSetWriterMessageDataType *jsonDsm = NULL;
-    const UA_ExtensionObject *ms = &dsw->config.messageSettings;
-    if(ms->content.decoded.type == &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]) {
-        dsm = (UA_UadpDataSetWriterMessageDataType*)ms->content.decoded.data; /* type is UADP */
-    } else if(ms->content.decoded.type == &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]) {
-        jsonDsm = (UA_JsonDataSetWriterMessageDataType*)ms->content.decoded.data; /* type is JSON */
-    } else {
-        /* Create default flag configuration if no
-         * UadpDataSetWriterMessageDataType was passed in */
-        memset(&defaultUadpConfiguration, 0, sizeof(UA_UadpDataSetWriterMessageDataType));
-        defaultUadpConfiguration.dataSetMessageContentMask = (UA_UadpDataSetMessageContentMask)
-            ((u64)UA_UADPDATASETMESSAGECONTENTMASK_TIMESTAMP |
-             (u64)UA_UADPDATASETMESSAGECONTENTMASK_MAJORVERSION |
-             (u64)UA_UADPDATASETMESSAGECONTENTMASK_MINORVERSION);
-        dsm = &defaultUadpConfiguration; /* type is UADP */
+storeKeyFrameBaseline(UA_DataSetWriter *dsw, const UA_DataSetMessage *dsm) {
+    if(dsw->lastSamplesCount != dsm->fieldCount) {
+        clearLastSamples(dsw);
+        dsw->lastSamples = (UA_DataSetWriterSample*)
+            UA_calloc(dsm->fieldCount, sizeof(UA_DataSetWriterSample));
+        if(!dsw->lastSamples)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        dsw->lastSamplesCount = dsm->fieldCount;
     }
-
-    /* Use RawData when requested. Otherwise select DataValue for status or
-     * timestamps, and Variant for values without these extra fields. */
-    if(dsw->config.dataSetFieldContentMask &
-       (u64)UA_DATASETFIELDCONTENTMASK_RAWDATA) {
-        dataSetMessage->header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
-    } else if((u64)dsw->config.dataSetFieldContentMask &
-              ((u64)UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP |
-               (u64)UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP |
-               (u64)UA_DATASETFIELDCONTENTMASK_SERVERPICOSECONDS |
-               (u64)UA_DATASETFIELDCONTENTMASK_SOURCEPICOSECONDS |
-               (u64)UA_DATASETFIELDCONTENTMASK_STATUSCODE)) {
-        dataSetMessage->header.fieldEncoding = UA_FIELDENCODING_DATAVALUE;
-    } else {
-        dataSetMessage->header.fieldEncoding = UA_FIELDENCODING_VARIANT;
-    }
-
-    if(dsm) {
-        /* Std: 'The DataSetMessageContentMask defines the flags for the content
-         * of the DataSetMessage header.' */
-        if((u64)dsm->dataSetMessageContentMask &
-           (u64)UA_UADPDATASETMESSAGECONTENTMASK_MAJORVERSION) {
-            dataSetMessage->header.configVersionMajorVersionEnabled = true;
-            if(!pds) {
-                /* Heartbeat */
-                dataSetMessage->header.configVersionMajorVersion = 0;
-            } else {
-                dataSetMessage->header.configVersionMajorVersion =
-                    pds->dataSetMetaData.configurationVersion.majorVersion;
-            }
-        }
-        if((u64)dsm->dataSetMessageContentMask &
-           (u64)UA_UADPDATASETMESSAGECONTENTMASK_MINORVERSION) {
-            dataSetMessage->header.configVersionMinorVersionEnabled = true;
-            if(!pds) {
-                /* Heartbeat */
-                dataSetMessage->header.configVersionMinorVersion = 0;
-            } else {
-                dataSetMessage->header.configVersionMinorVersion =
-                    pds->dataSetMetaData.configurationVersion.minorVersion;
-            }
-        }
-
-        if((u64)dsm->dataSetMessageContentMask &
-           (u64)UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER) {
-            dataSetMessage->header.dataSetMessageSequenceNrEnabled = true;
-            dataSetMessage->header.dataSetMessageSequenceNr =
-                (UA_UInt16)dsw->actualDataSetMessageSequenceCount;
-        }
-
-        if((u64)dsm->dataSetMessageContentMask &
-           (u64)UA_UADPDATASETMESSAGECONTENTMASK_TIMESTAMP) {
-            dataSetMessage->header.timestampEnabled = true;
-            dataSetMessage->header.timestamp = el->dateTime_now(el);
-        }
-
-        /* The EventLoop clock has 100 ns resolution, so the remainder is zero.
-         * PicoSeconds can only be included together with a Timestamp. */
-        dataSetMessage->header.picoSeconds = 0;
-        dataSetMessage->header.picoSecondsIncluded =
-            dataSetMessage->header.timestampEnabled &&
-            ((u64)dsm->dataSetMessageContentMask &
-             (u64)UA_UADPDATASETMESSAGECONTENTMASK_PICOSECONDS) != 0;
-
-        /* Include the overall status computed while sampling the fields. */
-        if((u64)dsm->dataSetMessageContentMask &
-           (u64)UA_UADPDATASETMESSAGECONTENTMASK_STATUS) {
-            dataSetMessage->header.statusEnabled = true;
-        }
-    } else if(jsonDsm) {
-        if((u64)jsonDsm->dataSetMessageContentMask &
-           (u64)UA_JSONDATASETMESSAGECONTENTMASK_METADATAVERSION) {
-            dataSetMessage->header.configVersionMajorVersionEnabled = true;
-            dataSetMessage->header.configVersionMinorVersionEnabled = true;
-            if(!pds) {
-                /* Heartbeat */
-                dataSetMessage->header.configVersionMajorVersion = 0;
-                dataSetMessage->header.configVersionMinorVersion = 0;
-            } else {
-                dataSetMessage->header.configVersionMajorVersion =
-                    pds->dataSetMetaData.configurationVersion.majorVersion;
-                dataSetMessage->header.configVersionMinorVersion =
-                    pds->dataSetMetaData.configurationVersion.minorVersion;
-            }
-       }
-
-        if((u64)jsonDsm->dataSetMessageContentMask &
-           (u64)UA_JSONDATASETMESSAGECONTENTMASK_SEQUENCENUMBER) {
-            dataSetMessage->header.dataSetMessageSequenceNrEnabled = true;
-            dataSetMessage->header.dataSetMessageSequenceNr =
-                dsw->actualDataSetMessageSequenceCount;
-        }
-
-        if((u64)jsonDsm->dataSetMessageContentMask &
-           (u64)UA_JSONDATASETMESSAGECONTENTMASK_TIMESTAMP) {
-            dataSetMessage->header.timestampEnabled = true;
-            dataSetMessage->header.timestamp = el->dateTime_now(el);
-        }
-
-        /* Include the overall status computed while sampling the fields. */
-        if((u64)jsonDsm->dataSetMessageContentMask &
-           (u64)UA_JSONDATASETMESSAGECONTENTMASK_STATUS) {
-            dataSetMessage->header.statusEnabled = true;
-        }
-    }
-
-    /* Set the sequence count. Automatically rolls over to zero */
-    dsw->actualDataSetMessageSequenceCount++;
-
-    if(!pds) {
-        /* Prepare DataSetMessageContent for the heartbeat message */
-        dataSetMessage->header.dataSetMessageValid = true;
-        dataSetMessage->header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
-        dataSetMessage->fieldCount = 0;
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* JSON does not differ between deltaframes and keyframes, only keyframes
-     * are currently used. */
-    if(dsm && psm->drv.server->config.pubSubConfig.enableDeltaFrames &&
-       dataSetMessage->header.fieldEncoding != UA_FIELDENCODING_RAWDATA) {
-        /* Check if the PublishedDataSet version has changed -> if yes flush the
-         * lastValue store and send a KeyFrame */
-        if(dsw->lastSamplesCount != pds->fieldSize ||
-           dsw->connectedDataSetVersion.majorVersion !=
-           pds->dataSetMetaData.configurationVersion.majorVersion ||
-           dsw->connectedDataSetVersion.minorVersion !=
-           pds->dataSetMetaData.configurationVersion.minorVersion) {
-            UA_StatusCode res = syncLastSamples(dsw, pds->fieldSize);
-            if(res != UA_STATUSCODE_GOOD)
-                return res;
-
-            dsw->connectedDataSetVersion =
-                pds->dataSetMetaData.configurationVersion;
-            res = UA_PubSubDataSetWriter_generateKeyFrameMessage(psm, dataSetMessage, dsw);
-            dsw->deltaFrameCounter = 0;
+    for(size_t i = 0; i < dsm->fieldCount; i++) {
+        UA_DataValue_clear(&dsw->lastSamples[i].value);
+        UA_StatusCode res =
+            UA_DataValue_copy(&dsm->data.keyFrameFields[i], &dsw->lastSamples[i].value);
+        if(res != UA_STATUSCODE_GOOD)
             return res;
-        }
+    }
+    dsw->connectedDataSetVersion = dsw->connectedDataSet->dataSetMetaData.configurationVersion;
+    return UA_STATUSCODE_GOOD;
+}
 
-        /* Emit deltas only between scheduled key frames and only for datasets
-         * with multiple fields. KeyFrameCount equal to one produces only key
-         * frames. */
-        if(pds->fieldSize > 1 && dsw->deltaFrameCounter > 0 &&
-           dsw->deltaFrameCounter < dsw->config.keyFrameCount) {
-            UA_StatusCode res =
-                UA_PubSubDataSetWriter_generateDeltaFrameMessage(psm,
-                                                                  dataSetMessage,
-                                                                  dsw);
-            if(res == UA_STATUSCODE_GOODNODATA) {
-                /* Keep-alives announce the next data sequence number. Neither
-                 * a keep-alive nor a suppressed delta consumes it. */
-                dsw->actualDataSetMessageSequenceCount--;
-                UA_WriterGroup *wg = dsw->linkedWriterGroup;
-                UA_DateTime now = el->dateTime_nowMonotonic(el);
-                if(wg->config.keepAliveTime <= 0.0 ||
-                   dsw->lastDataSetMessageTime == 0 ||
-                   now - dsw->lastDataSetMessageTime <
-                       (UA_DateTime)(wg->config.keepAliveTime * UA_DATETIME_MSEC))
-                    return res;
-                prepareKeepAliveMessage(dataSetMessage);
-                dsw->lastDataSetMessageTime = now;
-                return UA_STATUSCODE_GOOD;
-            }
-            if(res != UA_STATUSCODE_GOOD)
-                return res;
-
-            UA_DataSetMessage keyFrame;
-            memset(&keyFrame, 0, sizeof(keyFrame));
-            /* Compare against the same samples used by the delta. Resampling
-             * here would change the cache even if the key frame is discarded. */
-            keyFrame.header = dataSetMessage->header;
-            keyFrame.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
-            if(dsw->config.dataSetFieldContentMask &
-               (u64)UA_DATASETFIELDCONTENTMASK_RAWDATA)
-                keyFrame.header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
-            keyFrame.fieldCount = (UA_UInt16)dsw->lastSamplesCount;
-            keyFrame.data.keyFrameFields = (UA_DataValue*)
-                UA_Array_new(keyFrame.fieldCount, &UA_TYPES[UA_TYPES_DATAVALUE]);
-            if(!keyFrame.data.keyFrameFields)
-                return UA_STATUSCODE_BADOUTOFMEMORY;
-            for(size_t i = 0; i < keyFrame.fieldCount; i++) {
-                res = UA_DataValue_copy(&dsw->lastSamples[i].value,
-                                        &keyFrame.data.keyFrameFields[i]);
-                if(res != UA_STATUSCODE_GOOD) {
-                    UA_DataSetMessage_clear(&keyFrame);
-                    return res;
-                }
-                applyFieldContentMask(dsw, &keyFrame.data.keyFrameFields[i]);
-            }
-            size_t deltaSize = dataSetMessageBinarySize(dsw, dataSetMessage);
-            size_t keySize = dataSetMessageBinarySize(dsw, &keyFrame);
-            if(deltaSize == 0 || keySize == 0) {
-                UA_DataSetMessage_clear(&keyFrame);
-                return UA_STATUSCODE_BADENCODINGERROR;
-            }
-            if(deltaSize > keySize) {
-                UA_DataSetMessage_clear(dataSetMessage);
-                *dataSetMessage = keyFrame;
-                dsw->deltaFrameCounter = 1;
-            } else {
-                UA_DataSetMessage_clear(&keyFrame);
-                dsw->deltaFrameCounter++;
-            }
-            dsw->lastDataSetMessageTime = el->dateTime_nowMonotonic(el);
-            return UA_STATUSCODE_GOOD;
-        }
-
-        dsw->deltaFrameCounter = 1;
+static UA_StatusCode
+sampleFrame(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+            UA_DataSetMessage *dsm) {
+    UA_PublishedDataSet *pds = dsw->connectedDataSet;
+    if(!usesDeltaFrames(psm, dsw, &dsm->header)) {
+        if(dsw->lastSamples)
+            clearLastSamples(dsw);
+        return sampleKeyFrame(psm, dsw, dsm);
     }
 
-    UA_StatusCode res =
-        UA_PubSubDataSetWriter_generateKeyFrameMessage(psm, dataSetMessage, dsw);
-    if(res == UA_STATUSCODE_GOOD)
-        dsw->lastDataSetMessageTime = el->dateTime_nowMonotonic(el);
-    return res;
+    /* A metadata change or a new period requires a fresh baseline. */
+    if(!dsw->intervalsUntilKeyFrame ||
+       dsw->lastSamplesCount != pds->fieldSize ||
+       dsw->connectedDataSetVersion.majorVersion !=
+           pds->dataSetMetaData.configurationVersion.majorVersion ||
+       dsw->connectedDataSetVersion.minorVersion !=
+           pds->dataSetMetaData.configurationVersion.minorVersion) {
+        UA_StatusCode res = sampleKeyFrame(psm, dsw, dsm);
+        return res == UA_STATUSCODE_GOOD ? storeKeyFrameBaseline(dsw, dsm) : res;
+    }
+
+    return sampleChanges(psm, dsw, dsm);
+}
+
+static UA_Boolean
+keepAliveDue(UA_PubSubManager *psm, const UA_DataSetWriter *dsw) {
+    UA_Double interval = dsw->linkedWriterGroup->config.keepAliveTime;
+    if(!(interval > 0.0))
+        return false;
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    UA_DateTime elapsed = el->dateTime_nowMonotonic(el) - dsw->lastDataSetMessageTime;
+    return (UA_Double)elapsed / UA_DATETIME_MSEC >= interval;
+}
+
+static UA_StatusCode
+preparePublication(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+                   UA_DataSetMessage *dsm) {
+    /* KeyFrameCount counts publishing intervals, including silent ones.
+     * Only data (including a heartbeat) consumes a sequence number. */
+    UA_StatusCode res = sampleFrame(psm, dsw, dsm);
+    if(res == UA_STATUSCODE_GOODNODATA) {
+        dsw->intervalsUntilKeyFrame--;
+        if(!keepAliveDue(psm, dsw))
+            return res;
+        dsm->header.dataSetMessageValid = true;
+        dsm->header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+    } else if(res != UA_STATUSCODE_GOOD) {
+        dsw->intervalsUntilKeyFrame = 0; /* Rebuild after a sampling error */
+        return res;
+    } else if(dsm->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME) {
+        dsw->intervalsUntilKeyFrame = dsw->lastSamples ? dsw->config.keyFrameCount - 1 : 0;
+    } else {
+        dsw->intervalsUntilKeyFrame--;
+    }
+
+    if(dsm->header.dataSetMessageType != UA_DATASETMESSAGE_KEEPALIVE)
+        dsw->nextSequenceNumber++;
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    dsw->lastDataSetMessageTime = el->dateTime_nowMonotonic(el);
+    return UA_STATUSCODE_GOOD;
 }
 
 /* Publishing and offset computation sample in the writer's session. */
-UA_StatusCode
-UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
-                                        UA_DataSetWriter *dsw,
-                                        UA_DataSetMessage *dsm) {
+static UA_StatusCode
+sampleWriter(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+             UA_DataSetMessage *dsm, UA_Boolean layoutOnly) {
     memset(dsm, 0, sizeof(*dsm));
     UA_Server *server = psm->drv.server;
     UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsw->head);
@@ -1018,11 +754,28 @@ UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
     UA_PublishedDataSet *pds = dsw->connectedDataSet;
     if(pds)
         pds->configurationFreezeCounter++;
-    res = generateWriterMessage(psm, dsw, dsm);
+    prepareHeader(psm, dsw, &dsm->header);
+    res = layoutOnly ? sampleKeyFrame(psm, dsw, dsm) :
+        preparePublication(psm, dsw, dsm);
     if(pds)
         pds->configurationFreezeCounter--;
     popSession(server);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_DataSetMessage_clear(dsm);
     return res;
+}
+
+UA_StatusCode
+UA_DataSetWriter_sampleKeyFrame(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+                                UA_DataSetMessage *dsm) {
+    return sampleWriter(psm, dsw, dsm, true);
+}
+
+UA_StatusCode
+UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
+                                        UA_DataSetWriter *dsw,
+                                        UA_DataSetMessage *dsm) {
+    return sampleWriter(psm, dsw, dsm, false);
 }
 
 /**************/
@@ -1156,6 +909,8 @@ UA_Server_updateDataSetWriterConfig(UA_Server *server, const UA_NodeId dswId,
         }
         UA_DataSetWriterConfig_clear(&dsw->config);
         dsw->config = newConfig;
+        /* The new writer settings may change the period or field encoding. */
+        dsw->intervalsUntilKeyFrame = 0;
     }
 
     unlockServer(server);
