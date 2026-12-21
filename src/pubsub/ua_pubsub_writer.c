@@ -146,36 +146,18 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     return res;
 }
 
-UA_StatusCode
-UA_DataSetWriter_create(UA_PubSubManager *psm,
-                        const UA_NodeId writerGroup, const UA_NodeId dataSet,
-                        const UA_DataSetWriterConfig *dswConfig,
-                        UA_NodeId *writerIdentifier) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-    if(!dswConfig)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
-    if(!wg)
-        return UA_STATUSCODE_BADNOTFOUND;
-
-    /* A disabled group may still be waiting for its transport channel to close
-     * or for an existing writer's removal to be approved. */
-    if(wg->deleteFlag)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-
+/* Validate before changing the configuration or list. On update, ignore
+ * the writer's old position while finding its new predecessor. */
+static UA_StatusCode
+validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                     const UA_DataSetWriter *current,
+                     const UA_DataSetWriterConfig *dswConfig, UA_Boolean heartbeat,
+                     UA_DataSetWriter **prev) {
     /* Make checks for a heartbeat */
-    if(UA_NodeId_isNull(&dataSet) && dswConfig->keyFrameCount != 1) {
+    if(heartbeat && dswConfig->keyFrameCount != 1) {
         UA_LOG_WARNING_PUBSUB(psm->logging, wg,
-                              "Adding DataSetWriter failed: DataSet can be null only for "
+                              "Invalid DataSetWriter: DataSet can be null only for "
                               "a heartbeat in which case KeyFrameCount shall be 1");
-        return UA_STATUSCODE_BADCONFIGURATIONERROR;
-    }
-
-    if(UA_PubSubState_isEnabled(wg->head.state)) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
-                              "Cannot add a DataSetWriter while the "
-                              "WriterGroup is enabled");
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
     }
 
@@ -212,6 +194,62 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
             return UA_STATUSCODE_BADNOTSUPPORTED;
     }
 
+    /* Keep equal, unassigned ids in insertion order. Nonzero ids must
+     * be unique within the group. */
+    *prev = NULL;
+    UA_DataSetWriter *other;
+    LIST_FOREACH(other, &wg->writers, listEntry) {
+        if(other == current)
+            continue;
+        if(other->config.dataSetWriterId > dswConfig->dataSetWriterId)
+            break;
+        if(dswConfig->dataSetWriterId != 0 &&
+           other->config.dataSetWriterId == dswConfig->dataSetWriterId)
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        *prev = other;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+insertWriter(UA_WriterGroup *wg, UA_DataSetWriter *dsw, UA_DataSetWriter *prev) {
+    if(prev)
+        LIST_INSERT_AFTER(prev, dsw, listEntry);
+    else
+        LIST_INSERT_HEAD(&wg->writers, dsw, listEntry);
+}
+
+UA_StatusCode
+UA_DataSetWriter_create(UA_PubSubManager *psm,
+                        const UA_NodeId writerGroup, const UA_NodeId dataSet,
+                        const UA_DataSetWriterConfig *dswConfig,
+                        UA_NodeId *writerIdentifier) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+    if(!dswConfig)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
+    if(!wg)
+        return UA_STATUSCODE_BADNOTFOUND;
+
+    /* A disabled group may still be waiting for its transport channel to close
+     * or for an existing writer's removal to be approved. */
+    if(wg->deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+
+    if(UA_PubSubState_isEnabled(wg->head.state)) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
+                              "Cannot add a DataSetWriter while the "
+                              "WriterGroup is enabled");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+
+    UA_DataSetWriter *prev;
+    UA_StatusCode res = validateWriterConfig(psm, wg, NULL, dswConfig,
+                                             UA_NodeId_isNull(&dataSet), &prev);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
     UA_PublishedDataSet *pds = NULL;
 
     if(!UA_NodeId_isNull(&dataSet)) {
@@ -233,7 +271,7 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
     dsw->linkedWriterGroup = wg;
 
     /* Copy the config into the new dataSetWriter */
-    UA_StatusCode res = UA_DataSetWriterConfig_copy(dswConfig, &dsw->config);
+    res = UA_DataSetWriterConfig_copy(dswConfig, &dsw->config);
     UA_CHECK_STATUS(res, UA_free(dsw); return res);
 
     if(pds) {
@@ -292,28 +330,7 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
         dsw->connectedDataSet = NULL;
     }
 
-    /* Add the new writer to the group in order of the DataSetWriterId. */
-    UA_DataSetWriter *elm, *prev = NULL;
-    LIST_FOREACH(elm, &wg->writers, listEntry) {
-        /* Zero is retained as the API's unassigned/default identifier. Only
-         * non-zero wire identifiers participate in the uniqueness rule. */
-        if(dsw->config.dataSetWriterId != 0 &&
-           dsw->config.dataSetWriterId == elm->config.dataSetWriterId) {
-            UA_DataSetWriterConfig_clear(&dsw->config);
-            for(size_t i = 0; i < dsw->lastSamplesCount; i++)
-                UA_DataValue_clear(&dsw->lastSamples[i].value);
-            UA_free(dsw->lastSamples);
-            UA_free(dsw);
-            return UA_STATUSCODE_BADCONFIGURATIONERROR;
-        }
-        if(dsw->config.dataSetWriterId < elm->config.dataSetWriterId)
-            break;
-        prev = elm;
-    }
-    if(prev)
-        LIST_INSERT_AFTER(prev, dsw, listEntry);
-    else
-        LIST_INSERT_HEAD(&wg->writers, dsw, listEntry);
+    insertWriter(wg, dsw, prev);
     wg->writersCount++;
 
     /* Add to the information model */
@@ -1141,19 +1158,18 @@ UA_Server_updateDataSetWriterConfig(UA_Server *server, const UA_NodeId dswId,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Make checks for a heartbeat */
-    if(!dsw->connectedDataSet && config->keyFrameCount != 1) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, dsw,
-                            "Adding DataSetWriter failed: DataSet can be null only for "
-                            "a heartbeat in which case KeyFrameCount shall be 1");
-        unlockServer(server);
-        return UA_STATUSCODE_BADCONFIGURATIONERROR;
-    }
-
-    /* Copy the config into the dsw */
+    UA_WriterGroup *wg = dsw->linkedWriterGroup;
+    UA_DataSetWriter *prev;
+    UA_StatusCode res = validateWriterConfig(psm, wg, dsw, config,
+                                             !dsw->connectedDataSet, &prev);
     UA_DataSetWriterConfig newConfig;
-    UA_StatusCode res = UA_DataSetWriterConfig_copy(config, &newConfig);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_DataSetWriterConfig_copy(config, &newConfig);
     if(res == UA_STATUSCODE_GOOD) {
+        if(newConfig.dataSetWriterId != dsw->config.dataSetWriterId) {
+            LIST_REMOVE(dsw, listEntry);
+            insertWriter(wg, dsw, prev);
+        }
         UA_DataSetWriterConfig_clear(&dsw->config);
         dsw->config = newConfig;
     }

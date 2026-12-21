@@ -104,6 +104,46 @@ START_TEST(PromotedDeltaSample) {
     clearCapture(&capture);
 } END_TEST
 
+START_TEST(UpdateWriterOrder) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    UA_UadpWriterGroupMessageDataType *settings = uadpSettings(wg);
+    settings->dataSetOrdering = UA_DATASETORDERINGTYPE_ASCENDINGWRITERID;
+    wg->config.maxEncapsulatedDataSetMessageCount = 2;
+
+    UA_NodeId id = LIST_FIRST(&wg->writers)->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(server, id), UA_STATUSCODE_GOOD);
+    UA_DataSetWriterConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetWriterConfig(server, id, &config), UA_STATUSCODE_GOOD);
+    config.dataSetWriterId = _i == 0 ? 18 : 19;
+    if(_i == 1) {
+        UA_UadpDataSetWriterMessageDataType *ms =
+            (UA_UadpDataSetWriterMessageDataType*)config.messageSettings.content.decoded.data;
+        ms->dataSetOffset = 1;
+    }
+    const UA_StatusCode expected[] = {UA_STATUSCODE_BADCONFIGURATIONERROR,
+                                      UA_STATUSCODE_BADNOTSUPPORTED, UA_STATUSCODE_GOOD};
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, id, &config), expected[_i]);
+    UA_DataSetWriterConfig_clear(&config);
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, id), UA_STATUSCODE_GOOD);
+
+    /* A rejected update must leave the previous writer usable and in order. */
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 2);
+    ck_assert_uint_eq(nm.dataSetWriterIds[0], _i == 2 ? 18 : 17);
+    ck_assert_uint_eq(nm.dataSetWriterIds[1], _i == 2 ? 19 : 18);
+    UA_NetworkMessage_clear(&nm);
+    UA_PubSubOffsetTable ot;
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_ByteString_equal(&ot.networkMessage, &c.messages[0]));
+    UA_PubSubOffsetTable_clear(&ot);
+    clearCapture(&c);
+} END_TEST
+
 START_TEST(UnassignedWriterSizes) {
     UA_WriterGroup *wg = createPublisherWithIds(2, 32, 0);
     UA_DataSetWriter *second = LIST_NEXT(LIST_FIRST(&wg->writers), listEntry);
@@ -547,6 +587,7 @@ int main(void) {
     tcase_add_test(tc, SampledFieldCannotBeRemoved);
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
+    tcase_add_loop_test(tc, UpdateWriterOrder, 0, 3);
     tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);
     tcase_add_loop_test(tc, WriterSequenceRollover, 0, 4);
     tcase_add_loop_test(tc, PublishBaseTimeControlsSchedule, 0, 4);
