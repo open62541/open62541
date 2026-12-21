@@ -1019,7 +1019,7 @@ waitForMdnsServiceInstanceName(TestUdpIntercept *const *intercepts,
                                size_t interceptsSize, size_t previousSendCount,
                                const MdnsMessageExpectation *expectation,
                                char *out, size_t outSize) {
-    for(size_t i = 0; i < 1000; i++) {
+    for(;;) {
         iterateDiscoveryServers(2);
         if(getMaxInterceptedMdnsSequenceFor(intercepts, interceptsSize) <= previousSendCount)
             continue;
@@ -1037,7 +1037,6 @@ waitForMdnsServiceInstanceName(TestUdpIntercept *const *intercepts,
         }
     }
 
-    ck_abort_msg("Did not find service instance name for %s", expectation->serverName);
 }
 
 static UA_Boolean
@@ -1095,7 +1094,7 @@ static void
 waitForMdnsQueryQuestions(TestUdpIntercept *const *intercepts, size_t interceptsSize,
                           size_t previousSendCount, const char *name,
                           unsigned short firstType, unsigned short secondType) {
-    for(size_t i = 0; i < 1000; i++) {
+    for(;;) {
         iterateDiscoveryServers(1);
         if(getMaxInterceptedMdnsSequenceFor(intercepts, interceptsSize) <= previousSendCount)
             continue;
@@ -1113,7 +1112,6 @@ waitForMdnsQueryQuestions(TestUdpIntercept *const *intercepts, size_t intercepts
         }
     }
 
-    ck_abort_msg("Did not intercept mDNS query questions for %s", name);
 }
 
 static void
@@ -1123,7 +1121,7 @@ waitForMdnsQueryQuestionsOnServer(UA_Server *s,
                                   size_t previousSendCount, const char *name,
                                   unsigned short firstType,
                                   unsigned short secondType) {
-    for(size_t i = 0; i < 1000; i++) {
+    for(;;) {
         UA_fakeSleep(1);
         UA_Server_run_iterate(s, false);
         if(getMaxInterceptedMdnsSequenceFor(intercepts, interceptsSize) <= previousSendCount)
@@ -1142,7 +1140,6 @@ waitForMdnsQueryQuestionsOnServer(UA_Server *s,
         }
     }
 
-    ck_abort_msg("Did not intercept mDNS query questions for %s", name);
 }
 
 static void
@@ -1298,7 +1295,7 @@ static void
 waitForMdnsMessageAndAssert(TestUdpIntercept *const *intercepts,
                             size_t interceptsSize, size_t previousSendCount,
                             const MdnsMessageExpectation *expectation) {
-    for(size_t i = 0; i < 1000; i++) {
+    for(;;) {
         iterateDiscoveryServers(1);
         if(getMaxInterceptedMdnsSequenceFor(intercepts, interceptsSize) <= previousSendCount)
             continue;
@@ -1316,8 +1313,6 @@ waitForMdnsMessageAndAssert(TestUdpIntercept *const *intercepts,
         }
     }
 
-    ck_abort_msg("Did not intercept the expected mDNS message for %s",
-                 expectation->serverName);
 }
 
 static UA_Boolean

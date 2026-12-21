@@ -287,7 +287,7 @@ START_TEST(sessionCloseReleasesHandles) {
     UA_Client_delete(client);
 
     UA_UInt16 openCount = 1;
-    for(int i = 0; i < 500 && openCount > 0; i++) {
+    while(openCount > 0) {
         UA_fakeSleep(10);
         shortSleep();
         openCount = readOpenCount(observer);
@@ -514,7 +514,7 @@ START_TEST(tempSessionCloseAborts) {
     UA_Client_delete(client);
 
     UA_StatusCode res = UA_STATUSCODE_BADNOTWRITABLE;
-    for(int i = 0; i < 500 && res == UA_STATUSCODE_BADNOTWRITABLE; i++) {
+    while(res == UA_STATUSCODE_BADNOTWRITABLE) {
         UA_fakeSleep(10);
         shortSleep();
         res = clientGenerateWrite(observer, tempRoot, &other, &otherHandle);
@@ -541,7 +541,7 @@ START_TEST(tempWriteTimeout) {
     ck_assert_uint_eq(clientGenerateWrite(client, shortRoot, &file, &handle),
                       UA_STATUSCODE_GOOD);
     UA_Boolean exists = true;
-    for(int i = 0; i < 500 && exists; i++) {
+    while(exists) {
         UA_fakeSleep(20);
         shortSleep();
         exists = clientNodeExists(client, file);

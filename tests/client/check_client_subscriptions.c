@@ -90,9 +90,9 @@ dataChangeHandler(UA_Client *client, UA_UInt32 subId, void *subContext,
 }
 
 static void
-iterateUntilNotification(UA_Client *client, UA_UInt32 maxIterations) {
+iterateUntilNotification(UA_Client *client) {
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    for(UA_UInt32 i = 0; i < maxIterations && !notificationReceived; ++i) {
+    while(!notificationReceived) {
         UA_Server_run_iterate(server, false);
         /* Wait 1ms per iteration. A zero timeout makes this a busy-poll that
          * can return before the PublishResponse is readable on the socket. */
@@ -377,16 +377,15 @@ START_TEST(Client_monitoreditem_create_callback_clears_subscriptions) {
         response = UA_Client_MonitoredItems_createDataChanges(
             client, request, contexts, callbacks, deleteCallbacks);
     } else {
-        /* Drive both peers on this thread. A fast client-only loop can exhaust
-         * its iterations before the server is scheduled under Valgrind. */
+        /* Drive both peers on this thread until the response arrives. */
         pauseServer();
         response.responseHeader.serviceResult = UA_STATUSCODE_BADWAITINGFORINITIALDATA;
         UA_StatusCode res = UA_Client_MonitoredItems_createDataChanges_async(
             client, request, contexts, callbacks, deleteCallbacks,
             createDataChangesCallback, &response, NULL);
         ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-        for(size_t i = 0; i < 1000 && response.responseHeader.serviceResult ==
-                UA_STATUSCODE_BADWAITINGFORINITIALDATA; i++) {
+        while(response.responseHeader.serviceResult ==
+              UA_STATUSCODE_BADWAITINGFORINITIALDATA) {
             UA_Server_run_iterate(server, false);
             res = UA_Client_run_iterate(client, 10);
             ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -967,7 +966,7 @@ START_TEST(Client_subscription_modifyMonitoredItem) {
     UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    iterateUntilNotification(client, 100);
+    iterateUntilNotification(client);
     ck_assert_uint_eq(notificationReceived, true);
     ck_assert_uint_eq(countNotificationReceived, 1);
 
@@ -1187,7 +1186,7 @@ START_TEST(Client_subscription_modifyMonitoredItem_doubleBuffer) {
     ck_assert(mon->parameters.samplingInterval == 2000.0);
 
     runServer();
-    for(size_t i = 0; i < 1000 && asyncResponse.resultsSize == 0; i++)
+    while(asyncResponse.resultsSize == 0)
         UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(asyncResponse.responseHeader.serviceResult,
                       UA_STATUSCODE_GOOD);
@@ -1631,9 +1630,8 @@ START_TEST(Client_subscription_createDataChanges_async) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     pauseServer();
-    for(size_t i = 0; i < 1000 &&
-        deleteResponse.responseHeader.serviceResult == UA_STATUSCODE_GOOD &&
-        deleteResponse.resultsSize == 0; ++i) {
+    while(deleteResponse.responseHeader.serviceResult == UA_STATUSCODE_GOOD &&
+          deleteResponse.resultsSize == 0) {
         UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 0);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -1717,7 +1715,7 @@ queueRetransmissionPublish(UA_Client *client, UA_Subscription *sub,
     ck_assert_uint_eq(__UA_Client_AsyncService(client, request,
         &UA_TYPES[UA_TYPES_PUBLISHREQUEST], retransmissionResponseCallback,
         &UA_TYPES[UA_TYPES_PUBLISHRESPONSE], received, NULL), UA_STATUSCODE_GOOD);
-    for(unsigned i = 0; i < 1000 && sub->session->responseQueueSize == 0; i++) {
+    while(sub->session->responseQueueSize == 0) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }
@@ -1731,7 +1729,7 @@ receiveRetransmissionPublish(UA_Client *client, UA_Subscription *sub,
     lockServer(server);
     UA_Subscription_publish(server, sub);
     unlockServer(server);
-    for(unsigned i = 0; i < 1000 && !received->received; i++) {
+    while(!received->received) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }
@@ -2558,8 +2556,7 @@ START_TEST(Client_subscription_publishCounterAfterSessionClosed) {
     pauseServer();
     retval = UA_Server_closeSession(server, &client->sessionId);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 100 &&
-            client->sessionState == UA_SESSIONSTATE_ACTIVATED; i++) {
+    while(client->sessionState == UA_SESSIONSTATE_ACTIVATED) {
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
     }

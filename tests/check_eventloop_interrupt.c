@@ -42,14 +42,14 @@ START_TEST(catchInterrupt) {
 
     /* Send signal to self*/
     raise(TESTSIG);
-    for(size_t i = 0; i < 100 && counter < 1; i++)
-        el->run(el, 10);
+    while(counter < 1)
+        ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(counter, 1);
 
     /* Send signal to self*/
     raise(TESTSIG);
-    for(size_t i = 0; i < 100 && counter < 2; i++)
-        el->run(el, 10);
+    while(counter < 2)
+        ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(counter, 2);
 
     /* Stop the EventLoop */
@@ -115,9 +115,9 @@ START_TEST(multipleInterruptManagers) {
 
     raise(TESTSIG);
 
-    for(size_t i = 0; i < 10 && counter < 2; i++) {
-        el1->run(el1, 1);
-        el2->run(el2, 1);
+    while(counter < 2) {
+        ck_assert_uint_eq(el1->run(el1, 1), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(el2->run(el2, 1), UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(counter, 2);
 

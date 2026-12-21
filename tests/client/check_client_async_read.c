@@ -132,8 +132,8 @@ static void disconnectClient(UA_Client *client) {
 }
 
 static void iterateClient(UA_Client *client) {
-    for(int i = 0; i < 30 && !asyncCallbackDone; i++)
-        UA_Client_run_iterate(client, 50);
+    while(!asyncCallbackDone)
+        ck_assert_uint_eq(UA_Client_run_iterate(client, 50), UA_STATUSCODE_GOOD);
 }
 
 static void cbAsyncCall(UA_Client *c, void *ud, UA_UInt32 rId,

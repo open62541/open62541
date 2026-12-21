@@ -493,7 +493,7 @@ START_TEST(Client_sessionSurvivesRequestsDuringReactivation) {
     size_t refused = 0;
     UA_SecureChannelState cs = UA_SECURECHANNELSTATE_CLOSED;
     UA_SessionState ss = UA_SESSIONSTATE_ACTIVATED;
-    for(size_t i = 0; i < 2000; i++) {
+    while(refused == 0 || ss != UA_SESSIONSTATE_ACTIVATED) {
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
         UA_Client_getState(client, &cs, &ss, NULL);
@@ -501,8 +501,6 @@ START_TEST(Client_sessionSurvivesRequestsDuringReactivation) {
             ck_assert_uint_eq(sendRead(client), UA_STATUSCODE_BADSESSIONNOTACTIVATED);
             refused++;
         }
-        if(refused > 0 && ss == UA_SESSIONSTATE_ACTIVATED)
-            break;
     }
     ck_assert_uint_gt(refused, 0);
     ck_assert_int_eq(ss, UA_SESSIONSTATE_ACTIVATED);
@@ -611,7 +609,7 @@ connectionLostAndAborted(UA_Client **holder, UA_NodeId *sessionId) {
 
     /* The re-dials are at 0, 10, 20 and 40ms. The last one fails -> abort. */
     UA_StatusCode status = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < 500 && status == UA_STATUSCODE_GOOD; i++) {
+    while(status == UA_STATUSCODE_GOOD) {
         UA_fakeSleep(10);
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);

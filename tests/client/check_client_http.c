@@ -368,7 +368,7 @@ runClientScenario(HttpClientScenario scenario) {
                                        &rolloverRequestId),
         UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(rolloverRequestId, 1);
-    for(size_t i = 0; i < 100 && rolloverResult.callbacks == 0; i++)
+    while(rolloverResult.callbacks == 0)
         ck_assert_uint_eq(UA_Client_run_iterate(client, 10),
                           UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(rolloverResult.callbacks, 1);
@@ -413,9 +413,7 @@ runClientScenario(HttpClientScenario scenario) {
     /* Publish is represented by concurrent, long-standing HTTP requests.
      * Establish all configured requests and verify that an ordinary service
      * can complete without waiting for them. */
-    for(size_t i = 0; i < 100 &&
-        countPendingResponses(client, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]) < 3;
-        i++)
+    while(countPendingResponses(client, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]) < 3)
         ck_assert_uint_eq(UA_Client_run_iterate(client, 10),
                           UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(
@@ -444,7 +442,7 @@ runClientScenario(HttpClientScenario scenario) {
                                        &malformedRequestId),
         UA_STATUSCODE_GOOD);
     ck_assert_uint_ne(malformedRequestId, 0);
-    for(size_t i = 0; i < 100 && malformedResult.callbacks == 0; i++)
+    while(malformedResult.callbacks == 0)
         ck_assert_uint_eq(UA_Client_run_iterate(client, 10),
                           UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(malformedResult.callbacks, 1);
@@ -618,7 +616,7 @@ runClientScenario(HttpClientScenario scenario) {
     UA_SecureChannelState channelState = UA_SECURECHANNELSTATE_CLOSED;
     UA_SessionState sessionState = UA_SESSIONSTATE_CLOSED;
     UA_StatusCode connectStatus = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < 400; i++) {
+    for(;;) {
         ck_assert_uint_eq(UA_Client_run_iterate(client, 10),
                           UA_STATUSCODE_GOOD);
         UA_Client_getState(client, &channelState, &sessionState,
@@ -649,13 +647,11 @@ runClientScenario(HttpClientScenario scenario) {
     /* The initial monitored value must arrive through one of the replenished
      * long-poll requests. Afterwards the client immediately restores the
      * configured Publish window. */
-    for(size_t i = 0; i < 200 && dataChanges.notifications == 0; i++)
+    while(dataChanges.notifications == 0)
         ck_assert_uint_eq(UA_Client_run_iterate(client, 10),
                           UA_STATUSCODE_GOOD);
     ck_assert_uint_gt(dataChanges.notifications, 0);
-    for(size_t i = 0; i < 100 &&
-        countPendingResponses(client, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]) < 3;
-        i++)
+    while(countPendingResponses(client, &UA_TYPES[UA_TYPES_PUBLISHRESPONSE]) < 3)
         ck_assert_uint_eq(UA_Client_run_iterate(client, 10),
                           UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(
@@ -669,8 +665,10 @@ runClientScenario(HttpClientScenario scenario) {
     UA_CreateSubscriptionResponse_clear(&subscriptionResponse);
     size_t notificationsAfterDisconnect = dataChanges.notifications;
     UA_Client_delete(client);
-    for(size_t i = 0; i < 10; i++)
-        serverConfig->eventLoop->run(serverConfig->eventLoop, 1);
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 10 * UA_DATETIME_MSEC;
+    while(UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(serverConfig->eventLoop->run(serverConfig->eventLoop, 1),
+                          UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(dataChanges.notifications, notificationsAfterDisconnect);
     lockServer(server);
     ck_assert_uint_eq(server->sessionCount, 0);

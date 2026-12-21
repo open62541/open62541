@@ -13,8 +13,7 @@
  * iteration can return before the expected response is available. */
 static void
 awaitRenewal(UA_Server *server, UA_Client *client, UA_UInt32 previousToken) {
-    for(unsigned i = 0; i < 1000 &&
-        client->channel.securityToken.tokenId == previousToken; i++) {
+    while(client->channel.securityToken.tokenId == previousToken) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }
@@ -23,7 +22,7 @@ awaitRenewal(UA_Server *server, UA_Client *client, UA_UInt32 previousToken) {
 
 static void
 awaitReadResponse(UA_Server *server, UA_Client *client, const UA_Boolean *done) {
-    for(unsigned i = 0; i < 1000 && !*done; i++) {
+    while(!*done) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }

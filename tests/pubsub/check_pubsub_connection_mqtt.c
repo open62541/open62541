@@ -247,13 +247,13 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_ptr_ne(UA_ReaderGroup_find(psm, groupId), NULL);
 
-    /* Exercise shutdown's driver stop with a bounded event-loop drain. */
+    /* Exercise shutdown's driver stop until the connection is removed. */
     lockServer(server);
     psm->drv.stop(&psm->drv);
     unlockServer(server);
     ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    for(unsigned i = 0; i < 1000; i++) {
+    for(;;) {
         ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
         if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED &&
            !UA_ReaderGroup_find(psm, groupId) &&

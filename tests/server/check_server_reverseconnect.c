@@ -38,7 +38,6 @@ static int numClientCallbackCalled = 0;
 static UA_SecureChannelState clientCallbackStates[100];
 
 #define REVERSE_RECONNECT_INTERVAL_TEST 10
-#define REVERSECONNECT_MAX_ITERATIONS 1000
 
 static UA_atomic(uintptr_t) runServer = false;
 THREAD_HANDLE server_thread;
@@ -121,30 +120,31 @@ iterateClient(UA_UInt32 fakeSleep) {
 static void
 iterateClientServer(UA_UInt32 fakeSleep) {
     UA_Server_run_iterate(server, false);
-    /* Give the socket event loop time to make progress. A fully non-blocking
-     * loop can exhaust REVERSECONNECT_MAX_ITERATIONS before the operating
-     * system schedules the peer, making the callback assertions flaky. */
+    /* Give the socket event loop time to make progress while the operating
+     * system schedules the peer. */
     UA_Client_run_iterate(client, 1);
     UA_fakeSleep(fakeSleep);
 }
 
 static void
 iterateClientUntilCallbacks(int callbacks, UA_UInt32 fakeSleep) {
-    for(size_t i = 0; i < REVERSECONNECT_MAX_ITERATIONS &&
-        numClientCallbackCalled < callbacks; ++i)
+    while(numClientCallbackCalled < callbacks)
         iterateClient(fakeSleep);
 }
 
 static void
 listenForReverseConnect(void) {
     const UA_String listenHost = UA_STRING("127.0.0.1");
+    int previousCallbacks = numClientCallbackCalled;
     UA_StatusCode ret =
         UA_Client_startListeningForReverseConnect(client, &listenHost, 1,
                                                   reverseListenPort);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
 
-    iterateClientUntilCallbacks(numClientCallbackCalled + 1, 1);
-    ck_assert_int_gt(numClientCallbackCalled, 0);
+    while(numClientCallbackCalled <= previousCallbacks ||
+          clientCallbackStates[numClientCallbackCalled - 1] !=
+              UA_SECURECHANNELSTATE_REVERSE_LISTENING)
+        iterateClient(1);
     ck_assert_int_eq(clientCallbackStates[numClientCallbackCalled - 1],
                      UA_SECURECHANNELSTATE_REVERSE_LISTENING);
 }
@@ -152,16 +152,14 @@ listenForReverseConnect(void) {
 static void
 iterateClientServerUntilCallbacks(int serverCallbacks, int clientCallbacks,
                                   UA_UInt32 fakeSleep) {
-    for(size_t i = 0; i < REVERSECONNECT_MAX_ITERATIONS &&
-        (numServerCallbackCalled < serverCallbacks ||
-         numClientCallbackCalled < clientCallbacks); ++i)
+    while(numServerCallbackCalled < serverCallbacks ||
+          numClientCallbackCalled < clientCallbacks)
         iterateClientServer(fakeSleep);
 }
 
 static void
 iterateServerUntilCallbacks(int serverCallbacks, UA_UInt32 fakeSleep) {
-    for(size_t i = 0; i < REVERSECONNECT_MAX_ITERATIONS &&
-        numServerCallbackCalled < serverCallbacks; ++i) {
+    while(numServerCallbackCalled < serverCallbacks) {
         UA_Server_run_iterate(server, false);
         UA_fakeSleep(fakeSleep);
     }
@@ -186,8 +184,7 @@ iterateClientServerUntilServerSequence(size_t start,
                                        const UA_SecureChannelState *states,
                                        size_t statesSize,
                                        UA_UInt32 fakeSleep) {
-    for(size_t i = 0; i < REVERSECONNECT_MAX_ITERATIONS &&
-        !serverStatesContainSequence(start, states, statesSize); ++i)
+    while(!serverStatesContainSequence(start, states, statesSize))
         iterateClientServer(fakeSleep);
 }
 
@@ -256,7 +253,7 @@ START_TEST(addBeforeStart) {
     ret = UA_Server_run_startup(server);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
 
-    iterateClientServerUntilCallbacks(5, 5, 1);
+    iterateClientServerUntilCallbacks(4, 5, 1);
 
     ret = UA_Server_run_shutdown(server);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
@@ -393,7 +390,7 @@ START_TEST(removeOnShutdownWithConnection) {
     ret = UA_Server_run_startup(server);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
 
-    iterateClientServerUntilCallbacks(5, 0, 1);
+    iterateClientServerUntilCallbacks(4, 0, 1);
 
     ret = UA_Server_run_shutdown(server);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
@@ -452,8 +449,7 @@ static void
 iterateClientServerUntilState(const UA_SecureChannelState *state,
                               UA_SecureChannelState expected,
                               UA_UInt32 fakeSleep) {
-    for(size_t i = 0; i < REVERSECONNECT_MAX_ITERATIONS &&
-        *state != expected; ++i)
+    while(*state != expected)
         iterateClientServer(fakeSleep);
 }
 

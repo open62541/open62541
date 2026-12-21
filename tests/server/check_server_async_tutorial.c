@@ -153,8 +153,7 @@ START_TEST(shutdown_stopped_server_with_pending_workers) {
         /* Nonblocking shutdown leaves EventLoop progress to the caller. */
         if(el->state == UA_EVENTLOOPSTATE_FRESH || el->state == UA_EVENTLOOPSTATE_STOPPED)
             ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
-        for(size_t i = 0; i < 10 &&
-            UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED; i++)
+        while(UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED)
             UA_Server_run_iterate(server, false);
     } else {
         if(_i >= 8) {
@@ -947,14 +946,14 @@ START_TEST(external_loop_session_cleanup) {
     finalSessionCleanups = 0;
     server->config.accessControl.closeSession = countFinalSessionCleanup;
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 100 && server->state != UA_LIFECYCLESTATE_STOPPED; i++)
+    while(server->state != UA_LIFECYCLESTATE_STOPPED)
         UA_Server_run_iterate(server, false);
     ck_assert_int_eq(server->state, UA_LIFECYCLESTATE_STOPPED);
     ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(finalSessionCleanups, 1);
 
     el->stop(el);
-    for(size_t i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);

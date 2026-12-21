@@ -105,8 +105,7 @@ callback(UA_ConnectionManager *cm, uintptr_t id, void *application, void **conte
 
 static void
 pumpUntil(UA_EventLoop *el, const unsigned *value) {
-    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 3 * UA_DATETIME_SEC;
-    while(!*value && UA_DateTime_nowMonotonic() < deadline)
+    while(!*value)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_ne(*value, 0);
 }
@@ -172,8 +171,8 @@ START_TEST(fallback) {
     ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_BADNOTFOUND);
     UA_KeyValueMap_clear(&params);
     el->stop(el);
-    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
-        el->run(el, 10);
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
+        ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
     lwip_close(listener);
