@@ -50,6 +50,7 @@ UA_ReaderGroupConfig_copy(const UA_ReaderGroupConfig *src,
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_String_copy(&src->name, &dst->name);
+    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     res |= UA_KeyValueMap_copy(&src->groupProperties, &dst->groupProperties);
     res |= UA_String_copy(&src->securityGroupId, &dst->securityGroupId);
     res |= UA_ExtensionObject_copy(&src->transportSettings, &dst->transportSettings);
@@ -68,6 +69,7 @@ UA_ReaderGroupConfig_copy(const UA_ReaderGroupConfig *src,
 void
 UA_ReaderGroupConfig_clear(UA_ReaderGroupConfig *readerGroupConfig) {
     UA_String_clear(&readerGroupConfig->name);
+    UA_NodeId_clear(&readerGroupConfig->sessionId);
     UA_KeyValueMap_clear(&readerGroupConfig->groupProperties);
     UA_String_clear(&readerGroupConfig->securityGroupId);
     UA_ExtensionObject_clear(&readerGroupConfig->transportSettings);

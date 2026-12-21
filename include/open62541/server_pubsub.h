@@ -119,8 +119,40 @@ _UA_BEGIN_DECLS
  * When a session configures a mapping, it needs read access to the published
  * source attribute or write access to an existing subscribed target. A method
  * that creates a new target uses the session's AddNodes permissions. Mappings
- * remain active after the configuring session closes. Background PubSub
- * processing uses the server's admin session.
+ * remain active after the configuring session closes.
+ *
+ * Execution sessions
+ * ------------------
+ * A component's ``sessionId`` determines whose permissions apply to sampling,
+ * target writes and offset table computation. Manual publishing and packet
+ * injection use the same sessions as timer and transport callbacks.
+ *
+ * For each operation, the server starts at the component performing it and
+ * uses the first activated session it finds in this order.
+ *
+ * 1. DataSetWriter or DataSetReader
+ * 2. Linked PublishedDataSet or SubscribedDataSet, if any
+ * 3. WriterGroup or ReaderGroup
+ * 4. PubSubConnection
+ *
+ * ``UA_NODEID_NULL`` (the default) means inherit. The server skips unknown,
+ * inactive, closed and expired sessions. If none applies, it uses the session
+ * at the top of the stack when the operation began. For background work this
+ * is normally the admin session. An access denial never triggers fallback.
+ *
+ * .. warning::
+ *    Closing or expiring a restricted session can leave background operations
+ *    running with greater permissions, including admin rights. To prevent
+ *    this, disable the affected components or assign a suitable long-lived
+ *    session before the restricted session ends.
+ *
+ * Management checks and ``componentLifecycleCallback`` use the caller's
+ * session. Configuring a component does not assign that session. Authorize
+ * callers before letting them trigger operations that may run with greater
+ * permissions or return sampled data.
+ *
+ * For a long-lived session, use ``UA_Server_createSession``. PubSub copies
+ * only the id. It neither keeps the session alive nor serializes the id.
  *
  * PublisherId
  * -----------
@@ -252,6 +284,7 @@ typedef UA_StatusCode
 #define UA_PUBSUBCOMPONENT_COMMON                                     \
     UA_String name; /* For logging and in the information model */    \
     void *context;  /* Custom pointer forwarded to callbacks */       \
+    UA_NodeId sessionId; /* Optional execution session */             \
     UA_Boolean enabled; /* Component is auto-enabled at creation */   \
     UA_PubSubStateMachine customStateMachine;
 
@@ -267,14 +300,10 @@ typedef UA_StatusCode
  * It configures behavior that is valid for all PubSubComponents. */
 
 typedef struct {
-    /* Notify the application when a new PubSubComponent is added or removed.
-     * That way it is possible to keep track of the changes from the methods in
-     * the information model.
-     *
-     * When the return StatusCode is not good, then adding/removing the
-     * component is aborted. When a component is added, it is possible to call
-     * the public API _getConfig and _updateConfig methods on it from within the
-     * lifecycle callback. */
+    /* Called in the caller's session when adding or removing a component,
+     * including via information model methods. Return any status other
+     * than UA_STATUSCODE_GOOD to abort. When adding a component, the callback
+     * can call _getConfig and _updateConfig to inspect or change the config. */
     UA_StatusCode
     (*componentLifecycleCallback)(UA_Server *server, const UA_NodeId id,
                                   const UA_PubSubComponentType componentType,
@@ -443,6 +472,7 @@ typedef struct {
 
     void *context; /* Context Configuration (PublishedDataSet has no state
                     * machine) */
+    UA_NodeId sessionId; /* Optional execution session */
 } UA_PublishedDataSetConfig;
 
 void UA_EXPORT
@@ -754,6 +784,7 @@ typedef struct {
 
     void *context; /* Context Configuration (SubscribedDataSet has no state
                     * machine) */
+    UA_NodeId sessionId; /* Optional execution session */
 } UA_SubscribedDataSetConfig;
 
 UA_EXPORT void
@@ -942,6 +973,10 @@ UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
                                       const UA_PublishedDataSetConfig *config);
+
+/* Disable the attached reader before updating. Changing only the session or
+ * context preserves reader-specific targets and history. Changing metadata
+ * or targets replaces the reader's mapping with the DataSet's mapping. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
                                        const UA_SubscribedDataSetConfig *config);

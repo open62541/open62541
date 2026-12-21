@@ -38,6 +38,7 @@ UA_PubSubConnectionConfig_copy(const UA_PubSubConnectionConfig *src,
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_PublisherId_copy(&src->publisherId, &dst->publisherId);
     res |= UA_String_copy(&src->name, &dst->name);
+    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     res |= UA_Variant_copy(&src->address, &dst->address);
     res |= UA_String_copy(&src->transportProfileUri, &dst->transportProfileUri);
     res |= UA_Variant_copy(&src->connectionTransportSettings,
@@ -65,6 +66,7 @@ void
 UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *connectionConfig) {
     UA_PublisherId_clear(&connectionConfig->publisherId);
     UA_String_clear(&connectionConfig->name);
+    UA_NodeId_clear(&connectionConfig->sessionId);
     UA_String_clear(&connectionConfig->transportProfileUri);
     UA_Variant_clear(&connectionConfig->connectionTransportSettings);
     UA_Variant_clear(&connectionConfig->address);

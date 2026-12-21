@@ -234,17 +234,12 @@ validateDSRConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
 
 static void
 disconnectDSR2Standalone(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    /* Check if a sds name is defined */
-    const UA_String sdsName = dsr->config.linkedStandaloneSubscribedDataSetName;
-    if(UA_String_isEmpty(&sdsName))
+    if(!dsr->connectedDataSet)
         return;
-
-    UA_SubscribedDataSet *sds = UA_SubscribedDataSet_findByName(psm, sdsName);
-    if(!sds || sds->connectedReader != dsr)
-        return;
-
-    /* Remove the backpointer from the sds */
-    sds->connectedReader = NULL;
+    /* Break both links so the old DataSet can be reused and the reader
+     * no longer inherits its execution session. */
+    dsr->connectedDataSet->connectedReader = NULL;
+    dsr->connectedDataSet = NULL;
 
     /* Remove the references in the information model */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
@@ -403,8 +398,9 @@ connectDSR2Standalone(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     UA_DataSetMetaDataType_clear(&dsr->config.dataSetMetaData);
     dsr->config.dataSetMetaData = metaData;
 
-    /* Set the backpointer from the sds */
+    /* Link both directions so message processing needs no name lookup. */
     sds->connectedReader = dsr;
+    dsr->connectedDataSet = sds;
 
     /* Make the connection visible in the information model */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
@@ -598,6 +594,7 @@ UA_DataSetReaderConfig_copy(const UA_DataSetReaderConfig *src,
     dst->dataSetReaderProperties = UA_KEYVALUEMAP_NULL;
 
     UA_StatusCode ret = UA_String_copy(&src->name, &dst->name);
+    ret |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     ret |= UA_PublisherId_copy(&src->publisherId, &dst->publisherId);
     ret |= UA_DataSetMetaDataType_copy(&src->dataSetMetaData, &dst->dataSetMetaData);
     ret |= UA_ExtensionObject_copy(&src->messageSettings, &dst->messageSettings);
@@ -622,6 +619,7 @@ UA_DataSetReaderConfig_copy(const UA_DataSetReaderConfig *src,
 void
 UA_DataSetReaderConfig_clear(UA_DataSetReaderConfig *cfg) {
     UA_String_clear(&cfg->name);
+    UA_NodeId_clear(&cfg->sessionId);
     UA_String_clear(&cfg->linkedStandaloneSubscribedDataSetName);
     UA_PublisherId_clear(&cfg->publisherId);
     UA_DataSetMetaDataType_clear(&cfg->dataSetMetaData);
@@ -916,12 +914,9 @@ UA_DataSetReader_handleMessageReceiveTimeout(void *application /* UA_PubSubManag
     unlockServer(psm->drv.server);
 }
 
-UA_Boolean
-UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                         UA_DataSetMessage *msg) {
-    if(!dsr || !msg || !psm)
-        return false;
-
+static UA_Boolean
+processDataSetMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                      UA_DataSetMessage *msg) {
     UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "Received a network message");
 
     if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
@@ -1036,7 +1031,7 @@ UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         }
     }
 
-    /* Write the message fields. RT has the external data value configured. */
+    /* Write the message fields. */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < msg->fieldCount; i++) {
         size_t targetIndex = i;
@@ -1138,6 +1133,19 @@ UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         UA_Variant_clear(&rangedValue);
     }
     return true;
+}
+
+UA_Boolean
+UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                         UA_DataSetMessage *msg) {
+    if(!dsr || !msg || !psm)
+        return false;
+    UA_Server *server = psm->drv.server;
+    if(UA_PubSubComponent_pushSession(server, &dsr->head) != UA_STATUSCODE_GOOD)
+        return false;
+    UA_Boolean accepted = processDataSetMessage(psm, dsr, msg);
+    popSession(server);
+    return accepted;
 }
 
 /**************/
@@ -1274,8 +1282,6 @@ updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
         !UA_String_equal(&config->linkedStandaloneSubscribedDataSetName,
                          &oldConfig.linkedStandaloneSubscribedDataSetName);
 
-    /* disconnectDSR2Standalone resolves the SDS through the current config,
-     * so this must happen before replacing that config. */
     if(standaloneChanged)
         disconnectDSR2Standalone(psm, dsr);
 
@@ -1304,6 +1310,8 @@ updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
 
     /* Fall back to the old config */
  errout:
+    if(standaloneChanged)
+        disconnectDSR2Standalone(psm, dsr);
     UA_DataSetReaderConfig_clear(&dsr->config);
     dsr->config = oldConfig;
     if(standaloneChanged) {
@@ -1423,15 +1431,11 @@ UA_PubSubDataSetReader_generateKeyFrameMessage(UA_Server *server,
     return UA_STATUSCODE_GOOD;
 }
 
-/* Generate a DataSetMessage for the given reader. */
-UA_StatusCode
+/* Generate the UADP key frame used to compute reader offsets. */
+static UA_StatusCode
 UA_DataSetReader_generateDataSetMessage(UA_Server *server,
                                         UA_DataSetMessage *dsm,
                                         UA_DataSetReader *dsr) {
-    /* Support only for UADP configuration
-     * TODO: JSON encoding if UA_DataSetReader_generateDataSetMessage used other
-     * that RT configuration */
-
     UA_ExtensionObject *settings = &dsr->config.messageSettings;
     if(settings->content.decoded.type != &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE])
         return UA_STATUSCODE_BADNOTSUPPORTED;
@@ -1510,10 +1514,14 @@ UA_DataSetReader_generateDataSetMessage(UA_Server *server,
        (u64)UA_UADPDATASETMESSAGECONTENTMASK_STATUS)
         dsm->header.statusEnabled = true;
 
-    /* Not supported for Delta frames atm */
-    return UA_PubSubDataSetReader_generateKeyFrameMessage(server, dsm, dsr);
+    /* Determining a field's rank can require reading its target. */
+    UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsr->head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_PubSubDataSetReader_generateKeyFrameMessage(server, dsm, dsr);
+    popSession(server);
+    return res;
 }
-
 
 UA_StatusCode
 UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,

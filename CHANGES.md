@@ -9,6 +9,17 @@ refactorings and bug fixes are not reported here.
 output session id. Pass `NULL` for the previous behavior. The server copies
 and validates the attributes before the creation and activation notifications.
 
+### PubSub execution sessions
+
+Rebuild applications and zero-initialize PubSub configurations. All seven
+component configurations now have a `sessionId`. It applies to sampling, target writes
+and offset table computation, including manually triggered operations.
+Management checks and lifecycle callbacks retain the caller's permissions.
+
+A null or unavailable id inherits. If no assignment applies, PubSub uses
+the session current at the start of the operation. Reapply session ids
+after loading a serialized configuration.
+
 ### Application certificate types
 
 The GDS Receiver advertises the certificate types used by endpoints in the
