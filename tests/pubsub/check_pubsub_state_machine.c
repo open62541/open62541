@@ -34,6 +34,7 @@
 
 #include "test_helpers.h"
 #include "testing_clock.h"
+#include "testing_networklayers.h"
 
 #include <check.h>
 #include <stdlib.h>
@@ -215,6 +216,112 @@ START_TEST(Server_EnableAllBeforeStartup_PausesAndRecovers) {
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupIdent);
     ck_assert_ptr_ne(wg, NULL);
     ck_assert_int_ne(wg->head.state, UA_PUBSUBSTATE_ERROR);
+} END_TEST
+
+/* A start request while the channels are closing must not report success */
+START_TEST(Server_StartWhileStopping) {
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    addMinimalPubSubConnection();
+    addMinimalWriterGroup();
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
+
+    lockServer(server);
+    ck_assert_uint_eq(psm->drv.start(&psm->drv), UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(UA_PubSubManager_setEnabled(psm, true), UA_STATUSCODE_BADINTERNALERROR);
+    unlockServer(server);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
+
+    /* The start succeeds once the last channel has closed */
+    for(size_t i = 0; i < 10 && psm->drv.state != UA_LIFECYCLESTATE_STOPPED; i++)
+        UA_Server_run_iterate(server, false);
+    ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+} END_TEST
+
+static size_t openAttempts;
+static TestConnectionManager_CallbackOverloads savedUdp;
+
+static UA_StatusCode
+failFirstOpen(UA_ConnectionManager *cm, const UA_KeyValueMap *params, void *application,
+              void *context, UA_ConnectionManager_connectionCallback callback) {
+    if(++openAttempts == 1)
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    return savedUdp.openConnection(cm, params, application, context, callback);
+}
+
+/* A transient failure must be visible to the caller. Continue with the next
+ * connection, but leave the failed one for an explicit retry. */
+START_TEST(Server_ResumeAfterOpenFailure) {
+    if(_i != 0) {
+        ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+        UA_Server_disableAllPubSubComponents(server);
+    }
+
+    UA_PubSubManager *psm = getPSM(server);
+    for(size_t i = 0; i < 2; i++) {
+        addMinimalPubSubConnection();
+        addMinimalWriterGroup();
+        ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, connectionIdent),
+                          UA_STATUSCODE_GOOD);
+    }
+    UA_PubSubConnection *first = TAILQ_FIRST(&psm->connections);
+    UA_PubSubConnection *second = TAILQ_NEXT(first, listEntry);
+    ck_assert_uint_eq(first->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(second->head.state, UA_PUBSUBSTATE_PAUSED);
+
+    UA_ConnectionManager *cm = getCM(server->config.eventLoop, UA_STRING("udp"));
+    ck_assert_ptr_nonnull(cm);
+    openAttempts = 0;
+    savedUdp.openConnection = cm->openConnection;
+    cm->openConnection = failFirstOpen;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(_i == 0) {
+        /* Individual transport failures do not prevent server startup. */
+        res = UA_Server_run_startup(server);
+    } else if(_i == 1) {
+        res = UA_Server_enableAllPubSubComponents(server);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    } else {
+        UA_CallMethodRequest request = {0};
+        request.objectId = UA_NS0ID(PUBLISHSUBSCRIBE);
+        request.methodId = UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE);
+        UA_CallMethodResult result = UA_Server_call(server, &request);
+        res = result.statusCode;
+        UA_CallMethodResult_clear(&result);
+#endif
+    }
+    cm->openConnection = savedUdp.openConnection;
+    ck_assert_uint_eq(res, _i == 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ck_assert_uint_eq(openAttempts, 2);
+    ck_assert_uint_eq(first->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(second->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, first->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(first->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
+
+START_TEST(Server_SkipDisabledOnResume) {
+    if(_i == 1) {
+        ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+        UA_Server_disableAllPubSubComponents(server);
+    }
+    addMinimalPubSubConnection();
+    server->config.pubSubConfig.beforeStateChangeCallback = testBeforeStateChangeCallback;
+    if(_i == 0) {
+        ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(beforeStateChangeCallbackCount, 0);
+    } else {
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(beforeStateChangeCallbackCount, 1);
+        ck_assert_uint_eq(beforeStateChangeCallbackLastTarget, UA_PUBSUBSTATE_OPERATIONAL);
+    }
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
 } END_TEST
 
 /* A WriterGroup with its own UDP address can be added before the server and
@@ -552,6 +659,26 @@ START_TEST(GetConfig_InvalidArguments_Rejected) {
     ck_assert_int_eq(res, UA_STATUSCODE_BADINVALIDARGUMENT);
 } END_TEST
 
+/* Typed operations must not dispatch to a different component with a
+ * valid id. WriterGroups historically report BadInternalError on a miss. */
+START_TEST(ExplicitStateChangeChecksType) {
+    addMinimalPubSubConnection();
+    addMinimalWriterGroup();
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, writerGroupIdent),
+                      UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, connectionIdent),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, writerGroupIdent),
+                      UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, connectionIdent),
+                      UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(server, writerGroupIdent),
+                      UA_STATUSCODE_BADNOTFOUND);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(getPSM(server), connectionIdent);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+} END_TEST
+
 /* removePubSubConnection for a connection that does not exist must
  * return BADNOTFOUND. */
 START_TEST(RemovePubSubConnection_UnknownReturnsBadNotFound) {
@@ -626,6 +753,13 @@ stateMachineSuite(void) {
                    Connection_EnableBeforeStartup_PausesAndRecovers);
     tcase_add_test(tc_connection_state,
                    Server_EnableAllBeforeStartup_PausesAndRecovers);
+    tcase_add_test(tc_connection_state, Server_StartWhileStopping);
+    tcase_add_loop_test(tc_connection_state, Server_SkipDisabledOnResume, 0, 2);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    tcase_add_loop_test(tc_connection_state, Server_ResumeAfterOpenFailure, 0, 3);
+#else
+    tcase_add_loop_test(tc_connection_state, Server_ResumeAfterOpenFailure, 0, 2);
+#endif
 
     TCase *tc_wg_state = tcase_create("WriterGroup state-machine branches");
     tcase_add_checked_fixture(tc_wg_state, setup, teardown);
@@ -649,6 +783,7 @@ stateMachineSuite(void) {
     tcase_add_test(tc_api, AddReaderGroup_AbortedByLifecycleCallback);
     tcase_add_test(tc_api, GetState_InvalidArguments_Rejected);
     tcase_add_test(tc_api, GetConfig_InvalidArguments_Rejected);
+    tcase_add_test(tc_api, ExplicitStateChangeChecksType);
     tcase_add_test(tc_api, RemovePubSubConnection_UnknownReturnsBadNotFound);
     tcase_add_test(tc_api, RemoveWriterGroup_UnknownReturnsBadNotFound);
     tcase_add_test(tc_api, RemoveReaderGroup_UnknownReturnsBadNotFound);

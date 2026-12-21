@@ -375,21 +375,6 @@ UA_WriterGroupConfig_copy(const UA_WriterGroupConfig *src,
     return res;
 }
 
-UA_WriterGroup *
-UA_WriterGroup_find(UA_PubSubManager *psm, const UA_NodeId id) {
-    if(!psm)
-        return NULL;
-    UA_PubSubConnection *c;
-    TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        UA_WriterGroup *wg;
-        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            if(UA_NodeId_equal(&id, &wg->head.identifier))
-                return wg;
-        }
-    }
-    return NULL;
-}
-
 UA_StatusCode
 UA_WriterGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_WriterGroup *wg,
                                  UA_UInt32 securityTokenId,
@@ -448,122 +433,35 @@ UA_WriterGroupConfig_clear(UA_WriterGroupConfig *writerGroupConfig) {
     memset(writerGroupConfig, 0, sizeof(UA_WriterGroupConfig));
 }
 
-static void
+void
 UA_WriterGroup_stop(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     UA_WriterGroup_disconnect(wg);
     UA_WriterGroup_removePublishCallback(psm, wg);
 }
 
 UA_StatusCode
-UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
-                              UA_PubSubState targetState) {
-    if(wg->deleteFlag != UA_WG_DELETE_NONE && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, wg, "Can only disable a component pending deletion");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* Run beforeStateChangeCallback in the WriterGroup's session.
-     * The application can change the target state and, if the component
-     * is disabled, its configuration. Take the state snapshot afterwards. */
-    UA_Server *server = psm->drv.server;
-    UA_StatusCode ret =
-        UA_PubSubComponent_beforeStateChange(server, &wg->head, &targetState);
-    UA_PubSubState oldState = wg->head.state;
-    UA_PubSubConnection *connection = wg->linkedConnection;
-
-    /* Stack exhaustion still requires local cleanup. */
-    if(ret != UA_STATUSCODE_GOOD) {
-        UA_Boolean changed = UA_PubSubComponent_failStateChange(&wg->head);
-        if(wg->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_WriterGroup_stop(psm, wg);
-        if(changed)
-            goto propagate;
-        return ret;
-    }
-
-    /* A custom state machine manages the WriterGroup's own resources.
-     * The common finalization below still takes care of its children. */
-    if(wg->config.customStateMachine) {
-        UA_SESSION_CALLBACK(server,
-            ret = wg->config.customStateMachine(server, wg->head.identifier, wg->config.context,
-                                                &wg->head.state, targetState));
-        goto finalize_state_machine;
-    }
-
-    /* Internal state machine */
-    switch(targetState) {
-        /* Disabled or Error */
-    case UA_PUBSUBSTATE_DISABLED:
-    case UA_PUBSUBSTATE_ERROR:
-        wg->head.state = targetState;
+UA_WriterGroup_start(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+    /* A paused group remains enabled. Stop the publish timer and release
+     * the group's channel until the connection is ready. */
+    if(!UA_PubSubConnection_isReady(psm, wg->linkedConnection)) {
+        wg->head.state = UA_PUBSUBSTATE_PAUSED;
         UA_WriterGroup_stop(psm, wg);
-        break;
-
-        /* Enabled */
-    case UA_PUBSUBSTATE_PAUSED:
-    case UA_PUBSUBSTATE_PREOPERATIONAL:
-    case UA_PUBSUBSTATE_OPERATIONAL:
-        /* A paused group remains enabled. Stop the publish timer and
-         * release the group's channel until the connection is ready. */
-        if(!UA_PubSubConnection_isReady(psm, connection)) {
-            if(psm->drv.state != UA_LIFECYCLESTATE_STARTED && oldState != UA_PUBSUBSTATE_PAUSED)
-                UA_LOG_WARNING_PUBSUB(psm->logging, wg,
-                                      "Cannot enable the WriterGroup while the "
-                                      "server is not running -> Paused State");
-            wg->head.state = UA_PUBSUBSTATE_PAUSED;
-            UA_WriterGroup_stop(psm, wg);
-            break;
-        }
-
-        wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-
-        /* Open a separate channel only for group-specific transport settings. */
-        ret = UA_WriterGroup_connect(psm, wg, false);
-        if(ret != UA_STATUSCODE_GOOD)
-            break;
-
-        /* A secured group waits in PreOperational for its first security
-         * token. Installing the keys runs this state machine again. */
-        if(wg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
-           wg->securityTokenId == 0)
-            wg->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
-
-        /* Enable publish callback if operational */
-        if(wg->head.state == UA_PUBSUBSTATE_OPERATIONAL)
-            ret = UA_WriterGroup_addPublishCallback(psm, wg);
-        break;
-
-        /* Unknown case */
-    default:
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        break;
+        return UA_STATUSCODE_GOOD;
     }
 
-    /* Failure */
-    if(ret != UA_STATUSCODE_GOOD) {
-        wg->head.state = UA_PUBSUBSTATE_ERROR;
-        UA_WriterGroup_stop(psm, wg);
+    /* Open a separate channel only for group-specific transport settings. */
+    wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    UA_StatusCode res = UA_WriterGroup_connect(psm, wg, false);
+    UA_CHECK_STATUS(res, return res);
+
+    /* A secured group waits in PreOperational for its first security
+     * token. Installing the keys runs the state machine again. */
+    if(wg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
+       wg->securityTokenId == 0) {
+        wg->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+        return UA_STATUSCODE_GOOD;
     }
-
- finalize_state_machine:
-    /* Only the outermost call reports a change to the application. Restore
-     * the caller's session even on a recursive call or an unchanged state. */
-    if(!UA_PubSubComponent_endStateChange(psm, &wg->head, oldState, ret))
-        return ret;
-
- propagate: {
-        /* Each writer runs in its own session. Use its current state as
-         * the target so enabled writers can resume with the group while
-         * explicitly disabled writers stay disabled. */
-        UA_DataSetWriter *dsw, *next;
-        LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, next)
-            UA_DataSetWriter_setPubSubState(psm, dsw, dsw->head.state);
-    }
-
-    /* During shutdown the last channel may just have closed. Recheck
-     * whether the PubSubManager can move from STOPPING to STOPPED. */
-    UA_PubSubManager_checkStopped(psm);
-    return ret;
+    return UA_WriterGroup_addPublishCallback(psm, wg);
 }
 
 static UA_StatusCode
@@ -1643,35 +1541,6 @@ UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId writerGroup) {
         res = UA_WriterGroup_remove(psm, wg);
     else
         res = UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return res;
-}
-
-UA_StatusCode
-UA_Server_enableWriterGroup(UA_Server *server, const UA_NodeId writerGroup)  {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
-    UA_StatusCode res =
-        (wg) ? UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL)
-             :  UA_STATUSCODE_BADINTERNALERROR;
-    unlockServer(server);
-    return res;
-}
-
-UA_StatusCode
-UA_Server_disableWriterGroup(UA_Server *server,
-                             const UA_NodeId writerGroup) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
-    UA_StatusCode res =
-        (wg) ? UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED)
-             :  UA_STATUSCODE_BADINTERNALERROR;
     unlockServer(server);
     return res;
 }

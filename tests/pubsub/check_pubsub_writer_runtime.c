@@ -1169,10 +1169,30 @@ START_TEST(UnsupportedJsonDataSetHeadersAreRejected) {
 } END_TEST
 #endif
 
+START_TEST(EnableAllWriterPropagation) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    wg->head.state = first->head.state = second->head.state = UA_PUBSUBSTATE_DISABLED;
+    WaitingChild child = {&wg->head, 0};
+    wg->config.customStateMachine = acceptState;
+    first->config.customStateMachine = failOnResume;
+    first->config.context = &child;
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server),
+                      UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(first->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(second->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(child.calls, 2);
+    first->config.customStateMachine = NULL;
+    first->config.context = NULL;
+} END_TEST
+
 int main(void) {
     Suite *suite = suite_create("PubSub writer runtime");
     TCase *tc = tcase_create("Writer");
     tcase_add_checked_fixture(tc, setup, teardown);
+    tcase_add_test(tc, EnableAllWriterPropagation);
     tcase_add_test(tc, SampledFieldCannotBeRemoved);
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);

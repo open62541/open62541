@@ -152,24 +152,6 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *reader
     return UA_STATUSCODE_BADNOTFOUND;
 }
 
-UA_DataSetReader *
-UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id) {
-    if(!psm)
-        return NULL;
-    UA_PubSubConnection *psc;
-    TAILQ_FOREACH(psc, &psm->connections, listEntry) {
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &psc->readerGroups, listEntry) {
-            UA_DataSetReader *dsr;
-            LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                if(UA_NodeId_equal(&id, &dsr->head.identifier))
-                    return dsr;
-            }
-        }
-    }
-    return NULL;
-}
-
 static UA_StatusCode
 validateDSRConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     /* Check if used dataSet metaData is valid in context of the rest of the config */
@@ -826,8 +808,7 @@ updateTargetValues(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         if(res == UA_STATUSCODE_GOOD)
             res = writeTargetFallback(psm->drv.server, &tvs->targetVariables[i], &wv);
         UA_DataValue_clear(&wv.value);
-        if(res != UA_STATUSCODE_GOOD)
-            result = res;
+        recordFirstFailure(&result, res);
     }
     return result;
 }
@@ -872,102 +853,53 @@ resetReception(UA_DataSetReader *dsr) {
     clearStreams(dsr);
 }
 
+void
+UA_DataSetReader_stop(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
+    dsr->processing = false;
+    resetReception(dsr);
+    stopReceiveTimer(psm, dsr);
+}
+
 UA_StatusCode
-UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                                UA_PubSubState targetState, UA_StatusCode errorReason) {
-    /* Run beforeStateChangeCallback in the DataSetReader's session.
-     * The application can change the target state and, if the component
-     * is disabled, its configuration. Take the state snapshot afterwards. */
-    UA_Server *server = psm->drv.server;
-    UA_StatusCode res =
-        UA_PubSubComponent_beforeStateChange(server, &dsr->head, &targetState);
-    UA_PubSubState oldState = dsr->head.state;
-
-    /* Stack exhaustion still requires local cleanup. */
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_failStateChange(&dsr->head);
-        dsr->processing = false;
-        if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
-            resetReception(dsr);
-            stopReceiveTimer(psm, dsr);
-        }
-        return res;
-    }
-
+UA_DataSetReader_start(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     UA_ReaderGroup *rg = dsr->linkedReaderGroup;
-    UA_assert(rg);
-
-    /* A custom reader manages its own receive timer and target updates.
-     * It still shares sequence cleanup and state notification below. */
-    if(dsr->config.customStateMachine) {
-        UA_SESSION_CALLBACK(server,
-            res = dsr->config.customStateMachine(server, dsr->head.identifier,
-                                                 dsr->config.context,
-                                                 &dsr->head.state, targetState));
-        if(res != UA_STATUSCODE_GOOD)
-            errorReason = res;
-        goto finalize_state_machine;
-    }
-
-    /* Internal state machine */
-    switch(targetState) {
-        /* Disabled */
-    case UA_PUBSUBSTATE_DISABLED:
-    case UA_PUBSUBSTATE_ERROR:
-        dsr->head.state = targetState;
-        break;
-
-        /* Enabled */
-    case UA_PUBSUBSTATE_PAUSED:
-    case UA_PUBSUBSTATE_PREOPERATIONAL:
-    case UA_PUBSUBSTATE_OPERATIONAL:
-        /* An enabled reader follows its group. Pause it while the group
-         * is unavailable so it can resume without another enable request. */
-        dsr->head.state = UA_PubSubState_fromParent(rg->head.state);
-        /* A sibling may have started the group. Wait for our own key
-         * frame before starting the receive timer. */
-        if(dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL && !dsr->hasReceived)
-            dsr->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
-        break;
-
-    default:
-        dsr->head.state = UA_PUBSUBSTATE_ERROR;
-        res = UA_STATUSCODE_BADINTERNALERROR;
-        errorReason = res;
-        break;
-    }
+    /* Wait for a key frame before starting the receive timer */
+    dsr->head.state = UA_PubSubState_fromParent(rg->head.state);
+    if(dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL && !dsr->hasReceived)
+        dsr->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
 
     /* Only an Operational reader can time out waiting for a message. */
     if(dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL)
         startReceiveTimer(psm, dsr);
     else
         stopReceiveTimer(psm, dsr);
+    return UA_STATUSCODE_GOOD;
+}
 
+UA_StatusCode
+UA_DataSetReader_settle(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                        UA_PubSubState oldState) {
     /* Apply the fallback value or status once on entry into each inactive
      * state. Re-evaluating the same state must leave later writes intact.
-     * PreOperational is inactive only for a reader that was Operational. */
-    if(dsr->head.state != oldState && dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-       (dsr->head.state != UA_PUBSUBSTATE_PREOPERATIONAL ||
-        oldState == UA_PUBSUBSTATE_OPERATIONAL)) {
+     * PreOperational is inactive only for a reader that was Operational.
+     * A custom reader manages its own receive timer and target updates. */
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_PubSubState state = dsr->head.state;
+    if(!dsr->config.customStateMachine && state != oldState &&
+       state != UA_PUBSUBSTATE_OPERATIONAL &&
+       (state != UA_PUBSUBSTATE_PREOPERATIONAL || oldState == UA_PUBSUBSTATE_OPERATIONAL)) {
         /* Translate the inactive reader state into target quality: out of
          * service for Disabled or Paused, otherwise a communication failure. */
-        UA_StatusCode badStatus = (dsr->head.state == UA_PUBSUBSTATE_DISABLED ||
-                                   dsr->head.state == UA_PUBSUBSTATE_PAUSED) ?
+        UA_StatusCode badStatus = (state == UA_PUBSUBSTATE_DISABLED ||
+                                   state == UA_PUBSUBSTATE_PAUSED) ?
             UA_STATUSCODE_BADOUTOFSERVICE : UA_STATUSCODE_BADNOCOMMUNICATION;
-        UA_StatusCode targetResult = updateTargetValues(psm, dsr, badStatus);
-        if(targetResult != UA_STATUSCODE_GOOD)
-            res = targetResult;
+        res = updateTargetValues(psm, dsr, badStatus);
     }
 
- finalize_state_machine:
     if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
         dsr->processing = false;
         resetReception(dsr);
     }
-
-    /* Report the cause of the transition (e.g. a receive timeout) even
-     * if a target write failed. Return the write error to the caller. */
-    UA_PubSubComponent_endStateChange(psm, &dsr->head, oldState, errorReason);
     return res;
 }
 
@@ -1417,36 +1349,6 @@ UA_Server_getDataSetReaderState(UA_Server *server, const UA_NodeId dsrId,
     }
     unlockServer(server);
     return res;
-}
-
-UA_StatusCode
-UA_Server_enableDataSetReader(UA_Server *server, const UA_NodeId dsrId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    UA_StatusCode ret = dsr ?
-        UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_OPERATIONAL,
-                                        UA_STATUSCODE_GOOD) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
-}
-
-UA_StatusCode
-UA_Server_disableDataSetReader(UA_Server *server, const UA_NodeId dsrId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    UA_StatusCode ret = dsr ?
-        UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_DISABLED,
-                                        UA_STATUSCODE_GOOD) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
 }
 
 UA_StatusCode

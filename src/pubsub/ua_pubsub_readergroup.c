@@ -23,23 +23,6 @@
 static UA_StatusCode
 UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_Boolean validate);
 
-static void
-UA_ReaderGroup_disconnect(UA_ReaderGroup *rg);
-
-UA_ReaderGroup *
-UA_ReaderGroup_find(UA_PubSubManager *psm, const UA_NodeId id) {
-    if(!psm)
-        return NULL;
-    UA_PubSubConnection *psc;
-    TAILQ_FOREACH(psc, &psm->connections, listEntry) {
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &psc->readerGroups, listEntry) {
-            if(UA_NodeId_equal(&id, &rg->head.identifier))
-                return rg;
-        }
-    }
-    return NULL;
-}
 
 /* ReaderGroup Config Handling */
 
@@ -308,104 +291,21 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 }
 
 UA_StatusCode
-UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                              UA_PubSubState targetState) {
-    if(rg->deleteFlag && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, rg, "Can only disable a component pending deletion");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* Run beforeStateChangeCallback in the ReaderGroup's session.
-     * The application can change the target state and, if the component
-     * is disabled, its configuration. Take the state snapshot afterwards. */
-    UA_Server *server = psm->drv.server;
-    UA_StatusCode ret =
-        UA_PubSubComponent_beforeStateChange(server, &rg->head, &targetState);
-    UA_PubSubState oldState = rg->head.state;
-    UA_PubSubConnection *connection = rg->linkedConnection;
-
-    /* Stack exhaustion still requires local cleanup. */
-    if(ret != UA_STATUSCODE_GOOD) {
-        UA_Boolean changed = UA_PubSubComponent_failStateChange(&rg->head);
-        if(rg->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_ReaderGroup_disconnect(rg);
-        if(changed)
-            goto propagate;
-        return ret;
-    }
-
-    /* A custom state machine manages the ReaderGroup's own resources.
-     * The common finalization below still takes care of its children. */
-    if(rg->config.customStateMachine) {
-        UA_SESSION_CALLBACK(server,
-            ret = rg->config.customStateMachine(server, rg->head.identifier, rg->config.context,
-                                                &rg->head.state, targetState));
-        goto finalize_state_machine;
-    }
-
-    /* Internal state machine */
-    switch(targetState) {
-        /* Disabled or Error */
-    case UA_PUBSUBSTATE_DISABLED:
-    case UA_PUBSUBSTATE_ERROR:
-        rg->head.state = targetState;
+UA_ReaderGroup_start(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
+    if(!UA_PubSubConnection_isReady(psm, rg->linkedConnection)) {
+        rg->head.state = UA_PUBSUBSTATE_PAUSED;
         UA_ReaderGroup_disconnect(rg);
-        break;
-
-        /* Enabled */
-    case UA_PUBSUBSTATE_PAUSED:
-    case UA_PUBSUBSTATE_PREOPERATIONAL:
-    case UA_PUBSUBSTATE_OPERATIONAL:
-        if(!UA_PubSubConnection_isReady(psm, connection)) {
-            if(psm->drv.state != UA_LIFECYCLESTATE_STARTED && oldState != UA_PUBSUBSTATE_PAUSED)
-                UA_LOG_WARNING_PUBSUB(psm->logging, rg,
-                                      "Cannot enable the ReaderGroup while the "
-                                      "server is not running -> Paused State");
-            rg->head.state = UA_PUBSUBSTATE_PAUSED;
-            UA_ReaderGroup_disconnect(rg);
-            break;
-        }
-
-        /* Connect RG-specific connections. For example for MQTT. */
-        ret = UA_ReaderGroup_connect(psm, rg, false);
-
-        /* A secured group waits for its first key. Installing the key runs
-         * the state machine again. */
-        rg->head.state = (rg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
-                          !rg->securityPolicyContext) ?
-            UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_OPERATIONAL;
-        break;
-
-        /* Unknown case */
-    default:
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        break;
+        return UA_STATUSCODE_GOOD;
     }
 
-    /* Failure */
-    if(ret != UA_STATUSCODE_GOOD) {
-        rg->head.state = UA_PUBSUBSTATE_ERROR;
-        UA_ReaderGroup_disconnect(rg);
-    }
+    /* A secured group waits for its first key. Installing the key runs the
+     * state machine again. */
+    rg->head.state = (rg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
+                      !rg->securityPolicyContext) ?
+        UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_OPERATIONAL;
 
- finalize_state_machine:
-    /* Only the outermost call reports a change to the application. Restore
-     * the caller's session even on a recursive call or an unchanged state. */
-    if(!UA_PubSubComponent_endStateChange(psm, &rg->head, oldState, ret))
-        return ret;
-
- propagate: {
-        /* Each reader runs in its own session. Use its current state as
-         * the target so a group transition never enables a disabled reader. */
-        UA_DataSetReader *dsr, *next;
-        LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, next)
-            UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
-    }
-
-    /* During shutdown the last channel may just have closed. Recheck
-     * whether the PubSubManager can move from STOPPING to STOPPED. */
-    UA_PubSubManager_checkStopped(psm);
-    return ret;
+    /* Connect RG-specific connections. For example for MQTT. */
+    return UA_ReaderGroup_connect(psm, rg, false);
 }
 
 UA_StatusCode
@@ -1084,7 +984,7 @@ UA_ReaderGroup_connectMQTT(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     return res;
 }
 
-static void
+void
 UA_ReaderGroup_disconnect(UA_ReaderGroup *rg) {
     UA_PubSubConnection *c = rg->linkedConnection;
     if(!c)
@@ -1226,34 +1126,6 @@ UA_Server_setReaderGroupActivateKey(UA_Server *server,
     return ret;
 }
 #endif
-
-UA_StatusCode
-UA_Server_enableReaderGroup(UA_Server *server, const UA_NodeId readerGroupId){
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
-    UA_StatusCode ret = (rg) ?
-        UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
-}
-
-UA_StatusCode
-UA_Server_disableReaderGroup(UA_Server *server, const UA_NodeId readerGroupId){
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
-    UA_StatusCode ret = (rg) ?
-        UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
-}
 
 UA_StatusCode
 UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,

@@ -250,9 +250,10 @@ typedef enum  {
  * to DISABLED. The PAUSED WriterGroup automatically returns to OPERATIONAL once
  * the parent PubSubConnection becomes OPERATIONAL again. */
 
-/* Enable all PubSub components. They are triggered in the following order:
- * DataSetWriter, WriterGroups, DataSetReader, ReaderGroups, PubSubConnections.
- * Returns the ORed statuscodes from enabling the individual components. */
+/* Enable components from the leaves up, visiting readers before writers
+ * on each connection. After manager startup succeeds, attempt every component
+ * and return the first failure, including failures during propagation to
+ * children, or Good if all succeeded. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_enableAllPubSubComponents(UA_Server *server);
 

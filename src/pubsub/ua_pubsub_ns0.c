@@ -175,9 +175,9 @@ findPubSubComponentFromStatus(UA_Server *server, const UA_NodeId *id,
         UA_NodeId type = UA_NODEID_NUMERIC(0, types[i]);
         if(!UA_NodeId_equal(&ref->typeDefinition.nodeId, &type))
             continue;
-        *component = UA_PubSubComponent_find(psm, &ref->nodeId.nodeId);
-        res = (*component && (*component)->componentType == i) ?
-            UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
+        *component = UA_PubSubComponent_findByType(psm, ref->nodeId.nodeId,
+                                                   (UA_PubSubComponentType)i);
+        res = *component ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
         break;
     }
     UA_BrowseResult_clear(&br);
@@ -206,26 +206,6 @@ pubSubStateVariableDataSourceRead(UA_Server *server, const UA_NodeId *sessionId,
 }
 
 static UA_StatusCode
-setPubSubComponentState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
-                        UA_PubSubState target) {
-    switch(head->componentType) {
-    case UA_PUBSUBCOMPONENT_CONNECTION:
-        return UA_PubSubConnection_setPubSubState(psm, (UA_PubSubConnection*)head, target);
-    case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        return UA_WriterGroup_setPubSubState(psm, (UA_WriterGroup*)head, target);
-    case UA_PUBSUBCOMPONENT_READERGROUP:
-        return UA_ReaderGroup_setPubSubState(psm, (UA_ReaderGroup*)head, target);
-    case UA_PUBSUBCOMPONENT_DATASETREADER:
-        return UA_DataSetReader_setPubSubState(psm, (UA_DataSetReader*)head, target,
-                                               UA_STATUSCODE_GOOD);
-    case UA_PUBSUBCOMPONENT_DATASETWRITER:
-        return UA_DataSetWriter_setPubSubState(psm, (UA_DataSetWriter*)head, target);
-    default:
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
-}
-
-static UA_StatusCode
 setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
                        UA_Boolean enabled) {
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -239,17 +219,13 @@ setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
     if(!head) {
         if(enabled != (psm->drv.state == UA_LIFECYCLESTATE_STOPPED))
             return UA_STATUSCODE_BADINVALIDSTATE;
-        if(enabled)
-            return psm->drv.start(&psm->drv);
-        psm->drv.stop(&psm->drv);
-        return UA_STATUSCODE_GOOD;
+        return UA_PubSubManager_setEnabled(psm, enabled);
     }
 
     /* The information-model method is intentionally not idempotent. */
     if(enabled != (head->state == UA_PUBSUBSTATE_DISABLED))
         return UA_STATUSCODE_BADINVALIDSTATE;
-    return setPubSubComponentState(psm, head, enabled ? UA_PUBSUBSTATE_OPERATIONAL :
-                                                       UA_PUBSUBSTATE_DISABLED);
+    return UA_PubSubComponent_setEnabled(psm, head, enabled);
 }
 
 static UA_StatusCode
@@ -308,8 +284,7 @@ componentForField(PropertyLookup *lookup, UA_NodeId id) {
     default:
         return NULL;
     }
-    UA_PubSubComponentHead *head = UA_PubSubComponent_find(lookup->psm, &id);
-    return (head && head->componentType == type) ? head : NULL;
+    return UA_PubSubComponent_findByType(lookup->psm, id, type);
 }
 
 static void
@@ -1358,7 +1333,7 @@ disablePubSubComponent(UA_PubSubManager *psm, const UA_NodeId nodeId) {
     UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &nodeId);
     if(!head)
         return UA_STATUSCODE_GOOD;
-    return setPubSubComponentState(psm, head, UA_PUBSUBSTATE_DISABLED);
+    return UA_PubSubComponent_setEnabled(psm, head, false);
 }
 
 static UA_StatusCode

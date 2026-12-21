@@ -3,6 +3,21 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Enabling PubSub components
+
+`UA_Server_enableAllPubSubComponents` now returns the first failure,
+including failures propagated to child components, while continuing to
+enable the remaining components. Combining status codes with
+bitwise OR could previously report an unrelated error. The `Enable` method of
+the PublishSubscribe object also returns the first failed connection.
+
+ReaderGroups now come before WriterGroups when all components are enabled and
+in the result of `UA_Server_getPubSubComponentChildren`.
+
+When PubSub is disabled as a whole or the server shuts down, the state change
+callback receives BadShutdown as the reason for all components. Previously
+only DataSetReaders reported it.
+
 ### Local session attributes
 
 `UA_Server_createSession` now takes an initial attribute map before the

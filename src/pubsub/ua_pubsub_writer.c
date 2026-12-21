@@ -39,24 +39,6 @@ UA_DataSetWriterConfig_copy(const UA_DataSetWriterConfig *src,
     return retVal;
 }
 
-UA_DataSetWriter *
-UA_DataSetWriter_find(UA_PubSubManager *psm, const UA_NodeId id) {
-    if(!psm)
-        return NULL;
-    UA_PubSubConnection *c;
-    TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        UA_WriterGroup *wg;
-        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            UA_DataSetWriter *dsw;
-            LIST_FOREACH(dsw, &wg->writers, listEntry) {
-                if(UA_NodeId_equal(&id, &dsw->head.identifier))
-                    return dsw;
-            }
-        }
-    }
-    return NULL;
-}
-
 void
 UA_DataSetWriterConfig_clear(UA_DataSetWriterConfig *pdsConfig) {
     UA_String_clear(&pdsConfig->name);
@@ -84,76 +66,20 @@ UA_DataSetWriter_setConfigurationFrozen(UA_DataSetWriter *dsw, UA_Boolean frozen
 
 /* A stopped writer needs a fresh baseline, even if session entry failed.
  * Keep the wire sequence number continuous across a restart. */
-static void
+void
 UA_DataSetWriter_stop(UA_DataSetWriter *dsw) {
     dsw->intervalsUntilKeyFrame = 0;
     UA_DataSetWriter_setConfigurationFrozen(dsw, false);
 }
 
-UA_StatusCode
-UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
-                                UA_PubSubState targetState) {
-    /* Run beforeStateChangeCallback in the DataSetWriter's session.
-     * The application can change the target state and, if the component
-     * is disabled, its configuration. Take the state snapshot afterwards. */
-    UA_Server *server = psm->drv.server;
-    UA_StatusCode res =
-        UA_PubSubComponent_beforeStateChange(server, &dsw->head, &targetState);
-    UA_PubSubState oldState = dsw->head.state;
-
-    /* Stack exhaustion still requires local cleanup. */
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_failStateChange(&dsw->head);
-        if(dsw->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_DataSetWriter_stop(dsw);
-        return res;
-    }
-
-    UA_WriterGroup *wg = dsw->linkedWriterGroup;
-    UA_assert(wg);
-
-    /* Custom state machine */
-    if(dsw->config.customStateMachine) {
-        UA_SESSION_CALLBACK(server,
-            res = dsw->config.customStateMachine(server, dsw->head.identifier, dsw->config.context,
-                                                 &dsw->head.state, targetState));
-        goto finalize_state_machine;
-    }
-
-    /* Internal state machine */
-    switch(targetState) {
-        /* Disabled */
-    case UA_PUBSUBSTATE_DISABLED:
-    case UA_PUBSUBSTATE_ERROR:
-        dsw->head.state = targetState;
-        break;
-
-        /* Enabled */
-    case UA_PUBSUBSTATE_PAUSED:
-    case UA_PUBSUBSTATE_PREOPERATIONAL:
-    case UA_PUBSUBSTATE_OPERATIONAL:
-        /* An enabled writer follows its group. Pause it while the group
-         * is unavailable so it can resume without another enable request. */
-        dsw->head.state = UA_PubSubState_fromParent(wg->head.state);
-        break;
-
-    default:
-        dsw->head.state = UA_PUBSUBSTATE_ERROR;
-        res = UA_STATUSCODE_BADINTERNALERROR;
-        break;
-    }
-
- finalize_state_machine:
+void
+UA_DataSetWriter_settle(UA_DataSetWriter *dsw) {
     /* Both state machines retain the baseline and the hold on the
      * PublishedDataSet across a pause. Other writers have their own holds. */
     if(UA_PubSubState_isEnabled(dsw->head.state))
         UA_DataSetWriter_setConfigurationFrozen(dsw, true);
     else
         UA_DataSetWriter_stop(dsw);
-
-    /* Notify the application only on a change, then restore the caller. */
-    UA_PubSubComponent_endStateChange(psm, &dsw->head, oldState, res);
-    return res;
 }
 
 /* Validate before changing the configuration or list. On update, ignore
@@ -809,34 +735,6 @@ UA_Server_getDataSetWriterState(UA_Server *server, const UA_NodeId dswId,
     }
     unlockServer(server);
     return res;
-}
-
-UA_StatusCode
-UA_Server_enableDataSetWriter(UA_Server *server, const UA_NodeId dswId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
-    UA_StatusCode ret = (dsw) ?
-        UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_OPERATIONAL) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
-}
-
-UA_StatusCode
-UA_Server_disableDataSetWriter(UA_Server *server, const UA_NodeId dswId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
-    UA_StatusCode ret = (dsw) ?
-        UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_DISABLED) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
 }
 
 UA_StatusCode

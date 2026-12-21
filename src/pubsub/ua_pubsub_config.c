@@ -164,7 +164,7 @@ updatePubSubConfig(UA_PubSubManager *psm,
     if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED) {
         UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB,
                     "[UA_PubSubManager_updatePubSubConfig] Stopping PubSubManager before loading configuration");
-        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+        UA_PubSubManager_asyncStop(psm);
     }
 
     /* Clear the PubSubManager to load a new config.
@@ -223,7 +223,7 @@ updatePubSubConfig(UA_PubSubManager *psm,
     /* Start with all components disabled, then apply the saved flags once. */
     if(res == UA_STATUSCODE_GOOD && configurationParameters->enabled) {
         UA_assert(psm->drv.state == UA_LIFECYCLESTATE_STOPPED);
-        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
+        psm->drv.state = UA_LIFECYCLESTATE_STARTED;
         res = activateConfiguration(psm);
         if(res != UA_STATUSCODE_GOOD)
             psm->drv.stop(&psm->drv);

@@ -692,8 +692,8 @@ START_TEST(SinglePublishSubscribeDateTime) {
         size_t childrenSize;
         UA_Server_getPubSubComponentChildren(server, connectionId, &childrenSize, &children);
         ck_assert_uint_eq(childrenSize, 2);
-        ck_assert(UA_NodeId_equal(children + 0, &writerGroup));
-        ck_assert(UA_NodeId_equal(children + 1, &readerGroupId));
+        ck_assert(UA_NodeId_equal(children + 0, &readerGroupId));
+        ck_assert(UA_NodeId_equal(children + 1, &writerGroup));
         UA_Array_delete(children, childrenSize, &UA_TYPES[UA_TYPES_NODEID]);
 
         UA_Server_getPubSubComponentChildren(server, writerGroup, &childrenSize, &children);

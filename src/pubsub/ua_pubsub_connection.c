@@ -44,18 +44,6 @@ UA_PubSubConnectionConfig_copy(const UA_PubSubConnectionConfig *src,
     return res;
 }
 
-UA_PubSubConnection *
-UA_PubSubConnection_find(UA_PubSubManager *psm, const UA_NodeId id) {
-    if(!psm)
-        return NULL;
-    UA_PubSubConnection *c;
-    TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(UA_NodeId_equal(&id, &c->head.identifier))
-            break;
-    }
-    return c;
-}
-
 void
 UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *connectionConfig) {
     UA_PublisherId_clear(&connectionConfig->publisherId);
@@ -395,125 +383,18 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
     c->receiveQueue = NULL;
 }
 
-static void
-UA_PubSubConnection_disconnect(UA_PubSubConnection *c);
-
+/* A connection can be Operational even with no groups attached. Open send or
+ * receive channels only when a group needs them. The transport may report
+ * completion after this call returns. */
 UA_StatusCode
-UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c,
-                                   UA_PubSubState targetState) {
-    if(c->deleteFlag && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, c, "Can only disable a component pending deletion");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* Run beforeStateChangeCallback in the PubSubConnection's session.
-     * The application can change the target state and, if the component
-     * is disabled, its configuration. Take the state snapshot afterwards. */
-    UA_Server *server = psm->drv.server;
-    UA_StatusCode ret =
-        UA_PubSubComponent_beforeStateChange(server, &c->head, &targetState);
-    UA_PubSubState oldState = c->head.state;
-
-    /* Stack exhaustion still requires local cleanup. */
-    if(ret != UA_STATUSCODE_GOOD) {
-        UA_Boolean changed = UA_PubSubComponent_failStateChange(&c->head);
-        if(c->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_PubSubConnection_disconnect(c);
-        if(changed)
-            goto propagate;
-        return ret;
-    }
-
-    /* A custom state machine manages the PubSubConnection's own resources.
-     * The common finalization below still takes care of its children. */
-    if(c->config.customStateMachine) {
-        UA_SESSION_CALLBACK(server,
-            ret = c->config.customStateMachine(server, c->head.identifier, c->config.context,
-                                               &c->head.state, targetState));
-        goto finalize_state_machine;
-    }
-
-    /* Internal state machine */
-    switch(targetState) {
-        /* Disabled or Error */
-        case UA_PUBSUBSTATE_ERROR:
-        case UA_PUBSUBSTATE_DISABLED:
-            UA_PubSubConnection_disconnect(c);
-            c->head.state = targetState;
-            break;
-
-        case UA_PUBSUBSTATE_PAUSED:
-        case UA_PUBSUBSTATE_PREOPERATIONAL:
-        case UA_PUBSUBSTATE_OPERATIONAL:
-            /* Cannot go operational if the PubSubManager is not started */
-            if(psm->drv.state != UA_LIFECYCLESTATE_STARTED) {
-                /* Avoid repeat warnings */
-                if(oldState != UA_PUBSUBSTATE_PAUSED) {
-                    UA_LOG_WARNING_PUBSUB(psm->logging, c,
-                                          "Cannot enable the connection while the "
-                                          "server is not running -> Paused State");
-                }
-                c->head.state = UA_PUBSUBSTATE_PAUSED;
-                UA_PubSubConnection_disconnect(c);
-                break;
-            }
-
-            /* A connection can be Operational even with no groups attached.
-             * Open send or receive channels only when a group needs them.
-             * The transport may report completion after this call returns. */
-            c->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-            ret = UA_PubSubConnection_connect(psm, c, false);
-            break;
-
-            /* Unknown case */
-        default:
-            ret = UA_STATUSCODE_BADINTERNALERROR;
-            break;
-    }
-
-    /* Failure */
-    if(ret != UA_STATUSCODE_GOOD) {
-        c->head.state = UA_PUBSUBSTATE_ERROR;
+UA_PubSubConnection_start(UA_PubSubManager *psm, UA_PubSubConnection *c) {
+    if(psm->drv.state != UA_LIFECYCLESTATE_STARTED) {
+        c->head.state = UA_PUBSUBSTATE_PAUSED;
         UA_PubSubConnection_disconnect(c);
+        return UA_STATUSCODE_GOOD;
     }
-
- finalize_state_machine:
-    /* Only the outermost call reports a change to the application. Restore
-     * the caller's session even on a recursive call or an unchanged state. */
-    if(!UA_PubSubComponent_endStateChange(psm, &c->head, oldState, ret))
-        return ret;
-
- propagate: {
-        /* Ask each group to re-evaluate its own state in its own session.
-         * Passing the group's current state preserves the application's
-         * choice. A disabled group stays disabled. An enabled group can
-         * pause with the connection and resume when it comes back. */
-        UA_ReaderGroup *rg, *rgNext;
-        LIST_FOREACH_SAFE(rg, &c->readerGroups, listEntry, rgNext)
-            UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-        UA_WriterGroup *wg, *wgNext;
-        LIST_FOREACH_SAFE(wg, &c->writerGroups, listEntry, wgNext)
-            UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
-    }
-
-    /* During shutdown the last channel may just have closed. Recheck
-     * whether the PubSubManager can move from STOPPING to STOPPED. */
-    UA_PubSubManager_checkStopped(psm);
-    return ret;
-}
-
-static UA_StatusCode
-enablePubSubConnection(UA_PubSubManager *psm, const UA_NodeId connectionId) {
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
-    return (c) ? UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_OPERATIONAL)
-        : UA_STATUSCODE_BADNOTFOUND;
-}
-
-static UA_StatusCode
-disablePubSubConnection(UA_PubSubManager *psm, const UA_NodeId connectionId) {
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
-    return (c) ? UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED)
-        : UA_STATUSCODE_BADNOTFOUND;
+    c->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    return UA_PubSubConnection_connect(psm, c, false);
 }
 
 /***********************/
@@ -599,7 +480,7 @@ UA_PubSubConnection_attachSendConnection(UA_PubSubManager *psm,
     return UA_STATUSCODE_GOOD;
 }
 
-static void
+void
 UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {
     if(!c->cm)
         return;
@@ -981,30 +862,6 @@ UA_Server_removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
         return UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
     UA_StatusCode res = removePubSubConnection(server, cId);
-    unlockServer(server);
-    return res;
-}
-
-UA_StatusCode
-UA_Server_enablePubSubConnection(UA_Server *server, const UA_NodeId cId) {
-    if(!server)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_StatusCode res = (psm) ?
-        enablePubSubConnection(psm, cId) : UA_STATUSCODE_BADINTERNALERROR;
-    unlockServer(server);
-    return res;
-}
-
-UA_StatusCode
-UA_Server_disablePubSubConnection(UA_Server *server, const UA_NodeId cId) {
-    if(!server)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_StatusCode res = (psm) ?
-        disablePubSubConnection(psm, cId) : UA_STATUSCODE_BADINTERNALERROR;
     unlockServer(server);
     return res;
 }

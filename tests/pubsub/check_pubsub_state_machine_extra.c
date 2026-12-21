@@ -236,7 +236,7 @@ START_TEST(Connection_EnableWhilePubSubManagerStopped_GoesToPaused) {
     addMinimalDataSetWriter();
 
     UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+    UA_PubSubManager_asyncStop(psm);
     ck_assert_int_ne(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
 
     UA_StatusCode res =
