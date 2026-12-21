@@ -230,35 +230,35 @@ UA_EXPORT void
 UA_Server_disableAllPubSubComponents(UA_Server *server);
 
 /**
- * The default implementation of the state machines manages resources via the
- * configured EventLoop. Most notably these are connections (sockets) and timed
- * callbacks. A *custom state machine* can be configured when these resources
- * needto be managed outside of the EventLoop. An example are realtime-capable
- * connections that should not end up in the same ``select`` syscall as the
- * server TCP connections. Custom state machines are set in the configuration
- * structure of the individual PubSubComponents. The custom state machine only
- * needs to handle the state of its "local" PubSubComponent. The open62541
- * implementation automatically triggers the child PubSubComponents after a
- * state change.
+ * PubSub Custom State Machine
+ * ---------------------------
+ * Connections, groups, writers and readers share the configuration fields
+ * below. Leave customStateMachine NULL to use the default EventLoop resources.
+ * For example, a realtime application can supply its own state machine to
+ * manage sockets and periodic callbacks outside the server's EventLoop.
  *
- * The following definitions are part of the configuration for all active
- * PubSubComponents (not the dataset PubSubComponents). */
+ * The callback receives the
+ * requested ``targetState`` and the current state in ``*state``. Store the
+ * resulting state there. On failure, set it to Error and return a bad
+ * status code.
+ * Each state machine manages only its own component. The server notifies the
+ * application of state changes and then re-evaluates the children. */
+
+typedef UA_StatusCode
+(*UA_PubSubStateMachine)(UA_Server *server, UA_NodeId componentId,
+                         void *componentContext, UA_PubSubState *state,
+                         UA_PubSubState targetState);
 
 #define UA_PUBSUBCOMPONENT_COMMON                                     \
     UA_String name; /* For logging and in the information model */    \
     void *context;  /* Custom pointer forwarded to callbacks */       \
     UA_Boolean enabled; /* Component is auto-enabled at creation */   \
-                                                                      \
-    /* The custom state machine callback is optional (can be */       \
-    /* NULL). It gets called with a request to change the state to */ \
-    /* targetState. The state pointer has the old (and afterwards */  \
-    /* the new) state. When the state machine returns a bad */        \
-    /* statuscode, the state must be set to ERROR before. */          \
-    UA_StatusCode (*customStateMachine)(UA_Server *server,            \
-                                        const UA_NodeId componentId,  \
-                                        void *componentContext,       \
-                                        UA_PubSubState *state,        \
-                                        UA_PubSubState targetState);  \
+    UA_PubSubStateMachine customStateMachine;
+
+/* Retained for applications declaring their own context and callback pair. */
+#define UA_PUBSUB_COMPONENT_CONTEXT                                   \
+    void *context;                                                    \
+    UA_PubSubStateMachine customStateMachine;
 
 /**
  * Global PubSub Configuration
@@ -304,33 +304,9 @@ typedef struct {
 } UA_PubSubConfiguration;
 
 /**
- * PubSub Custom State Machine
- * ---------------------------
- * All PubSubComponents (Connection, Reader, ReaderGroup, ...) have a two
- * configuration items in common: A void context-pointer and a callback to
- * override the default state machine with a custom implementation.
- *
- * When a custom state machine is set, then internally no sockets are opened and
- * no periodic callbacks are registered. All "active behavior" has to be
- * managed/configured entirely in the custom state machine. */
-
-/* The custom state machine callback is optional (can be NULL). It gets called
- * with a request to change the state targetState. The state pointer contains
- * the old (and afterwards the new) state. The notification stateChangeCallback
- * is called afterwards. When a bad statuscode is returned, the component must
- * be set to an ERROR state. */
-#define UA_PUBSUB_COMPONENT_CONTEXT                                   \
-    void *context;                                                    \
-    UA_StatusCode (*customStateMachine)(UA_Server *server,            \
-                                        const UA_NodeId componentId,  \
-                                        void *componentContext,       \
-                                        UA_PubSubState *state,        \
-                                        UA_PubSubState targetState);  \
-
-/**
- * The following methods are used to retrieve the metadata of PubSubComponents.
- * So gar they are implemented to operate only on the components with a state
- * machine (connection, ReaderGroup, Reder, WriterGroup, Writer). */
+ * PubSub Component Metadata
+ * -------------------------
+ * The following functions operate on connections, groups, readers and writers. */
 
 /* Get the component-type enum from the identifier */
 UA_EXPORT UA_StatusCode
