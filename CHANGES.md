@@ -27,7 +27,20 @@ the transition result, including errors from callbacks and target writes.
 
 Quiet intervals count toward the next key frame. Previously a DataSetWriter with
 delta frames sent no further key frame while its values did not change.
+Computing a WriterGroup offset table samples a key frame without advancing the
+publication schedule.
 Keep-alives announce the next data sequence number without consuming it.
+
+The offset table of a WriterGroup describes the packet that is sent, including
+promoted fields and without disabled DataSetWriters. The computation returns
+BadConfigurationError if the DataSetMessages require several packets. For
+several DataSetWriters, increase `maxEncapsulatedDataSetMessageCount` from its
+default of one. It returns BadEncodingLimitsExceeded if the packet is larger
+than `maxNetworkMessageSize`.
+
+A WriterGroup samples all writers before sending. Messages without a
+`networkMessageNumber` or `dataSetOffset` are ordered by the writer id.
+Promoted fields still have their own packet.
 
 ### PubSub receive behavior
 
