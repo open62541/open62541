@@ -18,35 +18,22 @@
 #include <stdio.h>
 #include <check.h>
 #include "testing_clock.h"
-#include "thread_wrapper.h"
 #include "test_helpers.h"
 #include "server/ua_services.h"
 #include "client/ua_client_internal.h"
 #include "server/ua_server_internal.h"
 
 static UA_Server *server;
-static UA_atomic(uintptr_t) running;
-static THREAD_HANDLE server_thread;
-
-THREAD_CALLBACK(serverloop) {
-    while(UA_atomic_load(&running))
-        UA_Server_run_iterate(server, true);
-    return 0;
-}
 
 static void setup(void) {
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
-    UA_atomic_store(&running, true);
-    UA_Server_run_startup(server);
-    THREAD_CREATE(server_thread, serverloop);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
 }
 
 static void teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
-    UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 static void setup_serveronly(void) {
@@ -647,8 +634,8 @@ START_TEST(diagnostics_changingSamplingInterval) {
 /* === Session-specific diagnostics === */
 START_TEST(session_diagnosticsMultipleSessions) {
     /* Create multiple sessions and verify diagnostics count increases */
-    UA_Client *client1 = UA_Client_newForUnitTest();
-    UA_Client *client2 = UA_Client_newForUnitTest();
+    UA_Client *client1 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *client2 = UA_Client_newForUnitTestWithServer(server);
 
     UA_StatusCode ret1 = UA_Client_connect(client1, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(ret1, UA_STATUSCODE_GOOD);
@@ -675,7 +662,7 @@ START_TEST(session_diagnosticsMultipleSessions) {
 /* The server-defined session object uses the server namespace, the children
  * keep the BrowseNames of their InstanceDeclarations (Part 3, 6.4.1) */
 START_TEST(session_diagnostics_browseNames) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -710,7 +697,7 @@ START_TEST(session_diagnostics_browseNames) {
 
 /* === Discovery tests (moved here for organization) === */
 START_TEST(client_findServers) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     size_t numServers = 0;
     UA_ApplicationDescription *servers = NULL;
     UA_StatusCode res = UA_Client_findServers(client,
@@ -725,7 +712,7 @@ START_TEST(client_findServers) {
 } END_TEST
 
 START_TEST(client_findServers_withFilter) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     size_t numServers = 0;
     UA_ApplicationDescription *servers = NULL;
     UA_String uri = UA_STRING("urn:open62541.server.application");
@@ -750,7 +737,7 @@ START_TEST(client_findServers_withFilter) {
 } END_TEST
 
 START_TEST(client_getEndpoints) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     size_t numEndpoints = 0;
     UA_EndpointDescription *endpoints = NULL;
     UA_StatusCode res = UA_Client_getEndpoints(client,
@@ -765,7 +752,7 @@ START_TEST(client_getEndpoints) {
 
 /* === RegisterNodes / UnregisterNodes === */
 START_TEST(client_registerNodes) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -1096,7 +1083,7 @@ START_TEST(write_executable) {
 
 /* === Browse / BrowsePath edge cases === */
 START_TEST(browse_withSubtypes) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -1150,7 +1137,7 @@ START_TEST(browse_withSubtypes) {
 } END_TEST
 
 START_TEST(translateBrowsePath_multiElement) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -1190,7 +1177,7 @@ START_TEST(translateBrowsePath_multiElement) {
 } END_TEST
 
 START_TEST(translateBrowsePath_badPath) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -1287,7 +1274,7 @@ START_TEST(add_node_with_invalid_parent) {
 #ifdef UA_ENABLE_SUBSCRIPTIONS
 /* == Subscription diagnostics via client == */
 START_TEST(subscription_diagnostic_reads) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
@@ -1332,7 +1319,7 @@ START_TEST(subscription_diagnostic_reads) {
 } END_TEST
 
 START_TEST(subscription_diagnostic_entry_valueRank_scalar) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
