@@ -2930,6 +2930,14 @@ START_TEST(GetDataSetReaderStateInvalid) {
     ck_assert_int_eq(r, UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
+static void
+processMessage(UA_PubSubManager *psm, UA_DataSetReader *reader, UA_DataSetMessage *message) {
+    UA_NetworkMessage nm = {0};
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = message;
+    UA_DataSetReader_process(psm, reader, &nm);
+}
+
 START_TEST(DataSetReaderOverrideValueHandling) {
     static const UA_OverrideValueHandling modes[] = {
         UA_OVERRIDEVALUEHANDLING_DISABLED,
@@ -2992,7 +3000,7 @@ START_TEST(DataSetReaderOverrideValueHandling) {
         message.data.keyFrameFields = &field;
 
         lockServer(server);
-        UA_DataSetReader_process(psm, dsr, &message);
+        processMessage(psm, dsr, &message);
         unlockServer(server);
 
         /* Uncertain is usable and becomes the retained value. */
@@ -3000,13 +3008,13 @@ START_TEST(DataSetReaderOverrideValueHandling) {
         field.hasStatus = true;
         field.status = UA_STATUSCODE_UNCERTAIN;
         lockServer(server);
-        UA_DataSetReader_process(psm, dsr, &message);
+        processMessage(psm, dsr, &message);
         unlockServer(server);
 
         value = 20;
         field.status = UA_STATUSCODE_BADINTERNALERROR;
         lockServer(server);
-        UA_DataSetReader_process(psm, dsr, &message);
+        processMessage(psm, dsr, &message);
         unlockServer(server);
 
         UA_ReadValueId rvi;
@@ -3103,7 +3111,7 @@ START_TEST(DataSetReaderConfigurationVersionMatching) {
     message.data.keyFrameFields = &field;
 
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     UA_Variant out;
@@ -3117,7 +3125,7 @@ START_TEST(DataSetReaderConfigurationVersionMatching) {
     value = 42;
     message.header.configVersionMajorVersion = 7;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(UA_Server_readValue(server, nodeId32, &out),
@@ -3129,7 +3137,7 @@ START_TEST(DataSetReaderConfigurationVersionMatching) {
     message.header.configVersionMinorVersionEnabled = true;
     message.header.configVersionMinorVersion = 12;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_readValue(server, nodeId32, &out),
                       UA_STATUSCODE_GOOD);
@@ -3139,7 +3147,7 @@ START_TEST(DataSetReaderConfigurationVersionMatching) {
     value = 44;
     message.header.configVersionMinorVersion = 11;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_readValue(server, nodeId32, &out),
                       UA_STATUSCODE_GOOD);
@@ -3153,7 +3161,7 @@ START_TEST(DataSetReaderConfigurationVersionMatching) {
     message.header.configVersionMajorVersion = 99;
     message.header.configVersionMinorVersion = 100;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_readValue(server, nodeId32, &out),
                       UA_STATUSCODE_GOOD);
@@ -3226,7 +3234,7 @@ START_TEST(DataSetReaderMatchesConfiguredKeyFramePeriod) {
 
     /* A delta cannot establish the field-index baseline. */
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     UA_Variant out;
     UA_Variant_init(&out);
@@ -3247,14 +3255,14 @@ START_TEST(DataSetReaderMatchesConfiguredKeyFramePeriod) {
     message.fieldCount = 2;
     message.data.keyFrameFields = keyFields;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
 
     message.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
     message.fieldCount = 1;
     message.data.deltaFrameFields = &delta;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_readValue(server, nodeId32, &out),
                       UA_STATUSCODE_GOOD);
@@ -3264,8 +3272,8 @@ START_TEST(DataSetReaderMatchesConfiguredKeyFramePeriod) {
     /* A third consecutive delta exceeds KeyFrameCount=3 and is discarded. */
     deltaValue = 31;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_readValue(server, nodeId32, &out),
                       UA_STATUSCODE_GOOD);
@@ -3352,7 +3360,7 @@ START_TEST(TargetWriteUsesSynchronousFacade) {
     asyncWriteId = NULL;
     asyncWriteCanceled = NULL;
     lockServer(server);
-    UA_DataSetReader_process(psm, dsr, &message);
+    processMessage(psm, dsr, &message);
     unlockServer(server);
     ck_assert_ptr_ne(asyncWriteId, NULL);
     ck_assert_ptr_eq(asyncWriteCanceled, asyncWriteId);

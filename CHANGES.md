@@ -23,6 +23,14 @@ after loading a serialized configuration.
 `UA_Server_enableDataSetReader` and `UA_Server_disableDataSetReader` return
 the transition result, including errors from callbacks and target writes.
 
+### PubSub receive behavior
+
+Each DataSetReader becomes Operational with its own first compatible key
+frame. Other messages no longer start a waiting reader.
+
+A DataSetReader with a custom state machine receives data only once that
+state machine sets Operational. It also has to monitor receive timeouts.
+
 ### Application certificate types
 
 The GDS Receiver advertises the certificate types used by endpoints in the

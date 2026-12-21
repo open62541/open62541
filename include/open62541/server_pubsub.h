@@ -240,8 +240,10 @@ typedef enum  {
  * the OPERATIONAL state when the external conditions allow it. The
  * PREOPERATIONAL state indicates that necessary measures to become OPERATIONAL
  * have been taken, but the OPERATIONAL state has not yet been achieved. For
- * example, a ReaderGroup only becomes OPERATIONAL, once the first message for
- * it has been received.
+ * example, a ReaderGroup becomes OPERATIONAL on the first compatible key
+ * frame for any enabled DataSetReader. Each reader waits for its own key
+ * frame before starting receive monitoring. A heartbeat is a key frame
+ * for a reader with no fields and no targets.
  *
  * Notably, the state machines of the PubSubComponents are cascading. That is,
  * the state depends on the state of the parent component. For example, an
@@ -279,7 +281,11 @@ UA_Server_disableAllPubSubComponents(UA_Server *server);
  * resulting state there. On failure, set it to Error and return a bad
  * status code.
  * Each state machine manages only its own component. The server notifies the
- * application of state changes and then re-evaluates the children. */
+ * application of state changes and then re-evaluates the children.
+ *
+ * While a DataSetReader is PreOperational, each compatible key frame runs
+ * its state machine again. The message is delivered only if the reader and
+ * its ReaderGroup are Operational afterwards. Otherwise it is discarded. */
 
 typedef UA_StatusCode
 (*UA_PubSubStateMachine)(UA_Server *server, UA_NodeId componentId,

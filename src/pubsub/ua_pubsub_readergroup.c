@@ -368,7 +368,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         /* Connect RG-specific connections. For example for MQTT. */
         ret = UA_ReaderGroup_connect(psm, rg, false);
 
-        /* UA_ReaderGroup_process sets hasReceived on the first matching
+        /* The reader sets hasReceived on the first matching
          * message and runs this state machine again before delivery. A pause
          * preserves that history. Disable and Error reset it. */
         rg->head.state = (rg->hasReceived) ?
@@ -395,8 +395,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
 
  propagate: {
         /* Each reader runs in its own session. Use its current state as
-         * the target so the first matching message can start enabled readers
-         * without enabling readers the application disabled. */
+         * the target so a group transition never enables a disabled reader. */
         UA_DataSetReader *dsr, *next;
         LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, next)
             UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
@@ -457,81 +456,9 @@ UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     UA_Boolean processed = false;
     UA_DataSetReader *reader, *reader_tmp;
     LIST_FOREACH_SAFE(reader, &rg->readers, listEntry, reader_tmp) {
-        /* Check if the reader is enabled */
-        if(reader->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-           reader->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
-            continue;
-
-        /* Apply the reader's header filters before checking sequence history.
-         */
-        UA_StatusCode res = UA_DataSetReader_checkIdentifier(psm, reader, nm);
-        if(res != UA_STATUSCODE_GOOD)
-            continue;
-
-        /* Reject repeated or out-of-order NetworkMessages without advancing
-         * the accepted counter until a contained DataSetMessage is processed.
-         */
-        UA_Boolean gap;
-        if(nm->groupHeaderEnabled && nm->groupHeader.sequenceNumberEnabled &&
-           !UA_DataSetReader_checkSequence(psm, reader, nm, 0, false,
-                                           nm->groupHeader.sequenceNumber, 16, false, &gap))
-            continue;
-
-        /* Select the DataSetMessages for this reader. Headerless messages use
-         * the reader's configured writer id as their stream identity. */
-        UA_Boolean readerProcessed = false;
-        for(size_t i = 0; i < nm->messageCount; i++) {
-            UA_UInt16 writerId = nm->payloadHeaderEnabled ? nm->dataSetWriterIds[i] :
-                reader->config.dataSetWriterId;
-            if(nm->payloadHeaderEnabled && reader->config.dataSetWriterId != 0 &&
-               reader->config.dataSetWriterId != writerId)
-                continue;
-            UA_DataSetMessage *dsm = &nm->payload.dataSetMessages[i];
-            if(!dsm->header.dataSetMessageValid)
-                continue;
-
-            /* Check the writer's counter using the width of the message
-             * encoding. */
-            if(dsm->header.dataSetMessageSequenceNrEnabled) {
-                UA_Byte bits = rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON ? 32 : 16;
-                if(!UA_DataSetReader_checkSequence(psm, reader, nm, writerId, true,
-                        dsm->header.dataSetMessageSequenceNr, bits, false, &gap))
-                    continue;
-                /* A missing delta may have changed a field absent from this
-                 * delta. Recover only once a complete key frame arrives. */
-                if(gap && dsm->header.dataSetMessageType == UA_DATASETMESSAGE_DATADELTAFRAME)
-                    reader->receivedKeyFrame = false;
-            }
-
-            /* Promote the group when a matching message arrives, then let the
-             * reader validate the payload and update its targets. */
-            if(!rg->hasReceived) {
-                rg->hasReceived = true;
-                UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-            }
-            if(UA_DataSetReader_process(psm, reader, dsm)) {
-                readerProcessed = true;
-
-                /* Commit the writer's sequence number only for an accepted
-                 * payload. */
-                if(dsm->header.dataSetMessageSequenceNrEnabled) {
-                    UA_Byte bits = rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON ? 32 : 16;
-                    UA_DataSetReader_checkSequence(psm, reader, nm, writerId, true,
-                        dsm->header.dataSetMessageSequenceNr, bits, true, &gap);
-                }
-            }
-        }
-
-        /* Commit the group counter once, after at least one payload was
-         * accepted. */
-        if(readerProcessed) {
+        if(UA_DataSetReader_process(psm, reader, nm))
             processed = true;
-            if(nm->groupHeaderEnabled && nm->groupHeader.sequenceNumberEnabled)
-                UA_DataSetReader_checkSequence(psm, reader, nm, 0, false,
-                    nm->groupHeader.sequenceNumber, 16, true, &gap);
-        }
     }
-
     return processed;
 }
 

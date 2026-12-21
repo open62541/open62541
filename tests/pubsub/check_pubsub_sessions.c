@@ -797,6 +797,10 @@ START_TEST(WriterSessionFailureReleasesResources) {
 START_TEST(ComponentSessionPushFailure) {
     createExecutionSession();
     reader->config.sessionId = expectedSession;
+    reader->config.keyFrameCount = 6;
+    ck_assert(processSequence(1, 42, false, 17, 1, false));
+    ck_assert_ptr_nonnull(reader->streams);
+    ck_assert_uint_eq(reader->streams->remainingDeltas, 5);
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_StatusCode expected = UA_STATUSCODE_BADTOOMANYOPERATIONS;
@@ -806,8 +810,6 @@ START_TEST(ComponentSessionPushFailure) {
         ck_assert_uint_eq(pushSession(server, &server->adminSession), UA_STATUSCODE_GOOD);
 
     UA_Byte depth = server->sessionStackDepth;
-    reader->receivedKeyFrame = true;
-    reader->deltaFrameCounter = 5;
     /* Data operations fail without changing state. A transition selects
      * cleanup only for an active component, even if the stack is full. */
     ck_assert_uint_eq(UA_PubSubComponent_pushSession(server, &reader->head), expected);
@@ -817,8 +819,8 @@ START_TEST(ComponentSessionPushFailure) {
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
     ck_assert_uint_eq(server->sessionStackDepth, depth);
 
-    ck_assert(!reader->receivedKeyFrame);
-    ck_assert_uint_eq(reader->deltaFrameCounter, 0);
+    ck_assert_ptr_nonnull(reader->streams);
+    ck_assert_uint_eq(reader->streams->remainingDeltas, 0);
     reader->head.state = UA_PUBSUBSTATE_DISABLED;
     ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_OPERATIONAL,
                                                       UA_STATUSCODE_GOOD), expected);
@@ -1155,6 +1157,7 @@ onFirstMessage(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
 START_TEST(FirstMessageSessions) {
     createExecutionSession();
     reader->config.sessionId = expectedSession;
+    reader->hasReceived = false;
     reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
     readerGroup->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
     readerGroup->hasReceived = false;
@@ -1179,15 +1182,32 @@ disableOnFirstMessage(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
     *target = UA_PUBSUBSTATE_DISABLED;
 }
 
+START_TEST(FirstMessageWithOneSessionSlot) {
+    reader->hasReceived = false;
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
+
+    /* A running group only needs to activate this reader. The write
+     * reuses the stack slot released by the transition. */
+    ck_assert(processSequence(1, 42, false, 17, 1, false));
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    checkAdminRestored();
+    assertTarget(true, 42, UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(RejectedFirstMessage) {
+    reader->hasReceived = false;
     reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
     reader->config.messageReceiveTimeout = 100;
     UA_Boolean redirect = (_i != 0);
     if(redirect) {
         server->config.pubSubConfig.beforeStateChangeCallback = disableOnFirstMessage;
     } else {
-        /* Delivery can enter its session, but promotion needs one more slot. */
-        for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+        /* No session slot remains for the state transition. */
+        for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
             ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
     }
 
@@ -1197,13 +1217,13 @@ START_TEST(RejectedFirstMessage) {
         ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
         assertTarget(false, 0, UA_STATUSCODE_BADOUTOFSERVICE);
     } else {
-        for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+        for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
             ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
         assertTarget(true, 123, UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
-    ck_assert_ptr_null(reader->sequences);
+    ck_assert_ptr_null(reader->streams);
     checkAdminRestored();
 
     /* The rejected message did not consume its sequence number. */
@@ -1330,6 +1350,7 @@ int main(void) {
     tcase_add_loop_test(tc, ReaderTransitionResult, 0, 2);
     tcase_add_loop_test(tc, StateChangeSessions, 0, STATE_CHANGE_CASES);
     tcase_add_test(tc, FirstMessageSessions);
+    tcase_add_test(tc, FirstMessageWithOneSessionSlot);
     tcase_add_loop_test(tc, RejectedFirstMessage, 0, 2);
     tcase_add_loop_test(tc, ReceiveTimeoutSession, 0, 3);
     tcase_add_loop_test(tc, ManagementSession, 0, 2);

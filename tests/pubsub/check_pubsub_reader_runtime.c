@@ -122,6 +122,373 @@ START_TEST(UadpReaderFiltersAreEnforced) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
+static UA_ByteString
+encodeSample(UA_UInt16 groupId, UA_UInt16 number, UA_Int32 value, UA_Boolean network) {
+    UA_NetworkMessage nm = {0};
+    nm.version = 1;
+    nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    nm.payloadHeaderEnabled = true;
+    nm.messageCount = 1;
+    nm.dataSetWriterIds[0] = 17;
+    nm.groupHeaderEnabled = true;
+    nm.groupHeader.writerGroupIdEnabled = groupId != 0;
+    nm.groupHeader.writerGroupId = groupId;
+    nm.groupHeader.sequenceNumberEnabled = network;
+    nm.groupHeader.sequenceNumber = number;
+    UA_DataValue field = {0};
+    field.hasValue = true;
+    UA_Variant_setScalar(&field.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_DataSetMessage msg = {0};
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageSequenceNrEnabled = !network;
+    msg.header.dataSetMessageSequenceNr = number;
+    msg.fieldCount = 1;
+    msg.data.keyFrameFields = &field;
+    nm.payload.dataSetMessages = &msg;
+    UA_ByteString packet = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
+    return packet;
+}
+
+static void
+waitForFirstPacket(void) {
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STARTED);
+    readerGroup->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    readerGroup->head.state = reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    readerGroup->hasReceived = reader->hasReceived = false;
+    reader->config.messageReceiveTimeout = 100;
+}
+
+static void
+expectReaderActivation(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    ck_assert(UA_NodeId_equal(&id, &reader->head.identifier));
+    readerNotifications++;
+}
+
+START_TEST(ActiveGroupFirstPacket) {
+    /* A custom group can already be operational before the first packet.
+     * Only the waiting reader needs to enter its state machine. */
+    waitForFirstPacket();
+    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    readerNotifications = 0;
+    server->config.pubSubConfig.beforeStateChangeCallback = expectReaderActivation;
+    UA_ByteString packet = encodeSample(0, 1, 11, true);
+    injectPacket(packet);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert_uint_eq(readerNotifications, 1);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    assertTarget(true, 11, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&packet);
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+START_TEST(FailedGroupActivation) {
+    UA_DataSetReaderConfig config = {0};
+    config.name = UA_STRING("heartbeat reader");
+    config.dataSetWriterId = 18;
+    UA_NodeId sibling;
+    UA_NodeId group = readerGroup->head.identifier;
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, group, &config, &sibling),
+                      UA_STATUSCODE_GOOD);
+    waitForFirstPacket();
+    UA_ByteString first = encodeSample(0, 1, 11, true);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
+    injectPacket(first);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert(!readerGroup->hasReceived);
+    ck_assert(!reader->hasReceived);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+
+    /* A sibling can restart the group, but the failed reader must still
+     * wait for a retry of its own first key frame. */
+    ck_assert_uint_eq(UA_Server_enableReaderGroup(server, group), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, sibling), UA_STATUSCODE_GOOD);
+    UA_DataSetMessage heartbeat = {0};
+    heartbeat.header.dataSetMessageValid = true;
+    UA_NetworkMessage nm = {0};
+    nm.version = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.messageCount = 1;
+    nm.dataSetWriterIds[0] = 18;
+    nm.payload.dataSetMessages = &heartbeat;
+    UA_ByteString packet = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
+    injectPacket(packet);
+    UA_ByteString_clear(&packet);
+    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    injectPacket(first);
+    UA_ByteString_clear(&first);
+    ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
+    assertTarget(true, 11, UA_STATUSCODE_GOOD);
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+/* A matching writer id alone must not start receive monitoring. */
+START_TEST(FirstMessageVersion) {
+    UA_Boolean waiting = (_i == 0);
+    UA_DataSetReaderConfig siblingConfig;
+    memset(&siblingConfig, 0, sizeof(siblingConfig));
+    siblingConfig.name = UA_STRING("other reader");
+    siblingConfig.dataSetWriterId = 18;
+    siblingConfig.messageReceiveTimeout = 100;
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_NodeId siblingId;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, readerGroup->head.identifier,
+                                                 &siblingConfig, &siblingId),
+                      UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
+    UA_DataSetReader *sibling = UA_DataSetReader_find(psm, siblingId);
+    ck_assert_ptr_nonnull(sibling);
+    readerGroup->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    readerGroup->head.state = waiting ? UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_OPERATIONAL;
+    readerGroup->hasReceived = !waiting;
+    sibling->head.state = waiting ? UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_DISABLED;
+    reader->hasReceived = false;
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    reader->config.messageReceiveTimeout = 100;
+    reader->config.dataSetMetaData.configurationVersion.majorVersion = 7;
+    reader->config.dataSetMetaData.configurationVersion.minorVersion = 3;
+
+    UA_ConfigurationVersionDataType version = {8, 3};
+    ck_assert(!processVersionedSequence(1, 42, false, 17, 1, false, &version));
+    version.majorVersion = 7;
+    version.minorVersion = 4;
+    ck_assert(!processVersionedSequence(1, 42, false, 17, 1, false, &version));
+    ck_assert_uint_eq(readerGroup->hasReceived, !waiting);
+    ck_assert_uint_eq(readerGroup->head.state, waiting ? UA_PUBSUBSTATE_PREOPERATIONAL :
+                      UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    ck_assert_uint_eq(sibling->msgRcvTimeoutTimerId, 0);
+    ck_assert_ptr_null(reader->streams);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+
+    /* Retry the same sequence. Only the matching reader starts. */
+    version.minorVersion = 3;
+    ck_assert(processVersionedSequence(1, 42, false, 17, 1, false, &version));
+    ck_assert(readerGroup->hasReceived);
+    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_gt(reader->msgRcvTimeoutTimerId, 0);
+    ck_assert_uint_eq(sibling->msgRcvTimeoutTimerId, 0);
+    ck_assert_uint_eq(sibling->head.state, waiting ? UA_PUBSUBSTATE_PREOPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+    UA_DataSetMessage heartbeat = {0};
+    heartbeat.header.dataSetMessageValid = true;
+    UA_NetworkMessage nm = {0};
+    nm.messageCount = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 18;
+    nm.payload.dataSetMessages = &heartbeat;
+    lockServer(server);
+    ck_assert_uint_eq(UA_ReaderGroup_process(psm, readerGroup, &nm), waiting);
+    unlockServer(server);
+    ck_assert_uint_eq(sibling->msgRcvTimeoutTimerId != 0, waiting);
+
+    /* The group remains active. A fresh enable still needs a new key frame. */
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, siblingId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, siblingId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(sibling->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(sibling->msgRcvTimeoutTimerId, 0);
+    lockServer(server);
+    heartbeat.header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+    ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
+    heartbeat.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    ck_assert(UA_ReaderGroup_process(psm, readerGroup, &nm));
+    unlockServer(server);
+    ck_assert_uint_ne(sibling->msgRcvTimeoutTimerId, 0);
+    ck_assert_ptr_nonnull(reader->streams);
+    assertTarget(true, 42, UA_STATUSCODE_GOOD);
+    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+/* Only a received message moves the deadline. Re-evaluating the reader
+ * while it remains Operational must preserve the original timer. */
+START_TEST(ReceiveTimerDeadline) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    reader->config.messageReceiveTimeout = 100;
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    UA_UInt64 timer = reader->msgRcvTimeoutTimerId;
+    ck_assert_uint_ne(timer, 0);
+    if(_i == 2) {
+        /* Simulate a dispatched timer arriving after the reader has
+         * returned to waiting for its first key frame. */
+        reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+        UA_fakeSleep(101);
+        ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+        ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+        return;
+    }
+    UA_fakeSleep(60);
+    if(_i == 0)
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    else
+        processValue(42, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, timer);
+    UA_fakeSleep(41);
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    if(_i != 0) {
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        assertTarget(true, 42, UA_STATUSCODE_GOOD);
+        UA_fakeSleep(60);
+        ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    assertTarget(false, 0, UA_STATUSCODE_BADNOCOMMUNICATION);
+} END_TEST
+
+static void
+countWarnings(void *context, UA_LogLevel level, UA_LogCategory category,
+              const char *msg, va_list args) {
+    if(level == UA_LOGLEVEL_WARNING)
+        (*(unsigned*)context)++;
+}
+
+/* A waiting group needs a compatible key frame. Keep-alives only renew
+ * the deadline of an already operational reader (Part 14, 6.2.1, 6.2.9.6). */
+START_TEST(FirstMessageEligibility) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
+    readerGroup->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    reader->hasReceived = false;
+    readerGroup->head.state = reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    readerGroup->hasReceived = false;
+    reader->config.messageReceiveTimeout = 100;
+    reader->config.keyFrameCount = 10;
+    UA_DataSetMessage dsm = {0};
+    UA_DataValue fields[2] = {{0}};
+    dsm.header.dataSetMessageValid = true;
+    UA_NetworkMessage nm = {0};
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &dsm;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 17;
+    if(_i == 0) {
+        dsm.fieldCount = 2;
+        dsm.data.keyFrameFields = fields;
+    } else if(_i == 1) {
+        dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+    } else {
+        dsm.header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+    }
+    lockServer(server);
+    ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
+    ck_assert(!readerGroup->hasReceived);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    ck_assert_ptr_null(reader->streams);
+
+    /* Only a heartbeat reader can start on a zero-field key frame. */
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.fieldCount = 0;
+    ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
+    ck_assert(!readerGroup->hasReceived);
+    UA_TargetVariablesDataType_clear(&reader->config.subscribedDataSet.target);
+    ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
+    UA_DataSetMetaDataType_clear(&reader->config.dataSetMetaData);
+    dsm.header.configVersionMajorVersionEnabled = true;
+    dsm.header.configVersionMajorVersion = 1;
+    ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
+    dsm.header.configVersionMajorVersion = 0;
+    ck_assert(UA_ReaderGroup_process(psm, readerGroup, &nm));
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
+    unsigned warnings = 0;
+    UA_Logger logger = {countWarnings, &warnings, NULL};
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+    UA_Boolean accepted = UA_ReaderGroup_process(psm, readerGroup, &nm);
+    psm->logging = original;
+    ck_assert(accepted);
+    ck_assert_uint_eq(warnings, 0);
+    unlockServer(server);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+/* A keep-alive confirms the next data number without consuming it. A
+ * jump announces a missing delta and requires a new key frame. */
+START_TEST(KeepAliveSequence) {
+    if(_i)
+        readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    reader->config.keyFrameCount = 2;
+    ck_assert(processSequence(10, 10, false, 17, 1, false));
+    UA_DataSetMessage msg = {0};
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+    msg.header.dataSetMessageSequenceNrEnabled = true;
+    msg.header.dataSetMessageSequenceNr = 11;
+    UA_NetworkMessage nm = {0};
+    nm.publisherIdEnabled = true;
+    nm.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
+    nm.publisherId.id.uint16 = 1;
+    nm.messageCount = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 17;
+    nm.payload.dataSetMessages = &msg;
+    lockServer(server);
+    ck_assert(UA_ReaderGroup_process(getPSM(server), readerGroup, &nm));
+    ck_assert(UA_ReaderGroup_process(getPSM(server), readerGroup, &nm));
+    unlockServer(server);
+    ck_assert(processSequence(11, 11, false, 17, 1, true));
+    ck_assert(processSequence(12, 12, false, 17, 1, false));
+    msg.header.dataSetMessageSequenceNr = 14;
+    lockServer(server);
+    ck_assert(UA_ReaderGroup_process(getPSM(server), readerGroup, &nm));
+    unlockServer(server);
+    ck_assert(!processSequence(13, 13, false, 17, 1, true));
+    assertTarget(true, 12, UA_STATUSCODE_GOOD);
+    ck_assert(processSequence(14, 14, false, 17, 1, false));
+    assertTarget(true, 14, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(InvalidDeltaLeavesTargetsIntact) {
+    reader->config.keyFrameCount = 2;
+    ck_assert(processSequence(1, 10, false, 17, 1, false));
+    UA_DataSetMessage_DeltaFrameField fields[2] = {0};
+    UA_Int32 value = 99;
+    fields[0].value.hasValue = true;
+    UA_Variant_setScalar(&fields[0].value.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    fields[1].index = 1; /* No such target. The first field must not be written. */
+    UA_DataSetMessage dsm = {0};
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+    dsm.header.dataSetMessageSequenceNrEnabled = true;
+    dsm.header.dataSetMessageSequenceNr = 2;
+    dsm.fieldCount = 2;
+    dsm.data.deltaFrameFields = fields;
+    UA_NetworkMessage nm = {0};
+    nm.publisherIdEnabled = true;
+    nm.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
+    nm.publisherId.id.uint16 = 1;
+    nm.messageCount = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 17;
+    nm.payload.dataSetMessages = &dsm;
+    lockServer(server);
+    ck_assert(!UA_ReaderGroup_process(getPSM(server), readerGroup, &nm));
+    unlockServer(server);
+    assertTarget(true, 10, UA_STATUSCODE_GOOD);
+    ck_assert(processSequence(2, 20, false, 17, 1, true));
+    assertTarget(true, 20, UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(SequenceOrderingAndRollover) {
     UA_Boolean network = _i == 0;
     if(_i == 2)
@@ -164,6 +531,9 @@ START_TEST(SequenceHistoryExpiresAfterTwoTimeouts) {
     UA_Boolean first = processSequence(100, 10, false, 17, 1, false);
     sequenceTime += 150 * UA_DATETIME_MSEC;
     UA_Boolean premature = processSequence(0, 20, false, 17, 1, false);
+    /* The rejected message still counts as activity. */
+    sequenceTime += 100 * UA_DATETIME_MSEC;
+    ck_assert(!processSequence(0, 20, false, 17, 1, false));
     sequenceTime += 201 * UA_DATETIME_MSEC;
     UA_Boolean recovered = processSequence(0, 30, false, 17, 1, false);
     el->dateTime_nowMonotonic = originalNow;
@@ -171,6 +541,59 @@ START_TEST(SequenceHistoryExpiresAfterTwoTimeouts) {
     ck_assert(!premature);
     ck_assert(recovered);
     assertTarget(true, 30, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Interleave streams through one wildcard reader. Neither an exhausted
+ * delta period nor a sequence gap on B may discard A's key frame. */
+START_TEST(IndependentDeltaStreams) {
+    reader->config.dataSetWriterId = 0;
+    reader->config.keyFrameCount = 3;
+    UA_UInt16 writerB = _i == 0 ? 18 : 17;
+    UA_UInt16 publisherB = _i == 0 ? 1 : 2;
+    UA_Boolean network = _i == 2; /* No DataSetMessage counter */
+    ck_assert(processSequence(1, 10, network, 17, 1, false));
+    ck_assert(!processSequence(1, 99, network, writerB, publisherB, true));
+    ck_assert(processSequence(1, 20, network, writerB, publisherB, false));
+    ck_assert(processSequence(2, 11, network, 17, 1, true));
+    if(network) {
+        ck_assert(processSequence(2, 21, true, writerB, publisherB, true));
+        ck_assert(processSequence(3, 22, true, writerB, publisherB, true));
+        ck_assert(!processSequence(4, 23, true, writerB, publisherB, true));
+    } else {
+        ck_assert(!processSequence(4, 23, false, writerB, publisherB, true));
+        ck_assert(!processSequence(2, 21, false, writerB, publisherB, true));
+    }
+    ck_assert(processSequence(3, 12, network, 17, 1, true));
+    assertTarget(true, 12, UA_STATUSCODE_GOOD);
+    ck_assert(!processSequence(4, 13, network, 17, 1, true));
+    ck_assert(processSequence(5, 24, network, writerB, publisherB, false));
+    ck_assert(processSequence(6, 25, network, writerB, publisherB, true));
+    assertTarget(true, 25, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(IncompatibleDeltaPreservesKeyFrame) {
+    reader->config.keyFrameCount = 10;
+    UA_ConfigurationVersionDataType version = {7, 3};
+    reader->config.dataSetMetaData.configurationVersion = version;
+    ck_assert(processVersionedSequence(1, 10, false, 17, 1, false, &version));
+
+    /* A gap in a different metadata version cannot invalidate this stream. */
+    UA_ConfigurationVersionDataType other = version;
+    if(_i == 0)
+        other.majorVersion++;
+    else
+        other.minorVersion++;
+    ck_assert(!processVersionedSequence(3, 30, false, 17, 1, true, &other));
+    assertTarget(true, 10, UA_STATUSCODE_GOOD);
+    ck_assert(processVersionedSequence(2, 20, false, 17, 1, true, &version));
+    assertTarget(true, 20, UA_STATUSCODE_GOOD);
+
+    /* A gap in the current version still requires a new key frame. */
+    ck_assert(!processVersionedSequence(4, 40, false, 17, 1, true, &version));
+    ck_assert(!processVersionedSequence(3, 30, false, 17, 1, true, &version));
+    assertTarget(true, 20, UA_STATUSCODE_GOOD);
+    ck_assert(processVersionedSequence(5, 50, false, 17, 1, false, &version));
+    assertTarget(true, 50, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(DeltaGapRequiresNewKeyFrame) {
@@ -185,6 +608,115 @@ START_TEST(DeltaGapRequiresNewKeyFrame) {
     ck_assert(processSequence(6, 60, false, 17, 1, false));
     ck_assert(processSequence(7, 70, false, 17, 1, true));
     assertTarget(true, 70, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Only an explicit enable ends the Error state. The reader then waits for
+ * its own key frame before monitoring the timeout again. */
+START_TEST(EnableAfterReceiveTimeout) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    reader->config.messageReceiveTimeout = 100;
+    UA_NodeId id = reader->head.identifier;
+    processValue(10, UA_STATUSCODE_GOOD);
+    UA_fakeSleep(101);
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    processValue(20, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    processValue(30, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
+    assertTarget(true, 30, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A reader without targets can still monitor its writer. */
+START_TEST(ReaderWithoutTargets) {
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, id, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+    reader->config.keyFrameCount = 10;
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert(processSequence(1, 10, false, 17, 1, false));
+    ck_assert(processSequence(2, 20, false, 17, 1, true));
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
+
+/* Report discarded messages without repeating the warning each time. */
+START_TEST(DiscardedDeltaIsReported) {
+    unsigned warnings = 0;
+    UA_Logger logger = {countWarnings, &warnings, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    /* The default keyFrameCount accepts key frames only. */
+    UA_Boolean accepted = processSequence(1, 10, false, 17, 1, false);
+    for(UA_UInt32 i = 2; i < 6; i++)
+        accepted &= !processSequence(i, 20, false, 17, 1, true);
+    unsigned first = warnings;
+    UA_fakeSleep(10001);
+    accepted &= !processSequence(6, 20, false, 17, 1, true);
+    psm->logging = original;
+    ck_assert(accepted);
+    ck_assert_uint_eq(first, 1);
+    ck_assert_uint_eq(warnings, 2);
+} END_TEST
+
+static UA_Boolean readerReady;
+
+static UA_StatusCode
+waitUntilReady(UA_Server *s, const UA_NodeId id, void *context,
+               UA_PubSubState *state, UA_PubSubState target) {
+    (void)s; (void)id; (void)context;
+    *state = target;
+    if(UA_PubSubState_isEnabled(target))
+        *state = readerReady ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_PREOPERATIONAL;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Key frames are discarded until the state machine sets Operational. */
+START_TEST(CustomReaderStartsDelivery) {
+    reader->config.customStateMachine = waitUntilReady;
+    readerReady = false;
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    UA_Variant before;
+    ck_assert_uint_eq(UA_Server_readValue(server, targetId, &before), UA_STATUSCODE_GOOD);
+    processValue(42, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    UA_Variant after;
+    ck_assert_uint_eq(UA_Server_readValue(server, targetId, &after), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_equal(&before, &after));
+    UA_Variant_clear(&before);
+    UA_Variant_clear(&after);
+
+    readerReady = true;
+    processValue(43, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    assertTarget(true, 43, UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(CustomReaderOwnsTimeout) {
+    reader->config.customStateMachine = acceptState;
+    reader->config.messageReceiveTimeout = 100;
+    UA_NodeId id = reader->head.identifier;
+    for(UA_Int32 i = 0; i < 2; i++) {
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+        processValue(42 + i, UA_STATUSCODE_GOOD);
+        assertTarget(true, 42 + i, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+        ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    }
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(UA_Server_removeDataSetReader(server, id), UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(FixedReaderOffsetRequiresCustomStateMachine) {
@@ -216,6 +748,15 @@ START_TEST(FixedReaderOffsetRequiresCustomStateMachine) {
         UA_PUBSUBSTATE_PREOPERATIONAL, UA_STATUSCODE_GOOD);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    UA_DataSetMessage heartbeat = {0};
+    heartbeat.header.dataSetMessageValid = true;
+    UA_NetworkMessage nm = {0};
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &heartbeat;
+    lockServer(server);
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    unlockServer(server);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
 } END_TEST
 
@@ -226,10 +767,24 @@ int main(void) {
     tcase_add_loop_test(tc, FallbackQualityAndInitialDefault, 0, 3);
     tcase_add_loop_test(tc, StateChangesUpdateTargetsOnce, 0, 9);
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
+    tcase_add_test(tc, ActiveGroupFirstPacket);
+    tcase_add_test(tc, FailedGroupActivation);
+    tcase_add_loop_test(tc, FirstMessageVersion, 0, 2);
+    tcase_add_loop_test(tc, ReceiveTimerDeadline, 0, 3);
+    tcase_add_loop_test(tc, FirstMessageEligibility, 0, 3);
+    tcase_add_loop_test(tc, KeepAliveSequence, 0, 2);
+    tcase_add_test(tc, InvalidDeltaLeavesTargetsIntact);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);
     tcase_add_test(tc, SequenceHistoriesArePerStream);
     tcase_add_test(tc, SequenceHistoryExpiresAfterTwoTimeouts);
+    tcase_add_loop_test(tc, IndependentDeltaStreams, 0, 3);
+    tcase_add_loop_test(tc, IncompatibleDeltaPreservesKeyFrame, 0, 2);
     tcase_add_test(tc, DeltaGapRequiresNewKeyFrame);
+    tcase_add_test(tc, EnableAfterReceiveTimeout);
+    tcase_add_test(tc, ReaderWithoutTargets);
+    tcase_add_test(tc, DiscardedDeltaIsReported);
+    tcase_add_test(tc, CustomReaderStartsDelivery);
+    tcase_add_test(tc, CustomReaderOwnsTimeout);
     tcase_add_test(tc, FixedReaderOffsetRequiresCustomStateMachine);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
