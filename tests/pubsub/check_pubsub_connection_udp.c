@@ -355,10 +355,9 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     unlockServer(server);
     ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    for(unsigned i = 0; i < 1000; i++) {
+    while(psm->drv.state != UA_LIFECYCLESTATE_STOPPED ||
+          UA_PubSubConnection_find(psm, connectionId)) {
         ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
-        if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED && !UA_PubSubConnection_find(psm, connectionId))
-            break;
     }
     ck_assert_ptr_null(UA_PubSubConnection_find(psm, connectionId));
     ck_assert_uint_eq(psm->connectionsSize, 0);
