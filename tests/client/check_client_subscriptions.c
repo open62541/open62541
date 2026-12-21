@@ -3819,9 +3819,8 @@ START_TEST(Client_methodcall) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
     UA_Variant_clear(&input);
 
-    /* The method callback must not trust its mutable OutputArguments metadata.
-     * Removing the concrete property makes the Call service allocate a result
-     * array with the inherited metadata size. */
+    /* A finished Method keeps its output signature when a client deletes
+     * the OutputArguments property. */
     retval = UA_Client_deleteNode(
         client,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS_OUTPUTARGUMENTS),
@@ -3836,7 +3835,8 @@ START_TEST(Client_methodcall) {
     retval = UA_Client_call(client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER),
                             UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS),
                             1, &input, &outputSize, &output);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_BADARGUMENTSMISSING);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(outputSize, 2);
     UA_Array_delete(output, outputSize, &UA_TYPES[UA_TYPES_VARIANT]);
     UA_Variant_clear(&input);
 #endif

@@ -827,8 +827,8 @@ endChildInstantiation(UA_Server *server) {
 }
 
 static UA_StatusCode
-copyChildren(UA_Server *server,
-             const UA_NodeId *source, UA_NodeClass sourceClass, const UA_NodeId *destination);
+addNode_finishInternal(UA_Server *server, const UA_NodeId *nodeId,
+                       const UA_ReferenceDescription *declaration);
 
 static void
 addReferenceItem(UA_Server *server, UA_Session *session,
@@ -869,7 +869,7 @@ addInterfaceChildren(UA_Server *server, const UA_NodeId *nodeId) {
 
     /* Copy members of the type and supertypes (and instantiate them) */
     for(size_t i = 0; i < hierarchySize; ++i) {
-        retval = copyChildren(server, &hierarchy[i], UA_NODECLASS_OBJECTTYPE, nodeId);
+        retval = copyChildren(server, &hierarchy[i], nodeId, instantiateDeclaredChild);
         if(retval != UA_STATUSCODE_GOOD) {
             UA_Array_delete(hierarchy, hierarchySize, &UA_TYPES[UA_TYPES_NODEID]);
             return retval;
@@ -898,10 +898,19 @@ typedef enum {
     DELETE_ROLLBACK  /* Discard an unfinished root and skip locked children */
 } DeleteMode;
 
+void
+installCallbackValueSource(UA_VariableNode *vn, UA_CallbackValueSource source) {
+    if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL)
+        UA_DataValue_clear(&vn->valueSource.internal.value);
+    vn->valueSourceType = UA_VALUESOURCETYPE_CALLBACK;
+    vn->valueSource.callback = source;
+}
+
 static UA_StatusCode
 copyChildNode(UA_Server *server,
               const UA_NodeId *destinationNodeId,
-              const UA_ReferenceDescription *rd) {
+              const UA_ReferenceDescription *rd,
+              const UA_CallbackValueSource *valueSource) {
     UA_Session *session = currentSession(server);
     /* This creates a new logical node from an instance declaration. It is not
      * an editable replacement of the source node, so runtime associations such
@@ -926,7 +935,7 @@ copyChildNode(UA_Server *server,
     /* Remove the context of the copied node */
     node->head.context = NULL;
     node->head.constructed = false;
-    node->head.lockMask = 0; /* New instances start unlocked */
+    node->head.lockMask = 0;
 #ifdef UA_ENABLE_RBAC
     /* The new instance child starts without explicit RolePermissions (falls
      * back to the namespace defaults). Keeping the copied permissionIndex
@@ -934,22 +943,21 @@ copyChildNode(UA_Server *server,
     node->head.permissionIndex = UA_PERMISSION_INDEX_INVALID;
 #endif
 
-    /* The value source callbacks are copied by default. But we don't want
-     * to keep it here. UA_Node_copy stores the value of an external source
-     * as an internal value, which overwrites the external notifications. So
-     * the internal notifications are cleared for both. */
+    /* Drop declaration callbacks and notifications. UA_Node_copy stores
+     * external values as internal values. */
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE ||
        node->head.nodeClass == UA_NODECLASS_VARIABLETYPE) {
-        if(node->variableNode.valueSourceType == UA_VALUESOURCETYPE_INTERNAL ||
-           node->variableNode.valueSourceType == UA_VALUESOURCETYPE_EXTERNAL) {
-            memset(&node->variableNode.valueSource.internal.notifications, 0,
+        UA_VariableNode *vn = &node->variableNode;
+        if(vn->valueSourceType == UA_VALUESOURCETYPE_CALLBACK)
+            memset(&vn->valueSource, 0, sizeof(vn->valueSource));
+        else
+            memset(&vn->valueSource.internal.notifications, 0,
                    sizeof(UA_ValueSourceNotifications));
-        } else {
-            memset(&node->variableNode.valueSource.callback, 0,
-                   sizeof(UA_CallbackValueSource));
-
+        vn->valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
+        if(valueSource) {
+            installCallbackValueSource(vn, *valueSource);
+            node->head.lockMask = UA_NODELOCK_CALLBACKS;
         }
-        node->variableNode.valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
     }
 
     /* Reset the NodeId (random numeric id will be assigned in the nodestore) */
@@ -1020,18 +1028,7 @@ copyChildNode(UA_Server *server,
             goto errout;
     }
 
-    /* For the new child, recursively copy the members of the original. No
-     * typechecking is performed here. Assuming that the original is
-     * consistent. */
-    res = copyChildren(server, &rd->nodeId.nodeId, rd->nodeClass, &newNodeId);
-    if(res != UA_STATUSCODE_GOOD)
-        goto errout;
-
-    /* Check if its a dynamic variable, add all type and/or interface
-     * children and call the constructor */
-    res = addNode_finish(server, &newNodeId);
-    if(res != UA_STATUSCODE_GOOD)
-        goto errout;
+    res = addNode_finishInternal(server, &newNodeId, rd);
 
  errout:
     /* Clean up */
@@ -1041,18 +1038,19 @@ copyChildNode(UA_Server *server,
     return res;
 }
 
-static UA_StatusCode
+UA_StatusCode
 instantiateNewChild(UA_Server *server, const UA_NodeId *parent,
-                    const UA_ReferenceDescription *child) {
+                    const UA_ReferenceDescription *child,
+                    const UA_CallbackValueSource *valueSource) {
     UA_StatusCode res = beginChildInstantiation(server, parent, &child->nodeId.nodeId);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    res = copyChildNode(server, parent, child);
+    res = copyChildNode(server, parent, child, valueSource);
     endChildInstantiation(server);
     return res;
 }
 
-static UA_StatusCode
+UA_StatusCode
 instantiateDeclaredChild(UA_Server *server,
                          const UA_NodeId *destinationNodeId,
                          const UA_ReferenceDescription *rd) {
@@ -1093,39 +1091,13 @@ instantiateDeclaredChild(UA_Server *server,
         addReferenceItem(server, &server->adminSession, &newItem, &retval);
         return retval;
     }
-    return instantiateNewChild(server, destinationNodeId, rd);
-}
-
-static UA_StatusCode
-instantiateMethodChild(UA_Server *server, const UA_NodeId *parent,
-                       const UA_ReferenceDescription *child) {
-    if(child->nodeClass == UA_NODECLASS_VARIABLE) {
-        const UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
-        if(UA_NodeId_equal(&child->referenceTypeId, &hasProperty)) {
-            const UA_QualifiedName input = UA_QUALIFIEDNAME(0, "InputArguments");
-            const UA_QualifiedName output = UA_QUALIFIEDNAME(0, "OutputArguments");
-            /* The signature is copied even when it has no ModellingRule. */
-            if(UA_QualifiedName_equal(&child->browseName, &input) ||
-               UA_QualifiedName_equal(&child->browseName, &output))
-                return instantiateNewChild(server, parent, child);
-
-            /* Other properties are shared with the Method declaration. */
-            return addRef(server, *parent, child->referenceTypeId, child->nodeId.nodeId, true);
-        }
-
-        /* Includes HasOptionalInputArgumentDescription and its subtypes. */
-        const UA_NodeId description = UA_NS0ID(HASARGUMENTDESCRIPTION);
-        if(isNodeInTree_singleRef(server, &child->referenceTypeId, &description,
-                                  UA_REFERENCETYPEINDEX_HASSUBTYPE))
-            return instantiateNewChild(server, parent, child);
-    }
-    return instantiateDeclaredChild(server, parent, child);
+    return instantiateNewChild(server, destinationNodeId, rd, NULL);
 }
 
 /* Instantiate missing children and complete those already present on the destination. */
-static UA_StatusCode
-copyChildren(UA_Server *server,
-             const UA_NodeId *source, UA_NodeClass sourceClass, const UA_NodeId *destination) {
+UA_StatusCode
+copyChildren(UA_Server *server, const UA_NodeId *source, const UA_NodeId *destination,
+             UA_InstantiateChild instantiate) {
     /* Browse to get all children of the source */
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
@@ -1152,16 +1124,14 @@ copyChildren(UA_Server *server,
                                        UA_REFERENCETYPEINDEX_AGGREGATES, bd.referenceTypeId,
                                        &rd->browseName, &existing);
         if(retval == UA_STATUSCODE_BADNOTFOUND) {
-            if(sourceClass == UA_NODECLASS_METHOD)
-                retval = instantiateMethodChild(server, destination, rd);
-            else
-                retval = instantiateDeclaredChild(server, destination, rd);
+            retval = instantiate(server, destination, rd);
         } else if(retval == UA_STATUSCODE_GOOD &&
                   (rd->nodeClass == UA_NODECLASS_VARIABLE ||
                    rd->nodeClass == UA_NODECLASS_OBJECT)) {
             retval = beginChildInstantiation(server, destination, &rd->nodeId.nodeId);
             if(retval == UA_STATUSCODE_GOOD) {
-                retval = copyChildren(server, &rd->nodeId.nodeId, rd->nodeClass, &existing);
+                retval = copyChildren(server, &rd->nodeId.nodeId, &existing,
+                                      instantiateDeclaredChild);
                 endChildInstantiation(server);
             }
         }
@@ -1189,7 +1159,7 @@ addTypeChildren(UA_Server *server,
     /* Copy members of the type and supertypes (and instantiate them) */
     for(size_t i = 0; i < hierarchySize; ++i) {
         /* The hierarchy contains type and interface declarations. */
-        retval = copyChildren(server, &hierarchy[i], UA_NODECLASS_UNSPECIFIED, nodeId);
+        retval = copyChildren(server, &hierarchy[i], nodeId, instantiateDeclaredChild);
         if(retval != UA_STATUSCODE_GOOD)
             break;
     }
@@ -1620,7 +1590,7 @@ addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
 }
 
 /* Construct children first */
-static UA_StatusCode
+UA_StatusCode
 recursiveCallConstructors(UA_Server *server,
                           const UA_NodeId *nodeId, const UA_Node *type) {
     UA_Session *session = currentSession(server);
@@ -1849,10 +1819,25 @@ UA_Server_setVariableNodeDynamic(UA_Server *server, const UA_NodeId nodeId,
     return res;
 }
 
-/* Children, references, type-checking, constructors. */
 UA_StatusCode
 addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
+    return addNode_finishInternal(server, nodeId, NULL);
+}
+
+/* Children, references, type-checking, constructors. */
+static UA_StatusCode
+addNode_finishInternal(UA_Server *server, const UA_NodeId *nodeId,
+                       const UA_ReferenceDescription *declaration) {
     UA_Session *session = currentSession(server);
+    UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    /* Method finish supplies its own instantiation rules for copied children. */
+    if(declaration && declaration->nodeClass != UA_NODECLASS_METHOD) {
+        retval = copyChildren(server, &declaration->nodeId.nodeId, nodeId,
+                              instantiateDeclaredChild);
+        if(retval != UA_STATUSCODE_GOOD)
+            return retval;
+    }
+
     /* Get the node */
     const UA_Node *type = NULL;
     const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
@@ -1860,11 +1845,16 @@ addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
 
     /* Set the ReferenceTypesSet of subtypes in the ReferenceTypeNode */
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     if(node->head.nodeClass == UA_NODECLASS_REFERENCETYPE) {
         retval = setReferenceTypeSubtypes(server, &node->referenceTypeNode);
         if(retval != UA_STATUSCODE_GOOD)
             goto cleanup;
+    }
+
+    if(node->head.nodeClass == UA_NODECLASS_METHOD) {
+        retval = finishMethodNode(server, &node->methodNode,
+                                  declaration ? &declaration->nodeId.nodeId : NULL);
+        goto cleanup;
     }
 
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
@@ -3307,11 +3297,7 @@ setVariableNode_callbackValueSourceEx(UA_Server *server, const UA_NodeId nodeId,
                                               fields, lock, &node);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    UA_VariableNode *vn = &node->variableNode;
-    if(vn->valueSourceType == UA_VALUESOURCETYPE_INTERNAL)
-        UA_DataValue_clear(&vn->valueSource.internal.value);
-    vn->valueSourceType = UA_VALUESOURCETYPE_CALLBACK;
-    vn->valueSource.callback = evs;
+    installCallbackValueSource(&node->variableNode, evs);
     if(nodeContext)
         node->head.context = nodeContext;
     UA_NODESTORE_RELEASE(server, node);

@@ -929,7 +929,7 @@ UA_StatusCode
 setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
                          UA_MethodCallback methodCallback, UA_Boolean lock);
 
-/* OutputArguments metadata is resolved dynamically and may have changed. */
+/* Verify that the Method signature matches the installed callback. */
 static UA_INLINE UA_StatusCode
 checkMethodOutputArguments(size_t outputSize, size_t expectedOutputSize) {
     if(outputSize < expectedOutputSize)
@@ -1362,12 +1362,41 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass,
         const void *attr, const UA_DataType *attributeType,
         void *nodeContext, UA_NodeId *outNewNodeId);
 
+typedef UA_StatusCode
+(*UA_InstantiateChild)(UA_Server *server, const UA_NodeId *parent,
+                       const UA_ReferenceDescription *child);
+
+UA_StatusCode
+copyChildren(UA_Server *server, const UA_NodeId *source, const UA_NodeId *destination,
+             UA_InstantiateChild instantiate);
+
+UA_StatusCode
+instantiateNewChild(UA_Server *server, const UA_NodeId *parent,
+                    const UA_ReferenceDescription *child,
+                    const UA_CallbackValueSource *valueSource);
+
+UA_StatusCode
+instantiateDeclaredChild(UA_Server *server,
+                         const UA_NodeId *destinationNodeId,
+                         const UA_ReferenceDescription *rd);
+
 UA_StatusCode
 getNodeForCallbackEdit(UA_Server *server, const UA_NodeId *id, UA_UInt32 classes,
                        UA_NodeLockMask fields, UA_Boolean lock, UA_Node **out);
 
 void
+installCallbackValueSource(UA_VariableNode *vn, UA_CallbackValueSource source);
+
+UA_StatusCode
+recursiveCallConstructors(UA_Server *server, const UA_NodeId *nodeId,
+                          const UA_Node *type);
+
+void
 rollbackNode(UA_Server *server, UA_NodeId nodeId);
+
+UA_StatusCode
+finishMethodNode(UA_Server *server, const UA_MethodNode *method,
+                 const UA_NodeId *declarationId);
 
 UA_StatusCode
 addMethodNode(UA_Server *server, UA_Boolean lock,

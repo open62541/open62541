@@ -389,7 +389,22 @@ typedef struct {
  * ----------
  * The callback receives the inputs supplied in the Call request. When a Method
  * declares optional inputs, check inputSize before accessing them and apply
- * the Method's defaults for omitted trailing inputs. */
+ * the Method's defaults for omitted trailing inputs.
+ *
+ * Custom nodestores that supply Methods directly can leave all signature
+ * fields zeroed. With inputArguments == NULL, Call reads InputArguments and
+ * OutputArguments as needed on each invocation. Property reads must return
+ * UA_Argument values synchronously. Call does not require head.constructed.
+ * With copyMethodsOnInstances, each copy freezes the signature read from
+ * the declaration at instantiation.
+ *
+ * For a frozen signature, preserve the arrays and counts when returning a
+ * Method, even for selective reads. Use UA_EMPTY_ARRAY_SENTINEL for zero
+ * inputs, including Methods with outputs only. For nonempty inputs, provide
+ * inputArgumentsSize entries in inputArgumentTypes. Individual entries may
+ * be NULL. Set requiredInputArgumentsSize to inputArgumentsSize unless
+ * trailing inputs are optional. Use UA_Node_copy and UA_Node_clear to
+ * manage the arrays. */
 
 typedef struct {
     UA_NodeHead head;
@@ -397,6 +412,14 @@ typedef struct {
 
     /* Members specific to open62541 */
     UA_MethodCallback method;
+
+    /* The Method owns all three arrays. The UA_DataType pointers are borrowed. */
+    size_t inputArgumentsSize;
+    UA_Argument *inputArguments;
+    const UA_DataType **inputArgumentTypes; /* One entry per input, NULL if unresolved */
+    size_t outputArgumentsSize;
+    UA_Argument *outputArguments;
+    size_t requiredInputArgumentsSize; /* Number of required leading inputs */
 } UA_MethodNode;
 
 /**

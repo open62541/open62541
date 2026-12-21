@@ -582,6 +582,8 @@ START_TEST(addMethodNodeEx_test) {
     methAttr.executable = true;
     methAttr.userExecutable = true;
 
+    UA_NodeId inputId = UA_NODEID_STRING(1, "MethodEx.InputArguments");
+    UA_NodeId outputId = UA_NODEID_NUMERIC(1, 80012);
     UA_NodeId outInputArgNodeId = UA_NODEID_NULL;
     UA_NodeId outOutputArgNodeId = UA_NODEID_NULL;
     UA_NodeId outMethodNodeId = UA_NODEID_NULL;
@@ -592,13 +594,16 @@ START_TEST(addMethodNodeEx_test) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
         UA_QUALIFIEDNAME(1, "MethodEx"),
         methAttr, myTestMethod,
-        1, &inputArg,
-        UA_NODEID_NUMERIC(1, 80011), &outInputArgNodeId,
-        1, &outputArg,
-        UA_NODEID_NUMERIC(1, 80012), &outOutputArgNodeId,
+        1, &inputArg, inputId, &outInputArgNodeId,
+        1, &outputArg, outputId, &outOutputArgNodeId,
         NULL, &outMethodNodeId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(!UA_NodeId_isNull(&outMethodNodeId));
+    ck_assert(UA_NodeId_equal(&inputId, &outInputArgNodeId));
+    ck_assert(UA_NodeId_equal(&outputId, &outOutputArgNodeId));
+    UA_NodeId_clear(&outInputArgNodeId);
+    UA_NodeId_clear(&outOutputArgNodeId);
+    UA_NodeId_clear(&outMethodNodeId);
 } END_TEST
 
 /* === valueCallback === */
