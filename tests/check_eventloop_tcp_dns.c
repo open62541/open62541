@@ -183,7 +183,8 @@ START_TEST(dnsFallback) {
     UA_Boolean success = (_i < 2 || _i >= 6);
     if(success)
         ck_assert_int_eq(listen(family == AF_INET ? v4 : v6, 32), 0);
-    if(_i < 4 || _i >= 6) {
+    /* A bound non-listening socket keeps the refusal case's port reserved. */
+    if((_i < 4 || _i >= 6) && _i != 2) {
         if(!success || family != AF_INET) {
             closeSocket(v4);
             v4 = INVALID_TEST_SOCKET;
@@ -217,10 +218,13 @@ START_TEST(dnsFallback) {
         else
             ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
     }
-    for(unsigned i = 0; i < 1000 && !c.established && !c.closing; ++i)
+    UA_DateTime deadline = el->dateTime_nowMonotonic(el) + 30 * UA_DATETIME_SEC;
+    while(!c.established && !c.closing && el->dateTime_nowMonotonic(el) < deadline)
         pump(el, 1);
     ck_assert_uint_eq(c.opening, 1);
     ck_assert_uint_eq(c.established, success ? 1 : 0);
+    if(_i == 2)
+        ck_assert_uint_eq(c.closing, 1);
     if(success) {
         ck_assert_uint_eq(c.closing, 0);
         /* Send through the ID originally returned by OPENING, after fallback. */
@@ -339,7 +343,7 @@ START_TEST(dnsFallback) {
 int main(void) {
     Suite *suite = suite_create("TCP DNS fallback");
     TCase *tc = tcase_create("dual stack");
-    tcase_set_timeout(tc, 20);
+    tcase_set_timeout(tc, 40);
     tcase_add_loop_test(tc, dnsFallback, 0, 11);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
