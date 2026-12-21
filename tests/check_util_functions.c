@@ -8,6 +8,33 @@
 #include <stdlib.h>
 #include <check.h>
 
+#include "util/ua_util_internal.h"
+
+START_TEST(numericDifference) {
+    UA_Double difference;
+#define CHECK_DIFFERENCE(TYPE, INDEX, A, B, EXPECTED) do {                      \
+    TYPE a = (A), b = (B);                                                      \
+    ck_assert(UA_numericDifference(&a, &b, &UA_TYPES[INDEX], &difference));       \
+    ck_assert_double_eq(difference, (UA_Double)(EXPECTED));                      \
+    ck_assert(UA_numericDifference(&b, &a, &UA_TYPES[INDEX], &difference));       \
+    ck_assert_double_eq(difference, (UA_Double)(EXPECTED));                      \
+} while(false)
+    CHECK_DIFFERENCE(UA_SByte, UA_TYPES_SBYTE, -128, 127, 255);
+    CHECK_DIFFERENCE(UA_Byte, UA_TYPES_BYTE, 0, 255, 255);
+    CHECK_DIFFERENCE(UA_Int16, UA_TYPES_INT16, -32768, 32767, 65535);
+    CHECK_DIFFERENCE(UA_UInt16, UA_TYPES_UINT16, 1, 65535, 65534);
+    CHECK_DIFFERENCE(UA_Int32, UA_TYPES_INT32, UA_INT32_MIN, UA_INT32_MAX, UA_UINT32_MAX);
+    CHECK_DIFFERENCE(UA_UInt32, UA_TYPES_UINT32, 0, UA_UINT32_MAX, UA_UINT32_MAX);
+    CHECK_DIFFERENCE(UA_Int64, UA_TYPES_INT64, UA_INT64_MIN, UA_INT64_MAX, UA_UINT64_MAX);
+    CHECK_DIFFERENCE(UA_Int64, UA_TYPES_INT64, UA_INT64_MIN, UA_INT64_MIN + 1, 1);
+    CHECK_DIFFERENCE(UA_UInt64, UA_TYPES_UINT64, UA_UINT64_MAX - 1, UA_UINT64_MAX, 1);
+    CHECK_DIFFERENCE(UA_Float, UA_TYPES_FLOAT, -0.5f, 0.25f, 0.75);
+    CHECK_DIFFERENCE(UA_Double, UA_TYPES_DOUBLE, 0.25, 0.125, 0.125);
+#undef CHECK_DIFFERENCE
+    UA_Boolean flag = false;
+    ck_assert(!UA_numericDifference(&flag, &flag, &UA_TYPES[UA_TYPES_BOOLEAN], &difference));
+} END_TEST
+
 /* === Random seed deterministic === */
 START_TEST(random_seed_deterministic) {
     UA_random_seed_deterministic(12345);
@@ -662,6 +689,7 @@ static Suite *testSuite_util(void) {
     suite_add_tcase(s, tc_print);
 
     TCase *tc_misc = tcase_create("MiscEdges");
+    tcase_add_test(tc_misc, numericDifference);
     tcase_add_test(tc_misc, order_uint64);
     tcase_add_test(tc_misc, bytestring_allocBuffer_zero);
     tcase_add_test(tc_misc, string_equal_edge_cases);
