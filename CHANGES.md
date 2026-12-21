@@ -12,13 +12,16 @@ and validates the attributes before the creation and activation notifications.
 ### PubSub execution sessions
 
 Rebuild applications and zero-initialize PubSub configurations. All seven
-component configurations now have a `sessionId`. It applies to sampling, target writes
-and offset table computation, including manually triggered operations.
+component configurations now have a `sessionId`. It applies to data access
+and state changes, including manual triggers and explicit enable and disable.
 Management checks and lifecycle callbacks retain the caller's permissions.
 
 A null or unavailable id inherits. If no assignment applies, PubSub uses
 the session current at the start of the operation. Reapply session ids
 after loading a serialized configuration.
+
+`UA_Server_enableDataSetReader` and `UA_Server_disableDataSetReader` return
+the transition result, including errors from callbacks and target writes.
 
 ### Application certificate types
 

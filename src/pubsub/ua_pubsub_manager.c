@@ -110,9 +110,14 @@ UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *
     return pushSession(server, session ? session : currentSession(server));
 }
 
-void
+UA_StatusCode
 UA_PubSubComponent_beforeStateChange(UA_Server *server, UA_PubSubComponentHead *head,
                                      UA_PubSubState *target) {
+    /* Select the session once for the whole transition. A callback can
+     * change the assignment, which takes effect on the next lookup. */
+    UA_StatusCode res = UA_PubSubComponent_pushSession(server, head);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     if(server->config.pubSubConfig.beforeStateChangeCallback)
         UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
             beforeStateChangeCallback(server, head->identifier, target));
@@ -121,6 +126,7 @@ UA_PubSubComponent_beforeStateChange(UA_Server *server, UA_PubSubComponentHead *
      * snapshot. During the machine itself, synchronous transport callbacks
      * only record channel changes and nested transitions defer notification. */
     head->stateChangeDepth++;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_Boolean
@@ -140,6 +146,10 @@ UA_PubSubComponent_endStateChange(UA_PubSubManager *psm, UA_PubSubComponentHead 
             UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
                 stateChangeCallback(server, head->identifier, head->state, reason));
     }
+
+    /* Restore the caller before visiting children. Each child resolves
+     * its own assignment and can fall back to the original caller. */
+    popSession(server);
     return changed;
 }
 

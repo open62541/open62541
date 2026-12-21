@@ -23,7 +23,8 @@ START_TEST(ReaderStatusInUserSession) {
                       UA_STATUSCODE_BADWRITENOTSUPPORTED);
     assertTarget(true, 123, UA_STATUSCODE_GOOD);
 
-    /* The reader generates its own quality in the same session. */
+    /* Assign the same restricted identity to the reader. */
+    reader->config.sessionId = session;
     UA_PubSubState state = _i == 0 ? UA_PUBSUBSTATE_DISABLED : UA_PUBSUBSTATE_ERROR;
     lockServer(server);
     UA_StatusCode res = UA_DataSetReader_setPubSubState(getPSM(server), reader, state,
@@ -147,6 +148,17 @@ START_TEST(ReaderExecutionSession) {
     processValue(5, UA_STATUSCODE_GOOD);
     assertTarget(true, 4, UA_STATUSCODE_GOOD);
     checkAdminRestored();
+
+    /* The same restriction applies when a reader publishes its own status. */
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_StatusCode res =
+        UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_ERROR,
+                                        UA_STATUSCODE_BADTIMEOUT);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADUSERACCESSDENIED);
+    assertTarget(true, 4, UA_STATUSCODE_GOOD);
+    checkAdminRestored();
 } END_TEST
 
 START_TEST(ReaderClosedSessionAndCaller) {
@@ -198,9 +210,12 @@ START_TEST(ReaderFallbackRequiresWriteAccess) {
         expected = UA_STATUSCODE_BADWRITENOTSUPPORTED;
     }
     UA_NodeId session = pushTargetSession(access);
+    reader->config.sessionId = session;
     lockServer(server);
-    UA_StatusCode res = UA_DataSetReader_setPubSubState(getPSM(server), reader,
-        UA_PUBSUBSTATE_DISABLED, UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_StatusCode res =
+        UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_ERROR,
+                                        UA_STATUSCODE_BADTIMEOUT);
     unlockServer(server);
     ck_assert_uint_eq(res, expected);
     assertTarget(true, 123, UA_STATUSCODE_GOOD);
@@ -495,6 +510,147 @@ START_TEST(OffsetSessionHierarchy) {
     }
 } END_TEST
 
+/* Record all three callback phases independently for every component. */
+enum {
+    BEFORE_CHANGE = 1,
+    CUSTOM_MACHINE = 2,
+    AFTER_CHANGE = 4,
+    ALL_PHASES = BEFORE_CHANGE | CUSTOM_MACHINE | AFTER_CHANGE
+};
+
+typedef struct {
+    UA_PubSubComponentHead *head;
+    UA_NodeId expected;
+    unsigned phases;
+} StateTrace;
+
+static StateTrace traces[5];
+
+static void
+recordPhase(UA_Server *s, UA_NodeId id, unsigned phase) {
+    for(size_t i = 0; i < 5; i++) {
+        StateTrace *trace = &traces[i];
+        if(!trace->head || !UA_NodeId_equal(&trace->head->identifier, &id))
+            continue;
+        ck_assert(UA_NodeId_equal(&currentSession(s)->sessionId, &trace->expected));
+        ck_assert_uint_eq(trace->phases & phase, 0);
+        trace->phases |= phase;
+        return;
+    }
+    ck_abort_msg("Unexpected component callback");
+}
+
+static void
+beforeChange(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    recordPhase(s, id, BEFORE_CHANGE);
+}
+
+static UA_StatusCode
+customChange(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
+             UA_PubSubState target) {
+    recordPhase(s, id, CUSTOM_MACHINE);
+    *state = UA_PUBSUBSTATE_DISABLED;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+afterChange(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode status) {
+    recordPhase(s, id, AFTER_CHANGE);
+}
+
+static void
+traceReaderChanges(void) {
+    memset(traces, 0, sizeof(traces));
+    traces[0].head = &reader->head;
+    traces[0].expected = expectedSession;
+    server->config.pubSubConfig.beforeStateChangeCallback = beforeChange;
+    server->config.pubSubConfig.stateChangeCallback = afterChange;
+}
+
+static void
+traceGroupAndReader(void) {
+    readerGroup->config.sessionId = newSession();
+    memset(traces, 0, sizeof(traces));
+    traces[0].head = &readerGroup->head;
+    traces[0].expected = readerGroup->config.sessionId;
+    traces[1].head = &reader->head;
+    traces[1].expected = expectedSession;
+}
+
+static void
+stopTracing(void) {
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+}
+
+START_TEST(ManualPublishFailureSessions) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_PubSubConnection *c = wg->linkedConnection;
+    c->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    /* Keep the fixture's subscriber from writing back to the source. */
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    reader->head.state = UA_PUBSUBSTATE_DISABLED;
+
+    UA_PubSubComponentHead *heads[] = {&c->head, &wg->head, &dsw->head};
+    UA_NodeId *ids[] = {&c->config.sessionId, &wg->config.sessionId, &dsw->config.sessionId};
+    createExecutionSession();
+    sessionRights = UA_ACCESSLEVELMASK_READ;
+    memset(traces, 0, sizeof(traces));
+    for(size_t i = 0; i < 3; i++) {
+        *ids[i] = (i == 2) ? expectedSession : newSession();
+        traces[i].head = heads[i];
+        traces[i].expected = *ids[i];
+    }
+
+    /* The writer samples under its own session. On send failure each
+     * component reports the transition under its own session as well. */
+    UA_NodeId caller = newSession();
+    ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.stateChangeCallback = afterChange;
+    PublishCapture capture = capturePublications(wg, 1, false, UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_gt(sessionAccesses, 0);
+    ck_assert_uint_eq(capture.count, 1);
+    clearCapture(&capture);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_PAUSED);
+    for(size_t i = 0; i < 3; i++)
+        ck_assert_uint_eq(traces[i].phases, AFTER_CHANGE);
+    checkCurrentSession(caller);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    checkAdminRestored();
+} END_TEST
+
+START_TEST(ConnectionStatePropagates) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    UA_PubSubConnection *c = wg->linkedConnection;
+    c->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    createExecutionSession();
+    reader->config.sessionId = expectedSession;
+    if(_i == 0) {
+        ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, c->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+    } else {
+        lockServer(server);
+        UA_PubSubManager *psm = getPSM(server);
+        UA_StatusCode res =
+            UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_ERROR);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        unlockServer(server);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_ERROR);
+    }
+    ck_assert_uint_gt(sessionAccesses, 0);
+    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(writer->head.state, UA_PUBSUBSTATE_PAUSED);
+    checkAdminRestored();
+} END_TEST
+
 static void
 checkReaderSession(UA_Session *expected) {
     UA_Byte depth = server->sessionStackDepth;
@@ -601,6 +757,545 @@ START_TEST(DynamicSessionInheritance) {
     checkAdminRestored();
 } END_TEST
 
+START_TEST(WriterSessionFailureReleasesResources) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_PublishedDataSet *pds = dsw->connectedDataSet;
+    UA_PubSubManager *psm = getPSM(server);
+    wg->config.publishingInterval = 100;
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    lockServer(server);
+    ck_assert_uint_eq(UA_WriterGroup_addPublishCallback(psm, wg), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(wg->publishCallbackId, 0);
+    ck_assert_uint_eq(UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_OPERATIONAL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(dsw->configurationFrozen);
+    ck_assert_uint_eq(pds->configurationFreezeCounter, 1);
+
+    /* Stack exhaustion must not bypass the push. Repeated errors must
+     * release the timer and the writer's freeze exactly once. */
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(pushSession(server, &server->adminSession), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++) {
+        ck_assert_uint_eq(UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL),
+                          UA_STATUSCODE_BADTOOMANYOPERATIONS);
+        ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);
+        ck_assert_uint_eq(wg->publishCallbackId, 0);
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_ERROR);
+        ck_assert(!dsw->configurationFrozen);
+        ck_assert_uint_eq(pds->configurationFreezeCounter, 0);
+    }
+    ck_assert_uint_eq(server->sessionStackDepth, UA_SESSIONSTACK_MAX);
+    while(server->sessionStackDepth)
+        popSession(server);
+    unlockServer(server);
+    checkAdminRestored();
+} END_TEST
+
+START_TEST(ComponentSessionPushFailure) {
+    createExecutionSession();
+    reader->config.sessionId = expectedSession;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_StatusCode expected = UA_STATUSCODE_BADTOOMANYOPERATIONS;
+    if(_i)
+        reader->config.sessionId = UA_NODEID_NUMERIC(1, 123);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(pushSession(server, &server->adminSession), UA_STATUSCODE_GOOD);
+
+    UA_Byte depth = server->sessionStackDepth;
+    reader->receivedKeyFrame = true;
+    reader->deltaFrameCounter = 5;
+    /* Data operations fail without changing state. A transition selects
+     * cleanup only for an active component, even if the stack is full. */
+    ck_assert_uint_eq(UA_PubSubComponent_pushSession(server, &reader->head), expected);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_PAUSED,
+                                                      UA_STATUSCODE_GOOD), expected);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(server->sessionStackDepth, depth);
+
+    ck_assert(!reader->receivedKeyFrame);
+    ck_assert_uint_eq(reader->deltaFrameCounter, 0);
+    reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_OPERATIONAL,
+                                                      UA_STATUSCODE_GOOD), expected);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(server->sessionStackDepth, depth);
+    while(server->sessionStackDepth)
+        popSession(server);
+
+    /* A subsequent no-op must select and restore the session without
+     * notifying the application of a state change. */
+    reader->config.sessionId = expectedSession;
+    traceReaderChanges();
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_DISABLED,
+                                                      UA_STATUSCODE_GOOD), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(traces[0].phases, BEFORE_CHANGE);
+    stopTracing();
+    unlockServer(server);
+    checkAdminRestored();
+} END_TEST
+
+static UA_StatusCode
+disableReaderFromGroup(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
+                       UA_PubSubState target) {
+    UA_Session *outer = currentSession(s);
+    ck_assert(!UA_NodeId_equal(&outer->sessionId, &expectedSession));
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(s, reader->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(s), outer);
+    return UA_STATUSCODE_GOOD; /* No group transition, hence no child cascade. */
+}
+
+static UA_StatusCode
+timeoutFromGroup(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
+                 UA_PubSubState target) {
+    UA_Session *outer = currentSession(s);
+    if(UA_NodeId_isNull(&readerGroup->config.sessionId))
+        ck_assert_ptr_eq(outer, &s->adminSession);
+    else
+        ck_assert(UA_NodeId_equal(&outer->sessionId, &readerGroup->config.sessionId));
+    UA_StatusCode res =
+        UA_DataSetReader_setPubSubState(getPSM(s), reader, UA_PUBSUBSTATE_ERROR,
+                                        UA_STATUSCODE_BADTIMEOUT);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(currentSession(s), outer);
+    return UA_Server_pushNullSession(s); /* Unwound by UA_SESSION_CALLBACK */
+}
+
+/* Both nested management calls and timeouts must switch to the reader
+ * and restore the outer callback, with or without a group assignment. */
+START_TEST(NestedReaderSession) {
+    UA_Boolean timeout = _i < 2;
+    createExecutionSession();
+    if(_i % 2)
+        readerGroup->config.sessionId = newSession();
+    reader->config.sessionId = expectedSession;
+    readerGroup->config.customStateMachine = timeout ? timeoutFromGroup : disableReaderFromGroup;
+    lockServer(server);
+    UA_StatusCode res =
+        UA_ReaderGroup_setPubSubState(getPSM(server), readerGroup, readerGroup->head.state);
+    unlockServer(server);
+    readerGroup->config.customStateMachine = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, timeout ? UA_PUBSUBSTATE_ERROR :
+                                                   UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_gt(sessionAccesses, 0);
+    assertTarget(false, 0, timeout ? UA_STATUSCODE_BADNOCOMMUNICATION :
+                                     UA_STATUSCODE_BADOUTOFSERVICE);
+    checkAdminRestored();
+} END_TEST
+
+static unsigned leafNotifications;
+
+/* The before callback runs before the state snapshot. Its own requests
+ * complete independently, unlike re-entry from the state machine below. */
+static void
+disableBeforeEnable(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    if(*target == UA_PUBSUBSTATE_OPERATIONAL) {
+        ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(leafNotifications, 1);
+    }
+}
+
+static void
+recordWriterChange(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode status) {
+    ck_assert_uint_eq(status, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(state, leafNotifications ? UA_PUBSUBSTATE_OPERATIONAL :
+                                               UA_PUBSUBSTATE_DISABLED);
+    leafNotifications++;
+}
+
+START_TEST(RecursiveBeforeStateChange) {
+    UA_DataSetWriter *dsw = LIST_FIRST(&createPublisher(1, 0)->writers);
+    leafNotifications = 0;
+    server->config.pubSubConfig.beforeStateChangeCallback = disableBeforeEnable;
+    server->config.pubSubConfig.stateChangeCallback = recordWriterChange;
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, dsw->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(leafNotifications, 2);
+    ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    checkAdminRestored();
+} END_TEST
+
+static void
+countLeafChange(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode status) {
+    ck_assert_uint_eq(state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(status, UA_STATUSCODE_GOOD);
+    leafNotifications++;
+}
+
+/* Re-enter through the public API. The outer call can still change its
+ * mind after the nested disable, so no notification is due yet. */
+static UA_StatusCode
+disableSameLeaf(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
+                UA_PubSubState target) {
+    if(target == UA_PUBSUBSTATE_DISABLED) {
+        *state = target;
+        return UA_STATUSCODE_GOOD;
+    }
+    UA_StatusCode res = UA_NodeId_equal(&reader->head.identifier, &id) ?
+        UA_Server_disableDataSetReader(s, id) : UA_Server_disableDataSetWriter(s, id);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(*state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(leafNotifications, 0);
+    if(ctx)
+        *state = UA_PUBSUBSTATE_OPERATIONAL;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(RecursiveLeafStateChange) {
+    UA_Boolean restore = (_i >= 2);
+    UA_Boolean writer = (_i % 2 != 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&createPublisher(1, 0)->writers);
+    UA_PubSubComponentHead *head = writer ? &dsw->head : &reader->head;
+    ck_assert_uint_eq(head->state, UA_PUBSUBSTATE_OPERATIONAL);
+    if(writer) {
+        dsw->config.customStateMachine = disableSameLeaf;
+        dsw->config.context = restore ? dsw : NULL;
+    } else {
+        reader->config.customStateMachine = disableSameLeaf;
+        reader->config.context = restore ? reader : NULL;
+    }
+    leafNotifications = 0;
+    server->config.pubSubConfig.stateChangeCallback = countLeafChange;
+    UA_StatusCode res = writer ? UA_Server_enableDataSetWriter(server, head->identifier) :
+        UA_Server_enableDataSetReader(server, head->identifier);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(leafNotifications, restore ? 0 : 1);
+    ck_assert_uint_eq(head->state, restore ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED);
+    checkAdminRestored();
+} END_TEST
+
+static UA_StatusCode
+disableSameGroup(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
+                 UA_PubSubState target) {
+    ck_assert(UA_NodeId_equal(&currentSession(s)->sessionId, &traces[0].expected));
+    if(target == UA_PUBSUBSTATE_DISABLED) {
+        *state = target;
+        return UA_STATUSCODE_GOOD;
+    }
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(s, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(*state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(traces[0].phases, 0);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(RecursiveGroupStateChange) {
+    createExecutionSession();
+    reader->config.sessionId = expectedSession;
+    traceGroupAndReader();
+    readerGroup->config.customStateMachine = disableSameGroup;
+    server->config.pubSubConfig.stateChangeCallback = afterChange;
+
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_StatusCode res =
+        UA_ReaderGroup_setPubSubState(psm, readerGroup, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    unlockServer(server);
+    ck_assert_uint_eq(traces[0].phases, AFTER_CHANGE);
+    ck_assert_uint_eq(traces[1].phases, AFTER_CHANGE);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_gt(sessionAccesses, 0);
+    checkAdminRestored();
+    readerGroup->config.customStateMachine = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+} END_TEST
+
+static void
+closeConnectionSession(UA_Server *s, UA_NodeId id, UA_PubSubState state,
+                       UA_StatusCode status) {
+    afterChange(s, id, state, status);
+    if(UA_NodeId_equal(&id, &traces[0].head->identifier))
+        ck_assert_uint_eq(UA_Server_closeSession(s, &traces[0].expected), UA_STATUSCODE_GOOD);
+}
+
+enum {
+    DISABLE_AS_ADMIN, DISABLE_AS_CALLER, CONNECTION_ERROR,
+    /* Keep these in the same order as the component array below. */
+    CLOSE_CONNECTION, CLOSE_READER_GROUP, CLOSE_READER, CLOSE_WRITER_GROUP,
+    CLOSE_PUBLISHED_DATASET, CLOSE_DISABLED_READER,
+    INHERIT_CALLER, CLOSE_DURING_NOTIFICATION, STATE_CHANGE_CASES
+};
+
+static UA_StatusCode
+rejectReaderChange(UA_Server *s, UA_NodeId id, void *context,
+                   UA_PubSubState *state, UA_PubSubState target) {
+    *state = UA_PUBSUBSTATE_ERROR;
+    return UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+START_TEST(ReaderPublicTransitionErrors) {
+    UA_NodeId id = reader->head.identifier;
+    UA_NodeId session = pushTargetSession(UA_ACCESSLEVELMASK_READ);
+    reader->config.sessionId = session;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id),
+                      UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    checkAdminRestored();
+} END_TEST
+
+START_TEST(ReaderTransitionResult) {
+    UA_NodeId id = reader->head.identifier;
+    reader->head.state = _i ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED;
+    reader->config.customStateMachine = rejectReaderChange;
+    UA_StatusCode res = _i ? UA_Server_disableDataSetReader(server, id) :
+        UA_Server_enableDataSetReader(server, id);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    reader->config.customStateMachine = NULL;
+    checkAdminRestored();
+} END_TEST
+
+START_TEST(StateChangeSessions) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_PubSubConnection *c = wg->linkedConnection;
+    c->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    UA_NodeId caller = newSession();
+    UA_PubSubComponentHead *heads[] =
+        {&c->head, &readerGroup->head, &reader->head, &wg->head, &dsw->head};
+    UA_NodeId *ids[] = {&c->config.sessionId, &readerGroup->config.sessionId,
+                        &reader->config.sessionId, &wg->config.sessionId,
+                        &dsw->connectedDataSet->config.sessionId};
+    UA_Boolean unassigned = _i >= INHERIT_CALLER;
+    for(size_t i = 0; i < 5; i++) {
+        if(!unassigned)
+            *ids[i] = newSession();
+        traces[i].head = heads[i];
+        traces[i].phases = 0;
+        traces[i].expected = unassigned ? caller : *ids[i];
+    }
+    /* If the connection closes its own session during notification, all
+     * children must see the original caller when propagation starts. */
+    if(_i == CLOSE_DURING_NOTIFICATION) {
+        *ids[0] = newSession();
+        traces[0].expected = *ids[0];
+    }
+
+    /* Close one assignment. Groups inherit the connection, endpoints
+     * inherit their group, and the connection uses the caller (here admin). */
+    if(_i >= CLOSE_CONNECTION && _i <= CLOSE_DISABLED_READER) {
+        size_t index = _i == CLOSE_DISABLED_READER ? 2 : (size_t)(_i - CLOSE_CONNECTION);
+        if(_i == CLOSE_DISABLED_READER)
+            reader->head.state = UA_PUBSUBSTATE_DISABLED;
+        ck_assert_uint_eq(UA_Server_closeSession(server, ids[index]), UA_STATUSCODE_GOOD);
+        const size_t parent[] = {0, 0, 1, 0, 3};
+        traces[index].expected = index ? *ids[parent[index]] : server->adminSession.sessionId;
+    }
+
+    c->config.customStateMachine = customChange;
+    readerGroup->config.customStateMachine = customChange;
+    reader->config.customStateMachine = customChange;
+    wg->config.customStateMachine = customChange;
+    dsw->config.customStateMachine = customChange;
+    server->config.pubSubConfig.beforeStateChangeCallback = beforeChange;
+    server->config.pubSubConfig.stateChangeCallback =
+        (_i == CLOSE_DURING_NOTIFICATION) ? closeConnectionSession : afterChange;
+    if(_i <= DISABLE_AS_CALLER || unassigned) {
+        if(_i != DISABLE_AS_ADMIN)
+            ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, c->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        if(_i != DISABLE_AS_ADMIN) {
+            checkCurrentSession(caller);
+            ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+        }
+    } else {
+        lockServer(server);
+        UA_PubSubManager *psm = getPSM(server);
+        UA_StatusCode res =
+            UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_ERROR);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        unlockServer(server);
+    }
+    checkAdminRestored();
+    for(size_t i = 0; i < 5; i++) {
+        /* An already disabled reader gets no change notification. */
+        unsigned expected = (_i == CLOSE_DISABLED_READER && heads[i] == &reader->head) ?
+            (BEFORE_CHANGE | CUSTOM_MACHINE) : ALL_PHASES;
+        ck_assert_uint_eq(traces[i].phases, expected);
+        ck_assert_uint_eq(heads[i]->state, UA_PUBSUBSTATE_DISABLED);
+    }
+    stopTracing();
+    c->config.customStateMachine = NULL;
+    readerGroup->config.customStateMachine = NULL;
+    reader->config.customStateMachine = NULL;
+    wg->config.customStateMachine = NULL;
+    dsw->config.customStateMachine = NULL;
+} END_TEST
+
+static UA_StatusCode
+onFirstMessage(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
+               UA_PubSubState target) {
+    recordPhase(s, id, CUSTOM_MACHINE);
+    *state = UA_PUBSUBSTATE_OPERATIONAL;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(FirstMessageSessions) {
+    createExecutionSession();
+    reader->config.sessionId = expectedSession;
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    readerGroup->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    readerGroup->hasReceived = false;
+    traceGroupAndReader();
+    server->config.pubSubConfig.beforeStateChangeCallback = beforeChange;
+    server->config.pubSubConfig.stateChangeCallback = afterChange;
+    readerGroup->config.customStateMachine = onFirstMessage;
+
+    ck_assert(processSequence(1, 42, false, 17, 1, false));
+    ck_assert_uint_eq(traces[0].phases, ALL_PHASES);
+    ck_assert_uint_eq(traces[1].phases, BEFORE_CHANGE | AFTER_CHANGE);
+    ck_assert_uint_gt(sessionAccesses, 0);
+    checkAdminRestored();
+    assertTarget(true, 42, UA_STATUSCODE_GOOD);
+    readerGroup->config.customStateMachine = NULL;
+    stopTracing();
+} END_TEST
+
+static void
+disableOnFirstMessage(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    ck_assert(UA_NodeId_equal(&id, &reader->head.identifier));
+    *target = UA_PUBSUBSTATE_DISABLED;
+}
+
+START_TEST(RejectedFirstMessage) {
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    reader->config.messageReceiveTimeout = 100;
+    UA_Boolean redirect = (_i != 0);
+    if(redirect) {
+        server->config.pubSubConfig.beforeStateChangeCallback = disableOnFirstMessage;
+    } else {
+        /* Delivery can enter its session, but promotion needs one more slot. */
+        for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+            ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
+    }
+
+    ck_assert(!processSequence(1, 42, false, 17, 1, false));
+    if(redirect) {
+        server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+        assertTarget(false, 0, UA_STATUSCODE_BADOUTOFSERVICE);
+    } else {
+        for(size_t i = 1; i < UA_SESSIONSTACK_MAX; i++)
+            ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+        assertTarget(true, 123, UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    ck_assert_ptr_null(reader->sequences);
+    checkAdminRestored();
+
+    /* The rejected message did not consume its sequence number. */
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(processSequence(1, 42, false, 17, 1, false));
+    assertTarget(true, 42, UA_STATUSCODE_GOOD);
+} END_TEST
+
+static unsigned lifecycleCalls;
+
+static UA_StatusCode
+checkLifecycle(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+               UA_Boolean removing) {
+    ck_assert_uint_eq(type, UA_PUBSUBCOMPONENT_READERGROUP);
+    ck_assert_uint_eq(removing, lifecycleCalls != 0);
+    ck_assert(UA_NodeId_equal(&currentSession(s)->sessionId, &expectedSession));
+    lifecycleCalls++;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(ManagementSession) {
+    /* Lifecycle callbacks and a reader without a live assignment use the caller. */
+    UA_ReaderGroupConfig config = {0};
+    config.name = UA_STRING("managed");
+    config.sessionId = UA_NODEID_NUMERIC(1, 123);
+    reader->config.sessionId = config.sessionId;
+    if(_i) {
+        createExecutionSession();
+        ck_assert_uint_eq(UA_Server_pushSession(server, &expectedSession), UA_STATUSCODE_GOOD);
+    } else {
+        expectedSession = server->adminSession.sessionId;
+    }
+    lifecycleCalls = 0;
+    server->config.pubSubConfig.componentLifecycleCallback = checkLifecycle;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, readerGroup->linkedConnection->head.identifier,
+                                              &config, &id), UA_STATUSCODE_GOOD);
+    config.sessionId = UA_NODEID_NULL;
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, id, &config), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(server, id), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(lifecycleCalls, 2);
+    sessionAccesses = 0;
+    traceReaderChanges();
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, reader->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    stopTracing();
+    ck_assert_uint_eq(traces[0].phases, BEFORE_CHANGE | AFTER_CHANGE);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+    if(_i) {
+        ck_assert_uint_gt(sessionAccesses, 0);
+        checkCurrentSession(expectedSession);
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    }
+    assertTarget(false, 0, UA_STATUSCODE_BADOUTOFSERVICE);
+    checkAdminRestored();
+} END_TEST
+
+START_TEST(ReceiveTimeoutSession) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    createExecutionSession();
+    readerGroup->config.sessionId = expectedSession;
+    reader->config.messageReceiveTimeout = 10;
+    processValue(42, UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
+    sessionAccesses = 0;
+    traceReaderChanges();
+    if(_i == 1) {
+        ck_assert_uint_eq(UA_Server_closeSession(server, &expectedSession), UA_STATUSCODE_GOOD);
+    } else if(_i == 2) {
+        lockServer(server);
+        UA_Session *s = getSessionById(server, &expectedSession);
+        ck_assert_ptr_nonnull(s);
+        s->validTill = UA_INT64_MIN;
+        unlockServer(server);
+    }
+    if(_i)
+        traces[0].expected = server->adminSession.sessionId;
+    UA_fakeSleep(11);
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    ck_assert_uint_eq(traces[0].phases, BEFORE_CHANGE | AFTER_CHANGE);
+    ck_assert_uint_eq(sessionAccesses > 0, _i == 0);
+    assertTarget(false, 0, UA_STATUSCODE_BADNOCOMMUNICATION);
+    checkAdminRestored();
+    stopTracing();
+} END_TEST
+
 int main(void) {
     Suite *suite = suite_create("PubSub sessions");
     TCase *tc = tcase_create("Standalone DataSet configuration");
@@ -619,10 +1314,25 @@ int main(void) {
     tcase_add_test(tc, WriterExecutionSession);
     tcase_add_test(tc, ManualPacketSession);
     tcase_add_loop_test(tc, NestedDataSessions, 0, 2);
+    tcase_add_test(tc, ManualPublishFailureSessions);
     tcase_add_loop_test(tc, PromotedFieldsKeepWriterIdentity, 0, 2);
     tcase_add_loop_test(tc, OffsetSessionHierarchy, 0, 2 * OFFSET_LEVELS);
+    tcase_add_loop_test(tc, ConnectionStatePropagates, 0, 2);
     tcase_add_loop_test(tc, ComponentSessionLiveness, 0, 4);
     tcase_add_test(tc, DynamicSessionInheritance);
+    tcase_add_test(tc, WriterSessionFailureReleasesResources);
+    tcase_add_loop_test(tc, ComponentSessionPushFailure, 0, 2);
+    tcase_add_loop_test(tc, NestedReaderSession, 0, 4);
+    tcase_add_test(tc, RecursiveGroupStateChange);
+    tcase_add_test(tc, RecursiveBeforeStateChange);
+    tcase_add_loop_test(tc, RecursiveLeafStateChange, 0, 4);
+    tcase_add_test(tc, ReaderPublicTransitionErrors);
+    tcase_add_loop_test(tc, ReaderTransitionResult, 0, 2);
+    tcase_add_loop_test(tc, StateChangeSessions, 0, STATE_CHANGE_CASES);
+    tcase_add_test(tc, FirstMessageSessions);
+    tcase_add_loop_test(tc, RejectedFirstMessage, 0, 2);
+    tcase_add_loop_test(tc, ReceiveTimeoutSession, 0, 3);
+    tcase_add_loop_test(tc, ManagementSession, 0, 2);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);

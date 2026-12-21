@@ -314,13 +314,24 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* The application can change the target state in beforeStateChangeCallback
-     * and update the configuration while disabled. Read the state afterwards. */
+    /* Run beforeStateChangeCallback in the ReaderGroup's session.
+     * The application can change the target state and, if the component
+     * is disabled, its configuration. Take the state snapshot afterwards. */
     UA_Server *server = psm->drv.server;
-    UA_PubSubComponent_beforeStateChange(server, &rg->head, &targetState);
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
+    UA_StatusCode ret =
+        UA_PubSubComponent_beforeStateChange(server, &rg->head, &targetState);
     UA_PubSubState oldState = rg->head.state;
     UA_PubSubConnection *connection = rg->linkedConnection;
+
+    /* Stack exhaustion still requires local cleanup. */
+    if(ret != UA_STATUSCODE_GOOD) {
+        UA_Boolean changed = UA_PubSubComponent_failStateChange(&rg->head);
+        if(rg->head.state == UA_PUBSUBSTATE_ERROR)
+            UA_ReaderGroup_stop(rg);
+        if(changed)
+            goto propagate;
+        return ret;
+    }
 
     /* A custom state machine manages the ReaderGroup's own resources.
      * The common finalization below still takes care of its children. */
@@ -377,15 +388,19 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     }
 
  finalize_state_machine:
-    /* Only the outermost call reports a change to the application. */
+    /* Only the outermost call reports a change to the application. Restore
+     * the caller's session even on a recursive call or an unchanged state. */
     if(!UA_PubSubComponent_endStateChange(psm, &rg->head, oldState, ret))
         return ret;
 
-    /* Pass each child's current state as its target. Enabled children
-     * can resume with their parent while disabled children stay disabled. */
-    UA_DataSetReader *dsr, *next;
-    LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, next)
-        UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
+ propagate: {
+        /* Each reader runs in its own session. Use its current state as
+         * the target so the first matching message can start enabled readers
+         * without enabling readers the application disabled. */
+        UA_DataSetReader *dsr, *next;
+        LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, next)
+            UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
+    }
 
     /* During shutdown the last channel may just have closed. Recheck
      * whether the PubSubManager can move from STOPPING to STOPPED. */

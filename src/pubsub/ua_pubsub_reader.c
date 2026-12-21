@@ -760,12 +760,21 @@ UA_DataSetReader_stop(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
 UA_StatusCode
 UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                 UA_PubSubState targetState, UA_StatusCode errorReason) {
-    /* The application can change the target state in beforeStateChangeCallback
-     * and update the configuration while disabled. Read the state afterwards. */
+    /* Run beforeStateChangeCallback in the DataSetReader's session.
+     * The application can change the target state and, if the component
+     * is disabled, its configuration. Take the state snapshot afterwards. */
     UA_Server *server = psm->drv.server;
-    UA_PubSubComponent_beforeStateChange(server, &dsr->head, &targetState);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_StatusCode res =
+        UA_PubSubComponent_beforeStateChange(server, &dsr->head, &targetState);
     UA_PubSubState oldState = dsr->head.state;
+
+    /* Stack exhaustion still requires local cleanup. */
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_PubSubComponent_failStateChange(&dsr->head);
+        if(dsr->head.state == UA_PUBSUBSTATE_ERROR)
+            UA_DataSetReader_stop(psm, dsr);
+        return res;
+    }
 
     UA_ReaderGroup *rg = dsr->linkedReaderGroup;
     UA_assert(rg);
@@ -952,9 +961,14 @@ processDataSetMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 
     /* A valid and compatible first message promotes the reader from
      * PreOperational to Operational. Rejected messages must not do so. */
-    if(dsr->head.state == UA_PUBSUBSTATE_PREOPERATIONAL)
-        UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state,
-                                        UA_STATUSCODE_GOOD);
+    if(dsr->head.state == UA_PUBSUBSTATE_PREOPERATIONAL) {
+        UA_StatusCode res =
+            UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
+        /* A callback can redirect the transition. Only an Operational reader
+         * may arm its timer, write targets and accept the sequence number. */
+        if(res != UA_STATUSCODE_GOOD || dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
+            return false;
+    }
 
     /* Reset receive-timeout monitoring for a compatible message before
      * handling its payload, including keep-alive and heartbeat messages. */
@@ -1208,14 +1222,12 @@ UA_Server_enableDataSetReader(UA_Server *server, const UA_NodeId dsrId) {
     if(!server)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    if(dsr)
+    UA_StatusCode ret = dsr ?
         UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_OPERATIONAL,
-                                        UA_STATUSCODE_GOOD);
-    else
-        ret = UA_STATUSCODE_BADNOTFOUND;
+                                        UA_STATUSCODE_GOOD) :
+        UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
     return ret;
 }
@@ -1225,14 +1237,12 @@ UA_Server_disableDataSetReader(UA_Server *server, const UA_NodeId dsrId) {
     if(!server)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    if(dsr)
+    UA_StatusCode ret = dsr ?
         UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_DISABLED,
-                                        UA_STATUSCODE_GOOD);
-    else
-        ret = UA_STATUSCODE_BADNOTFOUND;
+                                        UA_STATUSCODE_GOOD) :
+        UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
     return ret;
 }

@@ -462,13 +462,24 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* The application can change the target state in beforeStateChangeCallback
-     * and update the configuration while disabled. Read the state afterwards. */
+    /* Run beforeStateChangeCallback in the WriterGroup's session.
+     * The application can change the target state and, if the component
+     * is disabled, its configuration. Take the state snapshot afterwards. */
     UA_Server *server = psm->drv.server;
-    UA_PubSubComponent_beforeStateChange(server, &wg->head, &targetState);
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
+    UA_StatusCode ret =
+        UA_PubSubComponent_beforeStateChange(server, &wg->head, &targetState);
     UA_PubSubState oldState = wg->head.state;
     UA_PubSubConnection *connection = wg->linkedConnection;
+
+    /* Stack exhaustion still requires local cleanup. */
+    if(ret != UA_STATUSCODE_GOOD) {
+        UA_Boolean changed = UA_PubSubComponent_failStateChange(&wg->head);
+        if(wg->head.state == UA_PUBSUBSTATE_ERROR)
+            UA_WriterGroup_stop(psm, wg);
+        if(changed)
+            goto propagate;
+        return ret;
+    }
 
     /* A custom state machine manages the WriterGroup's own resources.
      * The common finalization below still takes care of its children. */
@@ -535,15 +546,19 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
     }
 
  finalize_state_machine:
-    /* Only the outermost call reports a change to the application. */
+    /* Only the outermost call reports a change to the application. Restore
+     * the caller's session even on a recursive call or an unchanged state. */
     if(!UA_PubSubComponent_endStateChange(psm, &wg->head, oldState, ret))
         return ret;
 
-    /* Pass each child's current state as its target. Enabled children
-     * can resume with their parent while disabled children stay disabled. */
-    UA_DataSetWriter *dsw, *next;
-    LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, next)
-        UA_DataSetWriter_setPubSubState(psm, dsw, dsw->head.state);
+ propagate: {
+        /* Each writer runs in its own session. Use its current state as
+         * the target so enabled writers can resume with the group while
+         * explicitly disabled writers stay disabled. */
+        UA_DataSetWriter *dsw, *next;
+        LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, next)
+            UA_DataSetWriter_setPubSubState(psm, dsw, dsw->head.state);
+    }
 
     /* During shutdown the last channel may just have closed. Recheck
      * whether the PubSubManager can move from STOPPING to STOPPED. */

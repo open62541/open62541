@@ -322,12 +322,23 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* The application can change the target state in beforeStateChangeCallback
-     * and update the configuration while disabled. Read the state afterwards. */
+    /* Run beforeStateChangeCallback in the PubSubConnection's session.
+     * The application can change the target state and, if the component
+     * is disabled, its configuration. Take the state snapshot afterwards. */
     UA_Server *server = psm->drv.server;
-    UA_PubSubComponent_beforeStateChange(server, &c->head, &targetState);
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
+    UA_StatusCode ret =
+        UA_PubSubComponent_beforeStateChange(server, &c->head, &targetState);
     UA_PubSubState oldState = c->head.state;
+
+    /* Stack exhaustion still requires local cleanup. */
+    if(ret != UA_STATUSCODE_GOOD) {
+        UA_Boolean changed = UA_PubSubComponent_failStateChange(&c->head);
+        if(c->head.state == UA_PUBSUBSTATE_ERROR)
+            UA_PubSubConnection_disconnect(c);
+        if(changed)
+            goto propagate;
+        return ret;
+    }
 
     /* A custom state machine manages the PubSubConnection's own resources.
      * The common finalization below still takes care of its children. */
@@ -383,18 +394,23 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
     }
 
  finalize_state_machine:
-    /* Only the outermost call reports a change to the application. */
+    /* Only the outermost call reports a change to the application. Restore
+     * the caller's session even on a recursive call or an unchanged state. */
     if(!UA_PubSubComponent_endStateChange(psm, &c->head, oldState, ret))
         return ret;
 
-    /* Pass each child's current state as its target. Enabled children
-     * can resume with their parent while disabled children stay disabled. */
-    UA_ReaderGroup *rg, *rgNext;
-    LIST_FOREACH_SAFE(rg, &c->readerGroups, listEntry, rgNext)
-        UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-    UA_WriterGroup *wg, *wgNext;
-    LIST_FOREACH_SAFE(wg, &c->writerGroups, listEntry, wgNext)
-        UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
+ propagate: {
+        /* Ask each group to re-evaluate its own state in its own session.
+         * Passing the group's current state preserves the application's
+         * choice. A disabled group stays disabled. An enabled group can
+         * pause with the connection and resume when it comes back. */
+        UA_ReaderGroup *rg, *rgNext;
+        LIST_FOREACH_SAFE(rg, &c->readerGroups, listEntry, rgNext)
+            UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+        UA_WriterGroup *wg, *wgNext;
+        LIST_FOREACH_SAFE(wg, &c->writerGroups, listEntry, wgNext)
+            UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
+    }
 
     /* During shutdown the last channel may just have closed. Recheck
      * whether the PubSubManager can move from STOPPING to STOPPED. */
