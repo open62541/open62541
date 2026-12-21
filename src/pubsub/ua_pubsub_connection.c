@@ -222,7 +222,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
 
  finalize:
     /* Not all sockets are closed. This method will be called again */
-    if(c->sendChannel != 0 || c->recvChannelsSize > 0)
+    if(c->sendChannel != 0 || c->recvChannels.size > 0)
         return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
 
     /* The WriterGroups / ReaderGroups are not deleted. Try again in the next
@@ -281,20 +281,9 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
                 continue;
             buffer = copy;
         }
-        UA_NetworkMessage nm;
-        memset(&nm, 0, sizeof(nm));
-        if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
-            res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, buffer, &nm);
-        } else {
-#ifdef UA_ENABLE_JSON_ENCODING
-            res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, buffer, &nm);
-#else
-            res = UA_STATUSCODE_BADNOTSUPPORTED;
-#endif
-        }
+        res = UA_ReaderGroup_receive(psm, rg, buffer);
         if(res == UA_STATUSCODE_GOOD)
-            processed |= UA_ReaderGroup_process(psm, rg, &nm);
-        UA_NetworkMessage_clear(&nm);
+            processed = true;
         UA_ByteString_clear(&copy);
     }
 
@@ -465,26 +454,41 @@ static ConnectionProfileMapping connectionProfiles[UA_PUBSUB_PROFILES_SIZE] = {
      UA_STRING_STATIC("eth"), false, UA_PubSubConnection_connectETH}
 };
 
-static void
-UA_PubSubConnection_detachConnection(UA_PubSubManager *psm,
-                                     UA_ConnectionManager *cm,
-                                     UA_PubSubConnection *c,
-                                     uintptr_t connectionId) {
-    if(c->sendChannel == connectionId) {
-        UA_LOG_INFO_PUBSUB(psm->logging, c, "Detach send-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        c->sendChannel = 0;
-        return;
-    }
+/* A receive callback can report the same channel many times. Look for an
+ * existing id even if an earlier slot was released or the array is full. */
+UA_StatusCode
+UA_PubSubRecvChannels_attach(UA_PubSubRecvChannels *channels, uintptr_t id,
+                              UA_Boolean *added) {
+    *added = false;
+    if(!id)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    size_t slot = UA_PUBSUB_MAXCHANNELS;
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(c->recvChannels[i] != connectionId)
-            continue;
-        UA_LOG_INFO_PUBSUB(psm->logging, c, "Detach receive-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        c->recvChannels[i] = 0;
-        c->recvChannelsSize--;
-        return;
+        if(channels->ids[i] == id)
+            return UA_STATUSCODE_GOOD;
+        if(!channels->ids[i] && slot == UA_PUBSUB_MAXCHANNELS)
+            slot = i;
     }
+    if(slot == UA_PUBSUB_MAXCHANNELS)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    channels->ids[slot] = id;
+    channels->size++;
+    *added = true;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_Boolean
+UA_PubSubRecvChannels_detach(UA_PubSubRecvChannels *channels, uintptr_t id) {
+    if(!id)
+        return false;
+    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
+        if(channels->ids[i] != id)
+            continue;
+        channels->ids[i] = 0;
+        channels->size--;
+        return true;
+    }
+    return false;
 }
 
 static UA_StatusCode
@@ -500,31 +504,6 @@ UA_PubSubConnection_attachSendConnection(UA_PubSubManager *psm,
     return UA_STATUSCODE_GOOD;
 }
 
-static UA_StatusCode
-UA_PubSubConnection_attachRecvConnection(UA_PubSubManager *psm,
-                                         UA_ConnectionManager *cm,
-                                         UA_PubSubConnection *c,
-                                         uintptr_t connectionId) {
-    /* Reuse an already attached receive channel; otherwise reserve a free
-     * slot without exceeding the connection's channel limit. */
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(c->recvChannels[i] == connectionId)
-            return UA_STATUSCODE_GOOD;
-    }
-    if(c->recvChannelsSize >= UA_PUBSUB_MAXCHANNELS)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(c->recvChannels[i] != 0)
-            continue;
-        UA_LOG_INFO_PUBSUB(psm->logging, c, "Attach receive-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        c->recvChannels[i] = connectionId;
-        c->recvChannelsSize++;
-        break;
-    }
-    return UA_STATUSCODE_GOOD;
-}
-
 static void
 UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {
     if(!c->cm)
@@ -535,8 +514,8 @@ UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {
     if(c->sendChannel != 0)
         c->cm->closeConnection(c->cm, c->sendChannel);
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(c->recvChannels[i] != 0)
-            c->cm->closeConnection(c->cm, c->recvChannels[i]);
+        if(c->recvChannels.ids[i] != 0)
+            c->cm->closeConnection(c->cm, c->recvChannels.ids[i]);
     }
 }
 
@@ -561,12 +540,18 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     /* This is the last callback for the channel. Detach it before checking
      * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
-        /* Reset the connection identifiers */
-        UA_PubSubConnection_detachConnection(psm, cm, psc, connectionId);
+        if(psc->sendChannel == connectionId) {
+            UA_LOG_INFO_PUBSUB(psm->logging, psc, "Detach send-connection %S %u",
+                               cm->protocol, (unsigned)connectionId);
+            psc->sendChannel = 0;
+        } else if(UA_PubSubRecvChannels_detach(&psc->recvChannels, connectionId)) {
+            UA_LOG_INFO_PUBSUB(psm->logging, psc, "Detach receive-connection %S %u",
+                               cm->protocol, (unsigned)connectionId);
+        }
 
         /* Complete pending removal, or recover an unexpected close. Do not
          * reopen a channel closed synchronously by the state machine. */
-        if(psc->deleteFlag && psc->recvChannelsSize == 0 && psc->sendChannel == 0)
+        if(psc->deleteFlag && psc->recvChannels.size == 0 && psc->sendChannel == 0)
             UA_PubSubConnection_delete(psm, psc);
         else if(!psc->head.stateChangeDepth &&
                 psc->head.state == UA_PUBSUBSTATE_OPERATIONAL)
@@ -579,8 +564,9 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     }
 
     /* Store the connectionId (if a new connection) */
-    UA_StatusCode res = (recv) ?
-        UA_PubSubConnection_attachRecvConnection(psm, cm, psc, connectionId) :
+    UA_Boolean added = false;
+    UA_StatusCode res = recv ?
+        UA_PubSubRecvChannels_attach(&psc->recvChannels, connectionId, &added) :
         UA_PubSubConnection_attachSendConnection(psm, cm, psc, connectionId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING_PUBSUB(psm->logging, psc,
@@ -591,8 +577,15 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    /* A synchronous open is already part of the current transition. */
-    if(!psc->head.stateChangeDepth)
+    if(added)
+        UA_LOG_INFO_PUBSUB(psm->logging, psc, "Attach receive-connection %S %u",
+                           cm->protocol, (unsigned)connectionId);
+
+    /* A synchronous open is part of the current transition. A packet on an
+     * established receive channel needs delivery only. Keep explicit transport
+     * notifications, even when the channel id has not changed. */
+    if(!psc->head.stateChangeDepth && (!recv || added || !msg.length ||
+       state != UA_CONNECTIONSTATE_ESTABLISHED))
         UA_PubSubConnection_setPubSubState(psm, psc, psc->head.state);
 
     /* Message received */
@@ -695,7 +688,7 @@ UA_PubSubConnection_connectUDP(UA_PubSubManager *psm, UA_PubSubConnection *c,
     }
 
     /* Open a recv connection */
-    if(validate || (c->recvChannelsSize == 0 && c->readerGroupsSize > 0)) {
+    if(validate || (c->recvChannels.size == 0 && c->readerGroupsSize > 0)) {
         res = c->cm->openConnection(c->cm, &kvm, psm, c, PubSubRecvChannelCallback);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, c,
@@ -773,7 +766,7 @@ UA_PubSubConnection_connectETH(UA_PubSubManager *psm, UA_PubSubConnection *c,
     UA_Variant_setScalar(&kvp[6].value, &pcp, &UA_TYPES[UA_TYPES_BYTE]);
 
     /* Open recv channels */
-    if(validate || (c->recvChannelsSize == 0 && c->readerGroupsSize > 0)) {
+    if(validate || (c->recvChannels.size == 0 && c->readerGroupsSize > 0)) {
         res = c->cm->openConnection(c->cm, &kvm, psm, c, PubSubRecvChannelCallback);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not open an ETH recv channel");
@@ -801,7 +794,7 @@ UA_PubSubConnection_connect(UA_PubSubManager *psm, UA_PubSubConnection *c,
 
     /* Validation checks both directions even before groups are attached. */
     if(!validate && (c->sendChannel || !c->writerGroupsSize) &&
-       (c->recvChannelsSize || !c->readerGroupsSize))
+       (c->recvChannels.size || !c->readerGroupsSize))
         return UA_STATUSCODE_GOOD;
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;

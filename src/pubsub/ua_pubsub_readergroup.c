@@ -218,6 +218,14 @@ checkReaderGroupRemoval(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 }
 #endif
 
+static void
+clearReplayHistoryEntry(UA_PubSubReplayHistoryEntry *entry) {
+    if(entry->inUse && entry->publisherIdEnabled &&
+       entry->publisherId.idType == UA_PUBLISHERIDTYPE_STRING)
+        UA_String_clear(&entry->publisherId.id.string);
+    memset(entry, 0, sizeof(*entry));
+}
+
 UA_StatusCode
 UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
@@ -275,7 +283,7 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 #endif
 
  finalize:
-    if(rg->recvChannelsSize == 0) {
+    if(rg->recvChannels.size == 0) {
         /* Unlink from the connection */
         LIST_REMOVE(rg, listEntry);
         connection->readerGroupsSize--;
@@ -283,12 +291,8 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 
         UA_LOG_INFO_PUBSUB(psm->logging, rg, "ReaderGroup deleted");
 
-        for(size_t i = 0; i < UA_PUBSUB_REPLAY_HISTORY_SIZE; i++) {
-            UA_PubSubReplayHistoryEntry *entry = &rg->replayHistory[i];
-            if(entry->inUse && entry->publisherIdEnabled &&
-               entry->publisherId.idType == UA_PUBLISHERIDTYPE_STRING)
-                UA_String_clear(&entry->publisherId.id.string);
-        }
+        for(size_t i = 0; i < UA_PUBSUB_REPLAY_HISTORY_SIZE; i++)
+            clearReplayHistoryEntry(&rg->replayHistory[i]);
         UA_ReaderGroupConfig_clear(&rg->config);
         UA_PubSubComponentHead_clear(&rg->head);
         UA_free(rg);
@@ -463,6 +467,24 @@ UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
 }
 
 UA_StatusCode
+UA_ReaderGroup_receive(UA_PubSubManager *psm, UA_ReaderGroup *rg,
+                       UA_ByteString buffer) {
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    UA_StatusCode res = UA_STATUSCODE_BADNOTSUPPORTED;
+    if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP)
+        res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, buffer, &nm);
+#ifdef UA_ENABLE_JSON_ENCODING
+    else if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON)
+        res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, buffer, &nm);
+#endif
+    if(res == UA_STATUSCODE_GOOD && !UA_ReaderGroup_process(psm, rg, &nm))
+        res = UA_STATUSCODE_GOODNODATA;
+    UA_NetworkMessage_clear(&nm);
+    return res;
+}
+
+UA_StatusCode
 UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
                                     UA_ReaderGroup *rg,
                                     UA_ByteString buffer,
@@ -616,14 +638,6 @@ publisherIdEqual(const UA_PubSubReplayHistoryEntry *entry,
     default:
         return false;
     }
-}
-
-static void
-clearReplayHistoryEntry(UA_PubSubReplayHistoryEntry *entry) {
-    if(entry->inUse && entry->publisherIdEnabled &&
-       entry->publisherId.idType == UA_PUBLISHERIDTYPE_STRING)
-        UA_String_clear(&entry->publisherId.id.string);
-    memset(entry, 0, sizeof(*entry));
 }
 
 /* Keep a bounded sequence history per token and PublisherId in each
@@ -917,41 +931,6 @@ static ReaderGroupProfileMapping readerGroupProfiles[UA_PUBSUB_PROFILES_SIZE] = 
 };
 
 static void
-UA_ReaderGroup_detachConnection(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                                UA_ConnectionManager *cm, uintptr_t connectionId) {
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] != connectionId)
-            continue;
-        UA_LOG_INFO_PUBSUB(psm->logging, rg, "Detach receive-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        rg->recvChannels[i] = 0;
-        rg->recvChannelsSize--;
-        return;
-    }
-}
-
-static UA_StatusCode
-UA_ReaderGroup_attachRecvConnection(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                                    UA_ConnectionManager *cm, uintptr_t connectionId) {
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] == connectionId)
-            return UA_STATUSCODE_GOOD;
-    }
-    if(rg->recvChannelsSize >= UA_PUBSUB_MAXCHANNELS)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] != 0)
-            continue;
-        UA_LOG_INFO_PUBSUB(psm->logging, rg, "Attach receive-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        rg->recvChannels[i] = connectionId;
-        rg->recvChannelsSize++;
-        break;
-    }
-    return UA_STATUSCODE_GOOD;
-}
-
-static void
 ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                           void *application, void **connectionContext,
                           UA_ConnectionState state, const UA_KeyValueMap *params,
@@ -969,12 +948,13 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     /* This is the last callback for the channel. Detach it before checking
      * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
-        /* Reset the connection identifiers */
-        UA_ReaderGroup_detachConnection(psm, rg, cm, connectionId);
+        if(UA_PubSubRecvChannels_detach(&rg->recvChannels, connectionId))
+            UA_LOG_INFO_PUBSUB(psm->logging, rg, "Detach receive-connection %S %u",
+                               cm->protocol, (unsigned)connectionId);
 
         /* Complete pending removal, or recover an unexpected close. Do not
          * reopen a channel closed synchronously by the state machine. */
-        if(rg->deleteFlag && rg->recvChannelsSize == 0)
+        if(rg->deleteFlag && rg->recvChannels.size == 0)
             UA_ReaderGroup_remove(psm, rg);
         else if(!rg->head.stateChangeDepth &&
                 UA_PubSubState_isEnabled(rg->head.state))
@@ -987,7 +967,8 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     }
 
     /* Store the connectionId (if a new connection) */
-    UA_StatusCode res = UA_ReaderGroup_attachRecvConnection(psm, rg, cm, connectionId);
+    UA_Boolean added = false;
+    UA_StatusCode res = UA_PubSubRecvChannels_attach(&rg->recvChannels, connectionId, &added);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING_PUBSUB(psm->logging, rg,
                               "No more space for an additional EventLoop connection");
@@ -998,8 +979,15 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    /* A synchronous open is already part of the current transition. */
-    if(!rg->head.stateChangeDepth)
+    if(added)
+        UA_LOG_INFO_PUBSUB(psm->logging, rg, "Attach receive-connection %S %u",
+                           cm->protocol, (unsigned)connectionId);
+
+    /* A synchronous open is part of the current transition. A packet on an
+     * established receive channel needs delivery only. Keep explicit transport
+     * notifications, even when the channel id has not changed. */
+    if(!rg->head.stateChangeDepth && (added || !msg.length ||
+       state != UA_CONNECTIONSTATE_ESTABLISHED))
         UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
 
     /* No message received */
@@ -1016,28 +1004,10 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    /* Decode message */
-    UA_NetworkMessage nm;
-    memset(&nm, 0, sizeof(UA_NetworkMessage));
-    if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
-        res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, msg, &nm);
-    } else { /* if(writerGroup->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON) */
-#ifdef UA_ENABLE_JSON_ENCODING
-        res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, msg, &nm);
-#else
-        res = UA_STATUSCODE_BADNOTSUPPORTED;
-#endif
-    }
-    if(res != UA_STATUSCODE_GOOD) {
+    res = UA_ReaderGroup_receive(psm, rg, msg);
+    if(UA_StatusCode_isBad(res))
         UA_LOG_WARNING_PUBSUB(psm->logging, rg,
                               "Verify, decrypt and decode network message failed");
-        unlockServer(server);
-        return;
-    }
-
-    /* Process the decoded message */
-    UA_ReaderGroup_process(psm, rg, &nm);
-    UA_NetworkMessage_clear(&nm);
     unlockServer(server);
 }
 
@@ -1114,8 +1084,8 @@ UA_ReaderGroup_disconnect(UA_ReaderGroup *rg) {
     if(!c)
         return;
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] != 0)
-            c->cm->closeConnection(c->cm, rg->recvChannels[i]);
+        if(rg->recvChannels.ids[i] != 0)
+            c->cm->closeConnection(c->cm, rg->recvChannels.ids[i]);
     }
 }
 
@@ -1126,7 +1096,7 @@ UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_Boolean val
 
     /* Shared transports are managed by the connection. */
     if(rg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY ||
-       (!validate && rg->recvChannelsSize))
+       (!validate && rg->recvChannels.size))
         return UA_STATUSCODE_GOOD;
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;

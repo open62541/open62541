@@ -319,6 +319,37 @@ START_TEST(GetMaximalConnectionConfigurationAndCompareValues){
     UA_PubSubConnectionConfig_clear(&connectionConfig);
     } END_TEST
 
+START_TEST(ReceiveChannelSlots) {
+    UA_PubSubRecvChannels channels = {0};
+    UA_Boolean added;
+    for(uintptr_t id = 1; id <= UA_PUBSUB_MAXCHANNELS; id++) {
+        ck_assert_uint_eq(UA_PubSubRecvChannels_attach(&channels, id, &added),
+                          UA_STATUSCODE_GOOD);
+        ck_assert(added);
+    }
+
+    /* Repeated events for an existing channel succeed even at capacity. */
+    ck_assert_uint_eq(UA_PubSubRecvChannels_attach(&channels, 2, &added), UA_STATUSCODE_GOOD);
+    ck_assert(!added);
+    ck_assert_uint_eq(UA_PubSubRecvChannels_attach(&channels, 100, &added),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(channels.size, UA_PUBSUB_MAXCHANNELS);
+    ck_assert(UA_PubSubRecvChannels_detach(&channels, 1));
+    ck_assert(!UA_PubSubRecvChannels_detach(&channels, 1));
+
+    /* A hole before the existing id must not cause a duplicate attachment. */
+    ck_assert_uint_eq(UA_PubSubRecvChannels_attach(&channels, 2, &added), UA_STATUSCODE_GOOD);
+    ck_assert(!added);
+    ck_assert_uint_eq(channels.size, UA_PUBSUB_MAXCHANNELS - 1);
+    ck_assert_uint_eq(UA_PubSubRecvChannels_attach(&channels, 100, &added), UA_STATUSCODE_GOOD);
+    ck_assert(added);
+    ck_assert_uint_eq(channels.size, UA_PUBSUB_MAXCHANNELS);
+    ck_assert(UA_PubSubRecvChannels_detach(&channels, 100));
+    for(uintptr_t id = 2; id <= UA_PUBSUB_MAXCHANNELS; id++)
+        ck_assert(UA_PubSubRecvChannels_detach(&channels, id));
+    ck_assert_uint_eq(channels.size, 0);
+} END_TEST
+
 START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubConnectionConfig connection = {0};
@@ -343,7 +374,7 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
     ck_assert_ptr_ne(c, NULL);
     if(_i == 0)
-        ck_assert_uint_gt(c->recvChannelsSize, 0);
+        ck_assert_uint_gt(c->recvChannels.size, 0);
     else
         ck_assert(c->sendChannel != 0);
     ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connectionId), UA_STATUSCODE_GOOD);
@@ -394,6 +425,7 @@ int main(void) {
     Suite *s = suite_create("PubSub UDP connection creation");
     TCase *tc_shutdown = tcase_create("PubSub deferred removal shutdown");
     tcase_add_checked_fixture(tc_shutdown, setup, teardown);
+    tcase_add_test(tc_shutdown, ReceiveChannelSlots);
     tcase_add_loop_test(tc_shutdown, RemovalBeforeShutdownCompletesManagerStop, 0, 2);
     suite_add_tcase(s, tc_shutdown);
     suite_add_tcase(s, tc_add_pubsub_connections_minimal_config);

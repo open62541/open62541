@@ -28,6 +28,9 @@ the transition result, including errors from callbacks and target writes.
 Each DataSetReader becomes Operational with its own first compatible key
 frame. Other messages no longer start a waiting reader.
 
+Receiving a packet on an established channel no longer triggers
+`beforeStateChangeCallback` or the channel owner's custom state machine.
+
 A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts.
 

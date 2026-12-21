@@ -267,6 +267,20 @@ UA_SubscribedDataSet_remove(UA_PubSubManager *psm, UA_SubscribedDataSet *sds);
 /*               Connection                   */
 /**********************************************/
 
+/* Shared and group-specific receive channels have the same limits.
+ * Keep slots stable while synchronous close callbacks detach channels. */
+typedef struct {
+    uintptr_t ids[UA_PUBSUB_MAXCHANNELS];
+    size_t size;
+} UA_PubSubRecvChannels;
+
+UA_StatusCode
+UA_PubSubRecvChannels_attach(UA_PubSubRecvChannels *channels, uintptr_t id,
+                              UA_Boolean *added);
+
+UA_Boolean
+UA_PubSubRecvChannels_detach(UA_PubSubRecvChannels *channels, uintptr_t id);
+
 typedef struct UA_PubSubConnection {
     UA_PubSubComponentHead head;
     TAILQ_ENTRY(UA_PubSubConnection) listEntry;
@@ -284,8 +298,7 @@ typedef struct UA_PubSubConnection {
      * or QoS parameters. In that case a dedicated NetworkCallback is used that
      * takes this ReaderGroup/WriterGroup directly as context. */
     UA_ConnectionManager *cm;
-    uintptr_t recvChannels[UA_PUBSUB_MAXCHANNELS];
-    size_t recvChannelsSize;
+    UA_PubSubRecvChannels recvChannels;
     uintptr_t sendChannel;
 
     size_t writerGroupsSize;
@@ -609,8 +622,7 @@ struct UA_ReaderGroup {
     /* The ConnectionManager pointer is stored in the Connection. The channels 
      * are either stored here or in the Connection, but never both. */
     UA_PubSubConnection *linkedConnection;
-    uintptr_t recvChannels[UA_PUBSUB_MAXCHANNELS];
-    size_t recvChannelsSize;
+    UA_PubSubRecvChannels recvChannels;
     UA_Boolean deleteFlag;
 
     UA_UInt32 securityTokenId;
@@ -662,6 +674,12 @@ verifyAndDecryptNetworkMessage(const UA_Logger *logger, UA_ByteString buffer,
 
 UA_StatusCode
 UA_ReaderGroup_checkReplay(UA_ReaderGroup *readerGroup, const UA_NetworkMessage *nm);
+
+/* Receive one packet. The caller supplies a private buffer if decryption
+ * would otherwise change the packet for another group. */
+UA_StatusCode
+UA_ReaderGroup_receive(UA_PubSubManager *psm, UA_ReaderGroup *rg,
+                       UA_ByteString buffer);
 
 UA_StatusCode
 UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,

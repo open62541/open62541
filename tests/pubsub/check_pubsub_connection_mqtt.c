@@ -240,7 +240,7 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupId);
     ck_assert_ptr_ne(rg, NULL);
-    ck_assert_uint_gt(rg->recvChannelsSize, 0);
+    ck_assert_uint_gt(rg->recvChannels.size, 0);
 
     UA_StatusCode res = (_i == 0) ? UA_Server_removePubSubConnection(server, connectionId) :
         UA_Server_removeReaderGroup(server, groupId);
