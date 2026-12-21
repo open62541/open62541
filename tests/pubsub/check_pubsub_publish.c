@@ -1369,8 +1369,7 @@ START_TEST(DeltaFrameFieldCountMatchesChangedFields){
         psm = getPSM(server);
         dsw = UA_DataSetWriter_find(psm, dataSetWriter1);
         ck_assert_ptr_nonnull(dsw);
-        retVal = UA_PubSubDataSetWriter_generateDeltaFrameMessage(psm, &deltaFrame,
-                                                                  dsw);
+        retVal = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &deltaFrame);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(deltaFrame.header.dataSetMessageType,
                           UA_DATASETMESSAGE_DATADELTAFRAME);
@@ -1430,7 +1429,10 @@ START_TEST(DataSetWriterResizesSamplesAfterFieldAddition) {
         UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(dsw->lastSamplesCount, 1);
+    /* One field always uses key frames. The second field enables deltas. */
+    ck_assert_uint_eq(message.fieldCount, 1);
+    ck_assert_ptr_null(dsw->lastSamples);
+    ck_assert_uint_eq(dsw->lastSamplesCount, 0);
     UA_DataSetMessage_clear(&message);
 
     field.field.variable.fieldNameAlias = UA_STRING("second");
@@ -1445,6 +1447,19 @@ START_TEST(DataSetWriterResizesSamplesAfterFieldAddition) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(dsw->lastSamplesCount, 2);
     ck_assert_uint_eq(message.fieldCount, 2);
+    UA_DataSetMessage_clear(&message);
+
+    /* A further field changes an existing baseline's size. */
+    field.field.variable.fieldNameAlias = UA_STRING("third");
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, publishedDataSet1,
+                                                &field, NULL).result,
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(dsw->lastSamplesCount, 3);
+    ck_assert_uint_eq(message.fieldCount, 3);
     UA_DataSetMessage_clear(&message);
 } END_TEST
 

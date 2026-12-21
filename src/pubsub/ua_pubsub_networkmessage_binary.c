@@ -56,7 +56,6 @@
 
 static UA_Boolean UA_NetworkMessage_ExtendedFlags1Enabled(const UA_NetworkMessage* src);
 static UA_Boolean UA_NetworkMessage_ExtendedFlags2Enabled(const UA_NetworkMessage* src);
-static UA_Boolean UA_DataSetMessageHeader_DataSetFlags2Enabled(const UA_DataSetMessageHeader* src);
 
 static UA_StatusCode
 validateSecurityHeader(const UA_NetworkMessage *nm, UA_Boolean encoding) {

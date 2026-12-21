@@ -137,6 +137,35 @@ START_TEST(RemovePublishedDataSetUnknownReturnsBadNotFound) {
     ck_assert_int_eq(retVal, UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
+/* The first fallback and a bad RawData sample need the same field shape.
+ * The default owns its dimensions independently of the configuration. */
+START_TEST(DefaultFieldShape) {
+    UA_FieldMetaData field = {0};
+    field.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    UA_Variant value = {0};
+    field.valueRank = UA_VALUERANK_SCALAR;
+    ck_assert_uint_eq(UA_PubSubField_defaultValue(server, &field, &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_INT32]));
+    ck_assert_int_eq(*(UA_Int32*)value.data, 0);
+
+    UA_UInt32 dims[] = {2, 3};
+    field.valueRank = 2;
+    field.arrayDimensions = dims;
+    field.arrayDimensionsSize = 2;
+    ck_assert_uint_eq(UA_PubSubField_defaultValue(server, &field, &value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(value.arrayLength, 6);
+    ck_assert_uint_eq(value.arrayDimensionsSize, 2);
+    dims[0] = 0;
+    ck_assert_uint_eq(value.arrayDimensions[0], 2);
+    ck_assert_uint_eq(value.arrayDimensions[1], 3);
+    for(size_t i = 0; i < value.arrayLength; i++)
+        ck_assert_int_eq(((UA_Int32*)value.data)[i], 0);
+    ck_assert_uint_eq(UA_PubSubField_defaultValue(server, &field, &value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(value.arrayLength, 0);
+    ck_assert_uint_eq(value.arrayDimensions[0], 0);
+    UA_Variant_clear(&value);
+} END_TEST
+
 START_TEST(DataSetFieldAddRemoveSlotReuse) {
     UA_PubSubManager *psm = getPSM(server);
     UA_PublishedDataSetConfig pdsConfig;
@@ -806,6 +835,7 @@ int main(void) {
     tcase_add_checked_fixture(tc_pds_extra, setup, teardown);
     tcase_add_test(tc_pds_extra, FindPDSByNameAndById_UnknownReturnsNull);
     tcase_add_test(tc_pds_extra, RemovePublishedDataSetUnknownReturnsBadNotFound);
+    tcase_add_test(tc_pds_extra, DefaultFieldShape);
     tcase_add_test(tc_pds_extra, DataSetFieldAddRemoveSlotReuse);
     tcase_add_test(tc_pds_extra, AddDataSetFieldEventTypeRejected);
     tcase_add_test(tc_pds_extra, AddDataSetFieldNullConfigReturnsBadInvalidArgument);

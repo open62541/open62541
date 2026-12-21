@@ -726,38 +726,8 @@ getTargetFallback(UA_PubSubManager *psm, UA_DataSetReader *dsr, size_t index,
         if(index >= dsr->config.dataSetMetaData.fieldsSize)
             return UA_STATUSCODE_BADCONFIGURATIONERROR;
         const UA_FieldMetaData *fmd = &dsr->config.dataSetMetaData.fields[index];
-        const UA_DataType *type = UA_findDataTypeWithCustom(
-            &fmd->dataType, psm->drv.server->config.customDataTypes);
-        if(!type)
-            return UA_STATUSCODE_BADTYPEMISMATCH;
-        if(fmd->valueRank == UA_VALUERANK_SCALAR) {
-            void *data = UA_new(type);
-            if(!data)
-                return UA_STATUSCODE_BADOUTOFMEMORY;
-            UA_Variant_setScalar(&value->value, data, type);
-        } else {
-            /* Allocate a default array with the declared dimensions, checking
-             * the element count before multiplication. */
-            size_t count = fmd->arrayDimensionsSize ? 1 : 0;
-            for(size_t i = 0; i < fmd->arrayDimensionsSize; i++) {
-                UA_UInt32 dim = fmd->arrayDimensions[i];
-                if(dim && count > SIZE_MAX / dim)
-                    return UA_STATUSCODE_BADOUTOFMEMORY;
-                count *= dim;
-            }
-            void *data = UA_Array_new(count, type);
-            if(!data)
-                return UA_STATUSCODE_BADOUTOFMEMORY;
-            UA_Variant_setArray(&value->value, data, count, type);
-            res = UA_Array_copy(fmd->arrayDimensions, fmd->arrayDimensionsSize,
-                               (void**)&value->value.arrayDimensions,
-                               &UA_TYPES[UA_TYPES_UINT32]);
-            if(res != UA_STATUSCODE_GOOD)
-                return res;
-            value->value.arrayDimensionsSize = fmd->arrayDimensionsSize;
-        }
+        res = UA_PubSubField_defaultValue(psm->drv.server, fmd, &value->value);
         value->status = UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE;
-        res = UA_STATUSCODE_GOOD;
     }
     value->hasStatus = true;
     value->hasValue = value->value.type != NULL;
@@ -1598,9 +1568,7 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
 /**********************/
 
 static UA_StatusCode
-UA_PubSubDataSetReader_generateKeyFrameMessage(UA_Server *server,
-                                               UA_DataSetMessage *dsm,
-                                               UA_DataSetReader *dsr) {
+sampleReaderKeyFrame(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetMessage *dsm) {
     /* Prepare DataSetMessageContent */
     UA_TargetVariablesDataType *tv = &dsr->config.subscribedDataSet.target;
     UA_DataSetMetaDataType *metaData = &dsr->config.dataSetMetaData;
@@ -1614,7 +1582,7 @@ UA_PubSubDataSetReader_generateKeyFrameMessage(UA_Server *server,
     if(!dsm->data.keyFrameFields)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-     for(size_t counter = 0; counter < tv->targetVariablesSize; counter++) {
+    for(size_t counter = 0; counter < tv->targetVariablesSize; counter++) {
         /* Read the value and set the source in the reader config */
         UA_DataValue *dfv = &dsm->data.keyFrameFields[counter];
         UA_FieldTargetDataType *ftv = &tv->targetVariables[counter];
@@ -1661,27 +1629,14 @@ UA_PubSubDataSetReader_generateKeyFrameMessage(UA_Server *server,
             rvi.nodeId = ftv->targetNodeId;
             rvi.attributeId = ftv->attributeId;
             rvi.indexRange = ftv->writeIndexRange;
-            readNoAsync(server, UA_TIMESTAMPSTORETURN_NEITHER, &rvi, dfv);
+            readNoAsync(server, UA_TIMESTAMPSTORETURN_BOTH, &rvi, dfv);
+        } else {
+            /* The publisher samples both timestamps before masking. Reserve
+             * their wire space even when no target read was necessary. */
+            dfv->hasSourceTimestamp = true;
+            dfv->hasServerTimestamp = true;
         }
-
-        /* Deactivate statuscode? */
-        if(((u64)dsr->config.dataSetFieldContentMask &
-            (u64)UA_DATASETFIELDCONTENTMASK_STATUSCODE) == 0)
-            dfv->hasStatus = false;
-
-        /* Deactivate timestamps */
-        if(((u64)dsr->config.dataSetFieldContentMask &
-            (u64)UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP) == 0)
-            dfv->hasSourceTimestamp = false;
-        if(((u64)dsr->config.dataSetFieldContentMask &
-            (u64)UA_DATASETFIELDCONTENTMASK_SOURCEPICOSECONDS) == 0)
-            dfv->hasSourcePicoseconds = false;
-        if(((u64)dsr->config.dataSetFieldContentMask &
-            (u64)UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP) == 0)
-            dfv->hasServerTimestamp = false;
-        if(((u64)dsr->config.dataSetFieldContentMask &
-            (u64)UA_DATASETFIELDCONTENTMASK_SERVERPICOSECONDS) == 0)
-            dfv->hasServerPicoseconds = false;
+        applyFieldContentMask(dsr->config.dataSetFieldContentMask, dfv);
     }
 
     return UA_STATUSCODE_GOOD;
@@ -1689,92 +1644,27 @@ UA_PubSubDataSetReader_generateKeyFrameMessage(UA_Server *server,
 
 /* Generate the UADP key frame used to compute reader offsets. */
 static UA_StatusCode
-UA_DataSetReader_generateDataSetMessage(UA_Server *server,
-                                        UA_DataSetMessage *dsm,
-                                        UA_DataSetReader *dsr) {
-    UA_ExtensionObject *settings = &dsr->config.messageSettings;
-    if(settings->content.decoded.type != &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE])
+prepareReaderOffsetMessage(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetMessage *dsm) {
+    const UA_ExtensionObject *settings = &dsr->config.messageSettings;
+    if(!UA_ExtensionObject_hasDecodedType(settings,
+           &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]))
         return UA_STATUSCODE_BADNOTSUPPORTED;
 
-    /* The configuration Flags are included inside the std. defined
-     * UA_UadpDataSetReaderMessageDataType */
-    UA_UadpDataSetReaderMessageDataType defaultUadpConfiguration;
-    UA_UadpDataSetReaderMessageDataType *dsrMessageDataType =
-        (UA_UadpDataSetReaderMessageDataType*) settings->content.decoded.data;
+    const UA_UadpDataSetReaderMessageDataType *rm =
+        (const UA_UadpDataSetReaderMessageDataType*)settings->content.decoded.data;
+    UA_DataSetMessageHeader *header = &dsm->header;
+    header->fieldEncoding = fieldEncoding(dsr->config.dataSetFieldContentMask);
+    prepareUadpHeader(header, rm->dataSetMessageContentMask);
 
-    if(!(settings->encoding == UA_EXTENSIONOBJECT_DECODED ||
-         settings->encoding == UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
-       !dsrMessageDataType->dataSetMessageContentMask) {
-        /* Create default flag configuration if no dataSetMessageContentMask or
-         * even messageSettings in UadpDataSetWriterMessageDataType was
-         * passed. */
-        memset(&defaultUadpConfiguration, 0, sizeof(UA_UadpDataSetReaderMessageDataType));
-        defaultUadpConfiguration.dataSetMessageContentMask = (UA_UadpDataSetMessageContentMask)
-            ((u64)UA_UADPDATASETMESSAGECONTENTMASK_TIMESTAMP |
-             (u64)UA_UADPDATASETMESSAGECONTENTMASK_MAJORVERSION |
-             (u64)UA_UADPDATASETMESSAGECONTENTMASK_MINORVERSION);
-        dsrMessageDataType = &defaultUadpConfiguration;
-    }
-
-    /* The field encoding depends on the flags inside the reader config. */
-    if(dsr->config.dataSetFieldContentMask & (u64)UA_DATASETFIELDCONTENTMASK_RAWDATA) {
-        dsm->header.fieldEncoding = UA_FIELDENCODING_RAWDATA;
-    } else if((u64)dsr->config.dataSetFieldContentMask &
-              ((u64)UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP |
-               (u64)UA_DATASETFIELDCONTENTMASK_SERVERPICOSECONDS |
-               (u64)UA_DATASETFIELDCONTENTMASK_SOURCEPICOSECONDS |
-               (u64)UA_DATASETFIELDCONTENTMASK_STATUSCODE)) {
-        dsm->header.fieldEncoding = UA_FIELDENCODING_DATAVALUE;
-    } else {
-        dsm->header.fieldEncoding = UA_FIELDENCODING_VARIANT;
-    }
-
-    /* Std: 'The DataSetMessageContentMask defines the flags for the content
-     * of the DataSetMessage header.' */
-    if((u64)dsrMessageDataType->dataSetMessageContentMask &
-       (u64)UA_UADPDATASETMESSAGECONTENTMASK_MAJORVERSION) {
-        dsm->header.configVersionMajorVersionEnabled = true;
-        dsm->header.configVersionMajorVersion =
-            dsr->config.dataSetMetaData.configurationVersion.majorVersion;
-    }
-
-    if((u64)dsrMessageDataType->dataSetMessageContentMask &
-       (u64)UA_UADPDATASETMESSAGECONTENTMASK_MINORVERSION) {
-        dsm->header.configVersionMinorVersionEnabled = true;
-        dsm->header.configVersionMinorVersion =
-            dsr->config.dataSetMetaData.configurationVersion.minorVersion;
-    }
-
-    if((u64)dsrMessageDataType->dataSetMessageContentMask &
-       (u64)UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER) {
-        /* Will be modified when subscriber receives new nw msg */
-        dsm->header.dataSetMessageSequenceNrEnabled = true;
-        dsm->header.dataSetMessageSequenceNr = 1;
-    }
-
-    if((u64)dsrMessageDataType->dataSetMessageContentMask &
-       (u64)UA_UADPDATASETMESSAGECONTENTMASK_TIMESTAMP) {
-        dsm->header.timestampEnabled = true;
-        UA_EventLoop *el = server->config.eventLoop;
-        dsm->header.timestamp = el->dateTime_now(el);
-    }
-
-    /* The EventLoop clock has 100 ns resolution, so the remainder is zero.
-     * PicoSeconds can only be included together with a Timestamp. */
-    dsm->header.picoSeconds = 0;
-    dsm->header.picoSecondsIncluded = dsm->header.timestampEnabled &&
-        ((u64)dsrMessageDataType->dataSetMessageContentMask &
-         (u64)UA_UADPDATASETMESSAGECONTENTMASK_PICOSECONDS) != 0;
-
-    if((u64)dsrMessageDataType->dataSetMessageContentMask &
-       (u64)UA_UADPDATASETMESSAGECONTENTMASK_STATUS)
-        dsm->header.statusEnabled = true;
+    setHeaderVersionAndTime(server, header, &dsr->config.dataSetMetaData.configurationVersion);
+    if(header->dataSetMessageSequenceNrEnabled)
+        header->dataSetMessageSequenceNr = 1;
 
     /* Determining a field's rank can require reading its target. */
     UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsr->head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    res = UA_PubSubDataSetReader_generateKeyFrameMessage(server, dsm, dsr);
+    res = sampleReaderKeyFrame(server, dsr, dsm);
     popSession(server);
     return res;
 }
@@ -1800,7 +1690,7 @@ UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
     /* Generate the DataSetMessage */
     UA_DataSetMessage dsm;
     memset(&dsm, 0, sizeof(UA_DataSetMessage));
-    UA_StatusCode res = UA_DataSetReader_generateDataSetMessage(server, &dsm, dsr);
+    UA_StatusCode res = prepareReaderOffsetMessage(server, dsr, &dsm);
     if(res != UA_STATUSCODE_GOOD) {
         unlockServer(server);
         return res;
@@ -1854,15 +1744,7 @@ UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
             res |= UA_NodeId_copy(&dsr->head.identifier, &o->component);
             break;
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE:
-            tv = &dsr->config.subscribedDataSet.target.targetVariables[fieldindex];
-            res |= UA_NodeId_copy(&tv->targetNodeId, &o->component);
-            fieldindex++;
-            break;
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_VARIANT:
-            tv = &dsr->config.subscribedDataSet.target.targetVariables[fieldindex];
-            res |= UA_NodeId_copy(&tv->targetNodeId, &o->component);
-            fieldindex++;
-            break;
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_RAW:
             tv = &dsr->config.subscribedDataSet.target.targetVariables[fieldindex];
             res |= UA_NodeId_copy(&tv->targetNodeId, &o->component);

@@ -66,9 +66,10 @@ START_TEST(PromotedDeltaSample) {
     enablePromotedFields(wg);
     observePromotedReads(source);
 
-    /* A metadata change resets the delta counter. Publish the initial key
-     * frames before changing just one field or letting the keep-alive expire. */
+    /* The metadata change starts a new period with a single key frame.
+     * The next interval samples the field but emits nothing. */
     PublishCapture capture = capturePublishes(wg, 2);
+    ck_assert_uint_eq(capture.count, 1);
     clearCapture(&capture);
     ck_assert_uint_eq(promotedReads, 2);
     if(_i == 2) {
@@ -146,6 +147,139 @@ START_TEST(UpdateWriterOrder) {
     clearCapture(&c);
 } END_TEST
 
+START_TEST(WriterRestartAfterStackFailure) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    addPromotedField(dsw);
+    dsw->config.keyFrameCount = 10;
+    UA_UadpDataSetWriterMessageDataType *settings =
+        (UA_UadpDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    PublishCapture first = capturePublishes(wg, 1);
+    ck_assert_uint_eq(first.count, 1);
+    clearCapture(&first);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_pushSession(server, NULL), UA_STATUSCODE_GOOD);
+    UA_NodeId id = dsw->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(server, id),
+                      UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, id), UA_STATUSCODE_GOOD);
+
+    /* No fields changed. A delta based on the old period would be silent. */
+    PublishCapture restart = capturePublishes(wg, 1);
+    ck_assert_uint_eq(restart.count, 1);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&restart.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    const UA_DataSetMessage *msg = nm.payload.dataSetMessages;
+    ck_assert_uint_eq(msg->header.dataSetMessageType, UA_DATASETMESSAGE_DATAKEYFRAME);
+    ck_assert_uint_eq(msg->header.dataSetMessageSequenceNr, 1);
+    ck_assert_uint_eq(msg->fieldCount, 2);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&restart);
+} END_TEST
+
+START_TEST(DeltaHistoryLifetime) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    writer->config.keyFrameCount = 10;
+    addSecondField(writer, false);
+    ck_assert_ptr_null(writer->lastSamples);
+    PublishCapture c = capturePublishes(wg, 2);
+    ck_assert_uint_eq(c.count, 1);
+    ck_assert_uint_eq(writer->lastSamplesCount, 2);
+    clearCapture(&c);
+
+    /* Each of these changes makes the existing baseline unnecessary. */
+    switch(_i) {
+    case 0:
+        writer->config.keyFrameCount = 1;
+        break;
+    case 1:
+        writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+        break;
+    default:
+        server->config.pubSubConfig.enableDeltaFrames = false;
+        break;
+    }
+    c = capturePublishes(wg, 2);
+    ck_assert_uint_eq(c.count, 2);
+    ck_assert_ptr_null(writer->lastSamples);
+    ck_assert_uint_eq(writer->lastSamplesCount, 0);
+    ck_assert_uint_eq(writer->intervalsUntilKeyFrame, 0);
+    clearCapture(&c);
+
+    /* Resuming delta publication must start with a fresh key frame. */
+    writer->config.keyFrameCount = 10;
+    writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_NONE;
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    c = capturePublishes(wg, 2);
+    ck_assert_uint_eq(c.count, 1);
+    ck_assert_uint_eq(writer->lastSamplesCount, 2);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.payload.dataSetMessages->header.dataSetMessageType,
+                      UA_DATASETMESSAGE_DATAKEYFRAME);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&c);
+    /* Teardown must release the cache even when deltas are now disabled. */
+    server->config.pubSubConfig.enableDeltaFrames = false;
+} END_TEST
+
+/* A Byte Variant costs two bytes, exactly one delta index. Without a
+ * timestamp the delta needs an extra flags byte. With it the sizes tie. */
+START_TEST(DeltaFrameSizeBoundary) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    dsw->config.keyFrameCount = 4;
+    UA_UadpDataSetWriterMessageDataType *settings =
+        (UA_UadpDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask = _i ? UA_UADPDATASETMESSAGECONTENTMASK_TIMESTAMP : 0;
+
+    UA_NodeId id;
+    UA_Byte byte = 42;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_BYTE].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&attr.value, &byte, &UA_TYPES[UA_TYPES_BYTE]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "byte"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, &id), UA_STATUSCODE_GOOD);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.fieldNameAlias = UA_STRING("byte");
+    field.field.variable.publishParameters.publishedVariable = id;
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, dsw->connectedDataSet->head.identifier,
+                                               &field, NULL).result, UA_STATUSCODE_GOOD);
+
+    PublishCapture first = capturePublishes(wg, 1);
+    ck_assert_uint_eq(first.count, 1);
+    UA_Int32 value = 456;
+    UA_Variant update;
+    UA_Variant_setScalar(&update, &value, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, targetId, update), UA_STATUSCODE_GOOD);
+    PublishCapture next = capturePublishes(wg, 1);
+    ck_assert_uint_eq(next.count, 1);
+    ck_assert_uint_eq(next.messages[0].length, first.messages[0].length);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&next.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.payload.dataSetMessages->header.dataSetMessageType,
+                      _i ? UA_DATASETMESSAGE_DATADELTAFRAME : UA_DATASETMESSAGE_DATAKEYFRAME);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&first);
+    clearCapture(&next);
+} END_TEST
+
 START_TEST(UnassignedWriterSizes) {
     UA_WriterGroup *wg = createPublisherWithIds(2, 32, 0);
     UA_DataSetWriter *second = LIST_NEXT(LIST_FIRST(&wg->writers), listEntry);
@@ -174,6 +308,9 @@ START_TEST(UnassignedWriterSizes) {
 START_TEST(WriterSequenceRollover) {
     UA_Boolean json = (_i % 2) != 0;
     UA_Boolean last = _i >= 2;
+    UA_WriterGroup wg;
+    memset(&wg, 0, sizeof(wg));
+    wg.config.encodingMimeType = json ? UA_PUBSUB_ENCODING_JSON : UA_PUBSUB_ENCODING_UADP;
     UA_UadpDataSetWriterMessageDataType uadpSettings;
     UA_UadpDataSetWriterMessageDataType_init(&uadpSettings);
     uadpSettings.dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
@@ -182,6 +319,7 @@ START_TEST(WriterSequenceRollover) {
     jsonSettings.dataSetMessageContentMask = UA_JSONDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
     UA_DataSetWriter dsw;
     memset(&dsw, 0, sizeof(dsw));
+    dsw.linkedWriterGroup = &wg;
     if(json)
         UA_ExtensionObject_setValue(&dsw.config.messageSettings, &jsonSettings,
                                     &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]);
@@ -193,7 +331,7 @@ START_TEST(WriterSequenceRollover) {
     if(json)
         readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
     UA_UInt32 number = last ? UA_UINT32_MAX - 1 : UA_UINT16_MAX - 1;
-    dsw.actualDataSetMessageSequenceCount = number;
+    dsw.nextSequenceNumber = number;
     for(UA_Int32 i = 0; i < 4; i++, number++) {
         UA_DataSetMessage dsm;
         lockServer(server);
@@ -475,8 +613,6 @@ START_TEST(FixedPlacement) {
         for(size_t i = 0; i < 3; i++)
             w[i]->config.keyFrameCount = 10;
         cycles = 3;
-        messages = 2;
-        numbers[1] = 1;
         break;
     case TOO_LARGE:
         /* Only 7 bytes are left until the second message */
@@ -485,8 +621,7 @@ START_TEST(FixedPlacement) {
         valid[0] = false;
         break;
     case PARTIAL_DATA:
-        /* Two key frames until the samples are complete. Then only the second
-         * writer has data. */
+        /* After the first key frames, only the second writer has data. */
         server->config.pubSubConfig.enableDeltaFrames = true;
         addSecondField(w[0], false);
         w[0]->config.keyFrameCount = w[2]->config.keyFrameCount = 10;
@@ -782,6 +917,29 @@ START_TEST(ConfiguredSizePadsEmptyMessages) {
 } END_TEST
 
 #ifdef UA_ENABLE_JSON_ENCODING
+START_TEST(JsonKeyFramesNeedNoHistory) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    writer->config.keyFrameCount = 10;
+    addSecondField(writer, false);
+    configureJsonPublisher(wg, jsonHeaders);
+    PublishCapture c = capturePublishes(wg, 2);
+    ck_assert_uint_eq(c.count, 2);
+    ck_assert_ptr_null(writer->lastSamples);
+    clearCapture(&c);
+} END_TEST
+
+START_TEST(RejectKeepAlivePayload) {
+    UA_ByteString encoded = UA_BYTESTRING(
+        "{\"MessageType\":\"ua-data\",\"Messages\":[{\"DataSetWriterId\":17,"
+        "\"Payload\":{\"value\":42},\"MessageType\":\"ua-keepalive\"}]}");
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeJson(&encoded, &nm, NULL, NULL),
+                      UA_STATUSCODE_BADDECODINGERROR);
+    UA_NetworkMessage_clear(&nm);
+} END_TEST
+
 START_TEST(JsonNetworkContentMaskControlsOutput) {
     UA_WriterGroup *wg = createPublisher(2, 0);
     UA_UInt32 mask = jsonHeaders;
@@ -923,6 +1081,9 @@ int main(void) {
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
     tcase_add_loop_test(tc, UpdateWriterOrder, 0, 3);
+    tcase_add_test(tc, WriterRestartAfterStackFailure);
+    tcase_add_loop_test(tc, DeltaHistoryLifetime, 0, 3);
+    tcase_add_loop_test(tc, DeltaFrameSizeBoundary, 0, 2);
     tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);
     tcase_add_loop_test(tc, WriterSequenceRollover, 0, 4);
     tcase_add_loop_test(tc, PublishBaseTimeControlsSchedule, 0, 4);
@@ -936,6 +1097,8 @@ int main(void) {
     tcase_add_loop_test(tc, FixedPlacementOffsetTable, 0, 4);
     tcase_add_loop_test(tc, ConfiguredSizePadsEmptyMessages, 0, 6);
 #ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_test(tc, JsonKeyFramesNeedNoHistory);
+    tcase_add_test(tc, RejectKeepAlivePayload);
     tcase_add_loop_test(tc, JsonNetworkContentMaskControlsOutput, 0, 8);
     tcase_add_loop_test(tc, JsonClassIdsControlBatching, 0, 2);
     tcase_add_loop_test(tc, UnsupportedJsonLayoutsAreRejected, 0, 5);
