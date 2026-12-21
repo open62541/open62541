@@ -853,8 +853,7 @@ preparePropertyArguments(UA_Server *server, const UA_NodeId *methodId,
 
 static UA_StatusCode
 checkMethodInTypeHierarchy(UA_Server *server,
-                           const UA_NodeId *contextId, const UA_NodeId *methodId,
-                           const UA_QualifiedName *methodBrowseName) {
+                           const UA_NodeId *contextId, const UA_NodeHead *method) {
     /* Get the type hierarchy "upwards" from the context */
     UA_NodeId *typeHierarchy;
     size_t typeHierarchySize;
@@ -864,22 +863,21 @@ checkMethodInTypeHierarchy(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* Check if the method is in the type hierarchy */
+    res = UA_STATUSCODE_BADNOTFOUND;
     for(size_t i = 0; i < typeHierarchySize; i++) {
         UA_NodeId contained;
         res = findChildByBrowsename(server, typeHierarchy[i],
                                     UA_NODECLASS_METHOD,
                                     UA_REFERENCETYPEINDEX_HASCOMPONENT,
-                                    UA_NS0ID(HASCOMPONENT),
-                                    methodBrowseName, &contained);
+                                    &method->browseName, &contained);
         if(res == UA_STATUSCODE_BADNOTFOUND)
             continue;
         if(res != UA_STATUSCODE_GOOD)
             break;
-        UA_Boolean found = UA_NodeId_equal(&contained, methodId);
+        if(!UA_NodeId_equal(&contained, &method->nodeId))
+            res = UA_STATUSCODE_BADNOTFOUND;
         UA_NodeId_clear(&contained);
-        res = (found) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
-        if(found)
+        if(res == UA_STATUSCODE_GOOD)
             break;
     }
 
@@ -979,67 +977,22 @@ callWithMethodAndObject(UA_Server *server,
     if(callMethod->head.nodeClass != UA_NODECLASS_METHOD)
         return UA_STATUSCODE_BADNODECLASSINVALID;
 
-    /* For object types the given method must be directly referenced!
-     * OPC UA 1.05.06 will state in Part 4 - Call Service Parameters
-     * the following for parameter "objectId":
-     * "In case of an ObjectType the ObjectType shall be the source of a
-     *  HasComponent Reference (or subtype of HasComponent Reference) to the
-     *  Method specified in methodId" */
-
-    /* Find the matching Method of the same BrowseName referenced directly by
-     * the calling object */
-    UA_NodeId resolvedMethodId;
+    /* A direct reference reuses both nodes. A different Method with the same
+     * BrowseName can override a declaration from the type hierarchy. */
+    const UA_Node *resolved;
     UA_StatusCode res =
-        findChildByBrowsename(server, callObject->head.nodeId,
-                              UA_NODECLASS_METHOD, UA_REFERENCETYPEINDEX_HASCOMPONENT,
-                              UA_NS0ID(HASCOMPONENT), &callMethod->head.browseName,
-                              &resolvedMethodId);
-    if(res != UA_STATUSCODE_GOOD)
-        return (res == UA_STATUSCODE_BADNOTFOUND) ?
-            UA_STATUSCODE_BADMETHODINVALID : res;
-
-    /* The resolved methodId is different */
-    const UA_MethodNode *resolvedMethod = (const UA_MethodNode*)callMethod;
-    if(!UA_NodeId_equal(&resolvedMethodId, &callMethod->head.nodeId)) {
-        /* Check whether the original MethodId comes from an ObjectType that is
-         * upwards in the type hierarchy. Downwards in the type hierarchy (or
-         * even completely unrelated) is not allowed. */
+        resolveKnownChild(server, callObject, callMethod, UA_REFERENCETYPEINDEX_HASCOMPONENT,
+                          &resolved);
+    if(res == UA_STATUSCODE_GOOD && resolved != callMethod)
         res = checkMethodInTypeHierarchy(server, &callObject->head.nodeId,
-                                         &callMethod->head.nodeId,
-                                         &callMethod->head.browseName);
-        if(res != UA_STATUSCODE_GOOD) {
-            if(res == UA_STATUSCODE_BADNOTFOUND)
-                res = UA_STATUSCODE_BADMETHODINVALID;
-            goto errout;
-        }
-
-        /* Get the resolved method node */
-        resolvedMethod = (const UA_MethodNode*)
-            UA_NODESTORE_GET_SELECTIVE(server, &resolvedMethodId,
-                                       UA_NODEATTRIBUTESMASK_NODEID |
-                                       UA_NODEATTRIBUTESMASK_NODECLASS |
-                                       UA_NODEATTRIBUTESMASK_EXECUTABLE,
-                                       UA_REFERENCETYPESET_NONE,
-                                       UA_BROWSEDIRECTION_INVALID);
-        if(!resolvedMethod) {
-            res = UA_STATUSCODE_BADINTERNALERROR;
-            goto errout;
-        }
-        if(resolvedMethod->head.nodeClass != UA_NODECLASS_METHOD) {
-            res = UA_STATUSCODE_BADNODECLASSINVALID;
-            goto errout;
-        }
-    }
-
-    /* Run the main call logic */
-    res = callWithResolvedMethodAndObject(server, request, result,
-                                          resolvedMethod, callObject);
-
- errout:
-    /* Release the resolved method node if it is different */
-    if(resolvedMethod && (const UA_Node*)resolvedMethod != callMethod)
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)resolvedMethod);
-    UA_NodeId_clear(&resolvedMethodId);
+                                         &callMethod->head);
+    if(res == UA_STATUSCODE_BADNOTFOUND)
+        res = UA_STATUSCODE_BADMETHODINVALID;
+    if(res == UA_STATUSCODE_GOOD)
+        res = callWithResolvedMethodAndObject(server, request, result,
+                                              &resolved->methodNode, callObject);
+    if(resolved && resolved != callMethod)
+        UA_NODESTORE_RELEASE(server, resolved);
     return res;
 }
 
@@ -1066,12 +1019,12 @@ Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
         return true;
     }
 
-    /* Fetch the Object for the NodeClass check and callback context. */
+    /* Resolve the requested Method against the Object's forward references. */
     const UA_Node *object =
         UA_NODESTORE_GET_SELECTIVE(server, &request->objectId,
                                    UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
-                                   UA_REFERENCETYPESET_NONE,
-                                   UA_BROWSEDIRECTION_INVALID);
+                                   UA_REFERENCETYPESET_ALL,
+                                   UA_BROWSEDIRECTION_FORWARD);
     if(!object) {
         result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
         UA_NODESTORE_RELEASE(server, method);

@@ -543,12 +543,18 @@ iterateAdditionalReferences(UA_Nodestore *ns, const UA_NodeId *id,
                             const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
                             ReferenceChunkCallback callback, void *context);
 
+/* Search a borrowed parent. If the matching child is already held, return
+ * it unchanged. Release any other result with UA_NODESTORE_RELEASE. */
+UA_StatusCode
+resolveKnownChild(UA_Server *server, const UA_Node *parent, const UA_Node *child,
+                  UA_Byte refType, const UA_Node **result);
+
 /* Search for a child with a given BrowseName. Returns the first match. Does
  * not touch outChildNodeId if no child is found. */
 UA_StatusCode
 findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
                       UA_NodeClass nodeClassMask,
-                      const UA_Byte refType, const UA_NodeId refTypeId,
+                      UA_Byte refType,
                       const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId);
 

@@ -1121,7 +1121,7 @@ copyChildren(UA_Server *server, const UA_NodeId *source, const UA_NodeId *destin
         UA_NodeId existing = UA_NODEID_NULL;
         retval = findChildByBrowsename(server, *destination,
                                        (UA_NodeClass)bd.nodeClassMask,
-                                       UA_REFERENCETYPEINDEX_AGGREGATES, bd.referenceTypeId,
+                                       UA_REFERENCETYPEINDEX_AGGREGATES,
                                        &rd->browseName, &existing);
         if(retval == UA_STATUSCODE_BADNOTFOUND) {
             retval = instantiate(server, destination, rd);

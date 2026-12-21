@@ -161,7 +161,7 @@ visitNameMatch(void *context, UA_ReferenceTarget *target) {
     return visitor->callback(visitor->context, target);
 }
 
-static void *
+static UA_INLINE void *
 iterateTargets(UA_NodeReferenceKind *rk, const UA_UInt32 *nameHash,
                UA_NodeReferenceKind_iterateCallback callback, void *context) {
     if(!nameHash)
@@ -217,12 +217,11 @@ visitAdditionalTargets(void *context, UA_NodeReferenceKind *kind) {
     return iterateTargets(kind, visitor->hash, visitor->callback, visitor->context) != NULL;
 }
 
-UA_StatusCode
-iterateReferences(UA_Server *server, const UA_NodeHead *head,
-                  const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
-                  const UA_UInt32 *nameHash,
-                  UA_NodeReferenceKind_iterateCallback callback, void *context) {
-    size_t index = 0;
+static UA_StatusCode
+iterateReferencesFrom(UA_Server *server, const UA_NodeHead *head, size_t index,
+                      const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                      const UA_UInt32 *nameHash,
+                      UA_NodeReferenceKind_iterateCallback callback, void *context) {
     UA_NodeReferenceKind *rk;
     while((rk = nextStoredKind(head, types, direction, &index))) {
         if(iterateTargets(rk, nameHash, callback, context))
@@ -234,6 +233,15 @@ iterateReferences(UA_Server *server, const UA_NodeHead *head,
     struct NameVisitor visitor = {nameHash, callback, context};
     return iterateAdditionalReferences(ns, &head->nodeId, types, direction,
                                        visitAdditionalTargets, &visitor);
+}
+
+UA_StatusCode
+iterateReferences(UA_Server *server, const UA_NodeHead *head,
+                  const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                  const UA_UInt32 *nameHash,
+                  UA_NodeReferenceKind_iterateCallback callback, void *context) {
+    return iterateReferencesFrom(server, head, 0, types, direction, nameHash,
+                                 callback, context);
 }
 
 /****************/
@@ -1688,8 +1696,19 @@ struct FindChild {
     const UA_QualifiedName *name;
     UA_UInt32 classMask;
     UA_Boolean checkAccess;
+    const UA_Node *known;
     const UA_Node *match;
 };
+
+/* A held child already has the desired class and full name. */
+static UA_INLINE UA_Boolean
+matchKnownChild(struct FindChild *ctx, UA_ReferenceTarget *target) {
+    if(!UA_NodePointer_equal(target->targetId,
+                             UA_NodePointer_fromNodeId(&ctx->known->head.nodeId)))
+        return false;
+    ctx->match = ctx->known;
+    return true;
+}
 
 static void *
 matchChild(void *context, UA_ReferenceTarget *target) {
@@ -1697,8 +1716,13 @@ matchChild(void *context, UA_ReferenceTarget *target) {
     if(!UA_NodePointer_isLocal(target->targetId))
         return NULL;
 
+    if(ctx->known && matchKnownChild(ctx, target))
+        return ctx;
+
     UA_UInt32 attrs = UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS |
         UA_NODEATTRIBUTESMASK_BROWSENAME;
+    if(ctx->known)
+        attrs |= UA_NODEATTRIBUTESMASK_EXECUTABLE;
     const UA_Node *child = UA_NODESTORE_GETFROMREF_SELECTIVE(
         ctx->server, target->targetId, attrs, UA_REFERENCETYPESET_NONE,
         UA_BROWSEDIRECTION_INVALID);
@@ -1715,21 +1739,36 @@ matchChild(void *context, UA_ReferenceTarget *target) {
 }
 
 static UA_StatusCode
-findChild(struct FindChild *ctx, const UA_NodeHead *parent,
-          const UA_ReferenceTypeSet *types, UA_UInt32 hash) {
-    return iterateReferences(ctx->server, parent, types, UA_BROWSEDIRECTION_FORWARD,
-                             &hash, matchChild, ctx);
+findChildFrom(struct FindChild *ctx, const UA_NodeHead *parent, size_t index,
+              const UA_ReferenceTypeSet *types, UA_UInt32 hash) {
+    return iterateReferencesFrom(ctx->server, parent, index, types,
+                                 UA_BROWSEDIRECTION_FORWARD, &hash, matchChild, ctx);
 }
 
 /* Prefer the exact reference type. Only resolve its subtype bitset on a miss. */
 static UA_StatusCode
 findChildWithSubtypes(struct FindChild *ctx, const UA_NodeHead *parent,
-                      UA_Byte refType, const UA_NodeId *refTypeId) {
+                      UA_Byte refType) {
     UA_ReferenceTypeSet types = UA_REFTYPESET(refType);
+    size_t index = 0;
+    UA_NodeReferenceKind *rk =
+        nextStoredKind(parent, &types, UA_BROWSEDIRECTION_FORWARD, &index);
+
+    /* No earlier child can override the first array entry. Its NodeId
+     * is enough to recognize the held child without hashing its name. */
+    if(ctx->known && rk && !rk->hasRefTree && rk->targetsSize &&
+       matchKnownChild(ctx, rk->targets.array))
+        return UA_STATUSCODE_GOOD;
     UA_UInt32 hash = UA_QualifiedName_hash(ctx->name);
-    UA_StatusCode res = findChild(ctx, parent, &types, hash);
+    if(rk && iterateTargets(rk, &hash, matchChild, ctx))
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res = findChildFrom(ctx, parent, index, &types, hash);
     if(res != UA_STATUSCODE_GOOD || ctx->match)
         return res;
+
+    const UA_NodeId *refTypeId = UA_NODESTORE_GETREFERENCETYPEID(ctx->server, refType);
+    if(!refTypeId)
+        return UA_STATUSCODE_BADREFERENCETYPEIDINVALID;
     res = referenceTypeIndices(ctx->server, refTypeId, &types, true);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -1737,21 +1776,31 @@ findChildWithSubtypes(struct FindChild *ctx, const UA_NodeHead *parent,
     types.bits[refType / 32] &= ~((UA_UInt32)1 << (refType % 32));
     if(memcmp(&types, &UA_REFERENCETYPESET_NONE, sizeof(types)) == 0)
         return UA_STATUSCODE_BADNOTFOUND;
-    res = findChild(ctx, parent, &types, hash);
+    res = findChildFrom(ctx, parent, 0, &types, hash);
     return (res == UA_STATUSCODE_GOOD && !ctx->match) ? UA_STATUSCODE_BADNOTFOUND : res;
+}
+
+UA_StatusCode
+resolveKnownChild(UA_Server *server, const UA_Node *parent, const UA_Node *child,
+                  UA_Byte refType, const UA_Node **result) {
+    struct FindChild ctx = {server, &child->head.browseName, child->head.nodeClass,
+                            false, child, NULL};
+    UA_StatusCode res = findChildWithSubtypes(&ctx, &parent->head, refType);
+    *result = ctx.match;
+    return res;
 }
 
 UA_StatusCode
 findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
                       UA_NodeClass nodeClassMask, UA_Byte refType,
-                      const UA_NodeId refTypeId, const UA_QualifiedName *browseName,
+                      const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId) {
     const UA_Node *parent = UA_NODESTORE_GET_SELECTIVE(server, &parentId,
         UA_NODEATTRIBUTESMASK_NODEID, UA_REFERENCETYPESET_ALL, UA_BROWSEDIRECTION_FORWARD);
     if(!parent)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    struct FindChild ctx = {server, browseName, nodeClassMask, false, NULL};
-    UA_StatusCode res = findChildWithSubtypes(&ctx, &parent->head, refType, &refTypeId);
+    struct FindChild ctx = {server, browseName, nodeClassMask, false, NULL, NULL};
+    UA_StatusCode res = findChildWithSubtypes(&ctx, &parent->head, refType);
     UA_NODESTORE_RELEASE(server, parent);
     if(res == UA_STATUSCODE_GOOD) {
         res = UA_NodeId_copy(&ctx.match->head.nodeId, outChildNodeId);
@@ -1773,10 +1822,10 @@ browseSingleTarget(UA_Server *server, UA_NodeId origin, UA_NodeId referenceType,
         types, UA_BROWSEDIRECTION_FORWARD);
     if(!parent)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    struct FindChild ctx = {server, &targetName, UA_NODECLASS_UNSPECIFIED, true, NULL};
+    struct FindChild ctx = {server, &targetName, UA_NODECLASS_UNSPECIFIED, true, NULL, NULL};
     UA_StatusCode res = UA_STATUSCODE_BADNOMATCH;
     if(canBrowseNode(server, parent))
-        res = findChild(&ctx, &parent->head, &types, UA_QualifiedName_hash(&targetName));
+        res = findChildFrom(&ctx, &parent->head, 0, &types, UA_QualifiedName_hash(&targetName));
     UA_NODESTORE_RELEASE(server, parent);
     if(res != UA_STATUSCODE_GOOD)
         return res;
