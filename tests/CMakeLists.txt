@@ -452,7 +452,7 @@ if (UA_MULTITHREADING GREATER_EQUAL 100)
     ua_add_test(multithreading/check_mt_writeValueAttribute.c)
     ua_add_test(multithreading/check_mt_addDeleteObject.c)
     ua_add_test(multithreading/check_mt_random.c)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         # Exercise initialization in the same clock tick on every run.
         target_link_options(check_mt_random PRIVATE "LINKER:--wrap=UA_DateTime_now")
         target_compile_definitions(check_mt_random PRIVATE UA_TEST_WRAP_DATETIME_NOW)
