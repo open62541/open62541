@@ -209,7 +209,7 @@ START_TEST(udpCandidates) {
         close(receivers[i]);
     }
     el->stop(el);
-    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(c.closing, c.established);

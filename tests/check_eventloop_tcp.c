@@ -408,14 +408,14 @@ START_TEST(listenTCPReuseRejectsDuplicateAndAllowsRestart) {
     ck_assert_uint_eq(cm->openConnection(cm, &params, &second, NULL, reuseListenerCallback),
                       UA_STATUSCODE_BADCOMMUNICATIONERROR);
     ck_assert_uint_eq(cm->closeConnection(cm, first.id), UA_STATUSCODE_GOOD);
-    for(unsigned i = 0; i < 100 && !first.closed; ++i)
-        el->run(el, 1);
+    while(!first.closed)
+        ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
     ck_assert(first.closed);
     ck_assert_uint_eq(cm->openConnection(cm, &params, &second, NULL, reuseListenerCallback), UA_STATUSCODE_GOOD);
     UA_KeyValueMap_clear(&params);
     el->stop(el);
-    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
-        el->run(el, 1);
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
+        ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
     el = NULL;

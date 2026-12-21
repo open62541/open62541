@@ -656,7 +656,7 @@ hasAsyncResponseType(UA_Client *client, const UA_DataType *responseType) {
  * server's event loop. */
 static UA_Client *
 driveToPendingRegisterResponse(void) {
-    for(size_t i = 0; i < 1000; i++) {
+    for(;;) {
         UA_Server_run_iterate(server_register, true);
         UA_Client *client = UA_DiscoveryManager_getPendingRegistration(
             server_register, NULL);
@@ -666,17 +666,15 @@ driveToPendingRegisterResponse(void) {
         if(Client_find_registered())
             return client;
     }
-    return NULL;
 }
 
 static UA_Boolean
 drainRegisterRequestsStopped(void) {
-    for(size_t i = 0; i < 2000; i++) {
+    for(;;) {
         if(!UA_DiscoveryManager_getPendingRegistration(server_register, NULL))
             return true;
         UA_Server_run_iterate(server_register, true);
     }
-    return false;
 }
 
 START_TEST(Server_registerInFlightTimeoutCleanup) {

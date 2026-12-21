@@ -630,8 +630,9 @@ START_TEST(trustUpdateClosesOpenUascChannel) {
     ck_assert_uint_eq(UA_Server_addCertificates(
                           server, group, NULL, 0, NULL, 0, true, false),
                       UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 10 && !uascCloseCalled; i++)
-        config->eventLoop->run(config->eventLoop, 1);
+    while(!uascCloseCalled)
+        ck_assert_uint_eq(config->eventLoop->run(config->eventLoop, 1),
+                          UA_STATUSCODE_GOOD);
     ck_assert(uascCloseCalled);
     ck_assert_uint_eq(uasc.state, UA_SECURECHANNELSTATE_CLOSING);
 

@@ -325,7 +325,7 @@ stopExternalEventLoop(void) {
     UA_EventLoop *el = config->eventLoop;
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STARTED);
     el->stop(el);
-    for(unsigned i = 0; i < 32 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     /* Return ownership for the normal config cleanup, including the logger. */
@@ -389,7 +389,7 @@ START_TEST(checkShutdownWaitsForSessionCleanup) {
                      UA_LIFECYCLESTATE_STOPPING);
 
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    for(unsigned i = 0; i < 32 && server->sessionCleanupPending > 0; i++)
+    while(server->sessionCleanupPending > 0)
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(server->sessionCleanupPending, 0);
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
@@ -419,8 +419,7 @@ START_TEST(checkShutdownTcp) {
     if(async) {
         ck_assert_int_eq(UA_Server_run_shutdown_async(server), UA_LIFECYCLESTATE_STOPPING);
         ck_assert_int_eq(UA_Server_run_shutdown_async(server), UA_LIFECYCLESTATE_STOPPING);
-        for(unsigned i = 0; i < 32 &&
-            UA_Server_getLifecycleState(server) != UA_LIFECYCLESTATE_STOPPED; i++) {
+        while(UA_Server_getLifecycleState(server) != UA_LIFECYCLESTATE_STOPPED) {
             iterateShutdownServer(_i >= 4);
             ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPING);
             UA_LifecycleState state = UA_Server_run_shutdown_async(server);
@@ -513,8 +512,7 @@ START_TEST(checkShutdownDelayedDriver) {
         ck_assert_int_eq(test.driver.state, UA_LIFECYCLESTATE_STOPPED);
         /* Iterating alone must not complete the server lifecycle. */
         ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPING);
-        for(unsigned i = 0; i < 32 &&
-            UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED; i++)
+        while(UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED)
             iterateShutdownServer(_i >= 4);
     } else {
         ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);

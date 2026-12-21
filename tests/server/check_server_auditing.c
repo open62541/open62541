@@ -377,12 +377,12 @@ START_TEST(ActivateSessionAuditOmitsPassword) {
     UA_StatusCode r = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
                                                 "user1", "password");
     ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
-    for(int i = 0; i < 100 && UA_atomic_load(&activateUserTokens) == 0; i++)
+    while(UA_atomic_load(&activateUserTokens) == 0)
         UA_Client_run_iterate(client, 10);
     ck_assert_uint_gt(UA_atomic_load(&activateUserTokens), 0);
     ck_assert_uint_eq(UA_atomic_load(&activateTokenPasswords), 0);
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    for(int i = 0; i < 100 && UA_atomic_load(&eventUserTokens) == 0; i++)
+    while(UA_atomic_load(&eventUserTokens) == 0)
         UA_Client_run_iterate(client, 10);
     ck_assert_uint_gt(UA_atomic_load(&eventUserTokens), 0);
     ck_assert_uint_eq(UA_atomic_load(&eventTokenPasswords), 0);
@@ -400,7 +400,7 @@ START_TEST(RejectedActivateSessionAuditHasSessionId) {
     UA_StatusCode r = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
                                                 "user1", "wrongpassword");
     ck_assert_int_ne(r, UA_STATUSCODE_GOOD);
-    for(int i = 0; i < 100 && UA_atomic_load(&activateRejected) == 0; i++)
+    while(UA_atomic_load(&activateRejected) == 0)
         UA_Client_run_iterate(client, 10);
     ck_assert_uint_gt(UA_atomic_load(&activateRejected), 0);
     ck_assert_uint_eq(UA_atomic_load(&activateRejectedWithSessionId),

@@ -327,7 +327,7 @@ START_TEST(Client_connect_async_lateResponse) {
 
     /* Expire the deadline inside the final response dispatch. Inspect the
      * result before housekeeping gets another turn to enforce the timeout. */
-    for(size_t i = 0; i < 1000 && !client->haveNamespaces; i++) {
+    while(!client->haveNamespaces) {
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
     }
@@ -347,13 +347,13 @@ START_TEST(Client_connect_async_timeoutDuringSessionHandshake) {
     UA_fakeSleep(50);
     UA_SessionState pending = _i == 0 ? UA_SESSIONSTATE_CREATE_REQUESTED :
         UA_SESSIONSTATE_ACTIVATE_REQUESTED;
-    for(size_t i = 0; i < 1000 && client->sessionState != pending; i++) {
+    while(client->sessionState != pending) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(client->sessionState, pending);
     UA_fakeSleep(50);
-    for(size_t i = 0; i < 100 && client->channel.state != UA_SECURECHANNELSTATE_CLOSED; i++)
+    while(client->channel.state != UA_SECURECHANNELSTATE_CLOSED)
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_BADTIMEOUT);
     ck_assert_uint_eq(client->channel.state, UA_SECURECHANNELSTATE_CLOSED);
     ck_assert_uint_eq(client->connectStatus, UA_STATUSCODE_BADTIMEOUT);
@@ -382,7 +382,7 @@ START_TEST(Client_connect_async_closedBeforeChannelOpen) {
     retval = UA_Client_connectAsync(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    for(size_t i = 0; i < 1000 && client->connectStatus == UA_STATUSCODE_GOOD; i++) {
+    while(client->connectStatus == UA_STATUSCODE_GOOD) {
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
     }

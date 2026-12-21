@@ -196,18 +196,15 @@ START_TEST(connectSubscribePublish) {
 
     /* Receive the message */
     ck_assert_uint_eq(messageCount, 0);
-    for(unsigned i = 0; messageCount < 2 && i < 100; i++)
-        el->run(el, 100);
+    while(messageCount < 2)
+        ck_assert_uint_eq(el->run(el, 100), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(messageCount, 2);
 
     /* Stop the EventLoop */
-    int max_stop_iteration_count = 10;
-    int iteration = 0;
     el->stop(el);
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED && iteration < max_stop_iteration_count) {
-        UA_DateTime next = el->run(el, 1);
-        UA_fakeSleep((UA_UInt32)((next - UA_DateTime_now()) / UA_DATETIME_MSEC));
-        iteration++;
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED) {
+        ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
+        UA_fakeSleep(1);
     }
     ck_assert(el->state == UA_EVENTLOOPSTATE_STOPPED);
     el->free(el);

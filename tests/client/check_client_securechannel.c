@@ -170,7 +170,7 @@ START_TEST(SecureChannel_repeatedRenewalWithoutServiceTraffic) {
     UA_Client *client = UA_Client_newForUnitTest();
     ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
                       UA_STATUSCODE_GOOD);
-    for(size_t i = 0; !client->haveNamespaces && i < 1000; i++)
+    while(!client->haveNamespaces)
         UA_Client_run_iterate(client, 1);
     ck_assert(client->haveNamespaces);
     pauseServer();
@@ -181,8 +181,7 @@ START_TEST(SecureChannel_repeatedRenewalWithoutServiceTraffic) {
         UA_fakeSleep((UA_UInt32)(client->channel.securityToken.revisedLifetime * 0.8));
         ck_assert_uint_eq(UA_Client_renewSecureChannel(client), UA_STATUSCODE_GOOD);
         ck_assert_int_eq(client->channel.renewState, UA_SECURECHANNELRENEWSTATE_SENT);
-        for(size_t i = 0;
-            client->channel.renewState == UA_SECURECHANNELRENEWSTATE_SENT && i < 1000; i++) {
+        while(client->channel.renewState == UA_SECURECHANNELRENEWSTATE_SENT) {
             UA_Server_run_iterate(server, false);
             UA_Client_run_iterate(client, 1);
         }

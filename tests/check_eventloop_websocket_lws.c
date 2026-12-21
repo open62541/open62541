@@ -135,20 +135,30 @@ static void callback(UA_ConnectionManager *cm, uintptr_t id, void *application,
 }
 
 static void run(UA_EventLoop *el, UA_Boolean *done) {
-    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 10 * UA_DATETIME_SEC;
-    while(!*done && UA_DateTime_nowMonotonic() < deadline)
+    while(!*done)
         ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
     ck_assert(*done);
 }
 
 static void
+runUntilConnected(UA_EventLoop *el, TestContext *ctx) {
+    while(ctx->acceptedId == 0 || !ctx->clientEstablished)
+        ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(ctx->acceptedId, 0);
+    ck_assert(ctx->clientEstablished);
+}
+
+static void
+runUntilMessages(UA_EventLoop *el, const size_t *count) {
+    while(*count == 0)
+        ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(*count, 1);
+}
+
+static void
 stopEventLoop(UA_EventLoop *el) {
     el->stop(el);
-    /* run() may return immediately while LWS has pending work. Bound the
-     * asynchronous shutdown by elapsed time, not the number of iterations. */
-    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 10 * UA_DATETIME_SEC;
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED &&
-          UA_DateTime_nowMonotonic() < deadline)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
 }
@@ -335,12 +345,7 @@ START_TEST(clientServerBinary) {
     UA_KeyValueMap cpm = {5, cp};
     ck_assert_uint_eq(ws->openConnection(ws, &cpm, &ctx, &ctx, callback), UA_STATUSCODE_GOOD);
     ctx.clientId = ctx.listenerId + 1;
-    UA_Boolean connected = false;
-    for(size_t i = 0; i < 200 && !connected; i++) {
-        el->run(el, 50);
-        connected = ctx.acceptedId != 0 && ctx.clientEstablished;
-    }
-    ck_assert(connected);
+    runUntilConnected(el, &ctx);
 
     UA_ByteString msg = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(ws->allocNetworkBuffer(ws, ctx.clientId, &msg, 4), UA_STATUSCODE_GOOD);
@@ -353,16 +358,12 @@ START_TEST(clientServerBinary) {
         ws->sendWithConnection(ws, ctx.clientId, &UA_KEYVALUEMAP_NULL, &msg),
         UA_STATUSCODE_BADWOULDBLOCK);
     ck_assert_ptr_null(msg.data);
-    UA_Boolean gotServer = false;
-    for(size_t i = 0; i < 200 && !gotServer; i++) { el->run(el, 50); gotServer = ctx.serverMessages == 1; }
-    ck_assert(gotServer);
+    runUntilMessages(el, &ctx.serverMessages);
 
     ck_assert_uint_eq(ws->allocNetworkBuffer(ws, ctx.acceptedId, &msg, 4), UA_STATUSCODE_GOOD);
     memcpy(msg.data, "pong", 4);
     ck_assert_uint_eq(ws->sendWithConnection(ws, ctx.acceptedId, &UA_KEYVALUEMAP_NULL, &msg), UA_STATUSCODE_GOOD);
-    UA_Boolean gotClient = false;
-    for(size_t i = 0; i < 200 && !gotClient; i++) { el->run(el, 50); gotClient = ctx.clientMessages == 1; }
-    ck_assert(gotClient);
+    runUntilMessages(el, &ctx.clientMessages);
 
     ck_assert_uint_eq(
         ws->allocNetworkBuffer(ws, ctx.acceptedId, &msg, 5),
@@ -401,12 +402,7 @@ START_TEST(clientServerBinary) {
     ctx.clientClosed = false;
     ck_assert_uint_eq(ws->openConnection(ws, &cpm, &ctx, &ctx, callback),
                       UA_STATUSCODE_GOOD);
-    connected = false;
-    for(size_t i = 0; i < 200 && !connected; i++) {
-        el->run(el, 50);
-        connected = ctx.acceptedId != 0 && ctx.clientEstablished;
-    }
-    ck_assert(connected);
+    runUntilConnected(el, &ctx);
     ck_assert_uint_eq(ws->allocNetworkBuffer(ws, ctx.clientId, &msg, 4),
                       UA_STATUSCODE_GOOD);
     memcpy(msg.data, "drop", 4);
@@ -536,8 +532,8 @@ START_TEST(fragmentedBinaryAndTextRejection) {
     raw.wsi = lws_client_connect_via_info(&connectInfo);
     ck_assert_ptr_nonnull(raw.wsi);
 
-    for(size_t i = 0; i < 500 && !raw.closed; i++) {
-        el->run(el, 10);
+    while(!raw.closed) {
+        ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
         lws_service(raw.context, 0);
     }
     ck_assert(raw.established);
@@ -996,12 +992,7 @@ START_TEST(clientServerRejectsPolicyMismatch) {
     ck_assert_uint_eq(ws->openConnection(ws, &cpm, &ctx, &ctx, callback),
                       UA_STATUSCODE_GOOD);
     ctx.clientId++;
-    UA_Boolean connected = false;
-    for(size_t i = 0; i < 200 && !connected; i++) {
-        el->run(el, 50);
-        connected = ctx.acceptedId != 0 && ctx.clientEstablished;
-    }
-    ck_assert(connected);
+    runUntilConnected(el, &ctx);
 
     stopEventLoop(el);
     el->free(el);
@@ -1053,12 +1044,7 @@ START_TEST(clientServerTlsCaCertificate) {
                       UA_STATUSCODE_GOOD);
 
     ctx.clientId = 1; /* First connection on the dedicated client manager. */
-    UA_Boolean connected = false;
-    for(size_t i = 0; i < 200 && !connected; i++) {
-        el->run(el, 50);
-        connected = ctx.acceptedId != 0 && ctx.clientEstablished;
-    }
-    ck_assert(connected);
+    runUntilConnected(el, &ctx);
     UA_ByteString_clear(&certificate);
 
     stopEventLoop(el);
