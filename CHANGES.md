@@ -77,6 +77,13 @@ A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts. Use
 `UA_Server_updateDataSetReaderTargetValues` to write the fallback values.
 
+### DataSetWriter configuration updates
+
+`UA_Server_updateDataSetWriterConfig` applies the same checks as adding a
+DataSetWriter. It rejects a DataSetWriterId that is already used in the
+WriterGroup and unsupported message positions. The previous configuration
+then stays in place.
+
 ### Application certificate types
 
 The GDS Receiver advertises the certificate types used by endpoints in the
