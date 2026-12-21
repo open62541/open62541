@@ -3544,7 +3544,6 @@ START_TEST(FindChildByBrowsename_NotFound) {
                               UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
                               UA_NODECLASS_OBJECT,
                               UA_REFERENCETYPEINDEX_ORGANIZES,
-                              UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
                               &nonExistentName, &outChildId);
     ck_assert_int_eq(retval, UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
