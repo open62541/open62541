@@ -133,8 +133,10 @@ loadReader(UA_FieldTargetDataType *target, UA_Boolean enabled, UA_UInt16 offset)
     field.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
     field.builtInType = UA_NS0ID_INT32;
     field.valueRank = UA_VALUERANK_SCALAR;
-    reader.dataSetMetaData.fieldsSize = 1;
-    reader.dataSetMetaData.fields = &field;
+    if(target) {
+        reader.dataSetMetaData.fieldsSize = 1;
+        reader.dataSetMetaData.fields = &field;
+    }
     UA_TargetVariablesDataType targets = {target ? 1u : 0u, target};
     UA_ExtensionObject_setValueNoDelete(&reader.subscribedDataSet, &targets,
                                        &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]);

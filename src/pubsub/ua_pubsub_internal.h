@@ -56,13 +56,13 @@
  * | DataSetWriter      | WriterGroup disabled, | WriterGroup is        | WriterGroup is        |
  * |                    | paused or in error.   | PreOperational.       | Operational.          |
  * +--------------------+-----------------------+-----------------------+-----------------------+
- * | ReaderGroup        | Manager or connection | Waiting for a         | A matching message    |
- * |                    | unavailable. Close    | matching message.     | has been received.    |
- * |                    | group channels.       |                       |                       |
+ * | ReaderGroup        | Manager or connection | Waiting for a         | An enabled reader has |
+ * |                    | unavailable. Close    | compatible key frame  | received a compatible |
+ * |                    | group channels.       | for an enabled reader | key frame.            |
  * +--------------------+-----------------------+-----------------------+-----------------------+
- * | DataSetReader      | ReaderGroup disabled, | ReaderGroup is        | ReaderGroup is        |
- * |                    | paused or in error.   | PreOperational.       | Operational. Start    |
- * |                    |                       |                       | configured timeout.   |
+ * | DataSetReader      | ReaderGroup disabled, | Waiting for this      | Start monitoring on   |
+ * |                    | paused or in error.   | reader's first        | this reader's first   |
+ * |                    |                       | compatible key frame. | compatible key frame. |
  * +--------------------+-----------------------+-----------------------+-----------------------+
  *
  * A parent state change alone leaves Disabled and Error components stopped.
@@ -501,20 +501,21 @@ UA_PubSubDataSetField_sampleValue(UA_PubSubManager *psm,
 /*               DataSetReader                */
 /**********************************************/
 
-/* Retain the accepted counter and last receive time for one message stream.
- * The entry owns its PublisherId; DataSet and NetworkMessage histories are
- * separate. */
-typedef struct UA_ReaderSequence {
-    struct UA_ReaderSequence *next;
+/* A wildcard reader can receive several publishers and writers. Store the
+ * key-frame period with the corresponding stream, even without a counter.
+ * NetworkMessage counters have their own entries and no delta history. */
+typedef struct UA_ReaderStream {
+    struct UA_ReaderStream *next;
     UA_PublisherId publisherId;
     UA_Boolean publisherIdEnabled;
     UA_Boolean writerGroupIdEnabled;
     UA_UInt16 writerGroupId;
-    UA_UInt16 writerId;
-    UA_Boolean dataSet;
+    UA_UInt32 writerId; /* UInt16 or NETWORK_STREAM */
+    UA_Boolean hasSequence;
     UA_UInt32 sequenceNumber;
+    UA_UInt32 remainingDeltas; /* Zero until a complete key frame arrives */
     UA_DateTime lastReceived;
-} UA_ReaderSequence;
+} UA_ReaderStream;
 
 struct UA_DataSetReader {
     UA_PubSubComponentHead head;
@@ -524,14 +525,15 @@ struct UA_DataSetReader {
     UA_ReaderGroup *linkedReaderGroup;
     UA_SubscribedDataSet *connectedDataSet;
 
-    UA_ReaderSequence *sequences;
+    UA_Boolean hasReceived; /* A compatible key frame for this reader */
+    UA_ReaderStream *streams;
+    UA_DateTime silenceWarningUntil; /* For discarded messages */
 
     /* MessageReceiveTimeout handling */
     UA_UInt64 msgRcvTimeoutTimerId;
-    UA_Boolean receivedKeyFrame;
-    UA_UInt32 deltaFrameCounter;
 
-    /* Per-target retained values for OverrideValueHandling::LastUsableValue. */
+    /* LastUsableValue belongs to the target, independent of which stream
+     * last wrote it. Never use these values to establish a delta baseline. */
     UA_DataValue *lastUsableValues;
     size_t lastUsableValuesSize;
 };
@@ -539,21 +541,10 @@ struct UA_DataSetReader {
 UA_DataSetReader *
 UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id);
 
-/* Check ordering and report whether messages are missing. A preliminary check
- * refreshes receive time; update also commits the accepted counter. */
+/* Apply all matching DataSetMessages and commit the network sequence once. */
 UA_Boolean
-UA_DataSetReader_checkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
-                               const UA_NetworkMessage *nm, UA_UInt16 writerId,
-                               UA_Boolean dataSet, UA_UInt32 number, UA_Byte bits,
-                               UA_Boolean update, UA_Boolean *gap);
-
-/* Validate a DataSetMessage and apply its fields to the targets. Return true
- * when the message is accepted, even if an individual target rejects its
- * write. */
-UA_Boolean
-UA_DataSetReader_process(UA_PubSubManager *psm,
-                         UA_DataSetReader *dataSetReader,
-                         UA_DataSetMessage *dataSetMsg);
+UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
+                         UA_NetworkMessage *nm);
 
 UA_StatusCode
 UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,

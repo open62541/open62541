@@ -112,7 +112,15 @@ static void setup(void) {
     readerGroup = reader->linkedReaderGroup;
     readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     readerGroup->hasReceived = true;
+    reader->hasReceived = true;
     reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+}
+
+static void
+injectPacket(UA_ByteString packet) {
+    UA_NodeId id = readerGroup->linkedConnection->head.identifier;
+    ck_assert_uint_eq(UA_Server_processPubSubConnectionReceive(server, id, packet),
+                      UA_STATUSCODE_GOOD);
 }
 
 static UA_NodeId
@@ -146,8 +154,11 @@ processValue(UA_Int32 value, UA_StatusCode status) {
     message.header.dataSetMessageValid = true;
     message.fieldCount = 1;
     message.data.keyFrameFields = &field;
+    UA_NetworkMessage nm = {0};
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &message;
     lockServer(server);
-    UA_DataSetReader_process(getPSM(server), reader, &message);
+    UA_DataSetReader_process(getPSM(server), reader, &nm);
     unlockServer(server);
 }
 
@@ -177,8 +188,9 @@ static void setMode(unsigned mode) {
 }
 
 static UA_Boolean
-processSequence(UA_UInt32 number, UA_Int32 value, UA_Boolean network,
-                UA_UInt16 writerId, UA_UInt16 publisherId, UA_Boolean delta) {
+processVersionedSequence(UA_UInt32 number, UA_Int32 value, UA_Boolean network,
+                         UA_UInt16 writerId, UA_UInt16 publisherId, UA_Boolean delta,
+                         const UA_ConfigurationVersionDataType *version) {
     UA_NetworkMessage nm;
     memset(&nm, 0, sizeof(nm));
     nm.publisherIdEnabled = true;
@@ -193,6 +205,12 @@ processSequence(UA_UInt32 number, UA_Int32 value, UA_Boolean network,
     UA_DataSetMessage dsm;
     memset(&dsm, 0, sizeof(dsm));
     dsm.header.dataSetMessageValid = true;
+    if(version) {
+        dsm.header.configVersionMajorVersionEnabled = true;
+        dsm.header.configVersionMajorVersion = version->majorVersion;
+        dsm.header.configVersionMinorVersionEnabled = true;
+        dsm.header.configVersionMinorVersion = version->minorVersion;
+    }
     dsm.header.dataSetMessageSequenceNrEnabled = !network;
     dsm.header.dataSetMessageSequenceNr = number;
     dsm.fieldCount = 1;
@@ -214,6 +232,12 @@ processSequence(UA_UInt32 number, UA_Int32 value, UA_Boolean network,
     UA_Boolean processed = UA_ReaderGroup_process(getPSM(server), readerGroup, &nm);
     unlockServer(server);
     return processed;
+}
+
+static UA_Boolean
+processSequence(UA_UInt32 number, UA_Int32 value, UA_Boolean network,
+                UA_UInt16 writerId, UA_UInt16 publisherId, UA_Boolean delta) {
+    return processVersionedSequence(number, value, network, writerId, publisherId, delta, NULL);
 }
 
 #endif /* PUBSUB_RUNTIME_FIXTURE_H */
