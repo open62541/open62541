@@ -79,6 +79,36 @@ UA_AttributeId_fromName(const UA_String name) {
     return UA_ATTRIBUTEID_INVALID;
 }
 
+/* Compare in the original type, then subtract in UInt64 for integers.
+ * Unsigned subtraction gives the full magnitude even across zero. Widen
+ * the result last so adjacent Int64 values beyond 2^53 stay distinct.
+ * For floating point, subtract in Double to retain fractional differences. */
+UA_Boolean
+UA_numericDifference(const void *a, const void *b, const UA_DataType *type,
+                     UA_Double *difference) {
+#define UA_DIFFERENCE(TYPE, WIDE) do {                                    \
+    TYPE x = *(const TYPE*)a;                                             \
+    TYPE y = *(const TYPE*)b;                                             \
+    WIDE magnitude = x > y ? (WIDE)x - (WIDE)y : (WIDE)y - (WIDE)x;      \
+    *difference = (UA_Double)magnitude;                                   \
+    return true;                                                          \
+} while(false)
+    switch(type->typeKind) {
+    case UA_DATATYPEKIND_SBYTE:  UA_DIFFERENCE(UA_SByte, UA_UInt64);
+    case UA_DATATYPEKIND_BYTE:   UA_DIFFERENCE(UA_Byte, UA_UInt64);
+    case UA_DATATYPEKIND_INT16:  UA_DIFFERENCE(UA_Int16, UA_UInt64);
+    case UA_DATATYPEKIND_UINT16: UA_DIFFERENCE(UA_UInt16, UA_UInt64);
+    case UA_DATATYPEKIND_INT32:  UA_DIFFERENCE(UA_Int32, UA_UInt64);
+    case UA_DATATYPEKIND_UINT32: UA_DIFFERENCE(UA_UInt32, UA_UInt64);
+    case UA_DATATYPEKIND_INT64:  UA_DIFFERENCE(UA_Int64, UA_UInt64);
+    case UA_DATATYPEKIND_UINT64: UA_DIFFERENCE(UA_UInt64, UA_UInt64);
+    case UA_DATATYPEKIND_FLOAT:  UA_DIFFERENCE(UA_Float, UA_Double);
+    case UA_DATATYPEKIND_DOUBLE: UA_DIFFERENCE(UA_Double, UA_Double);
+    default: return false;
+    }
+#undef UA_DIFFERENCE
+}
+
 static UA_DataTypeKind
 typeEquivalence(const UA_DataType *t) {
     UA_DataTypeKind k = (UA_DataTypeKind)t->typeKind;
