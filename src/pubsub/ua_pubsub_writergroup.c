@@ -826,32 +826,38 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
 
 /* A writer with promoted fields always gets its own NetworkMessage. */
 static UA_StatusCode
-collectPromotedFields(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
-                      UA_NetworkMessage *nm) {
-    UA_PublishedDataSet *pds = dsw->connectedDataSet;
+collectPromotedFields(const UA_DataSetWriter *dsw, UA_NetworkMessage *nm) {
+    const UA_PublishedDataSet *pds = dsw->connectedDataSet;
     if(!pds || !pds->promotedFieldsCount)
         return UA_STATUSCODE_GOOD;
+
+    /* Use the same values as the payload. Delta and keep-alive messages
+     * omit unchanged fields, but the writer retains the complete image. */
+    const UA_DataSetMessage *dsm = nm->payload.dataSetMessages;
+    UA_Boolean keyFrame = dsm->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME;
+    if((keyFrame ? dsm->fieldCount : dsw->lastSamplesCount) != pds->fieldSize)
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
 
     nm->promotedFields = (UA_Variant*)
         UA_calloc(pds->promotedFieldsCount, sizeof(UA_Variant));
     if(!nm->promotedFields)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_DataSetField *dsf;
+    size_t index = 0;
+    const UA_DataSetField *dsf;
     TAILQ_FOREACH(dsf, &pds->fields, listEntry) {
-        if(!dsf->config.field.variable.promotedField)
-            continue;
-        UA_DataValue value;
-        UA_DataValue_init(&value);
-        UA_PubSubDataSetField_sampleValue(psm, dsf, &value);
-        res = UA_Variant_copy(&value.value, &nm->promotedFields[nm->promotedFieldsSize]);
-        UA_DataValue_clear(&value);
-        if(res != UA_STATUSCODE_GOOD)
-            break;
-        nm->promotedFieldsSize++;
+        if(dsf->config.field.variable.promotedField) {
+            const UA_DataValue *value = keyFrame ?
+                &dsm->data.keyFrameFields[index] : &dsw->lastSamples[index].value;
+            UA_StatusCode res =
+                UA_Variant_copy(&value->value, &nm->promotedFields[nm->promotedFieldsSize]);
+            if(res != UA_STATUSCODE_GOOD)
+                return res;
+            nm->promotedFieldsSize++;
+        }
+        index++;
     }
-    return res;
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
@@ -1010,7 +1016,7 @@ sendNetworkMessageBinary(UA_PubSubManager *psm, UA_PubSubConnection *connection,
 
     /* Only writers without promoted fields can be batched together. */
     if(nm.promotedFieldsEnabled && dsmCount == 1) {
-        rv = collectPromotedFields(psm, writers[0], &nm);
+        rv = collectPromotedFields(writers[0], &nm);
         UA_CHECK_STATUS(rv, goto cleanup);
     }
 
