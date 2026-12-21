@@ -743,7 +743,7 @@ START_TEST(DeferredWriterGroupVetoCompletesManagerStop) {
     ck_assert(wg->sendChannel != 0);
     UA_PubSubConnection *conn = UA_PubSubConnection_find(psm, connId);
     ck_assert_uint_eq(conn->sendChannel, 0);
-    ck_assert_uint_eq(conn->recvChannelsSize, 0);
+    ck_assert_uint_eq(conn->recvChannels.size, 0);
 
     setWriterRemovalVetoes(100);
     ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId),

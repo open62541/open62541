@@ -320,7 +320,7 @@ START_TEST(SynchronousTransportTransition) {
     observedConnection = c->head.identifier;
     ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, observedConnection),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(c->recvChannelsSize, 0);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
 
     UA_NodeId caller;
     ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &caller), UA_STATUSCODE_GOOD);
@@ -346,7 +346,7 @@ START_TEST(SynchronousTransportTransition) {
     ck_assert_uint_eq(beforeCount, 1);
     ck_assert_uint_eq(afterCount, 1);
     ck_assert_uint_eq(c->head.state, _i == 1 ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert_uint_eq(c->recvChannelsSize, _i == 1 ? 0 : 1);
+    ck_assert_uint_eq(c->recvChannels.size, _i == 1 ? 0 : 1);
 
     /* A later event resolves the assignment again even under a non-admin caller. */
     if(_i != 1) {
@@ -354,13 +354,37 @@ START_TEST(SynchronousTransportTransition) {
             ck_assert_uint_eq(UA_Server_closeSession(server, assigned), UA_STATUSCODE_GOOD);
             expectedConnectionSession = caller;
         }
-        ck_assert_uint_eq(TestConnectionManager_inject(cm, c->recvChannels[0],
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, c->recvChannels.ids[0],
                                                        UA_CONNECTIONSTATE_ESTABLISHED,
                                                        NULL, NULL), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(beforeCount, 2);
         ck_assert_uint_eq(afterCount, 1);
         ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
-        ck_assert_uint_eq(c->recvChannelsSize, 1);
+        ck_assert_uint_eq(c->recvChannels.size, 1);
+        ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId, &caller));
+    }
+    if(_i == 0) {
+        /* Repeated heartbeats still reach the group, without re-entering
+         * the connection state machine for each packet. */
+        UA_DataSetMessage dsm = {0};
+        dsm.header.dataSetMessageValid = true;
+        UA_NetworkMessage nm = {0};
+        nm.version = 1;
+        nm.messageCount = 1;
+        nm.payloadHeaderEnabled = true;
+        nm.dataSetWriterIds[0] = 17;
+        nm.payload.dataSetMessages = &dsm;
+        UA_ByteString packet = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
+        for(unsigned i = 0; i < 5; i++)
+            ck_assert_uint_eq(TestConnectionManager_inject(cm, c->recvChannels.ids[0],
+                                UA_CONNECTIONSTATE_ESTABLISHED, NULL, &packet),
+                              UA_STATUSCODE_GOOD);
+        UA_ByteString_clear(&packet);
+        ck_assert(LIST_FIRST(&c->readerGroups)->hasReceived);
+        ck_assert_uint_eq(beforeCount, 2);
+        ck_assert_uint_eq(afterCount, 1);
+        ck_assert_uint_eq(c->recvChannels.size, 1);
         ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId, &caller));
     }
     server->config.pubSubConfig.beforeStateChangeCallback = NULL;
@@ -402,7 +426,7 @@ START_TEST(UnexpectedChannelClose) {
     if(wg)
         ck_assert_uint_eq(UA_Server_enableWriterGroup(server, wg->head.identifier), UA_STATUSCODE_GOOD);
     UA_PubSubComponentHead *head = wg ? &wg->head : &c->head;
-    uintptr_t channel = wg ? wg->sendChannel : c->recvChannels[0];
+    uintptr_t channel = wg ? wg->sendChannel : c->recvChannels.ids[0];
     ck_assert_uint_ne(channel, 0);
     ck_assert_uint_eq(head->state, UA_PUBSUBSTATE_OPERATIONAL);
     UA_Boolean fail = (_i == FAIL_CONNECTION || _i == FAIL_GROUP);
@@ -429,7 +453,7 @@ START_TEST(UnexpectedChannelClose) {
         ck_assert_uint_eq(wg->sendChannel == 0, fail);
         ck_assert_uint_eq(wg->publishCallbackId == 0, fail);
     } else {
-        ck_assert_uint_eq(c->recvChannelsSize, fail ? 0 : 1);
+        ck_assert_uint_eq(c->recvChannels.size, fail ? 0 : 1);
         if(fail)
             ck_assert_uint_eq(LIST_FIRST(&c->readerGroups)->head.state, UA_PUBSUBSTATE_PAUSED);
     }
@@ -437,7 +461,7 @@ START_TEST(UnexpectedChannelClose) {
     server->config.pubSubConfig.beforeStateChangeCallback = NULL;
     server->config.pubSubConfig.stateChangeCallback = NULL;
     UA_Server_disableAllPubSubComponents(server);
-    ck_assert_uint_eq(c->recvChannelsSize, 0);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
     if(wg)
         ck_assert_uint_eq(wg->sendChannel, 0);
 } END_TEST
@@ -453,8 +477,8 @@ START_TEST(ReaderActivationWaitsForTransportClose) {
     UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
     ck_assert_ptr_nonnull(c);
     ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
-    ck_assert_uint_eq(c->recvChannelsSize, 1);
-    ck_assert_uint_eq(c->recvChannels[0], pending);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+    ck_assert_uint_eq(c->recvChannels.ids[0], pending);
 
     /* Keep the callback context alive until the transport confirms closure. */
     ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_BADINVALIDSTATE);
@@ -471,7 +495,7 @@ START_TEST(ReaderActivationWaitsForTransportClose) {
     ck_assert_uint_eq(psm->connectionsSize, 1);
     c = TAILQ_FIRST(&psm->connections);
     ck_assert_ptr_nonnull(c);
-    ck_assert_uint_eq(c->recvChannelsSize, 1);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
     UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
     ck_assert_ptr_nonnull(rg);
     UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);

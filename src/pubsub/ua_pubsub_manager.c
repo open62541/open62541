@@ -787,7 +787,7 @@ UA_PubSubManager_checkStopped(UA_PubSubManager *psm) {
 
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(c->sendChannel || c->recvChannelsSize)
+        if(c->sendChannel || c->recvChannels.size)
             return;
         UA_WriterGroup *wg;
         LIST_FOREACH(wg, &c->writerGroups, listEntry) {
@@ -796,7 +796,7 @@ UA_PubSubManager_checkStopped(UA_PubSubManager *psm) {
         }
         UA_ReaderGroup *rg;
         LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-            if(rg->recvChannelsSize)
+            if(rg->recvChannels.size)
                 return;
         }
     }
