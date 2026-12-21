@@ -1833,7 +1833,7 @@ START_TEST(addDriver_rejectsDuplicateAlarmsConditions) {
                       UA_STATUSCODE_GOOD);
 } END_TEST
 
-START_TEST(conditionRefresh_replacedInputArguments) {
+START_TEST(conditionRefresh_afterInputArgumentsDeleted) {
     (void)createTestCondition(
         server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_OFFNORMALALARMTYPE),
         "Condition refresh validation", UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER));
@@ -1842,30 +1842,6 @@ START_TEST(conditionRefresh_replacedInputArguments) {
         0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH_INPUTARGUMENTS);
     UA_StatusCode retval =
         UA_Server_deleteNode(server_ac, inputArgumentsId, true);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    UA_Argument argument;
-    UA_Argument_init(&argument);
-    argument.name = UA_STRING("SubscriptionId");
-    argument.dataType = UA_TYPES[UA_TYPES_BOOLEAN].typeId;
-    argument.valueRank = UA_VALUERANK_SCALAR;
-
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.displayName = UA_LOCALIZEDTEXT("en-US", "InputArguments");
-    attr.dataType = UA_TYPES[UA_TYPES_ARGUMENT].typeId;
-    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
-    UA_UInt32 arrayDimension = 1;
-    attr.arrayDimensionsSize = 1;
-    attr.arrayDimensions = &arrayDimension;
-    UA_Variant_setArray(&attr.value, &argument, 1,
-                        &UA_TYPES[UA_TYPES_ARGUMENT]);
-
-    retval = UA_Server_addVariableNode(
-        server_ac, inputArgumentsId,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY),
-        UA_QUALIFIEDNAME(0, "InputArguments"),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE), attr, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_Boolean value = true;
@@ -3053,7 +3029,7 @@ int main(void) {
     tcase_add_test(tc_call, deleteCondition_notFound);
     tcase_add_test(tc_call, createCondition_nullOutNodeId);
     tcase_add_test(tc_call, addConditionBegin_nullOutNodeId);
-    tcase_add_test(tc_call, conditionRefresh_replacedInputArguments);
+    tcase_add_test(tc_call, conditionRefresh_afterInputArgumentsDeleted);
     tcase_add_loop_test(tc_call, conditionRefresh_acceptsIntegerId, 0, 4);
     tcase_add_test(tc_call, conditionRefresh_keepsEventId);
     tcase_add_test(tc_call, conditionRefresh_transferredSubscription);

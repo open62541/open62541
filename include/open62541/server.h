@@ -1726,9 +1726,18 @@ UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *out
  *
  * If _finish fails, the caller can delete the node created by _begin.
  *
- * The special UA_Server_addMethodNode_finish method needs to be used for method
- * nodes, since there you need to explicitly specify the input and output
- * arguments which are added in the finish step (if not yet already there) */
+ * Use UA_Server_addMethodNode_finish to set the Method callback and create
+ * missing InputArguments and OutputArguments properties. Both finish functions
+ * require browse access to the Method and its existing argument properties.
+ * They move the argument arrays from the properties into the MethodNode.
+ * If finishing the parent already ran the Method's constructors, finishing
+ * the Method still captures its signature without running them again.
+ * The properties use locked, read-only callbacks to expose the signature.
+ * If the constructor fails, finish restores the original argument properties
+ * and Method callback. The caller can then retry finish.
+ * Later changes to properties or references do not change the signature
+ * used by Call. Attach optional input descriptions before finish. To change
+ * a signature, remove and recreate the Method. */
 
 /* The ``attr`` argument must have a type according to the NodeClass.
  * ``VariableAttributes`` for variables, ``ObjectAttributes`` for objects, and

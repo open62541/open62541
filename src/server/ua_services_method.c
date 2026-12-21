@@ -17,10 +17,333 @@
 #include "ua_services.h"
 #include "ua_server_internal.h"
 
+/********************/
+/* Method Signatures */
+/********************/
+
 static const UA_QualifiedName argumentNames[] = {
     {0, UA_STRING_STATIC("InputArguments")},
     {0, UA_STRING_STATIC("OutputArguments")}
 };
+
+/* Index into the input/output pair, or 2 for an unrelated property. */
+static size_t
+argumentIndex(const UA_QualifiedName *name) {
+    for(size_t i = 0; i < 2; i++) {
+        if(UA_QualifiedName_equal(name, &argumentNames[i]))
+            return i;
+    }
+    return 2;
+}
+
+/* Finish discovers properties under the caller's browse rights. Call reads
+ * the signature as internal metadata after checking execution rights. */
+struct ArgumentProperties {
+    UA_Server *server;
+    UA_Boolean forFinish;
+    const UA_Node *method;
+    const UA_Node *nodes[2];
+};
+
+static void *
+collectArgumentProperty(void *context, UA_ReferenceTarget *target) {
+    struct ArgumentProperties *ctx = (struct ArgumentProperties*)context;
+    if(!UA_NodePointer_isLocal(target->targetId))
+        return NULL;
+    UA_UInt32 attrs = UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS |
+        UA_NODEATTRIBUTESMASK_BROWSENAME;
+    if(!ctx->forFinish)
+        attrs |= UA_NODEATTRIBUTESMASK_VALUE;
+    const UA_Node *node = UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, target->targetId,
+        attrs, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return NULL;
+    if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
+        size_t i = argumentIndex(&node->head.browseName);
+        /* Finish scans all references, taking the last match as before.
+         * Call can stop at the first complete pair. */
+        if(i < 2 && (ctx->forFinish || !ctx->nodes[i])) {
+            if(ctx->nodes[i])
+                UA_NODESTORE_RELEASE(ctx->server, ctx->nodes[i]);
+            ctx->nodes[i] = node;
+            return !ctx->forFinish && ctx->nodes[0] && ctx->nodes[1] ? ctx : NULL;
+        }
+    }
+    UA_NODESTORE_RELEASE(ctx->server, node);
+    return NULL;
+}
+
+static UA_StatusCode
+findArgumentProperties(struct ArgumentProperties *ctx, const UA_NodeId *methodId) {
+    UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASPROPERTY);
+    /* Call also needs optional input descriptions and their subtypes. */
+    ctx->method = UA_NODESTORE_GET_SELECTIVE(ctx->server, methodId,
+        UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
+        ctx->forFinish ? refs : UA_REFERENCETYPESET_ALL, UA_BROWSEDIRECTION_FORWARD);
+    if(!ctx->method)
+        return ctx->forFinish ? UA_STATUSCODE_BADNODEIDUNKNOWN : UA_STATUSCODE_BADMETHODINVALID;
+    if(ctx->forFinish && !canBrowseNode(ctx->server, ctx->method))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    if(ctx->method->head.nodeClass != UA_NODECLASS_METHOD)
+        return UA_STATUSCODE_BADNODECLASSINVALID;
+    return iterateReferences(ctx->server, &ctx->method->head, &refs, UA_BROWSEDIRECTION_FORWARD,
+                             NULL, collectArgumentProperty, ctx);
+}
+
+static void
+releaseArgumentProperties(struct ArgumentProperties *ctx) {
+    for(size_t i = 0; i < 2; i++) {
+        if(ctx->nodes[i])
+            UA_NODESTORE_RELEASE(ctx->server, ctx->nodes[i]);
+    }
+    if(ctx->method)
+        UA_NODESTORE_RELEASE(ctx->server, ctx->method);
+}
+
+/* A validated scalar or array, borrowed until the property is rebound
+ * at finish or the temporary read result is cleared after validation. */
+typedef struct {
+    UA_Argument *args;
+    size_t size;
+} ArgumentList;
+
+static UA_StatusCode
+getArgumentList(const UA_DataValue *dv, UA_StatusCode malformed, ArgumentList *list) {
+    if(dv->hasStatus && UA_StatusCode_isBad(dv->status))
+        return dv->status;
+    const UA_Variant *v = &dv->value;
+    if(!dv->hasValue || v->type != &UA_TYPES[UA_TYPES_ARGUMENT] ||
+       (v->arrayLength && (!v->data || v->data == UA_EMPTY_ARRAY_SENTINEL)))
+        return malformed;
+    list->args = (UA_Argument*)v->data;
+    list->size = UA_Variant_isScalar(v) ? 1 : v->arrayLength;
+    return list->size > UA_MAX_METHOD_ARGUMENTS ?
+        UA_STATUSCODE_BADTOOMANYARGUMENTS : UA_STATUSCODE_GOOD;
+}
+
+struct OptionalInputs {
+    UA_Server *server;
+    ArgumentList input;
+    UA_Boolean optional[UA_MAX_METHOD_ARGUMENTS];
+};
+
+/* Argument names have no namespace. Read each description only once. */
+static void *
+markOptionalInputs(void *context, UA_ReferenceTarget *target) {
+    struct OptionalInputs *ctx = (struct OptionalInputs*)context;
+    if(!UA_NodePointer_isLocal(target->targetId))
+        return NULL;
+    const UA_Node *node = UA_NODESTORE_GETFROMREF_SELECTIVE(
+        ctx->server, target->targetId,
+        UA_NODEATTRIBUTESMASK_NODECLASS | UA_NODEATTRIBUTESMASK_BROWSENAME,
+        UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return NULL;
+    if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
+        for(size_t i = 0; i < ctx->input.size; ++i) {
+            if(UA_String_equal(&ctx->input.args[i].name, &node->head.browseName.name))
+                ctx->optional[i] = true;
+        }
+    }
+    UA_NODESTORE_RELEASE(ctx->server, node);
+    return NULL;
+}
+
+/* Finish passes zero supplied inputs and builds a persistent type cache.
+ * The fallback passes a zeroed array so validation resolves only supplied inputs. */
+static UA_StatusCode
+resolveInputs(UA_Server *server, const UA_NodeHead *head, ArgumentList input,
+              size_t supplied, const UA_DataType **types, UA_MethodNode *signature) {
+    /* Only trailing optional arguments can be omitted. Reduced namespace
+     * zero may lack the optional description reference type. */
+    size_t required = input.size;
+    const UA_NodeId optional = UA_NS0ID(HASOPTIONALINPUTARGUMENTDESCRIPTION);
+    UA_ReferenceTypeSet refs;
+    if(supplied < required &&
+       referenceTypeIndices(server, &optional, &refs, true) == UA_STATUSCODE_GOOD) {
+        struct OptionalInputs ctx = {server, input, {false}};
+        UA_StatusCode res = iterateReferences(server, head, &refs, UA_BROWSEDIRECTION_FORWARD,
+                                              NULL, markOptionalInputs, &ctx);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        while(required && ctx.optional[required - 1])
+            --required;
+    }
+
+    if(input.size && !types) {
+        types = (const UA_DataType**)UA_malloc(input.size * sizeof(UA_DataType*));
+        if(!types)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        for(size_t i = 0; i < input.size; i++)
+            types[i] = UA_Server_findDataType(server, &input.args[i].dataType);
+    }
+
+    /* A null inputArguments pointer selects property lookup on Call. */
+    signature->inputArguments = input.size ? input.args : (UA_Argument*)UA_EMPTY_ARRAY_SENTINEL;
+    signature->inputArgumentsSize = input.size;
+    signature->requiredInputArgumentsSize = required;
+    signature->inputArgumentTypes = types;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Argument properties expose the MethodNode's signature. They do not own a
+ * second copy of the arguments. This read path is cold compared with Call. */
+struct ArgumentParent {
+    UA_Server *server;
+    const UA_Node *method;
+};
+
+static void *
+getArgumentParent(void *context, UA_ReferenceTarget *target) {
+    struct ArgumentParent *ctx = (struct ArgumentParent*)context;
+    UA_Server *server = ctx->server;
+    if(!UA_NodePointer_isLocal(target->targetId))
+        return NULL;
+    const UA_Node *node = UA_NODESTORE_GETFROMREF_SELECTIVE(server, target->targetId,
+        UA_NODEATTRIBUTESMASK_NODECLASS, UA_REFERENCETYPESET_NONE,
+        UA_BROWSEDIRECTION_INVALID);
+    if(node && node->head.nodeClass == UA_NODECLASS_METHOD) {
+        ctx->method = node;
+        return ctx;
+    }
+    if(node)
+        UA_NODESTORE_RELEASE(server, node);
+    return NULL;
+}
+
+static UA_StatusCode
+readMethodArguments(UA_Server *server, const UA_NodeId *sessionId,
+                    void *sessionContext, const UA_NodeId *nodeId,
+                    void *nodeContext, UA_Boolean includeSourceTimeStamp,
+                    const UA_NumericRange *range, UA_DataValue *value) {
+    (void)sessionId; (void)sessionContext; (void)nodeContext;
+    (void)includeSourceTimeStamp;
+    UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASPROPERTY);
+    const UA_Node *property = UA_NODESTORE_GET_SELECTIVE(server, nodeId,
+        UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_BROWSENAME |
+        UA_NODEATTRIBUTESMASK_VALUERANK, refs, UA_BROWSEDIRECTION_INVERSE);
+    if(!property)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    struct ArgumentParent ctx = {server, NULL};
+    UA_StatusCode res = iterateReferences(server, &property->head, &refs,
+                                          UA_BROWSEDIRECTION_INVERSE, NULL,
+                                          getArgumentParent, &ctx);
+    UA_Boolean input =
+        UA_String_equal(&property->head.browseName.name, &argumentNames[0].name);
+    UA_Boolean scalar = property->variableNode.valueRank == UA_VALUERANK_SCALAR;
+    UA_NODESTORE_RELEASE(server, property);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(!ctx.method)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    const UA_MethodNode *mn = &ctx.method->methodNode;
+    UA_Argument *args = input ? mn->inputArguments : mn->outputArguments;
+    size_t size = input ? mn->inputArgumentsSize : mn->outputArgumentsSize;
+    UA_Variant borrowed;
+    /* A scalar property contributes one argument, just like a singleton
+     * array. Preserve the declared shape when projecting it back. */
+    if(scalar && size == 1)
+        UA_Variant_setScalar(&borrowed, args, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    else
+        UA_Variant_setArray(&borrowed, size ? args : UA_EMPTY_ARRAY_SENTINEL,
+                            size, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    res = range ? UA_Variant_copyRange(&borrowed, &value->value, *range) :
+                  UA_Variant_copy(&borrowed, &value->value);
+    if(res == UA_STATUSCODE_GOOD)
+        value->hasValue = true;
+    UA_NODESTORE_RELEASE(server, ctx.method);
+    return res;
+}
+
+static const UA_CallbackValueSource argumentSource = {readMethodArguments, NULL};
+
+static UA_StatusCode
+instantiateMethodChild(UA_Server *server, const UA_NodeId *parent,
+                       const UA_ReferenceDescription *child) {
+    if(child->nodeClass == UA_NODECLASS_VARIABLE) {
+        const UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
+        if(UA_NodeId_equal(&child->referenceTypeId, &hasProperty)) {
+            /* Install the locked read callback even without a ModellingRule. */
+            if(argumentIndex(&child->browseName) < 2)
+                return instantiateNewChild(server, parent, child, &argumentSource);
+
+            /* Other properties are shared with the Method declaration. */
+            return addRef(server, *parent, child->referenceTypeId, child->nodeId.nodeId, true);
+        }
+
+        /* Includes HasOptionalInputArgumentDescription and its subtypes. */
+        const UA_NodeId description = UA_NS0ID(HASARGUMENTDESCRIPTION);
+        if(isNodeInTree_singleRef(server, &child->referenceTypeId, &description,
+                                  UA_REFERENCETYPEINDEX_HASSUBTYPE))
+            return instantiateNewChild(server, parent, child, NULL);
+    }
+    return instantiateDeclaredChild(server, parent, child);
+}
+
+/* Keep the editable nodes until both properties have passed validation. */
+static UA_StatusCode
+editArgumentProperty(UA_Server *server, const UA_NodeId *id, UA_Byte owner,
+                     UA_Node **property, ArgumentList *list) {
+    if(UA_NodeId_isNull(id))
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res = getNodeForCallbackEdit(server, id, UA_NODECLASS_VARIABLE,
+                                              UA_NODELOCK_CALLBACKS, false, property);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_VariableNode *vn = &(*property)->variableNode;
+    if(vn->head.ownerIndex != owner)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    /* Finish takes ownership of the argument array. */
+    if(vn->valueSourceType != UA_VALUESOURCETYPE_INTERNAL ||
+       vn->valueSource.internal.value.value.storageType != UA_VARIANT_DATA)
+        return UA_STATUSCODE_BADNODEATTRIBUTESINVALID;
+    return getArgumentList(&vn->valueSource.internal.value,
+                           UA_STATUSCODE_BADNODEATTRIBUTESINVALID, list);
+}
+
+/* Keep the original value headers and notifications until construction
+ * succeeds. Only the argument data moves into the Method. */
+typedef struct {
+    UA_DataValue value;
+    UA_ValueSourceNotifications notifications;
+} SavedProperty;
+
+static void
+bindArgumentProperty(UA_Node *property, SavedProperty *saved) {
+    if(!property)
+        return;
+    UA_VariableNode *vn = &property->variableNode;
+    saved->value = vn->valueSource.internal.value;
+    saved->notifications = vn->valueSource.internal.notifications;
+    UA_DataValue_init(&vn->valueSource.internal.value);
+    installCallbackValueSource(vn, argumentSource);
+    property->head.lockMask |= UA_NODELOCK_CALLBACKS;
+}
+
+static void
+restoreArgumentProperty(UA_Server *server, const UA_NodeId *id, SavedProperty *saved,
+                        UA_Argument *args, size_t size) {
+    /* The constructor may have removed or replaced the property. */
+    UA_Node *node = UA_NodeId_isNull(id) ? NULL : UA_NODESTORE_GET_EDIT(server, id);
+    if(node) {
+        UA_VariableNode *vn = &node->variableNode;
+        if(node->head.nodeClass == UA_NODECLASS_VARIABLE &&
+           vn->valueSourceType == UA_VALUESOURCETYPE_CALLBACK &&
+           vn->valueSource.callback.read == readMethodArguments) {
+            if(size)
+                saved->value.value.data = args;
+            vn->valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
+            vn->valueSource.internal.value = saved->value;
+            vn->valueSource.internal.notifications = saved->notifications;
+            node->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+            UA_DataValue_init(&saved->value);
+            args = NULL;
+            size = 0;
+        }
+        UA_NODESTORE_RELEASE(server, node);
+    }
+    UA_Array_delete(args, size, &UA_TYPES[UA_TYPES_ARGUMENT]);
+}
 
 /* The two property descriptions are supplied in argumentNames order.
  * Existing NodeSet properties take precedence. */
@@ -59,75 +382,238 @@ addArgumentProperty(UA_Server *server, UA_Byte owner, UA_NodeId methodId,
 }
 
 static UA_StatusCode
+checkMethodFinish(UA_Server *server, const UA_Node *node, const MethodDefinition *def) {
+    const UA_NodeHead *head = &node->head;
+    if(head->nodeClass != UA_NODECLASS_METHOD)
+        return UA_STATUSCODE_BADNODECLASSINVALID;
+    if(node->methodNode.inputArguments || node->methodNode.outputArguments ||
+       (def && nodeHasAnyLock(head, UA_NODELOCK_CALLBACKS)))
+        return UA_STATUSCODE_BADNOTWRITABLE;
+    if(def && def->lock && head->ownerIndex != server->currentOwner)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+restoreSignature(UA_Server *server, const UA_NodeId *nodeId, const UA_NodeId ids[2],
+                 SavedProperty saved[2], UA_MethodCallback callback, UA_Boolean locked) {
+    UA_Node *edit = UA_NODESTORE_GET_EDIT(server, nodeId);
+    if(!edit)
+        return;
+    UA_MethodNode *method = &edit->methodNode;
+    if(edit->head.nodeClass == UA_NODECLASS_METHOD && !edit->head.constructed &&
+       method->inputArguments) {
+        restoreArgumentProperty(server, &ids[0], &saved[0], method->inputArguments,
+                                method->inputArgumentsSize);
+        restoreArgumentProperty(server, &ids[1], &saved[1], method->outputArguments,
+                                method->outputArgumentsSize);
+        UA_free(method->inputArgumentTypes);
+        method->inputArgumentTypes = NULL;
+        method->inputArguments = method->outputArguments = NULL;
+        method->inputArgumentsSize = method->outputArgumentsSize = 0;
+        method->requiredInputArgumentsSize = 0;
+        method->method = callback;
+        if(locked)
+            edit->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+    }
+    UA_NODESTORE_RELEASE(server, edit);
+}
+
+/* Generic finish has no definition and preserves the installed callback. */
+static UA_StatusCode
+captureSignature(UA_Server *server, const UA_NodeId *nodeId,
+                 const MethodDefinition *def, const UA_NodeId ids[2]) {
+    UA_Node *edit = UA_NODESTORE_GET_EDIT(server, nodeId);
+    if(!edit)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    UA_Node *properties[2] = {NULL, NULL};
+    ArgumentList lists[2] = {{0}};
+    UA_StatusCode retval = checkMethodFinish(server, edit, def);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    for(size_t i = 0; i < 2; i++) {
+        retval = editArgumentProperty(server, &ids[i], edit->head.ownerIndex,
+                                      &properties[i], &lists[i]);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
+
+    UA_MethodNode *method = &edit->methodNode;
+    UA_Boolean constructed = method->head.constructed;
+    retval = resolveInputs(server, &edit->head, lists[0], 0, NULL, method);
+    if(retval != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    /* Both properties are ready. Move the owned arrays and lock their sources. */
+    method->outputArguments = lists[1].args;
+    method->outputArgumentsSize = lists[1].size;
+    SavedProperty saved[2];
+    memset(saved, 0, sizeof(saved));
+    UA_MethodCallback callback = method->method;
+    for(size_t i = 0; i < 2; i++)
+        bindArgumentProperty(properties[i], &saved[i]);
+    if(def) {
+        method->method = def->callback;
+        if(def->lock)
+            method->head.lockMask |= UA_NODELOCK_CALLBACKS;
+    }
+
+ cleanup:
+    UA_NODESTORE_RELEASE(server, edit);
+    for(size_t i = 0; i < 2; i++) {
+        if(properties[i])
+            UA_NODESTORE_RELEASE(server, properties[i]);
+    }
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+
+    /* The parent may already have run the Method's constructors. */
+    if(!constructed)
+        retval = recursiveCallConstructors(server, nodeId, NULL);
+    if(retval != UA_STATUSCODE_GOOD)
+        restoreSignature(server, nodeId, ids, saved, callback, def && def->lock);
+    for(size_t i = 0; i < 2; i++) {
+        saved[i].value.value.data = NULL;
+        saved[i].value.value.arrayLength = 0;
+        UA_DataValue_clear(&saved[i].value);
+    }
+    return retval;
+}
+
+static UA_StatusCode
 addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
                        const MethodDefinition *def) {
     UA_StatusCode retval;
     if(!getServiceSession(server, &retval))
         return retval;
 
-    /* Reject locked Methods before creating children or running their
-     * constructors. Callback installation rechecks the lock after creation. */
-    const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, &nodeId,
-        UA_NODEATTRIBUTESMASK_NONE, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
-    if(!node)
-        return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    UA_Byte owner = node->head.ownerIndex;
-    UA_Boolean locked = nodeHasAnyLock(&node->head, UA_NODELOCK_CALLBACKS);
-    UA_NODESTORE_RELEASE(server, node);
-    if(locked)
-        return UA_STATUSCODE_BADNOTWRITABLE;
-
-    /* Borrow existing NodeIds from the browse result. Only the properties
-     * created here need to be rolled back on failure. */
-    UA_NodeId added[2] = {UA_NODEID_NULL, UA_NODEID_NULL};
-    const UA_NodeId *ids[2] = {&added[0], &added[1]};
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = nodeId;
-    bd.referenceTypeId = UA_NS0ID(HASPROPERTY);
-    bd.nodeClassMask = UA_NODECLASS_VARIABLE;
-    bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
-    UA_BrowseResult br = browseAll(server, &bd);
-    retval = br.statusCode;
+    /* Keep the IDs across constructors, which may edit the Method or its
+     * children. Release the read handles before acquiring editable nodes. */
+    struct ArgumentProperties props = {server, true, NULL, {NULL, NULL}};
+    UA_NodeId ids[2] = {UA_NODEID_NULL, UA_NODEID_NULL};
+    UA_Boolean added[2] = {false, false};
+    UA_Byte owner = 0;
+    retval = findArgumentProperties(&props, &nodeId);
+    if(retval == UA_STATUSCODE_GOOD) {
+        owner = props.method->head.ownerIndex;
+        retval = checkMethodFinish(server, props.method, def);
+    }
+    for(size_t i = 0; i < 2 && retval == UA_STATUSCODE_GOOD; i++) {
+        if(!props.nodes[i])
+            continue;
+        /* A hidden property must never become a missing argument list. */
+        if(!canBrowseNode(server, props.nodes[i])) {
+            retval = UA_STATUSCODE_BADUSERACCESSDENIED;
+            break;
+        }
+        retval = UA_NodeId_copy(&props.nodes[i]->head.nodeId, &ids[i]);
+    }
+    releaseArgumentProperties(&props);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
-    for(size_t i = 0; i < br.referencesSize; i++) {
-        const UA_ReferenceDescription *rd = &br.references[i];
-        for(size_t j = 0; j < 2; j++) {
-            if(UA_QualifiedName_equal(&rd->browseName, &argumentNames[j]))
-                ids[j] = &rd->nodeId.nodeId;
-        }
-    }
 
     for(size_t i = 0; i < 2; i++) {
-        if(!def->properties[i].size || !UA_NodeId_isNull(ids[i]))
+        if(!def || !def->properties[i].size || !UA_NodeId_isNull(&ids[i]))
             continue;
         retval = addArgumentProperty(server, owner, nodeId, argumentNames[i],
-                                     &def->properties[i], &added[i]);
+                                     &def->properties[i], &ids[i]);
         if(retval != UA_STATUSCODE_GOOD)
             goto cleanup;
+        added[i] = true;
     }
 
-    retval = setMethodNode_callbackEx(server, nodeId, def->callback, def->lock);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    retval = addNode_finish(server, &nodeId);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-    recordModelChangeEvent(server, &nodeId, UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
-    for(size_t i = 0; i < 2; i++) {
-        if(def->properties[i].outId)
-            UA_NodeId_copy(ids[i], def->properties[i].outId);
-    }
+    retval = captureSignature(server, &nodeId, def, ids);
+    /* Generic finish records its own model change. */
+    if(retval == UA_STATUSCODE_GOOD && def)
+        recordModelChangeEvent(server, &nodeId, UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
 
  cleanup:
     for(size_t i = 0; i < 2; i++) {
-        if(retval != UA_STATUSCODE_GOOD && !UA_NodeId_isNull(&added[i]))
-            rollbackNode(server, added[i]);
-        UA_NodeId_clear(&added[i]);
+        if(retval != UA_STATUSCODE_GOOD && added[i])
+            rollbackNode(server, ids[i]);
+        if(retval == UA_STATUSCODE_GOOD && def && def->properties[i].outId)
+            *def->properties[i].outId = ids[i];
+        else
+            UA_NodeId_clear(&ids[i]);
     }
-    UA_BrowseResult_clear(&br);
     return retval;
+}
+
+static UA_StatusCode
+readArgumentProperty(UA_Server *server, const UA_Node *property,
+                     UA_DataValue *value, ArgumentList *list) {
+    const UA_VariableNode *vn = &property->variableNode;
+    if(vn->valueSourceType != UA_VALUESOURCETYPE_INTERNAL)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode res = UA_DataValue_copy(&vn->valueSource.internal.value, value);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return getArgumentList(value, UA_STATUSCODE_BADINTERNALERROR, list);
+}
+
+/* A declaration provided by the nodestore can have a dynamic signature.
+ * Snapshot it before instantiating the children. The instance then uses
+ * the same locked property callbacks as any other finished Method. */
+static UA_StatusCode
+copyPropertySignature(UA_Server *server, const UA_NodeId *declarationId,
+                      const UA_NodeId *instanceId) {
+    struct ArgumentProperties props = {server, false, NULL, {NULL, NULL}};
+    UA_DataValue values[2];
+    memset(values, 0, sizeof(values));
+    ArgumentList lists[2] = {{0}};
+    UA_StatusCode res = findArgumentProperties(&props, declarationId);
+    for(size_t i = 0; i < 2 && res == UA_STATUSCODE_GOOD; i++) {
+        if(props.nodes[i])
+            res = readArgumentProperty(server, props.nodes[i], &values[i], &lists[i]);
+    }
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    UA_Node *edit = UA_NODESTORE_GET_EDIT(server, instanceId);
+    if(!edit) {
+        res = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        goto cleanup;
+    }
+    res = checkMethodFinish(server, edit, NULL);
+    if(res == UA_STATUSCODE_GOOD)
+        res = resolveInputs(server, &props.method->head, lists[0], 0, NULL,
+                            &edit->methodNode);
+    if(res == UA_STATUSCODE_GOOD) {
+        edit->methodNode.outputArguments = lists[1].args;
+        edit->methodNode.outputArgumentsSize = lists[1].size;
+        for(size_t i = 0; i < 2; i++) {
+            values[i].value.data = NULL;
+            values[i].value.arrayLength = 0;
+        }
+    }
+    UA_NODESTORE_RELEASE(server, edit);
+
+ cleanup:
+    UA_DataValue_clear(&values[0]);
+    UA_DataValue_clear(&values[1]);
+    releaseArgumentProperties(&props);
+    return res;
+}
+
+UA_StatusCode
+finishMethodNode(UA_Server *server, const UA_MethodNode *method,
+                 const UA_NodeId *declarationId) {
+    if(method->head.constructed && method->inputArguments)
+        return UA_STATUSCODE_GOOD;
+    if(!declarationId)
+        return addMethodNodeEx_finish(server, method->head.nodeId, NULL);
+    /* UA_Node_copy already copied a frozen signature. */
+    if(!method->inputArguments) {
+        UA_StatusCode res = copyPropertySignature(server, declarationId, &method->head.nodeId);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    UA_StatusCode res = copyChildren(server, declarationId, &method->head.nodeId,
+                                     instantiateMethodChild);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return recursiveCallConstructors(server, &method->head.nodeId, NULL);
 }
 
 UA_StatusCode
@@ -285,151 +771,84 @@ UA_Server_getMethodNodeCallback(UA_Server *server,
 /* Method Service */
 /******************/
 
-struct GetArgumentsNodeContext {
-    UA_Server *server;
-    UA_String withBrowseName;
-};
-
 static UA_StatusCode
-getArgumentsValue(const UA_VariableNode *argRequirements,
-                  const UA_Variant **argVal, size_t *argsSize) {
-    if(argRequirements->valueSourceType != UA_VALUESOURCETYPE_INTERNAL)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    if(!argRequirements->valueSource.internal.value.hasValue)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    const UA_Variant *value =
-        &argRequirements->valueSource.internal.value.value;
-    if(value->type != &UA_TYPES[UA_TYPES_ARGUMENT])
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    if(argVal)
-        *argVal = value;
-    *argsSize = value->arrayLength;
-    if(UA_Variant_isScalar(value))
-        *argsSize = 1;
-    if(*argsSize > UA_MAX_METHOD_ARGUMENTS)
+prepareInputArguments(UA_Server *server, const UA_MethodNode *method,
+                      size_t argsSize, const UA_Variant **args,
+                      UA_Variant *adjusted, UA_CallMethodResult *result) {
+    if(argsSize > method->inputArgumentsSize || argsSize > UA_MAX_METHOD_ARGUMENTS)
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
-    return UA_STATUSCODE_GOOD;
-}
+    if(argsSize < method->requiredInputArgumentsSize)
+        return UA_STATUSCODE_BADARGUMENTSMISSING;
 
-static void *
-getArgumentsNodeCallback(void *context, UA_ReferenceTarget *t) {
-    struct GetArgumentsNodeContext *ctx = (struct GetArgumentsNodeContext*)context;
-    if(!UA_NodePointer_isLocal(t->targetId))
-        return NULL;
-    const UA_Node *refTarget =
-        UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
-                                          UA_NODEATTRIBUTESMASK_NODECLASS |
-                                          UA_NODEATTRIBUTESMASK_BROWSENAME |
-                                          UA_NODEATTRIBUTESMASK_VALUE,
-                                          UA_REFERENCETYPESET_NONE,
-                                          UA_BROWSEDIRECTION_INVALID);
-    if(!refTarget)
-        return NULL;
-    if(refTarget->head.nodeClass == UA_NODECLASS_VARIABLE &&
-       refTarget->head.browseName.namespaceIndex == 0 &&
-       UA_String_equal(&ctx->withBrowseName, &refTarget->head.browseName.name)) {
-        return (void*)(uintptr_t)&refTarget->variableNode;
-    }
-    UA_NODESTORE_RELEASE(ctx->server, refTarget);
-    return NULL;
-}
-
-static const UA_VariableNode *
-getArgumentsVariableNode(UA_Server *server, const UA_NodeHead *head,
-                         UA_String withBrowseName) {
-    for(size_t i = 0; i < head->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &head->references[i];
-        if(rk->isInverse)
-            continue;
-        if(rk->referenceTypeIndex != UA_REFERENCETYPEINDEX_HASPROPERTY)
-            continue;
-        struct GetArgumentsNodeContext ctx;
-        ctx.server = server;
-        ctx.withBrowseName = withBrowseName;
-        return (const UA_VariableNode*)
-            UA_NodeReferenceKind_iterate(rk, getArgumentsNodeCallback, &ctx);
-    }
-    return NULL;
-}
-
-static void *
-matchOptionalInputName(void *context, UA_ReferenceTarget *t) {
-    struct GetArgumentsNodeContext *ctx = (struct GetArgumentsNodeContext*)context;
-    if(!UA_NodePointer_isLocal(t->targetId))
-        return NULL;
-    const UA_Node *description =
-        UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
-                                          UA_NODEATTRIBUTESMASK_NODECLASS |
-                                          UA_NODEATTRIBUTESMASK_BROWSENAME,
-                                          UA_REFERENCETYPESET_NONE,
-                                          UA_BROWSEDIRECTION_INVALID);
-    if(!description)
-        return NULL;
-    /* Argument names have no namespace. */
-    UA_Boolean matches = description->head.nodeClass == UA_NODECLASS_VARIABLE &&
-        UA_String_equal(&ctx->withBrowseName, &description->head.browseName.name);
-    UA_NODESTORE_RELEASE(ctx->server, description);
-    return matches ? t : NULL;
-}
-
-static UA_Boolean
-isOptionalInput(UA_Server *server, const UA_NodeHead *method,
-                const UA_ReferenceTypeSet *optionalRefs, UA_String name) {
-    struct GetArgumentsNodeContext ctx = {server, name};
-    for(size_t i = 0; i < method->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &method->references[i];
-        if(rk->isInverse ||
-           !UA_ReferenceTypeSet_contains(optionalRefs, rk->referenceTypeIndex))
-            continue;
-        if(UA_NodeReferenceKind_iterate(rk, matchOptionalInputName, &ctx))
-            return true;
-    }
-    return false;
-}
-
-/* inputArgumentResults has the length request->inputArgumentsSize */
-static UA_StatusCode
-checkAdjustArguments(UA_Server *server, const UA_NodeHead *method,
-                     const UA_VariableNode *argRequirements, size_t argsSize,
-                     UA_Variant *args, UA_StatusCode *inputArgumentResults) {
-    /* Verify that we have a Variant containing UA_Argument (scalar or array) in
-     * the "InputArguments" node */
-    const UA_Variant *argVal;
-    size_t argReqsSize;
-    UA_StatusCode retval =
-        getArgumentsValue(argRequirements, &argVal, &argReqsSize);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
-    if(argReqsSize < argsSize)
-        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
-
-    UA_Argument *argReqs = (UA_Argument*)argVal->data;
-    if(argsSize < argReqsSize) {
-        /* Only trailing inputs described as optional may be omitted. */
-        const UA_NodeId optional =
-            UA_NODEID_NUMERIC(0, UA_NS0ID_HASOPTIONALINPUTARGUMENTDESCRIPTION);
-        UA_ReferenceTypeSet refs;
-        if(referenceTypeIndices(server, &optional, &refs, true) != UA_STATUSCODE_GOOD)
-            return UA_STATUSCODE_BADARGUMENTSMISSING;
-        for(size_t i = argsSize; i < argReqsSize; i++) {
-            if(!isOptionalInput(server, method, &refs, argReqs[i].name))
-                return UA_STATUSCODE_BADARGUMENTSMISSING;
-        }
-    }
-
-    /* Type-check the supplied arguments against the definition */
     for(size_t i = 0; i < argsSize; ++i) {
-        const UA_Argument *req = &argReqs[i];
-        const UA_DataType *type = UA_Server_findDataType(server, &req->dataType);
-        if(!typeCheckValue(server, req, type, &args[i], &args[i], NULL)) {
-            inputArgumentResults[i] = UA_STATUSCODE_BADTYPEMISMATCH;
-            retval = UA_STATUSCODE_BADINVALIDARGUMENT;
+        const UA_Variant *arg = &(*args)[i];
+        const UA_Argument *definition = &method->inputArguments[i];
+        const UA_DataType *type = method->inputArgumentTypes[i];
+        /* A custom type may have been registered after Method finish. */
+        if(UA_UNLIKELY(!type))
+            type = UA_Server_findDataType(server, &definition->dataType);
+        const UA_Variant *checked =
+            typeCheckValue(server, definition, type, arg, &adjusted[i], NULL);
+        if(checked == arg)
+            continue;
+        if(checked) {
+            /* The first conversion filled adjusted[i]. Copy the other
+             * headers once. Further conversions adjust them in place. */
+            memcpy(adjusted, *args, i * sizeof(UA_Variant));
+            memcpy(adjusted + i + 1, arg + 1, (argsSize - i - 1) * sizeof(UA_Variant));
+            *args = adjusted;
+            continue;
         }
+
+        /* UA_Array_new initializes the other entries to Good. */
+        if(!result->inputArgumentResults) {
+            result->inputArgumentResults = (UA_StatusCode*)
+                UA_Array_new(argsSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
+            if(!result->inputArgumentResults)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
+            result->inputArgumentResultsSize = argsSize;
+        }
+        result->inputArgumentResults[i] = UA_STATUSCODE_BADTYPEMISMATCH;
     }
-    return retval;
+    return result->inputArgumentResults ?
+        UA_STATUSCODE_BADINVALIDARGUMENT : UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+preparePropertyArguments(UA_Server *server, const UA_NodeId *methodId,
+                         size_t argsSize, const UA_Variant **args, UA_Variant *adjusted,
+                         UA_CallMethodResult *result, size_t *outputSize) {
+    struct ArgumentProperties props = {server, false, NULL, {NULL, NULL}};
+    UA_DataValue value;
+    UA_DataValue_init(&value);
+    UA_StatusCode res = findArgumentProperties(&props, methodId);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+
+    /* The temporary signature borrows the input definitions until validation. */
+    UA_MethodNode signature = {0};
+    const UA_DataType *types[UA_MAX_METHOD_ARGUMENTS] = {NULL};
+    if(props.nodes[0]) {
+        ArgumentList input;
+        res = readArgumentProperty(server, props.nodes[0], &value, &input);
+        if(res != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        res = resolveInputs(server, &props.method->head, input, argsSize, types, &signature);
+        if(res != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
+    res = prepareInputArguments(server, &signature, argsSize, args, adjusted, result);
+    ArgumentList output = {NULL, 0};
+    if(res == UA_STATUSCODE_GOOD && props.nodes[1]) {
+        UA_DataValue_clear(&value);
+        res = readArgumentProperty(server, props.nodes[1], &value, &output);
+    }
+    *outputSize = output.size;
+
+ cleanup:
+    UA_DataValue_clear(&value);
+    releaseArgumentProperties(&props);
+    return res;
 }
 
 static UA_StatusCode
@@ -475,17 +894,15 @@ callWithResolvedMethodAndObject(UA_Server *server,
                                 UA_CallMethodResult *result,
                                 const UA_MethodNode *resolvedMethod,
                                 const UA_Node *callContext) {
-    /* Is there a method to execute? */
     if(!resolvedMethod->method)
         return UA_STATUSCODE_BADINTERNALERROR;
-
-    /* Verify access rights */
-    UA_Boolean executable = resolvedMethod->executable;
-    if(!executable)
+    if(!resolvedMethod->executable)
         return UA_STATUSCODE_BADNOTEXECUTABLE;
 
+    /* Verify access rights */
     UA_Session *session = currentSession(server);
     if(session != &server->adminSession) {
+        UA_Boolean executable;
         UA_SESSION_CALLBACK(server,
             executable = server->config.accessControl.
                 getUserExecutableOnObject(server, &server->config.accessControl,
@@ -494,75 +911,27 @@ callWithResolvedMethodAndObject(UA_Server *server,
                                           resolvedMethod->head.context,
                                           &request->objectId,
                                           callContext->head.context));
-    }
-    if(!executable)
-        return UA_STATUSCODE_BADUSERACCESSDENIED;
-
-    /* The input arguments are const and not changed. We move the input
-     * arguments to a secondary array that is mutable. This is used for small
-     * adjustments on the type level during the type checking. But it has to be
-     * ensured that the original array can still by _clear'ed after the methods
-     * call. */
-    if(request->inputArgumentsSize > UA_MAX_METHOD_ARGUMENTS)
-        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
-
-    UA_Variant mutableInputArgs[UA_MAX_METHOD_ARGUMENTS];
-    if(request->inputArgumentsSize > 0)
-        memcpy(mutableInputArgs, request->inputArguments,
-               sizeof(UA_Variant) * request->inputArgumentsSize);
-
-    /* Allocate the inputArgumentResults array */
-    result->inputArgumentResults = (UA_StatusCode*)
-        UA_Array_new(request->inputArgumentsSize, &UA_TYPES[UA_TYPES_STATUSCODE]);
-    if(!result->inputArgumentResults)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    result->inputArgumentResultsSize = request->inputArgumentsSize;
-
-    /* Type-check the input arguments */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    const UA_VariableNode *inputArguments =
-        getArgumentsVariableNode(server, &resolvedMethod->head,
-                                 UA_STRING("InputArguments"));
-    if(inputArguments) {
-        res = checkAdjustArguments(server, &resolvedMethod->head, inputArguments,
-                                   request->inputArgumentsSize,
-                                   mutableInputArgs, result->inputArgumentResults);
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)inputArguments);
-    } else if(request->inputArgumentsSize > 0) {
-        res = UA_STATUSCODE_BADTOOMANYARGUMENTS;
+        if(!executable)
+            return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
-    /* Return inputArgumentResults only for BADINVALIDARGUMENT */
-    if(res != UA_STATUSCODE_BADINVALIDARGUMENT) {
-        UA_Array_delete(result->inputArgumentResults,
-                        result->inputArgumentResultsSize,
-                        &UA_TYPES[UA_TYPES_STATUSCODE]);
-        result->inputArgumentResults = NULL;
-        result->inputArgumentResultsSize = 0;
-    }
-
-    /* Error during type-checking? */
+    const UA_Variant *inputs = request->inputArguments;
+    UA_Variant adjusted[UA_MAX_METHOD_ARGUMENTS];
+    size_t outputArgsSize = resolvedMethod->outputArgumentsSize;
+    UA_StatusCode res;
+    if(UA_UNLIKELY(!resolvedMethod->inputArguments))
+        res = preparePropertyArguments(server, &resolvedMethod->head.nodeId,
+                                       request->inputArgumentsSize, &inputs, adjusted,
+                                       result, &outputArgsSize);
+    else
+        res = prepareInputArguments(server, resolvedMethod, request->inputArgumentsSize,
+                                    &inputs, adjusted, result);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* Get the output arguments node */
-    const UA_VariableNode *outputArguments =
-        getArgumentsVariableNode(server, &resolvedMethod->head,
-                                 UA_STRING("OutputArguments"));
-
-    /* Allocate the output arguments array. Always allocate memory, hence the
-     * +1, even if the length is zero. Because we need a unique outputArguments
-     * pointer as the key for async operations. The memory gets deleted in
-     * UA_Array_delete even if the outputArgumentsSize is zero. */
-    size_t outputArgsSize = 0;
-    if(outputArguments) {
-        res = getArgumentsValue(outputArguments, NULL, &outputArgsSize);
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)outputArguments);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
+    /* Even calls without outputs need a unique key for async completion. */
     result->outputArguments = (UA_Variant*)
-        UA_Array_new(outputArgsSize+1, &UA_TYPES[UA_TYPES_VARIANT]);
+        UA_Array_new(UA_MAX(outputArgsSize, 1), &UA_TYPES[UA_TYPES_VARIANT]);
     if(!result->outputArguments)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     result->outputArgumentsSize = outputArgsSize;
@@ -574,7 +943,7 @@ callWithResolvedMethodAndObject(UA_Server *server,
                                      &resolvedMethod->head.nodeId,
                                      resolvedMethod->head.context,
                                      &callContext->head.nodeId, callContext->head.context,
-                                     request->inputArgumentsSize, mutableInputArgs,
+                                     request->inputArgumentsSize, inputs,
                                      result->outputArgumentsSize, result->outputArguments));
 
     /* TODO: Verify Output matches the argument definition */
@@ -585,7 +954,7 @@ callWithResolvedMethodAndObject(UA_Server *server,
        server->config.auditingEnabled && server->config.auditMethodUpdateEnabled) {
         auditMethodUpdateEvent(server, session->channel, session, (res == UA_STATUSCODE_GOOD),
                                &callContext->head.nodeId, &resolvedMethod->head.nodeId,
-                               res, request->inputArgumentsSize, mutableInputArgs,
+                               res, request->inputArgumentsSize, inputs,
                                result->outputArgumentsSize, result->outputArguments);
     }
 #endif
@@ -647,10 +1016,11 @@ callWithMethodAndObject(UA_Server *server,
         /* Get the resolved method node */
         resolvedMethod = (const UA_MethodNode*)
             UA_NODESTORE_GET_SELECTIVE(server, &resolvedMethodId,
+                                       UA_NODEATTRIBUTESMASK_NODEID |
                                        UA_NODEATTRIBUTESMASK_NODECLASS |
                                        UA_NODEATTRIBUTESMASK_EXECUTABLE,
-                                       UA_REFERENCETYPESET_ALL,
-                                       UA_BROWSEDIRECTION_FORWARD);
+                                       UA_REFERENCETYPESET_NONE,
+                                       UA_BROWSEDIRECTION_INVALID);
         if(!resolvedMethod) {
             res = UA_STATUSCODE_BADINTERNALERROR;
             goto errout;
@@ -686,25 +1056,22 @@ Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
     /* A directly referenced method is executed using this node. */
     const UA_Node *method =
         UA_NODESTORE_GET_SELECTIVE(server, &request->methodId,
-                                   UA_NODEATTRIBUTESMASK_NODECLASS |
+                                   UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS |
                                    UA_NODEATTRIBUTESMASK_BROWSENAME |
                                    UA_NODEATTRIBUTESMASK_EXECUTABLE,
-                                   UA_REFERENCETYPESET_ALL,
-                                   UA_BROWSEDIRECTION_FORWARD);
+                                   UA_REFERENCETYPESET_NONE,
+                                   UA_BROWSEDIRECTION_INVALID);
     if(!method) {
         result->statusCode = UA_STATUSCODE_BADMETHODINVALID;
         return true;
     }
 
-    /* Get the object node. We only need the NodeClass attribute. But take all
-     * references for now.
-     *
-     * TODO: Which references do we need actually? */
+    /* Fetch the Object for the NodeClass check and callback context. */
     const UA_Node *object =
         UA_NODESTORE_GET_SELECTIVE(server, &request->objectId,
-                                   UA_NODEATTRIBUTESMASK_NODECLASS,
-                                   UA_REFERENCETYPESET_ALL,
-                                   UA_BROWSEDIRECTION_BOTH);
+                                   UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
+                                   UA_REFERENCETYPESET_NONE,
+                                   UA_BROWSEDIRECTION_INVALID);
     if(!object) {
         result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
         UA_NODESTORE_RELEASE(server, method);

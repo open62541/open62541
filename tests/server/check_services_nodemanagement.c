@@ -1471,16 +1471,11 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
     arg.name = UA_STRING("value");
     arg.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
     arg.valueRank = UA_VALUERANK_SCALAR;
-    retval = UA_Server_addMethodNode(
-        server, methodId, typeId,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
-        UA_QUALIFIEDNAME(1, "Run"), methodAttr, NULL,
-        1, &arg, 1, &arg, NULL, NULL);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    retval = UA_Server_addReference(
-        server, methodId,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_HASMODELLINGRULE),
-        UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_MODELLINGRULE_MANDATORY), true);
+    retval = UA_Server_addNode_begin(
+        server, UA_NODECLASS_METHOD, methodId, typeId, UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Run"), UA_NODEID_NULL,
+        (const UA_NodeAttributes*)&methodAttr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES],
+        NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_QualifiedName optionalName = UA_QUALIFIEDNAME(1, "value");
@@ -1491,6 +1486,14 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
     retval = UA_Server_addVariableNode(
         server, UA_NODEID_NULL, methodId, UA_NS0ID(HASOPTIONALINPUTARGUMENTDESCRIPTION),
         optionalName, UA_NS0ID(BASEDATAVARIABLETYPE), var, NULL, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    retval = UA_Server_addMethodNode_finish(server, methodId, NULL, 1, &arg, 1, &arg);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    retval = UA_Server_addReference(
+        server, methodId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_HASMODELLINGRULE),
+        UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_MODELLINGRULE_MANDATORY), true);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_ObjectAttributes objectAttr = UA_ObjectAttributes_default;
@@ -1507,6 +1510,15 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
     UA_NodeId sharedMethod = browseMethodChild(sharedOwner, UA_NS0ID(HASCOMPONENT), path);
     ck_assert(UA_NodeId_equal(&sharedMethod, &methodId));
     UA_NodeId_clear(&sharedMethod);
+
+    /* Replacing the declaration's callback must not affect new instances. */
+    UA_NodeId inputId = browseMethodChild(methodId, UA_NS0ID(HASPROPERTY),
+                                          UA_QUALIFIEDNAME(0, "InputArguments"));
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, inputId, 0), UA_STATUSCODE_GOOD);
+    UA_CallbackValueSource empty = {NULL, NULL};
+    retval = UA_Server_setVariableNode_callbackValueSource(server, inputId, empty);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&inputId);
 
     UA_Server_getConfig(server)->copyMethodsOnInstances = true;
     UA_NodeId methods[3] = {methodId, UA_NODEID_NULL, UA_NODEID_NULL};
@@ -1532,24 +1544,20 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
         ck_assert(!UA_NodeId_equal(&children[0], &children[2]));
         ck_assert(!UA_NodeId_equal(&children[1], &children[2]));
 
-        /* Editing either signature array on the first instance must leave the
-         * declaration and the second instance's argument definitions intact. */
+        /* Each instance exposes its own signature via a locked read callback. */
         if(n < 2) {
-            UA_Argument replacement = arg;
-            replacement.dataType = UA_TYPES[UA_TYPES_STRING].typeId;
-            UA_Variant v;
-            UA_Variant_setArray(&v, &replacement, 1, &UA_TYPES[UA_TYPES_ARGUMENT]);
-            ck_assert_uint_eq(UA_Server_writeValue(server, children[1], v),
-                              UA_STATUSCODE_GOOD);
-            for(size_t i = 0; i < 3; i++) {
+            for(size_t i = 1; i < 3; i++) {
+                UA_NodeLockMask locks;
+                ck_assert_uint_eq(UA_Server_getNodeLocks(server, children[i], &locks),
+                                  UA_STATUSCODE_GOOD);
+                ck_assert(locks & UA_NODELOCK_CALLBACKS);
                 UA_Variant value;
                 ck_assert_uint_eq(UA_Server_readValue(server, children[i], &value),
                                   UA_STATUSCODE_GOOD);
                 ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_ARGUMENT]));
                 ck_assert_uint_eq(value.arrayLength, 1);
                 const UA_Argument *actual = (const UA_Argument*)value.data;
-                ck_assert(UA_NodeId_equal(&actual->dataType,
-                                          i == 1 ? &replacement.dataType : &arg.dataType));
+                ck_assert(UA_NodeId_equal(&actual->dataType, &arg.dataType));
                 ck_assert(UA_String_equal(&actual->name, &arg.name));
                 UA_Variant_clear(&value);
             }
@@ -1557,6 +1565,7 @@ START_TEST(CopyMethodsOnInstancesIsConfigurable) {
         for(size_t i = 0; i < 3; i++)
             UA_NodeId_clear(&children[i]);
     }
+    ck_assert_uint_eq(UA_Server_deleteNode(server, methods[1], true), UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&methods[1]);
     UA_NodeId_clear(&methods[2]);
 #endif
@@ -3087,6 +3096,95 @@ START_TEST(ShadowBrowse_StopOrPropagate) {
     UA_BrowsePathResult_clear(&result);
 } END_TEST
 
+static UA_StatusCode
+shadowMethod(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+             const UA_NodeId *methodId, void *methodContext,
+             const UA_NodeId *objectId, void *objectContext,
+             size_t inputSize, const UA_Variant *input,
+             size_t outputSize, UA_Variant *output) {
+    *(size_t*)methodContext = inputSize;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(ShadowBrowse_Method) {
+    setupReferenceHookNodes();
+    shadowSize = 0;
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+    hooksRefType = UA_NS0ID(HASCOMPONENT);
+    UA_MethodAttributes attr = UA_MethodAttributes_default;
+    attr.executable = true;
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = hooksSource;
+    size_t received = SIZE_MAX;
+    ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_METHOD,
+        UA_NODEID_NULL, hooksSource, hooksRefType, UA_QUALIFIEDNAME(1, "Compute"),
+        UA_NODEID_NULL, (const UA_NodeAttributes*)&attr, &UA_TYPES[UA_TYPES_METHODATTRIBUTES],
+        &received, &req.methodId), UA_STATUSCODE_GOOD);
+    UA_Argument arg;
+    UA_Argument_init(&arg);
+    arg.name = UA_STRING("value");
+    arg.dataType = UA_NS0ID(UINT32);
+    arg.valueRank = UA_VALUERANK_SCALAR;
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    hooksRefType = UA_NS0ID(HASOPTIONALINPUTARGUMENTDESCRIPTION);
+    UA_VariableAttributes va = UA_VariableAttributes_default;
+    va.dataType = arg.dataType;
+    UA_UInt32 initial = 1;
+    UA_Variant_setScalar(&va.value, &initial, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL, req.methodId,
+        hooksRefType, UA_QUALIFIEDNAME(1, "value"), UA_NS0ID(BASEDATAVARIABLETYPE),
+        va, NULL, NULL), UA_STATUSCODE_GOOD);
+#endif
+    hooksRefType = UA_NS0ID(HASPROPERTY);
+    /* Finish must discover the existing output via the hook while adding
+     * the input from the definition. */
+    UA_VariableAttributes output = UA_VariableAttributes_default;
+    output.dataType = UA_NS0ID(ARGUMENT);
+    output.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    UA_UInt32 dimension = 1;
+    output.arrayDimensions = &dimension;
+    output.arrayDimensionsSize = 1;
+    UA_Variant_setArray(&output.value, &arg, 1, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL, req.methodId,
+        hooksRefType, UA_QUALIFIEDNAME(0, "OutputArguments"), UA_NS0ID(PROPERTYTYPE),
+        output, NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addMethodNode_finish(server, req.methodId, shadowMethod,
+                                                     1, &arg, 0, NULL), UA_STATUSCODE_GOOD);
+    UA_Variant value;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Server_readObjectProperty(server, req.methodId,
+        UA_QUALIFIEDNAME(0, "InputArguments"), &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_ARGUMENT]));
+    ck_assert_uint_eq(value.arrayLength, 1);
+    UA_Variant_clear(&value);
+
+    /* With the injected HasComponent hidden, the method is unrelated. */
+    ns->getAdditionalReferences = NULL;
+    UA_CallMethodResult result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADMETHODINVALID);
+    UA_CallMethodResult_clear(&result);
+    ns->getAdditionalReferences = shadowBrowse;
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(received, 0);
+    UA_CallMethodResult_clear(&result);
+#endif
+    UA_UInt32 input = 42;
+    UA_Variant_setScalar(&value, &input, &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = &value;
+    req.inputArgumentsSize = 1;
+    result = UA_Server_call(server, &req);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(received, 1);
+    ck_assert_uint_eq(result.outputArgumentsSize, 1);
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&req.methodId);
+} END_TEST
+
 START_TEST(ShadowBrowse_RemoteTarget) {
     setupShadowReferences();
     /* The backend knows the ExpandedNodeId of a remote node. */
@@ -3859,6 +3957,7 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ShadowBrowse_LateMatch);
     tcase_add_test(tc_referencehooks, ReferenceHooks_PropagateLookupFailure);
     tcase_add_test(tc_referencehooks, ShadowBrowse_StopOrPropagate);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_Method);
     tcase_add_test(tc_referencehooks, ShadowBrowse_RemoteTarget);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);

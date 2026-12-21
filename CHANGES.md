@@ -27,6 +27,25 @@ and `keyCertSign`, and the CSRs of the SecurityPolicies request only
 nodestores with the updated header, initialize the new field to zero and
 preserve it when copying nodes.
 
+### Method signatures
+
+Finish a Method after adding its argument properties and optional input
+descriptions. The Method owns the signature from then on. The
+`InputArguments` and `OutputArguments` properties expose it through locked
+read callbacks. Editing references can change which Methods an Object
+exposes. It leaves the argument definitions used by Call unchanged.
+
+Rebuild custom nodestores with the updated `UA_MethodNode` layout. Initialize
+the new fields to zero. Use `UA_Node_copy` and `UA_Node_clear` to manage the
+argument arrays and the array of borrowed data type pointers.
+
+With `inputArguments == NULL`, Call reads the argument properties as needed
+on each invocation, including those supplied via `getAdditionalReferences`.
+Custom nodestores can leave `head.constructed` unset. Preserve
+`UA_EMPTY_ARRAY_SENTINEL` when copying a finished Method with zero inputs.
+With `copyMethodsOnInstances`, each copy freezes the signature read from
+the declaration during instantiation.
+
 ### Node ownership and locking
 
 Node constructors use the current owner, which defaults to the application
