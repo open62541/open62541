@@ -262,7 +262,8 @@ callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId) {
        nodeClass == UA_NODECLASS_VARIABLE) {
         /* getNodeType follows the HasTypeDefinition reference of the node */
         const UA_Node *node =
-            UA_NODESTORE_GET_SELECTIVE(server, nodeId, UA_NODEATTRIBUTESMASK_NODECLASS,
+            UA_NODESTORE_GET_SELECTIVE(server, nodeId,
+                                       UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
                                        UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION),
                                        UA_BROWSEDIRECTION_FORWARD);
         if(!node)
@@ -272,10 +273,13 @@ callEarlyConstructors(UA_Server *server, const UA_NodeId *nodeId) {
             return UA_STATUSCODE_BADNODECLASSINVALID;
         }
         /* The callback receives the type NodeId and context. */
-        const UA_Node *type =
-            getNodeType(server, &node->head, UA_NODEATTRIBUTESMASK_NODECLASS | UA_NODEATTRIBUTESMASK_NODEID,
-                        UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+        const UA_Node *type;
+        res = getNodeType(server, &node->head,
+                          UA_NODEATTRIBUTESMASK_NODECLASS | UA_NODEATTRIBUTESMASK_NODEID,
+                          UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID, &type);
         UA_NODESTORE_RELEASE(server, node);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
 
         if(type) {
             UA_NodeClass expectedTypeClass =
@@ -771,141 +775,29 @@ useVariableTypeAttributes(UA_Server *server,
     return retval;
 }
 
-struct findChildContext {
-    UA_Server *server;
-    UA_QualifiedName browseName;
-    UA_UInt32 browseNameHash;
-    UA_NodeClass nodeClassMask;
-    UA_NodeId *outInstanceNodeId;
-};
-
 static void *
-findChildCallback(void *context, UA_ReferenceTarget *t) {
-    struct findChildContext *ctx = (struct findChildContext*)context;
-
-    /* No ExpandedNodeId pointing to another server */
-    if(!UA_NodePointer_isLocal(t->targetId))
-        return NULL;
-
-    /* Compare the hash (fast) */
-    if(t->targetNameHash != ctx->browseNameHash)
-        return NULL;
-
-    /* Get the node to compare the full attributes */
-    const UA_Node *refTarget =
-        UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
-                                          UA_NODEATTRIBUTESMASK_BROWSENAME,
-                                          UA_REFERENCETYPESET_NONE,
-                                          UA_BROWSEDIRECTION_INVALID);
-    if(!refTarget)
-        return NULL;
-
-    /* Compare NodeClass and BrowseName */
-    if(!(refTarget->head.nodeClass & ctx->nodeClassMask) ||
-       !UA_QualifiedName_equal(&ctx->browseName, &refTarget->head.browseName)) {
-        UA_NODESTORE_RELEASE(ctx->server, refTarget);
-        return NULL;
-    }
-
-    UA_NODESTORE_RELEASE(ctx->server, refTarget);
-
-    /* Copy the child NodeId and return a sentinel value */
-    UA_NodeId origId = UA_NodePointer_toNodeId(t->targetId);
-    UA_StatusCode res = UA_NodeId_copy(&origId, ctx->outInstanceNodeId);
-    return (res == UA_STATUSCODE_GOOD) ? (void*)0x01 : (void*)0x02;
+matchMandatory(void *context, UA_ReferenceTarget *target) {
+    UA_Boolean *found = (UA_Boolean*)context;
+    const UA_NodeId mandatory = UA_NS0ID(MODELLINGRULE_MANDATORY);
+    *found = UA_NodePointer_equal(target->targetId, UA_NodePointer_fromNodeId(&mandatory));
+    return *found ? found : NULL;
 }
 
-UA_StatusCode
-findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
-                      UA_NodeClass nodeClassMask,
-                      const UA_Byte refType, const UA_NodeId refTypeId,
-                      const UA_QualifiedName *browseName,
-                      UA_NodeId *outChildNodeId) {
-    /* Begin with HasComponent references only. This is the most common case as
-     * a "fast path". If this fails also look for subtypes of HasComponent. */
-    UA_Boolean subTypes = false;
-    UA_ReferenceTypeSet refTypes = UA_REFTYPESET(refType);
-
-    /* Setup the context */
-    struct findChildContext ctx;
-    ctx.server = server;
-    ctx.browseName = *browseName;
-    ctx.browseNameHash = UA_QualifiedName_hash(browseName);
-    ctx.nodeClassMask = nodeClassMask;
-    ctx.outInstanceNodeId = outChildNodeId;
-
-    /* Get the parent node */
-    void *found = NULL;
-    const UA_Node *parent;
- get_parent:
-    parent = UA_NODESTORE_GET_SELECTIVE(server, &parentId,
-                                        UA_NODEATTRIBUTESMASK_NONE,
-                                        refTypes, UA_BROWSEDIRECTION_FORWARD);
-    if(!parent)
-        return UA_STATUSCODE_BADNODEIDUNKNOWN;
-
-    /* Loop over the references to find a match */
-    for(size_t i = 0; i < parent->head.referencesSize; i++) {
-        UA_NodeReferenceKind *rk = &parent->head.references[i];
-        if(rk->isInverse)
-            continue;
-        if(!UA_ReferenceTypeSet_contains(&refTypes, rk->referenceTypeIndex))
-            continue;
-        found = UA_NodeReferenceKind_iterate(rk, findChildCallback, &ctx);
-        if(found)
-            break;
-    }
-
-    UA_NODESTORE_RELEASE(server, parent);
-
-    /* Also consider subtypes of for references*/
-    if(!found && !subTypes) {
-        UA_StatusCode res =
-            referenceTypeIndices(server, &refTypeId, &refTypes, true);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-        subTypes = true;
-        goto get_parent;
-    }
-
-    /* Error */
-    if(found == (void *)0x02)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-
-    /* Done */
-    return (found) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
-}
-
-static const UA_ExpandedNodeId mandatoryId =
-    {{0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_MODELLINGRULE_MANDATORY}}, {0, NULL}, 0};
-
-static UA_Boolean
-isMandatoryChild(UA_Server *server, const UA_NodeId *childNodeId) {
+static UA_StatusCode
+isMandatoryChild(UA_Server *server, const UA_NodeId *childNodeId, UA_Boolean *mandatory) {
+    *mandatory = false;
     /* Get the child with its forward HasModellingRule references */
     const UA_Node *child =
-        UA_NODESTORE_GET_SELECTIVE(server, childNodeId, 0,
+        UA_NODESTORE_GET_SELECTIVE(server, childNodeId, UA_NODEATTRIBUTESMASK_NODEID,
                                    UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASMODELLINGRULE),
                                    UA_BROWSEDIRECTION_FORWARD);
     if(!child)
-        return false;
-
-    /* Look for the reference making the child mandatory */
-    UA_Boolean found = false;
-    for(size_t i = 0; i < child->head.referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &child->head.references[i];
-        if(rk->referenceTypeIndex != UA_REFERENCETYPEINDEX_HASMODELLINGRULE)
-            continue;
-        if(rk->isInverse)
-            continue;
-
-        if(UA_NodeReferenceKind_findTarget(rk, &mandatoryId)) {
-            found = true;
-            break;
-        }
-    }
-
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASMODELLINGRULE);
+    UA_StatusCode res = iterateReferences(server, &child->head, &refs, UA_BROWSEDIRECTION_FORWARD,
+                                         NULL, matchMandatory, mandatory);
     UA_NODESTORE_RELEASE(server, child);
-    return found;
+    return res;
 }
 
 #define UA_MAX_NODE_INSTANTIATION_DEPTH 64
@@ -1167,7 +1059,11 @@ instantiateDeclaredChild(UA_Server *server,
     UA_Session *session = currentSession(server);
     /* Is the child mandatory? If not, ask callback whether child should be instantiated.
      * If not, skip. */
-    if(!isMandatoryChild(server, &rd->nodeId.nodeId)) {
+    UA_Boolean mandatory;
+    UA_StatusCode res = isMandatoryChild(server, &rd->nodeId.nodeId, &mandatory);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(!mandatory) {
         if(!server->config.nodeLifecycle ||
            !server->config.nodeLifecycle->createOptionalChild)
             return UA_STATUSCODE_GOOD;
@@ -1248,6 +1144,8 @@ copyChildren(UA_Server *server,
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < br.referencesSize; ++i) {
         UA_ReferenceDescription *rd = &br.references[i];
+        if(!UA_ExpandedNodeId_isLocal(&rd->nodeId))
+            continue;
         UA_NodeId existing = UA_NODEID_NULL;
         retval = findChildByBrowsename(server, *destination,
                                        (UA_NodeClass)bd.nodeClassMask,
@@ -1749,7 +1647,8 @@ recursiveCallConstructors(UA_Server *server,
         /* The constructed flag, the NodeClass and the HasTypeDefinition
          * reference (for getNodeType) are used. */
         const UA_Node *target =
-            UA_NODESTORE_GET_SELECTIVE(server, &rd->nodeId.nodeId, UA_NODEATTRIBUTESMASK_NODECLASS,
+            UA_NODESTORE_GET_SELECTIVE(server, &rd->nodeId.nodeId,
+                                       UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
                                        UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION),
                                        UA_BROWSEDIRECTION_FORWARD);
         if(!target)
@@ -1763,12 +1662,13 @@ recursiveCallConstructors(UA_Server *server,
         const UA_Node *targetType = NULL;
         if(target->head.nodeClass == UA_NODECLASS_VARIABLE ||
            target->head.nodeClass == UA_NODECLASS_OBJECT) {
-            targetType = getNodeType(server, &target->head, UA_NODEATTRIBUTESMASK_NODEID,
-                                     UA_REFERENCETYPESET_NONE,
-                                     UA_BROWSEDIRECTION_INVALID);
-            if(!targetType) {
+            retval = getNodeType(server, &target->head, UA_NODEATTRIBUTESMASK_NODEID,
+                                 UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
+                                 &targetType);
+            if(retval != UA_STATUSCODE_GOOD || !targetType) {
                 UA_NODESTORE_RELEASE(server, target);
-                retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
+                if(retval == UA_STATUSCODE_GOOD)
+                    retval = UA_STATUSCODE_BADTYPEDEFINITIONINVALID;
                 break;
             }
         }
@@ -1967,19 +1867,18 @@ addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
             goto cleanup;
     }
 
-    /* Check NodeClass for 'hasSubtype'. UA_NODECLASS_VARIABLE not allowed
-     * to have subtype */
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
-        for(size_t i = 0; i < node->head.referencesSize; i++) {
-            if(node->head.references[i].referenceTypeIndex ==
-               UA_REFERENCETYPEINDEX_HASSUBTYPE) {
-                UA_LOG_INFO_SESSION(server->config.logging, session,
-                                    "AddNode (%N): Variable not allowed "
-                                    "to have HasSubType reference",
-                                    node->head.nodeId);
-                retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
-                goto cleanup;
-            }
+        UA_Boolean found;
+        retval = hasReferenceOfKind(server, &node->head, UA_REFERENCETYPEINDEX_HASSUBTYPE,
+                                    UA_BROWSEDIRECTION_BOTH, &found);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        if(found) {
+            UA_LOG_INFO_SESSION(server->config.logging, session,
+                                "AddNode (%N): Variable not allowed to have HasSubType reference",
+                                node->head.nodeId);
+            retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+            goto cleanup;
         }
     }
 
@@ -1997,8 +1896,10 @@ addNode_finish(UA_Server *server, const UA_NodeId *nodeId) {
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE ||
        node->head.nodeClass == UA_NODECLASS_VARIABLETYPE ||
        node->head.nodeClass == UA_NODECLASS_OBJECT) {
-        type = getNodeType(server, &node->head, ~(UA_UInt32)0,
-                           UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+        retval = getNodeType(server, &node->head, ~(UA_UInt32)0, UA_REFERENCETYPESET_NONE,
+                             UA_BROWSEDIRECTION_INVALID, &type);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
         if(!type) {
             if(server->bootstrapNS0)
                 goto constructor;
@@ -2403,7 +2304,7 @@ deconstructNodeSet(UA_Server *server, UA_Session *session,
          * getNodeType) are used. */
         const UA_Node *member =
             UA_NODESTORE_GET_SELECTIVE(server, &refTree->targets[i].nodeId,
-                                       UA_NODEATTRIBUTESMASK_NODECLASS,
+                                       UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
                                        UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION),
                                        UA_BROWSEDIRECTION_FORWARD);
         if(!member)
@@ -2417,33 +2318,23 @@ deconstructNodeSet(UA_Server *server, UA_Session *session,
         recordModelChangeEvent(server, &refTree->targets[i].nodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEDELETED);
 
-        /* The type-level destructor only needs lifecycle state. */
-        void *context = member->head.context; /* No longer needed after this function */
+        /* Type lookup is best-effort. Always run the global destructor. */
+        void *context = member->head.context;
+        const UA_Node *type = NULL;
         if(member->head.nodeClass == UA_NODECLASS_OBJECT ||
-           member->head.nodeClass == UA_NODECLASS_VARIABLE) {
-            const UA_Node *type =
-                getNodeType(server, &member->head, UA_NODEATTRIBUTESMASK_NODEID,
-                            UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
-            if(type) {
-               /* Get the lifecycle */
-               const UA_NodeTypeLifecycle *lifecycle;
-               if(member->head.nodeClass == UA_NODECLASS_OBJECT)
-                  lifecycle = &type->objectTypeNode.lifecycle;
-               else
-                  lifecycle = &type->variableTypeNode.lifecycle;
-
-               /* Call the destructor */
-               if(lifecycle->destructor) {
-                  UA_SESSION_CALLBACK(server,
-                      lifecycle->destructor(server,
-                                            &session->sessionId, session->context,
-                                            &type->head.nodeId, type->head.context,
-                                            &refTree->targets[i].nodeId, &context));
-               }
-
-               /* Release the type node */
-               UA_NODESTORE_RELEASE(server, type);
+           member->head.nodeClass == UA_NODECLASS_VARIABLE)
+            getNodeType(server, &member->head, UA_NODEATTRIBUTESMASK_NODEID,
+                        UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID, &type);
+        if(type) {
+            const UA_NodeTypeLifecycle *lifecycle = (member->head.nodeClass == UA_NODECLASS_OBJECT) ?
+                &type->objectTypeNode.lifecycle : &type->variableTypeNode.lifecycle;
+            if(lifecycle->destructor) {
+                UA_SESSION_CALLBACK(server,
+                    lifecycle->destructor(server, &session->sessionId, session->context,
+                                          &type->head.nodeId, type->head.context,
+                                          &refTree->targets[i].nodeId, &context));
             }
+            UA_NODESTORE_RELEASE(server, type);
         }
 
         /* Call the global destructor */
@@ -2598,8 +2489,9 @@ buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
         CHECK_NODE_CHANGE(server, session, allowDeleteNode, &current, allowed);
         if(!allowed)
             return UA_STATUSCODE_BADUSERACCESSDENIED;
-        const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, &current.nodeId, 0,
-                                                         refs, UA_BROWSEDIRECTION_BOTH);
+        const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, &current.nodeId,
+            UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
+            refs, UA_BROWSEDIRECTION_BOTH);
         if(!node) {
             if(pos == 0 && !driver)
                 return UA_STATUSCODE_BADNODEIDUNKNOWN;
@@ -2622,20 +2514,22 @@ buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
             continue;
         }
 
-        UA_StatusCode res = UA_STATUSCODE_GOOD;
-        if(!ctx->rollback && !shutdown && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE)) {
+        UA_StatusCode res;
+        UA_Boolean used;
+        if(!ctx->rollback && !shutdown && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE))
             res = UA_STATUSCODE_BADNODELETERIGHTS;
-        } else if(UA_Node_hasSubTypeOrInstances(&node->head)) {
+        else
+            res = hasSubTypeOrInstances(server, &node->head, &used);
+        if(res == UA_STATUSCODE_GOOD && used) {
             UA_LOG_INFO_SESSION(server->config.logging, session,
                                 "DeleteNode (%N): Cannot delete a type node with "
                                 "active instances or subtypes", current.nodeId);
             res = pos == 0 ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_BADINVALIDSTATE;
-        } else {
-            if(pos == 0)
-                res = RefTree_addNodeId(tree, &current.nodeId, NULL);
-            if(res == UA_STATUSCODE_GOOD)
-                res = autoDeleteChildren(ctx, &node->head);
         }
+        if(res == UA_STATUSCODE_GOOD && pos == 0)
+            res = RefTree_addNodeId(tree, &current.nodeId, NULL);
+        if(res == UA_STATUSCODE_GOOD)
+            res = autoDeleteChildren(ctx, &node->head);
         UA_NODESTORE_RELEASE(server, node);
         if(res != UA_STATUSCODE_GOOD)
             return res;

@@ -200,7 +200,7 @@ resolveDataTypeRepresentation(UA_Server *server, const UA_NodeId *typeId) {
     }
 
     const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(
-        server, typeId, UA_NODEATTRIBUTESMASK_NONE,
+        server, typeId, UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
         UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASSUBTYPE),
         UA_BROWSEDIRECTION_INVERSE);
     while(node) {
@@ -221,11 +221,14 @@ resolveDataTypeRepresentation(UA_Server *server, const UA_NodeId *typeId) {
             UA_NODESTORE_RELEASE(server, node);
             break;
         }
-        const UA_Node *parent =
-            getNodeType(server, &node->head, UA_NODEATTRIBUTESMASK_NODEID,
-                        UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASSUBTYPE),
-                        UA_BROWSEDIRECTION_INVERSE);
+        const UA_Node *parent;
+        res = getNodeType(server, &node->head,
+                          UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
+                          UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASSUBTYPE),
+                          UA_BROWSEDIRECTION_INVERSE, &parent);
         UA_NODESTORE_RELEASE(server, node);
+        if(res != UA_STATUSCODE_GOOD)
+            break;
         node = parent;
     }
     RefTree_clear(&visited);
@@ -388,67 +391,54 @@ UA_Server_addDataTypeFromDescription(UA_Server *server,
 /* Information Model Operations */
 /********************************/
 
+static UA_Boolean
+isTypeNode(const UA_NodeHead *head) {
+    return (head->nodeClass & (UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE |
+                               UA_NODECLASS_REFERENCETYPE | UA_NODECLASS_DATATYPE)) != 0;
+}
+
+/* Instances point forward to a type definition, types back to a supertype. */
+static UA_StatusCode
+iterateType(UA_Server *server, const UA_NodeHead *head,
+            UA_NodeReferenceKind_iterateCallback callback, void *context) {
+    UA_Boolean inverse = isTypeNode(head);
+    UA_ReferenceTypeSet types = UA_REFTYPESET(inverse ? UA_REFERENCETYPEINDEX_HASSUBTYPE :
+                                               UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
+    return iterateReferences(server, head, &types, inverse ? UA_BROWSEDIRECTION_INVERSE :
+                             UA_BROWSEDIRECTION_FORWARD, NULL, callback, context);
+}
+
 struct ReturnTypeContext {
     UA_Server *server;
     UA_UInt32 attributeMask;
     UA_ReferenceTypeSet references;
     UA_BrowseDirection referenceDirections;
+    const UA_Node *type;
 };
 
 static void *
 returnFirstType(void *context, UA_ReferenceTarget *t) {
     struct ReturnTypeContext *ctx = (struct ReturnTypeContext*)context;
-    /* Don't release the node that is returned.
-     * Continues to iterate if NULL is returned. */
-    return (void *)(uintptr_t)UA_NODESTORE_GETFROMREF_SELECTIVE(
-        ctx->server, t->targetId, ctx->attributeMask, ctx->references,
-        ctx->referenceDirections);
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
+    ctx->type = UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, t->targetId,
+        ctx->attributeMask, ctx->references, ctx->referenceDirections);
+    return ctx->type ? ctx : NULL;
 }
 
-const UA_Node *
+UA_StatusCode
 getNodeType(UA_Server *server, const UA_NodeHead *head,
             UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
-            UA_BrowseDirection referenceDirections) {
-    /* The reference to the parent is different for variable and variabletype */
-    UA_Byte parentRefIndex;
-    UA_Boolean inverse;
-    switch(head->nodeClass) {
-    case UA_NODECLASS_OBJECT:
-    case UA_NODECLASS_VARIABLE:
-        parentRefIndex = UA_REFERENCETYPEINDEX_HASTYPEDEFINITION;
-        inverse = false;
-        break;
-    case UA_NODECLASS_OBJECTTYPE:
-    case UA_NODECLASS_VARIABLETYPE:
-    case UA_NODECLASS_REFERENCETYPE:
-    case UA_NODECLASS_DATATYPE:
-        parentRefIndex = UA_REFERENCETYPEINDEX_HASSUBTYPE;
-        inverse = true;
-        break;
-    default:
-        return NULL;
-    }
-
-    struct ReturnTypeContext ctx;
-    ctx.server = server;
-    ctx.attributeMask = attributeMask;
-    ctx.references = references;
-    ctx.referenceDirections = referenceDirections;
-
-    /* Return the first matching candidate */
-    for(size_t i = 0; i < head->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &head->references[i];
-        if(rk->isInverse != inverse)
-            continue;
-        if(rk->referenceTypeIndex != parentRefIndex)
-            continue;
-        const UA_Node *type = (const UA_Node*)
-            UA_NodeReferenceKind_iterate(rk, returnFirstType, &ctx);
-        if(type)
-            return type;
-    }
-
-    return NULL;
+            UA_BrowseDirection referenceDirections, const UA_Node **type) {
+    *type = NULL;
+    if(head->nodeClass != UA_NODECLASS_OBJECT && head->nodeClass != UA_NODECLASS_VARIABLE &&
+       !isTypeNode(head))
+        return UA_STATUSCODE_GOOD;
+    struct ReturnTypeContext ctx = {server, attributeMask, references,
+                                    referenceDirections, NULL};
+    UA_StatusCode res = iterateType(server, head, returnFirstType, &ctx);
+    *type = ctx.type;
+    return res;
 }
 
 struct CopyTypeContext {
@@ -459,9 +449,18 @@ struct CopyTypeContext {
 static void *
 copyFirstType(void *context, UA_ReferenceTarget *t) {
     struct CopyTypeContext *ctx = (struct CopyTypeContext*)context;
+    if(!UA_NodePointer_isLocal(t->targetId))
+        return NULL;
     UA_NodeId id = UA_NodePointer_toNodeId(t->targetId);
     ctx->res = UA_NodeId_copy(&id, ctx->out);
-    return (void*)0x01; /* stop early */
+    return ctx;
+}
+
+UA_StatusCode
+getNodeTypeId(UA_Server *server, const UA_NodeHead *head, UA_NodeId *outTypeId) {
+    struct CopyTypeContext ctx = {outTypeId, UA_STATUSCODE_BADNOTFOUND};
+    UA_StatusCode res = iterateType(server, head, copyFirstType, &ctx);
+    return res == UA_STATUSCODE_GOOD ? ctx.res : res;
 }
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
@@ -469,72 +468,58 @@ UA_Server_getNodeType(UA_Server *server, const UA_NodeId nodeId,
                       UA_NodeId *outTypeId) {
     lockServer(server);
 
-    UA_ReferenceTypeSet refs;
-    UA_ReferenceTypeSet_init(&refs);
-    UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
+    UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
     UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASSUBTYPE);
 
     const UA_Node *node =
         UA_NODESTORE_GET_SELECTIVE(server, &nodeId,
-                                          UA_NODEATTRIBUTESMASK_NONE, refs,
-                                          UA_BROWSEDIRECTION_BOTH);
+                                   UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
+                                   refs, UA_BROWSEDIRECTION_BOTH);
     if(!node) {
         unlockServer(server);
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     }
 
-    UA_Byte parentRefIndex;
-    UA_Boolean inverse;
-    switch(node->head.nodeClass) {
-    default:
-        parentRefIndex = UA_REFERENCETYPEINDEX_HASTYPEDEFINITION;
-        inverse = false;
-        break;
-    case UA_NODECLASS_OBJECTTYPE:
-    case UA_NODECLASS_VARIABLETYPE:
-    case UA_NODECLASS_REFERENCETYPE:
-    case UA_NODECLASS_DATATYPE:
-        parentRefIndex = UA_REFERENCETYPEINDEX_HASSUBTYPE;
-        inverse = true;
-        break;
-    }
-
-    /* Return the first matching candidate */
-    struct CopyTypeContext ctx;
-    ctx.out = outTypeId;
-    ctx.res = UA_STATUSCODE_BADNOTFOUND;
-    for(size_t i = 0; i < node->head.referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &node->head.references[i];
-        if(rk->isInverse != inverse)
-            continue;
-        if(rk->referenceTypeIndex != parentRefIndex)
-            continue;
-        UA_NodeReferenceKind_iterate(rk, copyFirstType, &ctx);
-        break;
-    }
-
+    UA_StatusCode res = getNodeTypeId(server, &node->head, outTypeId);
     UA_NODESTORE_RELEASE(server, node);
     unlockServer(server);
-    return ctx.res;
+    return res;
 }
 
-UA_Boolean
-UA_Node_hasSubTypeOrInstances(const UA_NodeHead *head) {
-    for(size_t i = 0; i < head->referencesSize; ++i) {
-        if(head->references[i].isInverse == false &&
-           head->references[i].referenceTypeIndex == UA_REFERENCETYPEINDEX_HASSUBTYPE)
-            return true;
-        if(head->references[i].isInverse == true &&
-           head->references[i].referenceTypeIndex == UA_REFERENCETYPEINDEX_HASTYPEDEFINITION)
-            return true;
+static void *
+matchReference(void *context, UA_ReferenceTarget *target) {
+    UA_Boolean *found = (UA_Boolean*)context;
+    *found = true;
+    return found;
+}
+
+UA_StatusCode
+hasReferenceOfKind(UA_Server *server, const UA_NodeHead *head, UA_Byte index,
+                   UA_BrowseDirection direction, UA_Boolean *found) {
+    UA_ReferenceTypeSet types = UA_REFTYPESET(index);
+    *found = false;
+    return iterateReferences(server, head, &types, direction, NULL, matchReference, found);
+}
+
+UA_StatusCode
+hasSubTypeOrInstances(UA_Server *server, const UA_NodeHead *head, UA_Boolean *found) {
+    /* Only type nodes can have subtypes or instances. In particular, do
+     * not repeat a failed HasSubtype lookup when rolling back a Variable. */
+    if(!isTypeNode(head)) {
+        *found = false;
+        return UA_STATUSCODE_GOOD;
     }
-    return false;
+    UA_StatusCode res = hasReferenceOfKind(server, head, UA_REFERENCETYPEINDEX_HASSUBTYPE,
+                                          UA_BROWSEDIRECTION_FORWARD, found);
+    if(res != UA_STATUSCODE_GOOD || *found)
+        return res;
+    return hasReferenceOfKind(server, head, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION,
+                              UA_BROWSEDIRECTION_INVERSE, found);
 }
 
 struct NodeVersionPropertyContext {
     UA_Server *server;
     UA_NodeId *outPropertyId;
-    UA_UInt32 browseNameHash;
     UA_StatusCode res;
 };
 
@@ -542,8 +527,7 @@ static void *
 findNodeVersionProperty(void *context, UA_ReferenceTarget *target) {
     struct NodeVersionPropertyContext *ctx =
         (struct NodeVersionPropertyContext*)context;
-    if(target->targetNameHash != ctx->browseNameHash ||
-       !UA_NodePointer_isLocal(target->targetId))
+    if(!UA_NodePointer_isLocal(target->targetId))
         return NULL;
 
     const UA_Node *property =
@@ -569,7 +553,7 @@ findNodeVersionProperty(void *context, UA_ReferenceTarget *target) {
         ctx->res = UA_NodeId_copy(&id, ctx->outPropertyId);
     }
     UA_NODESTORE_RELEASE(ctx->server, property);
-    return matches ? (void*)0x01 : NULL;
+    return matches ? ctx : NULL;
 }
 
 UA_StatusCode
@@ -579,18 +563,11 @@ getNodeVersionProperty(UA_Server *server, const UA_NodeHead *head,
     UA_NodeId_init(outPropertyId);
 
     const UA_QualifiedName nodeVersionName = UA_QUALIFIEDNAME(0, "NodeVersion");
-    struct NodeVersionPropertyContext ctx = {
-        server, outPropertyId, UA_QualifiedName_hash(&nodeVersionName),
-        UA_STATUSCODE_BADNOTFOUND};
-    for(size_t i = 0; i < head->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &head->references[i];
-        if(rk->isInverse ||
-           !UA_ReferenceTypeSet_contains(propertyRefs, rk->referenceTypeIndex))
-            continue;
-        if(UA_NodeReferenceKind_iterate(rk, findNodeVersionProperty, &ctx))
-            break;
-    }
-    return ctx.res;
+    struct NodeVersionPropertyContext ctx = {server, outPropertyId, UA_STATUSCODE_BADNOTFOUND};
+    UA_UInt32 hash = UA_QualifiedName_hash(&nodeVersionName);
+    UA_StatusCode res = iterateReferences(server, head, propertyRefs, UA_BROWSEDIRECTION_FORWARD,
+                                           &hash, findNodeVersionProperty, &ctx);
+    return res == UA_STATUSCODE_GOOD ? ctx.res : res;
 }
 
 UA_StatusCode

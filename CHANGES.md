@@ -64,8 +64,11 @@ from a designated initializer or leave it unset after zero-initialization.
 When filling uninitialized storage field by field, set it to `NULL` if unused.
 
 The optional `getAdditionalReferences` callback replaces `browseReferences`.
-Browse and BrowseNext call it after processing the references stored on the
-node. Custom nodestores return one array-backed `UA_NodeReferenceKind` per
+Browse, BrowseNext, TranslateBrowsePathsToNodeIds and internal reference
+lookups (including recursive browsing and method resolution) call it after
+processing stored references. A lookup can stop on the first match. Nested
+lookups can enumerate references with independent continuation tokens.
+Custom nodestores return one array-backed `UA_NodeReferenceKind` per
 call and use a `UA_Guid` to resume within or between kinds. The server
 resolves local targets, filters by node class and builds the requested
 reference descriptions. For remote targets it can return the ExpandedNodeId,

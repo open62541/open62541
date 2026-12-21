@@ -932,14 +932,23 @@ countingGetNodeFromPtr(UA_Nodestore *ns, UA_NodePointer ptr, UA_UInt32 mask,
     return node;
 }
 
-static UA_Boolean destructorCalled = false;
+static unsigned destructorCalls;
 
 static void
 objectDestructor(UA_Server *server_,
                  const UA_NodeId *sessionId, void *sessionContext,
                  const UA_NodeId *typeId, void *typeContext,
                  const UA_NodeId *nodeId, void **nodeContext) {
-    destructorCalled = true;
+    ck_assert_uint_eq(destructorCalls, 0);
+    destructorCalls++;
+}
+
+static void
+globalDestructor(UA_Server *server_,
+                 const UA_NodeId *sessionId, void *sessionContext,
+                 const UA_NodeId *nodeId, void *nodeContext) {
+    ck_assert_uint_eq(destructorCalls, 1);
+    destructorCalls++;
 }
 
 START_TEST(DeleteObjectWithDestructor) {
@@ -954,7 +963,7 @@ START_TEST(DeleteObjectWithDestructor) {
                                     UA_QUALIFIEDNAME(0, "myobjecttype"), attr, NULL, NULL);
     ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
 
-    /* Add a constructor to the object type */
+    /* Add a destructor to the object type */
     UA_NodeTypeLifecycle lifecycle = {0};
     lifecycle.constructor = NULL;
     lifecycle.destructor = objectDestructor;
@@ -974,18 +983,28 @@ START_TEST(DeleteObjectWithDestructor) {
 
     /* Deleting an instance only needs lifecycle state from its type. */
     UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    if(_i == 1) {
+        /* Custom nodestores can supply nodes without construction state. */
+        UA_Node *node;
+        ck_assert_uint_eq(ns->getNodeCopy(ns, &objectid, &node), UA_STATUSCODE_GOOD);
+        node->head.constructed = false;
+        ck_assert_ptr_null(node->head.context);
+        ck_assert_uint_eq(ns->replaceNode(ns, node), UA_STATUSCODE_GOOD);
+    }
     originalGetNode = ns->getNode;
     originalGetNodeFromPtr = ns->getNodeFromPtr;
     ns->getNode = countingGetNode;
     ns->getNodeFromPtr = countingGetNodeFromPtr;
     watchedType = objecttypeid;
     fullTypeReads = lifecycleTypeReads = 0;
-    destructorCalled = false;
+    destructorCalls = 0;
+    UA_Server_getConfig(server)->nodeLifecycle->destructor = globalDestructor;
     res = UA_Server_deleteNode(server, objectid, true);
+    UA_Server_getConfig(server)->nodeLifecycle->destructor = NULL;
     ns->getNode = originalGetNode;
     ns->getNodeFromPtr = originalGetNodeFromPtr;
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(destructorCalled);
+    ck_assert_uint_eq(destructorCalls, 2);
     ck_assert_uint_eq(fullTypeReads, 0);
     ck_assert_uint_gt(lifecycleTypeReads, 0);
 } END_TEST
@@ -2607,6 +2626,234 @@ START_TEST(ShadowBrowse_NativeThenShadow) {
     UA_BrowseResult_clear(&page);
 } END_TEST
 
+START_TEST(ShadowBrowse_PathsAndRecursion) {
+    setupShadowReferences();
+    UA_QualifiedName name = UA_QUALIFIEDNAME(0, "DataTypes");
+    UA_NodeId dataTypes = UA_NS0ID(DATATYPESFOLDER);
+    UA_RelativePathElement steps[2] = {
+        {hooksRefType, false, false, name},
+        {hooksRefType, true, false, UA_QUALIFIEDNAME(1, "hooksTgt")}
+    };
+    UA_BrowsePath path = {hooksSource, {2, steps}};
+    UA_BrowsePathResult result = UA_Server_translateBrowsePathToNodeIds(server, &path);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.targetsSize, 1);
+    ck_assert(UA_NodeId_equal(&result.targets[0].targetId.nodeId, &hooksTarget));
+    UA_BrowsePathResult_clear(&result);
+
+    lockServer(server);
+    UA_NodeId id;
+    ck_assert_uint_eq(browseSingleTarget(server, hooksSource, hooksRefType, name, &id),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&id, &dataTypes));
+    UA_NodeId_clear(&id);
+    UA_ReferenceTypeSet refs;
+    ck_assert_uint_eq(referenceTypeIndices(server, &hooksRefType, &refs, false),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(isNodeInTree(server, &dataTypes, &hooksTarget, &refs));
+    unlockServer(server);
+
+    UA_BrowseDescription bd = shadowQuery(hooksSource);
+    UA_ExpandedNodeId *nodes = NULL;
+    size_t size = 0;
+    ck_assert_uint_eq(UA_Server_browseRecursive(server, &bd, &size, &nodes),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(size, 4);
+    UA_Array_delete(nodes, size, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+} END_TEST
+
+static UA_StatusCode
+failShadowResume(UA_Nodestore *ns, const UA_NodeId *nodeId,
+                 const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                 UA_Guid *position, size_t slots, UA_NodeReferenceKind *kind) {
+    if(position->data1) {
+        *position = UA_GUID_NULL;
+        return UA_STATUSCODE_BADCONTINUATIONPOINTINVALID;
+    }
+    return shadowBrowse(ns, nodeId, types, direction, position, 1, kind);
+}
+
+START_TEST(ShadowBrowse_TypeDefinition) {
+    setupReferenceHookNodes();
+    shadowSize = 0;
+    hooksRefType = UA_NS0ID(HASTYPEDEFINITION);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+    UA_NodeId obj = addObjInstance(hooksSource, "ExtraType");
+    UA_NodeId type = UA_NODEID_NULL;
+    UA_NodeId expected = UA_NS0ID(BASEOBJECTTYPE);
+    ck_assert_uint_eq(UA_Server_getNodeType(server, obj, &type), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&type, &expected));
+    UA_NodeId_clear(&type);
+    UA_BrowseDescription bd = shadowQuery(hooksSource);
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.resultMask = UA_BROWSERESULTMASK_TYPEDEFINITION;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(br.referencesSize, 1);
+    ck_assert(UA_NodeId_equal(&br.references[0].typeDefinition.nodeId, &expected));
+    UA_BrowseResult_clear(&br);
+} END_TEST
+
+static void
+countShadowDestructor(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                      const UA_NodeId *id, void *context) {
+    ck_assert_ptr_ne(context, NULL);
+    ++*(unsigned*)context;
+}
+
+/* Fail just the type lookup. Hierarchical traversal still works. */
+static UA_StatusCode
+failTypeLookup(UA_Nodestore *ns, const UA_NodeId *id, const UA_ReferenceTypeSet *types,
+               UA_BrowseDirection direction, UA_Guid *token, size_t slots,
+               UA_NodeReferenceKind *kind) {
+    if(direction == UA_BROWSEDIRECTION_FORWARD &&
+       UA_ReferenceTypeSet_contains(types, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION))
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    return shadowBrowse(ns, id, types, direction, token, slots, kind);
+}
+
+START_TEST(ShadowBrowse_TypeLookupFailure) {
+    setupReferenceHookNodes();
+    shadowSize = 0;
+    hooksRefType = UA_NS0ID(HASTYPEDEFINITION);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+    UA_NodeId id;
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    ck_assert_uint_eq(UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL,
+        hooksSource, UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "ExtraType"),
+        UA_NS0ID(BASEOBJECTTYPE), &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, &id),
+        UA_STATUSCODE_GOOD);
+    ns->getAdditionalReferences = failTypeLookup;
+    UA_NodeId type = UA_NODEID_NULL;
+    ck_assert_uint_eq(UA_Server_getNodeType(server, id, &type), UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, id), UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ns->getAdditionalReferences = shadowBrowse;
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, id), UA_STATUSCODE_GOOD);
+
+    UA_VariableAttributes var = UA_VariableAttributes_default;
+    var.dataType = UA_NS0ID(UINT32);
+    UA_UInt32 initial = 1;
+    UA_Variant_setScalar(&var.value, &initial, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_NodeId child;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL, id,
+        UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Value"), UA_NS0ID(BASEDATAVARIABLETYPE),
+        var, NULL, &child), UA_STATUSCODE_GOOD);
+    ns->getAdditionalReferences = failTypeLookup;
+    ck_assert_uint_eq(UA_Server_writeValueRank(server, child, UA_VALUERANK_SCALAR),
+                      UA_STATUSCODE_BADCOMMUNICATIONERROR);
+
+    /* Only the parent has a stored type. A failed type lookup on a child
+     * must not interrupt destruction or skip the global destructor. */
+    UA_NodeId nodes[] = {hooksSource, id, child};
+    unsigned calls[] = {0, 0, 0};
+    for(size_t i = 0; i < 3; i++)
+        ck_assert_uint_eq(UA_Server_setNodeContext(server, nodes[i], &calls[i]),
+                          UA_STATUSCODE_GOOD);
+    lifecycle.destructor = countShadowDestructor;
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+    lifecycle.destructor = NULL;
+    for(size_t i = 0; i < 3; i++) {
+        UA_NodeClass cl;
+        ck_assert_uint_eq(calls[i], 1);
+        ck_assert_uint_eq(UA_Server_readNodeClass(server, nodes[i], &cl),
+                          UA_STATUSCODE_BADNODEIDUNKNOWN);
+    }
+} END_TEST
+
+START_TEST(ShadowBrowse_LateMatch) {
+    setupShadowReferences();
+    /* The first chunk has only hash collisions. Exercise owned target
+     * cleanup both on resume and after an early stop in the last chunk. */
+    ShadowReference match = shadowRefs[0];
+    shadowSize = 34;
+    for(size_t i = 0; i < shadowSize; ++i) {
+        shadowRefs[i] = match;
+        shadowRefs[i].target = UA_EXPANDEDNODEID_STRING(1, "unresolved");
+    }
+    shadowRefs[32] = match;
+    UA_NodeId id;
+    lockServer(server);
+    ck_assert_uint_eq(browseSingleTarget(server, hooksSource, hooksRefType,
+        UA_QUALIFIEDNAME(0, "DataTypes"), &id), UA_STATUSCODE_GOOD);
+    unlockServer(server);
+    ck_assert(UA_NodeId_equal(&id, &match.target.nodeId));
+    ck_assert_uint_eq(shadowBrowseCalls, 2);
+    UA_NodeId_clear(&id);
+} END_TEST
+
+/* A failed lookup must block the edit and preserve the backend error. */
+static UA_StatusCode
+failSubtypeLookup(UA_Nodestore *ns, const UA_NodeId *id, const UA_ReferenceTypeSet *types,
+                  UA_BrowseDirection direction, UA_Guid *token, size_t capacity,
+                  UA_NodeReferenceKind *kind) {
+    if(UA_NodeId_equal(id, &hooksSource) && direction != UA_BROWSEDIRECTION_INVERSE &&
+       UA_ReferenceTypeSet_contains(types, UA_REFERENCETYPEINDEX_HASSUBTYPE))
+        return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(ReferenceHooks_PropagateLookupFailure) {
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    hooksSource = UA_NODEID_NUMERIC(1, 998421);
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_NS0ID(UINT32);
+    UA_UInt32 number = 42;
+    UA_Variant_setScalar(&attr.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    ns->getAdditionalReferences = failSubtypeLookup;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, hooksSource, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Value"), UA_NS0ID(BASEDATAVARIABLETYPE),
+        attr, NULL, NULL), UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ns->getAdditionalReferences = NULL;
+
+    UA_NodeClass nodeClass;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &nodeClass),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+
+    hooksSource = UA_NODEID_NUMERIC(1, 998422);
+    UA_VariableTypeAttributes type = UA_VariableTypeAttributes_default;
+    type.dataType = UA_NS0ID(UINT32);
+    ck_assert_uint_eq(UA_Server_addVariableTypeNode(server, hooksSource,
+        UA_NS0ID(BASEDATAVARIABLETYPE), UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "ValueType"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), type, NULL, NULL), UA_STATUSCODE_GOOD);
+    ns->getAdditionalReferences = failSubtypeLookup;
+    ck_assert_uint_eq(UA_Server_writeValueRank(server, hooksSource, UA_VALUERANK_SCALAR),
+                      UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true),
+                      UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ns->getAdditionalReferences = NULL;
+    ck_assert_uint_eq(UA_Server_deleteNode(server, hooksSource, true), UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(ShadowBrowse_StopOrPropagate) {
+    setupShadowReferences();
+    UA_Server_getConfig(server)->nodestore->getAdditionalReferences = failShadowResume;
+    UA_NodeId id;
+    lockServer(server);
+    /* A stored match never calls the hook. A match in the first chunk does
+     * not resume. Looking for the second must propagate the plugin error. */
+    ck_assert_uint_eq(browseSingleTarget(server, hooksSource, hooksRefType,
+        UA_QUALIFIEDNAME(0, "ObjectTypes"), &id), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&id);
+    ck_assert_uint_eq(shadowBrowseCalls, 0);
+    ck_assert_uint_eq(browseSingleTarget(server, hooksSource, hooksRefType,
+        UA_QUALIFIEDNAME(0, "DataTypes"), &id), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&id);
+    ck_assert_uint_eq(shadowBrowseCalls, 1);
+    ck_assert_uint_eq(browseSingleTarget(server, hooksSource, hooksRefType,
+        UA_QUALIFIEDNAME(0, "VariableTypes"), &id), UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+    unlockServer(server);
+    UA_RelativePathElement step = {hooksRefType, false, false, UA_QUALIFIEDNAME(0, "DataTypes")};
+    UA_BrowsePath path = {hooksSource, {1, &step}};
+    UA_BrowsePathResult result = UA_Server_translateBrowsePathToNodeIds(server, &path);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADCONTINUATIONPOINTINVALID);
+    ck_assert_uint_eq(result.targetsSize, 0);
+    UA_BrowsePathResult_clear(&result);
+} END_TEST
+
 START_TEST(ShadowBrowse_RemoteTarget) {
     setupShadowReferences();
     /* The backend knows the ExpandedNodeId of a remote node. */
@@ -3329,7 +3576,7 @@ int main(void) {
 
     TCase *tc_deletenodes = tcase_create("deletenodes");
     tcase_add_checked_fixture(tc_deletenodes, setup, teardown);
-    tcase_add_test(tc_deletenodes, DeleteObjectWithDestructor);
+    tcase_add_loop_test(tc_deletenodes, DeleteObjectWithDestructor, 0, 2);
     tcase_add_test(tc_deletenodes, DeleteObjectAndReferences);
     tcase_add_test(tc_deletenodes, Service_DeleteNodes_maxNodesPerNodeManagement_exceeded);
     suite_add_tcase(s, tc_deletenodes);
@@ -3364,6 +3611,12 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ShadowBrowse_FilteredChunks);
     tcase_add_test(tc_referencehooks, ShadowBrowse_MultipleKindsAcrossPages);
     tcase_add_test(tc_referencehooks, ShadowBrowse_BrowseAll);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_PathsAndRecursion);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_TypeDefinition);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_TypeLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_LateMatch);
+    tcase_add_test(tc_referencehooks, ReferenceHooks_PropagateLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_StopOrPropagate);
     tcase_add_test(tc_referencehooks, ShadowBrowse_RemoteTarget);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);

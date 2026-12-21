@@ -72,37 +72,6 @@ writeNodeVersion(UA_Server *server, const UA_NodeId propertyId,
     return writeServerProperty(server, propertyId, &value);
 }
 
-struct TypeDefinitionContext {
-    UA_StatusCode res;
-    UA_NodeId *typeId;
-};
-
-static void *
-copyTypeDefinition(void *context, UA_ReferenceTarget *target) {
-    if(!UA_NodePointer_isLocal(target->targetId))
-        return NULL;
-    struct TypeDefinitionContext *ctx =
-        (struct TypeDefinitionContext*)context;
-    UA_NodeId typeId = UA_NodePointer_toNodeId(target->targetId);
-    ctx->res = UA_NodeId_copy(&typeId, ctx->typeId);
-    return (void*)0x01;
-}
-
-static UA_StatusCode
-getTypeDefinition(const UA_NodeHead *head, UA_NodeId *typeId) {
-    struct TypeDefinitionContext context =
-        {UA_STATUSCODE_BADNOTFOUND, typeId};
-    for(size_t i = 0; i < head->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &head->references[i];
-        if(rk->isInverse || rk->referenceTypeIndex !=
-                            UA_REFERENCETYPEINDEX_HASTYPEDEFINITION)
-            continue;
-        UA_NodeReferenceKind_iterate(rk, copyTypeDefinition, &context);
-        break;
-    }
-    return context.res;
-}
-
 /* Semantic changes need only the type definition. Structural changes also
  * follow HasProperty and its subtypes to find the NodeVersion property. */
 static UA_StatusCode
@@ -116,7 +85,8 @@ getMetadataNode(UA_Server *server, const UA_NodeId *affected,
         if(res == UA_STATUSCODE_GOOD)
             refs = UA_ReferenceTypeSet_union(refs, *propertyRefs);
     }
-    *node = UA_NODESTORE_GET_SELECTIVE(server, affected, UA_NODEATTRIBUTESMASK_NODECLASS,
+    *node = UA_NODESTORE_GET_SELECTIVE(server, affected,
+                                       UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
                                        refs, UA_BROWSEDIRECTION_FORWARD);
     if(!*node)
         return UA_STATUSCODE_BADNOTFOUND;
@@ -211,7 +181,7 @@ UA_ModelChangeAccumulator_record(UA_Server *server,
     UA_NodeId_init(&affectedType);
     if(node->head.nodeClass == UA_NODECLASS_OBJECT ||
        node->head.nodeClass == UA_NODECLASS_VARIABLE) {
-        UA_StatusCode typeRes = getTypeDefinition(&node->head, &affectedType);
+        UA_StatusCode typeRes = getNodeTypeId(server, &node->head, &affectedType);
         if(typeRes != UA_STATUSCODE_GOOD &&
            typeRes != UA_STATUSCODE_BADNOTFOUND) {
             UA_NODESTORE_RELEASE(server, node);
@@ -509,42 +479,15 @@ recordSemanticPropertyChange(UA_Server *server, const UA_NodeHead *property) {
        server->modelChangeDepth == 0)
         return;
 
-    /* The common case has only a direct inverse HasProperty reference. */
-    UA_Boolean resolveSubtypes = false;
-    for(size_t i = 0; i < property->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &property->references[i];
-        if(!rk->isInverse)
-            continue;
-        if(rk->referenceTypeIndex == UA_REFERENCETYPEINDEX_HASPROPERTY) {
-            UA_NodeReferenceKind_iterate(rk, recordSemanticOwner, server);
-            continue;
-        }
-        resolveSubtypes = true;
-    }
-    if(!resolveSubtypes)
-        return;
-
-    /* Resolve HasProperty subtypes only for other inverse reference kinds. */
     UA_ReferenceTypeSet propertyRefs;
     const UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
-    UA_StatusCode res =
-        referenceTypeIndices(server, &hasProperty, &propertyRefs, true);
-    if(res != UA_STATUSCODE_GOOD) {
+    UA_StatusCode res = referenceTypeIndices(server, &hasProperty, &propertyRefs, true);
+    if(res == UA_STATUSCODE_GOOD)
+        res = iterateReferences(server, property, &propertyRefs, UA_BROWSEDIRECTION_INVERSE,
+                                NULL, recordSemanticOwner, server);
+    if(res != UA_STATUSCODE_GOOD)
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
-                       "Could not resolve HasProperty subtypes: %s",
-                       UA_StatusCode_name(res));
-        return;
-    }
-
-    for(size_t i = 0; i < property->referencesSize; ++i) {
-        UA_NodeReferenceKind *rk = &property->references[i];
-        if(!rk->isInverse ||
-           rk->referenceTypeIndex == UA_REFERENCETYPEINDEX_HASPROPERTY ||
-           !UA_ReferenceTypeSet_contains(&propertyRefs,
-                                         rk->referenceTypeIndex))
-            continue;
-        UA_NodeReferenceKind_iterate(rk, recordSemanticOwner, server);
-    }
+                       "Could not resolve semantic owners: %s", UA_StatusCode_name(res));
 }
 
 #endif /* UA_ENABLE_SUBSCRIPTIONS_EVENTS */

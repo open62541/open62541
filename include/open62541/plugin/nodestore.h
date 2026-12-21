@@ -617,8 +617,11 @@ struct UA_Nodestore {
     void (*iterate)(UA_Nodestore *ns, UA_NodestoreVisitor visitor,
                     void *visitorCtx);
 
-    /* Optional additional references for Browse and BrowseNext. Stored references
-     * are returned first. Supply only additional targets. Return one array-backed
+    /* Additional references for Browse, BrowseNext, path translation and
+     * internal lookups (including method resolution and recursive browsing).
+     * Stored references are visited first. A single-target lookup can stop
+     * early, even before the first call. Nested lookups use independent tokens.
+     * Supply only additional targets. Return one array-backed
      * chunk per call, matching the resolved referenceTypes and direction. A
      * kind may span chunks. Set targetNameHash as for stored references. The server
      * resolves local targets for filtering and description fields. For remote
