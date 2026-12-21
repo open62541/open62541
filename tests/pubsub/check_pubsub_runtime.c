@@ -483,6 +483,139 @@ static void clearCapture(PublishCapture *capture) {
         UA_ByteString_clear(&capture->messages[i]);
 }
 
+static unsigned promotedReads;
+
+static void
+countPromotedRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext,
+                  const UA_NumericRange *range, const UA_DataValue *value) {
+    promotedReads++;
+    /* On the shared key frame source each read yields a different value. */
+    if(UA_NodeId_equal(nodeId, &targetId)) {
+        UA_Int32 next = (UA_Int32)promotedReads;
+        UA_Variant update;
+        UA_Variant_setScalar(&update, &next, &UA_TYPES[UA_TYPES_INT32]);
+        ck_assert_uint_eq(UA_Server_writeValue(s, *nodeId, update), UA_STATUSCODE_GOOD);
+    }
+}
+
+static void
+enablePromotedFields(UA_WriterGroup *wg) {
+    UA_UadpWriterGroupMessageDataType *settings = (UA_UadpWriterGroupMessageDataType*)
+        wg->config.messageSettings.content.decoded.data;
+    settings->networkMessageContentMask |= UA_UADPNETWORKMESSAGECONTENTMASK_PROMOTEDFIELDS;
+}
+
+static void
+promoteFirstField(UA_WriterGroup *wg) {
+    enablePromotedFields(wg);
+    UA_PublishedDataSet *pds = LIST_FIRST(&wg->writers)->connectedDataSet;
+    TAILQ_FIRST(&pds->fields)->config.field.variable.promotedField = true;
+    pds->promotedFieldsCount = 1;
+}
+
+static void
+observePromotedReads(UA_NodeId source) {
+    UA_ValueSourceNotifications n = {countPromotedRead, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, source, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    promotedReads = 0;
+}
+
+START_TEST(PromotedKeyFrameSample) {
+    server->config.pubSubConfig.enableDeltaFrames = false;
+    UA_WriterGroup *wg = createPublisherWithIds(2, 0, _i ? 17 : 0);
+    promoteFirstField(wg);
+    observePromotedReads(targetId);
+
+    PublishCapture capture = capturePublishes(wg, 1);
+    ck_assert_uint_eq(capture.count, 2);
+    ck_assert_uint_eq(promotedReads, 2);
+    for(size_t i = 0; i < capture.count; i++) {
+        UA_NetworkMessage nm = {0};
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&capture.messages[i], &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nm.promotedFieldsSize, 1);
+        ck_assert_uint_eq(nm.messageCount, 1);
+        const UA_DataSetMessage *dsm = nm.payload.dataSetMessages;
+        ck_assert_uint_eq(dsm->header.dataSetMessageType, UA_DATASETMESSAGE_DATAKEYFRAME);
+        ck_assert_uint_eq(dsm->fieldCount, 1);
+        ck_assert(UA_Variant_hasScalarType(&nm.promotedFields[0], &UA_TYPES[UA_TYPES_INT32]));
+        ck_assert_int_eq(*(UA_Int32*)nm.promotedFields[0].data, (UA_Int32)i + 1);
+        ck_assert(UA_Variant_equal(&nm.promotedFields[0], &dsm->data.keyFrameFields[0].value));
+        UA_NetworkMessage_clear(&nm);
+    }
+    clearCapture(&capture);
+} END_TEST
+
+START_TEST(PromotedDeltaSample) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    dsw->config.keyFrameCount = 10;
+
+    /* Only the second field is promoted. Its position in a delta can differ
+     * from its DataSet index, or it can be absent altogether. */
+    UA_NodeId source;
+    UA_Int32 number = 42;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Variant_setScalar(&attr.value, &number, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "promoted"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, &source), UA_STATUSCODE_GOOD);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
+    field.field.variable.fieldNameAlias = UA_STRING("promoted");
+    field.field.variable.promotedField = true;
+    field.field.variable.publishParameters.publishedVariable = source;
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, dsw->connectedDataSet->head.identifier,
+                                               &field, NULL).result, UA_STATUSCODE_GOOD);
+    enablePromotedFields(wg);
+    observePromotedReads(source);
+
+    /* A metadata change resets the delta counter. Publish the initial key
+     * frames before changing just one field or letting the keep-alive expire. */
+    PublishCapture capture = capturePublishes(wg, 2);
+    clearCapture(&capture);
+    ck_assert_uint_eq(promotedReads, 2);
+    if(_i == 2) {
+        wg->config.keepAliveTime = 100;
+        UA_fakeSleep(101);
+    } else {
+        UA_Int32 changed = 77;
+        UA_Variant update;
+        UA_Variant_setScalar(&update, &changed, &UA_TYPES[UA_TYPES_INT32]);
+        ck_assert_uint_eq(UA_Server_writeValue(server, _i ? source : targetId, update),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    capture = capturePublishes(wg, 1);
+    ck_assert_uint_eq(promotedReads, 3);
+    ck_assert_uint_eq(capture.count, 1);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&capture.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    ck_assert_uint_eq(nm.promotedFieldsSize, 1);
+    ck_assert(UA_Variant_hasScalarType(&nm.promotedFields[0], &UA_TYPES[UA_TYPES_INT32]));
+    ck_assert_int_eq(*(UA_Int32*)nm.promotedFields[0].data, _i == 1 ? 77 : 42);
+    const UA_DataSetMessage *dsm = nm.payload.dataSetMessages;
+    if(_i == 2) {
+        ck_assert_uint_eq(dsm->header.dataSetMessageType, UA_DATASETMESSAGE_KEEPALIVE);
+    } else {
+        ck_assert_uint_eq(dsm->header.dataSetMessageType, UA_DATASETMESSAGE_DATADELTAFRAME);
+        ck_assert_uint_eq(dsm->fieldCount, 1);
+        ck_assert_uint_eq(dsm->data.deltaFrameFields[0].index, _i);
+    }
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&capture);
+} END_TEST
+
 START_TEST(UnassignedWriterSizes) {
     UA_WriterGroup *wg = createPublisherWithIds(2, 32, 0);
     UA_DataSetWriter *second = LIST_NEXT(LIST_FIRST(&wg->writers), listEntry);
@@ -1005,6 +1138,8 @@ int main(void) {
     tcase_add_loop_test(tc, ReaderFallbackRequiresWriteAccess, 0, 3);
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);
+    tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
+    tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
     tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);
     tcase_add_test(tc, SequenceHistoriesArePerStream);
     tcase_add_test(tc, SequenceHistoryExpiresAfterTwoTimeouts);
