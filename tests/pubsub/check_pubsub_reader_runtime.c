@@ -18,6 +18,14 @@ START_TEST(FallbackQualityAndInitialDefault) {
     assertTarget(true, 50, UA_STATUSCODE_GOOD);
 } END_TEST
 
+static unsigned readerNotifications;
+
+static void
+countReaderChanges(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
+    ck_assert(UA_NodeId_equal(&id, &reader->head.identifier));
+    readerNotifications++;
+}
+
 START_TEST(StateChangesUpdateTargetsOnce) {
     unsigned mode = (unsigned)_i % 3;
     static const UA_PubSubState states[] = {UA_PUBSUBSTATE_DISABLED, UA_PUBSUBSTATE_PAUSED,
@@ -25,6 +33,8 @@ START_TEST(StateChangesUpdateTargetsOnce) {
     UA_PubSubState state = states[_i / 3];
     setMode(mode);
     processValue(30, UA_STATUSCODE_GOOD);
+    readerNotifications = 0;
+    server->config.pubSubConfig.stateChangeCallback = countReaderChanges;
     if(state == UA_PUBSUBSTATE_PAUSED)
         readerGroup->head.state = UA_PUBSUBSTATE_PAUSED;
     lockServer(server);
@@ -32,6 +42,7 @@ START_TEST(StateChangesUpdateTargetsOnce) {
                                                        UA_STATUSCODE_GOOD);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(readerNotifications, 1);
     UA_StatusCode status = mode == 1 ? UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE :
         (mode == 2 ? UA_STATUSCODE_GOODLOCALOVERRIDE : (state == UA_PUBSUBSTATE_ERROR ?
         UA_STATUSCODE_BADNOCOMMUNICATION : UA_STATUSCODE_BADOUTOFSERVICE));
@@ -45,6 +56,8 @@ START_TEST(StateChangesUpdateTargetsOnce) {
                                          UA_STATUSCODE_GOOD);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(readerNotifications, 1);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
     assertTarget(true, 77, UA_STATUSCODE_GOOD);
 } END_TEST
 

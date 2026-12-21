@@ -206,6 +206,26 @@ pubSubStateVariableDataSourceRead(UA_Server *server, const UA_NodeId *sessionId,
 }
 
 static UA_StatusCode
+setPubSubComponentState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                        UA_PubSubState target) {
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        return UA_PubSubConnection_setPubSubState(psm, (UA_PubSubConnection*)head, target);
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        return UA_WriterGroup_setPubSubState(psm, (UA_WriterGroup*)head, target);
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        return UA_ReaderGroup_setPubSubState(psm, (UA_ReaderGroup*)head, target);
+    case UA_PUBSUBCOMPONENT_DATASETREADER:
+        return UA_DataSetReader_setPubSubState(psm, (UA_DataSetReader*)head, target,
+                                               UA_STATUSCODE_GOOD);
+    case UA_PUBSUBCOMPONENT_DATASETWRITER:
+        return UA_DataSetWriter_setPubSubState(psm, (UA_DataSetWriter*)head, target);
+    default:
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    }
+}
+
+static UA_StatusCode
 setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
                        UA_Boolean enabled) {
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -228,10 +248,8 @@ setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
     /* The information-model method is intentionally not idempotent. */
     if(enabled != (head->state == UA_PUBSUBSTATE_DISABLED))
         return UA_STATUSCODE_BADINVALIDSTATE;
-    return UA_PubSubComponent_setPubSubState(
-        psm, head,
-        enabled ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED,
-        UA_STATUSCODE_GOOD);
+    return setPubSubComponentState(psm, head, enabled ? UA_PUBSUBSTATE_OPERATIONAL :
+                                                       UA_PUBSUBSTATE_DISABLED);
 }
 
 static UA_StatusCode
@@ -1342,8 +1360,7 @@ disablePubSubComponent(UA_PubSubManager *psm, const UA_NodeId nodeId) {
     UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &nodeId);
     if(!head)
         return UA_STATUSCODE_GOOD;
-    return UA_PubSubComponent_setPubSubState(psm, head,
-                                             UA_PUBSUBSTATE_DISABLED, UA_STATUSCODE_GOOD);
+    return setPubSubComponentState(psm, head, UA_PUBSUBSTATE_DISABLED);
 }
 
 static UA_StatusCode
