@@ -27,56 +27,52 @@
 /**
  * PubSub State Machine
  * --------------------
- * 
- * The following table described the behaviour of components expected during
- * state changes and also the integration which is expected between the
- * components.
  *
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
- * |**Component**   |       |**Disabled**        |**Paused**      |**Pre-Operational** |**Operational** |**Error**       |
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
- * |PubSubConnection|Trigger|Manual disable      |Connection      |Manual enable ||    |Pre-Operational |Unrecoverable   |
- * |                |       |                    |enabled but the |Recoverable abort of|&& Connected    |abort of the    |
- * |                |       |                    |server is not   |EventLoop connection|EventLoop       |EventLoop       |
- * |                |       |                    |running.        |                    |connection      |connection ||   |
- * |                |       |                    |                |                    |                |Internal Error  |
- * |                +-------+--------------------+----------------+--------------------+----------------+----------------+
- * |                |Action |The underlying      |                |Start the async     |                |Same as the     |
- * |                |       |connection is closed|                |opening of the      |                |Disabled case   |
- * |                |       |(async). Immediately|                |underlying EventLoop|                |                |
- * |                |       |set the EventLoop   |                |connection.         |                |                |
- * |                |       |connection context  |                |Automatically switch|                |                |
- * |                |       |pointer to NULL. So |                |to operational when |                |                |
- * |                |       |that the            |                |the EventLoop       |                |                |
- * |                |       |PubSubConnection can|                |connection is fully |                |                |
- * |                |       |be freed without    |                |open. This can only |                |                |
- * |                |       |waiting for the     |                |be signaled by the  |                |                |
- * |                |       |EventLoop connection|                |underlying EventLoop|                |                |
- * |                |       |to finish closing.  |                |connection in the   |                |                |
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
- * |WriterGroup     |Trigger|Manual disable      |WG is enabled &&|WG is enabled &&    |WG is enabled &&|Internal error  |
- * |                |       |                    |PubSubConnection|PubSubConnection    |PubSubConnection|                |
- * |                |       |                    |not enabled     |Pre-Operational     |Operational     |                |
- * |                +-------+--------------------+----------------+--------------------+----------------+----------------+
- * |                |Action |Publish callback    |Publish callback|Publish callback    |Publish callback|Publish callback|
- * |                |       |deregistered        |deregistered    |deregistered        |registered      |deregistered    |
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
- * |DataSetWriter   |Trigger|Manual disable      |DSW enabled &&  |DSW enabled && WG   |DSW enabled &&  |Internal error  |
- * |                |       |                    |WG is not       |Pre-Operational     |WG is           |                |
- * |                |       |                    |enabled         |                    |Operational     |                |
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
- * |ReaderGroup     |Trigger|Manual disable      |RG enabled &&   |RG enabled &&       |RG enabled &&   |Internal error  |
- * |                |       |                    |PubSubConnection|(PubSubConnection   |PubSubConnection|                |
- * |                |       |                    |not enabled     |Pre-Operational ||  |Operational &&  |                |
- * |                |       |                    |                |RG-connection not   |RG-connection   |                |
- * |                |       |                    |                |fully established)  |established     |                |
- * |                +-------+--------------------+----------------+--------------------+----------------+----------------+
- * |                |Action |RG connection       |RG connection   |RG connection       |RG connection   |RG connection   |
- * |                |       |disconnected        |disconnected    |connected           |connected       |disconnected    |
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
- * |DataSetReader   |Trigger|Manual disable      |DSR enabled &&  |DSR enabled && RG   |DSR enabled &&  |Internal error  |
- * |                |       |                    |RG not enabled  |Pre-Operational     |RG Operational  |                |
- * +----------------+-------+--------------------+----------------+--------------------+----------------+----------------+
+ * Read the _setPubSubState functions from the connection down to the
+ * WriterGroup or ReaderGroup, then to the individual writers or readers.
+ * Each function decides the state of one component. The application can
+ * replace that decision with a custom state machine.
+ *
+ * The target state is a request. Disabled and Error stop a component.
+ * Paused, PreOperational and Operational all mean that it is enabled.
+ * For these three requests the built-in state machine checks what the
+ * component can do now, given its parent and its own resources.
+ *
+ * For example, disabling a connection pauses an enabled WriterGroup.
+ * When the connection becomes Operational again, the group can resume.
+ * A writer that the application disabled stays Disabled throughout.
+ * This is why a parent passes each child's current state as its target.
+ *
+ * +--------------------+-----------------------+-----------------------+-----------------------+
+ * | Enabled component  | Paused                | PreOperational        | Operational           |
+ * +====================+=======================+=======================+=======================+
+ * | PubSubConnection   | PubSubManager has     | The built-in machine  | Manager started. Open |
+ * |                    | not started.          | skips this state.     | channels as needed.   |
+ * +--------------------+-----------------------+-----------------------+-----------------------+
+ * | WriterGroup        | Manager or connection | Waiting for the first | Register the publish  |
+ * |                    | unavailable. Stop     | security token when   | callback.             |
+ * |                    | publishing.           | security is enabled.  |                       |
+ * +--------------------+-----------------------+-----------------------+-----------------------+
+ * | DataSetWriter      | WriterGroup disabled, | WriterGroup is        | WriterGroup is        |
+ * |                    | paused or in error.   | PreOperational.       | Operational.          |
+ * +--------------------+-----------------------+-----------------------+-----------------------+
+ * | ReaderGroup        | Manager or connection | Waiting for a         | A matching message    |
+ * |                    | unavailable. Close    | matching message.     | has been received.    |
+ * |                    | group channels.       |                       |                       |
+ * +--------------------+-----------------------+-----------------------+-----------------------+
+ * | DataSetReader      | ReaderGroup disabled, | ReaderGroup is        | ReaderGroup is        |
+ * |                    | paused or in error.   | PreOperational.       | Operational. Start    |
+ * |                    |                       |                       | configured timeout.   |
+ * +--------------------+-----------------------+-----------------------+-----------------------+
+ *
+ * A parent state change alone leaves Disabled and Error components stopped.
+ * The built-in state machines close their channels and remove their timers.
+ * Each writer releases its hold on the PublishedDataSet configuration.
+ * Readers apply the configured fallback or mark their targets BadOutOfService
+ * on disable and BadNoCommunication on error.
+ *
+ * A channel can finish closing asynchronously. The PubSubManager waits
+ * for the last close before it reports STOPPED.
  */
 
 _UA_BEGIN_DECLS
@@ -125,6 +121,13 @@ UA_PubSubState_isEnabled(UA_PubSubState state) {
             state != UA_PUBSUBSTATE_ERROR);
 }
 
+/* An enabled reader or writer follows its group. While the group is
+ * unavailable, pause the child so it can resume without another enable. */
+static UA_INLINE UA_PubSubState
+UA_PubSubState_fromParent(UA_PubSubState parent) {
+    return UA_PubSubState_isEnabled(parent) ? parent : UA_PUBSUBSTATE_PAUSED;
+}
+
 /* All PubSubComponents share the same header structure */
 
 typedef struct {
@@ -132,7 +135,7 @@ typedef struct {
     UA_PubSubComponentType componentType;
     UA_PubSubState state;
     UA_String logIdString; /* Precomputed logging prefix */
-    UA_Boolean transientState; /* We are in the middle of a state update */
+    UA_Byte stateChangeDepth; /* Nested transitions of this component */
 } UA_PubSubComponentHead;
 
 /* Resolve the current assignment on each use. Pair success with popSession. */
@@ -140,11 +143,13 @@ UA_StatusCode
 UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head);
 
 void
-UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+UA_PubSubComponent_beforeStateChange(UA_Server *server, UA_PubSubComponentHead *head,
                                      UA_PubSubState *target);
-void
-UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
-                                     UA_StatusCode status);
+
+UA_Boolean
+UA_PubSubComponent_endStateChange(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                                  UA_PubSubState oldState, UA_StatusCode reason);
+
 UA_StatusCode
 UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
                                    UA_Boolean removing);
@@ -565,7 +570,7 @@ UA_StatusCode
 DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                     size_t targetsSize, const UA_FieldTargetDataType *targets);
 
-/* Returns an error reason if the target state is `Error` */
+/* The notification reason is independent of target write failures. */
 UA_StatusCode
 UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                 UA_PubSubState targetState, UA_StatusCode errorReason);
@@ -620,16 +625,6 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
 
 UA_StatusCode
 UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg);
-
-UA_StatusCode
-UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                       UA_Boolean validate);
-
-UA_Boolean
-UA_ReaderGroup_canConnect(UA_ReaderGroup *rg);
-
-void
-UA_ReaderGroup_disconnect(UA_ReaderGroup *rg);
 
 UA_StatusCode
 UA_ReaderGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_ReaderGroup *rg,
@@ -776,9 +771,19 @@ getPSM(UA_Server *server) {
 UA_StatusCode
 UA_PubSubManager_clear(UA_PubSubManager *psm);
 
+/* Both groups pause until the server and their connection are ready. */
+static UA_INLINE UA_Boolean
+UA_PubSubConnection_isReady(const UA_PubSubManager *psm, const UA_PubSubConnection *c) {
+    return psm->drv.state == UA_LIFECYCLESTATE_STARTED &&
+        c->head.state == UA_PUBSUBSTATE_OPERATIONAL;
+}
+
 void
 UA_PubSubManager_setState(UA_PubSubManager *psm,
                           UA_LifecycleState state);
+
+void
+UA_PubSubManager_checkStopped(UA_PubSubManager *psm);
 
 UA_PubSubState
 UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
@@ -786,11 +791,6 @@ UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
 /* Find a component with a state machine in the connection hierarchy. */
 UA_PubSubComponentHead *
 UA_PubSubComponent_find(UA_PubSubManager *psm, const UA_NodeId *id);
-
-UA_StatusCode
-UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, UA_PubSubComponentHead *component,
-                                  UA_PubSubState targetState,
-                                  UA_StatusCode errorReason);
 
 UA_StatusCode
 UA_PubSubManager_reserveIds(UA_PubSubManager *psm, UA_NodeId sessionId,

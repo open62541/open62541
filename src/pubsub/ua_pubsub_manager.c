@@ -40,31 +40,6 @@ UA_PubSubState_name(UA_PubSubState state) {
     return pubSubStateNames[state];
 }
 
-UA_StatusCode
-UA_PubSubComponent_setPubSubState(UA_PubSubManager *psm, UA_PubSubComponentHead *component,
-                                  UA_PubSubState targetState,
-                                  UA_StatusCode errorReason) {
-    switch(component->componentType) {
-    case UA_PUBSUBCOMPONENT_CONNECTION:
-        return UA_PubSubConnection_setPubSubState(
-            psm, (UA_PubSubConnection*)component, targetState);
-    case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        return UA_WriterGroup_setPubSubState(
-            psm, (UA_WriterGroup*)component, targetState);
-    case UA_PUBSUBCOMPONENT_READERGROUP:
-        return UA_ReaderGroup_setPubSubState(
-            psm, (UA_ReaderGroup*)component, targetState);
-    case UA_PUBSUBCOMPONENT_DATASETREADER:
-        return UA_DataSetReader_setPubSubState(
-            psm, (UA_DataSetReader*)component, targetState, errorReason);
-    case UA_PUBSUBCOMPONENT_DATASETWRITER:
-        return UA_DataSetWriter_setPubSubState(
-            psm, (UA_DataSetWriter*)component, targetState);
-    default:
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
-}
-
 void
 UA_PubSubComponentHead_clear(UA_PubSubComponentHead *psch) {
     UA_NodeId_clear(&psch->identifier);
@@ -136,19 +111,36 @@ UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *
 }
 
 void
-UA_PubSubComponent_beforeStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
+UA_PubSubComponent_beforeStateChange(UA_Server *server, UA_PubSubComponentHead *head,
                                      UA_PubSubState *target) {
     if(server->config.pubSubConfig.beforeStateChangeCallback)
         UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
             beforeStateChangeCallback(server, head->identifier, target));
+
+    /* Requests from the before callback complete before we take the state
+     * snapshot. During the machine itself, synchronous transport callbacks
+     * only record channel changes and nested transitions defer notification. */
+    head->stateChangeDepth++;
 }
 
-void
-UA_PubSubComponent_notifyStateChange(UA_Server *server, const UA_PubSubComponentHead *head,
-                                     UA_StatusCode status) {
-    if(server->config.pubSubConfig.stateChangeCallback)
-        UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
-            stateChangeCallback(server, head->identifier, head->state, status));
+UA_Boolean
+UA_PubSubComponent_endStateChange(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                                  UA_PubSubState oldState, UA_StatusCode reason) {
+    UA_Server *server = psm->drv.server;
+    /* Notify after leaving the machine. A request from the notification
+     * callback starts a new transition. */
+    UA_assert(head->stateChangeDepth > 0);
+    head->stateChangeDepth--;
+    UA_Boolean changed = !head->stateChangeDepth && head->state != oldState;
+    if(changed) {
+        UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB, "%S%s -> %s",
+                    head->logIdString, UA_PubSubState_name(oldState),
+                    UA_PubSubState_name(head->state));
+        if(server->config.pubSubConfig.stateChangeCallback)
+            UA_SESSION_CALLBACK(server, server->config.pubSubConfig.
+                stateChangeCallback(server, head->identifier, head->state, reason));
+    }
+    return changed;
 }
 
 UA_StatusCode
@@ -776,37 +768,36 @@ UA_Server_getPubSubComponentChildren(UA_Server *server, UA_NodeId componentId,
     return res;
 }
 
+/* Channel closure can be asynchronous. Only the last close completes a
+ * pending shutdown. A channel can also close during normal operation. */
+void
+UA_PubSubManager_checkStopped(UA_PubSubManager *psm) {
+    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPING)
+        return;
+
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry) {
+        if(c->sendChannel || c->recvChannelsSize)
+            return;
+        UA_WriterGroup *wg;
+        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
+            if(wg->sendChannel)
+                return;
+        }
+        UA_ReaderGroup *rg;
+        LIST_FOREACH(rg, &c->readerGroups, listEntry) {
+            if(rg->recvChannelsSize)
+                return;
+        }
+    }
+    psm->drv.state = UA_LIFECYCLESTATE_STOPPED;
+}
+
 void
 UA_PubSubManager_setState(UA_PubSubManager *psm, UA_LifecycleState state) {
-    if(state == UA_LIFECYCLESTATE_STOPPED)
-        state = UA_LIFECYCLESTATE_STOPPING;
-
-    /* Check if all connections are closed if we are started */
-    if(state == UA_LIFECYCLESTATE_STOPPING) {
-        UA_PubSubConnection *c;
-        TAILQ_FOREACH(c, &psm->connections, listEntry) {
-            if(c->sendChannel != 0 || c->recvChannelsSize > 0)
-                goto set_state;
-
-            UA_WriterGroup *wg;
-            LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-                if(wg->sendChannel > 0)
-                    goto set_state;
-            }
-
-            UA_ReaderGroup *rg;
-            LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-                if(rg->recvChannelsSize > 0)
-                    goto set_state;
-            }
-        }
-
-        /* No open connections -> stopped */
-        state = UA_LIFECYCLESTATE_STOPPED;
-    }
-
- set_state:
-    psm->drv.state = state;
+    psm->drv.state = (state == UA_LIFECYCLESTATE_STOPPED) ?
+        UA_LIFECYCLESTATE_STOPPING : state;
+    UA_PubSubManager_checkStopped(psm);
 }
 
 UA_PubSubState

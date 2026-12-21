@@ -20,6 +20,12 @@
 #include "ua_pubsub_keystorage.h"
 #endif
 
+static UA_StatusCode
+UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_Boolean validate);
+
+static void
+UA_ReaderGroup_disconnect(UA_ReaderGroup *rg);
+
 UA_ReaderGroup *
 UA_ReaderGroup_find(UA_PubSubManager *psm, const UA_NodeId id) {
     if(!psm)
@@ -294,31 +300,30 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     return UA_STATUSCODE_GOOD;
 }
 
+static void
+UA_ReaderGroup_stop(UA_ReaderGroup *rg) {
+    UA_ReaderGroup_disconnect(rg);
+    rg->hasReceived = false;
+}
+
 UA_StatusCode
 UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                               UA_PubSubState targetState) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
     if(rg->deleteFlag && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, rg,
-                              "The ReaderGroup is being deleted. Can only be disabled.");
+        UA_LOG_WARNING_PUBSUB(psm->logging, rg, "Can only disable a component pending deletion");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Callback to modify the WriterGroup config and change the targetState
-     * before the state machine executes */
+    /* The application can change the target state in beforeStateChangeCallback
+     * and update the configuration while disabled. Read the state afterwards. */
     UA_Server *server = psm->drv.server;
     UA_PubSubComponent_beforeStateChange(server, &rg->head, &targetState);
-
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = rg->head.state;
     UA_PubSubConnection *connection = rg->linkedConnection;
 
-    /* Are we doing a top-level state update or recursively? */
-    UA_Boolean isTransient = rg->head.transientState;
-    rg->head.transientState = true;
-
-    /* Custom state machine */
+    /* A custom state machine manages the ReaderGroup's own resources.
+     * The common finalization below still takes care of its children. */
     if(rg->config.customStateMachine) {
         UA_SESSION_CALLBACK(server,
             ret = rg->config.customStateMachine(server, rg->head.identifier, rg->config.context,
@@ -332,38 +337,29 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     case UA_PUBSUBSTATE_DISABLED:
     case UA_PUBSUBSTATE_ERROR:
         rg->head.state = targetState;
-        UA_ReaderGroup_disconnect(rg);
-        rg->hasReceived = false;
+        UA_ReaderGroup_stop(rg);
         break;
 
         /* Enabled */
     case UA_PUBSUBSTATE_PAUSED:
     case UA_PUBSUBSTATE_PREOPERATIONAL:
     case UA_PUBSUBSTATE_OPERATIONAL:
-        if(psm->drv.state != UA_LIFECYCLESTATE_STARTED) {
-            /* Avoid repeat warnings */
-            if(oldState != UA_PUBSUBSTATE_PAUSED) {
+        if(!UA_PubSubConnection_isReady(psm, connection)) {
+            if(psm->drv.state != UA_LIFECYCLESTATE_STARTED && oldState != UA_PUBSUBSTATE_PAUSED)
                 UA_LOG_WARNING_PUBSUB(psm->logging, rg,
                                       "Cannot enable the ReaderGroup while the "
                                       "server is not running -> Paused State");
-            }
             rg->head.state = UA_PUBSUBSTATE_PAUSED;
             UA_ReaderGroup_disconnect(rg);
-            break;
-        }
-
-        /* Connection is not operational -> ReaderGroup paused */
-        if(connection->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
-            UA_ReaderGroup_disconnect(rg);
-            rg->head.state = UA_PUBSUBSTATE_PAUSED;
             break;
         }
 
         /* Connect RG-specific connections. For example for MQTT. */
-        if(UA_ReaderGroup_canConnect(rg))
-            ret = UA_ReaderGroup_connect(psm, rg, false);
+        ret = UA_ReaderGroup_connect(psm, rg, false);
 
-        /* Preoperational until a message was received */
+        /* UA_ReaderGroup_process sets hasReceived on the first matching
+         * message and runs this state machine again before delivery. A pause
+         * preserves that history. Disable and Error reset it. */
         rg->head.state = (rg->hasReceived) ?
             UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_PREOPERATIONAL;
         break;
@@ -377,39 +373,23 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     /* Failure */
     if(ret != UA_STATUSCODE_GOOD) {
         rg->head.state = UA_PUBSUBSTATE_ERROR;
-        UA_ReaderGroup_disconnect(rg);
-        rg->hasReceived = false;
+        UA_ReaderGroup_stop(rg);
     }
 
  finalize_state_machine:
-
-    /* Only the top-level state update (if recursive calls are happening)
-     * notifies the application and updates Reader and WriterGroups */
-    rg->head.transientState = isTransient;
-    if(rg->head.transientState)
+    /* Only the outermost call reports a change to the application. */
+    if(!UA_PubSubComponent_endStateChange(psm, &rg->head, oldState, ret))
         return ret;
 
-    /* No state change has happened */
-    if(rg->head.state == oldState)
-        return ret;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, rg, "%s -> %s",
-                       UA_PubSubState_name(oldState),
-                       UA_PubSubState_name(rg->head.state));
-
-    /* Inform application about state change */
-    UA_PubSubComponent_notifyStateChange(server, &rg->head, ret);
-
-    /* Children evaluate their state machine after the state change of the parent.
-     * Keep the current child state as the target state for the child. */
-    UA_DataSetReader *dsr;
-    LIST_FOREACH(dsr, &rg->readers, listEntry)
+    /* Pass each child's current state as its target. Enabled children
+     * can resume with their parent while disabled children stay disabled. */
+    UA_DataSetReader *dsr, *next;
+    LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, next)
         UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
 
-    /* Update the PubSubManager state. It will go from STOPPING to STOPPED when
-     * the last socket has closed. */
-    UA_PubSubManager_setState(psm, psm->drv.state);
-
+    /* During shutdown the last channel may just have closed. Recheck
+     * whether the PubSubManager can move from STOPPING to STOPPED. */
+    UA_PubSubManager_checkStopped(psm);
     return ret;
 }
 
@@ -1044,27 +1024,21 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     lockServer(server);
 
-    /* The connection is closing in the EventLoop. This is the last callback
-     * from that connection. Clean up the SecureChannel in the client. */
+    /* This is the last callback for the channel. Detach it before checking
+     * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
         /* Reset the connection identifiers */
         UA_ReaderGroup_detachConnection(psm, rg, cm, connectionId);
 
-        /* PSC marked for deletion and the last EventLoop connection has closed */
-        if(rg->deleteFlag && rg->recvChannelsSize == 0) {
+        /* Complete pending removal, or recover an unexpected close. Do not
+         * reopen a channel closed synchronously by the state machine. */
+        if(rg->deleteFlag && rg->recvChannelsSize == 0)
             UA_ReaderGroup_remove(psm, rg);
-            /* The last channel may have closed while deletion was pending. */
-            UA_PubSubManager_setState(psm, psm->drv.state);
-            unlockServer(server);
-            return;
-        }
+        else if(!rg->head.stateChangeDepth &&
+                UA_PubSubState_isEnabled(rg->head.state))
+            UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
 
-        /* Reconnect if still operational */
-        UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-
-        /* Switch the psm state from stopping to stopped once the last
-         * connection has closed */
-        UA_PubSubManager_setState(psm, psm->drv.state);
+        UA_PubSubManager_checkStopped(psm);
 
         unlockServer(server);
         return;
@@ -1082,8 +1056,9 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    /* The connection has opened - set the ReaderGroup to operational */
-    UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+    /* A synchronous open is already part of the current transition. */
+    if(!rg->head.stateChangeDepth)
+        UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
 
     /* No message received */
     if(msg.length == 0) {
@@ -1191,7 +1166,7 @@ UA_ReaderGroup_connectMQTT(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     return res;
 }
 
-void
+static void
 UA_ReaderGroup_disconnect(UA_ReaderGroup *rg) {
     UA_PubSubConnection *c = rg->linkedConnection;
     if(!c)
@@ -1202,19 +1177,14 @@ UA_ReaderGroup_disconnect(UA_ReaderGroup *rg) {
     }
 }
 
-UA_Boolean
-UA_ReaderGroup_canConnect(UA_ReaderGroup *rg) {
-    return rg->recvChannelsSize == 0;
-}
-
-UA_StatusCode
+static UA_StatusCode
 UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_Boolean validate) {
     UA_Server *server = psm->drv.server;
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Is this a ReaderGroup with custom TransportSettings beyond the
-     * PubSubConnection? */
-    if(rg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
+    /* Shared transports are managed by the connection. */
+    if(rg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY ||
+       (!validate && rg->recvChannelsSize))
         return UA_STATUSCODE_GOOD;
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;

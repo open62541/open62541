@@ -69,37 +69,29 @@ UA_DataSetWriterConfig_clear(UA_DataSetWriterConfig *pdsConfig) {
 }
 
 static void
-UA_DataSetWriter_freezeConfiguration(UA_DataSetWriter *dsw) {
-    if(dsw->configurationFrozen)
+UA_DataSetWriter_setConfigurationFrozen(UA_DataSetWriter *dsw, UA_Boolean frozen) {
+    if(dsw->configurationFrozen == frozen)
         return;
-    dsw->configurationFrozen = true;
+    dsw->configurationFrozen = frozen;
     UA_PublishedDataSet *pds = dsw->connectedDataSet;
-    if(!pds) /* Skip for heartbeat writers */
+    if(!pds) /* Heartbeat writer */
         return;
-    pds->configurationFreezeCounter++;
-}
-
-static void
-UA_DataSetWriter_unfreezeConfiguration(UA_DataSetWriter *dsw) {
-    if(!dsw->configurationFrozen)
-        return;
-    dsw->configurationFrozen = false;
-    UA_PublishedDataSet *pds = dsw->connectedDataSet;
-    if(!pds) /* Skip for heartbeat writers */
-        return;
-    pds->configurationFreezeCounter--;
+    if(frozen)
+        pds->configurationFreezeCounter++;
+    else
+        pds->configurationFreezeCounter--;
 }
 
 UA_StatusCode
 UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
                                 UA_PubSubState targetState) {
-    /* Callback to modify the WriterGroup config and change the targetState
-     * before the state machine executes */
+    /* The application can change the target state in beforeStateChangeCallback
+     * and update the configuration while disabled. Read the state afterwards. */
     UA_Server *server = psm->drv.server;
     UA_PubSubComponent_beforeStateChange(server, &dsw->head, &targetState);
-
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = dsw->head.state;
+
     UA_WriterGroup *wg = dsw->linkedWriterGroup;
     UA_assert(wg);
 
@@ -108,11 +100,6 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
         UA_SESSION_CALLBACK(server,
             res = dsw->config.customStateMachine(server, dsw->head.identifier, dsw->config.context,
                                                  &dsw->head.state, targetState));
-        if(dsw->head.state == UA_PUBSUBSTATE_DISABLED ||
-           dsw->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_DataSetWriter_unfreezeConfiguration(dsw);
-        else
-            UA_DataSetWriter_freezeConfiguration(dsw);
         goto finalize_state_machine;
     }
 
@@ -122,43 +109,31 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     case UA_PUBSUBSTATE_DISABLED:
     case UA_PUBSUBSTATE_ERROR:
         dsw->head.state = targetState;
-        UA_DataSetWriter_unfreezeConfiguration(dsw);
         break;
 
         /* Enabled */
     case UA_PUBSUBSTATE_PAUSED:
     case UA_PUBSUBSTATE_PREOPERATIONAL:
     case UA_PUBSUBSTATE_OPERATIONAL:
-        if(wg->head.state == UA_PUBSUBSTATE_DISABLED ||
-           wg->head.state == UA_PUBSUBSTATE_ERROR ||
-           wg->head.state == UA_PUBSUBSTATE_PAUSED) {
-            dsw->head.state = UA_PUBSUBSTATE_PAUSED; /* WG is disabled -> paused */
-        } else {
-            dsw->head.state = wg->head.state; /* WG is enabled -> same state */
-        }
-        UA_DataSetWriter_freezeConfiguration(dsw);
+        /* An enabled writer follows its group. Pause it while the group
+         * is unavailable so it can resume without another enable request. */
+        dsw->head.state = UA_PubSubState_fromParent(wg->head.state);
         break;
 
     default:
         dsw->head.state = UA_PUBSUBSTATE_ERROR;
         res = UA_STATUSCODE_BADINTERNALERROR;
-        UA_DataSetWriter_unfreezeConfiguration(dsw);
         break;
     }
 
  finalize_state_machine:
+    /* Both state machines keep the PublishedDataSet configuration frozen
+     * while the writer is enabled, even when paused. Other writers may
+     * still need the same DataSet after this writer releases it. */
+    UA_DataSetWriter_setConfigurationFrozen(dsw, UA_PubSubState_isEnabled(dsw->head.state));
 
-    /* No state change has happened */
-    if(dsw->head.state == oldState)
-        return res;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, dsw, "%s -> %s",
-                       UA_PubSubState_name(oldState),
-                       UA_PubSubState_name(dsw->head.state));
-
-    /* Inform application about state change */
-    UA_PubSubComponent_notifyStateChange(server, &dsw->head, res);
-
+    /* Notify the application only on a change. */
+    UA_PubSubComponent_endStateChange(psm, &dsw->head, oldState, res);
     return res;
 }
 

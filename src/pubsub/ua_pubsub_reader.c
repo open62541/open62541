@@ -743,21 +743,35 @@ updateTargetsForState(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     return result;
 }
 
+static void
+UA_DataSetReader_stop(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
+    /* Retain the last key frame while paused or waiting for the group. */
+    if(!UA_PubSubState_isEnabled(dsr->head.state)) {
+        dsr->receivedKeyFrame = false;
+        dsr->deltaFrameCounter = 0;
+    }
+    if(!dsr->msgRcvTimeoutTimerId)
+        return;
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    el->removeTimer(el, dsr->msgRcvTimeoutTimerId);
+    dsr->msgRcvTimeoutTimerId = 0;
+}
+
 UA_StatusCode
 UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                 UA_PubSubState targetState, UA_StatusCode errorReason) {
-    UA_ReaderGroup *rg = dsr->linkedReaderGroup;
-    UA_assert(rg);
-
-    /* Callback to modify the WriterGroup config and change the targetState
-     * before the state machine executes */
+    /* The application can change the target state in beforeStateChangeCallback
+     * and update the configuration while disabled. Read the state afterwards. */
     UA_Server *server = psm->drv.server;
     UA_PubSubComponent_beforeStateChange(server, &dsr->head, &targetState);
-
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = dsr->head.state;
 
-    /* Custom state machine */
+    UA_ReaderGroup *rg = dsr->linkedReaderGroup;
+    UA_assert(rg);
+
+    /* A custom reader manages its own receive timer and target updates.
+     * It still shares sequence cleanup and state notification below. */
     if(dsr->config.customStateMachine) {
         UA_SESSION_CALLBACK(server,
             res = dsr->config.customStateMachine(server, dsr->head.identifier,
@@ -774,8 +788,6 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     case UA_PUBSUBSTATE_DISABLED:
     case UA_PUBSUBSTATE_ERROR:
         dsr->head.state = targetState;
-        dsr->receivedKeyFrame = false;
-        dsr->deltaFrameCounter = 0;
         break;
 
         /* Enabled */
@@ -797,13 +809,10 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                 break;
             }
         }
-        if(rg->head.state == UA_PUBSUBSTATE_DISABLED ||
-           rg->head.state == UA_PUBSUBSTATE_ERROR ||
-           rg->head.state == UA_PUBSUBSTATE_PAUSED) {
-            dsr->head.state = UA_PUBSUBSTATE_PAUSED; /* RG is disabled -> paused */
-        } else {
-            dsr->head.state = rg->head.state; /* RG is enabled -> same state */
-        }
+
+        /* An enabled reader follows its group. Pause it while the group
+         * is unavailable so it can resume without another enable request. */
+        dsr->head.state = UA_PubSubState_fromParent(rg->head.state);
         break;
 
     default:
@@ -813,13 +822,9 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         break;
     }
 
-    /* Only keep the timeout callback if the reader is operational */
-    if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-       dsr->msgRcvTimeoutTimerId != 0) {
-        UA_EventLoop *el = psm->drv.server->config.eventLoop;
-        el->removeTimer(el, dsr->msgRcvTimeoutTimerId);
-        dsr->msgRcvTimeoutTimerId = 0;
-    }
+    /* Only an Operational reader can time out waiting for a message. */
+    if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
+        UA_DataSetReader_stop(psm, dsr);
 
     /* Start receive-timeout monitoring when the reader becomes Operational,
      * including readers that have not yet received their first message. */
@@ -832,15 +837,9 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                      UA_TIMERPOLICY_CURRENTTIME, &dsr->msgRcvTimeoutTimerId);
     }
 
- finalize_state_machine:
-
-    /* No state change has happened */
-    if(dsr->head.state == oldState)
-        return res;
-
-    /* Update target values once when the built-in state machine enters an
-     * inactive state. Custom state machines manage their own target updates. */
-    if(!dsr->config.customStateMachine &&
+    /* Apply the fallback value or status once on entry into each inactive
+     * state. Re-evaluating the same state must leave later writes intact. */
+    if(dsr->head.state != oldState &&
        (dsr->head.state == UA_PUBSUBSTATE_DISABLED ||
         dsr->head.state == UA_PUBSUBSTATE_PAUSED ||
         dsr->head.state == UA_PUBSUBSTATE_ERROR)) {
@@ -849,17 +848,14 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
             res = targetResult;
     }
 
-    UA_LOG_INFO_PUBSUB(psm->logging, dsr, "%s -> %s",
-                       UA_PubSubState_name(oldState),
-                       UA_PubSubState_name(dsr->head.state));
-
-    /* Forget stream history on disable; retain it across receive timeouts. */
-    if(dsr->head.state == UA_PUBSUBSTATE_DISABLED)
+ finalize_state_machine:
+    /* Forget stream history on disable, retain it across receive timeouts. */
+    if(dsr->head.state != oldState && dsr->head.state == UA_PUBSUBSTATE_DISABLED)
         clearSequences(dsr);
 
-    /* Inform application about state change */
-    UA_PubSubComponent_notifyStateChange(server, &dsr->head, errorReason);
-                                
+    /* Report the cause of the transition (e.g. a receive timeout) even
+     * if a target write failed. Return the write error to the caller. */
+    UA_PubSubComponent_endStateChange(psm, &dsr->head, oldState, errorReason);
     return res;
 }
 
@@ -909,8 +905,7 @@ UA_DataSetReader_handleMessageReceiveTimeout(void *application /* UA_PubSubManag
     UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "Message receive timeout occurred");
 
     lockServer(psm->drv.server);
-    UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR,
-                                    UA_STATUSCODE_BADTIMEOUT);
+    UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR, UA_STATUSCODE_BADTIMEOUT);
     unlockServer(psm->drv.server);
 }
 

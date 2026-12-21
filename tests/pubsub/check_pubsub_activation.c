@@ -280,6 +280,145 @@ START_TEST(ReaderActivationReportsFailure) {
     }
 } END_TEST
 
+static UA_NodeId observedConnection, expectedConnectionSession;
+static unsigned beforeCount, afterCount;
+static UA_StatusCode transitionStatus;
+
+static void
+beforeConnectionTransition(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    if(!UA_NodeId_equal(&id, &observedConnection))
+        return;
+    ck_assert(UA_NodeId_equal(&currentSession(s)->sessionId, &expectedConnectionSession));
+    beforeCount++;
+}
+
+static void
+afterConnectionTransition(UA_Server *s, UA_NodeId id, UA_PubSubState state,
+                    UA_StatusCode status) {
+    if(!UA_NodeId_equal(&id, &observedConnection))
+        return;
+    ck_assert(UA_NodeId_equal(&currentSession(s)->sessionId, &expectedConnectionSession));
+    afterCount++;
+    transitionStatus = status;
+}
+
+static UA_StatusCode
+rejectOpen(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
+           void *application, void *context,
+           UA_ConnectionManager_connectionCallback callback) {
+    return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+}
+
+START_TEST(SynchronousTransportTransition) {
+    /* The test transport reports ESTABLISHED and CLOSING inline. */
+    UA_ConnectionManager *cm = testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_ptr_eq(c->cm, cm);
+    observedConnection = c->head.identifier;
+    ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, observedConnection),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(c->recvChannelsSize, 0);
+
+    UA_NodeId caller;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &caller), UA_STATUSCODE_GOOD);
+    if(_i == 1)
+        cm->openConnection = rejectOpen;
+    expectedConnectionSession = caller;
+    beforeCount = afterCount = 0;
+    transitionStatus = UA_STATUSCODE_BADINTERNALERROR;
+    server->config.pubSubConfig.beforeStateChangeCallback = beforeConnectionTransition;
+    server->config.pubSubConfig.stateChangeCallback = afterConnectionTransition;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+
+    UA_StatusCode res = UA_Server_enablePubSubConnection(server, observedConnection);
+    ck_assert_uint_eq(c->head.stateChangeDepth, 0);
+    ck_assert(UA_NodeId_equal(&currentSession(server)->sessionId, &caller));
+    ck_assert_uint_eq(res, _i == 1 ? UA_STATUSCODE_BADCOMMUNICATIONERROR : UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(transitionStatus, res);
+    ck_assert_uint_eq(beforeCount, 1);
+    ck_assert_uint_eq(afterCount, 1);
+    ck_assert_uint_eq(c->head.state, _i == 1 ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c->recvChannelsSize, _i == 1 ? 0 : 1);
+
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionStackDepth, 0);
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
+/* Exercise a separate unicast send channel as well as a shared receive
+ * channel. The test transport can close either one without a disable. */
+static UA_WriterGroup *
+addUnicastGroup(UA_PubSubConnection *c) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4841/")};
+    UA_DatagramWriterGroupTransport2DataType transport;
+    UA_DatagramWriterGroupTransport2DataType_init(&transport);
+    UA_ExtensionObject_setValue(&transport.address, &address,
+                                &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    UA_WriterGroupConfig config = {0};
+    config.name = UA_STRING("Unicast");
+    config.publishingInterval = 100;
+    config.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    UA_ExtensionObject_setValue(&config.transportSettings, &transport,
+                                &UA_TYPES[UA_TYPES_DATAGRAMWRITERGROUPTRANSPORT2DATATYPE]);
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &config, &id),
+                      UA_STATUSCODE_GOOD);
+    return UA_WriterGroup_find(getPSM(server), id);
+}
+
+enum { REOPEN_CONNECTION, FAIL_CONNECTION, REOPEN_GROUP, FAIL_GROUP };
+
+START_TEST(UnexpectedChannelClose) {
+    UA_ConnectionManager *cm = testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    UA_WriterGroup *wg = _i >= REOPEN_GROUP ? addUnicastGroup(c) : NULL;
+    if(wg)
+        ck_assert_uint_eq(UA_Server_enableWriterGroup(server, wg->head.identifier), UA_STATUSCODE_GOOD);
+    UA_PubSubComponentHead *head = wg ? &wg->head : &c->head;
+    uintptr_t channel = wg ? wg->sendChannel : c->recvChannels[0];
+    ck_assert_uint_ne(channel, 0);
+    ck_assert_uint_eq(head->state, UA_PUBSUBSTATE_OPERATIONAL);
+    UA_Boolean fail = (_i == FAIL_CONNECTION || _i == FAIL_GROUP);
+    if(fail)
+        cm->openConnection = rejectOpen;
+
+    observedConnection = head->identifier;
+    expectedConnectionSession = server->adminSession.sessionId;
+    beforeCount = afterCount = 0;
+    transitionStatus = UA_STATUSCODE_GOOD;
+    server->config.pubSubConfig.beforeStateChangeCallback = beforeConnectionTransition;
+    server->config.pubSubConfig.stateChangeCallback = afterConnectionTransition;
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, channel, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(beforeCount, 1);
+    ck_assert_uint_eq(afterCount, fail);
+    ck_assert_uint_eq(head->state, fail ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(transitionStatus, fail ? UA_STATUSCODE_BADCOMMUNICATIONERROR :
+                                             UA_STATUSCODE_GOOD);
+    if(wg) {
+        ck_assert_uint_eq(wg->sendChannel == 0, fail);
+        ck_assert_uint_eq(wg->publishCallbackId == 0, fail);
+    } else {
+        ck_assert_uint_eq(c->recvChannelsSize, fail ? 0 : 1);
+        if(fail)
+            ck_assert_uint_eq(LIST_FIRST(&c->readerGroups)->head.state, UA_PUBSUBSTATE_PAUSED);
+    }
+    ck_assert_uint_eq(server->sessionStackDepth, 0);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(c->recvChannelsSize, 0);
+    if(wg)
+        ck_assert_uint_eq(wg->sendChannel, 0);
+} END_TEST
+
 START_TEST(ReaderActivationWaitsForTransportClose) {
     uintptr_t pending = 0;
     UA_ConnectionManager *cm = testTransport("udp", &pending);
@@ -331,6 +470,8 @@ int main(void) {
     tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
     tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);
     tcase_add_loop_test(tc_validation, ReaderActivationReportsFailure, 0, 2);
+    tcase_add_loop_test(tc_validation, SynchronousTransportTransition, 0, 2);
+    tcase_add_loop_test(tc_validation, UnexpectedChannelClose, 0, 4);
     tcase_add_test(tc_validation, ReaderActivationWaitsForTransportClose);
     suite_add_tcase(s, tc_validation);
 

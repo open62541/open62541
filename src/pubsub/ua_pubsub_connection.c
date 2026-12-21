@@ -15,15 +15,9 @@
 
 #ifdef UA_ENABLE_PUBSUB /* conditional compilation */
 
-static UA_Boolean
-UA_PubSubConnection_canConnect(UA_PubSubConnection *c);
-
 static UA_StatusCode
 UA_PubSubConnection_connect(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_Boolean validate);
-
-static void
-UA_PubSubConnection_disconnect(UA_PubSubConnection *c);
 
 UA_StatusCode
 UA_PubSubConnectionConfig_copy(const UA_PubSubConnectionConfig *src,
@@ -253,8 +247,7 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     UA_free(c);
 
     /* Complete a pending manager shutdown after the last connection is gone */
-    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING)
-        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPING);
+    UA_PubSubManager_checkStopped(psm);
 
     return UA_STATUSCODE_GOOD;
 
@@ -318,27 +311,26 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
     }
 }
 
+static void
+UA_PubSubConnection_disconnect(UA_PubSubConnection *c);
+
 UA_StatusCode
 UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c,
                                    UA_PubSubState targetState) {
     if(c->deleteFlag && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, c,
-                              "The connection is being deleted. Can only be disabled.");
+        UA_LOG_WARNING_PUBSUB(psm->logging, c, "Can only disable a component pending deletion");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Callback to modify the WriterGroup config and change the targetState
-     * before the state machine executes */
+    /* The application can change the target state in beforeStateChangeCallback
+     * and update the configuration while disabled. Read the state afterwards. */
     UA_Server *server = psm->drv.server;
     UA_PubSubComponent_beforeStateChange(server, &c->head, &targetState);
-
-    /* Are we doing a top-level state update or recursively? */
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = c->head.state;
-    UA_Boolean isTransient = c->head.transientState;
-    c->head.transientState = true;
 
-    /* Custom state machine */
+    /* A custom state machine manages the PubSubConnection's own resources.
+     * The common finalization below still takes care of its children. */
     if(c->config.customStateMachine) {
         UA_SESSION_CALLBACK(server,
             ret = c->config.customStateMachine(server, c->head.identifier, c->config.context,
@@ -371,13 +363,11 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
                 break;
             }
 
+            /* A connection can be Operational even with no groups attached.
+             * Open send or receive channels only when a group needs them.
+             * The transport may report completion after this call returns. */
             c->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-
-            /* Whether the connection needs to connect depends on whether a
-             * ReaderGroup or WriterGroup is attached. If not, then we don't
-             * open any connections. */
-            if(UA_PubSubConnection_canConnect(c))
-                ret = UA_PubSubConnection_connect(psm, c, false);
+            ret = UA_PubSubConnection_connect(psm, c, false);
             break;
 
             /* Unknown case */
@@ -393,38 +383,22 @@ UA_PubSubConnection_setPubSubState(UA_PubSubManager *psm, UA_PubSubConnection *c
     }
 
  finalize_state_machine:
-
-    /* Only the top-level state update (if recursive calls are happening)
-     * notifies the application and updates Reader and WriterGroups */
-    c->head.transientState = isTransient;
-    if(c->head.transientState)
+    /* Only the outermost call reports a change to the application. */
+    if(!UA_PubSubComponent_endStateChange(psm, &c->head, oldState, ret))
         return ret;
 
-    /* No state change has happened */
-    if(c->head.state == oldState)
-        return ret;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, c, "%s -> %s",
-                       UA_PubSubState_name(oldState),
-                       UA_PubSubState_name(c->head.state));
-
-    /* Inform application about state change */
-    UA_PubSubComponent_notifyStateChange(server, &c->head, ret);
-
-    /* Children evaluate their state machine after the state change of the parent.
-     * Keep the current child state as the target state for the child. */
-    UA_ReaderGroup *rg;
-    LIST_FOREACH(rg, &c->readerGroups, listEntry)
+    /* Pass each child's current state as its target. Enabled children
+     * can resume with their parent while disabled children stay disabled. */
+    UA_ReaderGroup *rg, *rgNext;
+    LIST_FOREACH_SAFE(rg, &c->readerGroups, listEntry, rgNext)
         UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-
-    UA_WriterGroup *wg;
-    LIST_FOREACH(wg, &c->writerGroups, listEntry)
+    UA_WriterGroup *wg, *wgNext;
+    LIST_FOREACH_SAFE(wg, &c->writerGroups, listEntry, wgNext)
         UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
 
-    /* Update the PubSubManager state. It will go from STOPPING to STOPPED when
-     * the last socket has closed. */
-    UA_PubSubManager_setState(psm, psm->drv.state);
-
+    /* During shutdown the last channel may just have closed. Recheck
+     * whether the PubSubManager can move from STOPPING to STOPPED. */
+    UA_PubSubManager_checkStopped(psm);
     return ret;
 }
 
@@ -568,31 +542,21 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     lockServer(server);
 
-    /* The connection is closing in the EventLoop. This is the last callback
-     * from that connection. Clean up the SecureChannel in the client. */
+    /* This is the last callback for the channel. Detach it before checking
+     * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
         /* Reset the connection identifiers */
         UA_PubSubConnection_detachConnection(psm, cm, psc, connectionId);
 
-        /* PSC marked for deletion and the last EventLoop connection has closed */
-        if(psc->deleteFlag && psc->recvChannelsSize == 0 && psc->sendChannel == 0) {
+        /* Complete pending removal, or recover an unexpected close. Do not
+         * reopen a channel closed synchronously by the state machine. */
+        if(psc->deleteFlag && psc->recvChannelsSize == 0 && psc->sendChannel == 0)
             UA_PubSubConnection_delete(psm, psc);
-            /* The last channel may have closed while deletion was pending. */
-            UA_PubSubManager_setState(psm, psm->drv.state);
-            unlockServer(server);
-            return;
-        }
+        else if(!psc->head.stateChangeDepth &&
+                psc->head.state == UA_PUBSUBSTATE_OPERATIONAL)
+            UA_PubSubConnection_setPubSubState(psm, psc, psc->head.state);
 
-        /* Reconnect automatically if the connection was operational. This sets
-         * the connection state if connecting fails. Attention! If there are
-         * several send or recv channels, then the connection is only reopened if
-         * all of them close - which is usually the case. */
-        if(psc->head.state == UA_PUBSUBSTATE_OPERATIONAL)
-            UA_PubSubConnection_connect(psm, psc, false);
-
-        /* Switch the psm state from stopping to stopped once the last
-         * connection has closed */
-        UA_PubSubManager_setState(psm, psm->drv.state);
+        UA_PubSubManager_checkStopped(psm);
 
         unlockServer(server);
         return;
@@ -611,8 +575,9 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    /* Connection open, set to operational if not already done */
-    UA_PubSubConnection_setPubSubState(psm, psc, psc->head.state);
+    /* A synchronous open is already part of the current transition. */
+    if(!psc->head.stateChangeDepth)
+        UA_PubSubConnection_setPubSubState(psm, psc, psc->head.state);
 
     /* Message received */
     if(UA_LIKELY(recv && msg.length > 0))
@@ -735,7 +700,7 @@ UA_PubSubConnection_connectUDP(UA_PubSubManager *psm, UA_PubSubConnection *c,
         listen = false;
         res = c->cm->openConnection(c->cm, &kvm, psm, c, PubSubSendChannelCallback);
         if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not open an UDP recv channel");
+            UA_LOG_ERROR_PUBSUB(psm->logging, c, "Could not open a UDP send channel");
             return res;
         }
     }
@@ -813,19 +778,15 @@ UA_PubSubConnection_connectETH(UA_PubSubManager *psm, UA_PubSubConnection *c,
     return res;
 }
 
-static UA_Boolean
-UA_PubSubConnection_canConnect(UA_PubSubConnection *c) {
-    if(c->sendChannel == 0 && c->writerGroupsSize > 0)
-        return true;
-    if(c->recvChannelsSize == 0 && c->readerGroupsSize > 0)
-        return true;
-    return false;
-}
-
 static UA_StatusCode
 UA_PubSubConnection_connect(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_Boolean validate) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+
+    /* Validation checks both directions even before groups are attached. */
+    if(!validate && (c->sendChannel || !c->writerGroupsSize) &&
+       (c->recvChannelsSize || !c->readerGroupsSize))
+        return UA_STATUSCODE_GOOD;
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
     if(!el) {

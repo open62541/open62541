@@ -37,20 +37,6 @@ static UA_StatusCode
 UA_WriterGroup_connect(UA_PubSubManager *psm, UA_WriterGroup *wg,
                        UA_Boolean validate);
 
-static UA_Boolean
-UA_WriterGroup_canConnect(UA_WriterGroup *wg) {
-    /* Already connected */
-    if(wg->sendChannel != 0)
-        return false;
-
-    /* Is this a WriterGroup with custom TransportSettings beyond the
-     * PubSubConnection? */
-    if(wg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
-        return false;
-
-    return true;
-}
-
 UA_StatusCode
 UA_WriterGroup_addPublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
@@ -462,31 +448,30 @@ UA_WriterGroupConfig_clear(UA_WriterGroupConfig *writerGroupConfig) {
     memset(writerGroupConfig, 0, sizeof(UA_WriterGroupConfig));
 }
 
+static void
+UA_WriterGroup_stop(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+    UA_WriterGroup_disconnect(wg);
+    UA_WriterGroup_removePublishCallback(psm, wg);
+}
+
 UA_StatusCode
 UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
                               UA_PubSubState targetState) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    if(wg->deleteFlag && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
-                              "The WriterGroup is being deleted. Can only be disabled.");
+    if(wg->deleteFlag != UA_WG_DELETE_NONE && targetState != UA_PUBSUBSTATE_DISABLED) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, wg, "Can only disable a component pending deletion");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Callback to modify the WriterGroup config and change the targetState
-     * before the state machine executes */
+    /* The application can change the target state in beforeStateChangeCallback
+     * and update the configuration while disabled. Read the state afterwards. */
     UA_Server *server = psm->drv.server;
     UA_PubSubComponent_beforeStateChange(server, &wg->head, &targetState);
-
-    /* Are we doing a top-level state update or recursively? */
-    UA_Boolean isTransient = wg->head.transientState;
-    wg->head.transientState = true;
-
     UA_StatusCode ret = UA_STATUSCODE_GOOD;
     UA_PubSubState oldState = wg->head.state;
     UA_PubSubConnection *connection = wg->linkedConnection;
 
-    /* Custom state machine */
+    /* A custom state machine manages the WriterGroup's own resources.
+     * The common finalization below still takes care of its children. */
     if(wg->config.customStateMachine) {
         UA_SESSION_CALLBACK(server,
             ret = wg->config.customStateMachine(server, wg->head.identifier, wg->config.context,
@@ -500,45 +485,34 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
     case UA_PUBSUBSTATE_DISABLED:
     case UA_PUBSUBSTATE_ERROR:
         wg->head.state = targetState;
-        UA_WriterGroup_disconnect(wg);
-        UA_WriterGroup_removePublishCallback(psm, wg);
+        UA_WriterGroup_stop(psm, wg);
         break;
 
         /* Enabled */
     case UA_PUBSUBSTATE_PAUSED:
     case UA_PUBSUBSTATE_PREOPERATIONAL:
     case UA_PUBSUBSTATE_OPERATIONAL:
-        /* PAUSED has no open connections and periodic callbacks */
-        if(psm->drv.state != UA_LIFECYCLESTATE_STARTED) {
-            /* Avoid repeat warnings */
-            if(oldState != UA_PUBSUBSTATE_PAUSED) {
+        /* A paused group remains enabled. Stop the publish timer and
+         * release the group's channel until the connection is ready. */
+        if(!UA_PubSubConnection_isReady(psm, connection)) {
+            if(psm->drv.state != UA_LIFECYCLESTATE_STARTED && oldState != UA_PUBSUBSTATE_PAUSED)
                 UA_LOG_WARNING_PUBSUB(psm->logging, wg,
                                       "Cannot enable the WriterGroup while the "
                                       "server is not running -> Paused State");
-            }
             wg->head.state = UA_PUBSUBSTATE_PAUSED;
-            UA_WriterGroup_disconnect(wg);
-            UA_WriterGroup_removePublishCallback(psm, wg);
-            break;
-        }
-
-        if(connection->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
-            wg->head.state = UA_PUBSUBSTATE_PAUSED;
-            UA_WriterGroup_disconnect(wg);
-            UA_WriterGroup_removePublishCallback(psm, wg);
+            UA_WriterGroup_stop(psm, wg);
             break;
         }
 
         wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
 
-        /* Not fully connected -> connect */
-        if(UA_WriterGroup_canConnect(wg)) {
-            ret = UA_WriterGroup_connect(psm, wg, false);
-            if(ret != UA_STATUSCODE_GOOD)
-                break;
-        }
+        /* Open a separate channel only for group-specific transport settings. */
+        ret = UA_WriterGroup_connect(psm, wg, false);
+        if(ret != UA_STATUSCODE_GOOD)
+            break;
 
-        /* Security Mode not set-> PreOperational */
+        /* A secured group waits in PreOperational for its first security
+         * token. Installing the keys runs this state machine again. */
         if(wg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
            wg->securityTokenId == 0)
             wg->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
@@ -557,39 +531,23 @@ UA_WriterGroup_setPubSubState(UA_PubSubManager *psm, UA_WriterGroup *wg,
     /* Failure */
     if(ret != UA_STATUSCODE_GOOD) {
         wg->head.state = UA_PUBSUBSTATE_ERROR;
-        UA_WriterGroup_disconnect(wg);
-        UA_WriterGroup_removePublishCallback(psm, wg);
+        UA_WriterGroup_stop(psm, wg);
     }
 
  finalize_state_machine:
-
-    /* Only the top-level state update (if recursive calls are happening)
-     * notifies the application and updates Reader and WriterGroups */
-    wg->head.transientState = isTransient;
-    if(wg->head.transientState)
+    /* Only the outermost call reports a change to the application. */
+    if(!UA_PubSubComponent_endStateChange(psm, &wg->head, oldState, ret))
         return ret;
 
-    /* No state change has happened */
-    if(wg->head.state == oldState)
-        return ret;
+    /* Pass each child's current state as its target. Enabled children
+     * can resume with their parent while disabled children stay disabled. */
+    UA_DataSetWriter *dsw, *next;
+    LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, next)
+        UA_DataSetWriter_setPubSubState(psm, dsw, dsw->head.state);
 
-    UA_LOG_INFO_PUBSUB(psm->logging, wg, "%s -> %s",
-                       UA_PubSubState_name(oldState),
-                       UA_PubSubState_name(wg->head.state));
-
-    /* Inform the application about state change */
-    UA_PubSubComponent_notifyStateChange(server, &wg->head, ret);
-
-    /* Children evaluate their state machine after the state change of the parent.
-     * Keep the current child state as the target state for the child. */
-    UA_DataSetWriter *writer;
-    LIST_FOREACH(writer, &wg->writers, listEntry)
-        UA_DataSetWriter_setPubSubState(psm, writer, writer->head.state);
-
-    /* Update the PubSubManager state. It will go from STOPPING to STOPPED when
-     * the last socket has closed. */
-    UA_PubSubManager_setState(psm, psm->drv.state);
-
+    /* During shutdown the last channel may just have closed. Recheck
+     * whether the PubSubManager can move from STOPPING to STOPPED. */
+    UA_PubSubManager_checkStopped(psm);
     return ret;
 }
 
@@ -1364,34 +1322,23 @@ WriterGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     lockServer(server);
 
-    /* The connection is closing in the EventLoop. This is the last callback
-     * from that connection. Clean up the SecureChannel in the client. */
+    /* This is the last callback for the channel. Detach it before checking
+     * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
-        if(wg->sendChannel == connectionId) {
-            /* Reset the connection channel */
+        UA_Boolean closing = wg->sendChannel == connectionId;
+        if(closing)
             wg->sendChannel = 0;
 
-            /* PSC marked for deletion and the last EventLoop connection has closed */
-            if(wg->deleteFlag) {
-                UA_WriterGroup_remove(psm, wg);
-                /* The last socket is closed even if a child veto kept the
-                 * group alive. Allow server shutdown to complete. */
-                UA_PubSubManager_setState(psm, psm->drv.state);
-                unlockServer(server);
-                return;
-            }
-        }
+        /* Complete pending removal, or recover an unexpected close. A
+         * synchronous close is already part of the current transition. */
+        if(closing && wg->deleteFlag)
+            UA_WriterGroup_remove(psm, wg);
+        else if(!wg->head.stateChangeDepth &&
+                wg->head.state == UA_PUBSUBSTATE_OPERATIONAL)
+            UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
 
-        /* Reconnect automatically if the connection was operational. This sets
-         * the connection state if connecting fails. Attention! If there are
-         * several send or recv channels, then the connection is only reopened if
-         * all of them close - which is usually the case. */
-        if(wg->head.state == UA_PUBSUBSTATE_OPERATIONAL)
-            UA_WriterGroup_connect(psm, wg, false);
-
-        /* Switch the psm state from stopping to stopped once the last
-         * connection has closed */
-        UA_PubSubManager_setState(psm, psm->drv.state);
+        /* The last socket is closed even if a child veto kept the group alive. */
+        UA_PubSubManager_checkStopped(psm);
 
         unlockServer(server);
         return;
@@ -1406,8 +1353,9 @@ WriterGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     }
     wg->sendChannel = connectionId;
 
-    /* Connection open, set to operational if not already done */
-    UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
+    /* A synchronous open is already part of the current transition. */
+    if(!wg->head.stateChangeDepth)
+        UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
     
     /* Send-channels don't receive messages */
     unlockServer(server);
@@ -1576,19 +1524,14 @@ UA_WriterGroup_connect(UA_PubSubManager *psm, UA_WriterGroup *wg,
                        UA_Boolean validate) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    /* Check if already connected or no WG TransportSettings */
-    if(!UA_WriterGroup_canConnect(wg) && !validate)
-        return UA_STATUSCODE_GOOD;
-
-    /* Is this a WriterGroup with custom TransportSettings beyond the
-     * PubSubConnection? */
-    if(wg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
+    /* Shared transports are managed by the connection. */
+    if(wg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY ||
+       (!validate && wg->sendChannel))
         return UA_STATUSCODE_GOOD;
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
     if(!el) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg, "No EventLoop configured");
-        UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_ERROR);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
