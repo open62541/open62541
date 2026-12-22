@@ -907,14 +907,20 @@ UA_GDSReceiver_stageCertificateUpdate(UA_GDSReceiverContext *ctx,
 
 static UA_Byte
 lc(UA_Byte c) {
-    if(((int)c) - 'A' < 26) return c | 32;
+    if(c >= 'A' && c <= 'Z')
+        return (UA_Byte)(c | 32);
     return c;
 }
+/* The strings are length-defined and can contain zero bytes. Compare the full
+ * length instead of stopping at the first zero byte. */
 static int
 case_cmp(const UA_Byte *l, const UA_Byte *r, size_t n) {
-    if(!n--) return 0;
-    for(; *l && *r && n && (*l == *r || lc(*l) == lc(*r)); l++, r++, n--);
-    return lc(*l) - lc(*r);
+    for(size_t i = 0; i < n; i++) {
+        int diff = lc(l[i]) - lc(r[i]);
+        if(diff != 0)
+            return diff;
+    }
+    return 0;
 }
 static UA_Boolean
 String_equal_ignorecase(const UA_String *s1, const UA_String *s2) {
