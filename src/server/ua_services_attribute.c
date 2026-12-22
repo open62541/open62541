@@ -1518,6 +1518,7 @@ typeCheckValue(UA_Server *server, const UA_Argument *definition,
                const UA_DataType *type, const UA_Variant *value,
                UA_Variant *adjusted, const char **reason) {
     const UA_NodeId *targetId = &definition->dataType;
+    const UA_Variant *candidate = value;
     UA_Variant tmp;
     const char *error;
 
@@ -1560,23 +1561,23 @@ typeCheckValue(UA_Server *server, const UA_Argument *definition,
             unwrapEOArray(server, &tmp);
         adjustType(&tmp, type);
         if(tmp.type != value->type || tmp.data != value->data) {
-            value = &tmp;
+            candidate = &tmp;
             if(tmp.type == type)
                 goto checkShape;
         }
     }
 
-    if(!compatibleValueDataType(server, value->type, targetId)) {
+    if(!compatibleValueDataType(server, candidate->type, targetId)) {
         error = "DataType of the value is incompatible";
         goto fail;
     }
 
  checkShape:
-    error = checkValueShape(value, definition->valueRank, definition->arrayDimensionsSize,
-                            definition->arrayDimensions);
+    error = checkValueShape(candidate, definition->valueRank,
+                            definition->arrayDimensionsSize, definition->arrayDimensions);
     if(error)
         goto fail;
-    if(value != &tmp)
+    if(candidate == value)
         return value;
     tmp.storageType = UA_VARIANT_DATA_NODELETE;
     *adjusted = tmp;
