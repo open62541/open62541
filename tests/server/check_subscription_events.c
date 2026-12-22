@@ -236,8 +236,7 @@ setup(void) {
 
 static void
 teardown(void) {
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
+    SERVER_THREAD_STOP(server_thread, running);
     removeSubscription();
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
@@ -290,11 +289,10 @@ START_TEST(generateEvents) {
     monitoredItemId = createResult.monitoredItemId;
 
     // Create an event
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // let the client fetch the event and check if the correct values were received
     notificationReceived = false;
@@ -329,11 +327,11 @@ START_TEST(generateEvents) {
 START_TEST(generateEventWithoutCallback) {
     UA_MonitoredItemCreateResult result = addMonitoredItem(NULL, true, true);
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100,
                               message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    joinServer();
     for(size_t i = 0; i < 4; i++) {
         UA_fakeSleep((UA_UInt32)publishingInterval + 100);
         UA_Server_run_iterate(server, false);
@@ -411,11 +409,10 @@ START_TEST(uppropagation) {
     monitoredItemId = createResult.monitoredItemId;
 
     // create the event on a child of server
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER_VENDORSERVERINFO), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // let the client fetch the event and check if the correct values were received
     notificationReceived = false;
@@ -475,13 +472,12 @@ START_TEST(eventOverflow) {
     monitoredItemId = createResult.monitoredItemId;
 
     // create events
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -570,10 +566,12 @@ START_TEST(discardNewestOverflow) {
 
     // create a large amount of events, ensure the server doesn't crash because of it
     UA_StatusCode retval;
+    SERVER_THREAD_PAUSE(server_thread, running);
     for(size_t j = 0; j < 100; j++) {
         retval = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     }
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
     retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
@@ -603,10 +601,12 @@ START_TEST(eventStressing) {
     // create a large amount of events, ensure the server doesn't crash because of it
     UA_StatusCode retval;
     for(size_t i = 0; i < 20; i++) {
+        SERVER_THREAD_PAUSE(server_thread, running);
         for(size_t j = 0; j < 30; j++) {
             retval = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
             ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
         }
+        SERVER_THREAD_RESUME(server_thread, running, serverloop);
         retval = UA_Client_run_iterate(client, 0);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     }
@@ -639,6 +639,7 @@ START_TEST(evaluateFilterWhereClause) {
     ctx.ed.eventFields = NULL;
     ctx.ed.eventInstance = NULL;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -718,6 +719,7 @@ START_TEST(evaluateFilterWhereClause) {
     unlockServer(server);
 
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 }
 END_TEST
 
@@ -737,6 +739,7 @@ START_TEST(cacheEventId_randomIdBranch) {
     /* ed.eventFields = NULL (zero-init), ed.eventInstance = NULL */
     /* No cache hit -- forced to take the random branch */
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode rv = cacheEventId(&ctx);
     unlockServer(server);
@@ -746,6 +749,7 @@ START_TEST(cacheEventId_randomIdBranch) {
     ck_assert(ctx.eventId.data == ctx.eventIdBuf);
 
     UA_FilterEvalContext_reset(&ctx);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(FilterEvalContext_reset_randomEventId_doesNotFree) {
@@ -838,6 +842,7 @@ START_TEST(filterEquals_int) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -852,6 +857,7 @@ START_TEST(filterEquals_int) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterEquals_string) {
@@ -869,6 +875,7 @@ START_TEST(filterEquals_string) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -883,6 +890,7 @@ START_TEST(filterEquals_string) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterGreaterThan) {
@@ -900,6 +908,7 @@ START_TEST(filterGreaterThan) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -923,6 +932,7 @@ START_TEST(filterGreaterThan) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterLessThan) {
@@ -940,6 +950,7 @@ START_TEST(filterLessThan) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -954,6 +965,7 @@ START_TEST(filterLessThan) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterGreaterThanOrEqual) {
@@ -971,6 +983,7 @@ START_TEST(filterGreaterThanOrEqual) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -994,6 +1007,7 @@ START_TEST(filterGreaterThanOrEqual) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterLessThanOrEqual) {
@@ -1011,6 +1025,7 @@ START_TEST(filterLessThanOrEqual) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1025,6 +1040,7 @@ START_TEST(filterLessThanOrEqual) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterIsNull) {
@@ -1047,6 +1063,7 @@ START_TEST(filterIsNull) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1062,6 +1079,7 @@ START_TEST(filterIsNull) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterNot) {
@@ -1086,6 +1104,7 @@ START_TEST(filterNot) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1100,6 +1119,7 @@ START_TEST(filterNot) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterBitwiseAnd) {
@@ -1116,12 +1136,14 @@ START_TEST(filterBitwiseAnd) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* The nonzero UInt32 result is explicitly cast to Boolean TRUE. */
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterBitwiseOr) {
@@ -1138,12 +1160,14 @@ START_TEST(filterBitwiseOr) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* The zero UInt32 result is explicitly cast to Boolean FALSE. */
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterBetween) {
@@ -1171,6 +1195,7 @@ START_TEST(filterBetween) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1203,6 +1228,7 @@ START_TEST(filterBetween) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterInList) {
@@ -1231,6 +1257,7 @@ START_TEST(filterInList) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1245,6 +1272,7 @@ START_TEST(filterInList) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterAnd) {
@@ -1295,6 +1323,7 @@ START_TEST(filterAnd) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, cfe, 3);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1309,6 +1338,7 @@ START_TEST(filterAnd) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterOr) {
@@ -1358,6 +1388,7 @@ START_TEST(filterOr) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, cfe, 3);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1372,6 +1403,7 @@ START_TEST(filterOr) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterEquals_typeConversion) {
@@ -1390,12 +1422,14 @@ START_TEST(filterEquals_typeConversion) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* Implicit conversion between Int32 and Double should work */
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterOperandCountMismatch) {
@@ -1414,12 +1448,14 @@ START_TEST(filterOperandCountMismatch) {
     op.content.decoded.data = &lop;
     cfe.filterOperands = &op;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 1, &cfe);
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADFILTEROPERANDCOUNTMISMATCH);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 START_TEST(filterDouble_comparison) {
@@ -1437,11 +1473,13 @@ START_TEST(filterDouble_comparison) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* --- Additional filter validation tests for uncovered paths --- */
@@ -1463,6 +1501,7 @@ START_TEST(filterValidation_inViewRelatedTo) {
     op.content.decoded.data = &lop;
     cfe.filterOperands = &op;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 1, &cfe);
@@ -1477,6 +1516,7 @@ START_TEST(filterValidation_inViewRelatedTo) {
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADEVENTFILTERINVALID);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test ContentFilterElementValidation with LIKE and CAST operators (unsupported) */
@@ -1500,6 +1540,7 @@ START_TEST(filterValidation_likeCast) {
 
     /* LIKE → BADFILTEROPERATORUNSUPPORTED */
     cfe.filterOperator = UA_FILTEROPERATOR_LIKE;
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 1, &cfe);
@@ -1514,6 +1555,7 @@ START_TEST(filterValidation_likeCast) {
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADFILTEROPERATORUNSUPPORTED);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test ContentFilterElementValidation with AttributeOperand (not supported) */
@@ -1539,12 +1581,14 @@ START_TEST(filterValidation_attributeOperand) {
     ops[1].content.decoded.data = &lop;
     cfe.filterOperands = ops;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 1, &cfe);
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADFILTERNOTALLOWED);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 #ifdef UA_ENABLE_HISTORIZING
@@ -1697,12 +1741,14 @@ START_TEST(filterValidation_elementOperandBackward) {
     ops[1].content.decoded.data = &lop;
     cfe[0].filterOperands = ops;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 2, &cfe[0]);
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADINDEXRANGEINVALID);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test ContentFilterElementValidation with undecoded (encoded) operand */
@@ -1717,12 +1763,14 @@ START_TEST(filterValidation_undecoded) {
     /* Leave as UA_EXTENSIONOBJECT_ENCODED_NOBODY → not decoded */
     cfe.filterOperands = &op;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 1, &cfe);
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADFILTEROPERANDINVALID);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test OfType validation with non-NodeId literal operand */
@@ -1743,12 +1791,14 @@ START_TEST(filterValidation_ofTypeNonNodeId) {
     op.content.decoded.data = &lop;
     cfe.filterOperands = &op;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult elmRes =
         UA_ContentFilterElementValidation(server, 0, 1, &cfe);
     unlockServer(server);
     ck_assert_uint_eq(elmRes.statusCode, UA_STATUSCODE_BADFILTEROPERANDINVALID);
     UA_ContentFilterElementResult_clear(&elmRes);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* --- Implicit casting tests --- */
@@ -1772,6 +1822,7 @@ START_TEST(filterCast_stringToBoolean) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1800,6 +1851,7 @@ START_TEST(filterCast_stringToBoolean) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test Ternary logic with NULL operands (AND/OR/NOT with null) */
@@ -1823,6 +1875,7 @@ START_TEST(filterTernary_null) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -1882,6 +1935,7 @@ START_TEST(filterTernary_null) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test event with EventId provided in event fields map */
@@ -1905,6 +1959,7 @@ START_TEST(eventFieldsMap_withEventId) {
     vals[0].key = UA_QUALIFIEDNAME(0, "/EventId");
     UA_Variant_setScalar(&vals[0].value, &myEventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
 
+    joinServer();
     UA_ByteString outEventId = UA_BYTESTRING_NULL;
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, &outEventId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -1912,8 +1967,6 @@ START_TEST(eventFieldsMap_withEventId) {
     /* The returned eventId should match the custom one */
     ck_assert(UA_ByteString_equal(&outEventId, &myEventId));
     UA_ByteString_clear(&outEventId);
-
-    joinServer();
 
     notificationReceived = false;
     while(!notificationReceived) {
@@ -1930,6 +1983,7 @@ START_TEST(eventFieldsMap_withEventId) {
 /* Test createEvent with outEventId (creates and returns an EventId) */
 START_TEST(createEvent_withOutEventId) {
     UA_ByteString outEventId = UA_BYTESTRING_NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message,
                               NULL, NULL, &outEventId);
@@ -1937,6 +1991,7 @@ START_TEST(createEvent_withOutEventId) {
     ck_assert(outEventId.length > 0); /* Random EventId should be 16 bytes */
     ck_assert_uint_eq(outEventId.length, 16);
     UA_ByteString_clear(&outEventId);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: compare LocalizedText with String (LocalizedText → String) */
@@ -1955,11 +2010,13 @@ START_TEST(filterCast_localizedTextToString) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: QualifiedName → String */
@@ -1978,11 +2035,13 @@ START_TEST(filterCast_qualifiedNameToString) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: empty variant (null) comparison */
@@ -1998,12 +2057,14 @@ START_TEST(filterCast_emptyVariant) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* Two null variants → casting fails → result is FALSE → BADNOMATCH */
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit numeric cast for different integer types */
@@ -2023,6 +2084,7 @@ START_TEST(filterCast_numericTypes) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2078,6 +2140,7 @@ START_TEST(filterCast_numericTypes) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test createEventEx with subscription+session filter */
@@ -2092,6 +2155,7 @@ START_TEST(createEventEx_withFilters) {
     UA_UInt32 monId = 1;
     ed.monitoredItemId = &monId;
     ed.subscriptionId = NULL;
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADINTERNALERROR);
 
@@ -2102,6 +2166,7 @@ START_TEST(createEventEx_withFilters) {
     ed.sessionId = NULL;
     res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADINTERNALERROR);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test bitwiseAnd/Or with type mismatch */
@@ -2121,12 +2186,14 @@ START_TEST(filterBitwiseTypeMismatch) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* Should fail - string and int cannot be bitwise'd */
     ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: String → Guid */
@@ -2147,6 +2214,7 @@ START_TEST(filterCast_stringToGuid) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2162,6 +2230,7 @@ START_TEST(filterCast_stringToGuid) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: String → Numerical via JSON decoding */
@@ -2181,6 +2250,7 @@ START_TEST(filterCast_stringToNumericalJSON) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2196,6 +2266,7 @@ START_TEST(filterCast_stringToNumericalJSON) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: ExpandedNodeId → String */
@@ -2218,11 +2289,13 @@ START_TEST(filterCast_expandedNodeIdToString) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: NodeId → String */
@@ -2241,11 +2314,13 @@ START_TEST(filterCast_nodeIdToString) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: NodeId → ExpandedNodeId */
@@ -2267,11 +2342,13 @@ START_TEST(filterCast_nodeIdToExpandedNodeId) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test implicit cast: QualifiedName → LocalizedText
@@ -2296,12 +2373,14 @@ START_TEST(filterCast_qualifiedNameToLocalizedText) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* QualifiedName has precedence 255 → implicit cast is not possible → BADNOMATCH */
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test GreaterThan with a non-ordered type (String) → should fail */
@@ -2320,12 +2399,14 @@ START_TEST(filterCompare_nonOrderedType) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* String is not an ordered type → BADFILTEROPERANDINVALID */
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADFILTEROPERANDINVALID);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test Between with incompatible types → type mismatch */
@@ -2355,12 +2436,14 @@ START_TEST(filterBetween_typeMismatch) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     /* Type mismatch or FALSE result from failed conversion */
     ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test InList with mixed types (some elements don't match type) */
@@ -2393,6 +2476,7 @@ START_TEST(filterInList_mixedTypes) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2409,6 +2493,7 @@ START_TEST(filterInList_mixedTypes) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test SAO validation with invalid attributeId */
@@ -2419,6 +2504,7 @@ START_TEST(filterValidation_badAttributeId) {
     sao.attributeId = 0; /* Invalid */
     sao.browsePathSize = 0;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
@@ -2430,6 +2516,7 @@ START_TEST(filterValidation_badAttributeId) {
     retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADATTRIBUTEIDINVALID);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test SAO validation with null BrowseName in browse path */
@@ -2444,10 +2531,12 @@ START_TEST(filterValidation_nullBrowseName) {
     sao.browsePathSize = 1;
     sao.browsePath = &nullQN;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADBROWSENAMEINVALID);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test SAO validation with invalid IndexRange */
@@ -2460,6 +2549,7 @@ START_TEST(filterValidation_invalidIndexRange) {
 
     /* Bad index range syntax */
     sao.indexRange = UA_STRING("abc");
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
@@ -2472,6 +2562,7 @@ START_TEST(filterValidation_invalidIndexRange) {
     retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADTYPEMISMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test ContentFilterElement validation with out-of-range operator */
@@ -2481,12 +2572,14 @@ START_TEST(filterValidation_invalidOperator) {
     ef.filterOperator = (UA_FilterOperator)99; /* Out of valid range */
     ef.filterOperandsSize = 0;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_ContentFilterElementResult er =
         UA_ContentFilterElementValidation(server, 0, 1, &ef);
     unlockServer(server);
     ck_assert_uint_eq(er.statusCode, UA_STATUSCODE_BADEVENTFILTERINVALID);
     UA_ContentFilterElementResult_clear(&er);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test SAO validation with null TypeDefinitionId */
@@ -2497,10 +2590,12 @@ START_TEST(filterValidation_nullTypeDefinition) {
     sao.attributeId = UA_ATTRIBUTEID_VALUE;
     sao.browsePathSize = 0;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADTYPEDEFINITIONINVALID);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test SAO validation with TypeDefinition not subtype of BaseEventType */
@@ -2512,10 +2607,12 @@ START_TEST(filterValidation_wrongTypeDefinition) {
     sao.attributeId = UA_ATTRIBUTEID_VALUE;
     sao.browsePathSize = 0;
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = UA_SimpleAttributeOperandValidation(server, &sao);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADTYPEDEFINITIONINVALID);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test numeric cast: Int16 → SByte conversion (covers castNumerical signed→SByte) */
@@ -2535,6 +2632,7 @@ START_TEST(filterCast_int16ToSByte) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2550,6 +2648,7 @@ START_TEST(filterCast_int16ToSByte) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test numeric cast: Double → Int32 (covers castNumerical float→Int32) */
@@ -2569,11 +2668,13 @@ START_TEST(filterCast_doubleToInt32) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test numeric cast: UInt16 → various targets (covers unsigned cast paths) */
@@ -2593,6 +2694,7 @@ START_TEST(filterCast_unsignedPaths) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2622,6 +2724,7 @@ START_TEST(filterCast_unsignedPaths) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 /* Test Equals with String type (checks Equals on non-ordered types works) */
@@ -2641,6 +2744,7 @@ START_TEST(filterEquals_strings) {
 
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &cfe, 1);
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
@@ -2656,6 +2760,7 @@ START_TEST(filterEquals_strings) {
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOMATCH);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 // Create an audit event that shall be delivered *only* to the AdminSession
@@ -2671,8 +2776,10 @@ START_TEST(createAuditEvent) {
 
     // TODO: Add all mandatory fields of the AuditEventType
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 // Create an Event using a key-value map for the event fields
@@ -2704,10 +2811,9 @@ START_TEST(eventFieldsMap) {
     vals[2].key = UA_QUALIFIEDNAME(0, "/EventType");
     UA_Variant_setScalar(&vals[2].value, &eventType, &UA_TYPES[UA_TYPES_NODEID]);
 
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -2757,10 +2863,9 @@ START_TEST(nonNormalFormEventFieldsMap) {
     vals[3].key = UA_QUALIFIEDNAME(0, "/1:the.answer");
     UA_Variant_setScalar(&vals[3].value, &answer, &UA_TYPES[UA_TYPES_INT32]);
 
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -2779,10 +2884,9 @@ START_TEST(nonNormalFormEventFieldsMap) {
     compareAnswer = 44;
     vals[3].key = UA_QUALIFIEDNAME(1, "/the.answer");
 
+    joinServer();
     res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -2843,10 +2947,12 @@ checkUnresolvableOperand(UA_FilterOperator filterOperator) {
     /* Pushed operands must be initialized even when resolution leaves them empty. */
     memset(ctx.operandStack, 0xA5, sizeof(ctx.operandStack));
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval = evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 
     /* The missing browse target yields BadNoMatch for both operators.
      * Both must clean up without crashing. */
@@ -2869,12 +2975,14 @@ START_TEST(evaluateFilterRejectsOutOfRangeOperator) {
     UA_FilterEvalContext ctx;
     setupFilterCtx(&ctx, &element, 1);
 
+    SERVER_THREAD_PAUSE(server_thread, running);
     lockServer(server);
     UA_StatusCode retval =
         evaluateWhereClause(&ctx);
     UA_FilterEvalContext_reset(&ctx);
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADEVENTFILTERINVALID);
+    SERVER_THREAD_RESUME(server_thread, running, serverloop);
 } END_TEST
 
 #endif /* UA_ENABLE_SUBSCRIPTIONS_EVENTS */

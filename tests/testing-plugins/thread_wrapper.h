@@ -4,6 +4,8 @@
 
 /* Simple wrapper for unit test threads */
 
+#include <open62541/config.h>
+
 /* Threads */
 
 #ifndef UA_ARCHITECTURE_WIN32
@@ -24,6 +26,46 @@
 #define THREAD_CALLBACK(name) static DWORD WINAPI name( LPVOID lpParam )
 #define THREAD_CALLBACK_PARAM(name, param) static DWORD WINAPI name( LPVOID param )
 
+#endif
+
+/* Server threads
+ *
+ * Tests often iterate a server in a background thread that loops while the
+ * "running" flag is set, and use the server as the peer of a client in the test
+ * thread. Without multithreading (UA_MULTITHREADING < 100) the server API is
+ * not thread-safe. Then the test thread pauses the server thread before it
+ * uses the server directly, and resumes it before a client needs the server
+ * again. With multithreading the server synchronizes itself and the thread
+ * keeps running.
+ *
+ * SERVER_THREAD_STOP ends the thread in the teardown. Tests that run without
+ * fork (CK_NOFORK) enter the teardown also when an assertion fails. Without
+ * multithreading the thread may then still be paused. */
+
+#if UA_MULTITHREADING < 100
+#define SERVER_THREAD_PAUSE(handle, running)                \
+    do {                                                    \
+        UA_atomic_store(&(running), false);                 \
+        THREAD_JOIN(handle);                                \
+    } while(0)
+#define SERVER_THREAD_RESUME(handle, running, callback)     \
+    do {                                                    \
+        UA_atomic_store(&(running), true);                  \
+        THREAD_CREATE(handle, callback);                    \
+    } while(0)
+#define SERVER_THREAD_STOP(handle, running)                 \
+    do {                                                    \
+        if(UA_atomic_load(&(running)))                      \
+            SERVER_THREAD_PAUSE(handle, running);           \
+    } while(0)
+#else
+#define SERVER_THREAD_PAUSE(handle, running) do { } while(0)
+#define SERVER_THREAD_RESUME(handle, running, callback) do { } while(0)
+#define SERVER_THREAD_STOP(handle, running)                 \
+    do {                                                    \
+        UA_atomic_store(&(running), false);                 \
+        THREAD_JOIN(handle);                                \
+    } while(0)
 #endif
 
 /* Mutex */
