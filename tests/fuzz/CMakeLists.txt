@@ -184,10 +184,13 @@ FOREACH(f ${MSG_CORPUS_FILES})
 ENDFOREACH(f)
 
 
-#file(GLOB CORPUS_FILES ${PROJECT_SOURCE_DIR}/deps/mdnsd/tests/fuzz/fuzz_mdns_message_corpus/*)
-#FOREACH(f ${CORPUS_FILES})
-#    LIST(APPEND CORPUS_CMDS COMMAND ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fuzz_mdns_message "${f}")
-#ENDFOREACH(f)
+if(UA_ENABLE_DISCOVERY_MULTICAST)
+    file(GLOB MDNS_CORPUS_FILES
+         ${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_mdns_message_corpus/*)
+    foreach(f ${MDNS_CORPUS_FILES})
+        list(APPEND CORPUS_CMDS COMMAND ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fuzz_mdns_message "${f}")
+    endforeach()
+endif()
 
 add_custom_target(run_fuzzer ${CORPUS_CMDS}
                   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
