@@ -943,7 +943,9 @@ UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
                            const UA_DataSetReaderConfig *config,
                            UA_NodeId *dsrId);
 
-/* The DataSetReader must be disabled to update the config */
+/* Update a disabled reader. On success the reader waits for a new key
+ * frame, with empty sequence and fallback history. A rejected update
+ * preserves the previous mapping and history. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_updateDataSetReaderConfig(UA_Server *server,
                                     const UA_NodeId dsrId,
@@ -959,6 +961,7 @@ UA_Server_enableDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_disableDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 
+/* Replacing targets resets the same history as a full reader update. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_setDataSetReaderTargetVariables(
     UA_Server *server, const UA_NodeId dsrId,

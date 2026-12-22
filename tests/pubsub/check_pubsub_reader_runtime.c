@@ -1012,6 +1012,41 @@ START_TEST(SequenceHistoriesArePerStream) {
     assertTarget(true, 40, UA_STATUSCODE_GOOD);
 } END_TEST
 
+/* After an error, the reader needs a fresh first key frame, whether or not
+ * the target was replaced. */
+START_TEST(RemapAfterReaderError) {
+    UA_Boolean network = _i >= 3;
+    unsigned change = _i % 3;
+    UA_NodeId id = reader->head.identifier;
+    ck_assert(processSequence(113, 12, network, 17, 1, false));
+    lockServer(server);
+    UA_StatusCode res = UA_DataSetReader_setPubSubState(getPSM(server), reader,
+        UA_PUBSUBSTATE_ERROR, UA_STATUSCODE_BADINTERNALERROR);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_NodeId target = targetId;
+    if(change) {
+        target = addInteger("replacement", 0);
+        UA_FieldTargetDataType tv = reader->config.subscribedDataSet.target.targetVariables[0];
+        tv.targetNodeId = target;
+        if(change == 1) {
+            res = UA_Server_setDataSetReaderTargetVariables(server, id, 1, &tv);
+        } else {
+            UA_DataSetReaderConfig config = reader->config;
+            config.subscribedDataSet.target.targetVariables = &tv;
+            res = UA_Server_updateDataSetReaderConfig(server, id, &config);
+        }
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert(!processSequence(1, 21, network, 17, 1, true));
+    ck_assert(processSequence(1, 22, network, 17, 1, false));
+    assertNode(target, true, 22, UA_STATUSCODE_GOOD);
+} END_TEST
+
 /* Forget a restarted sender after one timeout without a new message, even if
  * another sender keeps the reader Operational. Old numbers do not count. */
 START_TEST(RestartWithActiveSibling) {
@@ -1464,6 +1499,7 @@ int main(void) {
     tcase_add_test(tc, InvalidDeltaLeavesTargetsIntact);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);
     tcase_add_test(tc, SequenceHistoriesArePerStream);
+    tcase_add_loop_test(tc, RemapAfterReaderError, 0, 6);
     tcase_add_loop_test(tc, RestartWithActiveSibling, 0, 2);
     tcase_add_loop_test(tc, IndependentDeltaStreams, 0, 3);
     tcase_add_loop_test(tc, IncompatibleDeltaPreservesKeyFrame, 0, 2);

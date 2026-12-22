@@ -153,17 +153,21 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *reader
 }
 
 static UA_StatusCode
-validateDSRConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    /* Check if used dataSet metaData is valid in context of the rest of the config */
-    if(dsr->config.dataSetFieldContentMask & UA_DATASETFIELDCONTENTMASK_RAWDATA) {
-        for(size_t i = 0; i < dsr->config.dataSetMetaData.fieldsSize; i++) {
-            const UA_FieldMetaData *field = &dsr->config.dataSetMetaData.fields[i];
+validateDSRConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                  const UA_DataSetReaderConfig *config) {
+    const UA_DataSetMetaDataType *meta = &config->dataSetMetaData;
+    if(meta->fieldsSize && (!meta->fields || meta->fields == UA_EMPTY_ARRAY_SENTINEL ||
+                            meta->fieldsSize > SIZE_MAX / sizeof(UA_FieldMetaData)))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(config->dataSetFieldContentMask & UA_DATASETFIELDCONTENTMASK_RAWDATA) {
+        for(size_t i = 0; i < meta->fieldsSize; i++) {
+            const UA_FieldMetaData *field = &meta->fields[i];
             if((field->builtInType == UA_NS0ID_STRING || field->builtInType == UA_NS0ID_BYTESTRING) &&
                field->maxStringLength == 0) {
                 /* Fields of type String or ByteString need to have defined
                  * MaxStringLength*/
                 UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
-                                    "Add DataSetReader failed. MaxStringLength must be "
+                                    "MaxStringLength must be "
                                     "set in MetaData when using RawData field encoding.");
                 return UA_STATUSCODE_BADCONFIGURATIONERROR;
             }
@@ -189,21 +193,6 @@ validateDSRConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
         }
     }
     return UA_STATUSCODE_GOOD;
-}
-
-static void
-disconnectDSR2Standalone(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    if(!dsr->connectedDataSet)
-        return;
-    /* Break both links so the old DataSet can be reused and the reader
-     * no longer inherits its execution session. */
-    dsr->connectedDataSet->connectedReader = NULL;
-    dsr->connectedDataSet = NULL;
-
-    /* Remove the references in the information model */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    disconnectDataSetReaderToDataSet(psm->drv.server, dsr->head.identifier);
-#endif
 }
 
 static void
@@ -380,68 +369,110 @@ clearLastUsableValues(UA_DataSetReader *dsr) {
     dsr->lastUsableValuesSize = 0;
 }
 
-/* Connect to StandaloneSubscribedDataSet if a name is defined */
-static UA_StatusCode
-connectDSR2Standalone(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    /* Check if a sds name is defined */
-    const UA_String sdsName = dsr->config.linkedStandaloneSubscribedDataSetName;
-    if(UA_String_isEmpty(&sdsName))
-        return UA_STATUSCODE_GOOD;
+/* A replacement mapping starts with a fresh key frame. A timeout or disabling
+ * the reader only resets the reception and retains the fallback values. */
+static void
+resetReaderHistory(UA_DataSetReader *reader) {
+    clearLastUsableValues(reader);
+    clearStreams(reader);
+    reader->hasReceived = false;
+}
 
-    UA_SubscribedDataSet *sds = UA_SubscribedDataSet_findByName(psm, sdsName);
+/* Borrow the standalone mapping only when selecting a new DataSet. A
+ * reader keeping its current link may have its own target overrides. */
+static UA_StatusCode
+selectReaderMapping(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                    UA_DataSetReaderConfig *config, UA_SubscribedDataSet **linked) {
+    UA_String name = config->linkedStandaloneSubscribedDataSetName;
+    if(UA_String_isEmpty(&name)) {
+        *linked = NULL;
+        return UA_STATUSCODE_GOOD;
+    }
+    if(dsr->connectedDataSet && UA_String_equal(&name, &dsr->connectedDataSet->config.name)) {
+        *linked = dsr->connectedDataSet;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    UA_SubscribedDataSet *sds = UA_SubscribedDataSet_findByName(psm, name);
     if(!sds)
         return UA_STATUSCODE_BADNOTFOUND;
-
-    /* Already connected? */
     if(sds->connectedReader) {
-        if(sds->connectedReader == dsr)
-            return UA_STATUSCODE_GOOD;
         UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
-                            "Configured StandaloneSubscribedDataSet already "
-                            "connected to a different DataSetReader");
+                            "StandaloneSubscribedDataSet already connected to a reader");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-
-    /* Check supported type */
-    if(sds->config.subscribedDataSetType != UA_PUBSUB_SDS_TARGET) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
-                            "Not implemented! Currently only SubscribedDataSet as "
-                            "TargetVariables is implemented");
+    if(sds->config.subscribedDataSetType != UA_PUBSUB_SDS_TARGET)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
-    }
-
-    UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "Connecting SubscribedDataSet");
-
-    /* Copy the metadata from the sds */
-    UA_DataSetMetaDataType metaData;
-    UA_StatusCode res = UA_DataSetMetaDataType_copy(&sds->config.dataSetMetaData, &metaData);
+    UA_StatusCode res = checkTargetVariables(psm->drv.server,
+                                              &sds->config.subscribedDataSet.target);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* Prepare the input for _createTargetVariables and call it */
-    UA_TargetVariablesDataType *tvs = &sds->config.subscribedDataSet.target;
-    res = DataSetReader_createTargetVariables(psm, dsr, tvs->targetVariablesSize,
-                                              tvs->targetVariables);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_DataSetMetaDataType_clear(&metaData);
-        return res;
-    }
-
-    /* Use the metadata from the sds */
-    UA_DataSetMetaDataType_clear(&dsr->config.dataSetMetaData);
-    dsr->config.dataSetMetaData = metaData;
-
-    /* Link both directions so message processing needs no name lookup. */
-    sds->connectedReader = dsr;
-    dsr->connectedDataSet = sds;
-
-    /* Make the connection visible in the information model */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    return connectDataSetReaderToDataSet(psm->drv.server, dsr->head.identifier,
-                                         sds->head.identifier);
-#else
+    config->subscribedDataSetType = UA_PUBSUB_SDS_TARGET;
+    config->dataSetMetaData = sds->config.dataSetMetaData;
+    config->subscribedDataSet.target = sds->config.subscribedDataSet.target;
+    *linked = sds;
     return UA_STATUSCODE_GOOD;
+}
+
+/* Validate the effective mapping before taking an owned copy. */
+static UA_StatusCode
+prepareReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                    const UA_DataSetReaderConfig *src, UA_DataSetReaderConfig *dst,
+                    UA_SubscribedDataSet **linked) {
+    UA_DataSetReaderConfig config = *src;
+    UA_StatusCode res = selectReaderMapping(psm, dsr, &config, linked);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = validateDSRConfig(psm, dsr, &config);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return UA_DataSetReaderConfig_copy(&config, dst);
+}
+
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+UA_DataSetReader_checkRelink(UA_PubSubManager *psm,
+                             UA_NodeId dsrId, const UA_DataSetReader *dsr,
+                             const UA_SubscribedDataSet *previous,
+                             UA_NodeId nextId, const UA_SubscribedDataSet *next) {
+    if(UA_DataSetReader_find(psm, dsrId) == dsr &&
+       !UA_PubSubState_isEnabled(dsr->head.state) &&
+       dsr->connectedDataSet == previous &&
+       (!next || (UA_SubscribedDataSet_find(psm, nextId) == next && !next->connectedReader)))
+        return UA_STATUSCODE_GOOD;
+    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "A callback changed the "
+                 "DataSetReader or its SubscribedDataSet during the update");
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
 #endif
+
+void
+UA_DataSetReader_commitConfig(UA_DataSetReader *dsr, UA_SubscribedDataSet *linked,
+                              UA_DataSetReaderConfig *config) {
+    if(dsr->connectedDataSet)
+        dsr->connectedDataSet->connectedReader = NULL;
+    dsr->connectedDataSet = linked;
+    if(linked)
+        linked->connectedReader = dsr;
+    if(!config)
+        return;
+    UA_DataSetReaderConfig_clear(&dsr->config);
+    dsr->config = *config;
+    memset(config, 0, sizeof(UA_DataSetReaderConfig));
+    resetReaderHistory(dsr);
+}
+
+/* Selection and validation have already completed */
+static UA_StatusCode
+applyReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                  UA_SubscribedDataSet *linked, UA_DataSetReaderConfig *config) {
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(linked != dsr->connectedDataSet)
+        return relinkReader(psm, dsr, linked, config);
+#endif
+    UA_DataSetReader_commitConfig(dsr, linked, config);
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -482,6 +513,14 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     dsr->head.componentType = UA_PUBSUBCOMPONENT_DATASETREADER;
     dsr->linkedReaderGroup = rg;
 
+    UA_SubscribedDataSet *linked;
+    UA_StatusCode retVal = prepareReaderConfig(psm, dsr, dataSetReaderConfig,
+                                               &dsr->config, &linked);
+    if(retVal != UA_STATUSCODE_GOOD) {
+        UA_free(dsr);
+        return retVal;
+    }
+
     /* Preserve the configured order for headerless UADP and RT offsets. */
     UA_DataSetReader *after = LIST_FIRST(&rg->readers);
     if(!after) {
@@ -492,14 +531,6 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
         LIST_INSERT_AFTER(after, dsr, listEntry);
     }
     rg->readersCount++;
-
-    /* Copy the config into the new dataSetReader */
-    UA_StatusCode retVal =
-        UA_DataSetReaderConfig_copy(dataSetReaderConfig, &dsr->config);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
-        return retVal;
-    }
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     UA_WITH_PUBSUB_OWNER(psm->drv.server, retVal,
@@ -520,17 +551,8 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
                 dsr->linkedReaderGroup->head.logIdString, dsr->head.identifier);
     dsr->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    /* Connect to StandaloneSubscribedDataSet if a name is defined. Needs to be
-     * added in the information model first, as this adds references to the
-     * StandaloneSubscribedDataSet. */
-    retVal = connectDSR2Standalone(psm, dsr);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
-        return retVal;
-    }
-
-    /* Validate the config */
-    retVal = validateDSRConfig(psm, dsr);
+    /* The reader must exist in the information model before linking. */
+    retVal = applyReaderConfig(psm, dsr, linked, NULL);
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
         return retVal;
@@ -601,13 +623,16 @@ UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     /* The timer holds a reader pointer even if a callback redirected disable. */
     stopReceiveTimer(psm, dsr);
 
-    /* Disconnect shared SDS nodes before deleting the reader's subtree. */
-    disconnectDSR2Standalone(psm, dsr);
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    /* DeleteNodes preserves shared children that still have a parent in
+     * the standalone DataSet. Keep both references intact until it succeeds. */
     res = deletePubSubNode(psm, dsr->head.identifier);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 #endif
+
+    if(dsr->connectedDataSet)
+        dsr->connectedDataSet->connectedReader = NULL;
 
     /* Remove DataSetReader from group */
     LIST_REMOVE(dsr, listEntry);
@@ -931,7 +956,7 @@ UA_DataSetReader_copyTargetVariables(UA_DataSetReader *dsr,
 
     UA_TargetVariablesDataType_clear(&dsr->config.subscribedDataSet.target);
     dsr->config.subscribedDataSet.target = newVars;
-    clearLastUsableValues(dsr);
+    resetReaderHistory(dsr);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1403,55 +1428,17 @@ updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Store the old config */
-    UA_DataSetReaderConfig oldConfig = dsr->config;
-    UA_Boolean standaloneChanged =
-        !UA_String_equal(&config->linkedStandaloneSubscribedDataSetName,
-                         &oldConfig.linkedStandaloneSubscribedDataSetName);
+    /* Finish lookup, validation and allocation before disturbing the live
+     * reader. Only the change of the information model can still fail. */
+    UA_DataSetReaderConfig next;
+    UA_SubscribedDataSet *linked;
+    UA_StatusCode res = prepareReaderConfig(psm, dsr, config, &next, &linked);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
-    if(standaloneChanged)
-        disconnectDSR2Standalone(psm, dsr);
-
-    /* Copy the config into the new dataSetReader */
-    UA_StatusCode retVal = UA_DataSetReaderConfig_copy(config, &dsr->config);
-    if(retVal != UA_STATUSCODE_GOOD)
-        goto errout;
-
-    /* Change the connection to a StandaloneSubscribedDataSet */
-    if(standaloneChanged) {
-        retVal = connectDSR2Standalone(psm, dsr);
-        if(retVal != UA_STATUSCODE_GOOD)
-            goto errout;
-    }
-
-    /* Validate the new config */
-    retVal = validateDSRConfig(psm, dsr);
-    if(retVal != UA_STATUSCODE_GOOD)
-        goto errout;
-
-    /* Clean up and return */
-    UA_DataSetReaderConfig_clear(&oldConfig);
-    clearLastUsableValues(dsr);
-    clearStreams(dsr);
-    dsr->hasReceived = false;
-    return UA_STATUSCODE_GOOD;
-
-    /* Fall back to the old config */
- errout:
-    if(standaloneChanged)
-        disconnectDSR2Standalone(psm, dsr);
-    UA_DataSetReaderConfig_clear(&dsr->config);
-    dsr->config = oldConfig;
-    if(standaloneChanged) {
-        UA_StatusCode reconnect = connectDSR2Standalone(psm, dsr);
-        if(reconnect != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
-                                "Failed to restore StandaloneSubscribedDataSet "
-                                "after rejected config update");
-            retVal = reconnect;
-        }
-    }
-    return retVal;
+    res = applyReaderConfig(psm, dsr, linked, &next);
+    UA_DataSetReaderConfig_clear(&next); /* Empty if it was applied */
+    return res;
 }
 
 UA_StatusCode

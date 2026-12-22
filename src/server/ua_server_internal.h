@@ -877,6 +877,12 @@ UA_StatusCode
 checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
                 const UA_Driver *driver);
 
+/* Ask the AccessControl if the current session can add or delete a reference.
+ * This changes nothing. */
+UA_StatusCode
+checkReferenceChange(UA_Server *server, UA_NodeId sourceId, UA_NodeId referenceTypeId,
+                     UA_NodeId targetId, UA_Boolean add);
+
 UA_StatusCode
 deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
                              UA_Boolean deleteReferences, const UA_Driver *driver);
