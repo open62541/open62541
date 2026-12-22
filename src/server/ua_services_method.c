@@ -51,9 +51,7 @@ collectArgumentProperty(void *context, UA_ReferenceTarget *target) {
     if(!UA_NodePointer_isLocal(target->targetId))
         return NULL;
     UA_UInt32 attrs = UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS |
-        UA_NODEATTRIBUTESMASK_BROWSENAME;
-    if(!ctx->forFinish)
-        attrs |= UA_NODEATTRIBUTESMASK_VALUE;
+        UA_NODEATTRIBUTESMASK_BROWSENAME | UA_NODEATTRIBUTESMASK_VALUE;
     const UA_Node *node = UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, target->targetId,
         attrs, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
     if(!node)
@@ -202,7 +200,10 @@ getArgumentParent(void *context, UA_ReferenceTarget *target) {
     const UA_Node *node = UA_NODESTORE_GETFROMREF_SELECTIVE(server, target->targetId,
         UA_NODEATTRIBUTESMASK_NODECLASS, UA_REFERENCETYPESET_NONE,
         UA_BROWSEDIRECTION_INVALID);
-    if(node && node->head.nodeClass == UA_NODECLASS_METHOD) {
+    /* Several Methods may reference the same property. Only a Method
+     * that already owns its signature can supply the value. */
+    if(node && node->head.nodeClass == UA_NODECLASS_METHOD &&
+       node->methodNode.inputArguments) {
         ctx->method = node;
         return ctx;
     }
@@ -306,6 +307,7 @@ editArgumentProperty(UA_Server *server, const UA_NodeId *id, UA_Byte owner,
 typedef struct {
     UA_DataValue value;
     UA_ValueSourceNotifications notifications;
+    UA_Boolean shared;
 } SavedProperty;
 
 static void
@@ -324,7 +326,8 @@ static void
 restoreArgumentProperty(UA_Server *server, const UA_NodeId *id, SavedProperty *saved,
                         UA_Argument *args, size_t size) {
     /* The constructor may have removed or replaced the property. */
-    UA_Node *node = UA_NodeId_isNull(id) ? NULL : UA_NODESTORE_GET_EDIT(server, id);
+    UA_Node *node = (saved->shared || UA_NodeId_isNull(id)) ?
+        NULL : UA_NODESTORE_GET_EDIT(server, id);
     if(node) {
         UA_VariableNode *vn = &node->variableNode;
         if(node->head.nodeClass == UA_NODECLASS_VARIABLE &&
@@ -422,25 +425,33 @@ restoreSignature(UA_Server *server, const UA_NodeId *nodeId, const UA_NodeId ids
 /* Generic finish has no definition and preserves the installed callback. */
 static UA_StatusCode
 captureSignature(UA_Server *server, const UA_NodeId *nodeId,
-                 const MethodDefinition *def, const UA_NodeId ids[2]) {
+                 const MethodDefinition *def, const UA_NodeId ids[2],
+                 SavedProperty saved[2]) {
     UA_Node *edit = UA_NODESTORE_GET_EDIT(server, nodeId);
     if(!edit)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_Node *properties[2] = {NULL, NULL};
     ArgumentList lists[2] = {{0}};
     UA_StatusCode retval = checkMethodFinish(server, edit, def);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    for(size_t i = 0; i < 2; i++) {
-        retval = editArgumentProperty(server, &ids[i], edit->head.ownerIndex,
-                                      &properties[i], &lists[i]);
-        if(retval != UA_STATUSCODE_GOOD)
-            goto cleanup;
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_NODESTORE_RELEASE(server, edit);
+        return retval;
     }
 
     UA_MethodNode *method = &edit->methodNode;
     UA_Boolean constructed = method->head.constructed;
+    UA_MethodCallback callback = method->method;
+    for(size_t i = 0; i < 2; i++) {
+        if(saved[i].shared)
+            retval = getArgumentList(&saved[i].value, UA_STATUSCODE_BADNODEATTRIBUTESINVALID,
+                                     &lists[i]);
+        else
+            retval = editArgumentProperty(server, &ids[i], edit->head.ownerIndex,
+                                          &properties[i], &lists[i]);
+        if(retval != UA_STATUSCODE_GOOD)
+            goto cleanup;
+    }
+
     retval = resolveInputs(server, &edit->head, lists[0], 0, NULL, method);
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
@@ -448,9 +459,6 @@ captureSignature(UA_Server *server, const UA_NodeId *nodeId,
     /* Both properties are ready. Move the owned arrays and lock their sources. */
     method->outputArguments = lists[1].args;
     method->outputArgumentsSize = lists[1].size;
-    SavedProperty saved[2];
-    memset(saved, 0, sizeof(saved));
-    UA_MethodCallback callback = method->method;
     for(size_t i = 0; i < 2; i++)
         bindArgumentProperty(properties[i], &saved[i]);
     if(def) {
@@ -476,7 +484,6 @@ captureSignature(UA_Server *server, const UA_NodeId *nodeId,
     for(size_t i = 0; i < 2; i++) {
         saved[i].value.value.data = NULL;
         saved[i].value.value.arrayLength = 0;
-        UA_DataValue_clear(&saved[i].value);
     }
     return retval;
 }
@@ -492,6 +499,8 @@ addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
      * children. Release the read handles before acquiring editable nodes. */
     struct ArgumentProperties props = {server, true, NULL, {NULL, NULL}};
     UA_NodeId ids[2] = {UA_NODEID_NULL, UA_NODEID_NULL};
+    SavedProperty saved[2];
+    memset(saved, 0, sizeof(saved));
     UA_Boolean added[2] = {false, false};
     UA_Byte owner = 0;
     retval = findArgumentProperties(&props, &nodeId);
@@ -507,7 +516,16 @@ addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
             retval = UA_STATUSCODE_BADUSERACCESSDENIED;
             break;
         }
-        retval = UA_NodeId_copy(&props.nodes[i]->head.nodeId, &ids[i]);
+        const UA_VariableNode *vn = &props.nodes[i]->variableNode;
+        retval = UA_NodeId_copy(&vn->head.nodeId, &ids[i]);
+        /* A shared NodeSet property already projects a finished Method.
+         * Copy its signature without rebinding or unlocking the property. */
+        if(retval == UA_STATUSCODE_GOOD &&
+           vn->valueSourceType == UA_VALUESOURCETYPE_CALLBACK &&
+           vn->valueSource.callback.read == readMethodArguments) {
+            saved[i].shared = true;
+            retval = readValueAttribute(server, vn, &saved[i].value);
+        }
     }
     releaseArgumentProperties(&props);
     if(retval != UA_STATUSCODE_GOOD)
@@ -523,13 +541,14 @@ addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
         added[i] = true;
     }
 
-    retval = captureSignature(server, &nodeId, def, ids);
+    retval = captureSignature(server, &nodeId, def, ids, saved);
     /* Generic finish records its own model change. */
     if(retval == UA_STATUSCODE_GOOD && def)
         recordModelChangeEvent(server, &nodeId, UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
 
  cleanup:
     for(size_t i = 0; i < 2; i++) {
+        UA_DataValue_clear(&saved[i].value);
         if(retval != UA_STATUSCODE_GOOD && added[i])
             rollbackNode(server, ids[i]);
         if(retval == UA_STATUSCODE_GOOD && def && def->properties[i].outId)

@@ -1730,6 +1730,8 @@ UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *out
  * missing InputArguments and OutputArguments properties. Both finish functions
  * require browse access to the Method and its existing argument properties.
  * They move the argument arrays from the properties into the MethodNode.
+ * If a property already exposes another Method's signature, the new Method
+ * takes a copy and leaves the shared property unchanged.
  * If finishing the parent already ran the Method's constructors, finishing
  * the Method still captures its signature without running them again.
  * The properties use locked, read-only callbacks to expose the signature.
