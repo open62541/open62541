@@ -77,24 +77,21 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     UA_StatusCode ret = UA_PubSubConnectionConfig_copy(cc, &c->config);
     UA_CHECK_STATUS(ret, UA_free(c); return ret);
 
-    /* Assign the connection identifier */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    /* Internally create a unique id */
-    UA_WITH_PUBSUB_OWNER(psm->drv.server, ret,
-        addPubSubConnectionRepresentation(psm->drv.server, c));
-    if(ret != UA_STATUSCODE_GOOD && UA_NodeId_isNull(&c->head.identifier)) {
-        UA_PubSubConnectionConfig_clear(&c->config);
-        UA_free(c);
-        return ret;
-    }
-#else
-    /* Create a unique NodeId that does not correspond to a Node */
-    UA_PubSubManager_generateUniqueNodeId(psm, &c->head.identifier);
-#endif
-
     /* Register */
     TAILQ_INSERT_HEAD(&psm->connections, c, listEntry);
     psm->connectionsSize++;
+
+    /* Add representation / create unique identifier */
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, ret,
+        addPubSubConnectionRepresentation(psm->drv.server, c));
+    if(ret != UA_STATUSCODE_GOOD) {
+        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &c->head);
+        return ret;
+    }
+#else
+    UA_PubSubManager_generateUniqueNodeId(psm, &c->head.identifier);
+#endif
 
     /* Validate-connect to check the parameters */
     ret = UA_PubSubConnection_connect(psm, c, true);

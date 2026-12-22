@@ -18,6 +18,12 @@ When PubSub is disabled as a whole or the server shuts down, the state change
 callback receives BadShutdown as the reason for all components. Previously
 only DataSetReaders reported it.
 
+### PubSubConnection creation
+
+`UA_Server_addPubSubConnection` now returns an error and removes the connection
+again if its nodes in the information model cannot be created completely.
+Previously it returned Good and left an incomplete connection.
+
 ### Local session attributes
 
 `UA_Server_createSession` now takes an initial attribute map before the

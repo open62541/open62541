@@ -875,18 +875,15 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
         return retVal;
 
     attr.displayName = UA_LOCALIZEDTEXT("", "Address");
-    retVal |= addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
-                      connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                      UA_QUALIFIEDNAME(0, "Address"), UA_NS0ID(NETWORKADDRESSURLTYPE),
-                      &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
+    retVal = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
+                     connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                     UA_QUALIFIEDNAME(0, "Address"), UA_NS0ID(NETWORKADDRESSURLTYPE),
+                     &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
 
     if(retVal == UA_STATUSCODE_GOOD)
         retVal = addNode_finish(server, &connection->head.identifier);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        deleteNode(server, connection->head.identifier, true);
-        UA_NodeId_clear(&connection->head.identifier);
+    if(retVal != UA_STATUSCODE_GOOD)
         return retVal;
-    }
 
     /* Locate the instantiated address and configuration properties before
      * populating them from the runtime connection. */
@@ -920,10 +917,11 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
     }
 
     /* Populate the static connection properties and transport address. */
-    retVal |= writePubSubNs0VariableArray(server, connectionPropertyNode,
-                                          connection->config.connectionProperties.map,
-                                          connection->config.connectionProperties.mapSize,
-                                          &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    retVal = writePubSubNs0VariableArray(server, connectionPropertyNode,
+                                         connection->config.connectionProperties.map,
+                                         connection->config.connectionProperties.mapSize,
+                                         &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     UA_NetworkAddressUrlDataType *networkAddressUrl=
         ((UA_NetworkAddressUrlDataType*)connection->config.address.data);
@@ -931,18 +929,22 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
     UA_Variant_init(&value);
 
     UA_Variant_setScalar(&value, &networkAddressUrl->url, &UA_TYPES[UA_TYPES_STRING]);
-    writeServerProperty(server, urlNode, &value);
+    retVal = writeServerProperty(server, urlNode, &value);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     UA_Variant_setScalar(&value, &networkAddressUrl->networkInterface, &UA_TYPES[UA_TYPES_STRING]);
-    writeServerProperty(server, interfaceNode, &value);
+    retVal = writeServerProperty(server, interfaceNode, &value);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     UA_Variant_setScalar(&value, &connection->config.transportProfileUri, &UA_TYPES[UA_TYPES_STRING]);
-    writeServerProperty(server, transportProfileUri, &value);
+    retVal = writeServerProperty(server, transportProfileUri, &value);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     /* Bind PublisherId and State to runtime reads so clients see current
      * values. */
-    retVal |= setPubSubPropertySource(server, publisherIdNode,
-                                      UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID, false);
+    retVal = setPubSubPropertySource(server, publisherIdNode,
+                                     UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID, false);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     if(!UA_NodeId_isNull(&statusIdNode)) {
         UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
@@ -951,26 +953,33 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
             UA_DataSource stateDataSource;
             stateDataSource.read = pubSubStateVariableDataSourceRead;
             stateDataSource.write = NULL;
-            retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
+            retVal = setVariableNode_callbackValueSourceEx(server, stateNodeId,
+                                                           stateDataSource, NULL, true);
+            UA_CHECK_STATUS(retVal, return retVal);
         }
     }
 
     /* Expose connection configuration and state methods when enabled. */
     if(server->config.pubSubConfig.enableInformationModelMethods) {
-        retVal |= addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                         UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDWRITERGROUP), true);
-        retVal |= addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                         UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDREADERGROUP), true);
-        retVal |= addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                         UA_NS0ID(PUBSUBCONNECTIONTYPE_REMOVEGROUP), true);
-        
+        retVal = addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                        UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDWRITERGROUP), true);
+        UA_CHECK_STATUS(retVal, return retVal);
+        retVal = addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                        UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDREADERGROUP), true);
+        UA_CHECK_STATUS(retVal, return retVal);
+        retVal = addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                        UA_NS0ID(PUBSUBCONNECTIONTYPE_REMOVEGROUP), true);
+        UA_CHECK_STATUS(retVal, return retVal);
+
         if(!UA_NodeId_isNull(&statusIdNode)) {
-            retVal |= addRef(server, statusIdNode,
-                            UA_NS0ID(HASCOMPONENT),
-                            UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), true);
-            retVal |= addRef(server, statusIdNode,
-                            UA_NS0ID(HASCOMPONENT),
-                            UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
+            retVal = addRef(server, statusIdNode,
+                           UA_NS0ID(HASCOMPONENT),
+                           UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), true);
+            UA_CHECK_STATUS(retVal, return retVal);
+            retVal = addRef(server, statusIdNode,
+                           UA_NS0ID(HASCOMPONENT),
+                           UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
+            UA_CHECK_STATUS(retVal, return retVal);
         }
     }
     return retVal;
