@@ -338,6 +338,26 @@ loadValidationNodes(const char *nodes) {
     return nsIndex;
 }
 
+START_TEST(Server_loadMethodWithOmittedArgumentValue) {
+    UA_UInt16 ns = loadValidationNodes(
+        "<UAMethod NodeId=\"ns=1;i=1\" BrowseName=\"1:Start\"><References>"
+        "<Reference ReferenceType=\"i=47\" IsForward=\"false\">i=85</Reference>"
+        "</References></UAMethod>"
+        "<UAVariable NodeId=\"ns=1;i=2\" BrowseName=\"InputArguments\" "
+        "DataType=\"i=296\" ValueRank=\"1\" ArrayDimensions=\"0\"><References>"
+        "<Reference ReferenceType=\"i=46\" IsForward=\"false\">ns=1;i=1</Reference>"
+        "<Reference ReferenceType=\"i=40\">i=68</Reference>"
+        "</References></UAVariable>");
+    UA_Variant value;
+    ck_assert_uint_eq(UA_Server_readObjectProperty(server, UA_NODEID_NUMERIC(ns, 1),
+        UA_QUALIFIEDNAME(0, "InputArguments"), &value), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(value.type, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    ck_assert_uint_eq(value.arrayLength, 0);
+    ck_assert_ptr_eq(value.data, UA_EMPTY_ARRAY_SENTINEL);
+    UA_Variant_clear(&value);
+}
+END_TEST
+
 START_TEST(Server_rejectWrongTypeDefinitionClasses) {
     UA_UInt16 nsIndex = loadValidationNodes(
         "<UAObject NodeId=\"ns=1;i=1\" BrowseName=\"1:WrongExternalType\">"
@@ -537,6 +557,7 @@ testSuite_Client(void) {
     suite_add_tcase(s, tc_server);
     TCase *tc_validation = tcase_create("Import validation");
     tcase_add_checked_fixture(tc_validation, setupImportValidation, teardownImportValidation);
+    tcase_add_test(tc_validation, Server_loadMethodWithOmittedArgumentValue);
     tcase_add_test(tc_validation, Server_rejectWrongTypeDefinitionClasses);
     tcase_add_test(tc_validation, Server_ignoreMalformedVariableTypeDimensions);
     tcase_add_test(tc_validation, Server_rejectUnresolvableDataTypeDefinitions);
