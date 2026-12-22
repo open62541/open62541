@@ -1173,6 +1173,54 @@ failMethodConstructor(UA_Server *s, const UA_NodeId *sessionId, void *sessionCon
         UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_GOOD;
 }
 
+START_TEST(finishSharedArgumentProperty) {
+    /* Finish the second parent first, as in a generated NodeSet. */
+    failingMethod = beginMethod();
+    UA_Argument arg = {0};
+    arg.name = UA_STRING("shared");
+    arg.dataType = UA_NS0ID(UINT32);
+    arg.valueRank = UA_VALUERANK_SCALAR;
+    UA_NodeId input = addArgumentArray(failingMethod, "InputArguments", &arg);
+    UA_NodeId other = beginMethod();
+    ck_assert_uint_eq(UA_Server_addReference(server, other, UA_NS0ID(HASPROPERTY),
+        UA_EXPANDEDNODEID_NODEID(input), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, other), UA_STATUSCODE_GOOD);
+
+    /* A failed constructor must leave the other Method's projection locked. */
+    UA_GlobalNodeLifecycle lifecycle = {0};
+    lifecycle.constructor = failMethodConstructor;
+    UA_GlobalNodeLifecycle *old = UA_Server_getConfig(server)->nodeLifecycle;
+    UA_Server_getConfig(server)->nodeLifecycle = &lifecycle;
+    UA_StatusCode res = UA_Server_addNode_finish(server, failingMethod);
+    UA_Server_getConfig(server)->nodeLifecycle = old;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINTERNALERROR);
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, input, &locks), UA_STATUSCODE_GOOD);
+    ck_assert(locks & UA_NODELOCK_CALLBACKS);
+
+    ck_assert_uint_eq(UA_Server_addMethodNode_finish(server, failingMethod, testMethodCallback,
+        0, NULL, 0, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, other, true), UA_STATUSCODE_GOOD);
+    UA_Variant value;
+    ck_assert_uint_eq(UA_Server_readValue(server, input, &value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(value.arrayLength, 1);
+    ck_assert(UA_String_equal(&((UA_Argument*)value.data)->name, &arg.name));
+    UA_Variant_clear(&value);
+
+    UA_CallMethodRequest req = {0};
+    req.objectId = testObjectId;
+    req.methodId = failingMethod;
+    checkProjectedCall(&req, UA_STATUSCODE_BADARGUMENTSMISSING, 0);
+    UA_UInt32 number = 42;
+    UA_Variant_setScalar(&value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = &value;
+    req.inputArgumentsSize = 1;
+    checkProjectedCall(&req, UA_STATUSCODE_GOOD, 0);
+    UA_NodeId_clear(&input);
+    UA_NodeId_clear(&other);
+    UA_NodeId_clear(&failingMethod);
+} END_TEST
+
 static void
 checkFailedFinish(UA_Boolean generic) {
     failingMethod = beginMethod();
@@ -1358,6 +1406,7 @@ testSuite(void) {
     tcase_add_loop_test(tc, finishHiddenArgumentProperty, 0, 4);
     tcase_add_loop_test(tc, finishBadArgumentStatus, 0, 2);
     tcase_add_test(tc, finishLockedMethodSkipsChildren);
+    tcase_add_test(tc, finishSharedArgumentProperty);
     tcase_add_test(tc, finishMethodConstructorFailure);
     tcase_add_test(tc, finishGenericConstructorFailure);
     tcase_add_loop_test(tc, finishMethodThroughParent, 0, 3);
