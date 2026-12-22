@@ -657,6 +657,23 @@ updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
 UA_StatusCode
 removePubSubConnection(UA_Server *server, const UA_NodeId cId);
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+/* Check after callbacks that the reader can still move from one standalone
+ * DataSet to the other (both can be NULL). The callbacks may have removed the
+ * components. So the pointers are only used once the ids lead to them. */
+UA_StatusCode
+UA_DataSetReader_checkRelink(UA_PubSubManager *psm,
+                             UA_NodeId dsrId, const UA_DataSetReader *dsr,
+                             const UA_SubscribedDataSet *previous,
+                             UA_NodeId nextId, const UA_SubscribedDataSet *next);
+#endif
+
+/* Cannot fail and calls nothing in the application. Takes over the content of
+ * the configuration, if there is one. */
+void
+UA_DataSetReader_commitConfig(UA_DataSetReader *dsr, UA_SubscribedDataSet *linked,
+                              UA_DataSetReaderConfig *config);
+
 UA_StatusCode
 UA_DataSetReader_copyTargetVariables(UA_DataSetReader *dsr,
                                      const UA_TargetVariablesDataType *targets);
@@ -1010,11 +1027,11 @@ addSubscribedDataSetRepresentation(UA_Server *server, UA_SubscribedDataSet *subs
 UA_StatusCode
 addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReader);
 
+/* Let the reader show the nodes of the standalone DataSet, or its own nodes if
+ * NULL. Commits the configuration in between, when no callback can interfere. */
 UA_StatusCode
-connectDataSetReaderToDataSet(UA_Server *server, UA_NodeId dsrId, UA_NodeId sdsId);
-
-void
-disconnectDataSetReaderToDataSet(UA_Server *server, UA_NodeId dsrId);
+relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
+             UA_SubscribedDataSet *next, UA_DataSetReaderConfig *config);
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 UA_StatusCode

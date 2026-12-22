@@ -1387,6 +1387,30 @@ addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
                  (session)->context, item));                                    \
 } while(0)
 
+UA_StatusCode
+checkReferenceChange(UA_Server *server, UA_NodeId sourceId, UA_NodeId referenceTypeId,
+                     UA_NodeId targetId, UA_Boolean add) {
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
+    if(!session)
+        return res;
+    UA_Boolean allowed;
+    if(add) {
+        UA_AddReferencesItem item;
+        UA_AddReferencesItem_init(&item);
+        item.sourceNodeId = sourceId;
+        item.referenceTypeId = referenceTypeId;
+        item.isForward = true;
+        item.targetNodeId.nodeId = targetId;
+        CHECK_NODE_CHANGE(server, session, allowAddReference, &item, allowed);
+    } else {
+        UA_DeleteReferencesItem item = {sourceId, referenceTypeId, true,
+                                        UA_NODEID2EXPANDEDNODEID(targetId), true};
+        CHECK_NODE_CHANGE(server, session, allowDeleteReference, &item, allowed);
+    }
+    return allowed ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADUSERACCESSDENIED;
+}
+
 /* Create the node and add it to the nodestore. But don't typecheck and add
  * references so far */
 UA_StatusCode

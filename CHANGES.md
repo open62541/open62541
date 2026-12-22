@@ -129,6 +129,16 @@ sequence numbers is then accepted again, also while other publishers keep the
 reader Operational. Enabling a reader after an error discards all sequence
 numbers.
 
+Replacing the target variables of a DataSetReader discards its sequence numbers
+and last values, like a full configuration update. The reader then waits for a
+new key frame. A rejected update leaves the reader as it was.
+
+If the AccessControl enables, relinks or removes a DataSetReader or its
+standalone SubscribedDataSet during `UA_Server_updateDataSetReaderConfig`, the
+update returns BadInvalidState. A reader that is unlinked from its standalone
+SubscribedDataSet gets its own `DataSetMetaData` and `SubscribedDataSet` nodes
+again.
+
 A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts. Use
 `UA_Server_updateDataSetReaderTargetValues` to write the fallback values.
