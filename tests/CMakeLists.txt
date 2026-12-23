@@ -633,6 +633,13 @@ if(UA_ENABLE_PUBSUB)
         ua_add_test(pubsub/check_pubsub_configuration_lifecycle.c)
         target_compile_definitions(check_pubsub_configuration PRIVATE
             UA_TEST_PUBSUB_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/pubsub/")
+        if(TARGET server_pubsub_file_configuration AND UNIX AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME check_pubsub_file_example
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/pubsub/check_pubsub_file_example.py
+                             $<TARGET_FILE:server_pubsub_file_configuration>)
+            set_tests_properties(check_pubsub_file_example PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+        endif()
     endif()
 endif()
 
