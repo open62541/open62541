@@ -355,6 +355,81 @@ methodConnection(UA_NetworkAddressUrlDataType *address, UA_UInt32 *publisher) {
     return config;
 }
 
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+static UA_PubSubConnection *
+reloadMethodConnection(void) {
+    UA_ByteString file = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &file),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, file),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&file);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    return TAILQ_FIRST(&psm->connections);
+}
+
+/* Cover implicit UADP settings, a heartbeat and a real DataSet whose
+ * writer config has been updated independently of its runtime link. */
+START_TEST(MethodWriterRoundTrip) {
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    UA_WriterGroupDataType group = {0};
+    group.name = UA_STRING("Group");
+    group.keepAliveTime = 875;
+    group.maxNetworkMessageSize = 999;
+    group.publishingInterval = 100;
+    config.writerGroups = &group;
+    config.writerGroupsSize = 1;
+    UA_DataSetWriterDataType writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.keyFrameCount = 1;
+    writer.dataSetWriterId = 25;
+    group.dataSetWriters = &writer;
+    group.dataSetWritersSize = 1;
+    UA_UadpDataSetWriterMessageDataType settings = {0};
+    settings.configuredSize = 44;
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &settings,
+                                       &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
+    if(_i != 0) {
+        UA_PublishedDataSetConfig pds = {0};
+        pds.name = UA_STRING("Sensors");
+        pds.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
+        ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &pds, NULL).addResult,
+                          UA_STATUSCODE_GOOD);
+        writer.dataSetName = pds.name;
+    }
+    UA_CallMethodResult result = callAddConnection(&config);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    if(_i == 2) {
+        UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+        UA_DataSetWriter *w = LIST_FIRST(&LIST_FIRST(&c->writerGroups)->writers);
+        UA_DataSetWriterConfig update = w->config;
+        update.dataSetName = UA_STRING("Stale");
+        ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, w->head.identifier, &update),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    UA_PubSubConnection *c = reloadMethodConnection();
+    UA_WriterGroup *wg = LIST_FIRST(&c->writerGroups);
+    ck_assert_ptr_nonnull(wg);
+    ck_assert_uint_eq(wg->config.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
+    ck_assert(wg->config.keepAliveTime == group.keepAliveTime);
+    ck_assert_uint_eq(wg->config.maxNetworkMessageSize, group.maxNetworkMessageSize);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    ck_assert_ptr_nonnull(dsw);
+    ck_assert(UA_ExtensionObject_equal(&dsw->config.messageSettings, &writer.messageSettings));
+    if(_i == 0) {
+        ck_assert_ptr_null(dsw->connectedDataSet);
+    } else {
+        ck_assert_ptr_nonnull(dsw->connectedDataSet);
+        ck_assert(UA_String_equal(&dsw->connectedDataSet->config.name, &writer.dataSetName));
+    }
+} END_TEST
+#endif
 
 static void
 checkReaderFilter(UA_PubSubConnection *c, UA_Byte publisherId) {
@@ -435,6 +510,9 @@ START_TEST(MethodReaderPublisherFilter) {
     } else {
         ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
         checkReaderFilter(TAILQ_FIRST(&getPSM(server)->connections), filter);
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+        checkReaderFilter(reloadMethodConnection(), filter);
+#endif
     }
     UA_CallMethodResult_clear(&result);
 } END_TEST
@@ -3850,6 +3928,9 @@ int main(void) {
     tcase_add_test(tc_local, SiblingFailureKeepsResourceUntilRemoval);
     tcase_add_test(tc_local, MethodPreservesNestedReaderState);
     tcase_add_loop_test(tc_local, AddConnectionOwnsMethodInputs, 0, 4);
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+    tcase_add_loop_test(tc_local, MethodWriterRoundTrip, 0, 3);
+#endif
     tcase_add_loop_test(tc_local, MethodReaderPublisherFilter, 0, 4);
     tcase_add_test(tc_local, MethodReaderMetaDataChangesDuringCreation);
     tcase_add_loop_test(tc_local, TemplateReorderRejectsStaleRemoval, 0, 3);

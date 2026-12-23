@@ -28,8 +28,8 @@ static UA_INLINE void setup(void) {
     UA_Server_run_startup(server);
 }
 
-static UA_INLINE void teardown(void) {
-    UA_Server_run_shutdown(server);
+static void teardown(void) {
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
@@ -41,12 +41,6 @@ setupFileValidation(void) {
     ck_assert_ptr_nonnull(server);
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
     ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
-}
-
-static void
-teardownFileValidation(void) {
-    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 static UA_StatusCode
@@ -90,6 +84,18 @@ initFileConnection(UA_PubSubConnectionDataType *connection,
                          &UA_TYPES[UA_TYPES_UINT32]);
     UA_ExtensionObject_setValueNoDelete(&connection->address, address,
                                        &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+}
+
+static UA_INLINE UA_PubSubConnection *
+reloadFileConnection(void) {
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    ck_assert_ptr_nonnull(c);
+    return c;
 }
 
 /* Count transport requests without binding a shared UDP port. */

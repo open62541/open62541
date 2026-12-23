@@ -1105,6 +1105,12 @@ UA_PubSubSecurityPolicy_releaseContext(UA_PubSubSecurityPolicy *policy, void **c
 
 #if defined(UA_ENABLE_PUBSUB_FILE_CONFIG) || defined(UA_ENABLE_PUBSUB_INFORMATIONMODEL)
 
+/* Reserved UInt16 group properties in files. The writer limit is saved if it
+ * differs from the default of 255. The reader encoding is saved if the transport
+ * and reader settings cannot convey it. */
+#define UA_PUBSUB_WRITER_LIMIT UA_QUALIFIEDNAME(0, "__max-encapsulated-dataset-message-count")
+#define UA_PUBSUB_READER_ENCODING UA_QUALIFIEDNAME(0, "__reader-encoding")
+
 /* The input source selects validation and target binding rules, never
  * execution state. The caller owns rollback if a child fails to install. */
 typedef enum {
