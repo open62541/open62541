@@ -548,6 +548,196 @@ START_TEST(FileConfigurationRejectsInvalidConnection) {
     assertEmptyFileConfig();
 } END_TEST
 
+static UA_PubSubConnection *
+emptyFileConnection(void) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_UInt32 publisher = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisher);
+    UA_PubSubConfigurationDataType config = {0};
+    config.connections = &connection;
+    config.connectionsSize = 1;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    return TAILQ_FIRST(&getPSM(server)->connections);
+}
+
+/* The settings of a WriterGroup or in an unknown encoding were ignored */
+START_TEST(WrongMessageSettingsType) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("Readers");
+    UA_NodeId wgId, rgId, writerId, readerId;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &wg, &wgId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c->head.identifier, &rg, &rgId),
+                      UA_STATUSCODE_GOOD);
+
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Heartbeat");
+    writer.keyFrameCount = 1;
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Reader");
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wgId, UA_NODEID_NULL, &writer, &writerId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, rgId, &reader, &readerId),
+                      UA_STATUSCODE_GOOD);
+
+    UA_UadpWriterGroupMessageDataType wrong = {0};
+    UA_ExtensionObject settings;
+    if(_i == 0) {
+        UA_ExtensionObject_setValueNoDelete(&settings, &wrong,
+            &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    } else {
+        UA_ExtensionObject_init(&settings);
+        settings.encoding = UA_EXTENSIONOBJECT_ENCODED_BYTESTRING;
+        settings.content.encoded.typeId = UA_NODEID_NUMERIC(1, 1234);
+        settings.content.encoded.body = UA_BYTESTRING("unknown");
+    }
+    writer.messageSettings = settings;
+    reader.messageSettings = settings;
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, writerId, &writer),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(server, readerId, &reader),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wgId, UA_NODEID_NULL, &writer, NULL),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, rgId, &reader, NULL),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(LIST_FIRST(&c->writerGroups)->writersCount, 1);
+    ck_assert_uint_eq(LIST_FIRST(&c->readerGroups)->readersCount, 1);
+} END_TEST
+
+START_TEST(WriterMappingMustAgreeWithGroup) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_WriterGroupConfig group = {0};
+    group.name = UA_STRING("Group");
+    group.publishingInterval = 100;
+    UA_NodeId id, writerId;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &group, &id),
+                      UA_STATUSCODE_GOOD);
+
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Heartbeat");
+    writer.keyFrameCount = 1;
+    UA_JsonDataSetWriterMessageDataType json = {0};
+    json.dataSetMessageContentMask = UA_JSONDATASETMESSAGECONTENTMASK_DATASETWRITERID |
+        UA_JSONDATASETMESSAGECONTENTMASK_MESSAGETYPE;
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &json,
+        &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &writer, NULL),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+
+    UA_UadpDataSetWriterMessageDataType uadp = {0};
+    uadp.configuredSize = 64;
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &uadp,
+        &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &writer, &writerId),
+                      UA_STATUSCODE_GOOD);
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &json,
+        &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, writerId, &writer),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    UA_WriterGroup *wg = LIST_FIRST(&c->writerGroups);
+    ck_assert_uint_eq(wg->writersCount, 1);
+    ck_assert(UA_ExtensionObject_hasDecodedType(&LIST_FIRST(&wg->writers)->config.messageSettings,
+              &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]));
+
+#ifdef UA_ENABLE_JSON_ENCODING
+    group.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, id, &group),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(wg->config.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
+
+    /* Switch a disabled group via inherited settings, without removing the writer. */
+    UA_ExtensionObject_init(&writer.messageSettings);
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, writerId, &writer),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, id, &group), UA_STATUSCODE_GOOD);
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &uadp,
+        &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, writerId, &writer),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &json,
+        &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, writerId, &writer),
+                      UA_STATUSCODE_GOOD);
+    group.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, id, &group),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(wg->config.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+#endif
+} END_TEST
+
+#ifdef UA_ENABLE_JSON_ENCODING
+START_TEST(ReaderMappingMustAgreeWithGroup) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_ReaderGroupConfig group = {0};
+    group.name = UA_STRING("Group");
+    UA_NodeId id, readerId;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c->head.identifier, &group, &id),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Reader");
+    UA_JsonDataSetReaderMessageDataType json = {0};
+    UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &json,
+        &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, id, &reader, NULL),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    group.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, id, &group), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, id, &reader, &readerId), UA_STATUSCODE_GOOD);
+    group.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, id, &group),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    UA_UadpDataSetReaderMessageDataType uadp = {0};
+    UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &uadp,
+        &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(server, readerId, &reader),
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_uint_eq(rg->config.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+    ck_assert_uint_eq(rg->readersCount, 1);
+    ck_assert(UA_ExtensionObject_hasDecodedType(&LIST_FIRST(&rg->readers)->config.messageSettings,
+              &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]));
+} END_TEST
+#else
+START_TEST(DisabledJsonRejectsNativeGroups) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_NodeId parent = c->head.identifier;
+    UA_NodeId id;
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("Readers");
+    rg.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, parent, &rg, NULL),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    rg.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, parent, &rg, &id), UA_STATUSCODE_GOOD);
+    rg.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, id, &rg),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    ck_assert_uint_eq(c->readerGroupsSize, 1);
+    ck_assert_uint_eq(LIST_FIRST(&c->readerGroups)->config.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
+
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    wg.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, parent, &wg, NULL),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    wg.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, parent, &wg, &id), UA_STATUSCODE_GOOD);
+    wg.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, id, &wg),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    ck_assert_uint_eq(c->writerGroupsSize, 1);
+    ck_assert_uint_eq(LIST_FIRST(&c->writerGroups)->config.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
+} END_TEST
+#endif
+
 START_TEST(FileConfigurationPreservesPublisherAndTransport) {
     UA_NetworkAddressUrlDataType address = {
         UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
@@ -634,7 +824,12 @@ int main(void) {
     tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
     tcase_add_loop_test(tc_validation, FileConfigurationRejectsWrongWrapper, 0, 5);
     tcase_add_loop_test(tc_validation, FileConfigurationRejectsInvalidConnection, 0, 4);
-#ifndef UA_ENABLE_JSON_ENCODING
+    tcase_add_loop_test(tc_validation, WrongMessageSettingsType, 0, 2);
+    tcase_add_test(tc_validation, WriterMappingMustAgreeWithGroup);
+#ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_test(tc_validation, ReaderMappingMustAgreeWithGroup);
+#else
+    tcase_add_test(tc_validation, DisabledJsonRejectsNativeGroups);
 #endif
     tcase_add_loop_test(tc_validation, FileConfigurationPreservesPublisherAndTransport, 0, 3);
     suite_add_tcase(s, tc_validation);

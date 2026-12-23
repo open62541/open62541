@@ -187,15 +187,14 @@ START_TEST(UpdateWriterOrder) {
     ck_assert_uint_eq(UA_Server_getDataSetWriterConfig(server, id, &config), UA_STATUSCODE_GOOD);
     config.dataSetWriterId = _i == 0 ? 18 : 19;
     if(_i == 1) {
-        /* JSON settings without the required headers */
+        /* JSON settings in an UADP group */
         UA_JsonDataSetWriterMessageDataType ms = {0};
         UA_ExtensionObject_clear(&config.messageSettings);
         ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&config.messageSettings, &ms,
             &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
     }
-    const UA_StatusCode expected[] = {UA_STATUSCODE_BADCONFIGURATIONERROR,
-                                      UA_STATUSCODE_BADNOTSUPPORTED, UA_STATUSCODE_GOOD};
-    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, id, &config), expected[_i]);
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, id, &config),
+                      _i == 2 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCONFIGURATIONERROR);
     UA_DataSetWriterConfig_clear(&config);
     ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, id), UA_STATUSCODE_GOOD);
 

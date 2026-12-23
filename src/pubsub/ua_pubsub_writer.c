@@ -82,26 +82,23 @@ UA_DataSetWriter_settle(UA_DataSetWriter *dsw) {
         UA_DataSetWriter_stop(dsw);
 }
 
-/* Validate before changing the configuration or list. On update, ignore
- * the writer's old position while finding its new predecessor. */
-static UA_StatusCode
-validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
-                     const UA_DataSetWriter *current,
-                     const UA_DataSetWriterConfig *dswConfig, UA_Boolean heartbeat) {
-    /* Make checks for a heartbeat */
-    if(heartbeat && dswConfig->keyFrameCount != 1) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
-                              "Invalid DataSetWriter: DataSet can be null only for "
-                              "a heartbeat in which case KeyFrameCount shall be 1");
+UA_StatusCode
+UA_DataSetWriter_validateMessageSettings(const UA_ExtensionObject *ms,
+                                         UA_PubSubEncodingType encoding) {
+    if(ms->encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
+        return UA_STATUSCODE_GOOD; /* Use the encoding of the group */
+
+    const UA_DataType *type = (encoding == UA_PUBSUB_ENCODING_JSON) ?
+        &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE] :
+        &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE];
+    if(!UA_ExtensionObject_hasDecodedType(ms, type))
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
-    }
 
     /* Accept only JSON header masks the encoder can honor. WriterId and
      * MessageType are required; unsupported optional fields are rejected. */
-    if(UA_ExtensionObject_hasDecodedType(&dswConfig->messageSettings,
-           &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE])) {
+    if(encoding == UA_PUBSUB_ENCODING_JSON) {
         const UA_JsonDataSetWriterMessageDataType *settings =
-            (const UA_JsonDataSetWriterMessageDataType*)dswConfig->messageSettings.content.decoded.data;
+            (const UA_JsonDataSetWriterMessageDataType*)ms->content.decoded.data;
         UA_UInt32 mask = (UA_UInt32)settings->dataSetMessageContentMask;
         UA_UInt32 required = UA_JSONDATASETMESSAGECONTENTMASK_DATASETWRITERID |
             UA_JSONDATASETMESSAGECONTENTMASK_MESSAGETYPE;
@@ -116,6 +113,33 @@ validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
 #endif
         if((mask & required) != required || (mask & ~supported) != 0)
             return UA_STATUSCODE_BADNOTSUPPORTED;
+    }
+
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Validate before changing the configuration */
+static UA_StatusCode
+validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                     const UA_DataSetWriter *current,
+                     const UA_DataSetWriterConfig *dswConfig, UA_Boolean heartbeat) {
+    /* Make checks for a heartbeat */
+    if(heartbeat && dswConfig->keyFrameCount != 1) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
+                              "Invalid DataSetWriter: DataSet can be null only for "
+                              "a heartbeat in which case KeyFrameCount shall be 1");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+
+    UA_StatusCode res = UA_DataSetWriter_validateMessageSettings(
+        &dswConfig->messageSettings, wg->config.encodingMimeType);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, wg,
+                              "Invalid DataSetWriter: The message settings %s",
+                              res == UA_STATUSCODE_BADNOTSUPPORTED ?
+                              "contain an unsupported JSON content mask" :
+                              "do not match the encoding of the group");
+        return res;
     }
 
     /* Nonzero ids must be unique within the group */

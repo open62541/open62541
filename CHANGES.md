@@ -67,6 +67,23 @@ current keys. Set new keys afterwards.
 again if its nodes in the information model cannot be created completely.
 Previously it returned Good and left an incomplete connection.
 
+### Standalone SubscribedDataSets
+
+Standalone SubscribedDataSets now require a non-empty, unique name so
+readers can link to them unambiguously. Duplicate names return
+`UA_STATUSCODE_BADBROWSENAMEDUPLICATED`. Creation and update both require
+`UA_PUBSUB_SDS_TARGET` with one target variable per metadata field.
+Native DataSetReaders also reject unsupported mirror mappings, but can
+still be created before their targets are assigned.
+
+### PubSub group configuration
+
+Explicit DataSetReader and DataSetWriter message settings must match the
+group encoding on creation and update. Settings of any other type are
+refused. Previously they were ignored. Empty settings inherit the group
+encoding. To switch encodings, disable the group and clear any conflicting
+settings first. Builds without JSON support reject JSON groups.
+
 ### Local session attributes
 
 `UA_Server_createSession` now takes an initial attribute map before the
