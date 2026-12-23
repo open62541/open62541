@@ -1008,7 +1008,6 @@ struct UA_PubSubManager {
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
     UA_NodeId loadConfigMethod, deleteConfigMethod;
-    UA_DelayedCallback *pendingConfigDelete;
 #endif
     UA_Byte ns0References;
 #else

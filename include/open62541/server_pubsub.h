@@ -1148,7 +1148,8 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
 
 /* Load a binary PubSub configuration, replacing the current configuration.
  * Disable all components with UA_Server_disableAllPubSubComponents before
- * loading.
+ * loading. Loading returns BadInvalidState while the PubSub driver is still
+ * stopping. Wait for its channels to close first.
  *
  * First the old configuration is removed. Then all new components are
  * registered. If this fails, the incomplete new configuration is discarded and

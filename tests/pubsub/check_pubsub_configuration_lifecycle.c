@@ -596,17 +596,14 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
         ck_assert_uint_eq(UA_NodeId_copy(&TAILQ_FIRST(&psm->publishedDataSets)->head.identifier,
                                         &dataSetId), UA_STATUSCODE_GOOD);
     }
-    /* Two accepted deletes must remain safe while their callbacks are queued. */
+    UA_LifecycleState state = psm->drv.state;
+    /* Removal is complete on return. A repeated request is harmless. */
     ck_assert_uint_eq(callConfigurationMethod(remove, NULL), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(callConfigurationMethod(remove, NULL), UA_STATUSCODE_GOOD);
-    if(populated) {
-        ck_assert_uint_eq(psm->connectionsSize, 1);
-        ck_assert_uint_eq(psm->publishedDataSetsSize, 1);
-    }
-    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     assertEmptyFileConfig();
-    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    /* Only the components are removed, not the global setting */
+    ck_assert_uint_eq(psm->enabled, enabled);
+    ck_assert_uint_eq(psm->drv.state, state);
     if(populated) {
         UA_NodeClass nodeClass;
         ck_assert_uint_eq(UA_Server_readNodeClass(server, connectionId, &nodeClass),
@@ -615,7 +612,7 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
                           UA_STATUSCODE_BADNODEIDUNKNOWN);
     }
 
-    /* The configuration methods survive deletion and can restore the saved file. */
+    /* Reload immediately, before the next EventLoop iteration. */
     ck_assert_uint_eq(callConfigurationMethod(load, &saved), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(psm->connectionsSize, populated ? 1 : 0);
     ck_assert_uint_eq(psm->publishedDataSetsSize, populated ? 1 : 0);
@@ -629,11 +626,611 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
     ck_assert_uint_eq(psm->drv.state,
                       enabled ? UA_LIFECYCLESTATE_STARTED : UA_LIFECYCLESTATE_STOPPED);
     UA_Server_disableAllPubSubComponents(server);
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->connectionsSize, populated ? 1 : 0);
     UA_ByteString_clear(&saved);
     UA_NodeId_clear(&connectionId);
     UA_NodeId_clear(&dataSetId);
     UA_NodeId_clear(&remove);
     UA_NodeId_clear(&load);
+} END_TEST
+
+/* Exercise the mutation guards from a real callback, while the
+ * configuration is still registered in the initiating session. */
+static void (*duringDelete)(UA_PubSubManager*);
+static int deleteCase;
+
+static UA_StatusCode
+checkRecursiveEdit(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                   UA_Boolean removing) {
+    if(removing && type == UA_PUBSUBCOMPONENT_CONNECTION && duringDelete) {
+        void (*check)(UA_PubSubManager*) = duringDelete;
+        duringDelete = NULL; /* The check can remove other connections */
+        check(getPSM(s));
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+deleteWithCheck(void (*check)(UA_PubSubManager*), int index) {
+    duringDelete = check;
+    deleteCase = index;
+    server->config.pubSubConfig.componentLifecycleCallback = checkRecursiveEdit;
+    ck_assert_uint_eq(callConfigurationMethod(getPSM(server)->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert(duringDelete == NULL);
+    assertEmptyFileConfig();
+}
+
+static void
+checkBlockedEnable(UA_PubSubManager *psm) {
+    UA_StatusCode res = (deleteCase == 0) ?
+        callConfigurationMethod(UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), NULL) :
+        UA_Server_enableAllPubSubComponents(server);
+    /* PubSub is still enabled. The Enable method rejects this, the repeated
+     * native request does not. Neither prevents the removal. */
+    ck_assert_uint_eq(res, deleteCase == 0 ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_GOOD);
+
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callConfigurationMethod(psm->loadConfigMethod, &saved),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    UA_ByteString_clear(&saved);
+}
+
+START_TEST(ConfigurationDeleteBlocksEnable) {
+    createMethodConfiguration(true);
+    deleteWithCheck(checkBlockedEnable, _i);
+    assertRootState(UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
+
+static void
+checkBlockedComponentChanges(UA_PubSubManager *psm) {
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_NodeId id = c->head.identifier;
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("Readers");
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.keyFrameCount = 1;
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Reader");
+    UA_WriterGroup *writers = LIST_FIRST(&c->writerGroups);
+    UA_ReaderGroup *readers = LIST_FIRST(&c->readerGroups);
+    UA_NodeId w = writers->head.identifier, r = readers->head.identifier;
+    UA_NodeId writerId = LIST_FIRST(&writers->writers)->head.identifier;
+    UA_NodeId readerId = LIST_FIRST(&readers->readers)->head.identifier;
+
+    /* Components that are being removed can be read, but not changed */
+    UA_PubSubConnectionConfig config;
+    ck_assert_uint_eq(UA_Server_getPubSubConnectionConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, id), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+    UA_StatusCode denied = UA_STATUSCODE_BADINVALIDSTATE;
+    /* Even in-place updates to a disabled component must wait for removal. */
+    ck_assert_uint_eq(UA_Server_updatePubSubConnectionConfig(server, id, &config), denied);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, w, &wg), denied);
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, r, &rg), denied);
+    ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(server, writerId, &writer), denied);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(server, readerId, &reader), denied);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 0, NULL),
+                      denied);
+    if(deleteCase == 0) {
+        ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, id), denied);
+        ck_assert_uint_eq(UA_Server_enableWriterGroup(server, w), denied);
+        ck_assert_uint_eq(UA_Server_enableReaderGroup(server, r), denied);
+        ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, writerId), denied);
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(server, readerId), denied);
+    } else {
+        UA_NodeId added;
+        ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &config, &added),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(server, added), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_addWriterGroup(server, id, &wg, NULL), denied);
+        ck_assert_uint_eq(UA_Server_addReaderGroup(server, id, &rg, NULL), denied);
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(server, w, UA_NODEID_NULL, &writer, NULL),
+                          denied);
+        ck_assert_uint_eq(UA_Server_addDataSetReader(server, r, &reader, NULL), denied);
+    }
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    UA_PubSubConnectionConfig_clear(&config);
+}
+
+START_TEST(ConfigurationDeleteBlocksComponentChanges) {
+    createMethodConfiguration(false);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_NodeId id = c->head.identifier;
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("Readers");
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.keyFrameCount = 1;
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Reader");
+    UA_NodeId w, r, writerId, readerId;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, id, &wg, &w), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, id, &rg, &r), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, w, UA_NODEID_NULL, &writer, &writerId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, r, &reader, &readerId),
+                      UA_STATUSCODE_GOOD);
+    UA_PubSubConnectionConfig config;
+    ck_assert_uint_eq(UA_Server_getPubSubConnectionConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    deleteWithCheck(checkBlockedComponentChanges, _i);
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &config, NULL), UA_STATUSCODE_GOOD);
+    UA_PubSubConnectionConfig_clear(&config);
+} END_TEST
+
+static void
+checkDataSets(UA_PubSubManager *psm) {
+    UA_PublishedDataSet *pds = TAILQ_FIRST(&psm->publishedDataSets);
+
+    UA_PublishedDataSetConfig published = {0};
+    published.name = UA_STRING("New dataset");
+    UA_SubscribedDataSetConfig subscribed = {0};
+    subscribed.name = UA_STRING("New standalone dataset");
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.publishParameters.publishedVariable = UA_NS0ID(SERVER_SERVERSTATUS);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_NodeId added;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &published, &added).addResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, added), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &subscribed, &added),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeSubscribedDataSet(server, added), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, pds->head.identifier, &field, NULL).result,
+                      UA_STATUSCODE_BADINVALIDSTATE);
+}
+
+START_TEST(ConfigurationDeleteWithDataSetChanges) {
+    createMethodConfiguration(false);
+    deleteWithCheck(checkDataSets, _i);
+} END_TEST
+
+static UA_StatusCode
+addDataSetDuringRemoval(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                        UA_Boolean removing) {
+    if(!removing || type != UA_PUBSUBCOMPONENT_CONNECTION)
+        return UA_STATUSCODE_GOOD;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Late dataset");
+    return UA_Server_addPublishedDataSet(s, &config, NULL).addResult;
+}
+
+/* The removal has not been approved for components that are added meanwhile */
+START_TEST(ConfigurationDeleteKeepsAddedComponents) {
+    createMethodConfiguration(false);
+    UA_PubSubManager *psm = getPSM(server);
+    server->config.pubSubConfig.componentLifecycleCallback = addDataSetDuringRemoval;
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert(TAILQ_EMPTY(&psm->connections));
+    UA_PublishedDataSet *added = TAILQ_FIRST(&psm->publishedDataSets);
+    UA_String name = UA_STRING("Late dataset");
+    ck_assert_ptr_nonnull(added);
+    ck_assert(UA_String_equal(&added->config.name, &name));
+    ck_assert_ptr_null(TAILQ_NEXT(added, listEntry));
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_GOOD);
+    assertEmptyFileConfig();
+} END_TEST
+
+static void
+callDuringDelete(UA_NodeId object, UA_NodeId method, size_t inputSize, UA_Variant *input,
+                 UA_StatusCode expected) {
+    UA_CallMethodRequest request = {0};
+    request.objectId = object;
+    request.methodId = method;
+    request.inputArgumentsSize = inputSize;
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    ck_assert_uint_eq(result.statusCode, expected);
+    UA_CallMethodResult_clear(&result);
+}
+
+static void
+checkMethods(UA_PubSubManager *psm) {
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+
+    UA_QualifiedName status = UA_QUALIFIEDNAME(0, "Status");
+    UA_BrowsePathResult path =
+        UA_Server_browseSimplifiedBrowsePath(server, c->head.identifier, 1, &status);
+    ck_assert_uint_eq(path.targetsSize, 1);
+    callDuringDelete(path.targets[0].targetId.nodeId, UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), 0, NULL,
+                     UA_STATUSCODE_BADINVALIDSTATE);
+    UA_BrowsePathResult_clear(&path);
+
+    UA_Variant input[3];
+    UA_UInt32 publisher = 42;
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4840/")};
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisher);
+    UA_Variant_setScalar(input, &connection, &UA_TYPES[UA_TYPES_PUBSUBCONNECTIONDATATYPE]);
+    callDuringDelete(UA_NS0ID(PUBLISHSUBSCRIBE), UA_NS0ID(PUBLISHSUBSCRIBE_ADDCONNECTION), 1, input,
+                     UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *added = TAILQ_FIRST(&psm->connections);
+    if(added == c)
+        added = TAILQ_NEXT(c, listEntry);
+    ck_assert_ptr_nonnull(added);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, added->head.identifier),
+                      UA_STATUSCODE_GOOD);
+
+    UA_String folder = UA_STRING("New folder");
+    UA_Variant_setScalar(input, &folder, &UA_TYPES[UA_TYPES_STRING]);
+    callDuringDelete(UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS),
+                     UA_NS0ID(DATASETFOLDERTYPE_ADDDATASETFOLDER), 1, input, UA_STATUSCODE_GOOD);
+
+    UA_UInt16 count = 1;
+    UA_Variant_setScalar(input, &connection.transportProfileUri, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&input[1], &count, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_Variant_setScalar(&input[2], &count, &UA_TYPES[UA_TYPES_UINT16]);
+    callDuringDelete(UA_NS0ID(PUBLISHSUBSCRIBE_PUBSUBCONFIGURATION),
+                     UA_NS0ID(PUBLISHSUBSCRIBE_PUBSUBCONFIGURATION_RESERVEIDS), 3, input,
+                     UA_STATUSCODE_GOOD);
+    ck_assert_ptr_nonnull(psm->reserveIds.root);
+}
+
+START_TEST(ConfigurationDeleteWithMethodCalls) {
+    createMethodConfiguration(false);
+    deleteWithCheck(checkMethods, _i);
+    ck_assert_ptr_null(getPSM(server)->reserveIds.root);
+} END_TEST
+
+/* Neither a direct removal nor a template replacement may change fields
+ * or their configuration version from inside a removal callback. */
+static void
+checkBlockedFieldRemoval(UA_PubSubManager *psm) {
+    UA_PublishedDataSet *pds = TAILQ_FIRST(&psm->publishedDataSets);
+    UA_NodeId field = TAILQ_FIRST(&pds->fields)->identifier;
+    UA_ConfigurationVersionDataType version = pds->dataSetMetaData.configurationVersion;
+    if(deleteCase == 0) {
+        ck_assert_uint_eq(UA_Server_removeDataSetField(server, field).result,
+                          UA_STATUSCODE_BADINVALIDSTATE);
+    } else if(deleteCase == 1) {
+        UA_UInt32 index = 0;
+        UA_Variant input[2];
+        UA_Variant_setScalar(&input[0], &version, &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
+        UA_Variant_setArray(&input[1], &index, 1, &UA_TYPES[UA_TYPES_UINT32]);
+        callDuringDelete(pds->head.identifier, UA_NS0ID(PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES),
+                         2, input, UA_STATUSCODE_BADINVALIDSTATE);
+    } else {
+        UA_PublishedDataSetConfig replacement = {0};
+        replacement.name = pds->config.name;
+        replacement.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+        ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, pds->head.identifier,
+                                                                &replacement),
+                          UA_STATUSCODE_BADINVALIDSTATE);
+    }
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);
+    ck_assert_ptr_nonnull(UA_DataSetField_find(psm, field));
+    ck_assert(UA_ConfigurationVersionDataType_equal(&version,
+                                                    &pds->dataSetMetaData.configurationVersion));
+}
+
+START_TEST(ConfigurationDeleteBlocksFieldRemoval) {
+    createMethodConfiguration(false);
+    UA_PublishedDataSet *pds = TAILQ_FIRST(&getPSM(server)->publishedDataSets);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.fieldNameAlias = UA_STRING("Current time");
+    field.field.variable.publishParameters.publishedVariable =
+        UA_NS0ID(SERVER_SERVERSTATUS_CURRENTTIME);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, pds->head.identifier, &field, NULL).result,
+                      UA_STATUSCODE_GOOD);
+    deleteWithCheck(checkBlockedFieldRemoval, _i);
+} END_TEST
+
+static UA_NodeId folderId;
+
+static void
+removeFolder(UA_PubSubManager *psm) {
+    UA_Variant input;
+    UA_Variant_setScalar(&input, &folderId, &UA_TYPES[UA_TYPES_NODEID]);
+    callDuringDelete(UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS),
+                     UA_NS0ID(DATASETFOLDERTYPE_REMOVEDATASETFOLDER), 1, &input,
+                     UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, folderId, &cls),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+}
+
+START_TEST(ConfigurationDeleteWithFolderRemoval) {
+    createMethodConfiguration(false);
+    UA_CallMethodRequest request = {0};
+    request.objectId = UA_NS0ID(PUBLISHSUBSCRIBE_PUBLISHEDDATASETS);
+    request.methodId = UA_NS0ID(DATASETFOLDERTYPE_ADDDATASETFOLDER);
+    UA_String name = UA_STRING("Folder");
+    UA_Variant input;
+    UA_Variant_setScalar(&input, &name, &UA_TYPES[UA_TYPES_STRING]);
+    request.inputArgumentsSize = 1;
+    request.inputArguments = &input;
+    UA_CallMethodResult added = UA_Server_call(server, &request);
+    ck_assert_uint_eq(added.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(added.outputArgumentsSize, 1);
+    folderId = *(UA_NodeId*)added.outputArguments[0].data;
+    deleteWithCheck(removeFolder, _i);
+    UA_CallMethodResult_clear(&added);
+} END_TEST
+
+static unsigned blockedRemovals;
+
+static void
+tryRemovingActiveConnection(UA_Server *s, UA_NodeId id) {
+    UA_PubSubManager *psm = getPSM(s);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_nonnull(UA_PubSubConnection_find(psm, id));
+    blockedRemovals++;
+}
+
+static UA_StatusCode
+removeDuringRegistration(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                         UA_Boolean removing) {
+    if(!removing && type == UA_PUBSUBCOMPONENT_CONNECTION)
+        tryRemovingActiveConnection(s, id);
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+tryDeletingConfiguration(UA_Server *s, UA_NodeId id) {
+    UA_PubSubManager *psm = getPSM(s);
+    s->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    s->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(UA_PubSubConnection_find(psm, id));
+}
+
+static void
+deleteBeforeTransition(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    tryDeletingConfiguration(s, id);
+}
+
+static void
+deleteAfterTransition(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
+    tryDeletingConfiguration(s, id);
+}
+
+/* A component cannot be removed until it is registered. Afterwards the
+ * state callbacks can delete the entire configuration. */
+START_TEST(RemovalDuringComponentCallbacks) {
+    UA_PubSubConfiguration *config = &server->config.pubSubConfig;
+    blockedRemovals = 0;
+    config->componentLifecycleCallback = removeDuringRegistration;
+    createMethodConfiguration(true);
+    config->componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(blockedRemovals, 1);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_NodeId id = TAILQ_FIRST(&psm->connections)->head.identifier;
+    if(_i == 0)
+        config->beforeStateChangeCallback = deleteBeforeTransition;
+    else
+        config->stateChangeCallback = deleteAfterTransition;
+    UA_Server_enablePubSubConnection(server, id);
+    assertEmptyFileConfig();
+    ck_assert(psm->enabled);
+} END_TEST
+
+static unsigned nestedDeletes;
+
+static void
+deleteAgainOnDisable(UA_Server *s, UA_NodeId id, UA_PubSubState state,
+                     UA_StatusCode reason) {
+    if(state != UA_PUBSUBSTATE_DISABLED)
+        return;
+    UA_PubSubManager *psm = getPSM(s);
+    nestedDeletes++;
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(s), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+}
+
+START_TEST(ConfigurationDeleteDuringDisable) {
+    createMethodConfiguration(true);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, c->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    nestedDeletes = 0;
+    server->config.pubSubConfig.stateChangeCallback = deleteAgainOnDisable;
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(nestedDeletes, 1);
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    assertEmptyFileConfig();
+    ck_assert(psm->enabled);
+} END_TEST
+
+static void
+freePubSubDriver(void *application, void *context) {
+    UA_Server *s = (UA_Server*)application;
+    UA_Driver *drv = s->pubSubDriver;
+    ck_assert_uint_eq(UA_Server_removeDriver(s, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(drv->free(drv), UA_STATUSCODE_GOOD);
+}
+
+/* No management callback can outlive the driver. */
+START_TEST(ConfigurationDeleteAfterDriverRemoval) {
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_DelayedCallback dc = {0};
+    dc.application = server;
+    dc.callback = freePubSubDriver;
+    el->addDelayedCallback(el, &dc);
+    ck_assert_uint_eq(callConfigurationMethod(getPSM(server)->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(server->pubSubDriver);
+} END_TEST
+
+static UA_StatusCode (*openTestConnection)(UA_ConnectionManager *cm,
+                                           const UA_KeyValueMap *params,
+                                           void *application, void *context,
+                                           UA_ConnectionManager_connectionCallback callback);
+
+/* The test transport opens a channel even if only the parameters are checked */
+static UA_StatusCode
+skipValidation(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
+               void *application, void *context,
+               UA_ConnectionManager_connectionCallback callback) {
+    const UA_Boolean *validate = (const UA_Boolean*)
+        UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "validate"),
+                                 &UA_TYPES[UA_TYPES_BOOLEAN]);
+    if(validate && *validate)
+        return UA_STATUSCODE_GOOD;
+    return openTestConnection(cm, params, application, context, callback);
+}
+
+/* The channels of the removed connection can still be closing. This does not
+ * delay loading a new configuration. */
+START_TEST(ConfigurationDeletePermitsReloadBeforeClose) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("udp", &pending);
+    openTestConnection = cm->openConnection;
+    cm->openConnection = skipValidation;
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL), UA_STATUSCODE_GOOD);
+    uintptr_t closing = pending;
+    ck_assert_uint_ne(closing, 0);
+    pending = 0;
+    assertEmptyFileConfig();
+    ck_assert_ptr_nonnull(psm->deleteList);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+
+    /* Closing the old channel only frees the removed connection */
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, closing, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(psm->deleteList);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(pending, 0);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    TestConnectionManager_setContext(cm, NULL);
+} END_TEST
+
+static UA_NodeId removalCaller;
+static unsigned removalCount, disableCount;
+static UA_StatusCode removalResult;
+
+static UA_StatusCode
+recordRemoval(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type, UA_Boolean removing) {
+    ck_assert(removing);
+    ck_assert(UA_NodeId_equal(&currentSession(s)->sessionId, &removalCaller));
+    removalCount++;
+    if(type == UA_PUBSUBCOMPONENT_DATASETREADER)
+        return removalResult;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+recordDisable(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    ck_assert_uint_eq(*target, UA_PUBSUBSTATE_DISABLED);
+    disableCount++;
+}
+
+static void
+countErrors(void *context, UA_LogLevel level, UA_LogCategory category,
+            const char *msg, va_list args) {
+    if(level == UA_LOGLEVEL_ERROR && category == UA_LOGCATEGORY_PUBSUB)
+        (*(size_t*)context)++;
+}
+
+/* No management callbacks may run after the initiating session is gone. */
+START_TEST(DeleteInCallerSession) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("udp", &pending);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &removalCaller),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &removalCaller), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = recordRemoval;
+    server->config.pubSubConfig.beforeStateChangeCallback = recordDisable;
+    removalCount = disableCount = 0;
+    removalResult = _i ? UA_STATUSCODE_BADWOULDBLOCK : UA_STATUSCODE_BADUSERACCESSDENIED;
+    size_t errors = 0;
+    UA_Logger logger = {countErrors, &errors, NULL};
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    UA_StatusCode res = callConfigurationMethod(psm->deleteConfigMethod, NULL);
+    psm->logging = original;
+    ck_assert_uint_eq(res, removalResult);
+    ck_assert_uint_eq(errors, 1); /* The refusing component */
+    ck_assert(psm->enabled);
+    ck_assert_uint_eq(removalCount, 3);
+    ck_assert_uint_eq(disableCount, 0);
+    ck_assert_uint_eq(pending, 0);
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    removalResult = UA_STATUSCODE_GOOD;
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(removalCount, 6);
+    ck_assert_uint_eq(disableCount, 3);
+    ck_assert_uint_ne(pending, 0);
+    assertEmptyFileConfig();
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &removalCaller), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(removalCount, 6);
+    ck_assert_uint_eq(disableCount, 3);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    TestConnectionManager_setContext(cm, NULL);
+} END_TEST
+
+static UA_NodeId redirectId;
+static void
+redirectConnectionDisable(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    if(UA_NodeId_equal(&id, &redirectId))
+        *target = UA_PUBSUBSTATE_OPERATIONAL;
+}
+
+START_TEST(ConfigurationDeleteRejectsRedirect) {
+    testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    redirectId = c->head.identifier;
+    server->config.pubSubConfig.beforeStateChangeCallback = redirectConnectionDisable;
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+    ck_assert_uint_eq(c->readerGroupsSize, 1);
+    ck_assert_uint_eq(callConfigurationMethod(psm->deleteConfigMethod, NULL), UA_STATUSCODE_GOOD);
+    assertEmptyFileConfig();
 } END_TEST
 
 START_TEST(ConfigurationLoadMethodRejectsMalformedFileWithoutMutation) {
@@ -678,6 +1275,19 @@ int main(void) {
     TCase *tc_methods = tcase_create("Configuration methods");
     tcase_add_checked_fixture(tc_methods, setupFileValidation, teardown);
     tcase_add_loop_test(tc_methods, ConfigurationDeleteMethodClearsAndPermitsReload, 0, 4);
+    tcase_add_loop_test(tc_methods, ConfigurationDeleteBlocksEnable, 0, 2);
+    tcase_add_loop_test(tc_methods, ConfigurationDeleteBlocksComponentChanges, 0, 2);
+    tcase_add_test(tc_methods, ConfigurationDeleteWithDataSetChanges);
+    tcase_add_test(tc_methods, ConfigurationDeleteKeepsAddedComponents);
+    tcase_add_test(tc_methods, ConfigurationDeleteWithMethodCalls);
+    tcase_add_loop_test(tc_methods, ConfigurationDeleteBlocksFieldRemoval, 0, 3);
+    tcase_add_test(tc_methods, ConfigurationDeleteWithFolderRemoval);
+    tcase_add_loop_test(tc_methods, RemovalDuringComponentCallbacks, 0, 2);
+    tcase_add_test(tc_methods, ConfigurationDeleteDuringDisable);
+    tcase_add_loop_test(tc_methods, DeleteInCallerSession, 0, 2);
+    tcase_add_test(tc_methods, ConfigurationDeleteRejectsRedirect);
+    tcase_add_test(tc_methods, ConfigurationDeleteAfterDriverRemoval);
+    tcase_add_test(tc_methods, ConfigurationDeletePermitsReloadBeforeClose);
     tcase_add_test(tc_methods, ConfigurationLoadMethodRejectsMalformedFileWithoutMutation);
     suite_add_tcase(s, tc_methods);
 #endif

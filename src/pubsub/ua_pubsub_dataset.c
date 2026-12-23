@@ -316,6 +316,11 @@ linkField(UA_PublishedDataSet *pds, UA_DataSetField *field) {
 
 static UA_StatusCode
 canAppendField(const UA_PubSubManager *psm, const UA_PublishedDataSet *pds) {
+    if(pds->head.deleteFlag) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                              "Adding DataSetField failed: PublishedDataSet is being removed");
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     if(pds->configurationFreezeCounter) {
         UA_LOG_WARNING_PUBSUB(psm->logging, pds,
                               "Adding DataSetField failed: PublishedDataSet already in use");
@@ -392,6 +397,11 @@ UA_StatusCode
 UA_PublishedDataSet_removeFields(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
                                  UA_DataSetField *single, const UA_Boolean *selected) {
     UA_assert((single != NULL) != (selected != NULL));
+    if(pds->head.deleteFlag) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                              "Remove DataSetField failed: PublishedDataSet is being removed");
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     if(pds->configurationFreezeCounter > 0) {
         UA_LOG_WARNING_PUBSUB(psm->logging, pds,
                               "Remove DataSetField failed: PublishedDataSet is in use");
@@ -1094,7 +1104,9 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
     UA_PublishedDataSet *current = UA_PublishedDataSet_find(psm, id);
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(!current) { res = UA_STATUSCODE_BADNOTFOUND; goto done; }
-    if(current->configurationFreezeCounter) {
+    if(current->head.deleteFlag || current->configurationFreezeCounter) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, current, "Update failed: The PublishedDataSet "
+                              "is in use or being removed");
         res = UA_STATUSCODE_BADINVALIDSTATE;
         goto done;
     }

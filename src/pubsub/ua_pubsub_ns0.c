@@ -1187,7 +1187,8 @@ prepareFieldEdit(UA_PubSubManager *psm, const UA_NodeId *id, const UA_Variant *i
         return UA_STATUSCODE_BADNOTHINGTODO;
     const UA_ConfigurationVersionDataType *requested =
         (const UA_ConfigurationVersionDataType*)input[0].data;
-    if(!UA_ConfigurationVersionDataType_equal(requested,
+    if((*pds)->head.deleteFlag ||
+       !UA_ConfigurationVersionDataType_equal(requested,
                                               &(*pds)->dataSetMetaData.configurationVersion))
         return UA_STATUSCODE_BADINVALIDSTATE;
     return allocateFieldResults(input[1].arrayLength, output);
@@ -1874,37 +1875,6 @@ UA_loadPubSubConfigMethodCallback(UA_Server *server,
     return loadPubSubConfigFromByteString(server, *inputStr);
 }
 
-static void
-deletePubSubConfigMethodFinalize(void *application, void *context) {
-    if(!application) {
-        UA_free(context);
-        return;
-    }
-    UA_PubSubManager *psm = (UA_PubSubManager *) application;
-    UA_Server *server = psm->drv.server;
-    lockServer(psm->drv.server);
-    UA_StatusCode res = UA_PubSubManager_clear(psm);
-    if(res == UA_STATUSCODE_BADWOULDBLOCK) {
-        /* An SKS client still owns a key storage while its asynchronous
-         * disconnect is completing. Retry the accepted delete operation after
-         * callbacks have made progress instead of reporting success and
-         * silently abandoning a partially cleared manager. */
-        server->config.eventLoop->addDelayedCallback(server->config.eventLoop,
-                                                     (UA_DelayedCallback*)context);
-        unlockServer(server);
-        return;
-    }
-    if(res != UA_STATUSCODE_GOOD)
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_PUBSUB,
-                     "Asynchronous PubSub configuration deletion failed: %s",
-                     UA_StatusCode_name(res));
-    psm->pendingConfigDelete = NULL;
-    unlockServer(server);
-    UA_free(context);
-}
-
-/* Callback function that will be executed when the method "PubSub configurator
- *  (delete config)" is called. */
 static UA_StatusCode
 UA_deletePubSubConfigMethodCallback(UA_Server *server,
                                     const UA_NodeId *sessionId, void *sessionContext,
@@ -1917,19 +1887,13 @@ UA_deletePubSubConfigMethodCallback(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_PubSubManager *psm = getPSM(server);
-    if(psm && !psm->pendingConfigDelete) {
-        psm->drv.stop(&psm->drv);
-        UA_DelayedCallback *dc = (UA_DelayedCallback*)UA_calloc(1, sizeof(UA_DelayedCallback));
-        if(!dc)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-        dc->callback = deletePubSubConfigMethodFinalize;
-        psm->pendingConfigDelete = dc;
-        dc->application = psm;
-        dc->context = dc;
-        server->config.eventLoop->addDelayedCallback(psm->drv.server->config.eventLoop, dc);
-    }
+    if(!psm)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
-    return UA_STATUSCODE_GOOD;
+    /* Complete management in the method caller's session. Only transport
+     * buffers and asynchronous SKS client cleanup can outlive this call.
+     * The global enabled setting is not part of the removed components. */
+    return UA_PubSubManager_removeConfiguration(psm);
 }
 
 #endif
@@ -1965,9 +1929,6 @@ configurePubSubCallbacks(UA_Server *server, UA_Boolean install) {
         configurePubSubMethod(server, psm->deleteConfigMethod, UA_deletePubSubConfigMethodCallback, false);
         UA_NodeId_clear(&psm->loadConfigMethod);
         UA_NodeId_clear(&psm->deleteConfigMethod);
-        /* A queued delete releases its own allocation on the next iteration. */
-        if(psm->pendingConfigDelete)
-            psm->pendingConfigDelete->application = NULL;
     }
 #endif
     static const struct {

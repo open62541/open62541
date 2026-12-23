@@ -107,6 +107,9 @@ has to be requested again. Components that were already disabled stay disabled.
 Removed components can no longer be found once the call returns, even if their
 transport channels are still closing. Shutdown waits for these channels.
 
+The "Delete PubSub config" method now reports failures to the caller and no
+longer disables PubSub globally.
+
 Removing a DataSetWriter or DataSetReader while its group is enabled now returns
 BadInvalidState instead of BadInternalError.
 
