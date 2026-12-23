@@ -244,6 +244,16 @@ callConfigurationMethod(UA_NodeId method, UA_ByteString *configuration) {
     UA_CallMethodResult_clear(&result);
     return res;
 }
+
+static UA_INLINE void
+assertRootState(UA_PubSubState expected) {
+    UA_Variant value;
+    ck_assert_uint_eq(UA_Server_readValue(server, UA_NS0ID(PUBLISHSUBSCRIBE_STATUS_STATE),
+                                          &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_PUBSUBSTATE]));
+    ck_assert_uint_eq(*(UA_PubSubState*)value.data, expected);
+    UA_Variant_clear(&value);
+}
 #endif
 
 #endif /* PUBSUB_CONFIGURATION_FIXTURE_H */

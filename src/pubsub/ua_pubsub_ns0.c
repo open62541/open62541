@@ -231,7 +231,7 @@ setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
 
     UA_PubSubManager *psm = getPSM(server);
     if(!head) {
-        if(enabled != (psm->drv.state == UA_LIFECYCLESTATE_STOPPED))
+        if(enabled == psm->enabled || psm->drv.state == UA_LIFECYCLESTATE_STOPPING)
             return UA_STATUSCODE_BADINVALIDSTATE;
         return UA_PubSubManager_setEnabled(psm, enabled);
     }

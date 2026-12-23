@@ -572,6 +572,35 @@ START_TEST(FileConfigurationRejectsInvalidConnection) {
     assertEmptyFileConfig();
 } END_TEST
 
+START_TEST(FileConfigurationWithoutConnections) {
+    UA_PublishedDataItemsDataType items = {0};
+    UA_PublishedDataSetDataType dataSet = {0};
+    dataSet.name = UA_STRING("DataSet");
+    UA_ExtensionObject_setValueNoDelete(&dataSet.dataSetSource, &items,
+                                       &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
+    UA_PubSubConfigurationDataType config = {0};
+    config.enabled = (_i % 2 != 0);
+    if(_i >= 2) {
+        config.publishedDataSets = &dataSet;
+        config.publishedDataSetsSize = 1;
+    }
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_LifecycleState expected = config.enabled ? UA_LIFECYCLESTATE_STARTED :
+        UA_LIFECYCLESTATE_STOPPED;
+    ck_assert_uint_eq(psm->drv.state, expected);
+
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+    ck_assert_uint_eq(psm->drv.state, expected);
+    ck_assert_uint_eq(psm->connectionsSize, 0);
+    ck_assert_uint_eq(psm->publishedDataSetsSize, config.publishedDataSetsSize);
+} END_TEST
+
 /* Registration prepends connections and groups. Their traversal order and
  * enabled flags must remain stable even after consecutive round trips. */
 START_TEST(FileConfigurationPreservesComponentOrder) {
@@ -1495,6 +1524,7 @@ int main(void) {
     tcase_add_loop_test(tc_validation, ExportInstantiatedTemplate, 0, 2);
     tcase_add_test(tc_validation, FileConfigurationSharedFieldId);
     tcase_add_test(tc_validation, FileConfigurationEmptyPublishedItems);
+    tcase_add_loop_test(tc_validation, FileConfigurationWithoutConnections, 0, 4);
     tcase_add_test(tc_validation, FileConfigurationPreservesComponentOrder);
     tcase_add_test(tc_validation, WriterMappingMustAgreeWithGroup);
     tcase_add_test(tc_validation, FileLayoutPropertiesArePrivate);
