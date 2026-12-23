@@ -152,13 +152,42 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *reader
     return UA_STATUSCODE_BADNOTFOUND;
 }
 
+UA_Boolean
+UA_DataSetReader_getEncoding(const UA_ExtensionObject *settings,
+                             UA_PubSubEncodingType *encoding) {
+    if(UA_ExtensionObject_hasDecodedType(settings,
+           &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]))
+        *encoding = UA_PUBSUB_ENCODING_JSON;
+    else if(UA_ExtensionObject_hasDecodedType(settings,
+                &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]))
+        *encoding = UA_PUBSUB_ENCODING_UADP;
+    else
+        return false;
+    return true;
+}
+
 static UA_StatusCode
 validateDSRConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                   const UA_DataSetReaderConfig *config) {
+    const UA_ExtensionObject *ms = &config->messageSettings;
+    UA_PubSubEncodingType encoding;
+    if(ms->encoding != UA_EXTENSIONOBJECT_ENCODED_NOBODY &&
+       (!UA_DataSetReader_getEncoding(ms, &encoding) ||
+        encoding != dsr->linkedReaderGroup->config.encodingMimeType)) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, dsr->linkedReaderGroup,
+                              "Invalid DataSetReader: The message settings do "
+                              "not match the encoding of the group");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+
     const UA_DataSetMetaDataType *meta = &config->dataSetMetaData;
-    if(meta->fieldsSize && (!meta->fields || meta->fields == UA_EMPTY_ARRAY_SENTINEL ||
-                            meta->fieldsSize > SIZE_MAX / sizeof(UA_FieldMetaData)))
+    if(config->subscribedDataSetType != UA_PUBSUB_SDS_TARGET ||
+       !UA_DataSetMetaData_hasValidFields(meta)) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, dsr->linkedReaderGroup,
+                              "Invalid DataSetReader: Only target variables and "
+                              "valid metadata fields are supported");
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
     if(config->dataSetFieldContentMask & UA_DATASETFIELDCONTENTMASK_RAWDATA) {
         for(size_t i = 0; i < meta->fieldsSize; i++) {
             const UA_FieldMetaData *field = &meta->fields[i];
@@ -414,8 +443,7 @@ selectReaderMapping(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                             "StandaloneSubscribedDataSet already connected to a reader");
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    if(sds->config.subscribedDataSetType != UA_PUBSUB_SDS_TARGET)
-        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    /* The access check enters the application */
     UA_SubscribedDataSet *previous = dsr->connectedDataSet;
     UA_StatusCode res = checkTargetVariables(psm->drv.server,
                                               &sds->config.subscribedDataSet.target);
@@ -1364,17 +1392,9 @@ UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsr
 }
 
 UA_StatusCode
-updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
-                          const UA_DataSetReaderConfig *config) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_StatusCode access = checkTargetVariables(server, &config->subscribedDataSet.target);
-    if(access != UA_STATUSCODE_GOOD)
-        return access;
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    if(!dsr)
-        return UA_STATUSCODE_BADNOTFOUND;
-
+UA_DataSetReader_updateConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                              const UA_DataSetReaderConfig *config) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     if(dsr->head.deleteFlag)
         return UA_STATUSCODE_BADINVALIDSTATE;
     if(UA_PubSubState_isEnabled(dsr->head.state)) {
@@ -1402,7 +1422,13 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
     if(!server || !config)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_StatusCode res = updateDataSetReaderConfig(server, dsrId, config);
+    UA_StatusCode res = checkTargetVariables(server, &config->subscribedDataSet.target);
+    if(res == UA_STATUSCODE_GOOD) {
+        /* Access callbacks can change the hierarchy. Resolve the reader afterwards. */
+        UA_PubSubManager *psm = getPSM(server);
+        UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
+        res = dsr ? UA_DataSetReader_updateConfig(psm, dsr, config) : UA_STATUSCODE_BADNOTFOUND;
+    }
     unlockServer(server);
     return res;
 }

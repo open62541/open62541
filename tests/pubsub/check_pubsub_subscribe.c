@@ -2885,6 +2885,12 @@ START_TEST(JsonDataSetReaderMatchesAnyDataSetMessageWriterId) {
     rgc.name = UA_STRING("RG-JSON-Identifier");
     rgc.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
     UA_NodeId rgId;
+#ifndef UA_ENABLE_JSON_ENCODING
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, connectionId, &rgc, &rgId),
+                      UA_STATUSCODE_BADNOTIMPLEMENTED);
+    /* Exercise identifier matching independently of the optional codec. */
+    rgc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+#endif
     ck_assert_uint_eq(UA_Server_addReaderGroup(server, connectionId, &rgc,
                                                &rgId), UA_STATUSCODE_GOOD);
 
@@ -2897,6 +2903,9 @@ START_TEST(JsonDataSetReaderMatchesAnyDataSetMessageWriterId) {
                       UA_STATUSCODE_GOOD);
     UA_DataSetReader *dsr = UA_DataSetReader_find(getPSM(server), dsrId);
     ck_assert_ptr_nonnull(dsr);
+#ifndef UA_ENABLE_JSON_ENCODING
+    dsr->linkedReaderGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+#endif
 
     UA_NetworkMessage msg;
     memset(&msg, 0, sizeof(msg));

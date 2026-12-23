@@ -328,6 +328,10 @@ UA_SubscribedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
 UA_SubscribedDataSet *
 UA_SubscribedDataSet_findByName(UA_PubSubManager *psm, const UA_String name);
 
+/* The field array can be used up to its size. It can be empty. */
+UA_Boolean
+UA_DataSetMetaData_hasValidFields(const UA_DataSetMetaDataType *meta);
+
 /**********************************************/
 /*               Connection                   */
 /**********************************************/
@@ -481,6 +485,10 @@ static UA_INLINE UA_DataSetWriter *
 UA_DataSetWriter_find(UA_PubSubManager *psm, const UA_NodeId id) {
     return (UA_DataSetWriter*)UA_PubSubComponent_findByType(psm, id, UA_PUBSUBCOMPONENT_DATASETWRITER);
 }
+
+UA_StatusCode
+UA_DataSetWriter_validateMessageSettings(const UA_ExtensionObject *ms,
+                                         UA_PubSubEncodingType encoding);
 
 void
 UA_DataSetWriter_stop(UA_DataSetWriter *dsw);
@@ -716,6 +724,13 @@ UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
                          UA_NetworkMessage *nm, size_t position);
 
+/* The encoding required by the reader's message settings. Returns false if the
+ * settings are empty or not for a reader. A reader with empty settings uses the
+ * encoding of its group. */
+UA_Boolean
+UA_DataSetReader_getEncoding(const UA_ExtensionObject *settings,
+                             UA_PubSubEncodingType *encoding);
+
 /* The zero-initialized PublisherId is a wildcard. Zero is not a valid
  * PublisherId. Part 14, 6.2.7.1. */
 static UA_INLINE UA_Boolean
@@ -744,9 +759,10 @@ UA_DataSetReader_clear(UA_DataSetReader *dsr);
 UA_StatusCode
 loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer);
 
+/* Apply a reader configuration after checking the caller's target access. */
 UA_StatusCode
-updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
-                          const UA_DataSetReaderConfig *config);
+UA_DataSetReader_updateConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                              const UA_DataSetReaderConfig *config);
 
 UA_StatusCode
 removePubSubConnection(UA_Server *server, const UA_NodeId cId);
@@ -1063,9 +1079,14 @@ UA_PubSubManager_generateUniqueGuid(UA_PubSubManager *psm);
 UA_UInt32
 UA_PubSubConfigurationVersionTimeDifference(UA_DateTime now);
 
+/* Check that the encoding is available and the SecurityPolicy is complete. For
+ * ReaderGroups and WriterGroups. Logs the reason with the prefix of logHead. */
 UA_StatusCode
-UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
-                                 UA_MessageSecurityMode securityMode);
+UA_PubSubManager_validateGroup(UA_PubSubManager *psm,
+                               const UA_PubSubComponentHead *logHead,
+                               UA_PubSubEncodingType encoding,
+                               const UA_PubSubSecurityPolicy *policy,
+                               UA_MessageSecurityMode securityMode);
 
 /* The application can clear its SecurityPolicy once it is no longer configured
  * for a group. So the context cannot wait for the delete list. */

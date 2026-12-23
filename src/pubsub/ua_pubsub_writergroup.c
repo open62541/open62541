@@ -86,15 +86,13 @@ static UA_StatusCode
 validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead,
                           const UA_WriterGroupConfig *config) {
     const UA_ExtensionObject *ms = &config->messageSettings;
-    if(ms->encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
-        return UA_STATUSCODE_GOOD;
-
-    if(config->encodingMimeType == UA_PUBSUB_ENCODING_JSON) {
+    UA_Boolean hasSettings = ms->encoding != UA_EXTENSIONOBJECT_ENCODED_NOBODY;
+    if(hasSettings && config->encodingMimeType == UA_PUBSUB_ENCODING_JSON) {
         if(!UA_ExtensionObject_hasDecodedType(ms,
                 &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE])) {
-            UA_LOG_WARNING_PUBSUB(psm->logging, (UA_PubSubConnection*)logHead,
-                                  "WriTerGroupConfig MessageSettings need to be "
-                                  "of type JSONWriterGroupMessageDataType");
+            UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                           "%SExpected JSON WriterGroup message settings",
+                           logHead->logIdString);
             return UA_STATUSCODE_BADTYPEMISMATCH;
         }
 
@@ -107,23 +105,24 @@ validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead
             UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER;
         UA_UInt32 supported = required | UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE |
             UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID | UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID;
-        if((mask & required) != required || (mask & ~supported) != 0)
+        if((mask & required) != required || (mask & ~supported) != 0) {
+            UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                           "%SUnsupported content mask for JSON NetworkMessages",
+                           logHead->logIdString);
             return UA_STATUSCODE_BADNOTSUPPORTED;
-    } else if(config->encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
+        }
+    } else if(hasSettings && config->encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
         if(!UA_ExtensionObject_hasDecodedType(ms,
                 &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE])) {
-            UA_LOG_WARNING_PUBSUB(psm->logging, (UA_PubSubConnection*)logHead,
-                                  "WriTerGroupConfig MessageSettings need to be "
-                                  "of type UADPWriterGroupMessageDataType");
+            UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                           "%SExpected UADP WriterGroup message settings",
+                           logHead->logIdString);
             return UA_STATUSCODE_BADTYPEMISMATCH;
         }
-    } else {
-        UA_LOG_WARNING_PUBSUB(psm->logging, (UA_PubSubConnection*)logHead,
-                              "Wrong encoding MIME-type");
-        return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    return UA_STATUSCODE_GOOD;
+    return UA_PubSubManager_validateGroup(psm, logHead, config->encodingMimeType,
+                                          config->securityPolicy, config->securityMode);
 }
 
 UA_StatusCode
@@ -139,16 +138,8 @@ UA_WriterGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
 
     /* Delete the reserved IDs if the related session no longer exists */
     UA_PubSubManager_freeIds(psm);
-
-    /* Validate messageSettings type */
     UA_StatusCode res = validateWriterGroupConfig(psm, &c->head, config);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    res = UA_PubSubSecurityPolicy_validate(config->securityPolicy,
-                                            config->securityMode);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
+    UA_CHECK_STATUS(res, return res);
 
     /* Allocate new WriterGroup */
     UA_WriterGroup *wg = (UA_WriterGroup*)UA_calloc(1, sizeof(UA_WriterGroup));
@@ -1627,16 +1618,29 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
         return res;
     }
 
-    /* Store the old configuration */
+    /* The settings of the writers must match the new encoding */
+    if(config->encodingMimeType != wg->config.encodingMimeType) {
+        UA_DataSetWriter *writer;
+        LIST_FOREACH(writer, &wg->writers, listEntry) {
+            res = UA_DataSetWriter_validateMessageSettings(
+                &writer->config.messageSettings, config->encodingMimeType);
+            if(res != UA_STATUSCODE_GOOD) {
+                UA_LOG_WARNING_PUBSUB(psm->logging, writer,
+                                      "The message settings do not match the "
+                                      "new encoding of the group");
+                unlockServer(server);
+                return res;
+            }
+        }
+    }
+
     UA_WriterGroupConfig oldConfig = wg->config;
-    memset(&wg->config, 0, sizeof(UA_WriterGroupConfig));
 #ifdef UA_ENABLE_PUBSUB_SKS
     UA_PubSubKeyStorage *oldKeyStorage = wg->keyStorage;
     UA_PubSubKeyStorage *replacementKeyStorage = oldKeyStorage;
     UA_Boolean replacementAcquired = false;
 #endif
 
-    /* Deep copy the new config */
     res = UA_WriterGroupConfig_copy(config, &wg->config);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;

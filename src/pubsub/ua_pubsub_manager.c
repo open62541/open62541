@@ -715,9 +715,9 @@ UA_PubSubConfigurationVersionTimeDifference(UA_DateTime now) {
     return timeDiffSince2000;
 }
 
-UA_StatusCode
-UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
-                                 UA_MessageSecurityMode securityMode) {
+static UA_StatusCode
+validateSecurityPolicy(const UA_PubSubSecurityPolicy *policy,
+                       UA_MessageSecurityMode securityMode) {
     if(securityMode != UA_MESSAGESECURITYMODE_SIGN &&
        securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
         return UA_STATUSCODE_GOOD;
@@ -739,6 +739,33 @@ UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
     }
 
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubManager_validateGroup(UA_PubSubManager *psm,
+                               const UA_PubSubComponentHead *logHead,
+                               UA_PubSubEncodingType encoding,
+                               const UA_PubSubSecurityPolicy *policy,
+                               UA_MessageSecurityMode securityMode) {
+    if(encoding != UA_PUBSUB_ENCODING_UADP && encoding != UA_PUBSUB_ENCODING_JSON) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "%SUnknown encoding of the group", logHead->logIdString);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+#ifndef UA_ENABLE_JSON_ENCODING
+    if(encoding == UA_PUBSUB_ENCODING_JSON) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "%SThe server was built without JSON support",
+                       logHead->logIdString);
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    }
+#endif
+    UA_StatusCode res = validateSecurityPolicy(policy, securityMode);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "%SThe SecurityPolicy is missing or incomplete",
+                       logHead->logIdString);
+    return res;
 }
 
 /* Generate a new unique NodeId. This NodeId will be used for the information

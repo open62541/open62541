@@ -474,7 +474,7 @@ START_TEST(SinglePublishDataSetField) {
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 } END_TEST
 
-START_TEST(SecurityPolicyContractIsValidatedAtGroupCreation) {
+START_TEST(SecurityPolicyContractIsValidatedAtGroupCreationAndUpdate) {
     UA_PubSubSecurityPolicy policy = makeStubPolicy(0);
     ck_assert_uint_eq(policy.keyMaterialLength, 4);
     ck_assert_uint_eq(policy.messageNonceLength, 0);
@@ -506,6 +506,20 @@ START_TEST(SecurityPolicyContractIsValidatedAtGroupCreation) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addReaderGroup(server, connection1, &rgc, &rgId),
                       UA_STATUSCODE_GOOD);
+
+    /* Rejected updates must leave both disabled groups usable with the
+     * policy originally accepted at creation. */
+    UA_PubSubSecurityPolicy invalid = makeStubPolicy(0);
+    wgc.securityPolicy = &invalid;
+    rgc.securityPolicy = &invalid;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, wgId, &wgc),
+                      UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, rgId, &rgc),
+                      UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_ptr_eq(UA_WriterGroup_find(psm, wgId)->config.securityPolicy, &policy);
+    ck_assert_ptr_eq(UA_ReaderGroup_find(psm, rgId)->config.securityPolicy, &policy);
+
     ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_removeReaderGroup(server, rgId), UA_STATUSCODE_GOOD);
 } END_TEST
@@ -789,7 +803,7 @@ int main(void) {
     TCase *tc_pubsub_publish = tcase_create("PubSub publish DataSetFields");
     tcase_add_checked_fixture(tc_pubsub_publish, setup, teardown);
     tcase_add_test(tc_pubsub_publish, SinglePublishDataSetField);
-    tcase_add_test(tc_pubsub_publish, SecurityPolicyContractIsValidatedAtGroupCreation);
+    tcase_add_test(tc_pubsub_publish, SecurityPolicyContractIsValidatedAtGroupCreationAndUpdate);
     tcase_add_loop_test(tc_pubsub_publish, SecurityPolicyIsUnusedAfterRemoval, 0, 2);
     tcase_add_loop_test(tc_pubsub_publish, ChangeSecurityPolicyOfGroup, 0, 4);
     tcase_add_test(tc_pubsub_publish, CustomMessageNonceLengthIsUsed);

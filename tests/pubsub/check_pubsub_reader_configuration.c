@@ -16,6 +16,106 @@ setLocalTarget(UA_NodeId id) {
     return target;
 }
 
+START_TEST(StandaloneConfigurationContract) {
+    UA_SubscribedDataSetConfig data = {0};
+    data.name = UA_STRING("Standalone");
+    data.dataSetMetaData = reader->config.dataSetMetaData;
+    data.subscribedDataSet.target = reader->config.subscribedDataSet.target;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &data, &id), UA_STATUSCODE_GOOD);
+    UA_SubscribedDataSetConfig snapshot;
+    ck_assert_uint_eq(UA_Server_getSubscribedDataSetConfig(server, id, &snapshot),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateSubscribedDataSetConfig(server, id, &snapshot),
+                      UA_STATUSCODE_GOOD);
+    UA_SubscribedDataSetConfig_clear(&snapshot);
+
+    UA_StatusCode expected = UA_STATUSCODE_BADINVALIDARGUMENT;
+    switch(_i) {
+    case 0: expected = UA_STATUSCODE_BADBROWSENAMEDUPLICATED; break;
+    case 1: data.name = UA_STRING_NULL; break;
+    case 2: data.subscribedDataSet.target.targetVariablesSize = 0; break;
+    case 3: data.dataSetMetaData.fieldsSize = 0; break;
+    case 4:
+        UA_DataSetMetaDataType_init(&data.dataSetMetaData);
+        UA_TargetVariablesDataType_init(&data.subscribedDataSet.target);
+        data.subscribedDataSetType = UA_PUBSUB_SDS_MIRROR;
+        break;
+    case 5: data.dataSetMetaData.fields = NULL; break;
+    case 6: data.subscribedDataSet.target.targetVariables = NULL; break;
+    case 7: data.dataSetMetaData.fields = (UA_FieldMetaData*)UA_EMPTY_ARRAY_SENTINEL; break;
+    }
+    if(_i != 0)
+        ck_assert_uint_eq(UA_Server_updateSubscribedDataSetConfig(server, id, &data), expected);
+    if(_i > 1)
+        data.name = UA_STRING("Invalid");
+    UA_NodeId rejected = UA_NODEID_NULL;
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &data, &rejected), expected);
+    ck_assert(UA_NodeId_isNull(&rejected));
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(psm->subscribedDataSetsSize, 1);
+    UA_SubscribedDataSet *original = UA_SubscribedDataSet_findByName(psm, UA_STRING("Standalone"));
+    ck_assert_ptr_nonnull(original);
+    ck_assert_ptr_eq(original, UA_SubscribedDataSet_find(psm, id));
+    ck_assert_uint_eq(UA_Server_removeSubscribedDataSet(server, id), UA_STATUSCODE_GOOD);
+    addStandalone("Standalone", UA_NODEID_NULL);
+} END_TEST
+
+START_TEST(UnsupportedReaderMapping) {
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, readerGroup->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig config = {0};
+    config.name = UA_STRING("Mirror");
+    config.subscribedDataSetType = UA_PUBSUB_SDS_MIRROR;
+    UA_NodeId rejected = UA_NODEID_NULL;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, readerGroup->head.identifier,
+                                                 &config, &rejected),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert(UA_NodeId_isNull(&rejected));
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(server, id, &config),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(readerGroup->readersCount, 1);
+    ck_assert_uint_eq(reader->config.subscribedDataSetType, UA_PUBSUB_SDS_TARGET);
+    ck_assert_uint_eq(reader->config.subscribedDataSet.target.targetVariablesSize, 1);
+} END_TEST
+
+static unsigned targetChecks;
+
+static UA_Byte
+countTargetChecks(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                  void *sessionContext, const UA_NodeId *id, void *context) {
+    if(UA_NodeId_equal(id, &targetId))
+        targetChecks++;
+    return UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+}
+
+START_TEST(MappingCheckedOnce) {
+    linkSubscribedDataSet(UA_NODEID_NULL);
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    UA_NodeId caller = newSession();
+    server->config.accessControl.getUserAccessLevel = countTargetChecks;
+    targetChecks = 0;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    if(_i == 0) {
+        UA_SubscribedDataSet *sds = reader->connectedDataSet;
+        UA_SubscribedDataSetConfig data = sds->config;
+        data.dataSetMetaData.configurationVersion.minorVersion++;
+        ck_assert_uint_eq(UA_Server_updateSubscribedDataSetConfig(server, sds->head.identifier,
+                                                                  &data), UA_STATUSCODE_GOOD);
+    } else {
+        UA_DataSetReaderConfig config = reader->config;
+        config.dataSetMetaData.configurationVersion.minorVersion++;
+        ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(server, id, &config),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(targetChecks, 1);
+    ck_assert_uint_eq(reader->config.dataSetMetaData.configurationVersion.minorVersion, 1);
+} END_TEST
+
 /* Compare the two DataSet configurations, not the reader's local mapping.
  * A session-only edit retains the local target. A mapping edit replaces it. */
 START_TEST(StandaloneMappingUpdate) {
@@ -573,6 +673,9 @@ int main(void) {
     Suite *suite = suite_create("PubSub reader configuration");
     TCase *tc = tcase_create("Standalone DataSet configuration");
     tcase_add_checked_fixture(tc, setup, teardown);
+    tcase_add_loop_test(tc, StandaloneConfigurationContract, 0, 8);
+    tcase_add_test(tc, UnsupportedReaderMapping);
+    tcase_add_loop_test(tc, MappingCheckedOnce, 0, 2);
     tcase_add_loop_test(tc, StandaloneMappingUpdate, 0, 3);
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     tcase_add_test(tc, StandaloneBrowsePaths);

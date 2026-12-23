@@ -678,6 +678,9 @@ typedef struct {
      */
     UA_KeyValueMap groupProperties;
 
+    /* Explicit DataSetWriter message settings must match this encoder.
+     * To switch encodings, clear the disabled writers' message settings
+     * first. Empty settings inherit the group encoding. */
     UA_PubSubEncodingType encodingMimeType;
 
     /* non std. config parameter. maximum count of embedded DataSetMessage in
@@ -881,6 +884,10 @@ typedef struct {
 UA_EXPORT void
 UA_SubscribedDataSetConfig_clear(UA_SubscribedDataSetConfig *sdsConfig);
 
+/* Readers select a standalone SubscribedDataSet by its non-empty name.
+ * A duplicate name returns UA_STATUSCODE_BADBROWSENAMEDUPLICATED.
+ * Only UA_PUBSUB_SDS_TARGET is supported. Provide one target variable
+ * per metadata field on both creation and update. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_addSubscribedDataSet(UA_Server *server,
                                const UA_SubscribedDataSetConfig *sdsConfig,
@@ -971,7 +978,7 @@ typedef struct {
     UA_KeyValueMap dataSetReaderProperties; /* Stored, but not evaluated */
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
-    UA_SubscribedDataSetType subscribedDataSetType;
+    UA_SubscribedDataSetType subscribedDataSetType; /* Only UA_PUBSUB_SDS_TARGET */
     union {
         /* TODO: UA_SubscribedDataSetMirrorDataType subscribedDataSetMirror */
         UA_TargetVariablesDataType target;
@@ -1061,7 +1068,12 @@ typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
 
     UA_KeyValueMap groupProperties; /* Stored, but not evaluated */
-    UA_PubSubEncodingType encodingMimeType; /* non std. field */
+
+    /* Non std. field. Explicit DataSetReader message settings must match this
+     * encoding. To switch encodings, clear the disabled readers' message
+     * settings first. Empty settings inherit the group encoding. */
+    UA_PubSubEncodingType encodingMimeType;
+
     UA_ExtensionObject transportSettings;
     UA_ExtensionObject messageSettings; /* Stored, but not evaluated */
 

@@ -764,6 +764,30 @@ UA_SubscribedDataSetConfig_clear(UA_SubscribedDataSetConfig *sdsConfig) {
     UA_TargetVariablesDataType_clear(&sdsConfig->subscribedDataSet.target);
 }
 
+UA_Boolean
+UA_DataSetMetaData_hasValidFields(const UA_DataSetMetaDataType *meta) {
+    return meta->fieldsSize == 0 ||
+        (meta->fields && meta->fields != UA_EMPTY_ARRAY_SENTINEL &&
+         meta->fieldsSize <= SIZE_MAX / sizeof(UA_FieldMetaData));
+}
+
+static UA_StatusCode
+validateSubscribedDataSetConfig(UA_PubSubManager *psm,
+                                const UA_SubscribedDataSetConfig *config) {
+    const UA_DataSetMetaDataType *meta = &config->dataSetMetaData;
+    if(UA_String_isEmpty(&config->name) ||
+       config->subscribedDataSetType != UA_PUBSUB_SDS_TARGET ||
+       !UA_DataSetMetaData_hasValidFields(meta) ||
+       meta->fieldsSize != config->subscribedDataSet.target.targetVariablesSize) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "Invalid SubscribedDataSet \"%S\": A name, valid metadata "
+                       "and one target variable per field are required. Mirrors "
+                       "are not supported", config->name);
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+    return checkTargetVariables(psm->drv.server, &config->subscribedDataSet.target);
+}
+
 static UA_StatusCode
 addSubscribedDataSet(UA_PubSubManager *psm,
                      const UA_SubscribedDataSetConfig *sdsConfig,
@@ -773,59 +797,45 @@ addSubscribedDataSet(UA_PubSubManager *psm,
 
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    if(!sdsConfig) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "SubscribedDataSet creation failed. No config passed in.");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_StatusCode res = validateSubscribedDataSetConfig(psm, sdsConfig);
+    UA_CHECK_STATUS(res, return res);
+
+    /* Readers link by name. Check uniqueness after all target callbacks. */
+    if(UA_SubscribedDataSet_findByName(psm, sdsConfig->name)) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "Cannot add the SubscribedDataSet: The name \"%S\" is "
+                       "already in use", sdsConfig->name);
+        return UA_STATUSCODE_BADBROWSENAMEDUPLICATED;
     }
 
-    UA_StatusCode access = checkTargetVariables(psm->drv.server, &sdsConfig->subscribedDataSet.target);
-    if(access != UA_STATUSCODE_GOOD)
-        return access;
-
-    UA_SubscribedDataSetConfig tmpSubscribedDataSetConfig;
-    memset(&tmpSubscribedDataSetConfig, 0, sizeof(UA_SubscribedDataSetConfig));
-    UA_StatusCode res = UA_SubscribedDataSetConfig_copy(sdsConfig,
-                                                        &tmpSubscribedDataSetConfig);
-    if(res != UA_STATUSCODE_GOOD){
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "SubscribedDataSet creation failed. Configuration copy failed.");
+    UA_SubscribedDataSet *sds =
+        (UA_SubscribedDataSet*)UA_calloc(1, sizeof(UA_SubscribedDataSet));
+    if(!sds)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    res = UA_SubscribedDataSetConfig_copy(sdsConfig, &sds->config);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_free(sds);
         return res;
     }
-
-    /* Allocate the standalone subscribed dataset and attach its owned config.
-     */
-    UA_SubscribedDataSet *newSubscribedDataSet = (UA_SubscribedDataSet *)
-            UA_calloc(1, sizeof(UA_SubscribedDataSet));
-    if(!newSubscribedDataSet) {
-        UA_SubscribedDataSetConfig_clear(&tmpSubscribedDataSetConfig);
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "SubscribedDataSet creation failed. Out of Memory.");
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
-    newSubscribedDataSet->head.componentType = UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET;
-    newSubscribedDataSet->config = tmpSubscribedDataSetConfig;
-    newSubscribedDataSet->connectedReader = NULL;
-
-    TAILQ_INSERT_TAIL(&psm->subscribedDataSets, newSubscribedDataSet, listEntry);
+    sds->head.componentType = UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET;
+    TAILQ_INSERT_TAIL(&psm->subscribedDataSets, sds, listEntry);
     psm->subscribedDataSetsSize++;
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     UA_WITH_PUBSUB_OWNER(psm->drv.server, res,
-        addSubscribedDataSetRepresentation(psm->drv.server, newSubscribedDataSet));
+        addSubscribedDataSetRepresentation(psm->drv.server, sds));
     if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_remove(psm, &newSubscribedDataSet->head);
+        UA_PubSubComponent_remove(psm, &sds->head);
         return res;
     }
 #else
-    UA_PubSubManager_generateUniqueNodeId(psm, &newSubscribedDataSet->head.identifier);
+    UA_PubSubManager_generateUniqueNodeId(psm, &sds->head.identifier);
 #endif
 
-    newSubscribedDataSet->head.registered = true;
+    sds->head.registered = true;
 
     if(sdsIdentifier)
-        UA_NodeId_copy(&newSubscribedDataSet->head.identifier, sdsIdentifier);
+        UA_NodeId_copy(&sds->head.identifier, sdsIdentifier);
 
     return UA_STATUSCODE_GOOD;
 }
@@ -1115,23 +1125,22 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
     if(!server || !config)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_StatusCode access = checkTargetVariables(server, &config->subscribedDataSet.target);
-    if(access != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
-        return access;
-    }
     UA_PubSubManager *psm = getPSM(server);
+    if(!psm) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    UA_StatusCode res = validateSubscribedDataSetConfig(psm, config);
+    UA_CHECK_STATUS(res, goto done);
+
     UA_SubscribedDataSet *dataset = UA_SubscribedDataSet_find(psm, id);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(!dataset) { res = UA_STATUSCODE_BADNOTFOUND; goto done; }
     UA_DataSetReader *reader = dataset->connectedReader;
     if(dataset->head.deleteFlag) {
         res = UA_STATUSCODE_BADINVALIDSTATE;
         goto done;
     }
-    if(!UA_String_equal(&config->name, &dataset->config.name) ||
-       config->subscribedDataSetType != UA_PUBSUB_SDS_TARGET ||
-       config->dataSetMetaData.fieldsSize != config->subscribedDataSet.target.targetVariablesSize) {
+    if(!UA_String_equal(&config->name, &dataset->config.name)) {
         res = UA_STATUSCODE_BADINVALIDARGUMENT; goto done;
     }
     if(reader && UA_PubSubState_isEnabled(reader->head.state)) {
@@ -1146,7 +1155,7 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
         UA_DataSetReaderConfig next = reader->config;
         next.dataSetMetaData = copy.dataSetMetaData;
         next.subscribedDataSet.target = copy.subscribedDataSet.target;
-        res = updateDataSetReaderConfig(server, reader->head.identifier, &next);
+        res = UA_DataSetReader_updateConfig(psm, reader, &next);
         if(res != UA_STATUSCODE_GOOD) {
             UA_SubscribedDataSetConfig_clear(&copy);
             goto done;

@@ -135,14 +135,15 @@ static void configureJsonPublisher(UA_WriterGroup *wg, UA_UInt32 mask) {
     ms.networkMessageContentMask = (UA_JsonNetworkMessageContentMask)mask;
     ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&wc.messageSettings, &ms,
         &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry)
+        UA_ExtensionObject_clear(&dsw->config.messageSettings);
     wc.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
     wc.maxEncapsulatedDataSetMessageCount = 10;
     ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, wg->head.identifier, &wc),
                       UA_STATUSCODE_GOOD);
     UA_WriterGroupConfig_clear(&wc);
-    UA_DataSetWriter *dsw;
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
-        UA_ExtensionObject_clear(&dsw->config.messageSettings);
         UA_JsonDataSetWriterMessageDataType ds;
         UA_JsonDataSetWriterMessageDataType_init(&ds);
         ds.dataSetMessageContentMask = UA_JSONDATASETMESSAGECONTENTMASK_DATASETWRITERID |

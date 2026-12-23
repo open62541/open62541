@@ -96,9 +96,9 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     UA_StatusCode retval =
-        UA_PubSubSecurityPolicy_validate(rgc->securityPolicy, rgc->securityMode);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
+        UA_PubSubManager_validateGroup(psm, &c->head, rgc->encodingMimeType,
+                                       rgc->securityPolicy, rgc->securityMode);
+    UA_CHECK_STATUS(retval, return retval);
 
     /* Allocate memory for new reader group and add settings */
     UA_ReaderGroup *newGroup = (UA_ReaderGroup *)UA_calloc(1, sizeof(UA_ReaderGroup));
@@ -1057,7 +1057,7 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     lockServer(server);
 
     UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(getPSM(server), rgId);
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, rgId);
     if(!rg) {
         unlockServer(server);
         return UA_STATUSCODE_BADNOTFOUND;
@@ -1075,17 +1075,38 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Store the old config */
+    UA_StatusCode retval =
+        UA_PubSubManager_validateGroup(psm, &rg->head, config->encodingMimeType,
+                                       config->securityPolicy, config->securityMode);
+    if(retval != UA_STATUSCODE_GOOD) {
+        unlockServer(server);
+        return retval;
+    }
+
+    /* The settings of the readers must match the new encoding */
+    if(config->encodingMimeType != rg->config.encodingMimeType) {
+        UA_DataSetReader *reader;
+        LIST_FOREACH(reader, &rg->readers, listEntry) {
+            UA_PubSubEncodingType encoding;
+            if(UA_DataSetReader_getEncoding(&reader->config.messageSettings, &encoding) &&
+               encoding != config->encodingMimeType) {
+                UA_LOG_WARNING_PUBSUB(psm->logging, reader,
+                                      "The message settings do not match the "
+                                      "new encoding of the group");
+                unlockServer(server);
+                return UA_STATUSCODE_BADCONFIGURATIONERROR;
+            }
+        }
+    }
+
     UA_ReaderGroupConfig oldConfig = rg->config;
-    memset(&rg->config, 0, sizeof(rg->config));
 #ifdef UA_ENABLE_PUBSUB_SKS
     UA_PubSubKeyStorage *oldKeyStorage = rg->keyStorage;
     UA_PubSubKeyStorage *replacementKeyStorage = oldKeyStorage;
     UA_Boolean replacementAcquired = false;
 #endif
 
-    /* Deep copy of the config */
-    UA_StatusCode retval = UA_ReaderGroupConfig_copy(config, &rg->config);
+    retval = UA_ReaderGroupConfig_copy(config, &rg->config);
     if(retval != UA_STATUSCODE_GOOD)
         goto errout;
 
