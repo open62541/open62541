@@ -24,11 +24,30 @@ to children. If activation fails, the component stays registered. Check
 its state or use the state change callback. To get the activation status
 directly, add the component disabled and enable it explicitly.
 
+Information-model add methods and configuration files follow the same
+activation rules, including the individual enabled flags of nested
+readers and writers. Enabled children wait for disabled parents and
+resume when the parent is enabled.
+
+Loading a file removes the old configuration before registering the new
+one. If registration fails, the server discards the incomplete replacement
+without restoring the old configuration.
+
+Loading a file now requests Operational for enabled readers, as the add
+functions do. Previously it requested PreOperational. Only custom state
+machines and the callback before a state change see the difference.
+
 An operational connection opens any required shared channel when a
 group is added, even if the group starts disabled. You can then enable
 the group without re-enabling the connection. If opening the channel
 fails, the connection enters Error and the group stays registered.
 Re-enable the connection to retry.
+
+Method-created components preserve timing, layout and size settings.
+An absent or zero reader PublisherId accepts every publisher.
+Adding a writer for a PublishedDataSet that does not exist returns BadNotFound.
+Files can contain heartbeat writers without a DataSet name. Previously loading
+them failed.
 
 ### Reentrant PubSub callbacks
 

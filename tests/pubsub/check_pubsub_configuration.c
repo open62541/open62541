@@ -508,6 +508,9 @@ START_TEST(FileConfigurationRejectsWrongWrapper) {
                                 &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]);
             expected = UA_STATUSCODE_BADNOTIMPLEMENTED;
         }
+        if(_i == 5)
+            UA_Variant_setArray(&file.body, UA_EMPTY_ARRAY_SENTINEL, 0,
+                                &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]);
     }
     ck_assert_uint_eq(loadEncodedFile(&wrapper), expected);
     assertEmptyFileConfig();
@@ -736,7 +739,81 @@ START_TEST(DisabledJsonRejectsNativeGroups) {
     ck_assert_uint_eq(c->writerGroupsSize, 1);
     ck_assert_uint_eq(LIST_FIRST(&c->writerGroups)->config.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
 } END_TEST
+
+START_TEST(DisabledJsonRejectsFileGroups) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_UInt32 publisher = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisher);
+    UA_ReaderGroupDataType rg = {0};
+    UA_DataSetReaderDataType reader = {0};
+    UA_JsonDataSetReaderMessageDataType json = {0};
+    UA_WriterGroupDataType wg = {0};
+    UA_JsonWriterGroupMessageDataType settings = {0};
+    if(_i == 0) {
+        rg.name = UA_STRING("Readers");
+        reader.name = UA_STRING("JSON");
+        UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &json,
+            &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]);
+        rg.dataSetReaders = &reader;
+        rg.dataSetReadersSize = 1;
+        connection.readerGroups = &rg;
+        connection.readerGroupsSize = 1;
+    } else {
+        wg.name = UA_STRING("Writers");
+        wg.publishingInterval = 100;
+        settings.networkMessageContentMask = UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+            UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER;
+        UA_ExtensionObject_setValueNoDelete(&wg.messageSettings, &settings,
+            &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]);
+        connection.writerGroups = &wg;
+        connection.writerGroupsSize = 1;
+    }
+    UA_PubSubConfigurationDataType config = {0};
+    config.connections = &connection;
+    config.connectionsSize = 1;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_BADNOTIMPLEMENTED);
+    assertEmptyFileConfig();
+} END_TEST
 #endif
+
+/* Unknown transport settings of the connection are only reported */
+START_TEST(FileConfigurationLoadsHeartbeatWriter) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_UInt32 publisherId = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisherId);
+    connection.transportSettings.encoding = UA_EXTENSIONOBJECT_ENCODED_BYTESTRING;
+    connection.transportSettings.content.encoded.typeId = UA_NODEID_NUMERIC(1, 1234);
+    connection.transportSettings.content.encoded.body = UA_BYTESTRING("unknown");
+
+    UA_UadpWriterGroupMessageDataType settings = {0};
+    UA_WriterGroupDataType wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    UA_ExtensionObject_setValueNoDelete(&wg.messageSettings, &settings,
+        &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    connection.writerGroups = &wg;
+    connection.writerGroupsSize = 1;
+    UA_DataSetWriterDataType writer = {0};
+    writer.name = UA_STRING("Heartbeat");
+    writer.dataSetWriterId = 1;
+    writer.keyFrameCount = 1;
+    wg.dataSetWriters = &writer;
+    wg.dataSetWritersSize = 1;
+
+    UA_PubSubConfigurationDataType config = {0};
+    config.connections = &connection;
+    config.connectionsSize = 1;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    ck_assert_ptr_nonnull(c);
+    UA_DataSetWriter *dsw = LIST_FIRST(&LIST_FIRST(&c->writerGroups)->writers);
+    ck_assert_ptr_nonnull(dsw);
+    ck_assert_ptr_null(dsw->connectedDataSet);
+} END_TEST
 
 START_TEST(FileConfigurationPreservesPublisherAndTransport) {
     UA_NetworkAddressUrlDataType address = {
@@ -822,7 +899,7 @@ int main(void) {
 
     TCase *tc_validation = tcase_create("File validation");
     tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
-    tcase_add_loop_test(tc_validation, FileConfigurationRejectsWrongWrapper, 0, 5);
+    tcase_add_loop_test(tc_validation, FileConfigurationRejectsWrongWrapper, 0, 6);
     tcase_add_loop_test(tc_validation, FileConfigurationRejectsInvalidConnection, 0, 4);
     tcase_add_loop_test(tc_validation, WrongMessageSettingsType, 0, 2);
     tcase_add_test(tc_validation, WriterMappingMustAgreeWithGroup);
@@ -830,7 +907,9 @@ int main(void) {
     tcase_add_test(tc_validation, ReaderMappingMustAgreeWithGroup);
 #else
     tcase_add_test(tc_validation, DisabledJsonRejectsNativeGroups);
+    tcase_add_loop_test(tc_validation, DisabledJsonRejectsFileGroups, 0, 2);
 #endif
+    tcase_add_test(tc_validation, FileConfigurationLoadsHeartbeatWriter);
     tcase_add_loop_test(tc_validation, FileConfigurationPreservesPublisherAndTransport, 0, 3);
     suite_add_tcase(s, tc_validation);
 

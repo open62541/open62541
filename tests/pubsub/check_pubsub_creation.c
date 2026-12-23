@@ -202,6 +202,60 @@ START_TEST(KeepGroupOnSharedChannelFailure) {
     UA_Server_disableAllPubSubComponents(server);
 } END_TEST
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+/* The group alone is valid. Only the nested writer or reader fails.
+ * The existing connection must not attempt to open a shared channel. */
+START_TEST(RejectedSubtreeLeavesTransportAlone) {
+    UA_Boolean reader = (_i % 2 != 0);
+    UA_Boolean failOpen = (_i >= 2);
+    UA_PubSubConnection *c = emptyOperationalConnection(failOpen);
+    observedConnection = c->head.identifier;
+    connectionRefreshes = 0;
+    server->config.pubSubConfig.beforeStateChangeCallback = countConnectionRefresh;
+    UA_Variant input;
+    UA_CallMethodRequest request = {0};
+    request.objectId = c->head.identifier;
+    request.inputArgumentsSize = 1;
+    request.inputArguments = &input;
+    UA_WriterGroupDataType wg = {0};
+    UA_ReaderGroupDataType rg = {0};
+    UA_DataSetWriterDataType writer = {0};
+    UA_DataSetReaderDataType child = {0};
+    UA_StandaloneSubscribedDataSetRefDataType ref = {0};
+    if(!reader) {
+        writer.name = UA_STRING("Writer");
+        writer.dataSetName = UA_STRING("Missing source");
+        writer.keyFrameCount = 1;
+        wg.name = UA_STRING("Writers");
+        wg.publishingInterval = 100;
+        wg.dataSetWriters = &writer;
+        wg.dataSetWritersSize = 1;
+        UA_Variant_setScalar(&input, &wg, &UA_TYPES[UA_TYPES_WRITERGROUPDATATYPE]);
+        request.methodId = UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDWRITERGROUP);
+    } else {
+        child.name = UA_STRING("Reader");
+        ref.dataSetName = UA_STRING("Missing target");
+        UA_ExtensionObject_setValueNoDelete(&child.subscribedDataSet, &ref,
+            &UA_TYPES[UA_TYPES_STANDALONESUBSCRIBEDDATASETREFDATATYPE]);
+        rg.name = UA_STRING("Readers");
+        rg.dataSetReaders = &child;
+        rg.dataSetReadersSize = 1;
+        UA_Variant_setScalar(&input, &rg, &UA_TYPES[UA_TYPES_READERGROUPDATATYPE]);
+        request.methodId = UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDREADERGROUP);
+    }
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    UA_StatusCode status = result.statusCode;
+    UA_CallMethodResult_clear(&result);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert_uint_eq(status, UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(connectionRefreshes, 0);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c->writerGroupsSize + c->readerGroupsSize, 0);
+    ck_assert_uint_eq(c->sendChannel, 0);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+#endif
 
 static UA_StatusCode
 rejectActivation(UA_Server *s, UA_NodeId id, void *context,
@@ -1326,6 +1380,7 @@ main(void) {
     tcase_add_test(tc, TransferredNodeSurvivesVeto);
     tcase_add_test(tc, ConnectionRepresentationFailure);
     tcase_add_loop_test(tc, UnfinishedConnection, 0, 2);
+    tcase_add_loop_test(tc, RejectedSubtreeLeavesTransportAlone, 0, 4);
 #endif
     tcase_add_test(tc, RegistrationCanPopulateChildren);
     tcase_add_loop_test(tc, NestedActivationOnce, 0, 3);

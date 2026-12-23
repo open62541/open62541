@@ -360,12 +360,12 @@ typedef struct {
      * the call returns, even if transport channels are still closing.
      *
      * During creation, inspect or change the configuration with _getConfig and
-     * _updateConfig. Automatic activation uses the enabled flag in the
-     * configuration left by the callback. Children added here remain disabled
-     * and cannot be removed until the enclosing registration succeeds. A veto
-     * discards the new hierarchy without running state machines or removal
-     * callbacks. Acquire operational resources in the state machine, after
-     * registration. */
+     * _updateConfig. Reader targets are installed before this callback.
+     * Automatic activation uses the enabled flag in the configuration left by
+     * the callback. Children added here remain disabled and cannot be removed
+     * until the enclosing registration succeeds. A veto discards the new
+     * hierarchy without running state machines or removal callbacks. Acquire
+     * operational resources in the state machine, after registration. */
     UA_StatusCode
     (*componentLifecycleCallback)(UA_Server *server, const UA_NodeId id,
                                   const UA_PubSubComponentType componentType,
@@ -1141,9 +1141,13 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
 
 /* Load a binary PubSub configuration, replacing the current configuration.
  * Disable all components with UA_Server_disableAllPubSubComponents before
- * loading. If the configuration is enabled, activate the enabled components
- * from parents to children. Enabled children of disabled parents wait in
- * PAUSED until their parent is enabled. */
+ * loading.
+ *
+ * First the old configuration is removed. Then all new components are
+ * registered. If this fails, the incomplete new configuration is discarded and
+ * the old one is not restored. Last, the enabled components are activated from
+ * parents to children. Children of disabled parents wait in PAUSED. Activation
+ * errors only show up in the component states. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
                                          const UA_ByteString buffer);
