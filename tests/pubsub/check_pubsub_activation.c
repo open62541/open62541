@@ -1,0 +1,343 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ * Copyright (c) 2020 Siemens AG (Author: Thomas Fischer)
+ * Copyright 2025 (c) o6 Automation GmbH (Author: Julius Pfrommer)
+ */
+
+#include "pubsub_configuration_fixture.h"
+
+/* Record completed transitions. Reevaluating an unchanged child is valid. */
+static UA_PubSubComponentType changedTypes[5];
+static UA_PubSubState changedStates[5];
+static size_t stateChanges;
+
+static void
+recordStateChange(UA_Server *s, const UA_NodeId id, UA_PubSubState state,
+                  UA_StatusCode status) {
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(getPSM(s), &id);
+    ck_assert_ptr_nonnull(head);
+    ck_assert_uint_lt(stateChanges, 5);
+    changedTypes[stateChanges] = head->componentType;
+    changedStates[stateChanges++] = state;
+}
+
+/* Disable one level at a time. Enabled descendants wait for their parent
+ * and resume without having to reload the configuration. */
+START_TEST(FileConfigurationActivation) {
+    countUdpOpenRequests();
+
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4840/")};
+    UA_UInt32 publisherId = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisherId);
+    connection.enabled = (_i != 1);
+
+    UA_PublishedDataItemsDataType items = {0};
+    UA_PublishedDataSetDataType published = {0};
+    published.name = UA_STRING("DataSet");
+    UA_ExtensionObject_setValueNoDelete(&published.dataSetSource, &items,
+                                       &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
+    UA_DataSetWriterDataType writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.dataSetName = published.name;
+    writer.keyFrameCount = 1;
+    writer.enabled = (_i != 3);
+    UA_UadpWriterGroupMessageDataType message = {0};
+    UA_WriterGroupDataType wg = {0};
+    wg.name = UA_STRING("WriterGroup");
+    wg.publishingInterval = 100;
+    wg.enabled = (_i != 2);
+    UA_ExtensionObject_setValueNoDelete(&wg.messageSettings, &message,
+                                       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    wg.dataSetWritersSize = 1;
+    wg.dataSetWriters = &writer;
+    connection.writerGroupsSize = 1;
+    connection.writerGroups = &wg;
+
+    UA_TargetVariablesDataType targets = {0};
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = UA_STRING("Reader");
+    reader.enabled = (_i != 3);
+    UA_ExtensionObject_setValueNoDelete(&reader.subscribedDataSet, &targets,
+                                       &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]);
+    UA_ReaderGroupDataType rg = {0};
+    rg.name = UA_STRING("ReaderGroup");
+    rg.enabled = (_i != 2);
+    rg.dataSetReadersSize = 1;
+    rg.dataSetReaders = &reader;
+    connection.readerGroupsSize = 1;
+    connection.readerGroups = &rg;
+
+    UA_PubSubConfigurationDataType config = {0};
+    config.enabled = (_i != 0);
+    config.publishedDataSetsSize = 1;
+    config.publishedDataSets = &published;
+    config.connectionsSize = 1;
+    config.connections = &connection;
+    stateChanges = 0;
+    server->config.pubSubConfig.stateChangeCallback = recordStateChange;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+
+    /* Only enabled components leave DISABLED, parents before children. */
+    UA_PubSubComponentType expected[5];
+    size_t count = 0;
+    if(config.enabled) {
+        if(connection.enabled)
+            expected[count++] = UA_PUBSUBCOMPONENT_CONNECTION;
+        if(rg.enabled)
+            expected[count++] = UA_PUBSUBCOMPONENT_READERGROUP;
+        if(reader.enabled)
+            expected[count++] = UA_PUBSUBCOMPONENT_DATASETREADER;
+        if(wg.enabled)
+            expected[count++] = UA_PUBSUBCOMPONENT_WRITERGROUP;
+        if(writer.enabled)
+            expected[count++] = UA_PUBSUBCOMPONENT_DATASETWRITER;
+    }
+    ck_assert_uint_eq(stateChanges, count);
+    for(size_t i = 0; i < count; i++)
+        ck_assert_uint_eq(changedTypes[i], expected[i]);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(c);
+    UA_WriterGroup *w = LIST_FIRST(&c->writerGroups);
+    UA_ReaderGroup *r = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(w);
+    ck_assert_ptr_nonnull(r);
+    UA_DataSetWriter *dsw = LIST_FIRST(&w->writers);
+    UA_DataSetReader *dsr = LIST_FIRST(&r->readers);
+    ck_assert_ptr_nonnull(dsw);
+    ck_assert_ptr_nonnull(dsr);
+
+    if(!config.enabled) {
+        ck_assert_uint_eq(openRequests, 0);
+        ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
+        return;
+    }
+
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    if(!connection.enabled) {
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(openRequests, 0);
+        ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(w->publishCallbackId, 0);
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, c->head.identifier),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_gt(openRequests, 0);
+    if(!wg.enabled) {
+        ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(UA_Server_enableWriterGroup(server, w->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_enableReaderGroup(server, r->head.identifier),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(dsw->head.state, writer.enabled ? UA_PUBSUBSTATE_OPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(dsr->head.state, reader.enabled ? UA_PUBSUBSTATE_PREOPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+
+    if(!writer.enabled) {
+        /* Only the connection and groups change when the leaves are disabled. */
+        stateChanges = 0;
+        server->config.pubSubConfig.stateChangeCallback = recordStateChange;
+        ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, c->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(stateChanges, 3);
+        ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_DISABLED);
+
+        stateChanges = 0;
+        ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, c->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(stateChanges, 3);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_DISABLED);
+
+        /* Explicit enable-all changes the two leaves only, and only once. */
+        stateChanges = 0;
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(stateChanges, 2);
+        ck_assert_uint_eq(changedTypes[0], UA_PUBSUBCOMPONENT_DATASETWRITER);
+        ck_assert_uint_eq(changedTypes[1], UA_PUBSUBCOMPONENT_DATASETREADER);
+        stateChanges = 0;
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(stateChanges, 0);
+        server->config.pubSubConfig.stateChangeCallback = NULL;
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    }
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
+static size_t targetWrites;
+
+static void
+countTargetWrites(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext,
+                  const UA_NumericRange *range, const UA_DataValue *value) {
+    targetWrites++;
+}
+
+START_TEST(ReaderActivationPreservesTarget) {
+    countUdpOpenRequests();
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
+        UA_ACCESSLEVELMASK_STATUSWRITE;
+    UA_Int32 initial = 123;
+    UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
+    UA_FieldTargetDataType target = {0};
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Target"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &target.targetNodeId), UA_STATUSCODE_GOOD);
+    target.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_Int32 fallback = 99;
+    if(_i == 1) {
+        target.overrideValueHandling = UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE;
+        UA_Variant_setScalar(&target.overrideValue, &fallback, &UA_TYPES[UA_TYPES_INT32]);
+    }
+
+    UA_ValueSourceNotifications notifications = {0};
+    notifications.onWrite = countTargetWrites;
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(
+        server, target.targetNodeId, NULL, &notifications), UA_STATUSCODE_GOOD);
+    targetWrites = stateChanges = 0;
+    server->config.pubSubConfig.stateChangeCallback = recordStateChange;
+    ck_assert_uint_eq(loadReader(&target, true, 0), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+
+    /* Only the connection, group and reader entering their initial states. */
+    ck_assert_uint_eq(stateChanges, 3);
+    ck_assert_uint_eq(changedStates[0], UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(changedStates[1], UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(changedStates[2], UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(targetWrites, 0);
+    UA_ReadValueId rv = {0};
+    rv.nodeId = target.targetNodeId;
+    rv.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue dv = UA_Server_read(server, &rv, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert_uint_eq(dv.status, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&dv.value, &UA_TYPES[UA_TYPES_INT32]));
+    ck_assert_int_eq(*(UA_Int32*)dv.value.data, initial);
+    UA_DataValue_clear(&dv);
+
+    /* Only the first disable changes the state and writes the fallback. */
+    stateChanges = 0;
+    server->config.pubSubConfig.stateChangeCallback = recordStateChange;
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(stateChanges, 3);
+    ck_assert_uint_eq(targetWrites, 1);
+    stateChanges = 0;
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(stateChanges, 0);
+    ck_assert_uint_eq(targetWrites, 1);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    dv = UA_Server_read(server, &rv, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert_uint_eq(dv.status, _i == 1 ? UA_STATUSCODE_GOODLOCALOVERRIDE :
+                      UA_STATUSCODE_BADOUTOFSERVICE);
+    if(_i == 1) {
+        ck_assert(UA_Variant_hasScalarType(&dv.value, &UA_TYPES[UA_TYPES_INT32]));
+        ck_assert_int_eq(*(UA_Int32*)dv.value.data, fallback);
+    }
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+START_TEST(ReaderActivationReportsFailure) {
+    countUdpOpenRequests();
+    /* The built-in reader rejects a fixed offset only when the group runs. */
+    if(_i == 0) {
+        ck_assert_uint_eq(loadReader(NULL, true, 1), UA_STATUSCODE_BADNOTSUPPORTED);
+        ck_assert_uint_eq(getPSM(server)->drv.state, UA_LIFECYCLESTATE_STOPPED);
+        assertEmptyFileConfig();
+    } else {
+        ck_assert_uint_eq(loadReader(NULL, false, 1), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server),
+                          UA_STATUSCODE_BADNOTSUPPORTED);
+        UA_Server_disableAllPubSubComponents(server);
+    }
+} END_TEST
+
+START_TEST(ReaderActivationWaitsForTransportClose) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("udp", &pending);
+    /* The receive channel opens before the reader rejects the fixed offset. */
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(loadReader(NULL, true, 1), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
+    ck_assert_uint_ne(pending, 0);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(c->recvChannelsSize, 1);
+    ck_assert_uint_eq(c->recvChannels[0], pending);
+
+    /* Keep the callback context alive until the transport confirms closure. */
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
+    ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), c);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+
+    /* The same valid file now replaces the failed configuration. */
+    pending = 0;
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    c = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(c->recvChannelsSize, 1);
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(rg);
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+    ck_assert_ptr_nonnull(dsr);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    TestConnectionManager_setContext(cm, NULL);
+} END_TEST
+
+int main(void) {
+    Suite *s = suite_create("PubSub activation");
+
+    TCase *tc_validation = tcase_create("Activation and transport");
+    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
+    tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
+    tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);
+    tcase_add_loop_test(tc_validation, ReaderActivationReportsFailure, 0, 2);
+    tcase_add_test(tc_validation, ReaderActivationWaitsForTransportClose);
+    suite_add_tcase(s, tc_validation);
+
+    SRunner *sr = srunner_create(s);
+    srunner_set_fork_status(sr, CK_NOFORK);
+    srunner_run_all(sr, CK_NORMAL);
+    int number_failed = srunner_ntests_failed(sr);
+    srunner_free(sr);
+    return (number_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
