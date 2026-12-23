@@ -1010,12 +1010,18 @@ clearDeleteFlag(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
 }
 
 static UA_StatusCode
+removingFailed(UA_PubSubManager *psm, const UA_PubSubComponentHead *head, UA_StatusCode res) {
+    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SRemoving failed: %s",
+                 head->logIdString, UA_StatusCode_name(res));
+    return res;
+}
+
+static UA_StatusCode
 approveRemoval(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     UA_StatusCode res = checkPubSubNodeRemoval(psm, head->identifier);
-    UA_CHECK_STATUS(res, return res);
-    if(!componentConfig(head))
-        return UA_STATUSCODE_GOOD; /* DataSets have no lifecycle callback */
-    return UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, true);
+    if(res == UA_STATUSCODE_GOOD && componentConfig(head)) /* Not for DataSets */
+        res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, true);
+    return res == UA_STATUSCODE_GOOD ? res : removingFailed(psm, head, res);
 }
 
 static UA_StatusCode
@@ -1168,8 +1174,7 @@ UA_PubSubComponent_remove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
         res = visitRemoval(psm, head, NULL, removeComponent);
     if(res != UA_STATUSCODE_GOOD) {
         visitRemoval(psm, head, clearDeleteFlag, NULL);
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SRemoving failed: %s",
-                     head->logIdString, UA_StatusCode_name(res));
+        removingFailed(psm, head, res);
     }
     return res;
 }
@@ -1570,7 +1575,8 @@ visitConfiguration(UA_PubSubManager *psm, ComponentAction before, ComponentActio
  * for removal. */
 static UA_StatusCode
 disableFlagged(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
-    return head->deleteFlag ? disableForRemoval(psm, head) : UA_STATUSCODE_GOOD;
+    UA_StatusCode res = head->deleteFlag ? disableForRemoval(psm, head) : UA_STATUSCODE_GOOD;
+    return res == UA_STATUSCODE_GOOD ? res : removingFailed(psm, head, res);
 }
 
 static UA_StatusCode
