@@ -3,6 +3,16 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### mDNS announcements on all network interfaces
+
+If the `0:interface` parameter of the mdnsd driver (`UA_MdnsDriver_Mdnsd`) is
+unset or empty, announcements and queries are now sent on every usable IPv4
+interface (up, multicast-capable, not loopback, not link-local) instead of
+only the default interface. Hosts with several networks are now discovered
+from each of them. If no usable interface is found, the default interface is
+used as before. A configured `0:interface` keeps the single-interface
+behavior.
+
 ### Application certificate types
 
 The GDS Receiver advertises the certificate types used by endpoints in the
