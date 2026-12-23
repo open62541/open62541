@@ -196,6 +196,24 @@ START_TEST(AddConnectionValidatesScalarInput) {
     ck_assert_uint_eq(UA_Server_delete(localServer), UA_STATUSCODE_GOOD);
 } END_TEST
 
+static unsigned removalAttempts;
+
+static UA_StatusCode
+vetoRemoval(UA_Server *s, UA_NodeId id, UA_PubSubComponentType component,
+            UA_Boolean removing) {
+    if(!removing)
+        return UA_STATUSCODE_GOOD;
+    removalAttempts++;
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+static UA_Boolean
+denyDeleteNode(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+               void *context, const UA_DeleteNodesItem *item) {
+    removalAttempts++;
+    return false;
+}
+
 START_TEST(AddConnectionRollsBackOnChildFailure) {
     UA_Variant publisherId;
     UA_UInt32 publisherIdValue = 100;
@@ -248,10 +266,781 @@ START_TEST(AddConnectionRollsBackOnChildFailure) {
     request.inputArguments = &input;
 
     ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+    removalAttempts = 0;
+    UA_NodeId caller;
+    if(_i == 1)
+        server->config.pubSubConfig.componentLifecycleCallback = vetoRemoval;
+    if(_i == 2) {
+        ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &caller),
+                          UA_STATUSCODE_GOOD);
+        server->config.accessControl.allowDeleteNode = denyDeleteNode;
+        ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    }
     UA_CallMethodResult result = UA_Server_call(server, &request);
-    ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADPARENTNODEIDINVALID);
+    if(_i == 2)
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    if(_i == 1)
+        server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_int_eq(result.statusCode, UA_STATUSCODE_BADNOTFOUND);
     ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+    ck_assert_uint_eq(removalAttempts, 0);
+    UA_NodeId id = findSingleChildNode(UA_QUALIFIEDNAME(0, "Connection with invalid child"),
+                                       UA_NS0ID(HASPUBSUBCONNECTION), request.objectId);
+    ck_assert(UA_NodeId_isNull(&id));
+    UA_CallMethodResult_clear(&result);
+} END_TEST
 
+/* Exercise activation without binding a multicast socket. */
+static UA_StatusCode
+acceptOpen(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
+           void *application, void *context,
+           UA_ConnectionManager_connectionCallback callback) {
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+rejectGroupEnable(UA_Server *s, UA_NodeId id, void *context,
+                  UA_PubSubState *state, UA_PubSubState target) {
+    if(target == UA_PUBSUBSTATE_DISABLED) {
+        *state = target;
+        return UA_STATUSCODE_GOOD;
+    }
+    *state = UA_PUBSUBSTATE_ERROR;
+    return UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+}
+
+static UA_StatusCode
+installRejectingGroup(UA_Server *s, UA_NodeId id, UA_PubSubComponentType component,
+                      UA_Boolean removing) {
+    if(!removing && component == UA_PUBSUBCOMPONENT_WRITERGROUP)
+        UA_WriterGroup_find(getPSM(s), id)->config.customStateMachine = rejectGroupEnable;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+installRejectingReader(UA_Server *s, UA_NodeId id, UA_PubSubComponentType component,
+                       UA_Boolean removing) {
+    if(!removing && component == UA_PUBSUBCOMPONENT_DATASETREADER)
+        UA_DataSetReader_find(getPSM(s), id)->config.customStateMachine = rejectGroupEnable;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_CallMethodResult
+callComponentAdd(UA_NodeId parent, UA_UInt32 method, void *config, size_t type) {
+    UA_Variant input;
+    UA_Variant_setScalar(&input, config, &UA_TYPES[type]);
+    UA_CallMethodRequest request = {0};
+    request.objectId = parent;
+    request.methodId = UA_NODEID_NUMERIC(0, method);
+    request.inputArgumentsSize = 1;
+    request.inputArguments = &input;
+    return UA_Server_call(server, &request);
+}
+
+static UA_CallMethodResult
+callAddConnection(UA_PubSubConnectionDataType *connection) {
+    return callComponentAdd(UA_NS0ID(PUBLISHSUBSCRIBE), UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION,
+                            connection, UA_TYPES_PUBSUBCONNECTIONDATATYPE);
+}
+
+static UA_PubSubConnectionDataType
+methodConnection(UA_NetworkAddressUrlDataType *address, UA_UInt32 *publisher) {
+    UA_PubSubConnectionDataType config = {0};
+    config.name = UA_STRING("Method connection");
+    config.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_Variant_setScalar(&config.publisherId, publisher, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_ExtensionObject_setValueNoDelete(&config.address, address,
+                                       &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    return config;
+}
+
+
+static void
+checkReaderFilter(UA_PubSubConnection *c, UA_Byte publisherId) {
+    UA_ReaderGroup *group = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(group);
+    UA_DataSetReader *reader = LIST_FIRST(&group->readers);
+    ck_assert_ptr_nonnull(reader);
+    ck_assert_uint_eq(UA_DataSetReader_hasPublisherIdFilter(&reader->config), publisherId != 0);
+    UA_Variant property = {0};
+    ck_assert_uint_eq(UA_Server_readObjectProperty(server, reader->head.identifier,
+        UA_QUALIFIEDNAME(0, "PublisherId"), &property), UA_STATUSCODE_GOOD);
+    if(publisherId != 0) {
+        ck_assert(UA_Variant_hasScalarType(&property, &UA_TYPES[UA_TYPES_BYTE]));
+        ck_assert_uint_eq(*(UA_Byte*)property.data, publisherId);
+    } else {
+        ck_assert(UA_Variant_isEmpty(&property));
+    }
+    UA_Variant_clear(&property);
+
+    UA_NetworkMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.publisherIdEnabled = true;
+    msg.publisherId.idType = UA_PUBLISHERIDTYPE_BYTE;
+    msg.publisherId.id.byte = 7;
+    ck_assert(UA_DataSetReader_matchesNetworkMessage(getPSM(server), reader, &msg));
+    msg.publisherId.id.byte = 8;
+    ck_assert_uint_eq(UA_DataSetReader_matchesNetworkMessage(getPSM(server), reader, &msg),
+                      publisherId == 0);
+}
+
+#ifndef UA_ENABLE_JSON_ENCODING
+START_TEST(DisabledJsonRejectsMethodGroup) {
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    UA_ReaderGroupDataType group = {0};
+    group.name = UA_STRING("Readers");
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = UA_STRING("JSON");
+    UA_JsonDataSetReaderMessageDataType settings = {0};
+    UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &settings,
+        &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]);
+    group.dataSetReaders = &reader;
+    group.dataSetReadersSize = 1;
+    config.readerGroups = &group;
+    config.readerGroupsSize = 1;
+    UA_CallMethodResult result = callAddConnection(&config);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADNOTIMPLEMENTED);
+    UA_CallMethodResult_clear(&result);
+    ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+} END_TEST
+#endif
+
+START_TEST(MethodReaderPublisherFilter) {
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    UA_ReaderGroupDataType group = {0};
+    group.name = UA_STRING("Group");
+    config.readerGroups = &group;
+    config.readerGroupsSize = 1;
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = UA_STRING("Reader");
+    group.dataSetReaders = &reader;
+    group.dataSetReadersSize = 1;
+    UA_Byte filter = _i == 3 ? 7 : 0; /* Zero accepts every publisher */
+    UA_Int32 invalid = -1;
+    if(_i == 1 || _i == 3)
+        UA_Variant_setScalar(&reader.publisherId, &filter, &UA_TYPES[UA_TYPES_BYTE]);
+    if(_i == 2)
+        UA_Variant_setScalar(&reader.publisherId, &invalid, &UA_TYPES[UA_TYPES_INT32]);
+    UA_CallMethodResult result = callAddConnection(&config);
+    if(_i == 2) {
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINTERNALERROR);
+        ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+    } else {
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        checkReaderFilter(TAILQ_FIRST(&getPSM(server)->connections), filter);
+    }
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
+/* Start with an operational, empty connection. Add a complete group or
+ * install its leaf separately while the group is disabled. */
+START_TEST(IndividualAddMethods) {
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    UA_ConnectionManager *cm = getCM(server->config.eventLoop, UA_STRING("udp"));
+    ck_assert_ptr_nonnull(cm);
+    cm->openConnection = acceptOpen;
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    config.enabled = true;
+    UA_CallMethodResult result = callAddConnection(&config);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    ck_assert_ptr_nonnull(c);
+
+    UA_DataSetWriterDataType writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.keyFrameCount = 1;
+    writer.dataSetWriterId = 25;
+    writer.enabled = (_i != 2);
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = UA_STRING("Reader");
+    reader.dataSetWriterId = writer.dataSetWriterId;
+    reader.enabled = writer.enabled;
+    UA_WriterGroupDataType wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    wg.enabled = (_i != 1 && _i != 3);
+    UA_ReaderGroupDataType rg = {0};
+    rg.name = UA_STRING("Readers");
+    rg.enabled = wg.enabled;
+    if(_i != 1) {
+        wg.dataSetWriters = &writer;
+        wg.dataSetWritersSize = 1;
+        rg.dataSetReaders = &reader;
+        rg.dataSetReadersSize = 1;
+    }
+    if(_i == 4)
+        server->config.pubSubConfig.componentLifecycleCallback = installRejectingGroup;
+    result = callComponentAdd(c->head.identifier, UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP,
+                              &wg, UA_TYPES_WRITERGROUPDATATYPE);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    if(_i == 4) {
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(result.outputArgumentsSize, 1);
+        UA_NodeId id = *(UA_NodeId*)result.outputArguments[0].data;
+        UA_WriterGroup *group = UA_WriterGroup_find(getPSM(server), id);
+        ck_assert_ptr_nonnull(group);
+        ck_assert_uint_eq(group->head.state, UA_PUBSUBSTATE_ERROR);
+        ck_assert_uint_eq(LIST_FIRST(&group->writers)->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(UA_Server_enableWriterGroup(server, id),
+                          UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
+        ck_assert_uint_eq(c->writerGroupsSize, 1);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        UA_CallMethodResult_clear(&result);
+        return;
+    }
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    UA_WriterGroup *w = LIST_FIRST(&c->writerGroups);
+    ck_assert_ptr_nonnull(w);
+
+    if(_i == 5)
+        server->config.pubSubConfig.componentLifecycleCallback = installRejectingReader;
+    result = callComponentAdd(c->head.identifier, UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP,
+                              &rg, UA_TYPES_READERGROUPDATATYPE);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    if(_i == 5) {
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(result.outputArgumentsSize, 1);
+        UA_NodeId id = *(UA_NodeId*)result.outputArguments[0].data;
+        UA_ReaderGroup *group = UA_ReaderGroup_find(getPSM(server), id);
+        ck_assert_ptr_nonnull(group);
+        UA_DataSetReader *failed = LIST_FIRST(&group->readers);
+        ck_assert_uint_eq(failed->head.state, UA_PUBSUBSTATE_ERROR);
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(server, failed->head.identifier),
+                          UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
+        ck_assert_uint_eq(c->readerGroupsSize, 1);
+        ck_assert_ptr_eq(LIST_FIRST(&c->writerGroups), w);
+        ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        UA_CallMethodResult_clear(&result);
+        return;
+    }
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    UA_ReaderGroup *r = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(r);
+    if(_i == 1) {
+        result = callComponentAdd(w->head.identifier, UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER,
+                                  &writer, UA_TYPES_DATASETWRITERDATATYPE);
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        UA_CallMethodResult_clear(&result);
+        result = callComponentAdd(r->head.identifier, UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER,
+                                  &reader, UA_TYPES_DATASETREADERDATATYPE);
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        UA_CallMethodResult_clear(&result);
+    }
+
+    UA_DataSetWriter *dsw = LIST_FIRST(&w->writers);
+    UA_DataSetReader *dsr = LIST_FIRST(&r->readers);
+    ck_assert_ptr_nonnull(dsw);
+    ck_assert_ptr_nonnull(dsr);
+    ck_assert_uint_eq(w->config.enabled, wg.enabled);
+    ck_assert_uint_eq(r->config.enabled, rg.enabled);
+    ck_assert_uint_eq(dsw->config.enabled, writer.enabled);
+    ck_assert_uint_eq(dsr->config.enabled, reader.enabled);
+    if(!wg.enabled) {
+        ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(UA_Server_enableWriterGroup(server, w->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_enableReaderGroup(server, r->head.identifier),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(dsw->head.state, writer.enabled ? UA_PUBSUBSTATE_OPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(dsr->head.state, reader.enabled ? UA_PUBSUBSTATE_PREOPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+} END_TEST
+
+static UA_StatusCode shrinkResult;
+
+/* Remove all fields of the reader when its first target variable is created */
+static UA_StatusCode
+shrinkReader(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+             const UA_NodeId *nodeId, void **nodeContext) {
+    UA_QualifiedName name;
+    ck_assert_uint_eq(UA_Server_readBrowseName(s, *nodeId, &name), UA_STATUSCODE_GOOD);
+    UA_String first = UA_STRING("first");
+    UA_Boolean match = UA_String_equal(&name.name, &first);
+    UA_QualifiedName_clear(&name);
+    if(!match)
+        return UA_STATUSCODE_GOOD;
+    UA_ReaderGroup *rg = LIST_FIRST(&TAILQ_FIRST(&getPSM(s)->connections)->readerGroups);
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+    UA_DataSetReaderConfig config = dsr->config;
+    UA_DataSetMetaDataType_init(&config.dataSetMetaData);
+    shrinkResult = UA_Server_updateDataSetReaderConfig(s, dsr->head.identifier, &config);
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(MethodReaderMetaDataChangesDuringCreation) {
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType connection = methodConnection(&address, &publisher);
+    UA_CallMethodResult result = callAddConnection(&connection);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    UA_ReaderGroupDataType rg = {0};
+    rg.name = UA_STRING("Readers");
+    result = callComponentAdd(c->head.identifier, UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP,
+                              &rg, UA_TYPES_READERGROUPDATATYPE);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+
+    UA_FieldMetaData fields[2];
+    UA_FieldTargetDataType targets[2];
+    for(size_t i = 0; i < 2; i++) {
+        UA_FieldMetaData_init(&fields[i]);
+        fields[i].name = i ? UA_STRING("second") : UA_STRING("first");
+        fields[i].dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+        fields[i].builtInType = UA_NS0ID_INT32;
+        fields[i].valueRank = UA_VALUERANK_SCALAR;
+        UA_FieldTargetDataType_init(&targets[i]);
+        targets[i].attributeId = UA_ATTRIBUTEID_VALUE;
+    }
+    UA_TargetVariablesDataType mapping = {2, targets};
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = UA_STRING("Reader");
+    reader.dataSetWriterId = 25;
+    reader.dataSetMetaData.fields = fields;
+    reader.dataSetMetaData.fieldsSize = 2;
+    UA_ExtensionObject_setValueNoDelete(&reader.subscribedDataSet, &mapping,
+                                        &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]);
+
+    UA_GlobalNodeLifecycle lifecycle = {0};
+    UA_GlobalNodeLifecycle *previous = server->config.nodeLifecycle;
+    if(previous)
+        lifecycle = *previous;
+    lifecycle.constructor = shrinkReader;
+    server->config.nodeLifecycle = &lifecycle;
+    shrinkResult = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    result = callComponentAdd(LIST_FIRST(&c->readerGroups)->head.identifier,
+                              UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER,
+                              &reader, UA_TYPES_DATASETREADERDATATYPE);
+    server->config.nodeLifecycle = previous;
+    ck_assert_uint_eq(shrinkResult, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
+/* Method inputs describe the final configuration even while the subtree
+ * is still being installed. No activation may precede the last creation. */
+static unsigned registeredComponents;
+static UA_PubSubState readerRequest;
+
+static UA_StatusCode
+observeRegistration(UA_Server *s, UA_NodeId id, UA_PubSubComponentType component,
+                    UA_Boolean removing) {
+    ck_assert(!removing);
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(getPSM(s), &id);
+    ck_assert_ptr_nonnull(head);
+    ck_assert_uint_eq(head->state, UA_PUBSUBSTATE_DISABLED);
+    switch(component) {
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        ck_assert(((UA_PubSubConnection*)head)->config.enabled);
+        break;
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        ck_assert(((UA_WriterGroup*)head)->config.enabled);
+        break;
+    case UA_PUBSUBCOMPONENT_DATASETWRITER:
+        ck_assert(((UA_DataSetWriter*)head)->config.enabled);
+        break;
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        ck_assert(((UA_ReaderGroup*)head)->config.enabled);
+        break;
+    case UA_PUBSUBCOMPONENT_DATASETREADER:
+        ck_assert(((UA_DataSetReader*)head)->config.enabled);
+        break;
+    default:
+        ck_abort_msg("Unexpected component");
+    }
+    registeredComponents++;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+observeActivation(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    ck_assert_uint_eq(registeredComponents, 5);
+    /* Enabling always requests Operational. The reader itself decides
+     * whether it still has to wait for the first key frame. */
+    if(*target != UA_PUBSUBSTATE_DISABLED && UA_DataSetReader_find(getPSM(s), id))
+        readerRequest = *target;
+}
+
+/* Disable each level independently, then resume from the disabled parent.
+ * A failed group or reader stays visible. Other branches still activate. */
+START_TEST(AddConnectionActivation) {
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    UA_ConnectionManager *cm = getCM(server->config.eventLoop, UA_STRING("udp"));
+    ck_assert_ptr_nonnull(cm);
+    cm->openConnection = acceptOpen;
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    config.enabled = (_i != 1);
+
+    UA_DataSetWriterDataType writer = {0};
+    writer.name = UA_STRING("Heartbeat");
+    writer.enabled = (_i != 3);
+    writer.keyFrameCount = 1;
+    writer.dataSetWriterId = 24;
+    UA_UadpDataSetWriterMessageDataType layout = {0};
+    layout.configuredSize = 44;
+    UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &layout,
+                                       &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
+    UA_JsonDataSetWriterMessageDataType json = {0};
+    if(_i == 6)
+        UA_ExtensionObject_setValueNoDelete(&writer.messageSettings, &json,
+            &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]);
+    UA_WriterGroupDataType wg = {0};
+    wg.name = UA_STRING("WriterGroup");
+    wg.enabled = (_i != 2);
+    wg.publishingInterval = 100;
+    wg.keepAliveTime = 875;
+    wg.maxNetworkMessageSize = 999;
+    wg.dataSetWriters = &writer;
+    wg.dataSetWritersSize = 1;
+    config.writerGroups = &wg;
+    config.writerGroupsSize = 1;
+
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = UA_STRING("Reader");
+    reader.enabled = (_i != 3);
+    reader.publisherId = config.publisherId;
+    reader.keyFrameCount = 7;
+    reader.headerLayoutUri = UA_STRING("urn:reader:layout");
+    reader.dataSetWriterId = writer.dataSetWriterId;
+    UA_ReaderGroupDataType rg = {0};
+    rg.name = UA_STRING("ReaderGroup");
+    rg.enabled = (_i != 2);
+    rg.maxNetworkMessageSize = 800;
+    rg.dataSetReaders = &reader;
+    rg.dataSetReadersSize = 1;
+    config.readerGroups = &rg;
+    config.readerGroupsSize = 1;
+
+    if(_i == 0) {
+        registeredComponents = 0;
+        readerRequest = UA_PUBSUBSTATE_DISABLED;
+        server->config.pubSubConfig.componentLifecycleCallback = observeRegistration;
+        server->config.pubSubConfig.beforeStateChangeCallback = observeActivation;
+    }
+    if(_i == 4)
+        server->config.pubSubConfig.componentLifecycleCallback = installRejectingReader;
+    if(_i == 5)
+        server->config.pubSubConfig.componentLifecycleCallback = installRejectingGroup;
+    UA_CallMethodResult result = callAddConnection(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    if(_i == 0) {
+        ck_assert_uint_eq(registeredComponents, 5);
+        ck_assert_uint_eq(readerRequest, UA_PUBSUBSTATE_OPERATIONAL);
+    }
+    if(_i == 6) { /* JSON settings in an UADP group fail during registration. */
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADCONFIGURATIONERROR);
+        ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+    } else {
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(result.outputArgumentsSize, 1);
+        UA_NodeId id = *(UA_NodeId*)result.outputArguments[0].data;
+        UA_PubSubConnection *c = UA_PubSubConnection_find(getPSM(server), id);
+        ck_assert_ptr_nonnull(c);
+        UA_WriterGroup *w = LIST_FIRST(&c->writerGroups);
+        UA_ReaderGroup *r = LIST_FIRST(&c->readerGroups);
+        ck_assert_ptr_nonnull(w);
+        ck_assert_ptr_nonnull(r);
+        UA_DataSetWriter *dsw = LIST_FIRST(&w->writers);
+        UA_DataSetReader *dsr = LIST_FIRST(&r->readers);
+        ck_assert_ptr_nonnull(dsw);
+        ck_assert_ptr_nonnull(dsr);
+        ck_assert(w->config.keepAliveTime == wg.keepAliveTime);
+        ck_assert_uint_eq(w->config.maxNetworkMessageSize, wg.maxNetworkMessageSize);
+        ck_assert(UA_ExtensionObject_equal(&dsw->config.messageSettings, &writer.messageSettings));
+        ck_assert_uint_eq(r->config.maxNetworkMessageSize, rg.maxNetworkMessageSize);
+        ck_assert_uint_eq(dsr->config.keyFrameCount, reader.keyFrameCount);
+        ck_assert(UA_String_equal(&dsr->config.headerLayoutUri, &reader.headerLayoutUri));
+        if(!config.enabled || !wg.enabled) {
+            ck_assert_uint_eq(c->head.state, config.enabled ? UA_PUBSUBSTATE_OPERATIONAL :
+                              UA_PUBSUBSTATE_DISABLED);
+            ck_assert_uint_eq(w->head.state, wg.enabled ? UA_PUBSUBSTATE_PAUSED :
+                              UA_PUBSUBSTATE_DISABLED);
+            ck_assert_uint_eq(r->head.state, rg.enabled ? UA_PUBSUBSTATE_PAUSED :
+                              UA_PUBSUBSTATE_DISABLED);
+            ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_PAUSED);
+            ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PAUSED);
+            if(!config.enabled) {
+                ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, id),
+                                  UA_STATUSCODE_GOOD);
+            } else {
+                ck_assert_uint_eq(UA_Server_enableWriterGroup(server, w->head.identifier),
+                                  UA_STATUSCODE_GOOD);
+                ck_assert_uint_eq(UA_Server_enableReaderGroup(server, r->head.identifier),
+                                  UA_STATUSCODE_GOOD);
+            }
+        }
+        ck_assert_uint_eq(w->head.state, _i == 5 ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_eq(dsw->head.state, _i == 5 ? UA_PUBSUBSTATE_PAUSED :
+                          writer.enabled ? UA_PUBSUBSTATE_OPERATIONAL :
+                          UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(dsr->head.state, _i == 4 ? UA_PUBSUBSTATE_ERROR :
+                          reader.enabled ? UA_PUBSUBSTATE_PREOPERATIONAL :
+                          UA_PUBSUBSTATE_DISABLED);
+    }
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
+static unsigned starts, stops;
+
+static UA_StatusCode
+trackReaderResource(UA_Server *s, UA_NodeId id, void *context,
+                    UA_PubSubState *state, UA_PubSubState target) {
+    if(target == UA_PUBSUBSTATE_OPERATIONAL && *state != target)
+        starts++;
+    if(target == UA_PUBSUBSTATE_DISABLED && *state != target)
+        stops++;
+    *state = target;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+installGroupMachines(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                     UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_READERGROUP)
+        return installRejectingGroup(s, id, type, removing);
+    UA_ReaderGroupConfig group;
+    ck_assert_uint_eq(UA_Server_getReaderGroupConfig(s, id, &group), UA_STATUSCODE_GOOD);
+    group.customStateMachine = trackReaderResource;
+    UA_StatusCode res = UA_Server_updateReaderGroupConfig(s, id, &group);
+    UA_ReaderGroupConfig_clear(&group);
+    return res;
+}
+
+/* The reader acquires an application resource before the writer fails.
+ * Only an explicit removal may release the resource and forget the id. */
+START_TEST(SiblingFailureKeepsResourceUntilRemoval) {
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    UA_ConnectionManager *cm = getCM(server->config.eventLoop, UA_STRING("udp"));
+    ck_assert_ptr_nonnull(cm);
+    cm->openConnection = acceptOpen;
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    UA_ReaderGroupDataType rg = {0};
+    rg.name = UA_STRING("Receiver");
+    UA_WriterGroupDataType wg = {0};
+    wg.name = UA_STRING("Sender");
+    wg.publishingInterval = 100;
+    config.enabled = rg.enabled = wg.enabled = true;
+    config.readerGroups = &rg;
+    config.readerGroupsSize = 1;
+    config.writerGroups = &wg;
+    config.writerGroupsSize = 1;
+
+    starts = stops = 0;
+    server->config.pubSubConfig.componentLifecycleCallback = installGroupMachines;
+    UA_CallMethodResult result = callAddConnection(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.outputArgumentsSize, 1);
+    UA_NodeId id = *(UA_NodeId*)result.outputArguments[0].data;
+    UA_PubSubConnection *c = UA_PubSubConnection_find(getPSM(server), id);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(LIST_FIRST(&c->writerGroups)->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(starts, 1);
+    ck_assert_uint_eq(stops, 0);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(stops, 1);
+    ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
+/* A native add in a method callback is part of the same registration.
+ * Its final configuration determines the initial state. */
+static UA_NodeId nestedReaderId;
+
+static UA_StatusCode
+addNestedReader(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_READERGROUP)
+        return UA_STATUSCODE_GOOD;
+    UA_DataSetReaderConfig nested = {0};
+    nested.name = UA_STRING("Nested reader");
+    nested.enabled = true;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(s, id, &nested, &nestedReaderId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(s, nestedReaderId),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    nested.enabled = false;
+    return UA_Server_updateDataSetReaderConfig(s, nestedReaderId, &nested);
+}
+
+START_TEST(MethodPreservesNestedReaderState) {
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    UA_ConnectionManager *cm = getCM(server->config.eventLoop, UA_STRING("udp"));
+    ck_assert_ptr_nonnull(cm);
+    cm->openConnection = acceptOpen;
+    UA_NetworkAddressUrlDataType address =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_UInt32 publisher = 42;
+    UA_PubSubConnectionDataType config = methodConnection(&address, &publisher);
+    config.enabled = false;
+    UA_ReaderGroupDataType rg = {0};
+    rg.name = UA_STRING("Method group");
+    rg.enabled = true;
+    config.readerGroups = &rg;
+    config.readerGroupsSize = 1;
+    server->config.pubSubConfig.componentLifecycleCallback = addNestedReader;
+    UA_CallMethodResult result = callAddConnection(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_NodeId id = *(UA_NodeId*)result.outputArguments[0].data;
+    UA_DataSetReader *dsr = UA_DataSetReader_find(getPSM(server), nestedReaderId);
+    ck_assert_ptr_nonnull(dsr);
+    ck_assert(!dsr->config.enabled);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(dsr->linkedReaderGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
+static UA_Boolean vetoMappedReader;
+static UA_NodeId generatedTarget;
+
+static UA_StatusCode
+inspectMethodTargets(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                     UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_DATASETREADER)
+        return UA_STATUSCODE_GOOD;
+    UA_DataSetReaderConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(s, id, &config), UA_STATUSCODE_GOOD);
+    UA_TargetVariablesDataType *mapping = &config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    UA_FieldTargetDataType *target = &mapping->targetVariables[0];
+    ck_assert_uint_eq(UA_NodeId_copy(&target->targetNodeId, &generatedTarget), UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(s, generatedTarget, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(cls, UA_NODECLASS_VARIABLE);
+    target->overrideValueHandling = UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE;
+    UA_StatusCode res = UA_Server_updateDataSetReaderConfig(s, id, &config);
+    UA_DataSetReaderConfig_clear(&config);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    return vetoMappedReader ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_GOOD;
+}
+
+/* Method arguments are borrowed. Neither a generated nor a requested target
+ * NodeId may be written back into them. The reader owns the final mapping. */
+START_TEST(AddConnectionOwnsMethodInputs) {
+    char name[] = "Sensor";
+    char url[] = "opc.udp://224.0.0.22:4840";
+    UA_String publisher = UA_STRING(name);
+    UA_NetworkAddressUrlDataType address = {UA_STRING_NULL, UA_STRING(url)};
+    UA_PubSubConnectionDataType config = {0};
+    config.name = publisher;
+    config.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_Variant_setScalar(&config.publisherId, &publisher, &UA_TYPES[UA_TYPES_STRING]);
+    UA_ExtensionObject_setValueNoDelete(&config.address, &address,
+                                       &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+
+    UA_ReaderGroupDataType group = {0};
+    group.name = publisher;
+    config.readerGroups = &group;
+    config.readerGroupsSize = 1;
+    UA_DataSetReaderDataType reader = {0};
+    reader.name = publisher;
+    reader.publisherId = config.publisherId;
+    group.dataSetReaders = &reader;
+    group.dataSetReadersSize = 1;
+    UA_FieldMetaData field = {0};
+    field.name = publisher;
+    field.dataType = UA_NS0ID(INT32);
+    field.builtInType = UA_NS0ID_INT32;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    reader.dataSetMetaData.fields = &field;
+    reader.dataSetMetaData.fieldsSize = 1;
+    UA_FieldTargetDataType target = {0};
+    target.attributeId = UA_ATTRIBUTEID_VALUE;
+    if(_i == 1)
+        target.targetNodeId = UA_NODEID_STRING(1, name);
+    UA_TargetVariablesDataType targets = {1, &target};
+    UA_ExtensionObject_setValueNoDelete(&reader.subscribedDataSet, &targets,
+                                       &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]);
+
+    generatedTarget = UA_NODEID_NULL;
+    vetoMappedReader = (_i == 3);
+    if(_i >= 2)
+        server->config.pubSubConfig.componentLifecycleCallback = inspectMethodTargets;
+    UA_CallMethodResult result = callAddConnection(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    if(vetoMappedReader) {
+        ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDSTATE);
+        ck_assert(!UA_NodeId_isNull(&generatedTarget));
+        UA_NodeClass cls;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server, generatedTarget, &cls),
+                          UA_STATUSCODE_BADNODEIDUNKNOWN);
+        ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+        UA_NodeId_clear(&generatedTarget);
+        UA_CallMethodResult_clear(&result);
+        return;
+    }
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    if(_i != 1)
+        ck_assert(UA_NodeId_isNull(&target.targetNodeId));
+    else
+        ck_assert_ptr_eq(target.targetNodeId.identifier.string.data, publisher.data);
+
+    name[0] = 'X';
+    url[0] = 'X';
+    UA_String expected = UA_STRING("Sensor");
+    UA_NodeId id = *(UA_NodeId*)result.outputArguments[0].data;
+    UA_PubSubConnection *c = UA_PubSubConnection_find(getPSM(server), id);
+    ck_assert_ptr_nonnull(c);
+    ck_assert(UA_String_equal(&c->config.name, &expected));
+    ck_assert(UA_String_equal(&c->config.publisherId.id.string, &expected));
+    UA_NetworkAddressUrlDataType *stored =
+        (UA_NetworkAddressUrlDataType*)c->config.address.data;
+    ck_assert_uint_eq(stored->url.data[0], 'o');
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(rg);
+    ck_assert(UA_String_equal(&rg->config.name, &expected));
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+    ck_assert_ptr_nonnull(dsr);
+    ck_assert(UA_String_equal(&dsr->config.publisherId.id.string, &expected));
+    ck_assert(UA_String_equal(&dsr->config.dataSetMetaData.fields[0].name, &expected));
+    UA_TargetVariablesDataType *mapping = &dsr->config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    UA_NodeId mapped = mapping->targetVariables[0].targetNodeId;
+    if(_i == 1) {
+        UA_NodeId requested = UA_NODEID_STRING(1, "Sensor");
+        ck_assert(UA_NodeId_equal(&mapped, &requested));
+    }
+    if(_i == 2) {
+        ck_assert(UA_NodeId_equal(&mapped, &generatedTarget));
+        ck_assert_uint_eq(mapping->targetVariables[0].overrideValueHandling,
+                          UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE);
+        ck_assert_uint_eq(target.overrideValueHandling, UA_OVERRIDEVALUEHANDLING_DISABLED);
+        UA_NodeId_clear(&generatedTarget);
+    }
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, mapped, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(cls, UA_NODECLASS_VARIABLE);
     UA_CallMethodResult_clear(&result);
 } END_TEST
 
@@ -2327,7 +3116,7 @@ START_TEST(FailedConnectionCreationRemovesEarlierGroups) {
     request.inputArgumentsSize = 1;
     request.inputArguments = &input;
     UA_CallMethodResult result = UA_Server_call(server, &request);
-    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADPARENTNODEIDINVALID);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADNOTFOUND);
     UA_CallMethodResult_clear(&result);
     UA_NodeId connectionId = findSingleChildNode(UA_QUALIFIEDNAME(0, "AtomicConnection"),
         UA_NODEID_NUMERIC(0, UA_NS0ID_HASPUBSUBCONNECTION), request.objectId);
@@ -2632,13 +3421,15 @@ START_TEST(HeartbeatWriterViaInformationModel) {
 END_TEST
 
 static void
-setupLocalRemoval(void) {
+setupLocal(void) {
     server = UA_Server_newForUnitTest();
     ck_assert_ptr_nonnull(server);
 }
 
 static void
-teardownLocalRemoval(void) {
+teardownLocal(void) {
+    if(UA_Server_getLifecycleState(server) != UA_LIFECYCLESTATE_STOPPED)
+        UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
 
@@ -2671,6 +3462,53 @@ createRemovalGroup(UA_NodeId connection, UA_Boolean reader,
                                                     &child, childId), UA_STATUSCODE_GOOD);
     }
 }
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static size_t failedSize;
+
+static void *
+failCalloc(size_t count, size_t size) {
+    failedSize = count * size;
+    return NULL;
+}
+
+/* Invoke each callback directly so the output reservation is the first
+ * allocation. A failed reservation must leave the output and model empty. */
+START_TEST(AddMethodReservesOutputFirst) {
+    static const struct {
+        UA_UInt32 method;
+        size_t inputType;
+    } cases[] = {
+        {UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION, UA_TYPES_PUBSUBCONNECTIONDATATYPE},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP, UA_TYPES_WRITERGROUPDATATYPE},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP, UA_TYPES_READERGROUPDATATYPE},
+        {UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER, UA_TYPES_DATASETWRITERDATATYPE},
+        {UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER, UA_TYPES_DATASETREADERDATATYPE}
+    };
+    UA_NodeId id = UA_NODEID_NUMERIC(0, cases[_i].method);
+    UA_NodeId object = UA_NS0ID(PUBLISHSUBSCRIBE);
+    const UA_DataType *type = &UA_TYPES[cases[_i].inputType];
+    UA_Variant input, output = {0};
+    UA_Variant_setScalar(&input, UA_new(type), type);
+    ck_assert_ptr_nonnull(input.data);
+    lockServer(server);
+    const UA_Node *method = UA_NODESTORE_GET(server, &id);
+    ck_assert_ptr_nonnull(method);
+    void *(*saved)(size_t, size_t) = UA_callocSingleton;
+    failedSize = 0;
+    UA_callocSingleton = failCalloc;
+    UA_StatusCode res = method->methodNode.method(server, &server->adminSession.sessionId,
+        NULL, &id, NULL, &object, NULL, 1, &input, 1, &output);
+    UA_callocSingleton = saved;
+    UA_NODESTORE_RELEASE(server, method);
+    unlockServer(server);
+    UA_Variant_clear(&input);
+    ck_assert_uint_eq(failedSize, sizeof(UA_NodeId));
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert(UA_Variant_isEmpty(&output));
+    ck_assert_uint_eq(getPubSubConnectionsSize(), 0);
+} END_TEST
+#endif
 
 static UA_StatusCode
 callRemovalMethod(UA_NodeId parent, UA_UInt32 method, UA_NodeId child) {
@@ -2777,10 +3615,24 @@ int main(void) {
     TCase *tc_input_contract = tcase_create("PubSub method input contracts");
     tcase_add_loop_test(tc_input_contract, AddConnectionValidatesScalarInput, 0, 3);
     suite_add_tcase(s, tc_input_contract);
-    TCase *tc_removal = tcase_create("PubSub removal ownership");
-    tcase_add_checked_fixture(tc_removal, setupLocalRemoval, teardownLocalRemoval);
-    tcase_add_loop_test(tc_removal, RemovalMethodsEnforceParentOwnership, 0, 4);
-    suite_add_tcase(s, tc_removal);
+    TCase *tc_local = tcase_create("Local PubSub methods");
+    tcase_add_checked_fixture(tc_local, setupLocal, teardownLocal);
+    tcase_add_loop_test(tc_local, RemovalMethodsEnforceParentOwnership, 0, 4);
+    tcase_add_loop_test(tc_local, AddConnectionRollsBackOnChildFailure, 1, 3);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_loop_test(tc_local, AddMethodReservesOutputFirst, 0, 5);
+#endif
+    tcase_add_loop_test(tc_local, AddConnectionActivation, 0, 7);
+    tcase_add_test(tc_local, SiblingFailureKeepsResourceUntilRemoval);
+    tcase_add_test(tc_local, MethodPreservesNestedReaderState);
+    tcase_add_loop_test(tc_local, AddConnectionOwnsMethodInputs, 0, 4);
+    tcase_add_loop_test(tc_local, MethodReaderPublisherFilter, 0, 4);
+    tcase_add_test(tc_local, MethodReaderMetaDataChangesDuringCreation);
+#ifndef UA_ENABLE_JSON_ENCODING
+    tcase_add_test(tc_local, DisabledJsonRejectsMethodGroup);
+#endif
+    tcase_add_loop_test(tc_local, IndividualAddMethods, 0, 6);
+    suite_add_tcase(s, tc_local);
     suite_add_tcase(s, tc_add_pubsub_informationmodel_methods_connection);
 
     SRunner *sr = srunner_create(s);

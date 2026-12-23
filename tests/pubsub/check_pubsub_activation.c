@@ -73,8 +73,11 @@ START_TEST(FileConfigurationActivation) {
 
     UA_PubSubConfigurationDataType config = {0};
     config.enabled = (_i != 0);
-    config.publishedDataSetsSize = 1;
-    config.publishedDataSets = &published;
+    /* Resolve the writer by name even when its DataSet is not first. */
+    UA_PublishedDataSetDataType datasets[] = {published, published};
+    datasets[0].name = UA_STRING("Unrelated");
+    config.publishedDataSetsSize = 2;
+    config.publishedDataSets = datasets;
     config.connectionsSize = 1;
     config.connections = &connection;
     stateChanges = 0;
@@ -111,8 +114,13 @@ START_TEST(FileConfigurationActivation) {
     UA_DataSetWriter *dsw = LIST_FIRST(&w->writers);
     UA_DataSetReader *dsr = LIST_FIRST(&r->readers);
     ck_assert_ptr_nonnull(dsw);
+    ck_assert_ptr_nonnull(dsw->connectedDataSet);
+    ck_assert(UA_String_equal(&dsw->connectedDataSet->config.name, &published.name));
     ck_assert_ptr_nonnull(dsr);
 
+    ck_assert(c->head.registered && r->head.registered &&
+              w->head.registered && dsw->head.registered &&
+              dsr->head.registered);
     if(!config.enabled) {
         ck_assert_uint_eq(openRequests, 0);
         ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
@@ -200,21 +208,48 @@ countTargetWrites(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext
     targetWrites++;
 }
 
+static UA_FieldTargetDataType savedTarget, replacementTarget;
+static UA_NodeId registeredReader;
+
+static UA_StatusCode
+replaceFileTarget(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                  UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_DATASETREADER)
+        return UA_STATUSCODE_GOOD;
+    UA_DataSetReaderConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(s, id, &config), UA_STATUSCODE_GOOD);
+    UA_TargetVariablesDataType *mapping = &config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    ck_assert(UA_FieldTargetDataType_equal(&mapping->targetVariables[0], &savedTarget));
+    mapping->targetVariables[0].targetNodeId = replacementTarget.targetNodeId;
+    UA_StatusCode res = UA_Server_updateDataSetReaderConfig(s, id, &config);
+    UA_DataSetReaderConfig_clear(&config);
+    registeredReader = id;
+    return res;
+}
+
+START_TEST(FileReaderLifecycleMapping) {
+    countUdpOpenRequests();
+    savedTarget = addInt32Target("Original", 1);
+    replacementTarget = addInt32Target("Replacement", 2);
+    registeredReader = UA_NODEID_NULL;
+    server->config.pubSubConfig.componentLifecycleCallback = replaceFileTarget;
+    UA_StatusCode res = loadReader(&savedTarget, false, false);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(server, registeredReader, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_TargetVariablesDataType *mapping = &config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    ck_assert(UA_FieldTargetDataType_equal(&mapping->targetVariables[0], &replacementTarget));
+    UA_DataSetReaderConfig_clear(&config);
+} END_TEST
+
 START_TEST(ReaderActivationPreservesTarget) {
     countUdpOpenRequests();
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
-    attr.valueRank = UA_VALUERANK_SCALAR;
-    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
-        UA_ACCESSLEVELMASK_STATUSWRITE;
     UA_Int32 initial = 123;
-    UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
-    UA_FieldTargetDataType target = {0};
-    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
-        UA_QUALIFIEDNAME(1, "Target"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-        attr, NULL, &target.targetNodeId), UA_STATUSCODE_GOOD);
-    target.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_FieldTargetDataType target = addInt32Target("Target", initial);
     UA_Int32 fallback = 99;
     if(_i == 1) {
         target.overrideValueHandling = UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE;
@@ -266,18 +301,35 @@ START_TEST(ReaderActivationPreservesTarget) {
     UA_DataValue_clear(&dv);
 } END_TEST
 
+static UA_StatusCode readerError;
+
+static void
+observeReaderError(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
+    if(state == UA_PUBSUBSTATE_ERROR && UA_DataSetReader_find(getPSM(s), id))
+        readerError = reason;
+}
+
+/* The state machine of the reader fails. Loading succeeds, and both
+ * automatic activation and explicit retries report the same diagnostic. */
 START_TEST(ReaderActivationReportsFailure) {
     countUdpOpenRequests();
-    if(_i == 0) {
-        ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_BADNOTSUPPORTED);
-        ck_assert_uint_eq(getPSM(server)->drv.state, UA_LIFECYCLESTATE_STOPPED);
-        assertEmptyFileConfig();
-    } else {
-        ck_assert_uint_eq(loadReader(NULL, false, true), UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server),
-                          UA_STATUSCODE_BADNOTSUPPORTED);
-        UA_Server_disableAllPubSubComponents(server);
-    }
+    UA_Server_disableAllPubSubComponents(server);
+    readerError = UA_STATUSCODE_GOOD;
+    server->config.pubSubConfig.stateChangeCallback = observeReaderError;
+    ck_assert_uint_eq(loadReader(NULL, _i == 0, true), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    UA_DataSetReader *reader = LIST_FIRST(&rg->readers);
+    ck_assert_uint_eq(reader->head.state, _i == 0 ?
+                      UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(readerError, _i == 0 ? UA_STATUSCODE_BADNOTSUPPORTED : UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(readerError, UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    UA_Server_disableAllPubSubComponents(server);
 } END_TEST
 
 static UA_NodeId observedConnection, expectedConnectionSession;
@@ -790,31 +842,36 @@ START_TEST(RejectExcessReaderGroupChannels) {
 START_TEST(ReaderActivationWaitsForTransportClose) {
     uintptr_t pending = 0;
     UA_ConnectionManager *cm = testTransport("udp", &pending);
-    /* The receive channel opens before the reader fails. */
+    /* A failed reader leaves the connection running until explicit removal. */
     UA_PubSubManager *psm = getPSM(server);
-    ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(pending, 0);
+    UA_PubSubConnection *original = TAILQ_FIRST(&psm->connections);
+    ck_assert_uint_eq(original->recvChannels.size, 1);
+    UA_ReaderGroup *group = LIST_FIRST(&original->readerGroups);
+    ck_assert_uint_eq(LIST_FIRST(&group->readers)->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, original->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_disableAllPubSubComponents(server);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     ck_assert_uint_ne(pending, 0);
-    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
-    ck_assert_ptr_nonnull(c);
-    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
-    ck_assert_uint_eq(c->recvChannels.size, 1);
-    ck_assert_uint_eq(c->recvChannels.ids[0], pending);
-
-    /* Keep the callback context alive until the transport confirms closure. */
+    assertEmptyFileConfig();
+    ck_assert_uint_eq(openRemoved(psm), 1);
     ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
-    ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), c);
     ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
                                                    NULL, NULL), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
 
-    /* The same valid file now replaces the failed configuration. */
+    assertEmptyFileConfig();
+
+    /* Loading is possible again once the channel has closed. */
     pending = 0;
     ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
     ck_assert_uint_eq(psm->connectionsSize, 1);
-    c = TAILQ_FIRST(&psm->connections);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
     ck_assert_ptr_nonnull(c);
     ck_assert_uint_eq(c->recvChannels.size, 1);
     UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
@@ -909,6 +966,7 @@ int main(void) {
     TCase *tc_validation = tcase_create("Activation and transport");
     tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
     tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
+    tcase_add_test(tc_validation, FileReaderLifecycleMapping);
     tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);
     tcase_add_loop_test(tc_validation, ReaderActivationReportsFailure, 0, 2);
     tcase_add_loop_test(tc_validation, SynchronousTransportTransition, 0, 4);

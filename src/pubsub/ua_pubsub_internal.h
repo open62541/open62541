@@ -750,6 +750,7 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 UA_StatusCode
 UA_DataSetReader_create(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                         const UA_DataSetReaderConfig *dataSetReaderConfig,
+                        const UA_TargetVariablesDataType *methodTargets,
                         UA_DataSetReader **out);
 
 /* Clears the content before the component is freed */
@@ -780,13 +781,14 @@ void
 UA_DataSetReader_commitConfig(UA_DataSetReader *dsr, UA_SubscribedDataSet *linked,
                               UA_DataSetReaderConfig *config);
 
+/* The caller has authorized the targets. Transfer ownership only on success. */
+UA_StatusCode
+UA_DataSetReader_takeTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                     UA_TargetVariablesDataType *targets);
+
 UA_StatusCode
 UA_DataSetReader_copyTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                      const UA_TargetVariablesDataType *targets);
-
-UA_StatusCode
-DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                                    size_t targetsSize, const UA_FieldTargetDataType *targets);
 
 UA_StatusCode
 UA_DataSetReader_start(UA_PubSubManager *psm, UA_DataSetReader *dsr);
@@ -1028,6 +1030,12 @@ UA_PubSubManager_clear(UA_PubSubManager *psm);
 UA_StatusCode
 UA_PubSubManager_setEnabled(UA_PubSubManager *psm, UA_Boolean enabled);
 
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+/* Apply the saved flags once all connections have been registered. */
+void
+UA_PubSubManager_applyConfiguration(UA_PubSubManager *psm, UA_Boolean enabled);
+#endif
+
 /* Both groups pause until the server and their connection are ready. */
 static UA_INLINE UA_Boolean
 UA_PubSubConnection_isReady(const UA_PubSubManager *psm, const UA_PubSubConnection *c) {
@@ -1097,7 +1105,49 @@ UA_PubSubSecurityPolicy_releaseContext(UA_PubSubSecurityPolicy *policy, void **c
 /* Information Model Representation */
 /************************************/
 
+#if defined(UA_ENABLE_PUBSUB_FILE_CONFIG) || defined(UA_ENABLE_PUBSUB_INFORMATIONMODEL)
+
+/* The input source selects validation and target binding rules, never
+ * execution state. The caller owns rollback if a child fails to install. */
+typedef enum {
+    UA_PUBSUB_CONFIG_FILE,
+    UA_PUBSUB_CONFIG_METHOD
+} UA_PubSubConfigSource;
+
+/* An optional output id is set before installing children so a method
+ * caller can roll back the entire subtree if a child fails. Resolve parent
+ * ids afresh for each sibling as lifecycle callbacks can change the tree. */
+UA_StatusCode
+UA_PubSubConfig_createWriterGroup(UA_PubSubManager *psm, UA_NodeId parent,
+                                  const UA_WriterGroupDataType *src,
+                                  UA_PubSubConfigSource source, UA_NodeId *id);
+
+UA_StatusCode
+UA_PubSubConfig_createDataSetWriter(UA_PubSubManager *psm, UA_NodeId parent,
+                                    const UA_DataSetWriterDataType *src,
+                                    UA_PubSubConfigSource source, UA_NodeId *id);
+
+UA_StatusCode
+UA_PubSubConfig_createReaderGroup(UA_PubSubManager *psm, UA_NodeId parent,
+                                  const UA_ReaderGroupDataType *src,
+                                  UA_PubSubConfigSource source, UA_NodeId *id);
+
+UA_StatusCode
+UA_PubSubConfig_createDataSetReader(UA_PubSubManager *psm, UA_NodeId parent,
+                                    const UA_DataSetReaderDataType *src,
+                                    UA_PubSubConfigSource source, UA_NodeId *id);
+
+UA_StatusCode
+UA_PubSubConfig_createConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType *src,
+                                 UA_PubSubConfigSource source, UA_NodeId *id);
+
+#endif
+
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL /* conditional compilation */
+
+UA_StatusCode
+UA_DataSetReader_addSubscribedVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                        const UA_TargetVariablesDataType *targetVars);
 
 UA_StatusCode
 clearPubSubNodes(UA_PubSubManager *psm);

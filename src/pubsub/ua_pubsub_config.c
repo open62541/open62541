@@ -12,36 +12,328 @@
 
 #include <open62541/server_pubsub.h>
 
-#if defined(UA_ENABLE_PUBSUB) && defined(UA_ENABLE_PUBSUB_FILE_CONFIG)
-
 #include "ua_pubsub_internal.h"
 
-static UA_StatusCode
-createPubSubConnection(UA_PubSubManager *psm,
-                       const UA_PubSubConnectionDataType *connection,
-                       UA_UInt32 pdsCount, UA_NodeId *pdsIdent, UA_NodeId *connectionIdent);
+#if defined(UA_ENABLE_PUBSUB_FILE_CONFIG) || defined(UA_ENABLE_PUBSUB_INFORMATIONMODEL)
 
-static UA_StatusCode
-createWriterGroup(UA_PubSubManager *psm,
-                  const UA_WriterGroupDataType *writerGroupParameters,
-                  UA_NodeId connectionIdent, UA_UInt32 pdsCount,
-                  const UA_NodeId *pdsIdent, UA_NodeId *writerGroupIdent);
+/* Shared by the configuration files and the methods of the information model.
+ * Borrow standard configuration fields until native creation copies them.
+ * Only converted PublisherIds need temporary storage. Create disabled so
+ * the caller can install the entire hierarchy before opening channels. */
 
+/* The component that fails logs the reason. Its parents only pass the status on. */
 static UA_StatusCode
-createDataSetWriter(UA_PubSubManager *psm,
-                    const UA_DataSetWriterDataType *dataSetWriterParameters,
-                    UA_NodeId writerGroupIdent, UA_UInt32 pdsCount,
-                    const UA_NodeId *pdsIdent, UA_NodeId *dataSetWriterIdent);
+creationFailed(UA_PubSubManager *psm, const char *type, UA_String name, UA_StatusCode res) {
+    UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                   "Creating the %s \"%S\" failed with %s", type, name, UA_StatusCode_name(res));
+    return res;
+}
 
-static UA_StatusCode
-createReaderGroup(UA_PubSubManager *psm,
-                  const UA_ReaderGroupDataType *readerGroupParameters,
-                  UA_NodeId connectionIdent, UA_NodeId *readerGroupIdent);
+UA_StatusCode
+UA_PubSubConfig_createWriterGroup(UA_PubSubManager *psm, UA_NodeId parent,
+                                  const UA_WriterGroupDataType *src,
+                                  UA_PubSubConfigSource source, UA_NodeId *id) {
+    UA_WriterGroupConfig config = {0};
+    config.name = src->name;
+    config.enabled = src->enabled;
+    config.writerGroupId = src->writerGroupId;
+    config.publishingInterval = src->publishingInterval;
+    config.keepAliveTime = src->keepAliveTime;
+    config.priority = src->priority;
+    config.securityMode = src->securityMode;
+    config.securityGroupId = src->securityGroupId;
+    config.securityKeyServicesSize = src->securityKeyServicesSize;
+    config.securityKeyServices = src->securityKeyServices;
+    config.maxNetworkMessageSize = src->maxNetworkMessageSize;
+    config.localeIdsSize = src->localeIdsSize;
+    config.localeIds = src->localeIds;
+    config.headerLayoutUri = src->headerLayoutUri;
+    config.transportSettings = src->transportSettings;
+    config.messageSettings = src->messageSettings;
+    config.groupProperties.mapSize = src->groupPropertiesSize;
+    config.groupProperties.map = src->groupProperties;
 
+    /* Files require explicit encoding settings. Methods also allow the
+     * default UADP settings and require broker transport for JSON. */
+    const UA_ExtensionObject *ms = &src->messageSettings;
+    UA_Boolean json = UA_ExtensionObject_hasDecodedType(
+        ms, &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]);
+    if(source == UA_PUBSUB_CONFIG_FILE) {
+        config.maxEncapsulatedDataSetMessageCount = 255; /* non std parameter */
+        if(!json && !UA_ExtensionObject_hasDecodedType(
+               ms, &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]))
+            return creationFailed(psm, "WriterGroup", src->name, UA_STATUSCODE_BADINVALIDARGUMENT);
+    }
+    if(json) {
+        config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+        if(source == UA_PUBSUB_CONFIG_METHOD &&
+           !UA_ExtensionObject_hasDecodedType(&src->transportSettings,
+                         &UA_TYPES[UA_TYPES_BROKERWRITERGROUPTRANSPORTDATATYPE]))
+            return creationFailed(psm, "WriterGroup", src->name,
+                                  UA_STATUSCODE_BADCONFIGURATIONERROR);
+    }
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, parent);
+    UA_WriterGroup *wg;
+    UA_StatusCode res = UA_WriterGroup_create(psm, c, &config, &wg);
+    UA_CHECK_STATUS(res, return creationFailed(psm, "WriterGroup", src->name, res));
+    UA_NodeId groupId = wg->head.identifier;
+    if(id)
+        *id = groupId;
+
+    for(size_t i = 0; i < src->dataSetWritersSize; i++) {
+        res = UA_PubSubConfig_createDataSetWriter(psm, groupId, &src->dataSetWriters[i],
+                                                  source, NULL);
+        UA_CHECK_STATUS(res, return res);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubConfig_createDataSetWriter(UA_PubSubManager *psm, UA_NodeId parent,
+                                    const UA_DataSetWriterDataType *src,
+                                    UA_PubSubConfigSource source, UA_NodeId *id) {
+    UA_PublishedDataSet *pds = NULL;
+    /* A missing name denotes a heartbeat. Native validation checks KeyFrameCount. */
+    if(src->dataSetName.length) {
+        pds = UA_PublishedDataSet_findByName(psm, src->dataSetName);
+        if(!pds) {
+            UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                           "The PublishedDataSet \"%S\" does not exist", src->dataSetName);
+            return creationFailed(psm, "DataSetWriter", src->name, UA_STATUSCODE_BADNOTFOUND);
+        }
+    }
+
+    UA_DataSetWriterConfig config = {0};
+    config.name = src->name;
+    config.enabled = src->enabled;
+    config.dataSetWriterId = src->dataSetWriterId;
+    config.keyFrameCount = src->keyFrameCount;
+    config.dataSetFieldContentMask = src->dataSetFieldContentMask;
+    config.messageSettings = src->messageSettings;
+    config.transportSettings = src->transportSettings;
+    config.dataSetName = src->dataSetName;
+    config.dataSetWriterProperties.mapSize = src->dataSetWriterPropertiesSize;
+    config.dataSetWriterProperties.map = src->dataSetWriterProperties;
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, parent);
+    UA_DataSetWriter *dsw;
+    UA_StatusCode res = UA_DataSetWriter_create(psm, wg, pds, &config, &dsw);
+    UA_CHECK_STATUS(res, return creationFailed(psm, "DataSetWriter", src->name, res));
+    if(id)
+        *id = dsw->head.identifier;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* ReaderGroupDataType has no encoding field. Explicit reader settings must
+ * agree. Without them, the group inherits the encoding of the transport.
+ * Resolve this before any registration callback. */
 static UA_StatusCode
-createDataSetReader(UA_PubSubManager *psm,
-                    const UA_DataSetReaderDataType *dataSetReaderParameters,
-                    UA_NodeId readerGroupIdent, UA_NodeId *dataSetReaderIdent);
+resolveReaderEncoding(const UA_ReaderGroupDataType *group, UA_Boolean jsonTransport,
+                      UA_PubSubEncodingType *encoding) {
+    UA_Boolean explicitMapping = false;
+    *encoding = jsonTransport ? UA_PUBSUB_ENCODING_JSON : UA_PUBSUB_ENCODING_UADP;
+    for(size_t i = 0; i < group->dataSetReadersSize; i++) {
+        UA_PubSubEncodingType mapping;
+        if(!UA_DataSetReader_getEncoding(&group->dataSetReaders[i].messageSettings, &mapping))
+            continue;
+        if(explicitMapping && *encoding != mapping)
+            return UA_STATUSCODE_BADCONFIGURATIONERROR;
+        *encoding = mapping;
+        explicitMapping = true;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubConfig_createReaderGroup(UA_PubSubManager *psm, UA_NodeId parent,
+                                  const UA_ReaderGroupDataType *src,
+                                  UA_PubSubConfigSource source, UA_NodeId *id) {
+    UA_ReaderGroupConfig config = {0};
+    config.name = src->name;
+    config.enabled = src->enabled;
+    config.securityMode = src->securityMode;
+    config.securityGroupId = src->securityGroupId;
+    config.securityKeyServicesSize = src->securityKeyServicesSize;
+    config.securityKeyServices = src->securityKeyServices;
+    config.maxNetworkMessageSize = src->maxNetworkMessageSize;
+    config.transportSettings = src->transportSettings;
+    config.messageSettings = src->messageSettings;
+    config.groupProperties.mapSize = src->groupPropertiesSize;
+    config.groupProperties.map = src->groupProperties;
+
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, parent);
+    if(!c)
+        return creationFailed(psm, "ReaderGroup", src->name, UA_STATUSCODE_BADNOTFOUND);
+    UA_ReaderGroup *rg;
+    UA_StatusCode res = resolveReaderEncoding(src, c->json, &config.encodingMimeType);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_ReaderGroup_create(psm, c, &config, &rg);
+    UA_CHECK_STATUS(res, return creationFailed(psm, "ReaderGroup", src->name, res));
+    UA_NodeId groupId = rg->head.identifier;
+    if(id)
+        *id = groupId;
+
+    for(size_t i = 0; i < src->dataSetReadersSize; i++) {
+        res = UA_PubSubConfig_createDataSetReader(psm, groupId, &src->dataSetReaders[i],
+                                                  source, NULL);
+        UA_CHECK_STATUS(res, return res);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Files supply existing targets. Only a method can request new target
+ * nodes, which need a registered reader as their parent. */
+static UA_StatusCode
+prepareReaderTargets(UA_Server *server, UA_PubSubConfigSource source,
+                     const UA_ExtensionObject *subscribed, UA_DataSetReaderConfig *config,
+                     const UA_TargetVariablesDataType **methodTargets) {
+    if(source == UA_PUBSUB_CONFIG_FILE) {
+        if(subscribed->encoding != UA_EXTENSIONOBJECT_DECODED ||
+           !subscribed->content.decoded.data ||
+           UA_ExtensionObject_hasDecodedType(subscribed,
+               &UA_TYPES[UA_TYPES_SUBSCRIBEDDATASETMIRRORDATATYPE]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        if(!UA_ExtensionObject_hasDecodedType(subscribed, &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]))
+            return UA_STATUSCODE_BADINTERNALERROR;
+        config->subscribedDataSet.target =
+            *(const UA_TargetVariablesDataType*)subscribed->content.decoded.data;
+        return checkTargetVariables(server, &config->subscribedDataSet.target);
+    }
+
+    if(subscribed->encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
+        return UA_STATUSCODE_GOOD;
+    if(UA_ExtensionObject_hasDecodedType(
+           subscribed, &UA_TYPES[UA_TYPES_STANDALONESUBSCRIBEDDATASETREFDATATYPE])) {
+        const UA_StandaloneSubscribedDataSetRefDataType *ref =
+            (const UA_StandaloneSubscribedDataSetRefDataType*)subscribed->content.decoded.data;
+        if(UA_String_isEmpty(&ref->dataSetName))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        config->linkedStandaloneSubscribedDataSetName = ref->dataSetName;
+        return UA_STATUSCODE_GOOD;
+    }
+    if(!UA_ExtensionObject_hasDecodedType(subscribed, &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+    *methodTargets = (const UA_TargetVariablesDataType*)subscribed->content.decoded.data;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubConfig_createDataSetReader(UA_PubSubManager *psm, UA_NodeId parent,
+                                    const UA_DataSetReaderDataType *src,
+                                    UA_PubSubConfigSource source, UA_NodeId *id) {
+    UA_DataSetReaderConfig config = {0};
+    config.name = src->name;
+    config.enabled = src->enabled;
+    config.writerGroupId = src->writerGroupId;
+    config.dataSetWriterId = src->dataSetWriterId;
+    config.dataSetMetaData = src->dataSetMetaData;
+    config.dataSetFieldContentMask = src->dataSetFieldContentMask;
+    config.messageReceiveTimeout = src->messageReceiveTimeout;
+    config.keyFrameCount = src->keyFrameCount;
+    config.headerLayoutUri = src->headerLayoutUri;
+    config.dataSetReaderProperties.mapSize = src->dataSetReaderPropertiesSize;
+    config.dataSetReaderProperties.map = src->dataSetReaderProperties;
+    config.messageSettings = src->messageSettings;
+    config.transportSettings = src->transportSettings;
+
+    UA_StatusCode res;
+    if(!getServiceSession(psm->drv.server, &res))
+        return creationFailed(psm, "DataSetReader", src->name, res);
+
+    /* An absent or zero PublisherId accepts every publisher */
+    if(src->publisherId.type) {
+        res = UA_PublisherId_fromVariant(&config.publisherId, &src->publisherId);
+        UA_CHECK_STATUS(res, return creationFailed(psm, "DataSetReader", src->name, res));
+    }
+
+    const UA_TargetVariablesDataType *methodTargets = NULL;
+    res = prepareReaderTargets(psm->drv.server, source, &src->subscribedDataSet,
+                               &config, &methodTargets);
+    if(res == UA_STATUSCODE_GOOD) {
+        UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, parent);
+        UA_DataSetReader *dsr;
+        res = UA_DataSetReader_create(psm, rg, &config, methodTargets, &dsr);
+        if(res == UA_STATUSCODE_GOOD && id)
+            *id = dsr->head.identifier;
+    }
+    UA_PublisherId_clear(&config.publisherId);
+    UA_CHECK_STATUS(res, return creationFailed(psm, "DataSetReader", src->name, res));
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubConfig_createConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType *src,
+                                 UA_PubSubConfigSource source, UA_NodeId *id) {
+    UA_PubSubConnectionConfig config = {0};
+    config.name = src->name;
+    config.enabled = src->enabled;
+    config.transportProfileUri = src->transportProfileUri;
+    config.connectionProperties.map = src->connectionProperties;
+    config.connectionProperties.mapSize = src->connectionPropertiesSize;
+    UA_NetworkAddressUrlDataType empty = {0};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE];
+    if(UA_ExtensionObject_hasDecodedType(&src->address, type))
+        UA_Variant_setScalar(&config.address, src->address.content.decoded.data, type);
+    else if(source == UA_PUBSUB_CONFIG_METHOD)
+        UA_Variant_setScalar(&config.address, &empty, type);
+    else
+        return creationFailed(psm, "PubSubConnection", src->name,
+                              src->address.encoding == UA_EXTENSIONOBJECT_DECODED ?
+                              UA_STATUSCODE_BADINVALIDARGUMENT : UA_STATUSCODE_BADINTERNALERROR);
+
+    const UA_ExtensionObject *transport = &src->transportSettings;
+    if(transport->encoding == UA_EXTENSIONOBJECT_DECODED ||
+       transport->encoding == UA_EXTENSIONOBJECT_DECODED_NODELETE)
+        UA_Variant_setScalar(&config.connectionTransportSettings,
+                             transport->content.decoded.data, transport->content.decoded.type);
+    else if(transport->encoding != UA_EXTENSIONOBJECT_ENCODED_NOBODY)
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "Ignoring the unknown transport settings of the PubSubConnection \"%S\"",
+                       src->name);
+
+    UA_StatusCode res = UA_PublisherId_fromVariant(&config.publisherId, &src->publisherId);
+    UA_PubSubConnection *c;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubConnection_create(psm, &config, &c);
+    UA_PublisherId_clear(&config.publisherId);
+    UA_CHECK_STATUS(res, return creationFailed(psm, "PubSubConnection", src->name, res));
+
+    UA_NodeId connectionId = c->head.identifier;
+    if(id)
+        *id = connectionId;
+
+    for(size_t i = 0; i < src->writerGroupsSize; i++) {
+        res = UA_PubSubConfig_createWriterGroup(psm, connectionId, &src->writerGroups[i],
+                                                 source, NULL);
+        UA_CHECK_STATUS(res, return res);
+    }
+    for(size_t i = 0; i < src->readerGroupsSize; i++) {
+        res = UA_PubSubConfig_createReaderGroup(psm, connectionId, &src->readerGroups[i],
+                                                 source, NULL);
+        UA_CHECK_STATUS(res, return res);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+#endif
+
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+
+/* Borrow the scalar configuration until the file wrapper is cleared. */
+static UA_StatusCode
+extractPubSubConfig(const UA_ExtensionObject *src,
+                    const UA_PubSubConfigurationDataType **dst) {
+    if(!UA_ExtensionObject_hasDecodedType(src, &UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE]))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    const UA_UABinaryFileDataType *file =
+        (const UA_UABinaryFileDataType*)src->content.decoded.data;
+    if(file->body.arrayLength || file->body.arrayDimensionsSize)
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    if(!UA_Variant_hasScalarType(&file->body, &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]))
+        return UA_STATUSCODE_BADTYPEMISMATCH;
+    *dst = (const UA_PubSubConfigurationDataType*)file->body.data;
+    return UA_STATUSCODE_GOOD;
+}
 
 static UA_StatusCode
 createPublishedDataSet(UA_PubSubManager *psm,
@@ -53,624 +345,61 @@ createDataSetFields(UA_PubSubManager *psm,
                     const UA_NodeId *publishedDataSetIdent,
                     const UA_PublishedDataSetDataType *publishedDataSetParameters);
 
-static UA_StatusCode
-generatePubSubConfigurationDataType(UA_PubSubManager *psm,
-                                    UA_PubSubConfigurationDataType *pubSubConfiguration);
-
-/* Gets PubSub Configuration from an ExtensionObject */
-static UA_StatusCode
-extractPubSubConfigFromExtensionObject(UA_PubSubManager *psm,
-                                       const UA_ExtensionObject *src,
-                                       UA_PubSubConfigurationDataType **dst) {
-    if(!src || !dst || src->encoding != UA_EXTENSIONOBJECT_DECODED ||
-       src->content.decoded.type != &UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE] ||
-       !src->content.decoded.data) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_extractPubSubConfigFromDecodedObject] "
-                     "Reading extensionObject failed");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    UA_UABinaryFileDataType *binFile = (UA_UABinaryFileDataType*)src->content.decoded.data;
-
-    if(binFile->body.arrayLength != 0 || binFile->body.arrayDimensionsSize != 0) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_extractPubSubConfigFromDecodedObject] "
-                     "Loading multiple configurations is not supported");
-        return UA_STATUSCODE_BADNOTIMPLEMENTED;
-    }
-
-    if(binFile->body.type != &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_extractPubSubConfigFromDecodedObject] "
-                     "Invalid datatype encoded in the binary file");
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-    }
-
-    *dst = (UA_PubSubConfigurationDataType*)binFile->body.data;
-    return UA_STATUSCODE_GOOD;
-}
-
-/* Activate parents first so a reader with an available parent never
- * pauses and writes fallback values. Visit children of disabled parents
- * too so they can resume when their parent is enabled. */
-static UA_StatusCode
-activateConfiguration(UA_PubSubManager *psm) {
-    UA_StatusCode res;
-    UA_PubSubConnection *c;
-    TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(c->config.enabled) {
-            res = UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_OPERATIONAL);
-            UA_CHECK_STATUS(res, return res);
-        }
-
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-            if(rg->config.enabled) {
-                res = UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL);
-                UA_CHECK_STATUS(res, return res);
-            }
-
-            UA_DataSetReader *dsr;
-            LIST_FOREACH(dsr, &rg->readers, listEntry) {
-                if(!dsr->config.enabled)
-                    continue;
-                res = UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_PREOPERATIONAL,
-                                                      UA_STATUSCODE_GOOD);
-                UA_CHECK_STATUS(res, return res);
-            }
-        }
-
-        UA_WriterGroup *wg;
-        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            if(wg->config.enabled) {
-                res = UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL);
-                UA_CHECK_STATUS(res, return res);
-            }
-
-            UA_DataSetWriter *dsw;
-            LIST_FOREACH(dsw, &wg->writers, listEntry) {
-                if(!dsw->config.enabled)
-                    continue;
-                res = UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_OPERATIONAL);
-                UA_CHECK_STATUS(res, return res);
-            }
-        }
-    }
-    return UA_STATUSCODE_GOOD;
-}
-
 /* Configures with given PubSubConfigurationDataType object */
 static UA_StatusCode
 updatePubSubConfig(UA_PubSubManager *psm,
                    const UA_PubSubConfigurationDataType *configurationParameters) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    if(configurationParameters == NULL) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_updatePubSubConfig] Invalid argument");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    /* Check if the PubSubManager is in an active state and has connections attached. */
     if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING ||
        (psm->drv.state != UA_LIFECYCLESTATE_STOPPED && psm->connectionsSize > 0)) {
         UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                       "[UA_PubSubManager_updatePubSubConfig] PubSub configured and active. "
-                       "Disable the PublishSubscribe state before loading a pubsub configuration");
+                       "Disable PubSub before replacing an active configuration");
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
-    /* Clear the PubSubManager to load a new config. An empty manager can
-     * keep running, also while the channels of a removed connection close.
-     * New components stay disabled until the hierarchy is complete. */
+    /* An empty manager can keep running, also while the channels of a
+     * removed connection close. New components stay disabled until the
+     * hierarchy is complete. */
     UA_StatusCode res = UA_PubSubManager_clear(psm);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    /* Configuration of Published DataSets: */
-    UA_UInt32 pdsCount = (UA_UInt32)configurationParameters->publishedDataSetsSize;
-    UA_NodeId *publishedDataSetIdent = NULL;
-    if(pdsCount > 0) {
-        publishedDataSetIdent = (UA_NodeId*)UA_calloc(pdsCount, sizeof(UA_NodeId));
-        if(!publishedDataSetIdent)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
+    /* The old configuration was removed normally. From here on one
+     * rollback covers the entire new hierarchy, including earlier siblings. */
+    UA_PubSubConnection *c, *next;
+    UA_PublishedDataSet *pds, *nextPds;
+    for(size_t i = 0; i < configurationParameters->publishedDataSetsSize; i++) {
+        UA_NodeId id;
+        const UA_PublishedDataSetDataType *params = &configurationParameters->publishedDataSets[i];
+        res = createPublishedDataSet(psm, params, &id);
+        UA_CHECK_STATUS(res, creationFailed(psm, "PublishedDataSet", params->name, res);
+                        goto rollback);
     }
 
-    for(UA_UInt32 i = 0; i < pdsCount; i++) {
-        res = createPublishedDataSet(psm,
-                                     &configurationParameters->publishedDataSets[i],
-                                     &publishedDataSetIdent[i]);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                         "[UA_PubSubManager_updatePubSubConfig] PDS creation failed");
-            UA_free(publishedDataSetIdent);
-            UA_PubSubManager_clear(psm);
-            return res;
-        }
-    }
-
-    /* Configuration of PubSub Connections: */
-    if(configurationParameters->connectionsSize < 1) {
-        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                       "[UA_PubSubManager_updatePubSubConfig] no connection in "
-                       "UA_PubSubConfigurationDataType");
-        UA_free(publishedDataSetIdent);
-        if(!configurationParameters->enabled && psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
-            UA_PubSubManager_asyncStop(psm);
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Install the whole hierarchy disabled. Keep each configured flag on its
-     * component, since runtime lists may be ordered differently from the file. */
+    /* Install the whole hierarchy disabled. Keep the requested flags on the
+     * components because the runtime lists can differ from the file order. */
     for(size_t i = 0; i < configurationParameters->connectionsSize; i++) {
         const UA_PubSubConnectionDataType *params = &configurationParameters->connections[i];
-        UA_NodeId id;
-        res = createPubSubConnection(psm, params, pdsCount, publishedDataSetIdent, &id);
-        if(res != UA_STATUSCODE_GOOD)
-            break;
-        UA_PubSubConnection *c = UA_PubSubConnection_find(psm, id);
-        if(!c) {
-            res = UA_STATUSCODE_BADINTERNALERROR;
-            break;
-        }
-        c->config.enabled = params->enabled;
+        res = UA_PubSubConfig_createConnection(psm, params, UA_PUBSUB_CONFIG_FILE, NULL);
+        UA_CHECK_STATUS(res, goto rollback);
     }
 
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubManager_clear(psm);
-    } else if(configurationParameters->enabled) {
-        /* Start with all components disabled, then apply the saved flags once. */
-        psm->drv.state = UA_LIFECYCLESTATE_STARTED;
-        res = activateConfiguration(psm);
-        /* Open channels may still be closing asynchronously. In that case the
-         * next load clears the stopped configuration before installing its own. */
-        if(res != UA_STATUSCODE_GOOD) {
-            psm->drv.stop(&psm->drv);
-            if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
-                UA_PubSubManager_clear(psm);
-        }
-    } else if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED) {
-        UA_PubSubManager_asyncStop(psm);
-    }
-
-    UA_free(publishedDataSetIdent);
-    return res;
-}
-
-static UA_StatusCode
-createPubSubConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType *connParams,
-                       UA_UInt32 pdsCount, UA_NodeId *pdsIdent, UA_NodeId *connectionIdent) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_PubSubConnectionConfig config;
-    memset(&config, 0, sizeof(UA_PubSubConnectionConfig));
-
-    config.name =                       connParams->name;
-    config.transportProfileUri =        connParams->transportProfileUri;
-    config.connectionProperties.map =   connParams->connectionProperties;
-    config.connectionProperties.mapSize = connParams->connectionPropertiesSize;
-    config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
-
-    /* Convert the publisher id to owned storage; address and transport values
-     * remain borrowed from the decoded configuration until creation copies
-     * them. */
-    UA_StatusCode res = UA_PublisherId_fromVariant(&config.publisherId,
-                                                   &connParams->publisherId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createPubSubConnection] "
-                     "Setting PublisherId failed");
-        return res;
-    }
-
-    if(connParams->address.encoding == UA_EXTENSIONOBJECT_DECODED) {
-        UA_Variant_setScalar(&(config.address),
-                             connParams->address.content.decoded.data,
-                             connParams->address.content.decoded.type);
-    } else {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createPubSubConnection] "
-                     "Reading connection address failed");
-        UA_PublisherId_clear(&config.publisherId);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    if(connParams->transportSettings.encoding == UA_EXTENSIONOBJECT_DECODED) {
-        UA_Variant_setScalar(&(config.connectionTransportSettings),
-                             connParams->transportSettings.content.decoded.data,
-                             connParams->transportSettings.content.decoded.type);
-    } else if (connParams->transportSettings.encoding != UA_EXTENSIONOBJECT_ENCODED_NOBODY) {
-        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                       "[UA_PubSubManager_createPubSubConnection] "
-                       "TransportSettings can not be read");
-    }
-
-    res = UA_Server_addPubSubConnection(psm->drv.server, &config, connectionIdent);
-    UA_PublisherId_clear(&config.publisherId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createPubSubConnection] "
-                     "Connection creation failed");
-        return res;
-    }
-
-    /* Create the writer groups and remember their requested enabled states.
-     * If a child fails, remove the newly created connection and its children.
-     */
-    for(size_t i = 0; i < connParams->writerGroupsSize; i++) {
-        UA_NodeId writerGroupIdent;
-        res = createWriterGroup(psm, &connParams->writerGroups[i],
-                                *connectionIdent, pdsCount, pdsIdent,
-                                &writerGroupIdent);
-        if(res != UA_STATUSCODE_GOOD)
-            goto rollback;
-        UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupIdent);
-        if(!wg) {
-            res = UA_STATUSCODE_BADINTERNALERROR;
-            goto rollback;
-        }
-        wg->config.enabled = connParams->writerGroups[i].enabled;
-    }
-
-    /* Create the reader groups with the same rollback rule. Activation is
-     * deferred until the complete configuration has been installed. */
-    for(size_t j = 0; j < connParams->readerGroupsSize; j++) {
-        UA_NodeId readerGroupIdent;
-        res = createReaderGroup(psm, &connParams->readerGroups[j],
-                                *connectionIdent, &readerGroupIdent);
-        if(res != UA_STATUSCODE_GOOD)
-            goto rollback;
-        UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupIdent);
-        if(!rg) {
-            res = UA_STATUSCODE_BADINTERNALERROR;
-            goto rollback;
-        }
-        rg->config.enabled = connParams->readerGroups[j].enabled;
-    }
-
+    UA_PubSubManager_applyConfiguration(psm, configurationParameters->enabled);
     return UA_STATUSCODE_GOOD;
 
-rollback:
-    {
-        UA_PubSubConnection *created = UA_PubSubConnection_find(psm, *connectionIdent);
-        if(created)
-            UA_PubSubComponent_remove(psm, &created->head);
+ rollback:
+    /* Release writers before their DataSets. Independent adds completed
+     * by application callbacks belong to the application. */
+    TAILQ_FOREACH_SAFE(c, &psm->connections, listEntry, next) {
+        if(!c->head.registered)
+            UA_PubSubComponent_remove(psm, &c->head);
+    }
+    TAILQ_FOREACH_SAFE(pds, &psm->publishedDataSets, listEntry, nextPds) {
+        if(!pds->head.registered)
+            UA_PubSubComponent_remove(psm, &pds->head);
     }
     return res;
-}
-
-/* Function called by UA_PubSubManager_createWriterGroup to configure the messageSettings
- * of a writerGroup */
-static UA_StatusCode
-setWriterGroupEncodingType(UA_PubSubManager *psm,
-                           const UA_WriterGroupDataType *writerGroupParameters,
-                           UA_WriterGroupConfig *config) {
-    if(writerGroupParameters->messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_setWriterGroupEncodingType] "
-                     "getting message type information failed");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    if(writerGroupParameters->messageSettings.content.decoded.type ==
-       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]) {
-        config->encodingMimeType = UA_PUBSUB_ENCODING_UADP;
-    } else if(writerGroupParameters->messageSettings.content.decoded.type ==
-              &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]) {
-#ifdef UA_ENABLE_JSON_ENCODING
-        config->encodingMimeType = UA_PUBSUB_ENCODING_JSON;
-#else
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_setWriterGroupEncodingType] "
-                     "encoding type: JSON (not implemented!)");
-        return UA_STATUSCODE_BADNOTIMPLEMENTED;
-#endif
-    } else {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_setWriterGroupEncodingType] "
-                     "invalid message encoding type");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    return UA_STATUSCODE_GOOD;
-}
-
-static UA_StatusCode
-createWriterGroup(UA_PubSubManager *psm,
-                  const UA_WriterGroupDataType *writerGroupParameters,
-                  UA_NodeId connectionIdent, UA_UInt32 pdsCount,
-                  const UA_NodeId *pdsIdent, UA_NodeId *writerGroupIdent) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_WriterGroupConfig config;
-    memset(&config, 0, sizeof(UA_WriterGroupConfig));
-    config.name =                  writerGroupParameters->name;
-    config.writerGroupId =         writerGroupParameters->writerGroupId;
-    config.publishingInterval =    writerGroupParameters->publishingInterval;
-    config.keepAliveTime =         writerGroupParameters->keepAliveTime;
-    config.priority =              writerGroupParameters->priority;
-    config.securityMode =          writerGroupParameters->securityMode;
-    config.securityGroupId =       writerGroupParameters->securityGroupId;
-    config.securityKeyServicesSize = writerGroupParameters->securityKeyServicesSize;
-    config.securityKeyServices =   writerGroupParameters->securityKeyServices;
-    config.maxNetworkMessageSize = writerGroupParameters->maxNetworkMessageSize;
-    config.localeIdsSize =       writerGroupParameters->localeIdsSize;
-    config.localeIds =           writerGroupParameters->localeIds;
-    config.headerLayoutUri =     writerGroupParameters->headerLayoutUri;
-    config.transportSettings =     writerGroupParameters->transportSettings;
-    config.messageSettings =       writerGroupParameters->messageSettings;
-    config.groupProperties.mapSize =   writerGroupParameters->groupPropertiesSize;
-    config.groupProperties.map =   writerGroupParameters->groupProperties;
-    config.maxEncapsulatedDataSetMessageCount = 255; /* non std parameter */
-    config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
-
-    UA_StatusCode res = setWriterGroupEncodingType(psm, writerGroupParameters, &config);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createWriterGroup] "
-                     "Setting message settings failed");
-        return res;
-    }
-
-    /* Load config. The enabled flag is "false" here.
-     * Auto-enable only after adding the DataSetWriters. */
-    res = UA_Server_addWriterGroup(psm->drv.server, connectionIdent, &config,
-                                writerGroupIdent);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createWriterGroup] "
-                     "Adding WriterGroup failed: 0x%x", res);
-        return res;
-    }
-
-    /* Configuration of all DataSetWriters that belong to this WriterGroup - all created disabled */
-    for(size_t dsw = 0; dsw < writerGroupParameters->dataSetWritersSize; dsw++) {
-        UA_NodeId dataSetWriterIdent;
-        res = createDataSetWriter(psm,
-                                  &writerGroupParameters->dataSetWriters[dsw],
-                                  *writerGroupIdent, pdsCount, pdsIdent,
-                                  &dataSetWriterIdent);
-        if(res != UA_STATUSCODE_GOOD)
-            goto rollback;
-        UA_DataSetWriter *writer =
-            UA_DataSetWriter_find(psm, dataSetWriterIdent);
-        if(!writer)
-            goto rollbackInternal;
-        writer->config.enabled =
-            writerGroupParameters->dataSetWriters[dsw].enabled;
-    }
-
-    return res;
-
-rollbackInternal:
-    res = UA_STATUSCODE_BADINTERNALERROR;
-rollback:
-    {
-        UA_WriterGroup *wg = UA_WriterGroup_find(psm, *writerGroupIdent);
-        if(wg)
-            UA_PubSubComponent_remove(psm, &wg->head);
-    }
-    return res;
-}
-
-static UA_StatusCode
-createDataSetWriter(UA_PubSubManager *psm,
-                    const UA_DataSetWriterDataType *dataSetWriterParameters,
-                    UA_NodeId writerGroupIdent, UA_UInt32 pdsCount,
-                    const UA_NodeId *pdsIdent, UA_NodeId *dataSetWriterIdent) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    /* Search the PDS among the supplied PDS-NodeIds.
-     * The name must match the configured one. */
-    UA_PublishedDataSet *pds = NULL;
-    size_t i = 0;
-    for(; i < pdsCount; i++) {
-        pds = UA_PublishedDataSet_find(psm, pdsIdent[i]);
-        if(!pds)
-            continue;
-        if(!UA_String_equal(&dataSetWriterParameters->dataSetName,
-                            &pds->config.name))
-           continue;
-        break;
-    }
-
-    /* No matching PDS found */
-    if(i == pdsCount) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_addDataSetWriterWithPdsReference] "
-                     "No matching PDS with name %S found",
-                     dataSetWriterParameters->name);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    UA_DataSetWriterConfig config;
-    memset(&config, 0, sizeof(UA_DataSetWriterConfig));
-    config.name = dataSetWriterParameters->name;
-    config.dataSetWriterId = dataSetWriterParameters->dataSetWriterId;
-    config.keyFrameCount = dataSetWriterParameters->keyFrameCount;
-    config.dataSetFieldContentMask = dataSetWriterParameters->dataSetFieldContentMask;
-    config.messageSettings = dataSetWriterParameters->messageSettings;
-    config.transportSettings = dataSetWriterParameters->transportSettings;
-    config.dataSetName = dataSetWriterParameters->dataSetName;
-    config.dataSetWriterProperties.mapSize = dataSetWriterParameters->dataSetWriterPropertiesSize;
-    config.dataSetWriterProperties.map = dataSetWriterParameters->dataSetWriterProperties;
-    config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
-
-    UA_NodeId localIdent;
-    UA_NodeId *ident = dataSetWriterIdent ? dataSetWriterIdent : &localIdent;
-    UA_StatusCode res =
-        UA_Server_addDataSetWriter(psm->drv.server, writerGroupIdent, pdsIdent[i],
-                                &config, ident);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_addDataSetWriterWithPdsReference] "
-                     "Creating the DataSetWriter for %S failed",
-                     dataSetWriterParameters->name);
-    }
-    return res;
-}
-
-static UA_StatusCode
-createReaderGroup(UA_PubSubManager *psm,
-                  const UA_ReaderGroupDataType *readerGroupParameters,
-                  UA_NodeId connectionIdent, UA_NodeId *readerGroupIdent) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_ReaderGroupConfig config;
-    memset(&config, 0, sizeof(UA_ReaderGroupConfig));
-
-    config.name = readerGroupParameters->name;
-    config.securityMode = readerGroupParameters->securityMode;
-    config.securityGroupId = readerGroupParameters->securityGroupId;
-    config.securityKeyServicesSize = readerGroupParameters->securityKeyServicesSize;
-    config.securityKeyServices = readerGroupParameters->securityKeyServices;
-    config.maxNetworkMessageSize = readerGroupParameters->maxNetworkMessageSize;
-    config.transportSettings = readerGroupParameters->transportSettings;
-    config.messageSettings = readerGroupParameters->messageSettings;
-    config.groupProperties.mapSize = readerGroupParameters->groupPropertiesSize;
-    config.groupProperties.map = readerGroupParameters->groupProperties;
-    config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
-
-    UA_StatusCode res = UA_Server_addReaderGroup(psm->drv.server, connectionIdent,
-                                              &config, readerGroupIdent);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createReaderGroup] Adding ReaderGroup "
-                     "failed: 0x%x", res);
-        return res;
-    }
-
-    for(UA_UInt32 i = 0; i < readerGroupParameters->dataSetReadersSize; i++) {
-        UA_NodeId dataSetReaderIdent;
-        res = createDataSetReader(psm,
-                                  &readerGroupParameters->dataSetReaders[i],
-                                  *readerGroupIdent, &dataSetReaderIdent);
-        if(res != UA_STATUSCODE_GOOD)
-            goto rollback;
-        UA_DataSetReader *reader =
-            UA_DataSetReader_find(psm, dataSetReaderIdent);
-        if(!reader)
-            goto rollbackInternal;
-        reader->config.enabled =
-            readerGroupParameters->dataSetReaders[i].enabled;
-    }
-
-    return UA_STATUSCODE_GOOD;
-
-rollbackInternal:
-    res = UA_STATUSCODE_BADINTERNALERROR;
-rollback:
-    {
-        UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, *readerGroupIdent);
-        if(rg)
-            UA_PubSubComponent_remove(psm, &rg->head);
-    }
-    return res;
-}
-
-/* Creates TargetVariables or SubscribedDataSetMirror for a given DataSetReader */
-static UA_StatusCode
-createSubscribedDataSet(UA_PubSubManager *psm, const UA_NodeId dsReaderIdent,
-                        const UA_ExtensionObject *subscribedDataSet) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    if(!subscribedDataSet ||
-       subscribedDataSet->encoding != UA_EXTENSIONOBJECT_DECODED ||
-       !subscribedDataSet->content.decoded.type ||
-       !subscribedDataSet->content.decoded.data) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_addSubscribedDataSet] "
-                     "SubscribedDataSet is not a decoded value");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    if(subscribedDataSet->content.decoded.type ==
-       &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]) {
-        UA_TargetVariablesDataType *targetVars = (UA_TargetVariablesDataType*)
-            subscribedDataSet->content.decoded.data;
-        UA_StatusCode res = UA_STATUSCODE_BADINTERNALERROR;
-        UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsReaderIdent);
-        if(dsr)
-            res = DataSetReader_createTargetVariables(psm, dsr,
-                                                      targetVars->targetVariablesSize,
-                                                      targetVars->targetVariables);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                         "[UA_PubSubManager_createSubscribedDataSet] "
-                         "create TargetVariables failed");
-        }
-        return res;
-    }
-
-    if(subscribedDataSet->content.decoded.type ==
-       &UA_TYPES[UA_TYPES_SUBSCRIBEDDATASETMIRRORDATATYPE]) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createSubscribedDataSet] "
-                     "DataSetMirror is currently not supported");
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
-    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                 "[UA_PubSubManager_createSubscribedDataSet] "
-                 "Invalid Type of SubscribedDataSet");
-    return UA_STATUSCODE_BADINTERNALERROR;
-}
-
-static UA_StatusCode
-createDataSetReader(UA_PubSubManager *psm, const UA_DataSetReaderDataType *dsrParams,
-                    UA_NodeId readerGroupIdent, UA_NodeId *dataSetReaderIdent) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    /* Prepare the config parameters */
-    UA_DataSetReaderConfig config;
-    memset(&config, 0, sizeof(UA_DataSetReaderConfig));
-    config.name = dsrParams->name;
-    config.writerGroupId = dsrParams->writerGroupId;
-    config.dataSetWriterId = dsrParams->dataSetWriterId;
-    config.dataSetMetaData = dsrParams->dataSetMetaData;
-    config.dataSetFieldContentMask = dsrParams->dataSetFieldContentMask;
-    config.messageReceiveTimeout =  dsrParams->messageReceiveTimeout;
-    config.keyFrameCount = dsrParams->keyFrameCount;
-    config.headerLayoutUri = dsrParams->headerLayoutUri;
-    config.dataSetReaderProperties.mapSize =
-        dsrParams->dataSetReaderPropertiesSize;
-    config.dataSetReaderProperties.map = dsrParams->dataSetReaderProperties;
-    config.messageSettings = dsrParams->messageSettings;
-    config.transportSettings = dsrParams->transportSettings;
-    config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(dsrParams->publisherId.type) {
-        res = UA_PublisherId_fromVariant(&config.publisherId,
-                                         &dsrParams->publisherId);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
-    UA_NodeId localIdent;
-    UA_NodeId *ident = dataSetReaderIdent ? dataSetReaderIdent : &localIdent;
-    res = UA_Server_addDataSetReader(psm->drv.server, readerGroupIdent, &config, ident);
-    UA_PublisherId_clear(&config.publisherId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createDataSetReader] "
-                     "Could not create the DataSetReader");
-        return res;
-    }
-
-    /* Create the SubscribedDataSet */
-    res = createSubscribedDataSet(psm, *ident, &dsrParams->subscribedDataSet);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createDataSetReader] "
-                     "Create subscribedDataSet failed");
-        UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *ident);
-        if(dsr)
-            UA_PubSubComponent_requestRemove(psm, &dsr->head);
-        return res;
-    }
-
-    return UA_STATUSCODE_GOOD;
 }
 
 /* Determines whether PublishedDataSet is of type PublishedItems or PublishedEvents.
@@ -720,20 +449,12 @@ createPublishedDataSet(UA_PubSubManager *psm,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    res = UA_Server_addPublishedDataSet(psm->drv.server, &config, pdsIdent).addResult;
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createPublishedDataSet] "
-                     "Adding PublishedDataSet failed.");
-        return res;
-    }
+    res = UA_PublishedDataSet_create(psm, &config, pdsIdent).addResult;
+    UA_CHECK_STATUS(res, return res);
 
     /* DataSetField configuration for this publishedDataSet: */
     res = createDataSetFields(psm, pdsIdent, pdsParams);
     if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createPublishedDataSet] "
-                     "Creating DataSetFieldConfig failed.");
         UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, *pdsIdent);
         if(pds)
             UA_PubSubComponent_remove(psm, &pds->head);
@@ -848,45 +569,22 @@ createDataSetFields(UA_PubSubManager *psm, const UA_NodeId *pdsIdent,
 UA_StatusCode
 loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    size_t offset = 0;
-    UA_ExtensionObject decodedFile;
-    UA_ExtensionObject_init(&decodedFile);
-
-
-
     UA_PubSubManager *psm = getPSM(server);
     if(!psm)
         return UA_STATUSCODE_BADINTERNALERROR;
 
-    /* Decode the binary file wrapper, then extract its PubSub configuration. */
-    UA_StatusCode res =
-        UA_ExtensionObject_decodeBinary(&buffer, &offset, &decodedFile);
-    if(res != UA_STATUSCODE_GOOD) {
+    size_t offset = 0;
+    UA_ExtensionObject file;
+    const UA_PubSubConfigurationDataType *config;
+    UA_StatusCode res = UA_ExtensionObject_decodeBinary(&buffer, &offset, &file);
+    if(res == UA_STATUSCODE_GOOD)
+        res = extractPubSubConfig(&file, &config);
+    if(res == UA_STATUSCODE_GOOD)
+        res = updatePubSubConfig(psm, config);
+    if(res != UA_STATUSCODE_GOOD)
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_decodeBinFile] decoding UA_Binary failed");
-        goto cleanup;
-    }
-
-    UA_PubSubConfigurationDataType *pubSubConfig = NULL;
-    res = extractPubSubConfigFromExtensionObject(psm, &decodedFile, &pubSubConfig);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_loadPubSubConfigFromByteString] "
-                     "Extracting PubSub Configuration failed");
-        goto cleanup;
-    }
-
-    /* Install the decoded configuration while the server is locked. */
-    res = updatePubSubConfig(psm, pubSubConfig);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_loadPubSubConfigFromByteString] "
-                     "Loading PubSub configuration failed");
-        goto cleanup;
-    }
-
- cleanup:
-    UA_ExtensionObject_clear(&decodedFile);
+                     "Loading PubSub configuration failed with %s", UA_StatusCode_name(res));
+    UA_ExtensionObject_clear(&file);
     return res;
 }
 
@@ -1466,4 +1164,4 @@ UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
     return res;
 }
 
-#endif /* UA_ENABLE_PUBSUB && UA_ENABLE_PUBSUB_FILE_CONFIG */
+#endif /* UA_ENABLE_PUBSUB_FILE_CONFIG */

@@ -505,6 +505,7 @@ applyReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 UA_StatusCode
 UA_DataSetReader_create(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                         const UA_DataSetReaderConfig *dataSetReaderConfig,
+                        const UA_TargetVariablesDataType *methodTargets,
                         UA_DataSetReader **out) {
     if(!psm || !dataSetReaderConfig)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
@@ -575,8 +576,14 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                 dsr->linkedReaderGroup->head.logIdString, dsr->head.identifier);
     dsr->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    /* The reader must exist in the information model before linking. */
+    /* A method may need the reader node to create its targets. Finish
+     * the mapping before the lifecycle callback can inspect or edit it. */
     retVal = applyReaderConfig(psm, dsr, linked, NULL);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(retVal == UA_STATUSCODE_GOOD && methodTargets)
+        UA_WITH_PUBSUB_OWNER(psm->drv.server, retVal,
+            UA_DataSetReader_addSubscribedVariables(psm, dsr, methodTargets));
+#endif
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_PubSubComponent_remove(psm, &dsr->head);
         return retVal;
@@ -893,38 +900,30 @@ UA_DataSetReader_settle(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     return res;
 }
 
-/* This Method is used to initially set the SubscribedDataSet to
- * TargetVariablesType and to create the list of target Variables of a
- * SubscribedDataSetType. */
-UA_StatusCode
-DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                                    size_t tvsSize, const UA_FieldTargetDataType *tvs) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_TargetVariablesDataType targets = {tvsSize, (UA_FieldTargetDataType*)(uintptr_t)tvs};
-    UA_StatusCode res = checkTargetVariables(psm->drv.server, &targets);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    return UA_DataSetReader_copyTargetVariables(psm, dsr, &targets);
-}
-
 /* The caller has authorized the mappings or created the target variables. */
 UA_StatusCode
-UA_DataSetReader_copyTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                                     const UA_TargetVariablesDataType *targets) {
+UA_DataSetReader_takeTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                     UA_TargetVariablesDataType *targets) {
     if(dsr->head.deleteFlag)
         return UA_STATUSCODE_BADINVALIDSTATE;
     if(UA_PubSubState_isEnabled(dsr->head.state))
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
-    UA_TargetVariablesDataType newVars;
-    UA_StatusCode res = UA_TargetVariablesDataType_copy(targets, &newVars);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     UA_TargetVariablesDataType_clear(&dsr->config.subscribedDataSet.target);
-    dsr->config.subscribedDataSet.target = newVars;
+    dsr->config.subscribedDataSet.target = *targets;
+    UA_TargetVariablesDataType_init(targets);
     resetReaderHistory(dsr);
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_DataSetReader_copyTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                     const UA_TargetVariablesDataType *targets) {
+    UA_TargetVariablesDataType copy;
+    UA_StatusCode res = UA_TargetVariablesDataType_copy(targets, &copy);
+    UA_CHECK_STATUS(res, return res);
+    res = UA_DataSetReader_takeTargetVariables(psm, dsr, &copy);
+    UA_TargetVariablesDataType_clear(&copy); /* Empty after success */
+    return res;
 }
 
 static void
@@ -1307,7 +1306,7 @@ UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
     }
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
     UA_DataSetReader *dsr;
-    res = UA_DataSetReader_create(psm, rg, config, &dsr);
+    res = UA_DataSetReader_create(psm, rg, config, NULL, &dsr);
     if(res == UA_STATUSCODE_GOOD)
         res = UA_PubSubComponent_completeAdd(psm, &dsr->head, dsrId);
     unlockServer(server);
@@ -1366,9 +1365,12 @@ UA_Server_setDataSetReaderTargetVariables(UA_Server *server, const UA_NodeId dsr
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
-    UA_StatusCode res = (dsr) ?
-        DataSetReader_createTargetVariables(psm, dsr, targetVariablesSize,
-                                            targetVariables) : UA_STATUSCODE_BADNOTFOUND;
+    UA_TargetVariablesDataType targets = {
+        targetVariablesSize, (UA_FieldTargetDataType*)(uintptr_t)targetVariables
+    };
+    UA_StatusCode res = dsr ? checkTargetVariables(server, &targets) : UA_STATUSCODE_BADNOTFOUND;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_DataSetReader_copyTargetVariables(psm, dsr, &targets);
     unlockServer(server);
     return res;
 }

@@ -371,6 +371,8 @@ visitSubtree(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
 
 static UA_StatusCode
 setRegistered(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(head->registered)
+        return UA_STATUSCODE_GOOD; /* Added by a callback during a file load */
     const CommonConfig *config = componentConfig(head);
     head->registered = true;
     head->activationPending = config && config->enabled;
@@ -441,6 +443,33 @@ startIfReady(UA_PubSubManager *psm) {
     psm->drv.state = UA_LIFECYCLESTATE_STARTED;
     return true;
 }
+
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+static UA_StatusCode
+registerDisabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->registered = true;
+    return UA_STATUSCODE_GOOD;
+}
+
+void
+UA_PubSubManager_applyConfiguration(UA_PubSubManager *psm, UA_Boolean enabled) {
+    /* A globally disabled file retains its settings for export without
+     * scheduling any activation for a later startup. */
+    UA_PublishedDataSet *pds;
+    TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry)
+        pds->head.registered = true;
+    ComponentAction action = enabled ? setRegistered : registerDisabled;
+    if(enabled && psm->connectionsSize)
+        psm->drv.state = UA_LIFECYCLESTATE_STARTED;
+    else if(!enabled && psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
+        UA_PubSubManager_asyncStop(psm);
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry)
+        visitSubtree(psm, &c->head, action, NULL);
+    TAILQ_FOREACH(c, &psm->connections, listEntry)
+        visitSubtree(psm, &c->head, activatePending, NULL);
+}
+#endif
 
 UA_StatusCode
 UA_PublisherId_copy(const UA_PublisherId *src,
