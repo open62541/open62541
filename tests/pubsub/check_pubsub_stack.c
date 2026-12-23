@@ -185,7 +185,7 @@ START_TEST(publishManyWriters) {
     connection->cm = originalCM;
     connection->sendChannel = 0;
 
-    UA_UInt16 generated = writers[0].actualDataSetMessageSequenceCount;
+    UA_UInt32 generated = writers[0].actualDataSetMessageSequenceCount;
     UA_PublishedDataSet *pds = writers[0].connectedDataSet;
     removeWriters(wg, writers);
     ck_assert_uint_eq(sentCount, (enabled + UA_NETWORKMESSAGE_MAXMESSAGECOUNT - 1) /
@@ -275,7 +275,7 @@ START_TEST(offsetTableWriterLimits) {
     OffsetContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     runOnSmallStack(computeOffsets, &ctx);
-    UA_UInt16 generated = writers[0].actualDataSetMessageSequenceCount;
+    UA_UInt32 generated = writers[0].actualDataSetMessageSequenceCount;
     size_t length = ctx.table.networkMessage.length;
     UA_Boolean empty = (ctx.table.networkMessage.data == NULL);
     UA_PubSubOffsetTable_clear(&ctx.table);

@@ -127,6 +127,44 @@ START_TEST(UnassignedWriterSizes) {
     clearCapture(&capture);
 } END_TEST
 
+/* The DataSetMessage counter rolls over at the width of the message encoding:
+ * UInt16 for UADP and UInt32 for JSON (Part 14, 7.2.3). */
+START_TEST(WriterSequenceRollover) {
+    UA_Boolean json = (_i % 2) != 0;
+    UA_Boolean last = _i >= 2;
+    UA_UadpDataSetWriterMessageDataType uadpSettings;
+    UA_UadpDataSetWriterMessageDataType_init(&uadpSettings);
+    uadpSettings.dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    UA_JsonDataSetWriterMessageDataType jsonSettings;
+    UA_JsonDataSetWriterMessageDataType_init(&jsonSettings);
+    jsonSettings.dataSetMessageContentMask = UA_JSONDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    UA_DataSetWriter dsw;
+    memset(&dsw, 0, sizeof(dsw));
+    if(json)
+        UA_ExtensionObject_setValue(&dsw.config.messageSettings, &jsonSettings,
+                                    &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]);
+    else
+        UA_ExtensionObject_setValue(&dsw.config.messageSettings, &uadpSettings,
+                                    &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
+
+    /* A subscriber has to accept the messages before and after the rollover */
+    if(json)
+        readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    UA_UInt32 number = last ? UA_UINT32_MAX - 1 : UA_UINT16_MAX - 1;
+    dsw.actualDataSetMessageSequenceCount = number;
+    for(UA_Int32 i = 0; i < 4; i++, number++) {
+        UA_DataSetMessage dsm;
+        lockServer(server);
+        UA_StatusCode res = UA_DataSetWriter_generateDataSetMessage(getPSM(server), &dsw, &dsm);
+        unlockServer(server);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(dsm.header.dataSetMessageSequenceNrEnabled);
+        ck_assert_uint_eq(dsm.header.dataSetMessageSequenceNr, json ? number : (UA_UInt16)number);
+        ck_assert(processSequence(dsm.header.dataSetMessageSequenceNr, i, false, 17, 1, false));
+        assertTarget(true, i, UA_STATUSCODE_GOOD);
+    }
+} END_TEST
+
 static UA_NodeId sampledWriter;
 static UA_NodeId sampledField;
 static size_t sourceReads;
@@ -510,6 +548,7 @@ int main(void) {
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
     tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);
+    tcase_add_loop_test(tc, WriterSequenceRollover, 0, 4);
     tcase_add_loop_test(tc, PublishBaseTimeControlsSchedule, 0, 4);
     tcase_add_test(tc, NetworkMessageNumbersRestartEachCycle);
     tcase_add_loop_test(tc, ConfiguredSizeReachesRuntimeEncoder, 0, 2);

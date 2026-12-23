@@ -342,7 +342,8 @@ typedef struct UA_DataSetWriter {
     size_t lastSamplesCount;
     UA_DataSetWriterSample *lastSamples;
 
-    UA_UInt16 actualDataSetMessageSequenceCount;
+    /* JSON encodes the full UInt32. UADP uses the lower 16 bits. */
+    UA_UInt32 actualDataSetMessageSequenceCount;
     UA_DateTime lastDataSetMessageTime;
     UA_Boolean configurationFrozen;
     UA_UInt64 pubSubStateTimerId;

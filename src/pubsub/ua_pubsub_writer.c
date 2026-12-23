@@ -832,7 +832,7 @@ generateWriterMessage(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
            (u64)UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER) {
             dataSetMessage->header.dataSetMessageSequenceNrEnabled = true;
             dataSetMessage->header.dataSetMessageSequenceNr =
-                dsw->actualDataSetMessageSequenceCount;
+                (UA_UInt16)dsw->actualDataSetMessageSequenceCount;
         }
 
         if((u64)dsm->dataSetMessageContentMask &
