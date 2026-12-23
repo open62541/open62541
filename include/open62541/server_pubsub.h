@@ -688,7 +688,8 @@ typedef struct {
     UA_PubSubEncodingType encodingMimeType;
 
     /* non std. config parameter. maximum count of embedded DataSetMessage in
-     * one NetworkMessage. Not used for writers with a networkMessageNumber. */
+     * one NetworkMessage. Zero means one message. Not used for writers with a
+     * networkMessageNumber. */
     UA_UInt16 maxEncapsulatedDataSetMessageCount;
 
     /* Security Configuration
@@ -1156,7 +1157,10 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
                                          const UA_ByteString buffer);
 
-/* Saves the current PubSub configuration of a server in a byteString. */
+/* Save the current PubSub configuration. PublishedItems templates become
+ * ordinary PublishedItems. Session ids and links to standalone
+ * SubscribedDataSets are not saved. The SecurityPolicy is not saved either, so
+ * files with secured groups cannot be loaded. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
                                                UA_ByteString *buffer);

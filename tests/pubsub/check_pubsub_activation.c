@@ -964,7 +964,7 @@ int main(void) {
     Suite *s = suite_create("PubSub activation");
 
     TCase *tc_validation = tcase_create("Activation and transport");
-    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
+    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardown);
     tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
     tcase_add_test(tc_validation, FileReaderLifecycleMapping);
     tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);

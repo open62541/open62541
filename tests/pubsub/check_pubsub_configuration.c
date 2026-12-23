@@ -139,6 +139,13 @@ START_TEST(AddPublisherUsingBinaryFile) {
     retVal = UA_DataSetMetaDataType_copy(metadata, &expectedMetadata);
     ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
 
+    UA_DataSetField *original = TAILQ_FIRST(&pds->fields);
+    ck_assert_ptr_nonnull(original);
+    UA_PublishedVariableDataType expectedVariable;
+    ck_assert_uint_eq(UA_PublishedVariableDataType_copy(
+        &original->config.field.variable.publishParameters, &expectedVariable),
+        UA_STATUSCODE_GOOD);
+
     UA_ByteString roundtripConfiguration = UA_BYTESTRING_NULL;
     retVal = UA_Server_writePubSubConfigurationToByteString(
         server, &roundtripConfiguration);
@@ -175,6 +182,14 @@ START_TEST(AddPublisherUsingBinaryFile) {
     ck_assert(UA_DataSetMetaDataType_equal(&expectedMetadata,
                                            &pds->dataSetMetaData));
 
+    UA_DataSetField *restored = TAILQ_FIRST(&pds->fields);
+    ck_assert_ptr_nonnull(restored);
+    ck_assert_ptr_eq(restored->publishedDataSet, pds);
+    ck_assert(restored->config.field.variable.promotedField);
+
+    ck_assert(UA_PublishedVariableDataType_equal(
+        &expectedVariable, &restored->config.field.variable.publishParameters));
+    UA_PublishedVariableDataType_clear(&expectedVariable);
     UA_DataSetMetaDataType_clear(&expectedMetadata);
     UA_ByteString_clear(&roundtripConfiguration);
     UA_ByteString_clear(&publisherConfiguration);
@@ -233,6 +248,9 @@ START_TEST(AddSubscriberUsingBinaryFile) {
 
     dataSetReader = LIST_FIRST(&readerGroup->readers);
     ck_assert_ptr_nonnull(dataSetReader);
+    UA_TargetVariablesDataType expectedTargets;
+    ck_assert_uint_eq(UA_TargetVariablesDataType_copy(
+        &dataSetReader->config.subscribedDataSet.target, &expectedTargets), UA_STATUSCODE_GOOD);
     dataSetReader->config.keyFrameCount = 7;
     dataSetReader->config.headerLayoutUri =
         UA_STRING_ALLOC("urn:open62541:test:reader-layout");
@@ -268,6 +286,9 @@ START_TEST(AddSubscriberUsingBinaryFile) {
         &sksEndpoint));
     dataSetReader = LIST_FIRST(&readerGroup->readers);
     ck_assert_ptr_nonnull(dataSetReader);
+    ck_assert(UA_TargetVariablesDataType_equal(&expectedTargets,
+                                               &dataSetReader->config.subscribedDataSet.target));
+    UA_TargetVariablesDataType_clear(&expectedTargets);
     ck_assert_uint_eq(dataSetReader->config.keyFrameCount, 7);
     UA_String readerLayout = UA_STRING("urn:open62541:test:reader-layout");
     ck_assert(UA_String_equal(&dataSetReader->config.headerLayoutUri,
@@ -551,6 +572,216 @@ START_TEST(FileConfigurationRejectsInvalidConnection) {
     assertEmptyFileConfig();
 } END_TEST
 
+/* Registration prepends connections and groups. Their traversal order and
+ * enabled flags must remain stable even after consecutive round trips. */
+START_TEST(FileConfigurationPreservesComponentOrder) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_UInt32 publisherId = 23;
+    UA_UadpWriterGroupMessageDataType settings = {0};
+    UA_WriterGroupDataType writers[2];
+    UA_ReaderGroupDataType readers[2];
+    UA_PubSubConnectionDataType connections[2];
+    for(size_t i = 0; i < 2; i++) {
+        UA_WriterGroupDataType_init(&writers[i]);
+        writers[i].name = UA_STRING(i ? "Writer B" : "Writer A");
+        writers[i].writerGroupId = (UA_UInt16)(i + 1);
+        writers[i].publishingInterval = 100;
+        writers[i].enabled = (i == 0);
+        UA_ExtensionObject_setValueNoDelete(&writers[i].messageSettings, &settings,
+            &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+        UA_ReaderGroupDataType_init(&readers[i]);
+        readers[i].name = UA_STRING(i ? "Reader B" : "Reader A");
+        readers[i].enabled = (i == 1);
+        initFileConnection(&connections[i], &address, &publisherId);
+        connections[i].name = UA_STRING(i ? "Connection B" : "Connection A");
+        connections[i].enabled = (i == 1);
+        connections[i].writerGroups = writers;
+        connections[i].writerGroupsSize = 2;
+        connections[i].readerGroups = readers;
+        connections[i].readerGroupsSize = 2;
+    }
+    UA_PubSubConfigurationDataType config = {0};
+    config.connections = connections;
+    config.connectionsSize = 2;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+
+    UA_ByteString saved[3] = {UA_BYTESTRING_NULL, UA_BYTESTRING_NULL, UA_BYTESTRING_NULL};
+    for(size_t i = 0; i < 3; i++) {
+        if(i > 0)
+            ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved[i - 1]),
+                              UA_STATUSCODE_GOOD);
+        UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+        ck_assert_ptr_nonnull(c);
+        ck_assert(UA_String_equal(&c->config.name, &connections[1].name));
+        ck_assert(c->config.enabled);
+        UA_WriterGroup *wg = LIST_FIRST(&c->writerGroups);
+        UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+        ck_assert_ptr_nonnull(wg);
+        ck_assert_ptr_nonnull(rg);
+        ck_assert(UA_String_equal(&wg->config.name, &writers[1].name));
+        ck_assert(UA_String_equal(&rg->config.name, &readers[1].name));
+        ck_assert(!wg->config.enabled);
+        ck_assert(rg->config.enabled);
+        ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved[i]),
+                          UA_STATUSCODE_GOOD);
+        if(i > 0)
+            ck_assert(UA_ByteString_equal(&saved[0], &saved[i]));
+    }
+    for(size_t i = 0; i < 3; i++)
+        UA_ByteString_clear(&saved[i]);
+} END_TEST
+
+/* Files contain the live PublishedItems, not the native template recipe. */
+START_TEST(ExportInstantiatedTemplate) {
+    UA_PublishedVariableDataType variable = {0};
+    variable.publishedVariable = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    variable.attributeId = UA_ATTRIBUTEID_VALUE;
+    variable.samplingIntervalHint = 50;
+    UA_FieldMetaData field = {0};
+    field.name = UA_STRING("Countdown");
+    field.dataSetFieldId = UA_Guid_random();
+    field.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    field.builtInType = UA_NS0ID_UINT32;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Published");
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 1;
+    t->variablesToAdd = &variable;
+    t->metaData.name = UA_STRING("Contract");
+    t->metaData.configurationVersion.majorVersion = 17;
+    t->metaData.configurationVersion.minorVersion = 8;
+    t->metaData.fieldsSize = 1;
+    t->metaData.fields = &field;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &config, &id).addResult,
+                      UA_STATUSCODE_GOOD);
+    if(_i) {
+        UA_DataSetFieldConfig extra;
+        memset(&extra, 0, sizeof(extra));
+        extra.field.variable.publishParameters = variable;
+        extra.field.variable.publishParameters.samplingIntervalHint = 100;
+        extra.field.variable.fieldNameAlias = UA_STRING("Added");
+        ck_assert_uint_eq(UA_Server_addDataSetField(server, id, &extra, NULL).result,
+                          UA_STATUSCODE_GOOD);
+    }
+    UA_PublishedDataSetConfig live;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &live), UA_STATUSCODE_GOOD);
+    t = &live.config.itemsTemplate;
+    if(!_i)
+        ck_assert(UA_DataSetMetaDataType_equal(&t->metaData, &config.config.itemsTemplate.metaData));
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_findByName(getPSM(server), config.name);
+    ck_assert_ptr_nonnull(pds);
+    ck_assert_uint_eq(pds->config.publishedDataSetType, UA_PUBSUB_DATASET_PUBLISHEDITEMS);
+    ck_assert(UA_DataSetMetaDataType_equal(&pds->dataSetMetaData, &t->metaData));
+    size_t i = 0;
+    UA_DataSetField *f;
+    TAILQ_FOREACH(f, &pds->fields, listEntry) {
+        ck_assert_uint_lt(i, t->variablesToAddSize);
+        ck_assert(UA_PublishedVariableDataType_equal(&f->config.field.variable.publishParameters,
+                                                    &t->variablesToAdd[i]));
+        i++;
+    }
+    ck_assert_uint_eq(i, _i ? 2 : 1);
+    UA_PublishedDataSetConfig_clear(&live);
+} END_TEST
+
+/* A field contract can be reused by different DataSets. The runtime
+ * handles must still select the right field after every file load. */
+START_TEST(FileConfigurationSharedFieldId) {
+    UA_PublishedVariableDataType variable = {0};
+    variable.publishedVariable = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    variable.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_PublishedDataItemsDataType items = {0};
+    items.publishedDataSize = 1;
+    items.publishedData = &variable;
+    UA_FieldMetaData fields[2];
+    UA_PublishedDataSetDataType published[2];
+    UA_Guid shared = UA_Guid_random();
+    for(size_t i = 0; i < 2; i++) {
+        UA_FieldMetaData_init(&fields[i]);
+        fields[i].name = UA_STRING(i ? "Second" : "First");
+        fields[i].dataSetFieldId = shared;
+        fields[i].dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_UINT32);
+        fields[i].builtInType = UA_NS0ID_UINT32;
+        fields[i].valueRank = UA_VALUERANK_SCALAR;
+        UA_PublishedDataSetDataType_init(&published[i]);
+        published[i].name = fields[i].name;
+        published[i].dataSetMetaData.fieldsSize = 1;
+        published[i].dataSetMetaData.fields = &fields[i];
+        UA_ExtensionObject_setValueNoDelete(&published[i].dataSetSource, &items,
+                                           &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
+    }
+    UA_PubSubConfigurationDataType config = {0};
+    config.publishedDataSets = published;
+    config.publishedDataSetsSize = 2;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_DataSetField *runtime[2];
+    for(size_t pass = 0; pass < 2; pass++) {
+        for(size_t i = 0; i < 2; i++) {
+            UA_PublishedDataSet *pds = UA_PublishedDataSet_findByName(psm, published[i].name);
+            ck_assert_ptr_nonnull(pds);
+            runtime[i] = TAILQ_FIRST(&pds->fields);
+            ck_assert_ptr_nonnull(runtime[i]);
+            ck_assert_ptr_eq(runtime[i]->publishedDataSet, pds);
+            ck_assert(UA_FieldMetaData_equal(&pds->dataSetMetaData.fields[0], &fields[i]));
+            UA_DataSetFieldConfig restored;
+            ck_assert_uint_eq(UA_Server_getDataSetFieldConfig(server, runtime[i]->identifier,
+                                                             &restored), UA_STATUSCODE_GOOD);
+            ck_assert(UA_Guid_equal(&restored.field.variable.dataSetFieldId, &shared));
+            UA_DataSetFieldConfig_clear(&restored);
+            ck_assert_ptr_eq(UA_DataSetField_find(psm, runtime[i]->identifier), runtime[i]);
+        }
+        ck_assert(!UA_NodeId_equal(&runtime[0]->identifier, &runtime[1]->identifier));
+        if(pass == 0) {
+            UA_ByteString saved = UA_BYTESTRING_NULL;
+            ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                              UA_STATUSCODE_GOOD);
+            ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved),
+                              UA_STATUSCODE_GOOD);
+            UA_ByteString_clear(&saved);
+        }
+    }
+
+    ck_assert_uint_eq(UA_Server_removeDataSetField(server, runtime[1]->identifier).result,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(UA_DataSetField_find(psm, runtime[0]->identifier), runtime[0]);
+    ck_assert_uint_eq(UA_PublishedDataSet_findByName(psm, published[1].name)->dataSetMetaData.fieldsSize, 0);
+} END_TEST
+
+START_TEST(FileConfigurationEmptyPublishedItems) {
+    UA_PublishedDataItemsDataType items = {0};
+    UA_PublishedDataSetDataType src = {0};
+    src.name = UA_STRING("Empty");
+    src.dataSetMetaData.name = UA_STRING("Schema");
+    src.dataSetMetaData.configurationVersion.majorVersion = 73;
+    UA_ExtensionObject_setValueNoDelete(&src.dataSetSource, &items,
+                                       &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
+    UA_PubSubConfigurationDataType config = {0};
+    config.publishedDataSetsSize = 1;
+    config.publishedDataSets = &src;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    UA_ByteString bytes = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &bytes),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, bytes),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&bytes);
+
+    UA_PublishedDataSet *pds = TAILQ_FIRST(&getPSM(server)->publishedDataSets);
+    ck_assert_ptr_nonnull(pds);
+    ck_assert(TAILQ_EMPTY(&pds->fields));
+    ck_assert(UA_DataSetMetaDataType_equal(&src.dataSetMetaData, &pds->dataSetMetaData));
+} END_TEST
+
 static UA_PubSubConnection *
 emptyFileConnection(void) {
     UA_NetworkAddressUrlDataType address = {
@@ -675,7 +906,263 @@ START_TEST(WriterMappingMustAgreeWithGroup) {
 #endif
 } END_TEST
 
+static unsigned layoutRegistrations;
+
+static UA_StatusCode
+checkLayoutAtRegistration(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                          UA_Boolean removing) {
+    if(removing)
+        return UA_STATUSCODE_GOOD;
+    if(type == UA_PUBSUBCOMPONENT_WRITERGROUP) {
+        UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(s), id);
+        ck_assert_uint_eq(wg->config.maxEncapsulatedDataSetMessageCount, 3);
+        ck_assert_uint_eq(wg->config.groupProperties.mapSize, 1);
+        ck_assert_ptr_nonnull(UA_KeyValueMap_get(&wg->config.groupProperties,
+                                                 UA_QUALIFIEDNAME(1, "Application")));
+        layoutRegistrations++;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(FileLayoutPropertiesArePrivate) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_UInt16 value = 42;
+    UA_KeyValuePair app = {0};
+    app.key = UA_QUALIFIEDNAME(1, "Application");
+    UA_Variant_setScalar(&app.value, &value, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    wg.maxEncapsulatedDataSetMessageCount = 3;
+    wg.groupProperties.map = &app;
+    wg.groupProperties.mapSize = 1;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &wg, NULL),
+                      UA_STATUSCODE_GOOD);
+    layoutRegistrations = 0;
+    server->config.pubSubConfig.componentLifecycleCallback = checkLayoutAtRegistration;
+    c = reloadFileConnection();
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(layoutRegistrations, 1);
+    ck_assert(UA_KeyValuePair_equal(LIST_FIRST(&c->writerGroups)->config.groupProperties.map, &app));
+} END_TEST
+
+START_TEST(FileConfigurationWriterPacketLimit) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Batch");
+    wg.publishingInterval = 100;
+    wg.maxEncapsulatedDataSetMessageCount = (UA_UInt16)_i;
+    UA_UadpWriterGroupMessageDataType settings = {0};
+    settings.networkMessageContentMask = UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    UA_ExtensionObject_setValueNoDelete(&wg.messageSettings, &settings,
+        &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &wg, &id),
+                      UA_STATUSCODE_GOOD);
+    for(UA_UInt16 i = 1; i <= 3; i++) {
+        UA_DataSetWriterConfig writer = {0};
+        writer.name = UA_STRING("Heartbeat");
+        writer.dataSetWriterId = i;
+        writer.keyFrameCount = 1;
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &writer, NULL),
+                          UA_STATUSCODE_GOOD);
+    }
+    /* Only the limit of three permits a single packet, before and after reload. */
+    for(unsigned i = 0; i < 3; i++) {
+        if(i)
+            c = reloadFileConnection();
+        UA_WriterGroup *group = LIST_FIRST(&c->writerGroups);
+        ck_assert_ptr_nonnull(group);
+        ck_assert_uint_eq(group->config.groupProperties.mapSize, 0);
+        ck_assert_uint_eq(group->config.maxEncapsulatedDataSetMessageCount,
+                          wg.maxEncapsulatedDataSetMessageCount);
+        UA_PubSubOffsetTable offsets = {0};
+        UA_StatusCode res = UA_Server_computeWriterGroupOffsetTable(server, group->head.identifier,
+                                                                    &offsets);
+        ck_assert_uint_eq(res, _i == 3 ? UA_STATUSCODE_GOOD :
+                          UA_STATUSCODE_BADCONFIGURATIONERROR);
+        UA_PubSubOffsetTable_clear(&offsets);
+    }
+} END_TEST
+
+static void
+countWarnings(void *context, UA_LogLevel level, UA_LogCategory category,
+              const char *msg, va_list args) {
+    if(level == UA_LOGLEVEL_WARNING && category == UA_LOGCATEGORY_PUBSUB)
+        (*(size_t*)context)++;
+}
+
+/* The file has no field for the SecurityPolicy. Saving warns for every group
+ * that cannot be loaded. */
+START_TEST(FileConfigurationWarnsForSecuredGroups) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_WriterGroupConfig wgc = {0};
+    wgc.name = UA_STRING("Writers");
+    wgc.publishingInterval = 100;
+    UA_ReaderGroupConfig rgc = {0};
+    rgc.name = UA_STRING("Readers");
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &wgc, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c->head.identifier, &rgc, NULL),
+                      UA_STATUSCODE_GOOD);
+    /* Only the mode matters for saving. No plugin is needed. */
+    static const UA_MessageSecurityMode modes[3] = {
+        UA_MESSAGESECURITYMODE_NONE, UA_MESSAGESECURITYMODE_SIGN,
+        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT};
+    LIST_FIRST(&c->writerGroups)->config.securityMode = modes[_i];
+    LIST_FIRST(&c->readerGroups)->config.securityMode = modes[_i];
+
+    size_t warnings = 0;
+    UA_Logger logger = {countWarnings, &warnings, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_Server_writePubSubConfigurationToByteString(server, &saved);
+    psm->logging = original;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(warnings, _i ? 2 : 0);
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved),
+                      _i ? UA_STATUSCODE_BADSECURITYPOLICYREJECTED : UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+} END_TEST
+
+/* UADP on a JSON transport needs a file hint only if no reader supplies
+ * the mapping. Inspect the wire representation as well as the reload. */
+START_TEST(FileConfigurationReaderEncodingHint) {
+    UA_ConnectionManager *cm = TestConnectionManager_new("mqtt", NULL);
+    ck_assert_ptr_nonnull(cm);
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.mqtt://localhost:1883")};
+    UA_PubSubConnectionConfig connection = {0};
+    connection.name = UA_STRING("JSON transport");
+    connection.transportProfileUri = UA_STRING(
+        "http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-json");
+    UA_Variant_setScalar(&connection.address, &address, &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    UA_NodeId parent, id;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &connection, &parent), UA_STATUSCODE_GOOD);
+    UA_ReaderGroupConfig group = {0};
+    group.name = UA_STRING("UADP");
+    group.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, parent, &group, &id), UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Implicit");
+    if(_i >= 1)
+        ck_assert_uint_eq(UA_Server_addDataSetReader(server, id, &reader, NULL), UA_STATUSCODE_GOOD);
+    if(_i == 2) {
+        reader.name = UA_STRING("Explicit");
+        UA_UadpDataSetReaderMessageDataType settings = {0};
+        UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &settings,
+            &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]);
+        ck_assert_uint_eq(UA_Server_addDataSetReader(server, id, &reader, NULL), UA_STATUSCODE_GOOD);
+    }
+
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    UA_ExtensionObject wrapper;
+    size_t offset = 0;
+    ck_assert_uint_eq(UA_ExtensionObject_decodeBinary(&saved, &offset, &wrapper), UA_STATUSCODE_GOOD);
+    ck_assert(UA_ExtensionObject_hasDecodedType(&wrapper, &UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE]));
+    UA_UABinaryFileDataType *file = (UA_UABinaryFileDataType*)wrapper.content.decoded.data;
+    ck_assert(UA_Variant_hasScalarType(&file->body, &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]));
+    UA_PubSubConfigurationDataType *config = (UA_PubSubConfigurationDataType*)file->body.data;
+    ck_assert_uint_eq(config->connectionsSize, 1);
+    ck_assert_uint_eq(config->connections[0].readerGroupsSize, 1);
+    UA_ReaderGroupDataType *stored = config->connections[0].readerGroups;
+    ck_assert_uint_eq(stored->groupPropertiesSize, _i == 2 ? 0 : 1);
+    if(_i != 2) {
+        UA_QualifiedName key = UA_PUBSUB_READER_ENCODING;
+        ck_assert(UA_QualifiedName_equal(&stored->groupProperties[0].key, &key));
+    }
+    UA_ExtensionObject_clear(&wrapper);
+
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    ck_assert_ptr_nonnull(c);
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(rg);
+    ck_assert_uint_eq(rg->config.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
+    ck_assert_uint_eq(rg->config.groupProperties.mapSize, 0);
+    ck_assert_uint_eq(rg->readersCount, _i);
+} END_TEST
+
 #ifdef UA_ENABLE_JSON_ENCODING
+START_TEST(FileConfigurationJsonReaderDelivery) {
+    UA_ConnectionManager *cm = TestConnectionManager_new("udp", NULL);
+    ck_assert_ptr_nonnull(cm);
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_ReaderGroupConfig group = {0};
+    group.name = UA_STRING("JSON");
+    group.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c->head.identifier, &group, &id),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Heartbeat");
+    reader.dataSetWriterId = 17;
+    if(_i == 0)
+        ck_assert_uint_eq(UA_Server_addDataSetReader(server, id, &reader, NULL), UA_STATUSCODE_GOOD);
+    c = reloadFileConnection();
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(rg);
+    ck_assert_uint_eq(rg->config.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+    ck_assert_uint_eq(rg->config.groupProperties.mapSize, 0);
+    if(_i == 1)
+        ck_assert_uint_eq(UA_Server_addDataSetReader(server, rg->head.identifier, &reader, NULL),
+                          UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+    ck_assert_ptr_nonnull(dsr);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    UA_ByteString packet = UA_STRING(
+        "{\"MessageType\":\"ua-data\",\"Messages\":[{\"DataSetWriterId\":17,"
+        "\"MessageType\":\"ua-keyframe\",\"Payload\":{}}]}");
+    ck_assert_uint_eq(UA_Server_processPubSubConnectionReceive(server, c->head.identifier, packet),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    UA_Server_run_shutdown(server);
+} END_TEST
+
+/* A reload must preserve whether a reader follows the group's decoder
+ * or explicitly requires JSON, even on a UADP transport. */
+START_TEST(FileConfigurationPreservesReaderMapping) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_ReaderGroupConfig group = {0};
+    group.name = UA_STRING("Group");
+    group.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c->head.identifier, &group, &id),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Reader");
+    UA_JsonDataSetReaderMessageDataType json = {0};
+    if(_i)
+        UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &json,
+            &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, id, &reader, NULL), UA_STATUSCODE_GOOD);
+
+    c = reloadFileConnection();
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(rg);
+    ck_assert_uint_eq(rg->config.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+    ck_assert_uint_eq(rg->readersCount, 1);
+    ck_assert(UA_ExtensionObject_equal(&LIST_FIRST(&rg->readers)->config.messageSettings,
+                                       &reader.messageSettings));
+
+    group.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, rg->head.identifier, &group),
+                      _i ? UA_STATUSCODE_BADCONFIGURATIONERROR : UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(rg->config.encodingMimeType,
+                      _i ? UA_PUBSUB_ENCODING_JSON : UA_PUBSUB_ENCODING_UADP);
+} END_TEST
+
 START_TEST(ReaderMappingMustAgreeWithGroup) {
     UA_PubSubConnection *c = emptyFileConnection();
     UA_ReaderGroupConfig group = {0};
@@ -707,7 +1194,29 @@ START_TEST(ReaderMappingMustAgreeWithGroup) {
     ck_assert(UA_ExtensionObject_hasDecodedType(&LIST_FIRST(&rg->readers)->config.messageSettings,
               &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]));
 } END_TEST
-#else
+
+START_TEST(FileConfigurationDefaultJsonSettings) {
+    UA_NodeId parent = emptyFileConnection()->head.identifier;
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Default JSON");
+    wg.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    wg.publishingInterval = 100;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, parent, &wg, NULL), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = reloadFileConnection();
+    UA_WriterGroup *group = LIST_FIRST(&c->writerGroups);
+    ck_assert_ptr_nonnull(group);
+    ck_assert_uint_eq(group->config.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+    UA_JsonWriterGroupMessageDataType *settings =
+        (UA_JsonWriterGroupMessageDataType*)group->config.messageSettings.content.decoded.data;
+    ck_assert_ptr_nonnull(settings);
+    ck_assert_uint_eq(settings->networkMessageContentMask,
+                      UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+                      UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER |
+                      UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID);
+} END_TEST
+#endif
+
+#ifndef UA_ENABLE_JSON_ENCODING
 START_TEST(DisabledJsonRejectsNativeGroups) {
     UA_PubSubConnection *c = emptyFileConnection();
     UA_NodeId parent = c->head.identifier;
@@ -815,12 +1324,27 @@ START_TEST(FileConfigurationLoadsHeartbeatWriter) {
     ck_assert_ptr_null(dsw->connectedDataSet);
 } END_TEST
 
+START_TEST(FileConfigurationRejectsNonscalarSettings) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_Variant *settings = _i ? &c->config.address : &c->config.connectionTransportSettings;
+    UA_Variant_clear(settings);
+    UA_NetworkAddressUrlDataType addresses[2] = {0};
+    UA_Variant_setArray(settings, addresses, 2, &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    settings->storageType = UA_VARIANT_DATA_NODELETE;
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_ptr_null(saved.data);
+    UA_Variant_clear(settings);
+} END_TEST
+
 START_TEST(FileConfigurationPreservesPublisherAndTransport) {
     UA_NetworkAddressUrlDataType address = {
         UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
     UA_UInt32 publisherId = 23;
     UA_PubSubConnectionDataType connection;
     initFileConnection(&connection, &address, &publisherId);
+    UA_Byte byteId = 0;
     UA_UInt16 shortId = UA_UINT16_MAX;
     UA_UInt64 longId = UA_UINT64_MAX;
     UA_String stringId = UA_STRING("Plant/A");
@@ -828,8 +1352,16 @@ START_TEST(FileConfigurationPreservesPublisherAndTransport) {
         UA_Variant_setScalar(&connection.publisherId, &shortId, &UA_TYPES[UA_TYPES_UINT16]);
     else if(_i == 1)
         UA_Variant_setScalar(&connection.publisherId, &longId, &UA_TYPES[UA_TYPES_UINT64]);
-    else
+    else if(_i == 2)
         UA_Variant_setScalar(&connection.publisherId, &stringId, &UA_TYPES[UA_TYPES_STRING]);
+    else if(_i == 3)
+        UA_Variant_setScalar(&connection.publisherId, &byteId, &UA_TYPES[UA_TYPES_BYTE]);
+    /* Case 4 keeps the initial UInt32 PublisherId. */
+    UA_KeyValuePair property = {0};
+    property.key = UA_QUALIFIEDNAME(1, "Site");
+    UA_Variant_setScalar(&property.value, &stringId, &UA_TYPES[UA_TYPES_STRING]);
+    connection.connectionPropertiesSize = 1;
+    connection.connectionProperties = &property;
 
     UA_DatagramConnectionTransportDataType transport;
     UA_DatagramConnectionTransportDataType_init(&transport);
@@ -850,6 +1382,8 @@ START_TEST(FileConfigurationPreservesPublisherAndTransport) {
         UA_Variant actual;
         UA_PublisherId_toVariant(&restored->config.publisherId, &actual);
         ck_assert(UA_Variant_equal(&actual, &connection.publisherId));
+        ck_assert_uint_eq(restored->config.connectionProperties.mapSize, 1);
+        ck_assert(UA_KeyValuePair_equal(restored->config.connectionProperties.map, &property));
         UA_Variant *settings = &restored->config.connectionTransportSettings;
         ck_assert(UA_Variant_hasScalarType(settings,
             &UA_TYPES[UA_TYPES_DATAGRAMCONNECTIONTRANSPORTDATATYPE]));
@@ -875,6 +1409,62 @@ START_TEST(FileConfigurationPreservesPublisherAndTransport) {
     }
 } END_TEST
 
+START_TEST(FileReaderFlattensStandaloneMapping) {
+    UA_PubSubConnection *c = emptyFileConnection();
+    UA_FieldTargetDataType original = addInt32Target("Original", 1);
+    UA_FieldTargetDataType replacement = addInt32Target("Replacement", 2);
+    UA_FieldMetaData field = {0};
+    field.name = UA_STRING("Sample");
+    field.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    field.builtInType = UA_NS0ID_INT32;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    UA_SubscribedDataSetConfig data = {0};
+    data.name = UA_STRING("Standalone");
+    data.dataSetMetaData.fieldsSize = 1;
+    data.dataSetMetaData.fields = &field;
+    data.subscribedDataSet.target.targetVariablesSize = 1;
+    data.subscribedDataSet.target.targetVariables = &original;
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &data, NULL), UA_STATUSCODE_GOOD);
+
+    UA_ReaderGroupConfig group = {0};
+    group.name = UA_STRING("Group");
+    UA_NodeId groupId, readerId;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c->head.identifier, &group, &groupId),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Reader");
+    reader.linkedStandaloneSubscribedDataSetName = data.name;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &reader.sessionId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, groupId, &reader, &readerId),
+                      UA_STATUSCODE_GOOD);
+    /* Save the reader's override, even though its standalone source still
+     * specifies the original target. */
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 1, &replacement),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig before;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(server, readerId, &before),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&before.linkedStandaloneSubscribedDataSetName, &data.name));
+    ck_assert(UA_NodeId_equal(&before.sessionId, &reader.sessionId));
+
+    c = reloadFileConnection();
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    ck_assert_ptr_nonnull(rg);
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+    ck_assert_ptr_nonnull(dsr);
+    ck_assert_ptr_null(dsr->connectedDataSet);
+    ck_assert(UA_String_isEmpty(&dsr->config.linkedStandaloneSubscribedDataSetName));
+    ck_assert(UA_NodeId_isNull(&dsr->config.sessionId));
+    ck_assert(UA_DataSetMetaDataType_equal(&dsr->config.dataSetMetaData, &data.dataSetMetaData));
+    UA_TargetVariablesDataType *mapping = &dsr->config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    ck_assert(UA_FieldTargetDataType_equal(&mapping->targetVariables[0], &replacement));
+    UA_DataSetReaderConfig_clear(&before);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &reader.sessionId), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&reader.sessionId);
+} END_TEST
+
 int main(void) {
     TCase *tc_pubsub_file_configuration = tcase_create("File Configuration");
     tcase_add_checked_fixture(tc_pubsub_file_configuration, setup, teardown);
@@ -898,19 +1488,32 @@ int main(void) {
     suite_add_tcase(s, tc_pubsub_file_configuration);
 
     TCase *tc_validation = tcase_create("File validation");
-    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
+    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardown);
     tcase_add_loop_test(tc_validation, FileConfigurationRejectsWrongWrapper, 0, 6);
     tcase_add_loop_test(tc_validation, FileConfigurationRejectsInvalidConnection, 0, 4);
     tcase_add_loop_test(tc_validation, WrongMessageSettingsType, 0, 2);
+    tcase_add_loop_test(tc_validation, ExportInstantiatedTemplate, 0, 2);
+    tcase_add_test(tc_validation, FileConfigurationSharedFieldId);
+    tcase_add_test(tc_validation, FileConfigurationEmptyPublishedItems);
+    tcase_add_test(tc_validation, FileConfigurationPreservesComponentOrder);
     tcase_add_test(tc_validation, WriterMappingMustAgreeWithGroup);
+    tcase_add_test(tc_validation, FileLayoutPropertiesArePrivate);
+    tcase_add_loop_test(tc_validation, FileConfigurationReaderEncodingHint, 0, 3);
+    tcase_add_loop_test(tc_validation, FileConfigurationWriterPacketLimit, 0, 4);
+    tcase_add_loop_test(tc_validation, FileConfigurationWarnsForSecuredGroups, 0, 3);
 #ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_test(tc_validation, FileConfigurationDefaultJsonSettings);
+    tcase_add_loop_test(tc_validation, FileConfigurationJsonReaderDelivery, 0, 2);
+    tcase_add_loop_test(tc_validation, FileConfigurationPreservesReaderMapping, 0, 2);
     tcase_add_test(tc_validation, ReaderMappingMustAgreeWithGroup);
 #else
     tcase_add_test(tc_validation, DisabledJsonRejectsNativeGroups);
     tcase_add_loop_test(tc_validation, DisabledJsonRejectsFileGroups, 0, 2);
 #endif
     tcase_add_test(tc_validation, FileConfigurationLoadsHeartbeatWriter);
-    tcase_add_loop_test(tc_validation, FileConfigurationPreservesPublisherAndTransport, 0, 3);
+    tcase_add_loop_test(tc_validation, FileConfigurationPreservesPublisherAndTransport, 0, 5);
+    tcase_add_loop_test(tc_validation, FileConfigurationRejectsNonscalarSettings, 0, 2);
+    tcase_add_test(tc_validation, FileReaderFlattensStandaloneMapping);
     suite_add_tcase(s, tc_validation);
 
     SRunner *sr = srunner_create(s);

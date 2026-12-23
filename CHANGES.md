@@ -58,6 +58,12 @@ Adding a writer for a PublishedDataSet that does not exist returns BadNotFound.
 Files can contain heartbeat writers without a DataSet name. Previously loading
 them failed.
 
+### Saved PubSub configurations
+
+Saving and reloading a configuration now preserves the order of components, the
+PublisherId filters and the message encodings. Files with secured groups still
+cannot be loaded, as the SecurityPolicy is not saved.
+
 ### Reentrant PubSub callbacks
 
 Callbacks can use the entire PubSub API. This includes the value sources of

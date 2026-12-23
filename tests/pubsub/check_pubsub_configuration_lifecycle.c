@@ -237,14 +237,23 @@ START_TEST(FileConfigurationConflictingReaderMappings) {
     group.dataSetReaders = readers;
     group.dataSetReadersSize = 2;
 
-    /* Mixed readers in both orders */
+    /* Mixed readers in both orders, a contradictory hint, an invalid hint. */
     UA_UadpDataSetReaderMessageDataType uadp = {0};
     UA_JsonDataSetReaderMessageDataType json = {0};
-    size_t uadpIndex = (size_t)_i;
+    size_t uadpIndex = (_i == 1) ? 1 : 0;
     UA_ExtensionObject_setValueNoDelete(&readers[uadpIndex].messageSettings, &uadp,
         &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]);
-    UA_ExtensionObject_setValueNoDelete(&readers[1 - uadpIndex].messageSettings, &json,
-        &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]);
+    UA_KeyValuePair hint = {0};
+    UA_UInt16 value = _i == 2 ? UA_PUBSUB_ENCODING_JSON : UA_UINT16_MAX;
+    if(_i < 2) {
+        UA_ExtensionObject_setValueNoDelete(&readers[1 - uadpIndex].messageSettings, &json,
+            &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE]);
+    } else {
+        hint.key = UA_PUBSUB_READER_ENCODING;
+        UA_Variant_setScalar(&hint.value, &value, &UA_TYPES[UA_TYPES_UINT16]);
+        group.groupProperties = &hint;
+        group.groupPropertiesSize = 1;
+    }
     readerGroupRegistrations = 0;
     server->config.pubSubConfig.componentLifecycleCallback = countReaderGroups;
     UA_PubSubConfigurationDataType config = {0};
@@ -606,10 +615,10 @@ START_TEST(ConfigurationLoadMethodRejectsMalformedFileWithoutMutation) {
 int main(void) {
     Suite *s = suite_create("PubSub configuration lifecycle");
     TCase *tc_validation = tcase_create("Rollback");
-    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
+    tcase_add_checked_fixture(tc_validation, setupFileValidation, teardown);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackPublishedDataSets, 0, 6);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackWriterGroups, 0, 4);
-    tcase_add_loop_test(tc_validation, FileConfigurationConflictingReaderMappings, 0, 2);
+    tcase_add_loop_test(tc_validation, FileConfigurationConflictingReaderMappings, 0, 4);
     tcase_add_test(tc_validation, FileConfigurationRollbackSkipsRemoval);
     tcase_add_test(tc_validation, FileRollbackOnlyDiscardsPendingComponents);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackReaders, 0, 4);
@@ -621,7 +630,7 @@ int main(void) {
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     TCase *tc_methods = tcase_create("Configuration methods");
-    tcase_add_checked_fixture(tc_methods, setupFileValidation, teardownFileValidation);
+    tcase_add_checked_fixture(tc_methods, setupFileValidation, teardown);
     tcase_add_loop_test(tc_methods, ConfigurationDeleteMethodClearsAndPermitsReload, 0, 3);
     tcase_add_test(tc_methods, ConfigurationLoadMethodRejectsMalformedFileWithoutMutation);
     suite_add_tcase(s, tc_methods);
