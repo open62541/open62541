@@ -135,31 +135,47 @@ static void teardown(void) {
     UA_Server_delete(server);
 }
 
-static void checkReceived(void) {
-    while(true) {
-        UA_fakeSleep(50);
-        UA_Server_run_iterate(server, false);
-        /* Read data sent by the Publisher */
-        UA_ReadValueId rvi;
-        UA_ReadValueId_init(&rvi);
-        rvi.attributeId = UA_ATTRIBUTEID_VALUE;
-        rvi.nodeId = UA_NODEID_NUMERIC(1, PUBLISHVARIABLE_NODEID);
-        UA_DataValue publishedNodeData = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
-        
-        /* Read data received by the Subscriber */
-        rvi.nodeId = UA_NODEID_NUMERIC(1, SUBSCRIBEVARIABLE_NODEID);
-        UA_DataValue subscribedNodeData = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
-        
-        /* Check if data sent from Publisher is being received by Subscriber */
-        ck_assert(publishedNodeData.value.type == subscribedNodeData.value.type);
-        UA_Boolean eq = 
-            (UA_order(&publishedNodeData, &subscribedNodeData,
-                      &UA_TYPES[UA_TYPES_DATAVALUE]) == UA_ORDER_EQ);
-        UA_DataValue_clear(&subscribedNodeData);
-        UA_DataValue_clear(&publishedNodeData);
-        if(eq)
-            break;
-    }
+/* The test clock schedules publications. UDP delivery still uses the OS,
+ * so wait for the requested sample with a real, bounded deadline. */
+static void
+checkReceived(UA_NodeId readerId, UA_StatusCode expectedStatus) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    rvi.nodeId = UA_NODEID_NUMERIC(1, PUBLISHVARIABLE_NODEID);
+    UA_DataValue published = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert_uint_eq(published.hasStatus ? published.status : UA_STATUSCODE_GOOD, expectedStatus);
+    rvi.nodeId = UA_NODEID_NUMERIC(1, SUBSCRIBEVARIABLE_NODEID);
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 2 * UA_DATETIME_SEC;
+    UA_PubSubState state;
+    UA_StatusCode lastStatus;
+    do {
+        UA_fakeSleep(PUBLISH_INTERVAL + 1);
+        UA_Server_run_iterate(server, true);
+        ck_assert_uint_eq(UA_Server_getDataSetReaderState(server, readerId, &state),
+                          UA_STATUSCODE_GOOD);
+        UA_DataValue received = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+        lastStatus = received.hasStatus ? received.status : UA_STATUSCODE_GOOD;
+        if(state == UA_PUBSUBSTATE_OPERATIONAL && lastStatus == expectedStatus) {
+            if(UA_StatusCode_isBad(expectedStatus)) {
+                /* Disabled override handling propagates Bad quality with a Null value. */
+                ck_assert(received.hasStatus);
+                ck_assert(UA_Variant_isEmpty(&received.value));
+            } else {
+                ck_assert_ptr_eq(published.value.type, received.value.type);
+                ck_assert(UA_DataValue_equal(&published, &received));
+            }
+            UA_DataValue_clear(&received);
+            UA_DataValue_clear(&published);
+            return;
+        }
+        UA_DataValue_clear(&received);
+    } while(UA_DateTime_nowMonotonic() < deadline);
+
+    UA_DataValue_clear(&published);
+    ck_abort_msg("Timed out waiting for UDP sample (reader %s, expected %s, received %s)",
+                 UA_PubSubState_name(state), UA_StatusCode_name(expectedStatus),
+                 UA_StatusCode_name(lastStatus));
 }
 
 START_TEST(AddReaderGroupWithValidConfiguration) {
@@ -915,13 +931,7 @@ START_TEST(SinglePublishSubscribeInt32) {
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
         
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(SinglePublishSubscribeInt32StatusCode) {
@@ -1070,39 +1080,21 @@ START_TEST(SinglePublishSubscribeInt32StatusCode) {
         wv.value.status = UA_STATUSCODE_BADINTERNALERROR;
         wv.attributeId = UA_ATTRIBUTEID_VALUE;
         wv.nodeId = publisherNode;
-        UA_Server_write(server, &wv);
+        ck_assert_uint_eq(UA_Server_write(server, &wv), UA_STATUSCODE_GOOD);
 
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-        /* run server - publisher and subscriber */
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-
-        /* Disabled override handling propagates Bad quality with a Null value. */
-        rvi.nodeId = newnodeId;
-        UA_DataValue received =
-            UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
-        ck_assert(received.hasStatus);
-        ck_assert_uint_eq(received.status, UA_STATUSCODE_BADINTERNALERROR);
-        ck_assert(UA_Variant_isEmpty(&received.value));
-        UA_DataValue_clear(&received);
+        checkReceived(readerIdentifier, UA_STATUSCODE_BADINTERNALERROR);
 
         /* Unset the status code */
         wv.value.hasStatus = false;
-        UA_Server_write(server, &wv);
+        wv.value.status = UA_STATUSCODE_GOOD;
+        ck_assert_uint_eq(UA_Server_write(server, &wv), UA_STATUSCODE_GOOD);
         UA_WriteValue_clear(&wv);
 
         /* A usable sample restores the subscribed value and Good quality. */
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server, true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server, true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(SinglePublishSubscribeInt64) {
@@ -1241,14 +1233,7 @@ START_TEST(SinglePublishSubscribeInt64) {
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-        /* run server - publisher and subscriber */
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(SinglePublishSubscribeBool) {
@@ -1387,14 +1372,7 @@ START_TEST(SinglePublishSubscribeBool) {
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-        /* run server - publisher and subscriber */
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(SinglePublishSubscribewithValidIdentifiers) {
@@ -1536,13 +1514,7 @@ START_TEST(SinglePublishSubscribewithValidIdentifiers) {
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 } END_TEST
 
 START_TEST(SinglePublishSubscribeHeartbeat) {
@@ -1756,14 +1728,7 @@ START_TEST(SinglePublishSubscribeWithoutPayloadHeader) {
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-        /* run server - publisher and subscriber */
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* Have two readers listening for the same writer */
@@ -1924,14 +1889,7 @@ START_TEST(MultiPublishSubscribeInt32) {
     /* run server - publisher and subscriber */
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-    /* run server - publisher and subscriber */
-    UA_fakeSleep(50 + 1);
-    UA_Server_run_iterate(server,true);
-    UA_fakeSleep(PUBLISH_INTERVAL + 1);
-    UA_Server_run_iterate(server,true);
-    UA_fakeSleep(PUBLISH_INTERVAL + 1);
-    UA_Server_run_iterate(server,true);
-    checkReceived();
+    checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 
     /* Check the received value for the second reader */
     UA_Variant publishedNodeData;
@@ -2229,17 +2187,10 @@ START_TEST(SinglePublishOnDemand) {
         /* run server - publisher and subscriber */
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-        /* run server - publisher and subscriber */
-        UA_fakeSleep(50 + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        UA_fakeSleep(PUBLISH_INTERVAL + 1);
-        UA_Server_run_iterate(server,true);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
         retVal = UA_Server_WriterGroup_publish(server, writerGroup);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        checkReceived();
+        checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 
     } END_TEST
 
