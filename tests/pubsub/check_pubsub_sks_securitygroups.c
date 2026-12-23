@@ -138,7 +138,7 @@ START_TEST(AddSecurityGroupWithInvalidSecurityGroupFolderNodeId) {
     lockServer(server);
     ck_assert_ptr_null(UA_PubSubKeyStorage_find(
         getPSM(server), config.securityGroupName));
-    ck_assert_uint_eq(getPSM(server)->securityGroupsSize, 0);
+    ck_assert(TAILQ_EMPTY(&getPSM(server)->securityGroups));
     unlockServer(server);
     UA_fakeSleep(config.keyLifeTime + 1);
     UA_Server_run_iterate(server, false);
@@ -203,15 +203,19 @@ START_TEST(AddSecurityGroupWithvalidConfig) {
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, securityGroupNodeId);
     ck_assert_ptr_ne(sg, NULL);
     ck_assert(UA_NodeId_equal(&sg->securityGroupNodeId, &securityGroupNodeId) == UA_TRUE);
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    ck_assert(UA_NodeId_equal(&sg->securityGroupFolderId, &securityGroupParent) ==
-              UA_TRUE);
-#endif
-    ck_assert(UA_String_equal(&sg->securityGroupId, &config.securityGroupName) ==
-              UA_TRUE);
+    ck_assert(UA_String_equal(&sg->config.securityGroupName, &config.securityGroupName));
     unlockServer(server);
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    /* Verify the parent through the actual HasComponent reference. */
+    UA_QualifiedName name = {0, config.securityGroupName};
+    UA_BrowsePathResult path =
+        UA_Server_browseSimplifiedBrowsePath(server, securityGroupParent, 1, &name);
+    ck_assert_uint_eq(path.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(path.targetsSize, 1);
+    ck_assert(UA_NodeId_equal(&path.targets[0].targetId.nodeId, &securityGroupNodeId));
+    UA_BrowsePathResult_clear(&path);
+
     /*check properties*/
     UA_Variant value;
     UA_Variant_init(&value);
@@ -352,7 +356,7 @@ START_TEST(AddSecurityGroupWithKeyManagement){
     UA_PubSubManager *psm = getPSM(server);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, securityGroupNodeId);
     ck_assert_ptr_ne(sg, NULL);
-    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, sg->securityGroupId);
+    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, sg->config.securityGroupName);
     ck_assert_ptr_ne(ks, NULL);
     ck_assert_uint_eq(ks->keyListSize, 1 + config.maxFutureKeyCount);
     UA_UNLOCK(&server->serviceMutex);
@@ -395,7 +399,7 @@ START_TEST(SecurityGroupPeriodicInsertNewKeys) {
     UA_PubSubManager *psm = getPSM(server);
     UA_SecurityGroup *sg = UA_SecurityGroup_find(psm, securityGroupNodeId);
     ck_assert_ptr_ne(sg, NULL);
-    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, sg->securityGroupId);
+    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, sg->config.securityGroupName);
     ck_assert_ptr_ne(ks, NULL);
 
     UA_PubSubKeyListItem *preLastItem = TAILQ_LAST(&ks->keyList, keyListItems);

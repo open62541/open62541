@@ -597,6 +597,198 @@ START_TEST(TestAddingNewGroupToExistingKeyStorage){
     unlockServer(server);
 } END_TEST
 
+START_TEST(TestUnchangedGroupUpdateKeepsSharedKeyStorage) {
+    addTestWriterGroup(SecurityGroupId);
+    addTestReaderGroup(SecurityGroupId);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, writerGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, readerGroup), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, SecurityGroupId);
+    UA_UInt32 references = ks->referenceCount;
+    for(size_t i = 0; i < 2; i++) {
+        UA_WriterGroupConfig writer;
+        UA_ReaderGroupConfig reader;
+        ck_assert_uint_eq(UA_Server_getWriterGroupConfig(server, writerGroup, &writer), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_getReaderGroupConfig(server, readerGroup, &reader), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, writerGroup, &writer), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, readerGroup, &reader), UA_STATUSCODE_GOOD);
+        UA_WriterGroupConfig_clear(&writer);
+        UA_ReaderGroupConfig_clear(&reader);
+        ck_assert_ptr_eq(UA_WriterGroup_find(psm, writerGroup)->keyStorage, ks);
+        ck_assert_ptr_eq(UA_ReaderGroup_find(psm, readerGroup)->keyStorage, ks);
+        ck_assert_uint_eq(ks->referenceCount, references);
+    }
+} END_TEST
+
+START_TEST(TestGroupUpdatesMoveSharedKeyStorage) {
+    addTestWriterGroup(SecurityGroupId);
+    addTestReaderGroup(SecurityGroupId);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, writerGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, readerGroup), UA_STATUSCODE_GOOD);
+
+    UA_String next = UA_STRING("Replacement");
+    UA_WriterGroupConfig writer;
+    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    UA_String_clear(&writer.securityGroupId);
+    ck_assert_uint_eq(UA_String_copy(&next, &writer.securityGroupId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    UA_WriterGroupConfig_clear(&writer);
+
+    /* The reader still holds the old storage until it moves too. */
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubKeyStorage *old = UA_PubSubKeyStorage_find(psm, SecurityGroupId);
+    UA_PubSubKeyStorage *replacement = UA_PubSubKeyStorage_find(psm, next);
+    ck_assert_ptr_nonnull(old);
+    ck_assert_ptr_nonnull(replacement);
+    ck_assert_ptr_eq(UA_WriterGroup_find(psm, writerGroup)->keyStorage, replacement);
+    ck_assert_ptr_eq(UA_ReaderGroup_find(psm, readerGroup)->keyStorage, old);
+    ck_assert_uint_eq(old->referenceCount, 1);
+    ck_assert_uint_eq(replacement->referenceCount, 1);
+    unlockServer(server);
+
+    UA_ReaderGroupConfig reader;
+    ck_assert_uint_eq(UA_Server_getReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+    UA_String_clear(&reader.securityGroupId);
+    ck_assert_uint_eq(UA_String_copy(&next, &reader.securityGroupId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+    UA_ReaderGroupConfig_clear(&reader);
+
+    lockServer(server);
+    ck_assert_ptr_null(UA_PubSubKeyStorage_find(psm, SecurityGroupId));
+    ck_assert_ptr_eq(UA_ReaderGroup_find(psm, readerGroup)->keyStorage, replacement);
+    ck_assert_uint_eq(replacement->referenceCount, 2);
+    unlockServer(server);
+} END_TEST
+
+static void
+installKey(UA_String securityGroupId, UA_UInt32 keyId) {
+    UA_PubSubSecurityPolicy *policy = server->config.pubSubConfig.securityPolicies;
+    UA_ByteString key;
+    ck_assert_uint_eq(UA_ByteString_allocBuffer(&key, policy->keyMaterialLength),
+                      UA_STATUSCODE_GOOD);
+    generateKeyData(policy, &key);
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, securityGroupId);
+    ck_assert_uint_eq(UA_PubSubKeyStorage_installKeyBatch(ks, keyId, &key, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_PubSubKeyStorage_activateKeyToChannelContext(
+                          psm, UA_NODEID_NULL, securityGroupId), UA_STATUSCODE_GOOD);
+    unlockServer(server);
+    UA_ByteString_clear(&key);
+}
+
+static void
+checkGroupKeys(UA_PubSubState state, UA_UInt32 tokenId) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroup);
+    ck_assert_uint_eq(wg->head.state, state);
+    ck_assert_uint_eq(rg->head.state, state);
+    ck_assert_uint_eq(wg->securityTokenId, tokenId);
+    ck_assert_uint_eq(rg->securityTokenId, tokenId);
+    ck_assert((wg->securityPolicyContext != NULL) == (tokenId != 0));
+    ck_assert((rg->securityPolicyContext != NULL) == (tokenId != 0));
+}
+
+/* The keys of the previous SecurityGroup must not be used after the move,
+ * even if the SecurityPolicy is the same. */
+START_TEST(TestMovedGroupsWaitForNewKeys) {
+    addTestWriterGroup(SecurityGroupId);
+    addTestReaderGroup(SecurityGroupId);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, connection), UA_STATUSCODE_GOOD);
+    checkGroupKeys(UA_PUBSUBSTATE_PREOPERATIONAL, 0);
+    installKey(SecurityGroupId, 7);
+    checkGroupKeys(UA_PUBSUBSTATE_OPERATIONAL, 7);
+
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, writerGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, readerGroup), UA_STATUSCODE_GOOD);
+    UA_String next = UA_STRING("Replacement");
+    UA_WriterGroupConfig writer;
+    UA_ReaderGroupConfig reader;
+    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+
+    /* An unrelated update keeps the keys */
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+    checkGroupKeys(UA_PUBSUBSTATE_DISABLED, 7);
+
+    UA_String_clear(&writer.securityGroupId);
+    UA_String_clear(&reader.securityGroupId);
+    ck_assert_uint_eq(UA_String_copy(&next, &writer.securityGroupId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_String_copy(&next, &reader.securityGroupId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+    UA_WriterGroupConfig_clear(&writer);
+    UA_ReaderGroupConfig_clear(&reader);
+
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, writerGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableReaderGroup(server, readerGroup), UA_STATUSCODE_GOOD);
+    checkGroupKeys(UA_PUBSUBSTATE_PREOPERATIONAL, 0);
+    installKey(next, 3);
+    checkGroupKeys(UA_PUBSUBSTATE_OPERATIONAL, 3);
+} END_TEST
+
+START_TEST(TestGroupUpdatesReleaseSharedKeyStorage) {
+    addTestWriterGroup(SecurityGroupId);
+    addTestReaderGroup(SecurityGroupId);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, writerGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, readerGroup), UA_STATUSCODE_GOOD);
+
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubKeyStorage *ks = UA_PubSubKeyStorage_find(psm, SecurityGroupId);
+    ck_assert_ptr_nonnull(ks);
+    unlockServer(server);
+
+    /* A mode change that still uses SKS retains exactly one reference. */
+    UA_WriterGroupConfig writer;
+    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    writer.securityMode = UA_MESSAGESECURITYMODE_SIGN;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    ck_assert_ptr_eq(UA_WriterGroup_find(psm, writerGroup)->keyStorage, ks);
+    ck_assert_uint_eq(ks->referenceCount, 2);
+    unlockServer(server);
+
+    /* Switch the writer to external keys and disable security on the reader. */
+    UA_String_clear(&writer.securityGroupId);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, writerGroup, &writer),
+                      UA_STATUSCODE_GOOD);
+    UA_WriterGroupConfig_clear(&writer);
+    lockServer(server);
+    ck_assert_ptr_null(UA_WriterGroup_find(psm, writerGroup)->keyStorage);
+    ck_assert_ptr_eq(UA_ReaderGroup_find(psm, readerGroup)->keyStorage, ks);
+    ck_assert_uint_eq(ks->referenceCount, 1);
+    unlockServer(server);
+
+    UA_ReaderGroupConfig reader;
+    ck_assert_uint_eq(UA_Server_getReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+    reader.securityMode = UA_MESSAGESECURITYMODE_NONE;
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, readerGroup, &reader),
+                      UA_STATUSCODE_GOOD);
+    UA_ReaderGroupConfig_clear(&reader);
+    lockServer(server);
+    ck_assert_ptr_null(UA_ReaderGroup_find(psm, readerGroup)->keyStorage);
+    ck_assert_ptr_null(UA_PubSubKeyStorage_find(psm, SecurityGroupId));
+    unlockServer(server);
+} END_TEST
+
 START_TEST(TestWriterGroupUpdatePreservesOldKeyStorageOnAttachFailure) {
     UA_String oldId = UA_STRING("OldWriterSecurityGroup");
     UA_String conflictingId = UA_STRING("ConflictingWriterSecurityGroup");
@@ -841,6 +1033,10 @@ main(void) {
     tcase_add_test(tc_pubsub_keystorage, TestPubSubKeyStorage_InitWithWriterGroup);
     tcase_add_test(tc_pubsub_keystorage, TestPubSubKeyStorage_InitWithReaderGroup);
     tcase_add_test(tc_pubsub_keystorage, TestAddingNewGroupToExistingKeyStorage);
+    tcase_add_test(tc_pubsub_keystorage, TestGroupUpdatesMoveSharedKeyStorage);
+    tcase_add_test(tc_pubsub_keystorage, TestMovedGroupsWaitForNewKeys);
+    tcase_add_test(tc_pubsub_keystorage, TestUnchangedGroupUpdateKeepsSharedKeyStorage);
+    tcase_add_test(tc_pubsub_keystorage, TestGroupUpdatesReleaseSharedKeyStorage);
     tcase_add_test(tc_pubsub_keystorage,
                    TestWriterGroupUpdatePreservesOldKeyStorageOnAttachFailure);
     tcase_add_test(tc_pubsub_keystorage,

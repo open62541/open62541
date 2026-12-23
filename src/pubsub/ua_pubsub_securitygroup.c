@@ -21,10 +21,6 @@ static void
 UA_SecurityGroup_delete(UA_SecurityGroup *sg) {
     UA_String_clear(&sg->config.securityGroupName);
     UA_String_clear(&sg->config.securityPolicyUri);
-    UA_String_clear(&sg->securityGroupId);
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    UA_NodeId_clear(&sg->securityGroupFolderId);
-#endif
     UA_NodeId_clear(&sg->securityGroupNodeId);
     UA_free(sg);
 }
@@ -168,7 +164,7 @@ UA_SecurityGroup_invalidateKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
     el->modifyTimer(el, sg->callbackId, sg->config.keyLifeTime,
                     NULL, UA_TIMERPOLICY_CURRENTTIME);
     res = UA_PubSubKeyStorage_activateKeyToChannelContext(
-        psm, UA_NODEID_NULL, sg->securityGroupId);
+        psm, UA_NODEID_NULL, sg->config.securityGroupName);
 cleanup:
     UA_ByteString_clear(&key);
     UA_PubSubKeyStorage_clearKeyList(&replacement);
@@ -244,7 +240,7 @@ UA_SecurityGroup_rotateKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
             UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
                            "UpdateSKSKeyStorage callback failed to add new key to the "
                            "sks keystorage for the SecurityGroup %S",
-                           sg->securityGroupId);
+                           sg->config.securityGroupName);
             UA_ByteString_clear(&newKey);
             return UA_STATUSCODE_BADOUTOFMEMORY;
         }
@@ -260,7 +256,7 @@ UA_SecurityGroup_rotateKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
      * channel keeps using the old key → messages signed with a stale key
      * while the token id reports the new one. */
     UA_PubSubKeyStorage_activateKeyToChannelContext(psm, UA_NODEID_NULL,
-                                                    sg->securityGroupId);
+                                                    sg->config.securityGroupName);
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
     sg->baseTime = el->dateTime_nowMonotonic(el);
@@ -302,7 +298,7 @@ initializeKeyStorageWithKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
 
     UA_PubSubKeyStorage *ks = NULL;
     UA_StatusCode retval = UA_PubSubKeyStorage_acquire(
-        psm, &sg->securityGroupId, policy, sg->config.maxPastKeyCount,
+        psm, &sg->config.securityGroupName, policy, sg->config.maxPastKeyCount,
         sg->config.maxFutureKeyCount, &ks);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
@@ -420,7 +416,6 @@ addSecurityGroup(UA_PubSubManager *psm, UA_NodeId securityGroupFolderNodeId,
     if(!newSecurityGroup)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    memset(newSecurityGroup, 0, sizeof(UA_SecurityGroup));
     retval = UA_SecurityGroupConfig_copy(securityGroupConfig,
                                          &newSecurityGroup->config);
     if(retval != UA_STATUSCODE_GOOD) {
@@ -429,24 +424,9 @@ addSecurityGroup(UA_PubSubManager *psm, UA_NodeId securityGroupFolderNodeId,
     }
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    retval = UA_NodeId_copy(&securityGroupFolderNodeId,
-                            &newSecurityGroup->securityGroupFolderId);
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_SecurityGroup_delete(newSecurityGroup);
-        return retval;
-    }
-#endif
-
-    retval = UA_String_copy(&securityGroupConfig->securityGroupName,
-                            &newSecurityGroup->securityGroupId);
-    if(retval != UA_STATUSCODE_GOOD) {
-        UA_SecurityGroup_delete(newSecurityGroup);
-        return retval;
-    }
-
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     UA_WITH_PUBSUB_OWNER(psm->drv.server, retval,
-        addSecurityGroupRepresentation(psm->drv.server, newSecurityGroup));
+        addSecurityGroupRepresentation(psm->drv.server, securityGroupFolderNodeId,
+                                       newSecurityGroup));
 #else
     UA_PubSubManager_generateUniqueNodeId(psm, &newSecurityGroup->securityGroupNodeId);
     retval = UA_STATUSCODE_GOOD;
@@ -467,7 +447,6 @@ addSecurityGroup(UA_PubSubManager *psm, UA_NodeId securityGroupFolderNodeId,
     }
 
     TAILQ_INSERT_TAIL(&psm->securityGroups, newSecurityGroup, listEntry);
-    psm->securityGroupsSize++;
     return retval;
 }
 
@@ -492,7 +471,6 @@ UA_SecurityGroup_remove(UA_PubSubManager *psm, UA_SecurityGroup *sg) {
         return res;
     /* Unlink from the server */
     TAILQ_REMOVE(&psm->securityGroups, sg, listEntry);
-    psm->securityGroupsSize--;
     UA_SecurityGroup_delete(sg);
     return UA_STATUSCODE_GOOD;
 }

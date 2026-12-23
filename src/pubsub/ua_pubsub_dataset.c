@@ -817,7 +817,6 @@ addSubscribedDataSet(UA_PubSubManager *psm,
     }
     sds->head.componentType = UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET;
     TAILQ_INSERT_TAIL(&psm->subscribedDataSets, sds, listEntry);
-    psm->subscribedDataSetsSize++;
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     UA_WITH_PUBSUB_OWNER(psm->drv.server, res,

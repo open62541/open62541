@@ -53,10 +53,11 @@ START_TEST(StandaloneConfigurationContract) {
     ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &data, &rejected), expected);
     ck_assert(UA_NodeId_isNull(&rejected));
     UA_PubSubManager *psm = getPSM(server);
-    ck_assert_uint_eq(psm->subscribedDataSetsSize, 1);
     UA_SubscribedDataSet *original = UA_SubscribedDataSet_findByName(psm, UA_STRING("Standalone"));
     ck_assert_ptr_nonnull(original);
     ck_assert_ptr_eq(original, UA_SubscribedDataSet_find(psm, id));
+    ck_assert_ptr_eq(TAILQ_FIRST(&psm->subscribedDataSets), original);
+    ck_assert_ptr_null(TAILQ_NEXT(original, listEntry));
     ck_assert_uint_eq(UA_Server_removeSubscribedDataSet(server, id), UA_STATUSCODE_GOOD);
     addStandalone("Standalone", UA_NODEID_NULL);
 } END_TEST

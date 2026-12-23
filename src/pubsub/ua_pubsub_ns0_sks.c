@@ -74,10 +74,11 @@ updateSecurityGroupProperties(UA_Server *server, UA_NodeId *securityGroupNodeId,
 }
 
 UA_StatusCode
-addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGroup) {
+addSecurityGroupRepresentation(UA_Server *server, UA_NodeId folderId,
+                               UA_SecurityGroup *securityGroup) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_SecurityGroupConfig *securityGroupConfig = &securityGroup->config;
-    UA_StatusCode retval = checkParentNode(server, securityGroup->securityGroupFolderId);
+    UA_StatusCode retval = checkParentNode(server, folderId);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
@@ -94,7 +95,7 @@ addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGrou
     UA_NodeId refType = UA_NS0ID(HASCOMPONENT);
     UA_NodeId nodeType = UA_NS0ID(SECURITYGROUPTYPE);
     retval = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL,
-                     securityGroup->securityGroupFolderId, refType,
+                     folderId, refType,
                      browseName, nodeType, &object_attr,
                      &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL,
                      &securityGroup->securityGroupNodeId);

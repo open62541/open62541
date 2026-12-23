@@ -702,7 +702,6 @@ UA_ReserveId_createId(UA_PubSubManager *psm,  UA_NodeId sessionId,
         return 0;
 
     ZIP_INSERT(UA_ReserveIdTree, &psm->reserveIds, reserveId);
-    psm->reserveIdsSize++;
     return next_id;
 }
 
@@ -727,7 +726,6 @@ removeInactiveReserveId(void *context, UA_ReserveId *elem) {
     if(findSessionById(ctx->psm->drv.server, &elem->sessionId)) {
         ZIP_INSERT(UA_ReserveIdTree, &ctx->newTree, elem);
     } else {
-        ctx->psm->reserveIdsSize--;
         UA_String_clear(&elem->transportProfileUri);
         UA_free(elem);
     }
@@ -1146,7 +1144,6 @@ removeComponent(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
         break;
     case UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET:
         TAILQ_REMOVE(&psm->subscribedDataSets, (UA_SubscribedDataSet*)head, listEntry);
-        psm->subscribedDataSetsSize--;
         break;
     }
 #ifdef UA_ENABLE_PUBSUB_SKS
@@ -1617,7 +1614,6 @@ UA_PubSubManager_removeConfiguration(UA_PubSubManager *psm) {
     /* Remove the ReserveIds*/
     ZIP_ITER(UA_ReserveIdTree, &psm->reserveIds, removeReserveId, NULL);
     ZIP_INIT(&psm->reserveIds);
-    psm->reserveIdsSize = 0;
 
 #ifdef UA_ENABLE_PUBSUB_SKS
     /* Remove the SecurityGroups */
