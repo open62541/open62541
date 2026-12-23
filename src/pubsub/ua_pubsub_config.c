@@ -384,60 +384,25 @@ createPublishedDataSet(UA_PubSubManager *psm, const UA_PublishedDataSetDataType 
     return UA_PublishedDataSet_create(psm, &config, &initial, NULL).addResult;
 }
 
-/* Configures with given PubSubConfigurationDataType object */
-static UA_StatusCode
-updatePubSubConfig(UA_PubSubManager *psm,
-                   const UA_PubSubConfigurationDataType *configurationParameters) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING ||
-       (psm->drv.state != UA_LIFECYCLESTATE_STOPPED && psm->connectionsSize > 0)) {
-        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                       "Disable PubSub before replacing an active configuration");
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    }
-
-    /* An empty manager can keep running, also while the channels of a
-     * removed connection close. New components stay disabled until the
-     * hierarchy is complete. */
-    UA_StatusCode res = UA_PubSubManager_clear(psm);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    /* The old configuration was removed normally. From here on one
-     * rollback covers the entire new hierarchy, including earlier siblings. */
-    UA_PubSubConnection *c, *next;
-    UA_PublishedDataSet *pds, *nextPds;
-    for(size_t i = 0; i < configurationParameters->publishedDataSetsSize; i++) {
-        const UA_PublishedDataSetDataType *params = &configurationParameters->publishedDataSets[i];
-        res = createPublishedDataSet(psm, params);
-        UA_CHECK_STATUS(res, creationFailed(psm, "PublishedDataSet", params->name, res);
-                        goto rollback);
+UA_StatusCode
+UA_PubSubConfig_createComponents(UA_PubSubManager *psm,
+                                 const UA_PubSubConfigurationDataType *config) {
+    for(size_t i = 0; i < config->publishedDataSetsSize; i++) {
+        const UA_PublishedDataSetDataType *params = &config->publishedDataSets[i];
+        UA_StatusCode res = createPublishedDataSet(psm, params);
+        UA_CHECK_STATUS(res, return creationFailed(psm, "PublishedDataSet", params->name, res));
     }
 
     /* Install the whole hierarchy disabled. Keep the requested flags on the
      * components because the runtime lists can differ from the file order. */
-    for(size_t i = 0; i < configurationParameters->connectionsSize; i++) {
-        const UA_PubSubConnectionDataType *params = &configurationParameters->connections[i];
-        res = UA_PubSubConfig_createConnection(psm, params, UA_PUBSUB_CONFIG_FILE, NULL);
-        UA_CHECK_STATUS(res, goto rollback);
+    for(size_t i = 0; i < config->connectionsSize; i++) {
+        const UA_PubSubConnectionDataType *params = &config->connections[i];
+        UA_StatusCode res =
+            UA_PubSubConfig_createConnection(psm, params, UA_PUBSUB_CONFIG_FILE, NULL);
+        UA_CHECK_STATUS(res, return res);
     }
 
-    UA_PubSubManager_applyConfiguration(psm, configurationParameters->enabled);
     return UA_STATUSCODE_GOOD;
-
- rollback:
-    /* Release writers before their DataSets. Independent adds completed
-     * by application callbacks belong to the application. */
-    TAILQ_FOREACH_SAFE(c, &psm->connections, listEntry, next) {
-        if(!c->head.registered)
-            UA_PubSubComponent_remove(psm, &c->head);
-    }
-    TAILQ_FOREACH_SAFE(pds, &psm->publishedDataSets, listEntry, nextPds) {
-        if(!pds->head.registered)
-            UA_PubSubComponent_remove(psm, &pds->head);
-    }
-    return res;
 }
 
 UA_StatusCode
@@ -454,7 +419,7 @@ loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer) {
     if(res == UA_STATUSCODE_GOOD)
         res = extractPubSubConfig(&file, &config);
     if(res == UA_STATUSCODE_GOOD)
-        res = updatePubSubConfig(psm, config);
+        res = UA_PubSubManager_replaceConfiguration(psm, config);
     if(res != UA_STATUSCODE_GOOD)
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
                      "Loading PubSub configuration failed with %s", UA_StatusCode_name(res));
@@ -775,7 +740,7 @@ generatePubSubConfigurationDataType(UA_PubSubManager *psm,
                                     UA_PubSubConfigurationDataType *configDT) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    configDT->enabled = (psm->drv.state == UA_LIFECYCLESTATE_STARTED);
+    configDT->enabled = psm->enabled;
 
     /* Export the published datasets referenced by the writers. */
     if(psm->publishedDataSetsSize > 0) {

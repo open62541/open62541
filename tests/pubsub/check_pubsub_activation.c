@@ -8,6 +8,186 @@
 
 #include "pubsub_configuration_fixture.h"
 
+static void
+loadStartupConfig(UA_Boolean enabled, UA_Boolean connectionEnabled, UA_Boolean groupEnabled) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4840/")};
+    UA_UInt32 publisherId = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisherId);
+    connection.enabled = connectionEnabled;
+    UA_UadpWriterGroupMessageDataType message = {0};
+    UA_WriterGroupDataType group = {0};
+    group.name = UA_STRING("Writers");
+    group.enabled = groupEnabled;
+    group.publishingInterval = 100;
+    UA_ExtensionObject_setValueNoDelete(&group.messageSettings, &message,
+                                       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    connection.writerGroups = &group;
+    connection.writerGroupsSize = 1;
+
+    UA_PubSubConfigurationDataType config = {0};
+    config.enabled = enabled;
+    config.connections = &connection;
+    config.connectionsSize = 1;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+}
+
+/* A file loaded on a fresh server must survive a save and reload before
+ * startup. Only startup may open the shared channel or schedule publishing. */
+START_TEST(FileConfigurationBeforeStartup) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_Boolean enabled = (_i < 3);
+    UA_Boolean connectionEnabled = (_i != 1);
+    UA_Boolean groupEnabled = (_i != 2);
+    loadStartupConfig(enabled, connectionEnabled, groupEnabled);
+    if(_i == 4) {
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        enabled = true;
+    }
+    UA_PubSubConnection *c = reloadFileConnection();
+    UA_WriterGroup *wg = LIST_FIRST(&c->writerGroups);
+    ck_assert_ptr_nonnull(wg);
+    UA_Boolean enableConnection = enabled && connectionEnabled;
+    UA_Boolean enableGroup = enabled && groupEnabled;
+    ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_FRESH);
+    ck_assert_uint_eq(c->sendChannel, 0);
+    ck_assert_uint_eq(c->head.state, enableConnection ? UA_PUBSUBSTATE_PAUSED :
+                      UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(wg->head.state, enableGroup ? UA_PUBSUBSTATE_PAUSED :
+                      UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(wg->publishCallbackId, 0);
+
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(c->head.state, enableConnection ? UA_PUBSUBSTATE_OPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(c->sendChannel != 0, enableConnection);
+    if(enabled && !connectionEnabled)
+        ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, c->head.identifier),
+                          UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(wg->head.state, enableGroup ? UA_PUBSUBSTATE_OPERATIONAL :
+                      UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(wg->publishCallbackId != 0, enableGroup);
+    if(!enabled) {
+        /* Startup must not turn a globally disabled file into an enabled
+         * one. Its children still carry their original enable flags. */
+        c = reloadFileConnection();
+        ck_assert(c->config.enabled);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(c->sendChannel, 0);
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_ne(c->sendChannel, 0);
+    }
+    teardown();
+} END_TEST
+
+/* Stopping a driver must not change the setting exported by the server.
+ * A disabled file may still contain enabled connections and groups. */
+START_TEST(GlobalEnableSurvivesRestart) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    server->config.tcpEnabled = false;
+    loadStartupConfig(false, true, true);
+    if(_i)
+        UA_Server_disableAllPubSubComponents(server);
+
+    UA_PubSubManager *psm = getPSM(server);
+    for(unsigned i = 0; i < 2; i++) {
+        ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+        ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    }
+    UA_PubSubConnection *c = reloadFileConnection();
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(c->sendChannel, 0);
+
+    /* A restart only restores the global setting. The components stay
+     * disabled until they are enabled again. */
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    c = reloadFileConnection();
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* With no connections the file itself is the only source of the global
+ * enable flag. Replacing or disabling it must discard the previous value. */
+START_TEST(EmptyFileBeforeStartup) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    UA_PubSubConfigurationDataType config = {0};
+    config.enabled = true;
+    if(_i != 3) /* A fresh native configuration defaults to enabled. */
+        ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    if(_i == 1) {
+        config.enabled = false;
+        ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_GOOD);
+    } else if(_i == 2) {
+        UA_Server_disableAllPubSubComponents(server);
+    }
+
+    UA_ByteString saved = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &saved),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
+    setupFileValidation();
+    ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, saved), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&saved);
+    ck_assert_uint_eq(getPSM(server)->drv.state == UA_LIFECYCLESTATE_STARTED,
+                      _i == 0 || _i == 3);
+    UA_Server_disableAllPubSubComponents(server);
+    teardown();
+} END_TEST
+
+static UA_Boolean disableAllDuringRegistration;
+
+static UA_StatusCode
+disablePendingGroup(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                    UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_WRITERGROUP)
+        return UA_STATUSCODE_GOOD;
+    if(disableAllDuringRegistration) {
+        UA_Server_disableAllPubSubComponents(s);
+        return UA_STATUSCODE_GOOD;
+    }
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+    UA_WriterGroupConfig group;
+    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(s, id, &group), UA_STATUSCODE_GOOD);
+    group.enabled = false;
+    UA_StatusCode res = UA_Server_updateWriterGroupConfig(s, id, &group);
+    UA_WriterGroupConfig_clear(&group);
+    return res;
+}
+
+/* The file installs its final configuration after registration. A bulk
+ * shutdown cannot consume initial requests on the incoming components. */
+START_TEST(OverrideFileActivation) {
+    countUdpOpenRequests();
+    disableAllDuringRegistration = (_i != 0);
+    server->config.pubSubConfig.componentLifecycleCallback = disablePendingGroup;
+    loadStartupConfig(true, true, true);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
+    UA_WriterGroup *wg = LIST_FIRST(&c->writerGroups);
+    ck_assert_uint_eq(wg->config.enabled, disableAllDuringRegistration);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(wg->head.state, wg->config.enabled ?
+                      UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED);
+    UA_Server_disableAllPubSubComponents(server);
+    c = reloadFileConnection();
+    ck_assert_uint_eq(LIST_FIRST(&c->writerGroups)->config.enabled, disableAllDuringRegistration);
+} END_TEST
+
 /* Record completed transitions. Reevaluating an unchanged child is valid. */
 static UA_PubSubComponentType changedTypes[5];
 static UA_PubSubState changedStates[5];
@@ -318,6 +498,7 @@ START_TEST(ReaderActivationReportsFailure) {
     server->config.pubSubConfig.stateChangeCallback = observeReaderError;
     ck_assert_uint_eq(loadReader(NULL, _i == 0, true), UA_STATUSCODE_GOOD);
     UA_PubSubManager *psm = getPSM(server);
+    ck_assert(psm->enabled);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
     UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
     UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
@@ -960,12 +1141,60 @@ START_TEST(ShutdownWithComponentSession) {
     ck_assert_uint_eq(server->sessionCleanupPending, 0);
 } END_TEST
 
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+START_TEST(RootEnableBeforeStartup) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    server->config.tcpEnabled = false;
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_PubSubManager *psm = getPSM(server);
+    UA_NodeId enable = UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE);
+    if(_i == 0) {
+        /* An already enabled file waits for a fresh EventLoop. */
+        loadStartupConfig(true, true, true);
+        assertRootState(UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(callConfigurationMethod(enable, NULL), UA_STATUSCODE_BADINVALIDSTATE);
+        UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(c->sendChannel, 0);
+        ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_ne(c->sendChannel, 0);
+    } else {
+        /* One explicit enable starts the manager once transports are ready.
+         * Unlike enable-all, it leaves disabled components alone. */
+        if(_i == 1)
+            ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+        loadStartupConfig(false, true, true);
+        assertRootState(UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(callConfigurationMethod(enable, NULL), UA_STATUSCODE_GOOD);
+        assertRootState(_i == 1 ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(callConfigurationMethod(enable, NULL), UA_STATUSCODE_BADINVALIDSTATE);
+        ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+        ck_assert_uint_eq(TAILQ_FIRST(&psm->connections)->head.state, UA_PUBSUBSTATE_DISABLED);
+    }
+    assertRootState(UA_PUBSUBSTATE_OPERATIONAL);
+    teardown();
+} END_TEST
+#endif
+
 int main(void) {
     Suite *s = suite_create("PubSub activation");
+
+    TCase *tc_startup = tcase_create("Before startup");
+    tcase_add_loop_test(tc_startup, FileConfigurationBeforeStartup, 0, 5);
+    tcase_add_loop_test(tc_startup, EmptyFileBeforeStartup, 0, 4);
+    tcase_add_loop_test(tc_startup, GlobalEnableSurvivesRestart, 0, 2);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    tcase_add_loop_test(tc_startup, RootEnableBeforeStartup, 0, 3);
+#endif
+    suite_add_tcase(s, tc_startup);
 
     TCase *tc_validation = tcase_create("Activation and transport");
     tcase_add_checked_fixture(tc_validation, setupFileValidation, teardown);
     tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
+    tcase_add_loop_test(tc_validation, OverrideFileActivation, 0, 2);
     tcase_add_test(tc_validation, FileReaderLifecycleMapping);
     tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);
     tcase_add_loop_test(tc_validation, ReaderActivationReportsFailure, 0, 2);

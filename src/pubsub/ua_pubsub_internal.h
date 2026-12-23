@@ -978,6 +978,7 @@ struct UA_PubSubManager {
 
     UA_Logger *logging; /* shortcut to sc->server.logging */
 
+    UA_Boolean enabled; /* Requested globally, independent of driver startup/shutdown */
     UA_PubSubComponentHead *deleteList; /* Removed, but not freed yet */
     TAILQ_HEAD(, UA_DataSetField) deletedFields; /* The same for DataSet fields */
     UA_DelayedCallback dc; /* Frees both lists */
@@ -1028,13 +1029,20 @@ UA_PubSubManager_removeConfiguration(UA_PubSubManager *psm);
 UA_StatusCode
 UA_PubSubManager_clear(UA_PubSubManager *psm);
 
+/* Explicit requests change the preference. Driver start and stop preserve it. */
 UA_StatusCode
 UA_PubSubManager_setEnabled(UA_PubSubManager *psm, UA_Boolean enabled);
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
-/* Apply the saved flags once all connections have been registered. */
-void
-UA_PubSubManager_applyConfiguration(UA_PubSubManager *psm, UA_Boolean enabled);
+/* The file adapter builds disabled components. The manager owns removal,
+ * rollback and activation of the complete hierarchy. */
+UA_StatusCode
+UA_PubSubConfig_createComponents(UA_PubSubManager *psm,
+                                 const UA_PubSubConfigurationDataType *config);
+
+UA_StatusCode
+UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
+                                      const UA_PubSubConfigurationDataType *config);
 #endif
 
 /* Both groups pause until the server and their connection are ready. */

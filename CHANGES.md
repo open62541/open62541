@@ -64,6 +64,12 @@ Saving and reloading a configuration now preserves the order of components, the
 PublisherId filters and the message encodings. Files with secured groups still
 cannot be loaded, as the SecurityPolicy is not saved.
 
+PubSub that was disabled with `UA_Server_disableAllPubSubComponents` stays
+disabled when the server restarts.
+
+Enabled components from a file loaded before the server startup now wait in
+PAUSED. Previously their connections went to ERROR.
+
 ### Reentrant PubSub callbacks
 
 Callbacks can use the entire PubSub API. This includes the value sources of

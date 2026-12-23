@@ -436,7 +436,7 @@ static UA_Boolean
 startIfReady(UA_PubSubManager *psm) {
     /* The server configuration may have changed since the last start. */
     psm->logging = psm->drv.server->config.logging;
-    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED ||
+    if(!psm->enabled || psm->drv.state != UA_LIFECYCLESTATE_STOPPED ||
        psm->drv.server->config.eventLoop->state != UA_EVENTLOOPSTATE_STARTED)
         return false;
     psm->drv.state = UA_LIFECYCLESTATE_STARTED;
@@ -450,23 +450,63 @@ registerDisabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     return UA_STATUSCODE_GOOD;
 }
 
-void
-UA_PubSubManager_applyConfiguration(UA_PubSubManager *psm, UA_Boolean enabled) {
+UA_StatusCode
+UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
+                                      const UA_PubSubConfigurationDataType *config) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+
+    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "PubSub is still stopping. Load the configuration once the "
+                       "channels have closed.");
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED && psm->connectionsSize > 0) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "Disable PubSub before replacing an active configuration");
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+
+    /* An empty manager can keep running, also while the channels of a
+     * removed connection close. New components stay disabled until the
+     * hierarchy is complete. */
+    ComponentAction action = config->enabled ? setRegistered : registerDisabled;
+    UA_StatusCode res = UA_PubSubManager_clear(psm);
+    UA_CHECK_STATUS(res, return res);
+
+    /* The old configuration was removed normally. From here on one
+     * rollback covers the entire new hierarchy, including earlier siblings. */
+    res = UA_PubSubConfig_createComponents(psm, config);
+    UA_CHECK_STATUS(res, goto rollback);
+
     /* A globally disabled file retains its settings for export without
      * scheduling any activation for a later startup. */
-    UA_PublishedDataSet *pds;
+    psm->enabled = config->enabled;
+    if(!psm->enabled)
+        UA_PubSubManager_asyncStop(psm);
+    UA_PublishedDataSet *pds, *nextPds;
     TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry)
         pds->head.registered = true;
-    ComponentAction action = enabled ? setRegistered : registerDisabled;
-    if(enabled && psm->connectionsSize)
-        psm->drv.state = UA_LIFECYCLESTATE_STARTED;
-    else if(!enabled && psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
-        UA_PubSubManager_asyncStop(psm);
-    UA_PubSubConnection *c;
+    startIfReady(psm);
+    UA_PubSubConnection *c, *next;
     TAILQ_FOREACH(c, &psm->connections, listEntry)
         visitSubtree(psm, &c->head, action, NULL);
     TAILQ_FOREACH(c, &psm->connections, listEntry)
         visitSubtree(psm, &c->head, activatePending, NULL);
+    return UA_STATUSCODE_GOOD;
+
+ rollback:
+    /* Release writers before their DataSets. Independent adds completed
+     * by application callbacks belong to the application. */
+    TAILQ_FOREACH_SAFE(c, &psm->connections, listEntry, next) {
+        if(!c->head.registered)
+            UA_PubSubComponent_remove(psm, &c->head);
+    }
+    TAILQ_FOREACH_SAFE(pds, &psm->publishedDataSets, listEntry, nextPds) {
+        if(!pds->head.registered)
+            UA_PubSubComponent_remove(psm, &pds->head);
+    }
+    return res;
 }
 #endif
 
@@ -1249,6 +1289,7 @@ UA_Server_enableAllPubSubComponents(UA_Server *server) {
 
     /* This traversal enables every connection. Resuming paused connections
      * first would retry failed opens and hide the original error. */
+    psm->enabled = true;
     startIfReady(psm);
 
     /* Enable children before their parent groups and connections. Their state
@@ -1432,7 +1473,7 @@ UA_PubSubManager_asyncStop(UA_PubSubManager *psm) {
 
 UA_PubSubState
 UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm) {
-    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
+    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED && !psm->enabled)
         return UA_PUBSUBSTATE_DISABLED;
     if(psm->drv.state != UA_LIFECYCLESTATE_STARTED)
         return UA_PUBSUBSTATE_PAUSED;
@@ -1493,11 +1534,13 @@ UA_PubSubManager_stop(UA_Driver *drv) {
 UA_StatusCode
 UA_PubSubManager_setEnabled(UA_PubSubManager *psm, UA_Boolean enabled) {
     if(!enabled) {
+        psm->enabled = false;
         UA_PubSubManager_stop(&psm->drv);
         return UA_STATUSCODE_GOOD;
     }
     UA_StatusCode res = checkNotStopping(psm);
     UA_CHECK_STATUS(res, return res);
+    psm->enabled = true;
     return resumeConnections(psm);
 }
 
@@ -1628,6 +1671,7 @@ UA_PubSubManager_new(UA_Server *server) {
     if(!psm)
         return NULL;
 
+    psm->enabled = true;
     psm->drv.server = server;
     psm->drv.name = UA_STRING("pubsub");
     psm->drv.start = UA_PubSubManager_start;

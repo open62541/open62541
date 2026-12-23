@@ -465,6 +465,43 @@ START_TEST(FileConfigurationLoadWhileChannelCloses) {
     ck_assert_uint_eq(c->recvChannels.size, 0);
 } END_TEST
 
+/* A running manager without connections accepts a replacement. A failure
+ * during registration or activation must leave it ready for native adds. */
+START_TEST(FileConfigurationRestoresRunningManager) {
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    countUdpOpenRequests();
+    if(_i == 0) {
+        UA_PubSubConnectionDataType invalid = {0};
+        UA_PubSubConfigurationDataType config = {0};
+        config.connections = &invalid;
+        config.connectionsSize = 1;
+        ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_BADINTERNALERROR);
+    } else {
+        ck_assert_uint_eq(loadReader(NULL, true, 1), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(psm->connectionsSize, 1);
+    }
+    if(_i == 0)
+        assertEmptyFileConfig();
+
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4840/")};
+    UA_PubSubConnectionConfig connection = {0};
+    connection.name = UA_STRING("Independent connection");
+    connection.enabled = true;
+    connection.transportProfileUri = UA_STRING(
+        "http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_Variant_setScalar(&connection.address, &address,
+                         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &connection, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(UA_PubSubManager_getPubSubState(psm), UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert(psm->enabled);
+} END_TEST
+
 START_TEST(FileConfigurationKeepsActiveConfiguration) {
     UA_NetworkAddressUrlDataType address = {
         UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
@@ -539,8 +576,12 @@ createMethodConfiguration(UA_Boolean enabled) {
 }
 
 START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
-    if(_i > 0)
-        createMethodConfiguration(_i == 2);
+    UA_Boolean populated = (_i == 1 || _i == 2);
+    UA_Boolean enabled = (_i >= 2);
+    if(populated)
+        createMethodConfiguration(enabled);
+    else if(!enabled)
+        UA_Server_disableAllPubSubComponents(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_NodeId remove = configurationMethod("Delete PubSub config");
     UA_NodeId load = configurationMethod("PubSub configuration");
@@ -549,7 +590,7 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
                       UA_STATUSCODE_GOOD);
     UA_NodeId connectionId = UA_NODEID_NULL;
     UA_NodeId dataSetId = UA_NODEID_NULL;
-    if(_i > 0) {
+    if(populated) {
         ck_assert_uint_eq(UA_NodeId_copy(&TAILQ_FIRST(&psm->connections)->head.identifier,
                                         &connectionId), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(UA_NodeId_copy(&TAILQ_FIRST(&psm->publishedDataSets)->head.identifier,
@@ -558,7 +599,7 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
     /* Two accepted deletes must remain safe while their callbacks are queued. */
     ck_assert_uint_eq(callConfigurationMethod(remove, NULL), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(callConfigurationMethod(remove, NULL), UA_STATUSCODE_GOOD);
-    if(_i > 0) {
+    if(populated) {
         ck_assert_uint_eq(psm->connectionsSize, 1);
         ck_assert_uint_eq(psm->publishedDataSetsSize, 1);
     }
@@ -566,7 +607,7 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
     ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     assertEmptyFileConfig();
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
-    if(_i > 0) {
+    if(populated) {
         UA_NodeClass nodeClass;
         ck_assert_uint_eq(UA_Server_readNodeClass(server, connectionId, &nodeClass),
                           UA_STATUSCODE_BADNODEIDUNKNOWN);
@@ -576,9 +617,9 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
 
     /* The configuration methods survive deletion and can restore the saved file. */
     ck_assert_uint_eq(callConfigurationMethod(load, &saved), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(psm->connectionsSize, _i > 0 ? 1 : 0);
-    ck_assert_uint_eq(psm->publishedDataSetsSize, _i > 0 ? 1 : 0);
-    if(_i > 0) {
+    ck_assert_uint_eq(psm->connectionsSize, populated ? 1 : 0);
+    ck_assert_uint_eq(psm->publishedDataSetsSize, populated ? 1 : 0);
+    if(populated) {
         UA_PubSubConnection *connection = TAILQ_FIRST(&psm->connections);
         ck_assert_uint_eq(connection->config.publisherId.idType, UA_PUBLISHERIDTYPE_UINT32);
         ck_assert_uint_eq(connection->config.publisherId.id.uint32, 73);
@@ -586,7 +627,7 @@ START_TEST(ConfigurationDeleteMethodClearsAndPermitsReload) {
         ck_assert(UA_String_equal(&TAILQ_FIRST(&psm->publishedDataSets)->config.name, &expected));
     }
     ck_assert_uint_eq(psm->drv.state,
-                      _i == 2 ? UA_LIFECYCLESTATE_STARTED : UA_LIFECYCLESTATE_STOPPED);
+                      enabled ? UA_LIFECYCLESTATE_STARTED : UA_LIFECYCLESTATE_STOPPED);
     UA_Server_disableAllPubSubComponents(server);
     UA_ByteString_clear(&saved);
     UA_NodeId_clear(&connectionId);
@@ -614,6 +655,11 @@ START_TEST(ConfigurationLoadMethodRejectsMalformedFileWithoutMutation) {
 
 int main(void) {
     Suite *s = suite_create("PubSub configuration lifecycle");
+    TCase *running = tcase_create("Running manager");
+    tcase_add_checked_fixture(running, setup, teardown);
+    tcase_add_loop_test(running, FileConfigurationRestoresRunningManager, 0, 2);
+    suite_add_tcase(s, running);
+
     TCase *tc_validation = tcase_create("Rollback");
     tcase_add_checked_fixture(tc_validation, setupFileValidation, teardown);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackPublishedDataSets, 0, 6);
@@ -631,7 +677,7 @@ int main(void) {
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     TCase *tc_methods = tcase_create("Configuration methods");
     tcase_add_checked_fixture(tc_methods, setupFileValidation, teardown);
-    tcase_add_loop_test(tc_methods, ConfigurationDeleteMethodClearsAndPermitsReload, 0, 3);
+    tcase_add_loop_test(tc_methods, ConfigurationDeleteMethodClearsAndPermitsReload, 0, 4);
     tcase_add_test(tc_methods, ConfigurationLoadMethodRejectsMalformedFileWithoutMutation);
     suite_add_tcase(s, tc_methods);
 #endif
