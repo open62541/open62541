@@ -848,7 +848,6 @@ struct UA_ReaderGroup {
     UA_UInt32 securityTokenId;
     UA_UInt64 replayUseCounter;
     UA_PubSubReplayHistoryEntry replayHistory[UA_PUBSUB_REPLAY_HISTORY_SIZE];
-    UA_UInt32 nonceSequenceNumber; /* To be part of the MessageNonce */
     void *securityPolicyContext;
 #ifdef UA_ENABLE_PUBSUB_SKS
     UA_PubSubKeyStorage *keyStorage;
@@ -933,15 +932,11 @@ UA_ReaderGroup_decodeNetworkMessageJSON(UA_PubSubManager *psm,
 /*********************************************************/
 
 struct UA_SecurityGroup {
-    UA_String securityGroupId;
     UA_SecurityGroupConfig config;
     UA_PubSubKeyStorage *keyStorage;
     UA_NodeId securityGroupNodeId;
     UA_UInt64 callbackId;
     UA_DateTime baseTime;
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    UA_NodeId securityGroupFolderId;
-#endif
     TAILQ_ENTRY(UA_SecurityGroup) listEntry;
 };
 
@@ -998,16 +993,13 @@ struct UA_PubSubManager {
     size_t publishedDataSetsSize;
     TAILQ_HEAD(, UA_PublishedDataSet) publishedDataSets;
 
-    size_t subscribedDataSetsSize;
     TAILQ_HEAD(, UA_SubscribedDataSet) subscribedDataSets;
 
-    size_t reserveIdsSize;
     UA_ReserveIdTree reserveIds;
 
 #ifdef UA_ENABLE_PUBSUB_SKS
     LIST_HEAD(, UA_PubSubKeyStorage) pubSubKeyList;
 
-    size_t securityGroupsSize;
     TAILQ_HEAD(, UA_SecurityGroup) securityGroups;
 #endif
 
@@ -1227,7 +1219,8 @@ relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 UA_StatusCode
-addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGroup);
+addSecurityGroupRepresentation(UA_Server *server, UA_NodeId folderId,
+                               UA_SecurityGroup *securityGroup);
 #endif /* UA_ENABLE_PUBSUB_SKS */
 
 #else

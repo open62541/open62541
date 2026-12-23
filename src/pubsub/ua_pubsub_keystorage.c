@@ -242,24 +242,37 @@ UA_PubSubKeyStorage_acquire(UA_PubSubManager *psm,
 }
 
 UA_StatusCode
-UA_PubSubKeyStorage_acquireForGroup(UA_PubSubManager *psm,
+UA_PubSubKeyStorage_replaceForGroup(UA_PubSubManager *psm,
                                     const UA_String *securityGroupId,
                                     UA_PubSubSecurityPolicy *policy,
                                     UA_MessageSecurityMode securityMode,
                                     UA_PubSubKeyStorage **keyStorage) {
-    if(!keyStorage)
+    if(!psm || !keyStorage)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    *keyStorage = NULL;
-    if(securityMode != UA_MESSAGESECURITYMODE_SIGN &&
-       securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
-        return UA_STATUSCODE_GOOD;
-    /* A secured group can also be configured with keys supplied directly via
-     * UA_Server_set{Reader,Writer}GroupEncryptionKeys. Such a group has no SKS
-     * SecurityGroupId and therefore needs no shared key storage. */
-    if(!securityGroupId || UA_String_isEmpty(securityGroupId) || !policy)
-        return UA_STATUSCODE_GOOD;
-    return UA_PubSubKeyStorage_acquire(psm, securityGroupId, policy, 0, 0,
-                                       keyStorage);
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+
+    /* A secured group with externally supplied keys has no SecurityGroupId. */
+    UA_PubSubKeyStorage *next = NULL;
+    if((securityMode == UA_MESSAGESECURITYMODE_SIGN ||
+        securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) &&
+       securityGroupId && !UA_String_isEmpty(securityGroupId)) {
+        /* Keeping an existing reference requires no acquire or release. */
+        UA_PubSubKeyStorage *current = *keyStorage;
+        if(current && current->policy == policy &&
+           UA_String_equal(&current->securityGroupID, securityGroupId))
+            return UA_STATUSCODE_GOOD;
+        UA_StatusCode res = UA_PubSubKeyStorage_acquire(psm, securityGroupId, policy,
+                                                       0, 0, &next);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
+    /* Acquire the replacement before releasing the old reference. */
+    UA_PubSubKeyStorage *old = *keyStorage;
+    *keyStorage = next;
+    if(old)
+        UA_PubSubKeyStorage_detachKeyStorage(psm, old);
+    return UA_STATUSCODE_GOOD;
 }
 
 static void

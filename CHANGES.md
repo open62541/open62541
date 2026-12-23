@@ -113,10 +113,10 @@ longer disables PubSub globally.
 Removing a DataSetWriter or DataSetReader while its group is enabled now returns
 BadInvalidState instead of BadInternalError.
 
-### Changing the SecurityPolicy of a group
+### Changing the security of a group
 
-Updating a WriterGroup or ReaderGroup with another SecurityPolicy discards the
-current keys. Set new keys afterwards.
+Updating a WriterGroup or ReaderGroup with another SecurityPolicy or
+SecurityGroup discards the current keys. The group waits for new keys.
 
 ### PubSubConnection creation
 

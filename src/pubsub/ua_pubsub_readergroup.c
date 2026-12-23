@@ -69,19 +69,6 @@ UA_ReaderGroupConfig_clear(UA_ReaderGroupConfig *readerGroupConfig) {
     memset(readerGroupConfig, 0, sizeof(UA_ReaderGroupConfig));
 }
 
-
-#ifdef UA_ENABLE_PUBSUB_SKS
-static UA_StatusCode
-readerGroupAttachSKSKeystorage(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
-    /* KeyStorage already connected */
-    if(rg->keyStorage)
-        return UA_STATUSCODE_GOOD;
-    return UA_PubSubKeyStorage_acquireForGroup(
-        psm, &rg->config.securityGroupId, rg->config.securityPolicy,
-        rg->config.securityMode, &rg->keyStorage);
-}
-#endif
-
 UA_StatusCode
 UA_ReaderGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
                       const UA_ReaderGroupConfig *rgc,
@@ -128,17 +115,14 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
         return retval;
     }
 
-    /* Attach SKS Keystorage */
 #ifdef UA_ENABLE_PUBSUB_SKS
-    if(rgc->securityMode == UA_MESSAGESECURITYMODE_SIGN ||
-       rgc->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
-        retval = readerGroupAttachSKSKeystorage(psm, newGroup);
-        if(retval != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR_PUBSUB(psm->logging, newGroup,
-                                "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_remove(psm, &newGroup->head);
-            return retval;
-        }
+    retval = UA_PubSubKeyStorage_replaceForGroup(
+        psm, &newGroup->config.securityGroupId, newGroup->config.securityPolicy,
+        newGroup->config.securityMode, &newGroup->keyStorage);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, newGroup, "Attaching the SKS KeyStorage failed");
+        UA_PubSubComponent_remove(psm, &newGroup->head);
+        return retval;
     }
 #endif
 
@@ -228,10 +212,7 @@ UA_ReaderGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    if(securityTokenId != rg->securityTokenId) {
-        rg->securityTokenId = securityTokenId;
-        rg->nonceSequenceNumber = 1;
-    }
+    rg->securityTokenId = securityTokenId;
 
     /* Update the context */
     if(rg->securityPolicyContext)
@@ -1100,12 +1081,6 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     }
 
     UA_ReaderGroupConfig oldConfig = rg->config;
-#ifdef UA_ENABLE_PUBSUB_SKS
-    UA_PubSubKeyStorage *oldKeyStorage = rg->keyStorage;
-    UA_PubSubKeyStorage *replacementKeyStorage = oldKeyStorage;
-    UA_Boolean replacementAcquired = false;
-#endif
-
     retval = UA_ReaderGroupConfig_copy(config, &rg->config);
     if(retval != UA_STATUSCODE_GOOD)
         goto errout;
@@ -1119,26 +1094,19 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
-    if(!UA_String_equal(&rg->config.securityGroupId, &oldConfig.securityGroupId) ||
-       rg->config.securityMode != oldConfig.securityMode ||
-       rg->config.securityPolicy != oldConfig.securityPolicy) {
-        retval = UA_PubSubKeyStorage_acquireForGroup(
-            psm, &rg->config.securityGroupId, rg->config.securityPolicy,
-            rg->config.securityMode, &replacementKeyStorage);
-        if(retval != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR_PUBSUB(psm->logging, rg,
-                                "Attaching the SKS KeyStorage failed");
-            goto errout;
-        }
-        replacementAcquired = (replacementKeyStorage != NULL);
-        rg->keyStorage = replacementKeyStorage;
-        if(oldKeyStorage)
-            UA_PubSubKeyStorage_detachKeyStorage(psm, oldKeyStorage);
+    retval = UA_PubSubKeyStorage_replaceForGroup(
+        psm, &rg->config.securityGroupId, rg->config.securityPolicy,
+        rg->config.securityMode, &rg->keyStorage);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, rg, "Attaching the SKS KeyStorage failed");
+        goto errout;
     }
 #endif
 
-    /* The keys belong to the previous policy. The group needs new ones. */
-    if(rg->config.securityPolicy != oldConfig.securityPolicy) {
+    /* The keys belong to the previous policy and SecurityGroup. The group
+     * needs new ones. */
+    if(rg->config.securityPolicy != oldConfig.securityPolicy ||
+       !UA_String_equal(&rg->config.securityGroupId, &oldConfig.securityGroupId)) {
         UA_PubSubSecurityPolicy_releaseContext(oldConfig.securityPolicy,
                                                &rg->securityPolicyContext);
         rg->securityTokenId = 0;
@@ -1150,11 +1118,6 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     return UA_STATUSCODE_GOOD;
 
  errout:
-#ifdef UA_ENABLE_PUBSUB_SKS
-    if(replacementAcquired)
-        UA_PubSubKeyStorage_detachKeyStorage(psm, replacementKeyStorage);
-    rg->keyStorage = oldKeyStorage;
-#endif
     UA_ReaderGroupConfig_clear(&rg->config);
     rg->config = oldConfig;
     unlockServer(server);

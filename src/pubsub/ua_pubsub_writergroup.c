@@ -111,18 +111,6 @@ UA_WriterGroup_setPublishingInterval(UA_PubSubManager *psm, UA_WriterGroup *wg,
 }
 #endif
 
-#ifdef UA_ENABLE_PUBSUB_SKS
-static UA_StatusCode
-writerGroupAttachSKSKeystorage(UA_PubSubManager *psm, UA_WriterGroup *wg) {
-    /* KeyStorage already connected */
-    if(wg->keyStorage)
-        return UA_STATUSCODE_GOOD;
-    return UA_PubSubKeyStorage_acquireForGroup(
-        psm, &wg->config.securityGroupId, wg->config.securityPolicy,
-        wg->config.securityMode, &wg->keyStorage);
-}
-#endif
-
 static UA_StatusCode
 validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead,
                           const UA_WriterGroupConfig *config) {
@@ -229,14 +217,13 @@ UA_WriterGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
     }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
-    if(config->securityMode == UA_MESSAGESECURITYMODE_SIGN ||
-       config->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
-        res = writerGroupAttachSKSKeystorage(psm, wg);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_remove(psm, &wg->head);
-            return res;
-        }
+    res = UA_PubSubKeyStorage_replaceForGroup(
+        psm, &wg->config.securityGroupId, wg->config.securityPolicy,
+        wg->config.securityMode, &wg->keyStorage);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
+        UA_PubSubComponent_remove(psm, &wg->head);
+        return res;
     }
 #endif
 
@@ -1676,12 +1663,6 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     }
 
     UA_WriterGroupConfig oldConfig = wg->config;
-#ifdef UA_ENABLE_PUBSUB_SKS
-    UA_PubSubKeyStorage *oldKeyStorage = wg->keyStorage;
-    UA_PubSubKeyStorage *replacementKeyStorage = oldKeyStorage;
-    UA_Boolean replacementAcquired = false;
-#endif
-
     res = UA_WriterGroupConfig_copy(config, &wg->config);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
@@ -1695,26 +1676,19 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
-    if(!UA_String_equal(&wg->config.securityGroupId, &oldConfig.securityGroupId) ||
-       wg->config.securityMode != oldConfig.securityMode ||
-       wg->config.securityPolicy != oldConfig.securityPolicy) {
-        res = UA_PubSubKeyStorage_acquireForGroup(
-            psm, &wg->config.securityGroupId, wg->config.securityPolicy,
-            wg->config.securityMode, &replacementKeyStorage);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR_PUBSUB(psm->logging, wg,
-                                "Attaching the SKS KeyStorage failed");
-            goto errout;
-        }
-        replacementAcquired = (replacementKeyStorage != NULL);
-        wg->keyStorage = replacementKeyStorage;
-        if(oldKeyStorage)
-            UA_PubSubKeyStorage_detachKeyStorage(psm, oldKeyStorage);
+    res = UA_PubSubKeyStorage_replaceForGroup(
+        psm, &wg->config.securityGroupId, wg->config.securityPolicy,
+        wg->config.securityMode, &wg->keyStorage);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
+        goto errout;
     }
 #endif
 
-    /* The keys belong to the previous policy. The group needs new ones. */
-    if(wg->config.securityPolicy != oldConfig.securityPolicy) {
+    /* The keys belong to the previous policy and SecurityGroup. The group
+     * needs new ones. */
+    if(wg->config.securityPolicy != oldConfig.securityPolicy ||
+       !UA_String_equal(&wg->config.securityGroupId, &oldConfig.securityGroupId)) {
         UA_PubSubSecurityPolicy_releaseContext(oldConfig.securityPolicy,
                                                &wg->securityPolicyContext);
         wg->securityTokenId = 0;
@@ -1726,11 +1700,6 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     return UA_STATUSCODE_GOOD;
 
  errout:
-#ifdef UA_ENABLE_PUBSUB_SKS
-    if(replacementAcquired)
-        UA_PubSubKeyStorage_detachKeyStorage(psm, replacementKeyStorage);
-    wg->keyStorage = oldKeyStorage;
-#endif
     UA_WriterGroupConfig_clear(&wg->config);
     wg->config = oldConfig; /* Restore the old config */
     unlockServer(server);

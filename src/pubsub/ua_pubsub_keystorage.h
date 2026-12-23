@@ -268,10 +268,11 @@ UA_PubSubKeyStorage_acquire(UA_PubSubManager *psm,
                             UA_UInt32 maxFutureKeyCount,
                             UA_PubSubKeyStorage **keyStorage);
 
-/* Acquire the key storage required by a ReaderGroup or WriterGroup. For
- * security modes that do not use keys, this succeeds with a NULL result. */
+/* Install the storage for a new or reconfigured group. The caller passes
+ * NULL in *keyStorage on creation. Failure preserves the current reference.
+ * A group without SKS releases its reference and stores NULL. */
 UA_StatusCode
-UA_PubSubKeyStorage_acquireForGroup(UA_PubSubManager *psm,
+UA_PubSubKeyStorage_replaceForGroup(UA_PubSubManager *psm,
                                     const UA_String *securityGroupId,
                                     UA_PubSubSecurityPolicy *policy,
                                     UA_MessageSecurityMode securityMode,
