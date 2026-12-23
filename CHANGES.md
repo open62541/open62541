@@ -83,6 +83,9 @@ variables. A PublishedDataSet has at most 65535 fields.
 The ConfigurationVersion now follows the standard. Adding fields only advances
 the minor version, removing or reordering them advances both.
 
+The indices passed to the RemoveVariables method refer to the fields before the
+call. Previously every removal shifted the later indices.
+
 ### Removing PubSub components
 
 Removal asks for the approval of all affected components before disabling them.

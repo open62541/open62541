@@ -1138,6 +1138,117 @@ static void addPublishedDataSets(void){
     UA_free(variablesToAdd);
 }
 
+START_TEST(VariableEditArgumentCounts) {
+    /* Exercise the method callbacks directly. UA_Server_call checks the
+     * request first and normally supplies the exact number of outputs. */
+    UA_NodeId id = _i ? UA_NS0ID(PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES) :
+        UA_NS0ID(PUBLISHEDDATAITEMSTYPE_ADDVARIABLES);
+    size_t count = _i ? 2 : 4;
+    UA_Variant input[5] = {{0}}, output[3] = {{0}};
+    UA_MethodCallback call;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, id, &call), UA_STATUSCODE_GOOD);
+    ck_assert(call != NULL);
+    lockServer(server);
+    const UA_NodeId *session = &server->adminSession.sessionId;
+    ck_assert_uint_eq(call(server, session, NULL, &id, NULL, &UA_NODEID_NULL, NULL,
+                           count - 1, input, 2, output), UA_STATUSCODE_BADARGUMENTSMISSING);
+    ck_assert_uint_eq(call(server, session, NULL, &id, NULL, &UA_NODEID_NULL, NULL,
+                           count + 1, input, 2, output), UA_STATUSCODE_BADTOOMANYARGUMENTS);
+    ck_assert_uint_eq(call(server, session, NULL, &id, NULL, &UA_NODEID_NULL, NULL,
+                           count, input, 3, output), UA_STATUSCODE_BADTOOMANYARGUMENTS);
+    unlockServer(server);
+} END_TEST
+
+START_TEST(EmptyVariableEdits) {
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Empty");
+    UA_CallMethodRequest request = {0};
+    UA_AddPublishedDataSetResult r =
+        UA_Server_addPublishedDataSet(server, &config, &request.objectId);
+    ck_assert_uint_eq(r.addResult, UA_STATUSCODE_GOOD);
+    UA_Variant input[4];
+    UA_Variant_setScalar(&input[0], &r.configurationVersion,
+                         &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
+    if(_i == 0) {
+        request.methodId = UA_NS0ID(PUBLISHEDDATAITEMSTYPE_ADDVARIABLES);
+        request.inputArgumentsSize = 4;
+        UA_Variant_setArray(&input[1], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_STRING]);
+        UA_Variant_setArray(&input[2], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        UA_Variant_setArray(&input[3], UA_EMPTY_ARRAY_SENTINEL, 0,
+                            &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+    } else {
+        request.methodId = UA_NS0ID(PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES);
+        request.inputArgumentsSize = 2;
+        UA_Variant_setArray(&input[1], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_UINT32]);
+    }
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADNOTHINGTODO);
+    UA_CallMethodResult_clear(&result);
+    UA_NodeId_clear(&request.objectId);
+} END_TEST
+
+START_TEST(RemoveVariablesByOriginalIndex) {
+    addPublishedDataSets();
+    UA_PublishedDataSet *pds =
+        UA_PublishedDataSet_findByName(getPSM(server), UA_STRING("Test PDS"));
+    ck_assert_ptr_nonnull(pds);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.fieldNameAlias = UA_STRING("field3");
+    field.field.variable.publishParameters.publishedVariable = UA_NS0ID(SERVER_SERVERSTATUS_STATE);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_NodeId third;
+    UA_DataSetFieldResult added =
+        UA_Server_addDataSetField(server, pds->head.identifier, &field, &third);
+    ck_assert_uint_eq(added.result, UA_STATUSCODE_GOOD);
+
+    /* Ascending, unordered with duplicates, all invalid, and all removed. */
+    UA_UInt32 indices[][4] = {{0, 1}, {1, 3, 1, 0}, {3, UA_UINT32_MAX}, {0, 2, 1}};
+    size_t count[] = {2, 4, 2, 3};
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &added.configurationVersion,
+                         &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
+    UA_Variant_setArray(&input[1], indices[_i], count[_i], &UA_TYPES[UA_TYPES_UINT32]);
+    UA_CallMethodRequest request = {0};
+    request.methodId = UA_NS0ID(PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES);
+    request.objectId = pds->head.identifier;
+    request.inputArguments = input;
+    request.inputArgumentsSize = 2;
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(result.outputArgumentsSize, 2);
+    ck_assert_uint_eq(result.outputArguments[1].arrayLength, count[_i]);
+    UA_StatusCode *codes = (UA_StatusCode*)result.outputArguments[1].data;
+    for(size_t i = 0; i < count[_i]; i++) {
+        UA_Boolean invalid = _i == 2 || (_i == 1 && (i == 1 || i == 2));
+        ck_assert_uint_eq(codes[i], invalid ? UA_STATUSCODE_BADINVALIDARGUMENT : UA_STATUSCODE_GOOD);
+    }
+    UA_ConfigurationVersionDataType *version =
+        (UA_ConfigurationVersionDataType*)result.outputArguments[0].data;
+    ck_assert(UA_ConfigurationVersionDataType_equal(version,
+                                                   &pds->dataSetMetaData.configurationVersion));
+    if(_i == 2) {
+        ck_assert(UA_ConfigurationVersionDataType_equal(version, &added.configurationVersion));
+        ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 3);
+        ck_assert_uint_eq(pds->promotedFieldsCount, 2);
+    } else {
+        ck_assert_uint_gt(version->majorVersion, added.configurationVersion.minorVersion);
+        ck_assert_uint_eq(version->majorVersion, version->minorVersion);
+        ck_assert_uint_eq(pds->promotedFieldsCount, 0);
+        ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, _i == 3 ? 0 : 1);
+        if(_i == 3) {
+            ck_assert(TAILQ_EMPTY(&pds->fields));
+            ck_assert_ptr_null(pds->dataSetMetaData.fields);
+        } else {
+            UA_String name = UA_STRING("field3");
+            ck_assert(UA_String_equal(&name, &pds->dataSetMetaData.fields[0].name));
+            ck_assert(UA_NodeId_equal(&third, &TAILQ_FIRST(&pds->fields)->identifier));
+        }
+    }
+    UA_CallMethodResult_clear(&result);
+} END_TEST
+
 START_TEST(AddAndRemoveVariablesMethods) {
     addPublishedDataSets();
     lockServer(server);
@@ -1178,8 +1289,17 @@ START_TEST(AddAndRemoveVariablesMethods) {
     ck_assert_uint_eq(result.outputArguments[1].arrayLength, 1);
     ck_assert_uint_eq(*(UA_StatusCode*)result.outputArguments[1].data,
                       UA_STATUSCODE_GOOD);
-    version = *(UA_ConfigurationVersionDataType*)result.outputArguments[0].data;
+    UA_ConfigurationVersionDataType appended =
+        *(UA_ConfigurationVersionDataType*)result.outputArguments[0].data;
+    ck_assert_uint_eq(appended.majorVersion, version.majorVersion);
+    ck_assert_uint_gt(appended.minorVersion, version.minorVersion);
     UA_CallMethodResult_clear(&result);
+
+    /* A minor-only version mismatch must also reject the entire call. */
+    result = UA_Server_call(server, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDSTATE);
+    UA_CallMethodResult_clear(&result);
+    version = appended;
 
     UA_UInt32 index = 2;
     memset(input, 0, 2 * sizeof(UA_Variant));
@@ -3718,6 +3838,9 @@ int main(void) {
     suite_add_tcase(s, tc_input_contract);
     TCase *tc_local = tcase_create("Local PubSub methods");
     tcase_add_checked_fixture(tc_local, setupLocal, teardownLocal);
+    tcase_add_loop_test(tc_local, VariableEditArgumentCounts, 0, 2);
+    tcase_add_loop_test(tc_local, EmptyVariableEdits, 0, 2);
+    tcase_add_loop_test(tc_local, RemoveVariablesByOriginalIndex, 0, 4);
     tcase_add_loop_test(tc_local, RemovalMethodsEnforceParentOwnership, 0, 4);
     tcase_add_loop_test(tc_local, AddConnectionRollsBackOnChildFailure, 1, 3);
 #ifdef UA_ENABLE_MALLOC_SINGLETON
