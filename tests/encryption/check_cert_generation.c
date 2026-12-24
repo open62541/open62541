@@ -450,6 +450,41 @@ END_TEST
 #endif
 
 #ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
+/* The serial number is random. It has to be a positive INTEGER in its shortest
+ * form (X.690, 8.3.2), whatever was drawn. mbedTLS reads a serial number with a
+ * superfluous leading zero, so parsing the certificate does not show it. One in
+ * 256 random numbers has one if it is not prevented. ECC keys are used because
+ * they are generated quickly. */
+START_TEST(certificate_generation_serial_is_minimal) {
+    UA_String subject[1] = {UA_STRING_STATIC("CN=Serial")};
+    UA_String san[1] = {UA_STRING_STATIC("URI:urn:open62541.serial")};
+    UA_String keyType = UA_STRING_STATIC("EC");
+    UA_KeyValuePair param = {UA_QUALIFIEDNAME(0, "key-type"), {0}};
+    UA_Variant_setScalar(&param.value, &keyType, &UA_TYPES[UA_TYPES_STRING]);
+    UA_KeyValueMap params = {1, &param};
+    for(size_t i = 0; i < 3000; i++) {
+        UA_ByteString key = UA_BYTESTRING_NULL;
+        UA_ByteString cert = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(UA_CreateCertificate(UA_Log_Stdout, subject, 1, san, 1,
+                                               UA_CERTIFICATEFORMAT_DER, &params,
+                                               &key, &cert), UA_STATUSCODE_GOOD);
+        mbedtls_x509_crt parsed;
+        mbedtls_x509_crt_init(&parsed);
+        ck_assert_int_eq(mbedtls_x509_crt_parse_der(&parsed, cert.data,
+                                                    cert.length), 0);
+        const unsigned char *serial = parsed.serial.p;
+        ck_assert_uint_ge(parsed.serial.len, 2);
+        ck_assert_uint_eq(serial[0] & 0x80, 0);
+        ck_assert_msg(serial[0] != 0 || (serial[1] & 0x80) != 0,
+                      "Certificate %u has the serial number %02x %02x ...",
+                      (unsigned)i, serial[0], serial[1]);
+        mbedtls_x509_crt_free(&parsed);
+        UA_ByteString_clear(&key);
+        UA_ByteString_clear(&cert);
+    }
+}
+END_TEST
+
 START_TEST(certificate_generation_email_san) {
     UA_String subject = UA_STRING_STATIC("CN=localhost");
     UA_String altNames[] = {UA_STRING_STATIC("URI:urn:test.generated"),
@@ -646,6 +681,7 @@ static Suite* testSuite_create_certificate(void) {
     tcase_add_loop_test(tc_options, certificate_generation_rejects_missing_arguments, 0, 8);
     tcase_add_loop_test(tc_options, certificate_generation_rejects_invalid_subjects, 0, 5);
 #ifdef UA_ENABLE_ENCRYPTION_MBEDTLS
+    tcase_add_test(tc_options, certificate_generation_serial_is_minimal);
     tcase_add_test(tc_options, certificate_generation_email_san);
 #endif
 #if defined(UA_ENABLE_ENCRYPTION_MBEDTLS) || \
