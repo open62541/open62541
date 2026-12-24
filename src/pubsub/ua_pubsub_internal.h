@@ -570,6 +570,19 @@ struct UA_WriterGroup {
 #endif
 };
 
+/* Effective settings include the implicit UADP defaults and JSON envelope. */
+const UA_UadpWriterGroupMessageDataType *
+UA_WriterGroup_uadpSettings(const UA_WriterGroupConfig *config);
+
+UA_UInt32
+UA_WriterGroup_networkMessageContentMask(const UA_WriterGroupConfig *config);
+
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+UA_WriterGroup_setNetworkMessageContentMask(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                                            UA_UInt32 mask);
+#endif
+
 UA_StatusCode
 UA_WriterGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
                       const UA_WriterGroupConfig *writerGroupConfig,
@@ -1195,6 +1208,9 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
 
 UA_StatusCode
 addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup);
+
+UA_StatusCode
+updateWriterGroupSettings(UA_PubSubManager *psm, UA_WriterGroup *wg);
 
 UA_StatusCode
 addReaderGroupRepresentation(UA_Server *server, UA_ReaderGroup *readerGroup);

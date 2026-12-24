@@ -281,6 +281,7 @@ componentForField(PropertyLookup *lookup, UA_NodeId id) {
         type = UA_PUBSUBCOMPONENT_DATASETREADER;
         break;
     case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL:
+    case UA_NS0ID_JSONWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK:
     case UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK:
     case UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION:
         type = UA_PUBSUBCOMPONENT_WRITERGROUP;
@@ -344,6 +345,7 @@ findPropertyParent(PropertyLookup *lookup, const UA_NodeId *id, UA_Byte referenc
                 continue;
             UA_Boolean nested = reference == UA_REFERENCETYPEINDEX_HASPROPERTY &&
                 (lookup->field == UA_NS0ID_TARGETVARIABLESTYPE_TARGETVARIABLES ||
+                 lookup->field == UA_NS0ID_JSONWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK ||
                  lookup->field == UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK ||
                  lookup->field == UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION);
             UA_NodeReferenceKind_iterate(rk, nested ? findSettingsParent : findPropertyParentTarget, lookup);
@@ -390,6 +392,20 @@ ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
     case UA_NS0ID_DATASETREADERTYPE_DATASETMETADATA:
         return UA_Variant_setScalarCopy(&value->value, &((UA_DataSetReader*)component)->config.dataSetMetaData,
                                         &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]);
+    case UA_NS0ID_JSONWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK:
+    case UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK: {
+        const UA_WriterGroupConfig *config = &((UA_WriterGroup*)component)->config;
+        UA_UInt32 mask = UA_WriterGroup_networkMessageContentMask(config);
+        const UA_DataType *type = config->encodingMimeType == UA_PUBSUB_ENCODING_JSON ?
+            &UA_TYPES[UA_TYPES_JSONNETWORKMESSAGECONTENTMASK] :
+            &UA_TYPES[UA_TYPES_UADPNETWORKMESSAGECONTENTMASK];
+        return UA_Variant_setScalarCopy(&value->value, &mask, type);
+    }
+    case UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION: {
+        const UA_WriterGroupConfig *config = &((UA_WriterGroup*)component)->config;
+        const UA_UadpWriterGroupMessageDataType *settings = UA_WriterGroup_uadpSettings(config);
+        return UA_Variant_setScalarCopy(&value->value, &settings->groupVersion, &UA_TYPES[UA_TYPES_UINT32]);
+    }
     case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL:
         return UA_Variant_setScalarCopy(&value->value, &((UA_WriterGroup*)component)->config.publishingInterval,
                                         &UA_TYPES[UA_TYPES_DURATION]);
@@ -441,16 +457,25 @@ WriteCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_UInt32 field = (UA_UInt32)(uintptr_t)nodeContext;
-    if(field != UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL)
+    UA_Boolean mask = field == UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK ||
+        field == UA_NS0ID_JSONWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK;
+    if(!mask && field != UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL)
         return UA_STATUSCODE_BADNOTWRITABLE;
     UA_WriterGroup *wg = (UA_WriterGroup*)propertyComponent(server, nodeId, field);
     if(!wg)
         return UA_STATUSCODE_BADNOTFOUND;
+    UA_PubSubManager *psm = getPSM(server);
     const UA_Variant *value = &data->value;
+    if(mask) {
+        if(!UA_Variant_isScalar(value) || value->type->typeKind != UA_DATATYPEKIND_UINT32)
+            return UA_STATUSCODE_BADTYPEMISMATCH;
+        return UA_WriterGroup_setNetworkMessageContentMask(psm, wg, *(UA_UInt32*)value->data);
+    }
+
     if(!UA_Variant_hasScalarType(value, &UA_TYPES[UA_TYPES_DURATION]) &&
        !UA_Variant_hasScalarType(value, &UA_TYPES[UA_TYPES_DOUBLE]))
         return UA_STATUSCODE_BADTYPEMISMATCH;
-    return UA_WriterGroup_setPublishingInterval(getPSM(server), wg, *(UA_Duration*)value->data);
+    return UA_WriterGroup_setPublishingInterval(psm, wg, *(UA_Duration*)value->data);
 }
 
 static UA_StatusCode
@@ -1357,76 +1382,63 @@ addSubscribedDataSetRepresentation(UA_Server *server,
 /**********************************************/
 
 static UA_StatusCode
-readContentMask(UA_Server *server, const UA_NodeId *sessionId,
-                void *sessionContext, const UA_NodeId *nodeId,
-                void *nodeContext, UA_Boolean includeSourceTimeStamp,
-                const UA_NumericRange *range, UA_DataValue *value) {
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(
-        server, nodeId, UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK);
-    if(!writerGroup)
-        return UA_STATUSCODE_BADNOTFOUND;
-    if((writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED &&
-        writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
-       writerGroup->config.messageSettings.content.decoded.type !=
-       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE])
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_UadpWriterGroupMessageDataType *wgm = (UA_UadpWriterGroupMessageDataType*)
-        writerGroup->config.messageSettings.content.decoded.data;
+addWriterGroupSettings(UA_Server *server, UA_WriterGroup *wg, UA_NodeId *settings) {
+    UA_Boolean json = wg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON;
+    UA_NodeId type = json ? UA_NS0ID(JSONWRITERGROUPMESSAGETYPE) :
+        UA_NS0ID(UADPWRITERGROUPMESSAGETYPE);
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", "MessageSettings");
+    UA_StatusCode res = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
+                                wg->head.identifier, UA_NS0ID(HASCOMPONENT),
+                                UA_QUALIFIEDNAME(0, "MessageSettings"), type, &attr,
+                                &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, settings);
+    UA_CHECK_STATUS(res, return res);
 
-    UA_Variant_setScalarCopy(&value->value, &wgm->networkMessageContentMask,
-                             &UA_TYPES[UA_TYPES_UADPNETWORKMESSAGECONTENTMASK]);
-    value->hasValue = true;
-    return UA_STATUSCODE_GOOD;
+    /* The reduced namespace has the objects but no property declarations. */
+    UA_NodeId mask = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "NetworkMessageContentMask"),
+                                         UA_NS0ID(HASPROPERTY), *settings);
+    if(!UA_NodeId_isNull(&mask)) {
+        UA_UInt32 field = json ? UA_NS0ID_JSONWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK :
+            UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK;
+        res = setPubSubPropertySource(server, mask, field, true);
+        if(res == UA_STATUSCODE_GOOD)
+            res = setPubSubAccessLevel(server, mask, UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
+        UA_NodeId_clear(&mask);
+        UA_CHECK_STATUS(res, return res);
+    }
+    if(json)
+        return UA_STATUSCODE_GOOD;
+
+    UA_NodeId version = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "GroupVersion"),
+                                            UA_NS0ID(HASPROPERTY), *settings);
+    if(!UA_NodeId_isNull(&version)) {
+        res = setPubSubPropertySource(server, version,
+                                      UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION, false);
+        if(res == UA_STATUSCODE_GOOD)
+            res = setPubSubAccessLevel(server, version, UA_ACCESSLEVELMASK_READ);
+        UA_NodeId_clear(&version);
+    }
+    return res;
 }
 
-static UA_StatusCode
-writeContentMask(UA_Server *server, const UA_NodeId *sessionId,
-                 void *sessionContext, const UA_NodeId *nodeId,
-                 void *nodeContext, const UA_NumericRange *range,
-                 const UA_DataValue *value) {
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(
-        server, nodeId, UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_NETWORKMESSAGECONTENTMASK);
-    if(!writerGroup)
+/* The settings ObjectType changes with the encoding. Keep the existing
+ * object until the replacement and its property callbacks are ready. */
+UA_StatusCode
+updateWriterGroupSettings(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+    UA_Server *server = psm->drv.server;
+    UA_NodeId old = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "MessageSettings"),
+                                        UA_NS0ID(HASCOMPONENT), wg->head.identifier);
+    if(UA_NodeId_isNull(&old))
         return UA_STATUSCODE_BADNOTFOUND;
-    if((writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED &&
-        writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
-       writerGroup->config.messageSettings.content.decoded.type !=
-       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE])
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_UadpWriterGroupMessageDataType *wgm = (UA_UadpWriterGroupMessageDataType*)
-        writerGroup->config.messageSettings.content.decoded.data;
-
-    if(!value->value.type)
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-    if(value->value.type->typeKind != UA_DATATYPEKIND_ENUM &&
-       value->value.type->typeKind != UA_DATATYPEKIND_INT32)
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    wgm->networkMessageContentMask = *(UA_UadpNetworkMessageContentMask*)value->value.data;
-    return UA_STATUSCODE_GOOD;
-}
-
-static UA_StatusCode
-readGroupVersion(UA_Server *server, const UA_NodeId *sessionId,
-                void *sessionContext, const UA_NodeId *nodeId,
-                void *nodeContext, UA_Boolean includeSourceTimeStamp,
-                const UA_NumericRange *range, UA_DataValue *value) {
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(
-        server, nodeId, UA_NS0ID_UADPWRITERGROUPMESSAGETYPE_GROUPVERSION);
-    if(!writerGroup)
-        return UA_STATUSCODE_BADNOTFOUND;
-    if((writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED &&
-        writerGroup->config.messageSettings.encoding != UA_EXTENSIONOBJECT_DECODED_NODELETE) ||
-       writerGroup->config.messageSettings.content.decoded.type !=
-       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE])
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_UadpWriterGroupMessageDataType *wgm = (UA_UadpWriterGroupMessageDataType*)
-        writerGroup->config.messageSettings.content.decoded.data;
-
-    UA_Variant_setScalarCopy(&value->value, &wgm->groupVersion,
-                             &UA_TYPES[UA_DATATYPEKIND_UINT32]);
-    value->hasValue = true;
-    return UA_STATUSCODE_GOOD;
+    UA_NodeId next = UA_NODEID_NULL;
+    UA_StatusCode res = addWriterGroupSettings(server, wg, &next);
+    if(res == UA_STATUSCODE_GOOD)
+        res = deletePubSubNode(psm, old);
+    if(res != UA_STATUSCODE_GOOD && !UA_NodeId_isNull(&next))
+        rollbackNode(server, next, &psm->drv);
+    UA_NodeId_clear(&next);
+    UA_NodeId_clear(&old);
+    return res;
 }
 
 UA_StatusCode
@@ -1500,49 +1512,11 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
     UA_Variant_setScalar(&value, &writerGroup->config.writerGroupId, &UA_TYPES[UA_TYPES_UINT16]);
     writeServerProperty(server, writerGroupIdNode, &value);
 
-    object_attr.displayName = UA_LOCALIZEDTEXT("", "MessageSettings");
-    retVal |= addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
-                      writerGroup->head.identifier, UA_NS0ID(HASCOMPONENT),
-                      UA_QUALIFIEDNAME(0, "MessageSettings"),
-                      UA_NS0ID(UADPWRITERGROUPMESSAGETYPE), &object_attr,
-                      &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
-                      NULL, NULL);
-
-    /* Find the variable with the content mask */
-
-    UA_NodeId messageSettingsId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "MessageSettings"),
-                            UA_NS0ID(HASCOMPONENT), writerGroup->head.identifier);
-    UA_NodeId contentMaskNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "NetworkMessageContentMask"),
-                            UA_NS0ID(HASPROPERTY), messageSettingsId);
-    if(!UA_NodeId_isNull(&contentMaskNode)) {
-        /* Set the callback */
-        UA_CallbackValueSource ds;
-        ds.read = readContentMask;
-        ds.write = writeContentMask;
-        retVal |= setVariableNode_callbackValueSourceEx(server, contentMaskNode, ds, NULL, true);
-
-        /* Make writable */
-        setPubSubAccessLevel(server, contentMaskNode,
-                                  UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_READ);
-    }
-    UA_NodeId_clear(&contentMaskNode);
-    UA_NodeId groupVersionNode =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "GroupVersion"),
-                            UA_NODEID_NUMERIC(0, UA_NS0ID_HASPROPERTY), messageSettingsId);
-    if(!UA_NodeId_isNull(&groupVersionNode)) {
-        /* Set the callback */
-        UA_CallbackValueSource ds;
-        ds.read = readGroupVersion;
-        ds.write = NULL;
-        retVal |= setVariableNode_callbackValueSourceEx(server, groupVersionNode, ds, NULL, true);
-
-        /* Read only */
-        setPubSubAccessLevel(server, groupVersionNode,
-                                  UA_ACCESSLEVELMASK_READ);
-    }
-    UA_NodeId_clear(&groupVersionNode);
+    UA_CHECK_STATUS(retVal, return retVal);
+    UA_NodeId settings = UA_NODEID_NULL;
+    retVal = addWriterGroupSettings(server, writerGroup, &settings);
+    UA_NodeId_clear(&settings);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     /* Add reference to methods */
     if(server->config.pubSubConfig.enableInformationModelMethods) {

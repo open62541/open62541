@@ -191,6 +191,9 @@ them advanced. In either case the next publication starts with a key frame.
 A PublishingInterval that cannot be scheduled is rejected with BadOutOfRange.
 Previously a running WriterGroup stopped publishing without an error.
 
+The MessageSettings of a WriterGroup in the information model now follow the
+configured encoding and show the defaults if no settings were provided.
+
 ### PubSub receive behavior
 
 Each DataSetReader becomes Operational with its own first compatible key

@@ -2956,6 +2956,14 @@
       <Reference ReferenceType="HasSubtype" IsForward="false">i=21104</Reference>
     </References>
   </UAObjectType>
+  <UAObjectType NodeId="i=21126" BrowseName="JsonWriterGroupMessageType">
+    <DisplayName>JsonWriterGroupMessageType</DisplayName>
+    <Category>PubSub Model JSON</Category>
+    <Documentation>https://reference.opcfoundation.org/v105/Core/docs/Part14/9.2.2/#9.2.2.1</Documentation>
+    <References>
+      <Reference ReferenceType="HasSubtype" IsForward="false">i=17998</Reference>
+    </References>
+  </UAObjectType>
   <UAObjectType NodeId="i=21142" BrowseName="BrokerDataSetReaderTransportType">
     <DisplayName>BrokerDataSetReaderTransportType</DisplayName>
     <Category>PubSub Model Broker</Category>

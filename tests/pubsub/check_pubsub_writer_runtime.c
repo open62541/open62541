@@ -2079,6 +2079,17 @@ sampleSibling(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
     ck_assert_uint_eq(UA_Server_writeValue(s, path.targets[0].targetId.nodeId, valueToWrite),
                       UA_STATUSCODE_GOOD);
     UA_BrowsePathResult_clear(&path);
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    UA_QualifiedName names[2] = {UA_QUALIFIEDNAME(0, "MessageSettings"),
+                                 UA_QUALIFIEDNAME(0, "NetworkMessageContentMask")};
+    path = UA_Server_browseSimplifiedBrowsePath(s, siblingId, 2, names);
+    ck_assert_uint_eq(path.targetsSize, 1);
+    UA_UInt32 mask = UA_UADPNETWORKMESSAGECONTENTMASK_PUBLISHERID;
+    UA_Variant_setScalar(&valueToWrite, &mask, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(s, path.targets[0].targetId.nodeId, valueToWrite),
+                      UA_STATUSCODE_GOOD);
+    UA_BrowsePathResult_clear(&path);
+#endif
 #endif
 
     /* The group of another connection has its own packets */
