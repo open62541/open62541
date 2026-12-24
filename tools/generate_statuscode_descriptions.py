@@ -5,17 +5,15 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import argparse
+import csv
 
 parser = argparse.ArgumentParser()
 parser.add_argument('statuscodes', help='path/to/Opc.Ua.StatusCodes.csv')
 parser.add_argument('outfile', help='outfile w/o extension')
 args = parser.parse_args()
 
-rows = []
-with open(args.statuscodes, encoding='utf8') as f:
-    lines = f.readlines()
-    for l in lines:
-        rows.append(tuple(l.strip().split(',')))
+with open(args.statuscodes, encoding='utf-8-sig', newline='') as f:
+    rows = [row for row in csv.reader(f) if row]
 
 fh = open(args.outfile + ".h", "w", encoding='utf8')
 fc = open(args.outfile + ".c", "w", encoding='utf8')
@@ -45,7 +43,7 @@ printh('''/** .. _statuscodes:
 ''')
 
 for row in rows:
-    printh("/* {} */\n#define UA_STATUSCODE_{} ((UA_StatusCode) {})\n".format(row[2][1:-1], row[0].upper(), row[1]))
+    printh("/* {} */\n#define UA_STATUSCODE_{} ((UA_StatusCode) {})\n".format(row[2], row[0].upper(), row[1]))
 
 printh('''/* Depending on the version of the schema, the following might be already defined: */
 #ifndef UA_STATUSCODE_GOOD
