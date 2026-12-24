@@ -992,15 +992,19 @@ START_TEST(checkServerAddReferenceToRemoteTarget) {
     UA_ExpandedNodeId target = UA_EXPANDEDNODEID_NUMERIC(1, 1000);
     target.serverIndex = 1;
 
+    /* References to a target on another server are not implemented:
+     * Browse never reports them, so adding one must not report success
+     * and leave behind a reference no client can see. */
     UA_StatusCode retval = UA_Server_addReference(
         server, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), target, true);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADNOTIMPLEMENTED);
 
+    /* Nothing was stored, so there is nothing to delete. */
     retval = UA_Server_deleteReference(
         server, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
         UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), true, target, true);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED);
 } END_TEST
 
 START_TEST(checkServerReadDataType) {
