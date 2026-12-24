@@ -494,10 +494,15 @@ removeAsyncServiceCall(UA_Client *client, AsyncServiceCall *ac);
 UA_UInt32
 __Client_nextRequestId(UA_Client *client) {
     UA_LOCK_ASSERT(&client->clientMutex);
+    /* An id can only be taken already after the counter has started over. Until
+     * then, don't walk all pending calls for every new request. */
     do {
-        if(++client->requestId == 0)
-            client->requestId++;
-    } while(__Client_AsyncService_find(client, client->requestId));
+        if(++client->requestId == 0) {
+            client->requestId = 1; /* Zero is not a valid id */
+            client->requestIdWrapped = true;
+        }
+    } while(client->requestIdWrapped &&
+            __Client_AsyncService_find(client, client->requestId));
     return client->requestId;
 }
 
