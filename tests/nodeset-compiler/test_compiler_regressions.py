@@ -22,6 +22,21 @@ from nodeset_compiler.backend_open62541_datatypes import CGenerator, makeCIdenti
 from nodeset_compiler.type_parser import EnumerationType, OpaqueType
 
 
+def test_statuscode_descriptions(tmp):
+    statuses = tmp / 'statuscodes.csv'
+    output = tmp / 'statuscodes'
+    description = 'The value is invalid, expected "Ready".'
+    with statuses.open('w', encoding='utf-8', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['BadExample', '0x80000000', description])
+        writer.writerow(['GoodExample', '0x00000000', 'Ready.'])
+    subprocess.run([sys.executable, str(ROOT / 'tools/generate_statuscode_descriptions.py'),
+                    str(statuses), str(output)], check=True)
+    header = output.with_suffix('.h').read_text(encoding='utf-8')
+    assert f'/* {description} */' in header
+    assert '/* Ready. */' in header
+
+
 def test_literals_and_opaque_metadata():
     value = ' leading ' + ('a\\b"c\n\r\\' * 140) + ' trailing '
     for length in (1, 2, 3, 5, 500):
@@ -147,6 +162,7 @@ def main():
         test_datatype_array_order(tmp)
         test_reference_dependencies(tmp)
         test_embedded_standard_structures(tmp)
+        test_statuscode_descriptions(tmp)
         uri = tmp / 'uris.xml'
         uri.write_text('<UANodeSet><NamespaceUris><Uri>urn:a</Uri><Uri>urn:a</Uri>'
                        '<Uri>urn:b</Uri></NamespaceUris><Other/></UANodeSet>')
