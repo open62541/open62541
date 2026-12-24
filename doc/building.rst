@@ -335,8 +335,6 @@ Detailed SDK Features
    - ``REDUCED``: Small namespace zero that passes the CTT.
    - ``FULL``: Full namespace zero generated from the official XML definitions.
 
-   The advanced build option ``UA_FILE_NS0`` can be used to override the XML
-   file used for namespace zero generation.
 
 **UA_ENABLE_DIAGNOSTICS**
    Enable diagnostics information exposed by the server. Enabled by default.
@@ -356,9 +354,11 @@ be visible in the cmake GUIs.
 **UA_ENABLE_STATUSCODE_DESCRIPTIONS**
    Compile the human-readable name of the StatusCodes into the binary. Enabled by default.
 
-**UA_ENABLE_FULL_NS0**
-   Use the full NS0 instead of a minimal Namespace 0 nodeset
-   ``UA_FILE_NS0`` is used to specify the file for NS0 generation from namespace0 folder. Default value is ``Opc.Ua.NodeSet2.xml``
+**UA_NODESET_DIR**
+   Specifies the directory containing the UA-Nodeset XML and schema definitions
+   used for namespace zero generation. It defaults to ``deps/ua-nodeset`` in the
+   source tree. The full namespace zero uses ``Opc.Ua.NodeSet2.xml`` from this
+   directory.
 
 PubSub Build Options
 ^^^^^^^^^^^^^^^^^^^^
