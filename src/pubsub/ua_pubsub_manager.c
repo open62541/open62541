@@ -777,6 +777,8 @@ UA_PubSubManager_stop(UA_ServerComponent *sc) {
 
 UA_StatusCode
 UA_PubSubManager_clear(UA_PubSubManager *psm) {
+    if(psm->notifyingState)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     if(psm->sc.state != UA_LIFECYCLESTATE_STOPPED) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
                      "Cannot delete the PubSubManager because "

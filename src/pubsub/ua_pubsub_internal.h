@@ -638,6 +638,7 @@ typedef ZIP_HEAD(UA_ReserveIdTree, UA_ReserveId) UA_ReserveIdTree;
 
 struct UA_PubSubManager {
     UA_ServerComponent sc;
+    UA_Boolean notifyingState;
 
     UA_Logger *logging; /* shortcut to sc->server.logging */
 
@@ -676,6 +677,19 @@ struct UA_PubSubManager {
 static UA_INLINE UA_PubSubManager *
 getPSM(UA_Server *server) {
     return (UA_PubSubManager*)getServerComponentByName(server, UA_STRING("pubsub"));
+}
+
+static UA_INLINE void
+UA_PubSubManager_notifyState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                             UA_StatusCode status) {
+    UA_Server *server = psm->sc.server;
+    if(server->config.pubSubConfig.stateChangeCallback) {
+        UA_Boolean nested = psm->notifyingState;
+        psm->notifyingState = true;
+        server->config.pubSubConfig.stateChangeCallback(server, head->identifier,
+                                                        head->state, status);
+        psm->notifyingState = nested;
+    }
 }
 
 UA_StatusCode
