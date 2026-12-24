@@ -2750,6 +2750,14 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
         return;
     }
 
+    /* The same holds for a target on another server. Browse never reports a
+     * reference to a remote target, so storing it would report success and
+     * leave the caller with a reference that no client can ever see. */
+    if(!UA_ExpandedNodeId_isLocal(&item->targetNodeId)) {
+        *retval = UA_STATUSCODE_BADNOTIMPLEMENTED;
+        return;
+    }
+
     /* Check the ReferenceType and get the index */
     const UA_Node *refType =
         UA_NODESTORE_GET_SELECTIVE(server, &item->referenceTypeId,
