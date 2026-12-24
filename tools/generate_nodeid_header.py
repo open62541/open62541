@@ -5,6 +5,7 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import argparse
+import csv
 
 parser = argparse.ArgumentParser()
 parser.add_argument('statuscodes', help='path/to/Opc.Ua.NodeIds.csv')
@@ -14,18 +15,13 @@ args = parser.parse_args()
 
 rows = []
 with open(args.statuscodes, encoding='utf-8-sig') as f:
-    lines = f.readlines()
-    for l in lines:
-        l = l.strip()
-        if not l:
+    for line in f:
+        line = line.strip()
+        if not line:
             continue
-        # Auto-detect separator: tab, semicolon, or comma
-        if '\t' in l:
-            parts = l.split('\t')
-        elif ';' in l:
-            parts = l.split(';')
-        else:
-            parts = l.split(',')
+        # Preserve per-row separator detection and let csv handle quoted fields.
+        delimiter = '\t' if '\t' in line else ';' if ';' in line else ','
+        parts = next(csv.reader([line], delimiter=delimiter, skipinitialspace=True))
         if len(parts) < 3:
             continue
         name, nodeid, nodeclass = parts[0], parts[1], parts[2]
