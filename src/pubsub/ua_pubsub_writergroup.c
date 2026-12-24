@@ -111,6 +111,77 @@ UA_WriterGroup_setPublishingInterval(UA_PubSubManager *psm, UA_WriterGroup *wg,
 }
 #endif
 
+const UA_UadpWriterGroupMessageDataType *
+UA_WriterGroup_uadpSettings(const UA_WriterGroupConfig *config) {
+    static const UA_UadpWriterGroupMessageDataType defaults = {0};
+    const UA_ExtensionObject *ms = &config->messageSettings;
+    if(!UA_ExtensionObject_hasDecodedType(ms, &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]))
+        return &defaults;
+    return (const UA_UadpWriterGroupMessageDataType*)ms->content.decoded.data;
+}
+
+UA_UInt32
+UA_WriterGroup_networkMessageContentMask(const UA_WriterGroupConfig *config) {
+    if(config->encodingMimeType != UA_PUBSUB_ENCODING_JSON)
+        return UA_WriterGroup_uadpSettings(config)->networkMessageContentMask;
+    const UA_ExtensionObject *ms = &config->messageSettings;
+    if(!UA_ExtensionObject_hasDecodedType(ms, &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]))
+        return UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+            UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER |
+            UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID;
+    const UA_JsonWriterGroupMessageDataType *json =
+        (const UA_JsonWriterGroupMessageDataType*)ms->content.decoded.data;
+    return json->networkMessageContentMask;
+}
+
+/* Require both JSON headers and reject fields the encoder cannot emit. */
+static UA_StatusCode
+validateJsonMask(UA_UInt32 mask) {
+    UA_UInt32 required = UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+        UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER;
+    UA_UInt32 supported = required | UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE |
+        UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID | UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID;
+    if((mask & required) != required || (mask & ~supported) != 0)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    return UA_STATUSCODE_GOOD;
+}
+
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+UA_WriterGroup_setNetworkMessageContentMask(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                                            UA_UInt32 mask) {
+    if(wg->head.deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    UA_WriterGroupConfig *config = &wg->config;
+    UA_Boolean json = config->encodingMimeType == UA_PUBSUB_ENCODING_JSON;
+    if(json) {
+        UA_StatusCode res = validateJsonMask(mask);
+        UA_CHECK_STATUS(res, return res);
+    }
+
+    /* Preserve implicit defaults on a read/write round trip. Allocate
+     * settings only for the first change and retain all other fields. */
+    if(mask == UA_WriterGroup_networkMessageContentMask(config))
+        return UA_STATUSCODE_GOOD;
+    UA_ExtensionObject *ms = &config->messageSettings;
+    if(ms->encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY) {
+        const UA_DataType *type = json ? &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE] :
+            &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE];
+        void *settings = UA_new(type);
+        if(!settings)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        UA_ExtensionObject_setValue(ms, settings, type);
+    }
+    void *settings = ms->content.decoded.data;
+    if(json)
+        ((UA_JsonWriterGroupMessageDataType*)settings)->networkMessageContentMask = mask;
+    else
+        ((UA_UadpWriterGroupMessageDataType*)settings)->networkMessageContentMask = mask;
+    psm->configChanges++;
+    return UA_STATUSCODE_GOOD;
+}
+#endif
+
 static UA_StatusCode
 validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead,
                           const UA_WriterGroupConfig *config) {
@@ -125,20 +196,12 @@ validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead
             return UA_STATUSCODE_BADTYPEMISMATCH;
         }
 
-        /* Require both JSON headers and reject fields the encoder cannot
-         * emit. The remaining mask bits select supported envelope layouts. */
-        const UA_JsonWriterGroupMessageDataType *settings =
-            (const UA_JsonWriterGroupMessageDataType*)ms->content.decoded.data;
-        UA_UInt32 mask = (UA_UInt32)settings->networkMessageContentMask;
-        UA_UInt32 required = UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
-            UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER;
-        UA_UInt32 supported = required | UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE |
-            UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID | UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID;
-        if((mask & required) != required || (mask & ~supported) != 0) {
+        UA_StatusCode res = validateJsonMask(UA_WriterGroup_networkMessageContentMask(config));
+        if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
                            "%SUnsupported content mask for JSON NetworkMessages",
                            logHead->logIdString);
-            return UA_STATUSCODE_BADNOTSUPPORTED;
+            return res;
         }
     } else if(hasSettings && config->encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
         if(!UA_ExtensionObject_hasDecodedType(ms,
@@ -508,16 +571,6 @@ uadpWriterSettings(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
     return (const UA_UadpDataSetWriterMessageDataType*)settings->content.decoded.data;
 }
 
-static const UA_UadpWriterGroupMessageDataType *
-uadpGroupSettings(const UA_WriterGroup *wg) {
-    const UA_ExtensionObject *settings = &wg->config.messageSettings;
-    if(!UA_ExtensionObject_hasDecodedType(settings,
-           &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]))
-        return NULL;
-    UA_assert(settings->content.decoded.data); /* Checked with the type */
-    return (const UA_UadpWriterGroupMessageDataType*)settings->content.decoded.data;
-}
-
 /* Zero if the writer can use any NetworkMessage of the PublishingInterval */
 static UA_UInt16
 writerNumber(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
@@ -535,10 +588,9 @@ hasPromotedFields(const UA_DataSetWriter *dsw) {
 static UA_UInt16
 writerOffset(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
     const UA_UadpDataSetWriterMessageDataType *settings = uadpWriterSettings(wg, dsw);
-    const UA_UadpWriterGroupMessageDataType *wgm = uadpGroupSettings(wg);
     if(!settings || hasPromotedFields(dsw) ||
-       (wgm && (wgm->networkMessageContentMask &
-                UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER)))
+       (UA_WriterGroup_uadpSettings(&wg->config)->networkMessageContentMask &
+        UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER))
         return 0;
     return settings->dataSetOffset;
 }
@@ -547,8 +599,8 @@ writerOffset(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
  * the number and offset of the writers first (Part 14, 6.3.1.1.3). */
 static UA_UInt64
 payloadOrder(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
-    const UA_UadpWriterGroupMessageDataType *wgm = uadpGroupSettings(wg);
-    if(wgm && wgm->dataSetOrdering != UA_DATASETORDERINGTYPE_UNDEFINED)
+    if(UA_WriterGroup_uadpSettings(&wg->config)->dataSetOrdering !=
+       UA_DATASETORDERINGTYPE_UNDEFINED)
         return dsw->config.dataSetWriterId;
     /* Zero wraps around and comes last */
     UA_UInt16 number = (UA_UInt16)(writerNumber(wg, dsw) - 1);
@@ -633,21 +685,11 @@ prepareJsonMessage(UA_WriterGroup *wg, UA_DataSetMessage *dsm,
     nm->payloadHeaderEnabled = true;
     nm->payload.dataSetMessages = dsm;
     nm->messageCount = (UA_Byte)eo->metaDataSize;
-    nm->publisherIdEnabled = true;
+    UA_UInt32 mask = UA_WriterGroup_networkMessageContentMask(&wg->config);
     nm->publisherId = wg->linkedConnection->config.publisherId;
-
-    /* Apply explicit JSON header and layout choices. Without message
-     * settings, keep the default envelope with a PublisherId and Messages
-     * array. */
-    if(UA_ExtensionObject_hasDecodedType(&wg->config.messageSettings,
-           &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE])) {
-        const UA_JsonWriterGroupMessageDataType *settings =
-            (const UA_JsonWriterGroupMessageDataType*)wg->config.messageSettings.content.decoded.data;
-        UA_UInt32 mask = (UA_UInt32)settings->networkMessageContentMask;
-        nm->publisherIdEnabled = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID) != 0;
-        nm->dataSetClassIdEnabled = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
-        nm->jsonSingleDataSetMessage = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE) != 0;
-    }
+    nm->publisherIdEnabled = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID) != 0;
+    nm->dataSetClassIdEnabled = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
+    nm->jsonSingleDataSetMessage = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE) != 0;
     UA_StatusCode classResult = setDataSetClassId(nm, writers, nm->messageCount);
     UA_CHECK_STATUS(classResult, return classResult);
 
@@ -705,13 +747,8 @@ prepareBinaryMessage(UA_PubSubManager *psm, UA_WriterGroup *wg,
     if(ctx->eo.metaDataSize > UA_NETWORKMESSAGE_MAXMESSAGECOUNT)
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_Byte dsmCount = (UA_Byte)ctx->eo.metaDataSize;
-    const UA_ExtensionObject *messageSettings = &wg->config.messageSettings;
-    const UA_UadpWriterGroupMessageDataType *wgm = NULL;
-    if(UA_ExtensionObject_hasDecodedType(messageSettings,
-           &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]))
-        wgm = (const UA_UadpWriterGroupMessageDataType*)messageSettings->content.decoded.data;
-
-    UA_UInt32 mask = wgm ? wgm->networkMessageContentMask : 0;
+    const UA_UadpWriterGroupMessageDataType *wgm = UA_WriterGroup_uadpSettings(&wg->config);
+    UA_UInt32 mask = wgm->networkMessageContentMask;
     nm->publisherIdEnabled =
         (mask & UA_UADPNETWORKMESSAGECONTENTMASK_PUBLISHERID) != 0;
     nm->groupHeaderEnabled =
@@ -776,7 +813,7 @@ prepareBinaryMessage(UA_PubSubManager *psm, UA_WriterGroup *wg,
     if(nm->groupHeader.sequenceNumberEnabled)
         nm->groupHeader.sequenceNumber = wg->sequenceNumber;
 
-    if(wgm && nm->groupHeader.groupVersionEnabled)
+    if(nm->groupHeader.groupVersionEnabled)
         nm->groupHeader.groupVersion = wgm->groupVersion;
 
     nm->groupHeader.writerGroupId = wg->config.writerGroupId;
@@ -924,21 +961,16 @@ writerLayout(const UA_WriterGroup *wg) {
         limit = UA_NETWORKMESSAGE_MAXMESSAGECOUNT;
 
     WriterLayout layout = {wg, limit, false, false};
-    const UA_ExtensionObject *ms = &wg->config.messageSettings;
-    const UA_UadpWriterGroupMessageDataType *uadp = uadpGroupSettings(wg);
-    if(uadp) {
-        layout.includeClassId = (uadp->networkMessageContentMask &
+    if(wg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON) {
+        UA_UInt32 mask = UA_WriterGroup_networkMessageContentMask(&wg->config);
+        layout.includeClassId = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
+        layout.single = (mask & UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE) != 0;
+    } else {
+        const UA_UadpWriterGroupMessageDataType *settings = UA_WriterGroup_uadpSettings(&wg->config);
+        layout.includeClassId = (settings->networkMessageContentMask &
                                  UA_UADPNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
         layout.single =
-            (uadp->dataSetOrdering == UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE);
-    } else if(UA_ExtensionObject_hasDecodedType(ms,
-                  &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE])) {
-        const UA_JsonWriterGroupMessageDataType *json =
-            (const UA_JsonWriterGroupMessageDataType*)ms->content.decoded.data;
-        layout.includeClassId = (json->networkMessageContentMask &
-                                 UA_JSONNETWORKMESSAGECONTENTMASK_DATASETCLASSID) != 0;
-        layout.single = (json->networkMessageContentMask &
-                         UA_JSONNETWORKMESSAGECONTENTMASK_SINGLEDATASETMESSAGE) != 0;
+            (settings->dataSetOrdering == UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE);
     }
     return layout;
 }
@@ -1613,6 +1645,39 @@ UA_Server_setWriterGroupEncryptionKeys(UA_Server *server, const UA_NodeId writer
     return res;
 }
 
+/* Everything that is replaced by a configuration update */
+typedef struct {
+    UA_WriterGroupConfig config;
+#ifdef UA_ENABLE_PUBSUB_SKS
+    UA_PubSubKeyStorage *keyStorage;
+#endif
+    UA_Boolean newKeys; /* Otherwise the group keeps its current keys */
+    void *securityPolicyContext;
+    UA_UInt32 securityTokenId;
+    UA_UInt32 nonceSequenceNumber;
+} WriterGroupSetup;
+
+/* Install the setup and keep the previous one in its place. A second call
+ * restores it. */
+static void
+swapSetup(UA_WriterGroup *wg, WriterGroupSetup *setup) {
+    WriterGroupSetup next = *setup;
+    setup->config = wg->config;
+    wg->config = next.config;
+#ifdef UA_ENABLE_PUBSUB_SKS
+    setup->keyStorage = wg->keyStorage;
+    wg->keyStorage = next.keyStorage;
+#endif
+    if(!next.newKeys)
+        return;
+    setup->securityPolicyContext = wg->securityPolicyContext;
+    wg->securityPolicyContext = next.securityPolicyContext;
+    setup->securityTokenId = wg->securityTokenId;
+    wg->securityTokenId = next.securityTokenId;
+    setup->nonceSequenceNumber = wg->nonceSequenceNumber;
+    wg->nonceSequenceNumber = next.nonceSequenceNumber;
+}
+
 UA_StatusCode
 UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
                                   const UA_WriterGroupConfig *config) {
@@ -1662,46 +1727,50 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
         }
     }
 
-    UA_WriterGroupConfig oldConfig = wg->config;
-    res = UA_WriterGroupConfig_copy(config, &wg->config);
-    if(res != UA_STATUSCODE_GOOD)
-        goto errout;
-
-    /* Validate the connection settings */
-    res = UA_WriterGroup_connect(psm, wg, true);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, wg,
-                            "Could not validate the connection parameters");
-        goto errout;
-    }
-
-#ifdef UA_ENABLE_PUBSUB_SKS
-    res = UA_PubSubKeyStorage_replaceForGroup(
-        psm, &wg->config.securityGroupId, wg->config.securityPolicy,
-        wg->config.securityMode, &wg->keyStorage);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
-        goto errout;
-    }
-#endif
-
     /* The keys belong to the previous policy and SecurityGroup. The group
      * needs new ones. */
-    if(wg->config.securityPolicy != oldConfig.securityPolicy ||
-       !UA_String_equal(&wg->config.securityGroupId, &oldConfig.securityGroupId)) {
-        UA_PubSubSecurityPolicy_releaseContext(oldConfig.securityPolicy,
-                                               &wg->securityPolicyContext);
-        wg->securityTokenId = 0;
+    WriterGroupSetup setup = {0};
+    setup.newKeys = wg->config.securityPolicy != config->securityPolicy ||
+        !UA_String_equal(&wg->config.securityGroupId, &config->securityGroupId);
+    res = UA_WriterGroupConfig_copy(config, &setup.config);
+#ifdef UA_ENABLE_PUBSUB_SKS
+    if(res == UA_STATUSCODE_GOOD) {
+        res = UA_PubSubKeyStorage_replaceForGroup(
+            psm, &config->securityGroupId, config->securityPolicy,
+            config->securityMode, &setup.keyStorage);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
     }
+#endif
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
-    UA_WriterGroupConfig_clear(&oldConfig);
+    /* The new setup is complete before the node callbacks run. Swap back if the
+     * update fails. */
+    swapSetup(wg, &setup);
+    res = UA_WriterGroup_connect(psm, wg, true);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_ERROR_PUBSUB(psm->logging, wg,
+                            "Could not validate the connection parameters");
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    if(res == UA_STATUSCODE_GOOD &&
+       wg->config.encodingMimeType != setup.config.encodingMimeType)
+        UA_WITH_PUBSUB_OWNER(server, res, updateWriterGroupSettings(psm, wg));
+#endif
+    if(wg->head.deleteFlag)
+        res = UA_STATUSCODE_BADNOTFOUND;
+    else if(res != UA_STATUSCODE_GOOD)
+        swapSetup(wg, &setup);
     psm->configChanges++;
-    unlockServer(server);
-    return UA_STATUSCODE_GOOD;
 
- errout:
-    UA_WriterGroupConfig_clear(&wg->config);
-    wg->config = oldConfig; /* Restore the old config */
+ cleanup:
+#ifdef UA_ENABLE_PUBSUB_SKS
+    if(setup.keyStorage)
+        UA_PubSubKeyStorage_detachKeyStorage(psm, setup.keyStorage);
+#endif
+    UA_PubSubSecurityPolicy_releaseContext(setup.config.securityPolicy,
+                                           &setup.securityPolicyContext);
+    UA_WriterGroupConfig_clear(&setup.config);
     unlockServer(server);
     return res;
 }

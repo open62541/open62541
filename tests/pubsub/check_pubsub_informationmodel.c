@@ -184,6 +184,257 @@ START_TEST(removeConnectionWithSharedGroup) {
     UA_NodeId_clear(&connection);
 } END_TEST
 
+static UA_NodeId
+writerSettings(UA_NodeId group) {
+    return findSingleChildNode(server, UA_QUALIFIEDNAME(0, "MessageSettings"),
+                               UA_NS0ID(HASCOMPONENT), group);
+}
+
+static void
+checkWriterSettings(UA_NodeId group, UA_Boolean json, UA_UInt32 mask, UA_UInt32 version) {
+    UA_NodeId settings = writerSettings(group);
+    UA_QualifiedName name = json ? UA_QUALIFIEDNAME(0, "JsonWriterGroupMessageType") :
+        UA_QUALIFIEDNAME(0, "UadpWriterGroupMessageType");
+    UA_NodeId type = findSingleChildNode(server, name, UA_NS0ID(HASTYPEDEFINITION), settings);
+    ck_assert_uint_eq(type.identifier.numeric, json ? UA_NS0ID_JSONWRITERGROUPMESSAGETYPE :
+                      UA_NS0ID_UADPWRITERGROUPMESSAGETYPE);
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    UA_NodeId id = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "NetworkMessageContentMask"),
+                                       UA_NS0ID(HASPROPERTY), settings);
+    UA_Variant value = {0};
+    ck_assert_uint_eq(UA_Server_readValue(server, id, &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value, &UA_TYPES[json ?
+        UA_TYPES_JSONNETWORKMESSAGECONTENTMASK : UA_TYPES_UADPNETWORKMESSAGECONTENTMASK]));
+    ck_assert_uint_eq(*(UA_UInt32*)value.data, mask);
+    UA_Variant_clear(&value);
+    UA_NodeId_clear(&id);
+    id = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "GroupVersion"),
+                             UA_NS0ID(HASPROPERTY), settings);
+    if(json) {
+        ck_assert(UA_NodeId_isNull(&id));
+    } else {
+        ck_assert_uint_eq(UA_Server_readValue(server, id, &value), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(*(UA_UInt32*)value.data, version);
+        UA_Variant_clear(&value);
+    }
+    UA_NodeId_clear(&id);
+#endif
+    UA_NodeId_clear(&type);
+    UA_NodeId_clear(&settings);
+}
+
+START_TEST(WriterGroupEffectiveSettings) {
+    UA_NodeId connection, group;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_WriterGroupConfig config = {0};
+    config.name = UA_STRING("Group");
+    config.publishingInterval = 10;
+    config.encodingMimeType = _i ? UA_PUBSUB_ENCODING_JSON : UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection, &config, &group),
+                      UA_STATUSCODE_GOOD);
+    UA_UInt32 headers = UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+        UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER;
+    UA_UInt32 defaultJson = headers | UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID;
+    checkWriterSettings(group, _i != 0, _i ? defaultJson : 0, 0);
+
+    UA_JsonWriterGroupMessageDataType json = {0};
+    UA_UadpWriterGroupMessageDataType uadp = {0};
+    if(_i) {
+        json.networkMessageContentMask = headers;
+        UA_ExtensionObject_setValueNoDelete(&config.messageSettings, &json,
+            &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]);
+    } else {
+        uadp.groupVersion = 42;
+        uadp.networkMessageContentMask = UA_UADPNETWORKMESSAGECONTENTMASK_GROUPHEADER;
+        UA_ExtensionObject_setValueNoDelete(&config.messageSettings, &uadp,
+            &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    }
+    UA_NodeId original = writerSettings(group);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, group, &config), UA_STATUSCODE_GOOD);
+    UA_NodeId updated = writerSettings(group);
+    ck_assert(UA_NodeId_equal(&updated, &original));
+    checkWriterSettings(group, _i != 0, _i ? headers : uadp.networkMessageContentMask, 42);
+    UA_NodeId_clear(&updated);
+
+#ifdef UA_ENABLE_JSON_ENCODING
+    /* Replacing the settings type requires permission to remove the old object. */
+    config.encodingMimeType = _i ? UA_PUBSUB_ENCODING_UADP : UA_PUBSUB_ENCODING_JSON;
+    UA_ExtensionObject_init(&config.messageSettings);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, original, UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, group, &config),
+                      UA_STATUSCODE_BADNODELETERIGHTS);
+    checkWriterSettings(group, _i != 0, _i ? headers : uadp.networkMessageContentMask, 42);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, original, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, group, &config), UA_STATUSCODE_GOOD);
+    checkWriterSettings(group, !_i, _i ? 0 : defaultJson, 0);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, original, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+#endif
+    UA_NodeId_clear(&original);
+    UA_NodeId_clear(&group);
+    UA_NodeId_clear(&connection);
+} END_TEST
+
+#ifdef UA_ENABLE_JSON_ENCODING
+static UA_NodeId nestedGroup;
+static int nestedAction;
+static UA_StatusCode nestedResult;
+
+/* Runs when the settings object with the new encoding is created */
+static UA_StatusCode
+changeGroupDuringUpdate(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                        const UA_NodeId *nodeId, void **nodeContext) {
+    int action = nestedAction;
+    nestedAction = -1;
+    if(action == 0 || action == 2) {
+        nestedResult = UA_Server_removeWriterGroup(s, nestedGroup);
+    } else if(action == 1 || action == 3) {
+        UA_WriterGroupConfig config;
+        ck_assert_uint_eq(UA_Server_getWriterGroupConfig(s, nestedGroup, &config),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_int_eq(config.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+        config.publishingInterval = 77;
+        nestedResult = UA_Server_updateWriterGroupConfig(s, nestedGroup, &config);
+        UA_WriterGroupConfig_clear(&config);
+    }
+    return (action > 1) ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_GOOD;
+}
+
+static size_t liveContexts;
+
+static UA_StatusCode
+newKeyContext(UA_PubSubSecurityPolicy *policy, const UA_ByteString *signingKey,
+              const UA_ByteString *encryptingKey, const UA_ByteString *keyNonce,
+              void **context) {
+    *context = policy;
+    liveContexts++;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+deleteKeyContext(UA_PubSubSecurityPolicy *policy, void *context) {
+    ck_assert_ptr_eq(policy, context);
+    liveContexts--;
+}
+
+/* Remove or update the group (0, 1) and also reject the new node (2, 3). The
+ * update also replaces the SecurityPolicy. The old keys only survive if the
+ * update is rolled back. */
+START_TEST(ChangeWriterGroupDuringUpdate) {
+    UA_NodeId connection;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_WriterGroupConfig config = {0};
+    config.name = UA_STRING("Group");
+    config.publishingInterval = 10;
+    config.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    UA_PubSubSecurityPolicy policies[2];
+    memset(policies, 0, sizeof(policies));
+    policies[0].newGroupContext = policies[1].newGroupContext = newKeyContext;
+    policies[0].deleteGroupContext = policies[1].deleteGroupContext = deleteKeyContext;
+    config.securityPolicy = &policies[0];
+    liveContexts = 0;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection, &config, &nestedGroup),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString key = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_setWriterGroupEncryptionKeys(server, nestedGroup, 1,
+                                                             key, key, key),
+                      UA_STATUSCODE_GOOD);
+    UA_GlobalNodeLifecycle lifecycle = {0};
+    if(server->config.nodeLifecycle)
+        lifecycle = *server->config.nodeLifecycle;
+    lifecycle.constructor = changeGroupDuringUpdate;
+    UA_GlobalNodeLifecycle *previous = server->config.nodeLifecycle;
+    server->config.nodeLifecycle = &lifecycle;
+    nestedAction = _i;
+    nestedResult = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    config.securityPolicy = &policies[1];
+    UA_StatusCode res = UA_Server_updateWriterGroupConfig(server, nestedGroup, &config);
+    server->config.nodeLifecycle = previous;
+    ck_assert_int_eq(nestedAction, -1);
+    ck_assert_uint_eq(nestedResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(liveContexts, _i == 3 ? 1 : 0);
+
+    UA_WriterGroupConfig current;
+    UA_StatusCode found = UA_Server_getWriterGroupConfig(server, nestedGroup, &current);
+    if(_i == 0 || _i == 2) {
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADNOTFOUND);
+        ck_assert_uint_eq(found, UA_STATUSCODE_BADNOTFOUND);
+    } else {
+        ck_assert_uint_eq(found, UA_STATUSCODE_GOOD);
+        if(_i == 1) {
+            ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+            ck_assert_int_eq(current.encodingMimeType, UA_PUBSUB_ENCODING_JSON);
+            ck_assert(current.publishingInterval == 77);
+        } else {
+            ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
+            ck_assert_int_eq(current.encodingMimeType, UA_PUBSUB_ENCODING_UADP);
+        }
+        ck_assert_ptr_eq(current.securityPolicy, &policies[_i == 1 ? 1 : 0]);
+        UA_WriterGroupConfig_clear(&current);
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(server, nestedGroup),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(liveContexts, 0);
+    }
+    UA_NodeId_clear(&nestedGroup);
+    UA_NodeId_clear(&connection);
+} END_TEST
+#endif
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+START_TEST(WriteWriterGroupMask) {
+    UA_NodeId connection, group;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_Boolean json = (_i == 2);
+    UA_WriterGroupConfig config = {0};
+    config.name = UA_STRING("Group");
+    config.publishingInterval = 10;
+    config.encodingMimeType = json ? UA_PUBSUB_ENCODING_JSON : UA_PUBSUB_ENCODING_UADP;
+    UA_UadpWriterGroupMessageDataType uadp = {0};
+    if(_i == 1) {
+        uadp.groupVersion = 73;
+        uadp.networkMessageContentMask = UA_UADPNETWORKMESSAGECONTENTMASK_GROUPHEADER;
+        UA_ExtensionObject_setValueNoDelete(&config.messageSettings, &uadp,
+            &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    }
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection, &config, &group),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId settings = writerSettings(group);
+    UA_NodeId id = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "NetworkMessageContentMask"),
+                                       UA_NS0ID(HASPROPERTY), settings);
+    /* Both the native mask and its wire representation must round-trip. */
+    UA_Variant value = {0};
+    ck_assert_uint_eq(UA_Server_readValue(server, id, &value), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_writeValue(server, id, value), UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&value);
+    UA_UInt32 mask = json ? UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
+        UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER :
+        UA_UADPNETWORKMESSAGECONTENTMASK_PUBLISHERID;
+    UA_Variant_setScalar(&value, &mask, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, id, value), UA_STATUSCODE_GOOD);
+    if(json) {
+        UA_UInt32 invalid = 0;
+        UA_Variant_setScalar(&value, &invalid, &UA_TYPES[UA_TYPES_UINT32]);
+        ck_assert_uint_eq(UA_Server_writeValue(server, id, value), UA_STATUSCODE_BADNOTSUPPORTED);
+    }
+    UA_Variant_setArray(&value, &mask, 1, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, id, value), UA_STATUSCODE_BADTYPEMISMATCH);
+    checkWriterSettings(group, json, mask, uadp.groupVersion);
+    UA_NodeId_clear(&id);
+    UA_NodeId_clear(&settings);
+    UA_NodeId_clear(&group);
+    UA_NodeId_clear(&connection);
+} END_TEST
+#endif
+
 START_TEST(removeWriterGroupReleasesSettings) {
     UA_NodeId connection, group;
     addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
@@ -783,6 +1034,19 @@ int main(void) {
 
     TCase *tc_add_pubsub_writergroupelements = tcase_create("PubSub WriterGroup check properties");
     tcase_add_checked_fixture(tc_add_pubsub_writergroupelements, setup, teardown);
+#ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_loop_test(tc_add_pubsub_writergroupelements, WriterGroupEffectiveSettings, 0, 2);
+    tcase_add_loop_test(tc_add_pubsub_writergroupelements, ChangeWriterGroupDuringUpdate, 0, 4);
+#else
+    tcase_add_test(tc_add_pubsub_writergroupelements, WriterGroupEffectiveSettings);
+#endif
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+# ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_loop_test(tc_add_pubsub_writergroupelements, WriteWriterGroupMask, 0, 3);
+# else
+    tcase_add_loop_test(tc_add_pubsub_writergroupelements, WriteWriterGroupMask, 0, 2);
+# endif
+#endif
     tcase_add_test(tc_add_pubsub_writergroupelements, ReadPublishIntervalAndCompareWithInternalValue);
     tcase_add_test(tc_add_pubsub_writergroupelements, WritePublishIntervalAndCompareWithInternalValue);
     tcase_add_loop_test(tc_add_pubsub_writergroupelements, WriteLivePublishingInterval, 0, 3);

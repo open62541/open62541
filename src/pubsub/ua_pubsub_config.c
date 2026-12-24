@@ -543,16 +543,15 @@ generateWriterGroupDataType(UA_PubSubManager *psm, const UA_WriterGroup *src,
 
     /* Files carry the encoding in MessageSettings. Materialize the default
      * envelope when the application left those settings implicit. */
-    UA_UadpWriterGroupMessageDataType uadp = {0};
+    UA_UadpWriterGroupMessageDataType uadp;
     UA_JsonWriterGroupMessageDataType json = {0};
     if(group.messageSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY) {
         if(src->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON) {
-            json.networkMessageContentMask = UA_JSONNETWORKMESSAGECONTENTMASK_NETWORKMESSAGEHEADER |
-                UA_JSONNETWORKMESSAGECONTENTMASK_DATASETMESSAGEHEADER |
-                UA_JSONNETWORKMESSAGECONTENTMASK_PUBLISHERID;
+            json.networkMessageContentMask = UA_WriterGroup_networkMessageContentMask(&src->config);
             UA_ExtensionObject_setValueNoDelete(&group.messageSettings, &json,
                 &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]);
         } else {
+            uadp = *UA_WriterGroup_uadpSettings(&src->config);
             UA_ExtensionObject_setValueNoDelete(&group.messageSettings, &uadp,
                 &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
         }
