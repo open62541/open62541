@@ -443,27 +443,14 @@ WriteCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
     UA_UInt32 field = (UA_UInt32)(uintptr_t)nodeContext;
     if(field != UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL)
         return UA_STATUSCODE_BADNOTWRITABLE;
-    UA_WriterGroup *writerGroup = (UA_WriterGroup*)propertyComponent(server, nodeId, field);
-    if(!writerGroup)
+    UA_WriterGroup *wg = (UA_WriterGroup*)propertyComponent(server, nodeId, field);
+    if(!wg)
         return UA_STATUSCODE_BADNOTFOUND;
-    UA_PubSubManager *psm = getPSM(server);
-    if(writerGroup->head.deleteFlag)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DURATION]) &&
-       !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DOUBLE]))
+    const UA_Variant *value = &data->value;
+    if(!UA_Variant_hasScalarType(value, &UA_TYPES[UA_TYPES_DURATION]) &&
+       !UA_Variant_hasScalarType(value, &UA_TYPES[UA_TYPES_DOUBLE]))
         return UA_STATUSCODE_BADTYPEMISMATCH;
-    UA_Duration interval = *((UA_Duration *) data->value.data);
-    if(interval <= 0.0)
-        return UA_STATUSCODE_BADOUTOFRANGE;
-
-    /* Apply the interval and reschedule publishing if the group is
-     * running. */
-    writerGroup->config.publishingInterval = interval;
-    if(writerGroup->head.state == UA_PUBSUBSTATE_OPERATIONAL) {
-        UA_WriterGroup_removePublishCallback(psm, writerGroup);
-        UA_WriterGroup_addPublishCallback(psm, writerGroup);
-    }
-    return UA_STATUSCODE_GOOD;
+    return UA_WriterGroup_setPublishingInterval(getPSM(server), wg, *(UA_Duration*)value->data);
 }
 
 static UA_StatusCode

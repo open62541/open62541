@@ -579,7 +579,13 @@ UA_WriterGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
 void
 UA_WriterGroup_clear(UA_WriterGroup *wg);
 
-/* Exposed so we can change the publish interval without having to stop */
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+UA_WriterGroup_setPublishingInterval(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                                     UA_Duration interval);
+#endif
+
+/* The built-in state machine owns the publishing timer. */
 UA_StatusCode
 UA_WriterGroup_addPublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg);
 

@@ -483,6 +483,128 @@ START_TEST(WritePublishIntervalAndCompareWithInternalValue){
         UA_Variant_clear(&value);
     } END_TEST
 
+static UA_StatusCode
+externalSchedule(UA_Server *s, UA_NodeId id, void *ctx,
+                 UA_PubSubState *state, UA_PubSubState target) {
+    *state = target;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+writeInterval(UA_NodeId property, UA_Duration interval) {
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &interval, &UA_TYPES[UA_TYPES_DURATION]);
+    return UA_Server_writeValue(server, property, value);
+}
+
+/* Zero, negative, shorter than a timer tick, not a number and beyond the
+ * range of the clock. */
+static void
+checkIntervalLimits(UA_NodeId property, const UA_WriterGroup *wg) {
+    const UA_Duration rejected[] = {0, -1, 0.00001, NAN, INFINITY, 1e15, 9e14};
+    UA_Duration before = wg->config.publishingInterval;
+    for(size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+        ck_assert_uint_eq(writeInterval(property, rejected[i]), UA_STATUSCODE_BADOUTOFRANGE);
+        ck_assert(wg->config.publishingInterval == before);
+    }
+}
+
+static UA_StatusCode
+failModifyTimer(UA_EventLoop *el, UA_UInt64 timerId, UA_Double interval_ms,
+                const UA_DateTime *baseTime, UA_TimerPolicy timerPolicy) {
+    return UA_STATUSCODE_BADOUTOFMEMORY;
+}
+
+START_TEST(WriteLivePublishingInterval) {
+    UA_NodeId connection, group;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_WriterGroupConfig config = {0};
+    config.name = UA_STRING("Group");
+    config.publishingInterval = 10;
+    UA_DateTime now = el->dateTime_nowMonotonic(el);
+    UA_DateTime base = now - 7 * UA_DATETIME_MSEC;
+    if(_i == 1)
+        ck_assert_uint_eq(UA_KeyValueMap_setScalar(&config.groupProperties,
+            UA_QUALIFIEDNAME(0, "__publish-basetime"), &base, &UA_TYPES[UA_TYPES_DATETIME]),
+            UA_STATUSCODE_GOOD);
+    if(_i == 2)
+        config.customStateMachine = externalSchedule;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection, &config, &group),
+                      UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&config.groupProperties);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, connection), UA_STATUSCODE_GOOD);
+    UA_NodeId interval = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishingInterval"),
+                                             UA_NS0ID(HASPROPERTY), group);
+    UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), group);
+    checkIntervalLimits(interval, wg);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, group), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    UA_UInt64 timer = wg->publishCallbackId;
+    if(_i != 2) {
+        /* Rejected values and scheduling failures must preserve the old
+         * deadline as well as the configured interval. */
+        ck_assert_uint_ne(timer, 0);
+        UA_DateTime deadline = el->nextTimer(el);
+        checkIntervalLimits(interval, wg);
+        UA_StatusCode (*modifyTimer)(UA_EventLoop*, UA_UInt64, UA_Double,
+                                     const UA_DateTime*, UA_TimerPolicy) = el->modifyTimer;
+        el->modifyTimer = failModifyTimer;
+        ck_assert_uint_eq(writeInterval(interval, 20), UA_STATUSCODE_BADOUTOFMEMORY);
+        el->modifyTimer = modifyTimer;
+        ck_assert_uint_eq(wg->publishCallbackId, timer);
+        ck_assert(wg->config.publishingInterval == 10);
+        ck_assert(el->nextTimer(el) == deadline);
+    } else {
+        /* A realtime application supplies its own scheduler. */
+        ck_assert_uint_eq(timer, 0);
+        checkIntervalLimits(interval, wg);
+    }
+    ck_assert_uint_eq(writeInterval(interval, 20), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(wg->publishCallbackId, timer);
+    ck_assert(wg->config.publishingInterval == 20);
+    if(_i != 2) {
+        UA_DateTime deadline = now + (_i ? 13 : 20) * UA_DATETIME_MSEC;
+        ck_assert(el->nextTimer(el) == deadline);
+        /* Writing the same value again keeps the deadline */
+        UA_fakeSleep(5);
+        ck_assert_uint_eq(writeInterval(interval, 20), UA_STATUSCODE_GOOD);
+        ck_assert(el->nextTimer(el) == deadline);
+    }
+    UA_NodeId_clear(&interval);
+    UA_NodeId_clear(&group);
+    UA_NodeId_clear(&connection);
+} END_TEST
+
+/* Native configurations and files can carry any interval. The built-in state
+ * machine rejects it on activation. A corrected value permits a retry. */
+START_TEST(EnableInvalidPublishingInterval) {
+    const UA_Duration invalid[] = {0, 0.00001, NAN, 9e14};
+    UA_NodeId connection, group;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_WriterGroupConfig config = {0};
+    config.name = UA_STRING("Group");
+    config.publishingInterval = invalid[_i];
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection, &config, &group),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, connection), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, group), UA_STATUSCODE_BADOUTOFRANGE);
+    UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), group);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(wg->publishCallbackId, 0);
+
+    UA_NodeId interval = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishingInterval"),
+                                             UA_NS0ID(HASPROPERTY), group);
+    ck_assert_uint_eq(writeInterval(interval, 20), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, group), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    UA_NodeId_clear(&interval);
+    UA_NodeId_clear(&group);
+    UA_NodeId_clear(&connection);
+} END_TEST
+
 START_TEST(ReadAddressAndCompareWithInternalValue){
         setupBasicPubSubConfiguration();
         UA_NodeId address = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "Address"),
@@ -663,6 +785,8 @@ int main(void) {
     tcase_add_checked_fixture(tc_add_pubsub_writergroupelements, setup, teardown);
     tcase_add_test(tc_add_pubsub_writergroupelements, ReadPublishIntervalAndCompareWithInternalValue);
     tcase_add_test(tc_add_pubsub_writergroupelements, WritePublishIntervalAndCompareWithInternalValue);
+    tcase_add_loop_test(tc_add_pubsub_writergroupelements, WriteLivePublishingInterval, 0, 3);
+    tcase_add_loop_test(tc_add_pubsub_writergroupelements, EnableInvalidPublishingInterval, 0, 4);
 
     TCase *tc_add_pubsub_pubsubconnectionelements = tcase_create("PubSub Connection check properties");
     tcase_add_checked_fixture(tc_add_pubsub_pubsubconnectionelements, setup, teardown);
