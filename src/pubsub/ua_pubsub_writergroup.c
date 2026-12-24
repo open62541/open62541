@@ -37,14 +37,19 @@ static UA_StatusCode
 UA_WriterGroup_connect(UA_PubSubManager *psm, UA_WriterGroup *wg,
                        UA_Boolean validate);
 
-UA_StatusCode
-UA_WriterGroup_addPublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+/* The interval must span at least one timer tick. Limit it to half the
+ * DateTime range so adding it to the current time cannot overflow. The
+ * comparison also rejects NaN. */
+static UA_Boolean
+validPublishingInterval(UA_Duration interval) {
+    UA_Double ticks = interval * (UA_Double)UA_DATETIME_MSEC;
+    return ticks >= 1.0 && ticks < (UA_Double)(UA_INT64_MAX / 2);
+}
+
+/* Starting and rescheduling a publisher use the same phase and policy. */
+static UA_StatusCode
+schedulePublish(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_Duration interval) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    /* Already registered */
-    if(wg->publishCallbackId != 0)
-        return UA_STATUSCODE_GOOD;
-
     const UA_DateTime *baseTime = (const UA_DateTime *)
         UA_KeyValueMap_getScalar(&wg->config.groupProperties,
                                  UA_QUALIFIEDNAME(0, "__publish-basetime"),
@@ -52,12 +57,23 @@ UA_WriterGroup_addPublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     UA_TimerPolicy timerPolicy = baseTime ?
         UA_TIMERPOLICY_BASETIME : UA_TIMERPOLICY_CURRENTTIME;
 
-    /* Use EventLoop for cyclic callbacks */
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
-    return el->addTimer(el, UA_WriterGroup_publishCallback,
-                        psm, wg, wg->config.publishingInterval,
-                        baseTime, timerPolicy,
-                        &wg->publishCallbackId);
+    if(wg->publishCallbackId)
+        return el->modifyTimer(el, wg->publishCallbackId, interval, baseTime, timerPolicy);
+    return el->addTimer(el, UA_WriterGroup_publishCallback, psm, wg, interval,
+                        baseTime, timerPolicy, &wg->publishCallbackId);
+}
+
+UA_StatusCode
+UA_WriterGroup_addPublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+    if(wg->publishCallbackId)
+        return UA_STATUSCODE_GOOD;
+    if(!validPublishingInterval(wg->config.publishingInterval)) {
+        UA_LOG_ERROR_PUBSUB(psm->logging, wg, "The PublishingInterval of %f ms "
+                            "cannot be scheduled", wg->config.publishingInterval);
+        return UA_STATUSCODE_BADOUTOFRANGE;
+    }
+    return schedulePublish(psm, wg, wg->config.publishingInterval);
 }
 
 void
@@ -69,6 +85,31 @@ UA_WriterGroup_removePublishCallback(UA_PubSubManager *psm, UA_WriterGroup *wg) 
         el->removeTimer(el, wg->publishCallbackId);
     wg->publishCallbackId = 0;
 }
+
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+UA_StatusCode
+UA_WriterGroup_setPublishingInterval(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                                     UA_Duration interval) {
+    if(wg->head.deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    if(!validPublishingInterval(interval))
+        return UA_STATUSCODE_BADOUTOFRANGE;
+
+    /* Writing the same value again must not delay the next publication */
+    if(interval == wg->config.publishingInterval)
+        return UA_STATUSCODE_GOOD;
+
+    /* Only the built-in state machine starts a timer. An interval write
+     * can adjust an existing timer, never take over a custom scheduler.
+     * On failure the old timer and configuration remain in effect. */
+    if(wg->publishCallbackId) {
+        UA_StatusCode res = schedulePublish(psm, wg, interval);
+        UA_CHECK_STATUS(res, return res);
+    }
+    wg->config.publishingInterval = interval;
+    return UA_STATUSCODE_GOOD;
+}
+#endif
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 static UA_StatusCode

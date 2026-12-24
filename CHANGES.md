@@ -188,6 +188,9 @@ A packet rejected before transport handoff leaves the publication timestamp
 and sequence numbers unchanged. A transport error after handoff leaves
 them advanced. In either case the next publication starts with a key frame.
 
+A PublishingInterval that cannot be scheduled is rejected with BadOutOfRange.
+Previously a running WriterGroup stopped publishing without an error.
+
 ### PubSub receive behavior
 
 Each DataSetReader becomes Operational with its own first compatible key
