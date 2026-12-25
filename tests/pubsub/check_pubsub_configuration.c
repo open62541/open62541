@@ -442,6 +442,33 @@ START_TEST(DisabledParentPreservesChildEnabledIntent) {
     UA_ByteString_clear(&input);
 } END_TEST
 
+/* Clients can reserve ids before replacing the configuration. The
+ * replacement releases them, and new ids can be reserved afterwards. */
+START_TEST(ReservedIdsAreReleasedWithConfiguration) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_Server_writePubSubConfigurationToByteString(server, &buf),
+                      UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 2; i++) {
+        UA_UInt16 *groupIds = NULL, *writerIds = NULL;
+        lockServer(server);
+        UA_StatusCode res = UA_PubSubManager_reserveIds(
+            psm, server->adminSession.sessionId, 2, 2,
+            UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp"),
+            &groupIds, &writerIds);
+        unlockServer(server);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_ptr_nonnull(ZIP_ROOT(&psm->reserveIds));
+        UA_free(groupIds);
+        UA_free(writerIds);
+
+        ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(server, buf),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_ptr_null(ZIP_ROOT(&psm->reserveIds));
+    }
+    UA_ByteString_clear(&buf);
+} END_TEST
+
 START_TEST(FileConfigurationRejectsNullArguments) {
     UA_ByteString empty = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(UA_Server_loadPubSubConfigFromByteString(NULL, empty),
@@ -1371,6 +1398,7 @@ int main(void) {
     tcase_add_test(tc_pubsub_file_configuration, AddPublisherUsingBinaryFile);
     tcase_add_test(tc_pubsub_file_configuration, AddSubscriberUsingBinaryFile);
     tcase_add_test(tc_pubsub_file_configuration, SaveEmptyConfiguration);
+    tcase_add_test(tc_pubsub_file_configuration, ReservedIdsAreReleasedWithConfiguration);
     tcase_add_test(tc_pubsub_file_configuration,
                    SaveConfigurationWithEmptyComponents);
     tcase_add_test(tc_pubsub_file_configuration, DataSetWriterTransportSettingsAreCopied);
