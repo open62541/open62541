@@ -1525,18 +1525,7 @@ UA_Server_addWriterGroup(UA_Server *server, const UA_NodeId connection,
 
 UA_StatusCode
 UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId writerGroup) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_PubSubManager *psm = getPSM(server);
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
-    if(wg)
-        res = UA_PubSubComponent_requestRemove(psm, &wg->head);
-    else
-        res = UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return res;
+    return removeComponentById(server, writerGroup, UA_PUBSUBCOMPONENT_WRITERGROUP);
 }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
@@ -1579,17 +1568,7 @@ UA_Server_getWriterGroupConfig(UA_Server *server, const UA_NodeId writerGroup,
 UA_StatusCode
 UA_Server_getWriterGroupState(UA_Server *server, const UA_NodeId wgId,
                               UA_PubSubState *state) {
-    if(!server || !state)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), wgId);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(wg)
-        *state = wg->head.state;
-    else
-        res = UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return res;
+    return getComponentStateById(server, wgId, UA_PUBSUBCOMPONENT_WRITERGROUP, state);
 }
 
 UA_StatusCode
@@ -1678,38 +1657,13 @@ swapSetup(UA_WriterGroup *wg, WriterGroupSetup *setup) {
     wg->nonceSequenceNumber = next.nonceSequenceNumber;
 }
 
-UA_StatusCode
-UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
-                                  const UA_WriterGroupConfig *config) {
-    if(!server || !config)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, wgId);
-    if(!wg) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    if(wg->head.deleteFlag) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    }
-
-    if(UA_PubSubState_isEnabled(wg->head.state)) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, wg,
-                            "The WriterGroup must be disabled to update the config");
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
+static UA_StatusCode
+updateWriterGroupConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                        const UA_WriterGroupConfig *config) {
     /* Validate the new configuration */
     UA_StatusCode res = validateWriterGroupConfig(psm, &wg->head, config);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(res != UA_STATUSCODE_GOOD)
         return res;
-    }
 
     /* The settings of the writers must match the new encoding */
     if(config->encodingMimeType != wg->config.encodingMimeType) {
@@ -1721,7 +1675,6 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
                 UA_LOG_WARNING_PUBSUB(psm->logging, writer,
                                       "The message settings do not match the "
                                       "new encoding of the group");
-                unlockServer(server);
                 return res;
             }
         }
@@ -1755,7 +1708,7 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
     if(res == UA_STATUSCODE_GOOD &&
        wg->config.encodingMimeType != setup.config.encodingMimeType)
-        UA_WITH_PUBSUB_OWNER(server, res, updateWriterGroupSettings(psm, wg));
+        UA_WITH_PUBSUB_OWNER(psm->drv.server, res, updateWriterGroupSettings(psm, wg));
 #endif
     if(wg->head.deleteFlag)
         res = UA_STATUSCODE_BADNOTFOUND;
@@ -1771,6 +1724,20 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     UA_PubSubSecurityPolicy_releaseContext(setup.config.securityPolicy,
                                            &setup.securityPolicyContext);
     UA_WriterGroupConfig_clear(&setup.config);
+    return res;
+}
+
+UA_StatusCode
+UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
+                                  const UA_WriterGroupConfig *config) {
+    if(!server || !config)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, wgId);
+    UA_StatusCode res = checkComponentUpdate(psm, (UA_PubSubComponentHead*)wg);
+    if(res == UA_STATUSCODE_GOOD)
+        res = updateWriterGroupConfig(psm, wg, config);
     unlockServer(server);
     return res;
 }

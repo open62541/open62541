@@ -705,24 +705,9 @@ UA_Server_addPubSubConnection(UA_Server *server,
     return res;
 }
 
-static UA_StatusCode
-removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
-    if(!c)
-        return UA_STATUSCODE_BADNOTFOUND;
-    return UA_PubSubComponent_requestRemove(psm, &c->head);
-}
-
 UA_StatusCode
 UA_Server_removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
-    if(!server)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    lockServer(server);
-    UA_StatusCode res = removePubSubConnection(server, cId);
-    unlockServer(server);
-    return res;
+    return removeComponentById(server, cId, UA_PUBSUBCOMPONENT_CONNECTION);
 }
 
 UA_StatusCode
@@ -747,36 +732,9 @@ UA_Server_processPubSubConnectionReceive(UA_Server *server,
     return res;
 }
 
-UA_StatusCode
-UA_Server_updatePubSubConnectionConfig(UA_Server *server,
-                                       const UA_NodeId connectionId,
-                                       const UA_PubSubConnectionConfig *config) {
-    if(!server || !config)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
-
-    /* Find the connection */
-    UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
-    if(!c) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    if(c->head.deleteFlag) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    }
-
-    /* Verify the connection is disabled */
-    if(UA_PubSubState_isEnabled(c->head.state)) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, c,
-                            "The PubSubConnection must be disabled to update the config");
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
+static UA_StatusCode
+updateConnectionConfig(UA_PubSubManager *psm, UA_PubSubConnection *c,
+                       const UA_PubSubConnectionConfig *config) {
     UA_PubSubConnectionConfig oldConfig = c->config;
     UA_StatusCode res = UA_PubSubConnectionConfig_copy(config, &c->config);
     if(res != UA_STATUSCODE_GOOD)
@@ -791,13 +749,27 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
 
     UA_PubSubConnectionConfig_clear(&oldConfig);
     psm->configChanges++;
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 
  errout:
     /* Restore the old config */
     UA_PubSubConnectionConfig_clear(&c->config);
     c->config = oldConfig;
+    return res;
+}
+
+UA_StatusCode
+UA_Server_updatePubSubConnectionConfig(UA_Server *server,
+                                       const UA_NodeId connectionId,
+                                       const UA_PubSubConnectionConfig *config) {
+    if(!server || !config)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
+    UA_StatusCode res = checkComponentUpdate(psm, (UA_PubSubComponentHead*)c);
+    if(res == UA_STATUSCODE_GOOD)
+        res = updateConnectionConfig(psm, c, config);
     unlockServer(server);
     return res;
 }
