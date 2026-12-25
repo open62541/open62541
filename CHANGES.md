@@ -31,6 +31,9 @@ frame. Other messages no longer start a waiting reader.
 Receiving a packet on an established channel no longer triggers
 `beforeStateChangeCallback` or the channel owner's custom state machine.
 
+While a connection dispatches a packet, removing it or adding or removing
+its ReaderGroups and DataSetReaders returns BadInvalidState.
+
 A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts.
 

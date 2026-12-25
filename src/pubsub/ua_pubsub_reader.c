@@ -384,7 +384,7 @@ commitNetworkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
     if(!nm->groupHeaderEnabled || !nm->groupHeader.sequenceNumberEnabled)
         return;
     UA_ReaderStream *stream = acceptStream(reader, nm, NETWORK_STREAM, receiveTime(psm));
-    if(stream && checkSequence(stream, nm->groupHeader.sequenceNumber, 16) != SEQUENCE_REJECT) {
+    if(stream) {
         stream->sequenceNumber = nm->groupHeader.sequenceNumber;
         stream->hasSequence = true;
     }
@@ -482,7 +482,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     if(!rg)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    if(rg->deleteFlag)
+    if(rg->deleteFlag || rg->linkedConnection->receiveQueue)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     if(UA_PubSubState_isEnabled(rg->head.state)) {
@@ -591,6 +591,9 @@ UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
 
     UA_ReaderGroup *rg = dsr->linkedReaderGroup;
     UA_assert(rg);
+
+    if(rg->linkedConnection->receiveQueue)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
     /* Check if the ReaderGroup is enabled */
     if(UA_PubSubState_isEnabled(rg->head.state)) {
@@ -863,6 +866,7 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     /* Stack exhaustion still requires local cleanup. */
     if(res != UA_STATUSCODE_GOOD) {
         UA_PubSubComponent_failStateChange(&dsr->head);
+        dsr->processing = false;
         if(dsr->head.state == UA_PUBSUBSTATE_ERROR) {
             dsr->hasReceived = false;
             UA_DataSetReader_stop(psm, dsr);
@@ -947,6 +951,8 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     }
 
  finalize_state_machine:
+    if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
+        dsr->processing = false;
     /* A stopped reader waits for a new key frame once it is enabled again.
      * Forget stream history on disable, retain it across receive timeouts. */
     if(!UA_PubSubState_isEnabled(dsr->head.state))
@@ -1225,7 +1231,7 @@ writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
         UA_LOG_INFO_PUBSUB(psm->logging, reader, "Error writing field %u: %s",
                            (unsigned)index, UA_StatusCode_name(res));
         res = UA_STATUSCODE_GOOD; /* Other targets can still be writable */
-    } else if(usable && reader->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
+    } else if(usable && reader->processing &&
               tv->overrideValueHandling == UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE) {
         res = storeLastUsableValue(reader, index, &wv.value);
     }
@@ -1253,7 +1259,7 @@ deliverMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr, UA_DataSetMessage *
         const UA_DataValue *field = deltaFrame ? &msg->data.deltaFrameFields[i].value :
             &msg->data.keyFrameFields[i];
         UA_StatusCode res = writeTarget(psm, dsr, index, field);
-        if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
+        if(!dsr->processing)
             return false;
         if(res != UA_STATUSCODE_GOOD) {
             UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR, res);
@@ -1275,14 +1281,10 @@ recordMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     if(!stream)
         return false;
     if(msg->header.dataSetMessageSequenceNrEnabled) {
-        /* A nested delivery may already have advanced this stream. */
-        SequenceResult seq = writerSequence(dsr, stream, &msg->header);
-        if(seq == SEQUENCE_REJECT)
-            return true;
         /* A keep-alive advertises the NEXT data number. A gap means
          * data was lost, even when the missing delta never arrives. */
         if(msg->header.dataSetMessageType == UA_DATASETMESSAGE_KEEPALIVE) {
-            if(seq == SEQUENCE_GAP)
+            if(writerSequence(dsr, stream, &msg->header) == SEQUENCE_GAP)
                 stream->remainingDeltas = 0;
             return true;
         }
@@ -1314,18 +1316,17 @@ processDataSetMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     if(!matchMessage(psm, dsr, nm, writerId, msg))
         return false;
 
-    /* Activation enters its own session. A callback can change the
-     * configuration or deliver another packet before we resume. */
-    if(waiting && (!startReader(psm, dsr) || !checkNetworkSequence(psm, dsr, nm) ||
-                   !matchMessage(psm, dsr, nm, writerId, msg)))
+    /* State transitions enter their own sessions. Resolve the delivery
+     * session and recheck the layout after any activation callbacks. */
+    if(waiting && (!startReader(psm, dsr) || !dsr->processing ||
+                   !compatibleMessage(psm, dsr, msg)))
         return false;
     UA_Server *server = psm->drv.server;
     if(UA_PubSubComponent_pushSession(server, &dsr->head) != UA_STATUSCODE_GOOD)
         return false;
     UA_Boolean accepted = deliverMessage(psm, dsr, msg);
     popSession(server);
-    return accepted && dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
-        recordMessage(psm, dsr, nm, writerId, msg);
+    return accepted && dsr->processing && recordMessage(psm, dsr, nm, writerId, msg);
 }
 
 UA_Boolean
@@ -1339,6 +1340,7 @@ UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
         return false;
 
     UA_Boolean processed = false;
+    reader->processing = true;
     for(size_t i = 0; i < nm->messageCount; i++) {
         /* Headerless messages use the configured writer as stream identity. */
         UA_UInt16 writerId = nm->payloadHeaderEnabled ? nm->dataSetWriterIds[i] :
@@ -1347,7 +1349,14 @@ UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
             continue;
         if(processDataSetMessage(psm, reader, nm, writerId, &nm->payload.dataSetMessages[i]))
             processed = true;
+
+        /* A callback may disable and immediately re-enable this reader.
+         * Neither the remaining payloads nor the old packet number belong
+         * to the new activation, even if an earlier payload succeeded. */
+        if(!reader->processing)
+            return false;
     }
+    reader->processing = false;
     if(processed)
         commitNetworkSequence(psm, reader, nm);
     return processed;

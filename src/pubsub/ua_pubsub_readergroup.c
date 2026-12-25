@@ -111,7 +111,7 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
-    if(c->deleteFlag)
+    if(c->deleteFlag || c->receiveQueue)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     UA_StatusCode retval =
@@ -232,6 +232,9 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 
     UA_PubSubConnection *connection = rg->linkedConnection;
     UA_assert(connection);
+
+    if(connection->receiveQueue)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
     UA_StatusCode res;
     if(rg->deleteFlag)
@@ -455,11 +458,10 @@ UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
        rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
         return false;
 
-    /* Safe iteration. The current Reader might be deleted in the ReaderGroup
-     * _setPubSubState callback. */
+    /* The dispatch guard prevents removal of the group and its readers. */
     UA_Boolean processed = false;
-    UA_DataSetReader *reader, *reader_tmp;
-    LIST_FOREACH_SAFE(reader, &rg->readers, listEntry, reader_tmp) {
+    UA_DataSetReader *reader;
+    LIST_FOREACH(reader, &rg->readers, listEntry) {
         if(UA_DataSetReader_process(psm, reader, nm))
             processed = true;
     }
@@ -1004,10 +1006,7 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    res = UA_ReaderGroup_receive(psm, rg, msg);
-    if(UA_StatusCode_isBad(res))
-        UA_LOG_WARNING_PUBSUB(psm->logging, rg,
-                              "Verify, decrypt and decode network message failed");
+    UA_PubSubConnection_process(psm, rg->linkedConnection, rg, msg);
     unlockServer(server);
 }
 

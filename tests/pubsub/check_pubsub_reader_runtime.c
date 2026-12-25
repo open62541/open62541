@@ -242,6 +242,61 @@ START_TEST(FailedGroupActivation) {
     UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
 } END_TEST
 
+static UA_ByteString newerPacket;
+
+static void
+receiveDuringActivation(UA_Server *s, UA_NodeId id, UA_PubSubState state,
+                        UA_StatusCode reason) {
+    if(state != UA_PUBSUBSTATE_OPERATIONAL || !UA_NodeId_equal(&id, &reader->head.identifier))
+        return;
+    s->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(UA_Server_removeDataSetReader(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(s, readerGroup->head.identifier),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    injectPacket(newerPacket);
+    /* Activation belongs to the outer packet. Neither packet has written yet. */
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+}
+
+static UA_NodeId nestedCaller;
+static unsigned targetWrites;
+static UA_Boolean interruptWrite;
+static UA_Boolean stopOnWrite;
+static UA_ByteString followingPacket;
+
+static void
+receiveDuringWrite(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                   const UA_NodeId *nodeId, void *nodeContext,
+                   const UA_NumericRange *range, const UA_DataValue *value) {
+    /* Disabling the reader can itself write the initial fallback. */
+    if(value->hasStatus && value->status == UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE)
+        return;
+    if(value->hasValue && value->value.data) {
+        targetWrites++;
+        ck_assert_int_eq(*(UA_Int32*)value->value.data, (UA_Int32)targetWrites * 11);
+        if(targetWrites == 2)
+            ck_assert(UA_NodeId_equal(sessionId, &nestedCaller));
+        else
+            ck_assert(UA_NodeId_equal(sessionId, &s->adminSession.sessionId));
+    }
+    if(!interruptWrite)
+        return;
+    interruptWrite = false;
+    if(stopOnWrite) {
+        ck_assert_uint_eq(UA_Server_disableDataSetReader(s, reader->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        return;
+    }
+    ck_assert_uint_eq(UA_Server_pushSession(s, &nestedCaller), UA_STATUSCODE_GOOD);
+    injectPacket(newerPacket);
+    ck_assert_uint_eq(UA_Server_popSession(s), UA_STATUSCODE_GOOD);
+    injectPacket(followingPacket);
+    /* The caller owns the buffers only until the injection returns. */
+    UA_ByteString_clear(&newerPacket);
+    UA_ByteString_clear(&followingPacket);
+    assertTarget(true, 11, UA_STATUSCODE_GOOD);
+}
+
 /* The first target needs no history. The second keeps its own last
  * sample until its mapping is replaced, even with the same target count. */
 START_TEST(MixedTargetHistory) {
@@ -274,6 +329,275 @@ START_TEST(MixedTargetHistory) {
     ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
     ck_assert_ptr_null(reader->lastUsableValues);
     ck_assert_uint_eq(reader->lastUsableValuesSize, 0);
+} END_TEST
+
+START_TEST(NestedTargetWrite) {
+    UA_NodeId other = addInteger("second target", 0);
+    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, other, UA_ACCESSLEVELMASK_READ |
+        UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_STATUSWRITE), UA_STATUSCODE_GOOD);
+    UA_DataSetMetaDataType *md = &reader->config.dataSetMetaData;
+    UA_FieldMetaData field = md->fields[0];
+    ck_assert_uint_eq(UA_Array_appendCopy((void**)&md->fields, &md->fieldsSize, &field,
+                                         &UA_TYPES[UA_TYPES_FIELDMETADATA]), UA_STATUSCODE_GOOD);
+    UA_FieldTargetDataType tv[2] = {0};
+    tv[0].targetNodeId = targetId;
+    tv[1].targetNodeId = other;
+    tv[0].attributeId = tv[1].attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_Boolean keepHistory = _i >= 3;
+    if(keepHistory)
+        tv[0].overrideValueHandling = tv[1].overrideValueHandling =
+            UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE;
+    UA_TargetVariablesDataType targets = {2, tv};
+    reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+
+    UA_ValueSourceNotifications n = {NULL, receiveDuringWrite};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &nestedCaller),
+                      UA_STATUSCODE_GOOD);
+    targetWrites = 0;
+    interruptWrite = true;
+    stopOnWrite = _i % 3 == 2;
+    UA_Boolean network = _i % 3 == 1;
+    UA_ByteString first = encodeFields(0, 1, 11, network, 2);
+    if(!stopOnWrite) {
+        newerPacket = encodeFields(0, 2, 22, network, 2);
+        followingPacket = encodeFields(0, 3, 33, network, 2);
+    }
+    injectPacket(first);
+    UA_ByteString_clear(&first);
+    ck_assert(!interruptWrite);
+    ck_assert_uint_eq(targetWrites, stopOnWrite ? 1 : 3);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &nestedCaller), UA_STATUSCODE_GOOD);
+    if(stopOnWrite) {
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+        assertNode(other, keepHistory, 0, keepHistory ?
+                   UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE : UA_STATUSCODE_BADOUTOFSERVICE);
+    } else {
+        assertTarget(true, 33, UA_STATUSCODE_GOOD);
+        assertNode(other, true, 133, UA_STATUSCODE_GOOD);
+    }
+
+    if(keepHistory && !stopOnWrite) {
+        ck_assert_uint_eq(reader->lastUsableValuesSize, 2);
+        ck_assert_int_eq(*(UA_Int32*)reader->lastUsableValues[0].value.data, 33);
+        ck_assert_int_eq(*(UA_Int32*)reader->lastUsableValues[1].value.data, 133);
+    } else {
+        ck_assert_ptr_null(reader->lastUsableValues);
+    }
+} END_TEST
+
+static UA_Boolean restartReader, closeCaller;
+
+static void
+queueDuringWrite(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                 const UA_NodeId *nodeId, void *nodeContext,
+                 const UA_NumericRange *range, const UA_DataValue *value) {
+    if(!value->hasValue || !value->value.data)
+        return;
+    UA_Int32 current = *(UA_Int32*)value->value.data;
+    targetWrites++;
+    ck_assert_int_eq(current, (UA_Int32)targetWrites * 11);
+    if(restartReader || closeCaller) {
+        if(targetWrites != 1)
+            return;
+        ck_assert_uint_eq(UA_Server_pushSession(s, &nestedCaller), UA_STATUSCODE_GOOD);
+        injectPacket(newerPacket);
+        ck_assert_uint_eq(UA_Server_popSession(s), UA_STATUSCODE_GOOD);
+        if(closeCaller) {
+            ck_assert_uint_eq(UA_Server_closeSession(s, &nestedCaller), UA_STATUSCODE_GOOD);
+            return;
+        }
+        /* Stopping this write must not let the next packet jump the queue. */
+        UA_NodeId id = reader->head.identifier;
+        ck_assert_uint_eq(UA_Server_disableDataSetReader(s, id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(s, id), UA_STATUSCODE_GOOD);
+        injectPacket(followingPacket);
+        return;
+    }
+
+    /* Only one packet is pending at a time. Bound total feedback, even
+     * when draining the queue triggers another write. */
+    ck_assert_uint_le(targetWrites, 17);
+    UA_ByteString next = encodeSample(0, 0, current + 11, false);
+    injectPacket(next);
+    UA_ByteString_clear(&next);
+}
+
+START_TEST(DeferredPackets) {
+    waitForFirstPacket();
+    restartReader = _i == 0;
+    closeCaller = _i == 1;
+    targetWrites = 0;
+    UA_ValueSourceNotifications n = {NULL, queueDuringWrite};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &nestedCaller),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString first = encodeSample(0, 0, 11, false);
+    newerPacket = encodeSample(0, 0, 22, false);
+    followingPacket = encodeSample(0, 0, 33, false);
+    injectPacket(first);
+    ck_assert_uint_eq(targetWrites, restartReader ? 3 : closeCaller ? 1 : 17);
+    assertTarget(true, (UA_Int32)targetWrites * 11, UA_STATUSCODE_GOOD);
+    if(!closeCaller)
+        ck_assert_uint_eq(UA_Server_closeSession(server, &nestedCaller), UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&first);
+    UA_ByteString_clear(&newerPacket);
+    UA_ByteString_clear(&followingPacket);
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+START_TEST(NestedWireDelivery) {
+    /* Exercise promotion through the group and in an already running group,
+     * with either sequence counter enabled or both omitted. */
+    waitForFirstPacket();
+    if(_i >= 3) {
+        readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+        readerGroup->hasReceived = true;
+    }
+    UA_Boolean numbered = _i % 3 != 2;
+    UA_Boolean network = _i % 3 == 1;
+    UA_ByteString first = encodeSample(0, numbered ? 1 : 0, 11, network);
+    newerPacket = encodeSample(0, numbered ? 2 : 0, 22, network);
+    server->config.pubSubConfig.stateChangeCallback = receiveDuringActivation;
+    injectPacket(first);
+    ck_assert(!server->config.pubSubConfig.stateChangeCallback);
+    assertTarget(true, 22, UA_STATUSCODE_GOOD);
+    if(numbered) {
+        injectPacket(first);
+        assertTarget(true, 22, UA_STATUSCODE_GOOD);
+    }
+    UA_ByteString_clear(&first);
+    UA_ByteString_clear(&newerPacket);
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+static void
+injectFromFirstGroup(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                     const UA_NodeId *nodeId, void *nodeContext,
+                     const UA_NumericRange *range, const UA_DataValue *value) {
+    if(!value->hasValue || !value->value.data)
+        return;
+    targetWrites++;
+    ck_assert_int_eq(*(UA_Int32*)value->value.data, (UA_Int32)targetWrites * 11);
+    if(targetWrites == 1) {
+        UA_NodeId id = readerGroup->linkedConnection->head.identifier;
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(s, id),
+                          UA_STATUSCODE_BADINVALIDSTATE);
+        injectPacket(newerPacket);
+        /* The second group has yet to see even the first packet. */
+        assertTarget(true, 123, UA_STATUSCODE_GOOD);
+    } else {
+        assertTarget(true, 11, UA_STATUSCODE_GOOD);
+    }
+}
+
+START_TEST(NestedGroupDelivery) {
+    UA_NodeId connection = readerGroup->linkedConnection->head.identifier;
+    UA_ReaderGroupConfig gc = {0};
+    gc.name = UA_STRING("second group");
+    UA_NodeId groupId, readerId;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, connection, &gc, &groupId),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("second reader");
+    rc.dataSetWriterId = 17;
+    rc.dataSetMetaData = reader->config.dataSetMetaData;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, groupId, &rc, &readerId),
+                      UA_STATUSCODE_GOOD);
+    UA_FieldTargetDataType tv = {0};
+    tv.targetNodeId = addInteger("other", 0);
+    tv.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, readerId, 1, &tv),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), readerId);
+    other->head.state = other->linkedReaderGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    other->hasReceived = other->linkedReaderGroup->hasReceived = true;
+
+    /* Groups are inserted at the head. Inject from the first group visited. */
+    ck_assert_ptr_eq(LIST_FIRST(&readerGroup->linkedConnection->readerGroups),
+                     other->linkedReaderGroup);
+    UA_ValueSourceNotifications n = {NULL, injectFromFirstGroup};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, tv.targetNodeId,
+                                                                    NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    targetWrites = 0;
+    UA_ByteString first = encodeSample(0, _i ? 1 : 0, 11, _i == 2);
+    newerPacket = encodeSample(0, _i ? 2 : 0, 22, _i == 2);
+    injectPacket(first);
+    ck_assert_uint_eq(targetWrites, 2);
+    assertNode(tv.targetNodeId, true, 22, UA_STATUSCODE_GOOD);
+    assertTarget(true, 22, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&first);
+    UA_ByteString_clear(&newerPacket);
+} END_TEST
+
+static unsigned stopAt;
+
+static void
+stopDuringBatch(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                const UA_NodeId *nodeId, void *nodeContext,
+                const UA_NumericRange *range, const UA_DataValue *value) {
+    if(!value->hasValue || !value->value.data || ++targetWrites != stopAt)
+        return;
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(s, id), UA_STATUSCODE_GOOD);
+    if(restartReader)
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(s, id), UA_STATUSCODE_GOOD);
+}
+
+START_TEST(InterruptedBatch) {
+    waitForFirstPacket();
+    reader->config.dataSetWriterId = 0;
+    UA_NetworkMessage nm = {0};
+    nm.version = 1;
+    nm.messageCount = 2;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 17;
+    nm.dataSetWriterIds[1] = 18;
+    nm.groupHeaderEnabled = true;
+    nm.groupHeader.sequenceNumberEnabled = true;
+    nm.groupHeader.sequenceNumber = 9;
+    UA_DataValue fields[2] = {{0}};
+    UA_Int32 values[2] = {11, 22};
+    UA_DataSetMessage msg[2] = {{0}};
+    for(size_t i = 0; i < 2; i++) {
+        fields[i].hasValue = true;
+        UA_Variant_setScalar(&fields[i].value, &values[i], &UA_TYPES[UA_TYPES_INT32]);
+        msg[i].header.dataSetMessageValid = true;
+        msg[i].fieldCount = 1;
+        msg[i].data.keyFrameFields = &fields[i];
+    }
+    nm.payload.dataSetMessages = msg;
+    UA_ByteString packet = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
+    targetWrites = 0;
+    stopAt = (unsigned)(_i % 2) + 1;
+    restartReader = _i >= 2;
+    UA_ValueSourceNotifications n = {NULL, stopDuringBatch};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    injectPacket(packet);
+    ck_assert_uint_eq(targetWrites, stopAt);
+    ck_assert_ptr_null(reader->streams);
+    if(!restartReader) {
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    /* A fresh activation accepts the same packet exactly once. */
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    injectPacket(packet);
+    injectPacket(packet);
+    ck_assert_uint_eq(targetWrites, stopAt + 2);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    assertTarget(true, 22, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&packet);
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
 } END_TEST
 
 /* A matching writer id alone must not start receive monitoring. */
@@ -815,6 +1139,11 @@ int main(void) {
     tcase_add_test(tc, ActiveGroupFirstPacket);
     tcase_add_test(tc, FailedGroupActivation);
     tcase_add_test(tc, MixedTargetHistory);
+    tcase_add_loop_test(tc, NestedTargetWrite, 0, 6);
+    tcase_add_loop_test(tc, DeferredPackets, 0, 3);
+    tcase_add_loop_test(tc, NestedWireDelivery, 0, 6);
+    tcase_add_loop_test(tc, NestedGroupDelivery, 0, 3);
+    tcase_add_loop_test(tc, InterruptedBatch, 0, 4);
     tcase_add_loop_test(tc, FirstMessageVersion, 0, 2);
     tcase_add_loop_test(tc, ReceiveTimerDeadline, 0, 3);
     tcase_add_loop_test(tc, FirstMessageEligibility, 0, 3);

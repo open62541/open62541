@@ -409,7 +409,14 @@ UA_Server_disablePubSubConnection(UA_Server *server,
 
 /* Manually "inject" a packet as if it had been received by the
  * PubSubConnection. This is intended to be used in combination with a custom
- * state machine where sockets (connections) are handled by user code. */
+ * state machine where sockets (connections) are handled by user code.
+ * Nested packets on this connection wait until all ReaderGroups finish
+ * the current packet, including activation and target writes. They are
+ * processed in arrival order before the outer call returns.
+ * To bound callback feedback, a connection accepts up to 16 nested packets
+ * per outer call. Excess packets and packets whose caller session has
+ * ended before delivery are discarded. Good means the connection was
+ * found and dispatch was attempted. It does not guarantee delivery. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_processPubSubConnectionReceive(UA_Server *server,
                                          const UA_NodeId connectionId,
@@ -428,7 +435,8 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
                                        const UA_PubSubConnectionConfig *config);
 
 /* Deletion of a PubSubConnection removes all "below" WriterGroups and
- * ReaderGroups. This can fail if the PubSubConnection is enabled. */
+ * ReaderGroups. This can fail if the PubSubConnection is enabled and
+ * returns BadInvalidState during packet dispatch on this connection. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_removePubSubConnection(UA_Server *server,
                                  const UA_NodeId connectionId);
@@ -866,6 +874,7 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getDataSetReaderState(UA_Server *server, const UA_NodeId dsrId,
                                 UA_PubSubState *state);
 
+/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
                            const UA_DataSetReaderConfig *config,
@@ -877,6 +886,7 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server,
                                     const UA_NodeId dsrId,
                                     const UA_DataSetReaderConfig *config);
 
+/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 
@@ -944,6 +954,7 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getReaderGroupState(UA_Server *server, const UA_NodeId rgId,
                               UA_PubSubState *state);
 
+/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_addReaderGroup(UA_Server *server, const UA_NodeId connectionId,
                          const UA_ReaderGroupConfig *config,
@@ -955,6 +966,7 @@ UA_Server_updateReaderGroupConfig(UA_Server *server,
                                   const UA_NodeId rgId,
                                   const UA_ReaderGroupConfig *config);
 
+/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId rgId);
 

@@ -304,6 +304,7 @@ typedef struct UA_PubSubConnection {
     size_t writerGroupsSize;
     LIST_HEAD(, UA_WriterGroup) writerGroups;
 
+    struct UA_ReceiveQueue *receiveQueue; /* Active across all ReaderGroups */
     size_t readerGroupsSize;
     LIST_HEAD(, UA_ReaderGroup) readerGroups;
 
@@ -318,7 +319,7 @@ UA_PubSubConnection_find(UA_PubSubManager *psm, const UA_NodeId id);
 
 void
 UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
-                             const UA_ByteString msg);
+                            UA_ReaderGroup *target, UA_ByteString msg);
 
 UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm,
@@ -539,6 +540,7 @@ struct UA_DataSetReader {
     UA_SubscribedDataSet *connectedDataSet;
 
     UA_Boolean hasReceived; /* A compatible key frame for this reader */
+    UA_Boolean processing; /* Cleared if a transition interrupts the packet */
     UA_ReaderStream *streams;
     UA_DateTime silenceWarningUntil; /* For discarded messages */
 
