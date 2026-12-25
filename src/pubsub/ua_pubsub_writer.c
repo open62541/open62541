@@ -431,6 +431,9 @@ UA_DataSetWriter_prepareDataSet(UA_Server *server, UA_DataSetWriter *dsw,
 
         /* Check that the values have a fixed size if fixed offsets are needed */
         if(wg->config.rtLevel & UA_PUBSUB_RT_FIXED_SIZE) {
+            /* NULL for abstract DataTypes. These have no fixed size. */
+            const UA_DataType *fieldType =
+                UA_findDataType(&dsf->fieldMetaData.dataType);
             if((UA_NodeId_equal(&dsf->fieldMetaData.dataType,
                                 &UA_TYPES[UA_TYPES_STRING].typeId) ||
                 UA_NodeId_equal(&dsf->fieldMetaData.dataType,
@@ -440,8 +443,7 @@ UA_DataSetWriter_prepareDataSet(UA_Server *server, UA_DataSetWriter *dsw,
                                       "PubSub-RT configuration fail: "
                                       "PDS contains String/ByteString with dynamic length");
                 return UA_STATUSCODE_BADNOTSUPPORTED;
-            } else if(!UA_DataType_isNumeric(
-                          UA_findDataType(&dsf->fieldMetaData.dataType)) &&
+            } else if((!fieldType || !UA_DataType_isNumeric(fieldType)) &&
                       !UA_NodeId_equal(&dsf->fieldMetaData.dataType,
                                        &UA_TYPES[UA_TYPES_BOOLEAN].typeId)) {
                 UA_LOG_WARNING_WRITER(server->config.logging, dsw,

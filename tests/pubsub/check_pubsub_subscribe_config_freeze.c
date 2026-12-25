@@ -270,12 +270,68 @@ START_TEST(CreateLockAndEditConfiguration) {
     ck_assert(retVal == UA_STATUSCODE_GOOD);
     } END_TEST
 
+/* An abstract DataType has no fixed size. So the RT configuration must be
+ * rejected and not crash. */
+START_TEST(FreezeFixedSizeWithAbstractDataType) {
+    UA_NodeId connection1, readerGroup1, dataSetReader1;
+    UA_PubSubConnectionConfig connectionConfig;
+    memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
+    connectionConfig.name = UA_STRING("UADP Connection");
+    UA_NetworkAddressUrlDataType networkAddressUrl =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
+                         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    connectionConfig.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_StatusCode retVal =
+        UA_Server_addPubSubConnection(server, &connectionConfig, &connection1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    UA_ReaderGroupConfig readerGroupConfig;
+    memset(&readerGroupConfig, 0, sizeof(readerGroupConfig));
+    readerGroupConfig.name = UA_STRING("ReaderGroup 1");
+    readerGroupConfig.rtLevel = UA_PUBSUB_RT_FIXED_SIZE;
+    retVal = UA_Server_addReaderGroup(server, connection1,
+                                      &readerGroupConfig, &readerGroup1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    UA_FieldMetaData field;
+    UA_FieldMetaData_init(&field);
+    field.name = UA_STRING("abstract field");
+    field.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_NUMBER);
+    field.builtInType = UA_NS0ID_BASEDATATYPE;
+    field.valueRank = UA_VALUERANK_SCALAR;
+
+    UA_UInt16 publisherId = 2234;
+    UA_UadpDataSetReaderMessageDataType readerMessage;
+    UA_UadpDataSetReaderMessageDataType_init(&readerMessage);
+    UA_DataSetReaderConfig dataSetReaderConfig;
+    memset(&dataSetReaderConfig, 0, sizeof(dataSetReaderConfig));
+    dataSetReaderConfig.name = UA_STRING("DataSetReader 1");
+    UA_Variant_setScalar(&dataSetReaderConfig.publisherId, &publisherId,
+                         &UA_TYPES[UA_TYPES_UINT16]);
+    UA_ExtensionObject_setValue(&dataSetReaderConfig.messageSettings, &readerMessage,
+                                &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]);
+    dataSetReaderConfig.dataSetMetaData.name = UA_STRING("DataSet 1");
+    dataSetReaderConfig.dataSetMetaData.fields = &field;
+    dataSetReaderConfig.dataSetMetaData.fieldsSize = 1;
+    retVal = UA_Server_addDataSetReader(server, readerGroup1,
+                                        &dataSetReaderConfig, &dataSetReader1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    retVal = UA_Server_freezeReaderGroupConfiguration(server, readerGroup1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_BADNOTSUPPORTED);
+    retVal = UA_Server_unfreezeReaderGroupConfiguration(server, readerGroup1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+} END_TEST
+
 int main(void) {
     TCase *tc_lock_configuration = tcase_create("Create and Lock");
     tcase_add_checked_fixture(tc_lock_configuration, setup, teardown);
     tcase_add_test(tc_lock_configuration, CreateAndLockConfiguration);
     tcase_add_test(tc_lock_configuration, CreateAndReleaseMultipleLocks);
     tcase_add_test(tc_lock_configuration, CreateLockAndEditConfiguration);
+    tcase_add_test(tc_lock_configuration, FreezeFixedSizeWithAbstractDataType);
 
     Suite *s = suite_create("PubSub subscriber configuration lock mechanism");
     suite_add_tcase(s, tc_lock_configuration);

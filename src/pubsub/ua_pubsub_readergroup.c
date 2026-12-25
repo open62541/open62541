@@ -656,6 +656,8 @@ UA_ReaderGroup_freezeConfiguration(UA_Server *server, UA_ReaderGroup *rg) {
         /* UA_NODESTORE_RELEASE(server, (const UA_Node *) rtNode); */
 
         UA_FieldMetaData *field = &dsr->config.dataSetMetaData.fields[i];
+        /* NULL for abstract DataTypes. These have no fixed size. */
+        const UA_DataType *fieldType = UA_findDataType(&field->dataType);
         if((UA_NodeId_equal(&field->dataType, &UA_TYPES[UA_TYPES_STRING].typeId) ||
             UA_NodeId_equal(&field->dataType, &UA_TYPES[UA_TYPES_BYTESTRING].typeId)) &&
            field->maxStringLength == 0) {
@@ -663,7 +665,7 @@ UA_ReaderGroup_freezeConfiguration(UA_Server *server, UA_ReaderGroup *rg) {
                                   "PubSub-RT configuration fail: "
                                   "PDS contains String/ByteString with dynamic length.");
             return UA_STATUSCODE_BADNOTSUPPORTED;
-        } else if(!UA_DataType_isNumeric(UA_findDataType(&field->dataType)) &&
+        } else if((!fieldType || !UA_DataType_isNumeric(fieldType)) &&
                   !UA_NodeId_equal(&field->dataType, &UA_TYPES[UA_TYPES_BOOLEAN].typeId)) {
             UA_LOG_WARNING_READER(server->config.logging, dsr,
                                   "PubSub-RT configuration fail: "
