@@ -162,10 +162,11 @@ processValue(UA_Int32 value, UA_StatusCode status) {
     unlockServer(server);
 }
 
-static void assertTarget(UA_Boolean hasValue, UA_Int32 value, UA_StatusCode status) {
+static void
+assertNode(UA_NodeId nodeId, UA_Boolean hasValue, UA_Int32 value, UA_StatusCode status) {
     UA_ReadValueId rv;
     UA_ReadValueId_init(&rv);
-    rv.nodeId = targetId;
+    rv.nodeId = nodeId;
     rv.attributeId = UA_ATTRIBUTEID_VALUE;
     UA_DataValue actual = UA_Server_read(server, &rv, UA_TIMESTAMPSTORETURN_NEITHER);
     ck_assert_uint_eq(actual.status, status);
@@ -177,6 +178,10 @@ static void assertTarget(UA_Boolean hasValue, UA_Int32 value, UA_StatusCode stat
         ck_assert_int_eq(*(UA_Int32*)actual.value.data, value);
     }
     UA_DataValue_clear(&actual);
+}
+
+static void assertTarget(UA_Boolean hasValue, UA_Int32 value, UA_StatusCode status) {
+    assertNode(targetId, hasValue, value, status);
 }
 
 static void setMode(unsigned mode) {

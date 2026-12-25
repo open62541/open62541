@@ -582,7 +582,8 @@ UA_StatusCode
 removePubSubConnection(UA_Server *server, const UA_NodeId cId);
 
 UA_StatusCode
-DataSetReader_setTargetVariables(UA_DataSetReader *dsr, const UA_TargetVariablesDataType *targets);
+UA_DataSetReader_copyTargetVariables(UA_DataSetReader *dsr,
+                                     const UA_TargetVariablesDataType *targets);
 
 UA_StatusCode
 DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,

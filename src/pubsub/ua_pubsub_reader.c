@@ -972,12 +972,13 @@ DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr
     UA_StatusCode res = checkTargetVariables(psm->drv.server, &targets);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return DataSetReader_setTargetVariables(dsr, &targets);
+    return UA_DataSetReader_copyTargetVariables(dsr, &targets);
 }
 
 /* The caller has authorized the mappings or created the target variables. */
 UA_StatusCode
-DataSetReader_setTargetVariables(UA_DataSetReader *dsr, const UA_TargetVariablesDataType *targets) {
+UA_DataSetReader_copyTargetVariables(UA_DataSetReader *dsr,
+                                     const UA_TargetVariablesDataType *targets) {
     if(UA_PubSubState_isEnabled(dsr->head.state))
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
     UA_TargetVariablesDataType newVars;
@@ -1161,6 +1162,79 @@ startReader(UA_PubSubManager *psm, UA_DataSetReader *reader) {
     return false;
 }
 
+/* Only successful, uninterrupted writes supply fallback values. Allocate
+ * on first use and keep the original target indexes in mixed mappings. */
+static UA_StatusCode
+storeLastUsableValue(UA_DataSetReader *reader, size_t index, const UA_DataValue *value) {
+    if(!reader->lastUsableValues) {
+        size_t count = reader->config.subscribedDataSet.target.targetVariablesSize;
+        reader->lastUsableValues = (UA_DataValue*)
+            UA_Array_new(count, &UA_TYPES[UA_TYPES_DATAVALUE]);
+        if(!reader->lastUsableValues)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        reader->lastUsableValuesSize = count;
+    }
+    UA_DataValue_clear(&reader->lastUsableValues[index]);
+    return UA_DataValue_copy(value, &reader->lastUsableValues[index]);
+}
+
+/* Borrow a usable field directly. Only a fallback or a selected range
+ * needs temporary storage. A failed target write is local to this target. */
+static UA_StatusCode
+writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
+            const UA_DataValue *field) {
+    const UA_FieldTargetDataType *tv =
+        &reader->config.subscribedDataSet.target.targetVariables[index];
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    wv.nodeId = tv->targetNodeId;
+    wv.attributeId = tv->attributeId;
+    wv.indexRange = tv->writeIndexRange;
+    wv.value = *field;
+
+    UA_DataValue owned;
+    UA_DataValue_init(&owned);
+    UA_StatusCode res;
+    UA_Boolean bad = field->hasStatus && UA_StatusCode_isBad(field->status);
+    UA_Boolean usable = field->hasValue && !bad;
+    if(!usable) {
+        UA_StatusCode reason = bad ? field->status : UA_STATUSCODE_BADNODATAAVAILABLE;
+        res = getTargetFallback(psm, reader, index, reason, &owned);
+        if(res != UA_STATUSCODE_GOOD)
+            goto cleanup;
+        wv.value = owned;
+    } else if(tv->receiverIndexRange.length > 0) {
+        /* ReceiverIndexRange selects the input. WriteIndexRange above
+         * selects the destination within the target variable. */
+        UA_NumericRange range = {0, NULL};
+        res = UA_NumericRange_parse(&range, tv->receiverIndexRange);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_Variant_copyRange(&field->value, &owned.value, range);
+        UA_free(range.dimensions);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_LOG_INFO_PUBSUB(psm->logging, reader,
+                               "Invalid ReceiverIndexRange for field %u: %s",
+                               (unsigned)index, UA_StatusCode_name(res));
+            goto cleanup;
+        }
+        wv.value.value = owned.value;
+    }
+
+    res = writeNoAsync(psm->drv.server, &wv, UA_WRITE_SERVICE);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_INFO_PUBSUB(psm->logging, reader, "Error writing field %u: %s",
+                           (unsigned)index, UA_StatusCode_name(res));
+        res = UA_STATUSCODE_GOOD; /* Other targets can still be writable */
+    } else if(usable && reader->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
+              tv->overrideValueHandling == UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE) {
+        res = storeLastUsableValue(reader, index, &wv.value);
+    }
+
+ cleanup:
+    UA_DataValue_clear(&owned);
+    return res;
+}
+
 static UA_Boolean
 deliverMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr, UA_DataSetMessage *msg) {
     /* Keep-alives and heartbeats also reset the deadline. A custom state
@@ -1174,116 +1248,17 @@ deliverMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr, UA_DataSetMessage *
         return true;
 
     UA_Boolean deltaFrame = msg->header.dataSetMessageType == UA_DATASETMESSAGE_DATADELTAFRAME;
-
-    if(dsr->lastUsableValuesSize != tvs->targetVariablesSize) {
-        clearLastUsableValues(dsr);
-        if(tvs->targetVariablesSize > 0) {
-            dsr->lastUsableValues = (UA_DataValue*)
-                UA_Array_new(tvs->targetVariablesSize,
-                             &UA_TYPES[UA_TYPES_DATAVALUE]);
-            if(!dsr->lastUsableValues) {
-                UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR,
-                                                UA_STATUSCODE_BADOUTOFMEMORY);
-                return false;
-            }
-            dsr->lastUsableValuesSize = tvs->targetVariablesSize;
-        }
-    }
-
-    /* Write the message fields. */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < msg->fieldCount; i++) {
-        size_t targetIndex = i;
-        UA_DataValue *field = NULL;
-        if(deltaFrame) {
-            targetIndex = msg->data.deltaFrameFields[i].index;
-            field = &msg->data.deltaFrameFields[i].value;
-        } else {
-            field = &msg->data.keyFrameFields[i];
-        }
-        UA_FieldTargetDataType *tv = &tvs->targetVariables[targetIndex];
-
-        /* Replace missing or Bad input with an owned fallback value. Keep
-         * usable received values, including Uncertain values, borrowed. */
-        UA_DataValue writeValue = *field;
-        UA_Boolean bad = !field->hasValue ||
-            (field->hasStatus && UA_StatusCode_isBad(field->status));
-        UA_Boolean fromReceivedValue = !bad;
-        UA_DataValue fallback;
-        UA_DataValue_init(&fallback);
-        if(bad) {
-            UA_StatusCode badStatus = (field->hasStatus &&
-                UA_StatusCode_isBad(field->status)) ? field->status :
-                UA_STATUSCODE_BADNODATAAVAILABLE;
-            res = getTargetFallback(psm, dsr, targetIndex, badStatus, &fallback);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_DataValue_clear(&fallback);
-                UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR, res);
-                return false;
-            }
-            writeValue = fallback;
-        }
-
-        /* ReceiverIndexRange selects from the received value before the
-         * selected data is written to WriteIndexRange on the target. */
-        UA_Variant rangedValue;
-        UA_Variant_init(&rangedValue);
-        if(fromReceivedValue && tv->receiverIndexRange.length > 0) {
-            UA_NumericRange range;
-            memset(&range, 0, sizeof(range));
-            res = UA_NumericRange_parse(&range, tv->receiverIndexRange);
-            if(res == UA_STATUSCODE_GOOD)
-                res = UA_Variant_copyRange(&writeValue.value, &rangedValue, range);
-            UA_free(range.dimensions);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO_PUBSUB(psm->logging, dsr,
-                                   "Invalid ReceiverIndexRange for field %u: %s",
-                                   (unsigned)targetIndex, UA_StatusCode_name(res));
-                UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR, res);
-                UA_DataValue_clear(&fallback);
-                UA_Variant_clear(&rangedValue);
-                return false;
-            }
-            writeValue.value = rangedValue;
-            writeValue.hasValue = true;
-        }
-
-        /* Write the selected value through the Write service. WriteIndexRange
-         * selects the target elements; ReceiverIndexRange was applied to the
-         * input. */
-        UA_WriteValue writeVal;
-        UA_WriteValue_init(&writeVal);
-        writeVal.attributeId = tv->attributeId;
-        writeVal.indexRange = tv->writeIndexRange;
-        writeVal.nodeId = tv->targetNodeId;
-        writeVal.value = writeValue;
-        res = writeNoAsync(psm->drv.server, &writeVal, UA_WRITE_SERVICE);
+        size_t index = deltaFrame ? msg->data.deltaFrameFields[i].index : i;
+        const UA_DataValue *field = deltaFrame ? &msg->data.deltaFrameFields[i].value :
+            &msg->data.keyFrameFields[i];
+        UA_StatusCode res = writeTarget(psm, dsr, index, field);
+        if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
+            return false;
         if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_INFO_PUBSUB(psm->logging, dsr,
-                               "Error writing KeyFrame field %u: %s",
-                               (unsigned)targetIndex, UA_StatusCode_name(res));
-            UA_DataValue_clear(&fallback);
-            UA_Variant_clear(&rangedValue);
-            /* A target-specific write rejection must not disable the complete
-             * reader. Later messages (or other targets in this message) may
-             * still be writable. */
-            continue;
+            UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR, res);
+            return false;
         }
-
-        /* Retain an owned copy only for usable received values. */
-        if(fromReceivedValue) {
-            UA_DataValue_clear(&dsr->lastUsableValues[targetIndex]);
-            res = UA_DataValue_copy(&writeValue,
-                                    &dsr->lastUsableValues[targetIndex]);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_DataValue_clear(&fallback);
-                UA_Variant_clear(&rangedValue);
-                UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR, res);
-                return false;
-            }
-        }
-        UA_DataValue_clear(&fallback);
-        UA_Variant_clear(&rangedValue);
     }
     return true;
 }

@@ -779,7 +779,7 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
 
     /* Set the TargetVariables in the DSR config */
     if(res == UA_STATUSCODE_GOOD)
-        res = DataSetReader_setTargetVariables(dsr, targetVars);
+        res = UA_DataSetReader_copyTargetVariables(dsr, targetVars);
     if(res != UA_STATUSCODE_GOOD)
         deletePubSubNode(psm, folderId);
     return res;
