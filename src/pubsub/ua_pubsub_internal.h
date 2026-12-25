@@ -61,7 +61,7 @@
  * |                    | group channels.       | security is enabled.  |                       |
  * +--------------------+-----------------------+-----------------------+-----------------------+
  * | DataSetReader      | ReaderGroup disabled, | Waiting for this      | Start monitoring on   |
- * |                    | paused or in error.   | reader's first        | this reader's first   |
+ * |                    | paused or in error.   | reader's next         | this reader's next    |
  * |                    |                       | compatible key frame. | compatible key frame. |
  * +--------------------+-----------------------+-----------------------+-----------------------+
  *
@@ -69,7 +69,8 @@
  * The built-in state machines close their channels and remove their timers.
  * Each writer releases its hold on the PublishedDataSet configuration.
  * Readers apply the configured fallback or mark their targets BadOutOfService
- * on disable and BadNoCommunication on error.
+ * on disable or pause and BadNoCommunication on error or when they return to
+ * PreOperational.
  *
  * A channel can finish closing asynchronously. The PubSubManager waits
  * for the last close before it reports STOPPED.

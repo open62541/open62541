@@ -287,18 +287,16 @@ receiveTime(UA_PubSubManager *psm) {
     return el->dateTime_nowMonotonic(el);
 }
 
-/* Part 14 7.2.3 discards the history of a stream after twice the receive
- * timeout without messages. Probing a candidate key frame must neither
- * refresh nor prune history. */
+/* A stream without a new message within the receive timeout is forgotten.
+ * Probing a candidate key frame must neither refresh nor prune history. */
 static UA_Boolean
 expired(const UA_DataSetReader *reader, const UA_ReaderStream *entry, UA_DateTime now) {
     return reader->config.messageReceiveTimeout > 0.0 &&
         (UA_Double)(now - entry->lastReceived) / UA_DATETIME_MSEC >=
-        2.0 * reader->config.messageReceiveTimeout;
+        reader->config.messageReceiveTimeout;
 }
 
-/* Looking up a sequence never allocates, prunes or renews a stream.
- * The caller may still record activity for a rejected sequence number. */
+/* Looking up a sequence never allocates, prunes or renews a stream. */
 static UA_ReaderStream *
 findStream(UA_DataSetReader *reader, const UA_NetworkMessage *nm,
            UA_UInt32 writerId, UA_DateTime now) {
@@ -379,9 +377,11 @@ warnSequence(UA_PubSubManager *psm, UA_DataSetReader *dsr, const char *messageTy
              UA_UInt32 received, UA_UInt32 accepted, UA_DateTime now) {
     if(received != accepted && mayWarn(dsr, now))
         UA_LOG_WARNING_PUBSUB(psm->logging, dsr, "%s discarded: sequence number %u "
-                              "received after %u. If the publisher has restarted, "
-                              "disable and enable the reader", messageType,
-                              (unsigned)received, (unsigned)accepted);
+                              "received after %u. If the publisher has restarted, %s",
+                              messageType, (unsigned)received, (unsigned)accepted,
+                              dsr->config.messageReceiveTimeout > 0.0 ?
+                              "it is accepted again after the receive timeout" :
+                              "disable and enable the reader to accept it");
 }
 
 static UA_Boolean
@@ -391,13 +391,14 @@ checkNetworkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
         return true;
     UA_DateTime now = receiveTime(psm);
     UA_ReaderStream *stream = findStream(reader, nm, NETWORK_STREAM, now);
-    /* Even a duplicate or an unusable payload counts as network activity.
-     * Only commitNetworkSequence updates the accepted counter. */
     if(!stream)
         return true;
-    stream->lastReceived = now;
-    if(checkSequence(stream, nm->groupHeader.sequenceNumber, 16) != SEQUENCE_REJECT)
+    /* A newer number shows that the sender is alive, even with an unusable
+     * payload. Only commitNetworkSequence updates the accepted counter. */
+    if(checkSequence(stream, nm->groupHeader.sequenceNumber, 16) != SEQUENCE_REJECT) {
+        stream->lastReceived = now;
         return true;
+    }
     warnSequence(psm, reader, "NetworkMessage", nm->groupHeader.sequenceNumber,
                  stream->sequenceNumber, now);
     return false;
@@ -813,10 +814,11 @@ writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteV
 
 static UA_StatusCode
 updateTargetsForState(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    /* Translate the inactive reader state into target quality: communication
-     * failure for Error, and out of service for Disabled or Paused. */
-    UA_StatusCode badStatus = dsr->head.state == UA_PUBSUBSTATE_ERROR ?
-        UA_STATUSCODE_BADNOCOMMUNICATION : UA_STATUSCODE_BADOUTOFSERVICE;
+    /* Translate the inactive reader state into target quality: out of service
+     * for Disabled or Paused, otherwise a communication failure. */
+    UA_StatusCode badStatus = (dsr->head.state == UA_PUBSUBSTATE_DISABLED ||
+                               dsr->head.state == UA_PUBSUBSTATE_PAUSED) ?
+        UA_STATUSCODE_BADOUTOFSERVICE : UA_STATUSCODE_BADNOCOMMUNICATION;
     UA_TargetVariablesDataType *tvs = &dsr->config.subscribedDataSet.target;
     UA_StatusCode result = UA_STATUSCODE_GOOD;
 
@@ -867,9 +869,8 @@ resetReceiveTimer(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
                               UA_StatusCode_name(res));
 }
 
-/* Only an explicit enable ends Disabled and Error. The reader then starts
- * over with a new key frame. It accepts any sequence number, as the
- * publisher may have restarted. A paused reader keeps its history. */
+/* The reader starts over with a new key frame. It then accepts any sequence
+ * number, as the publisher may have restarted. */
 static void
 resetReception(UA_DataSetReader *dsr) {
     dsr->hasReceived = false;
@@ -891,7 +892,7 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     if(res != UA_STATUSCODE_GOOD) {
         UA_PubSubComponent_failStateChange(&dsr->head);
         dsr->processing = false;
-        if(dsr->head.state == UA_PUBSUBSTATE_ERROR) {
+        if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
             resetReception(dsr);
             stopReceiveTimer(psm, dsr);
         }
@@ -964,21 +965,21 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         stopReceiveTimer(psm, dsr);
 
     /* Apply the fallback value or status once on entry into each inactive
-     * state. Re-evaluating the same state must leave later writes intact. */
-    if(dsr->head.state != oldState &&
-       (dsr->head.state == UA_PUBSUBSTATE_DISABLED ||
-        dsr->head.state == UA_PUBSUBSTATE_PAUSED ||
-        dsr->head.state == UA_PUBSUBSTATE_ERROR)) {
+     * state. Re-evaluating the same state must leave later writes intact.
+     * PreOperational is inactive only for a reader that was Operational. */
+    if(dsr->head.state != oldState && dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
+       (dsr->head.state != UA_PUBSUBSTATE_PREOPERATIONAL ||
+        oldState == UA_PUBSUBSTATE_OPERATIONAL)) {
         UA_StatusCode targetResult = updateTargetsForState(psm, dsr);
         if(targetResult != UA_STATUSCODE_GOOD)
             res = targetResult;
     }
 
  finalize_state_machine:
-    if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
+    if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
         dsr->processing = false;
-    if(!UA_PubSubState_isEnabled(dsr->head.state))
         resetReception(dsr);
+    }
 
     /* Report the cause of the transition (e.g. a receive timeout) even
      * if a target write failed. Return the write error to the caller. */
@@ -1030,7 +1031,9 @@ UA_DataSetReader_handleMessageReceiveTimeout(void *application /* UA_PubSubManag
      * while waiting for the server lock. */
     if(dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL && dsr->msgRcvTimeoutTimerId) {
         UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "Message receive timeout occurred");
-        UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_ERROR,
+        /* Wait for a new key frame. The reader stays enabled. */
+        resetReception(dsr);
+        UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_PREOPERATIONAL,
                                         UA_STATUSCODE_BADTIMEOUT);
     }
     unlockServer(psm->drv.server);
@@ -1136,38 +1139,38 @@ matchMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     SequenceResult seq = writerSequence(dsr, stream, &msg->header);
     if(seq == SEQUENCE_REJECT || (delta && (seq == SEQUENCE_GAP ||
                                            !stream || !stream->remainingDeltas))) {
-        /* Only a compatible payload can invalidate the baseline. Count
-         * rejected numbers as activity without accepting the number. */
+        if(stream && seq == SEQUENCE_REJECT) {
+            warnSequence(psm, dsr, "DataSetMessage", msg->header.dataSetMessageSequenceNr,
+                         stream->sequenceNumber, now);
+            return false;
+        }
+        /* The values wait for the next key frame. Still, the newer delta
+         * frame shows that the sender is alive. Do not accept its number. */
         if(stream) {
             stream->lastReceived = now;
             if(seq == SEQUENCE_GAP)
                 stream->remainingDeltas = 0;
         }
-        if(stream && seq == SEQUENCE_REJECT)
-            warnSequence(psm, dsr, "DataSetMessage", msg->header.dataSetMessageSequenceNr,
-                         stream->sequenceNumber, now);
-        else
-            warnDeltaFrame(psm, dsr, now);
+        if(dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
+           !dsr->config.customStateMachine)
+            resetReceiveTimer(psm, dsr);
+        warnDeltaFrame(psm, dsr, now);
         return false;
     }
     return true;
 }
 
-/* The first compatible key frame starts the reader. An earlier successful
- * activation is kept across a pause. */
+/* The first compatible key frame starts the reader. Entering any state other
+ * than Operational clears hasReceived again. */
 static UA_Boolean
 startReader(UA_PubSubManager *psm, UA_DataSetReader *reader) {
-    UA_Boolean wasReady = reader->hasReceived;
     reader->hasReceived = true;
     UA_StatusCode res =
         UA_DataSetReader_setPubSubState(psm, reader, reader->head.state,
                                         UA_STATUSCODE_GOOD);
-    if(res == UA_STATUSCODE_GOOD && reader->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
-       reader->linkedReaderGroup->head.state == UA_PUBSUBSTATE_OPERATIONAL)
-        return true;
-    if(!wasReady)
-        reader->hasReceived = false;
-    return false;
+    return res == UA_STATUSCODE_GOOD &&
+        reader->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
+        reader->linkedReaderGroup->head.state == UA_PUBSUBSTATE_OPERATIONAL;
 }
 
 /* Only successful, uninterrupted writes supply fallback values. Allocate

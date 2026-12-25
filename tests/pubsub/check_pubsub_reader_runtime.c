@@ -683,7 +683,7 @@ START_TEST(ReceiveTimerDeadline) {
         UA_fakeSleep(60);
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     }
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
     assertTarget(false, 0, UA_STATUSCODE_BADNOCOMMUNICATION);
 } END_TEST
@@ -852,27 +852,28 @@ START_TEST(SequenceHistoriesArePerStream) {
     assertTarget(true, 40, UA_STATUSCODE_GOOD);
 } END_TEST
 
-static UA_DateTime sequenceTime;
-static UA_DateTime sequenceNow(UA_EventLoop *el) { return sequenceTime; }
-
-START_TEST(SequenceHistoryExpiresAfterTwoTimeouts) {
-    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    UA_DateTime (*originalNow)(UA_EventLoop*) = el->dateTime_nowMonotonic;
-    el->dateTime_nowMonotonic = sequenceNow;
-    sequenceTime = UA_DATETIME_SEC;
+/* Forget a restarted sender after one timeout without a new message, even if
+ * another sender keeps the reader Operational. Old numbers do not count. */
+START_TEST(RestartWithActiveSibling) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    UA_Boolean network = _i == 1;
+    reader->config.dataSetWriterId = 0;
     reader->config.messageReceiveTimeout = 100;
-    UA_Boolean first = processSequence(100, 10, false, 17, 1, false);
-    sequenceTime += 150 * UA_DATETIME_MSEC;
-    UA_Boolean premature = processSequence(0, 20, false, 17, 1, false);
-    /* The rejected message still counts as activity. */
-    sequenceTime += 100 * UA_DATETIME_MSEC;
-    ck_assert(!processSequence(0, 20, false, 17, 1, false));
-    sequenceTime += 201 * UA_DATETIME_MSEC;
-    UA_Boolean recovered = processSequence(0, 30, false, 17, 1, false);
-    el->dateTime_nowMonotonic = originalNow;
-    ck_assert(first);
-    ck_assert(!premature);
-    ck_assert(recovered);
+    ck_assert(processSequence(1000, 10, network, 17, 1, false));
+    UA_UInt32 accepted = 0;
+    for(UA_UInt32 i = 0; i < 20; i++) {
+        UA_fakeSleep(30);
+        ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert(processSequence(500 + i, 20, network, 17, 2, false));
+        if(processSequence(i, 30, network, 17, 1, false))
+            accepted++;
+        else
+            ck_assert_uint_lt(i, 3);
+    }
+    ck_assert_uint_eq(accepted, 17);
     assertTarget(true, 30, UA_STATUSCODE_GOOD);
 } END_TEST
 
@@ -943,28 +944,79 @@ START_TEST(DeltaGapRequiresNewKeyFrame) {
     assertTarget(true, 70, UA_STATUSCODE_GOOD);
 } END_TEST
 
-/* Only an explicit enable ends the Error state. The reader then waits for
- * its own key frame before monitoring the timeout again. */
-START_TEST(EnableAfterReceiveTimeout) {
+/* After a receive timeout the reader stays enabled. It waits for a new key
+ * frame before monitoring the timeout again. */
+START_TEST(ResumeAfterReceiveTimeout) {
     UA_EventLoop *el = server->config.eventLoop;
     if(el->state != UA_EVENTLOOPSTATE_STARTED)
         ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
     reader->config.messageReceiveTimeout = 100;
-    UA_NodeId id = reader->head.identifier;
-    processValue(10, UA_STATUSCODE_GOOD);
-    UA_fakeSleep(101);
-    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
-    processValue(20, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    reader->config.keyFrameCount = 10;
+    ck_assert(processSequence(1, 10, false, 17, 1, false));
+    for(UA_UInt32 i = 0; i < 2; i++) {
+        UA_fakeSleep(101);
+        ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+        ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+        ck_assert_ptr_null(reader->streams);
+        assertTarget(false, 0, UA_STATUSCODE_BADNOCOMMUNICATION);
+        ck_assert(!processSequence(2 + i, 20, false, 17, 1, true));
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+        ck_assert(processSequence(2 + i, 30, false, 17, 1, false));
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
+        assertTarget(true, 30, UA_STATUSCODE_GOOD);
+    }
+} END_TEST
 
-    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+/* A pause ends reception. The reader resumes with a new key frame. */
+START_TEST(ResumeAfterPause) {
+    UA_PubSubManager *psm = getPSM(server);
+    reader->config.messageReceiveTimeout = 100;
+    reader->config.keyFrameCount = 10;
+    ck_assert(processSequence(1000, 10, false, 17, 1, false));
+    lockServer(server);
+    readerGroup->head.state = UA_PUBSUBSTATE_PAUSED;
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, reader->head.state,
+                                                      UA_STATUSCODE_GOOD), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, reader->head.state,
+                                                      UA_STATUSCODE_GOOD), UA_STATUSCODE_GOOD);
+    unlockServer(server);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
-    processValue(30, UA_STATUSCODE_GOOD);
+    /* Resuming does not update the targets again */
+    assertTarget(false, 0, UA_STATUSCODE_BADOUTOFSERVICE);
+    ck_assert(!processSequence(1001, 20, false, 17, 1, true));
+    ck_assert(processSequence(5, 30, false, 17, 1, false));
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
     assertTarget(true, 30, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Newer delta frames without a usable key frame are not applied. They still
+ * show that the sender is alive. A lost packet does not cause a timeout. */
+START_TEST(UnusableDeltasKeepReaderAlive) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    /* A gap in the DataSetMessage numbers, or an exhausted delta period */
+    UA_Boolean network = _i == 1;
+    reader->config.messageReceiveTimeout = 100;
+    reader->config.keyFrameCount = network ? 1 : 100;
+    ck_assert(processSequence(1, 10, network, 17, 1, false));
+    for(UA_UInt32 i = 3; i < 20; i++) {
+        UA_fakeSleep(60);
+        ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert(!processSequence(i, 20, network, 17, 1, true));
+    }
+    assertTarget(true, 10, UA_STATUSCODE_GOOD);
+    ck_assert(processSequence(20, 30, network, 17, 1, false));
+    ck_assert(processSequence(21, 40, network, 17, 1, true) != network);
+    assertTarget(true, network ? 30 : 40, UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* A reader without targets can still monitor its writer. */
@@ -1001,14 +1053,13 @@ START_TEST(DiscardedDeltaIsReported) {
     ck_assert_uint_eq(warnings, 2);
 } END_TEST
 
-/* A restarted publisher leads to Error. The reader stays there until it is
- * enabled again, and then accepts the lower sequence numbers. */
+/* The lower numbers of a restarted publisher are ignored until the receive
+ * timeout. The next key frame is then accepted without the application. */
 START_TEST(PublisherRestart) {
     UA_EventLoop *el = server->config.eventLoop;
     if(el->state != UA_EVENTLOOPSTATE_STARTED)
         ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
-    UA_Boolean network = _i % 2 == 0;
-    UA_NodeId id = reader->head.identifier;
+    UA_Boolean network = _i == 1;
     reader->config.messageReceiveTimeout = 100;
     unsigned warnings = 0;
     UA_Logger logger = {countWarnings, &warnings, NULL};
@@ -1016,57 +1067,57 @@ START_TEST(PublisherRestart) {
     UA_Logger *original = psm->logging;
     ck_assert(processSequence(1000, 10, network, 17, 1, false));
 
-    /* The first number may repeat without a warning. */
+    /* A duplicate is ignored without a warning */
     psm->logging = &logger;
-    UA_Boolean accepted = processSequence(1000, 99, network, 17, 1, false);
-    unsigned duplicate = warnings;
-    UA_UInt32 number = 0;
-    for(; number < 10; number++) {
+    UA_Boolean duplicate = processSequence(1000, 99, network, 17, 1, false);
+    unsigned duplicateWarnings = warnings;
+    unsigned accepted = 0, timeouts = 0;
+    for(UA_UInt32 i = 0; i < 50; i++) {
         UA_fakeSleep(30);
         el->run(el, 0);
-        accepted |= processSequence(number, 99, network, 17, 1, false);
+        if(reader->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
+            timeouts++;
+            if(reader->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+                break;
+        }
+        if(processSequence(i, 20, network, 17, 1, false))
+            accepted++;
     }
     psm->logging = original;
-    ck_assert(!accepted);
-    ck_assert_uint_eq(duplicate, 0);
+    ck_assert(!duplicate);
+    ck_assert_uint_eq(duplicateWarnings, 0);
     ck_assert_uint_eq(warnings, 1);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
-
-    /* No recovery without the application, even after the history expired. */
-    UA_fakeSleep(1000);
-    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
-    ck_assert(!processSequence(number++, 99, network, 17, 1, false));
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
-
-    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
-    ck_assert(processSequence(number++, 20, network, 17, 1, false));
+    ck_assert_uint_eq(timeouts, 1);
+    ck_assert_uint_eq(accepted, 47);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert(processSequence(number, 30, network, 17, 1, false));
-    assertTarget(true, 30, UA_STATUSCODE_GOOD);
+    assertTarget(true, 20, UA_STATUSCODE_GOOD);
 } END_TEST
 
-/* Enable the reader right after the error, before the history could expire. */
-START_TEST(EnableRightAfterRestart) {
+/* Only an explicit enable ends the Error state. */
+START_TEST(ErrorRequiresEnable) {
     UA_EventLoop *el = server->config.eventLoop;
     if(el->state != UA_EVENTLOOPSTATE_STARTED)
         ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
     reader->config.messageReceiveTimeout = 100;
     ck_assert(processSequence(1000, 10, false, 17, 1, false));
-    unsigned errors = 0, accepted = 0;
-    for(UA_UInt32 i = 0; i < 50; i++) {
-        UA_fakeSleep(30);
+    UA_PubSubManager *psm = getPSM(server);
+    lockServer(server);
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_ERROR,
+                                                      UA_STATUSCODE_BADINTERNALERROR),
+                      UA_STATUSCODE_GOOD);
+    unlockServer(server);
+    for(UA_UInt32 i = 0; i < 10; i++) {
+        UA_fakeSleep(101);
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
-        if(reader->head.state == UA_PUBSUBSTATE_ERROR) {
-            errors++;
-            ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
-                              UA_STATUSCODE_GOOD);
-        }
-        if(processSequence(i, 20, false, 17, 1, false))
-            accepted++;
+        ck_assert(!processSequence(1001 + i, 20, false, 17, 1, false));
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
     }
-    ck_assert_uint_eq(errors, 1);
-    ck_assert_uint_eq(accepted, 47);
+    assertTarget(false, 0, UA_STATUSCODE_BADNOCOMMUNICATION);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(processSequence(5, 30, false, 17, 1, false));
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    assertTarget(true, 30, UA_STATUSCODE_GOOD);
 } END_TEST
 
 static UA_Boolean readerReady;
@@ -1183,15 +1234,17 @@ int main(void) {
     tcase_add_test(tc, InvalidDeltaLeavesTargetsIntact);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);
     tcase_add_test(tc, SequenceHistoriesArePerStream);
-    tcase_add_test(tc, SequenceHistoryExpiresAfterTwoTimeouts);
+    tcase_add_loop_test(tc, RestartWithActiveSibling, 0, 2);
     tcase_add_loop_test(tc, IndependentDeltaStreams, 0, 3);
     tcase_add_loop_test(tc, IncompatibleDeltaPreservesKeyFrame, 0, 2);
     tcase_add_test(tc, DeltaGapRequiresNewKeyFrame);
-    tcase_add_test(tc, EnableAfterReceiveTimeout);
+    tcase_add_test(tc, ResumeAfterReceiveTimeout);
+    tcase_add_test(tc, ResumeAfterPause);
+    tcase_add_loop_test(tc, UnusableDeltasKeepReaderAlive, 0, 2);
     tcase_add_test(tc, ReaderWithoutTargets);
     tcase_add_test(tc, DiscardedDeltaIsReported);
     tcase_add_loop_test(tc, PublisherRestart, 0, 2);
-    tcase_add_test(tc, EnableRightAfterRestart);
+    tcase_add_test(tc, ErrorRequiresEnable);
     tcase_add_test(tc, CustomReaderStartsDelivery);
     tcase_add_test(tc, CustomReaderOwnsTimeout);
     tcase_add_test(tc, FixedReaderOffsetRequiresCustomStateMachine);

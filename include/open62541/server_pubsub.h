@@ -825,7 +825,44 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
  * of interest sent by the Publisher. DataSetReaders represent
  * the configuration necessary to receive and process DataSetMessages
  * on the Subscriber side. DataSetReader must be linked with a
- * SubscribedDataSet and be contained within a ReaderGroup. */
+ * SubscribedDataSet and be contained within a ReaderGroup.
+ *
+ * Reader States
+ * ~~~~~~~~~~~~~
+ * A DataSetReader is either disabled (``Disabled``, ``Error``) or enabled
+ * (``Paused``, ``PreOperational``, ``Operational``). A disabled reader starts
+ * again only when it is explicitly enabled. An enabled reader moves between
+ * its three states on its own. It is ``Paused`` while its ReaderGroup is not
+ * running, for example because the connection is down. While the group is
+ * running, the reader waits in ``PreOperational`` for a compatible key frame
+ * and then becomes ``Operational``. If it receives no new message within the
+ * receive timeout, it returns to ``PreOperational`` with the reason
+ * ``BadTimeout``. The receive timeout only runs while the reader is
+ * ``Operational``. A reader that never receives a key frame stays in
+ * ``PreOperational``. Only a failure of the reader itself leads to ``Error``.
+ *
+ * Whenever the reader is disabled, pauses, fails or returns to
+ * ``PreOperational``, each target variable is updated once according to its
+ * ``overrideValueHandling``: it keeps the last usable value with an uncertain
+ * status, takes the configured override value, or has no value and a bad
+ * status. The reader also forgets all senders and needs a new key frame to
+ * become ``Operational`` again.
+ *
+ * Senders and Sequence Numbers
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * A reader with a configured publisher id accepts messages from that publisher
+ * and messages without a publisher id. Otherwise it accepts messages from
+ * every publisher. Each sender, identified by publisher, group and writer id,
+ * is checked separately. Older messages and duplicates are ignored and do not
+ * count towards the receive timeout. After a gap, delta frames are not applied
+ * until the next key frame, but they still show that the sender is alive.
+ *
+ * A sender without a new message within the receive timeout is forgotten. This
+ * is how a restarted publisher is accepted again, even while other senders
+ * keep the reader ``Operational``. Without a receive timeout, the reader has
+ * to be disabled and enabled. Groups with message security additionally need a
+ * new key, because their replay protection rejects lower numbers for the
+ * current one. */
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
@@ -837,19 +874,8 @@ typedef struct {
     UA_UInt16 dataSetWriterId;
     UA_DataSetMetaDataType dataSetMetaData;
     UA_DataSetFieldContentMask dataSetFieldContentMask;
-    /* The maximum interval (in milliseconds) between two accepted messages.
-     * After that, the reader enters Error with BadTimeout. No timeout is
-     * configured if <= 0.0.
-     *
-     * Messages with old sequence numbers are discarded and do not reset the
-     * timeout. A publisher that restarts with lower numbers therefore leads to
-     * Error. The reader never leaves Error on its own. Enabling it again
-     * discards the sequence history and waits for a new key frame. Groups with
-     * message security additionally need a new key, as their replay protection
-     * rejects lower numbers for the current one.
-     *
-     * Without a timeout, the reader stays Operational while it discards the
-     * messages, and only the log shows the reason. */
+    /* The maximum interval (in milliseconds) between two new messages.
+     * No timeout if <= 0.0. See the reader states above. */
     UA_Double messageReceiveTimeout;
     UA_UInt32 keyFrameCount; /* Maximum key-frame period. A value <= 1
                               * accepts key frames only. */
