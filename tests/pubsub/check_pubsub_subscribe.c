@@ -2842,19 +2842,15 @@ START_TEST(DataSetReaderIdentifierMismatchPaths) {
     r = UA_DataSetReader_checkIdentifier(psm, dsr, &msg);
     ck_assert_int_eq(r, UA_STATUSCODE_BADNOTFOUND);
 
-    /* Byte zero is a valid PublisherId. The explicit filter flag separates it
-     * from the legacy zero-initialized wildcard configuration. */
+    /* The zero-initialized PublisherId accepts every publisher */
     dsr->config.publisherId.idType = UA_PUBLISHERIDTYPE_BYTE;
     dsr->config.publisherId.id.byte = 0;
-    dsr->config.publisherIdFilterEnabled = false;
     msg.publisherId.idType = UA_PUBLISHERIDTYPE_BYTE;
     msg.publisherId.id.byte = 17;
     r = UA_DataSetReader_checkIdentifier(psm, dsr, &msg);
     ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
-    dsr->config.publisherIdFilterEnabled = true;
-    r = UA_DataSetReader_checkIdentifier(psm, dsr, &msg);
-    ck_assert_int_eq(r, UA_STATUSCODE_BADNOTFOUND);
-    msg.publisherId.id.byte = 0;
+    msg.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
+    msg.publisherId.id.uint16 = PUBLISHER_ID;
     r = UA_DataSetReader_checkIdentifier(psm, dsr, &msg);
     ck_assert_int_eq(r, UA_STATUSCODE_GOOD);
 

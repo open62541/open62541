@@ -867,10 +867,8 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
-    UA_PublisherId publisherId;
-    /* A zero-initialized config keeps the legacy wildcard behavior. Set this
-     * to true to filter explicitly for the legitimate Byte PublisherId 0. */
-    UA_Boolean publisherIdFilterEnabled;
+    UA_PublisherId publisherId; /* Zero-initialized accepts every publisher.
+                                 * Zero is not a valid PublisherId. */
     UA_UInt16 writerGroupId; /* Zero accepts every WriterGroup */
     /* Zero accepts any writer id. For UADP without a payload header,
      * reader creation order determines the payload slot, including disabled

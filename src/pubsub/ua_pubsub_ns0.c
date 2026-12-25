@@ -810,8 +810,6 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
                                           &readerConfig.name);
     retVal |= UA_PublisherId_fromVariant(&readerConfig.publisherId,
                                          &dataSetReader->publisherId);
-    if(retVal == UA_STATUSCODE_GOOD)
-        readerConfig.publisherIdFilterEnabled = true;
     readerConfig.writerGroupId = dataSetReader->writerGroupId;
     readerConfig.dataSetWriterId = dataSetReader->dataSetWriterId;
     readerConfig.dataSetFieldContentMask =

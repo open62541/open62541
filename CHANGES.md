@@ -41,8 +41,8 @@ the PublisherId, WriterGroupId and DataSetWriterId. If no reader has the exact
 DataSetWriterId, the metadata of a reader with the DataSetWriterId 0 is used, if
 there is only one.
 
-A DataSetReader with the WriterGroupId 0 accepts messages from every
-WriterGroup.
+A DataSetReader without a configured PublisherId accepts messages from every
+publisher. The WriterGroupId 0 accepts messages from every WriterGroup.
 
 A DataSetMessage that cannot be decoded no longer discards the other messages
 of a JSON message or of a UADP batch with a payload header. A warning reports

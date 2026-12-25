@@ -574,12 +574,11 @@ UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
                          UA_NetworkMessage *nm, size_t position);
 
-/* Only the legacy zero-initialized configuration is a wildcard.
- * An explicitly configured Byte zero is a valid PublisherId. */
+/* The zero-initialized PublisherId is a wildcard. Zero is not a valid
+ * PublisherId. Part 14, 6.2.7.1. */
 static UA_INLINE UA_Boolean
 UA_DataSetReader_hasPublisherIdFilter(const UA_DataSetReaderConfig *config) {
-    return config->publisherIdFilterEnabled ||
-        config->publisherId.idType != UA_PUBLISHERIDTYPE_BYTE ||
+    return config->publisherId.idType != UA_PUBLISHERIDTYPE_BYTE ||
         config->publisherId.id.byte != 0;
 }
 
