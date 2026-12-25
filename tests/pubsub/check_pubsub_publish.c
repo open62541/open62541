@@ -955,6 +955,73 @@ START_TEST(UadpStatusUsesHighOrderBits) {
     UA_NetworkMessage_clear(&decoded);
 } END_TEST
 
+/* RawData fields must have the type that the receiver takes from the metadata */
+#define RAWTYPE_CASES 11
+START_TEST(RawFieldsMatchTheMetadataType) {
+    const struct {
+        size_t metaType;
+        UA_Byte builtInType;
+        size_t valueType;
+        UA_Boolean match;
+    } cases[] = {
+        {UA_TYPES_INT32, UA_NS0ID_INT32, UA_TYPES_INT32, true},
+        {UA_TYPES_UTCTIME, UA_NS0ID_DATETIME, UA_TYPES_DATETIME, true},
+        {UA_TYPES_SERVERSTATE, UA_NS0ID_INT32, UA_TYPES_INT32, true},
+        {UA_TYPES_INT32, UA_NS0ID_INT32, UA_TYPES_SERVERSTATE, true},
+        {UA_TYPES_RANGE, UA_NS0ID_STRUCTURE, UA_TYPES_RANGE, true},
+        /* Abstract DataType */
+        {UA_TYPES_VARIANT, UA_NS0ID_BASEDATATYPE, UA_TYPES_INT32, true},
+        {UA_TYPES_DOUBLE, UA_NS0ID_DOUBLE, UA_TYPES_INT32, false},
+        {UA_TYPES_INT32, UA_NS0ID_INT32, UA_TYPES_UINT32, false},
+        {UA_TYPES_RANGE, UA_NS0ID_STRUCTURE, UA_TYPES_EUINFORMATION, false},
+        {UA_TYPES_RANGE, UA_NS0ID_STRUCTURE, UA_TYPES_EXTENSIONOBJECT, false},
+        {UA_TYPES_INT32, UA_NS0ID_INT32, UA_TYPES_RANGE, false}
+    };
+    ck_assert_uint_eq(sizeof(cases) / sizeof(cases[0]), RAWTYPE_CASES);
+    const UA_DataType *metaType = &UA_TYPES[cases[_i].metaType];
+    const UA_DataType *valueType = &UA_TYPES[cases[_i].valueType];
+
+    HeaderTestContext ctx = setupHeaderTest(0);
+    teardownHeaderTest(&ctx); /* The test exercises DSM generation only */
+    UA_PublishedDataSet *pds = ctx.dsw->connectedDataSet;
+    UA_DataSetField *field = TAILQ_FIRST(&pds->fields);
+
+    /* Any value type is allowed for the node */
+    void *data = UA_new(valueType);
+    ck_assert_ptr_ne(data, NULL);
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Variant_setScalar(&attr.value, data, valueType);
+    UA_NodeId node;
+    ck_assert_uint_eq(UA_Server_addVariableNode(
+        server, UA_NODEID_NULL, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "RawSource"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), attr, NULL, &node),
+        UA_STATUSCODE_GOOD);
+    UA_delete(data, valueType);
+    UA_NodeId *source = &field->config.field.variable.publishParameters.publishedVariable;
+    UA_NodeId_clear(source);
+    *source = node;
+    UA_NodeId_clear(&field->fieldMetaData.dataType);
+    ck_assert_uint_eq(UA_NodeId_copy(&metaType->typeId, &field->fieldMetaData.dataType),
+                      UA_STATUSCODE_GOOD);
+    field->fieldMetaData.builtInType = cases[_i].builtInType;
+    field->fieldMetaData.valueRank = UA_VALUERANK_SCALAR;
+    ctx.dsw->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    lockServer(server);
+    UA_StatusCode res = UA_DataSetWriter_generateDataSetMessage(getPSM(server), ctx.dsw, &dsm);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(dsm.fieldCount, 1);
+    ck_assert_ptr_eq(dsm.data.keyFrameFields[0].value.type,
+                     cases[_i].match ? valueType : metaType);
+    ck_assert_uint_eq(dsm.header.status,
+                      cases[_i].match ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BAD);
+    UA_DataSetMessage_clear(&dsm);
+} END_TEST
+
 START_TEST(DataSetMessageStatusFollowsFieldRepresentation) {
     UA_Boolean raw = _i < 2;
     UA_Boolean array = _i == 1;
@@ -2212,6 +2279,7 @@ int main(void) {
 #endif
     tcase_add_loop_test(tc_pubsub_publish, UadpStatusUsesHighOrderBits, 0, 4);
 #ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_loop_test(tc_pubsub_publish, RawFieldsMatchTheMetadataType, 0, RAWTYPE_CASES);
     tcase_add_loop_test(tc_pubsub_publish, DataSetMessageStatusFollowsFieldRepresentation, 0, 6);
 #else
     tcase_add_loop_test(tc_pubsub_publish, DataSetMessageStatusFollowsFieldRepresentation, 0, 4);
