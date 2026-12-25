@@ -164,6 +164,9 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     if(c->dc.callback)
         return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
 
+    if(c->receiveQueue)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+
     /* The caller removes the information model. Channel callbacks only
      * complete the teardown after the last socket and group have gone. */
     UA_StatusCode res;
@@ -256,9 +259,64 @@ UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
     return res;
 }
 
-void
-UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
-                            const UA_ByteString msg) {
+/* Bound the total work per dispatch, even if each callback queues only
+ * one more packet. This is independent of the session stack depth. */
+#define UA_PUBSUB_MAXDEFERREDPACKETS 16
+
+/* Any callback can inject another packet. Keep its original bytes and
+ * caller until every reader has finished the current NetworkMessage and
+ * committed its sequence number. The common path allocates nothing. */
+typedef struct UA_PendingPacket {
+    struct UA_PendingPacket *next;
+    UA_ByteString buffer;
+    UA_NodeId callerId;
+    UA_ReaderGroup *target; /* NULL for a shared channel */
+} UA_PendingPacket;
+
+struct UA_ReceiveQueue {
+    UA_PendingPacket *first;
+    UA_PendingPacket **tail;
+    size_t count;
+};
+
+static UA_StatusCode
+deferPacket(struct UA_ReceiveQueue *queue, UA_Session *caller,
+            UA_ReaderGroup *target, UA_ByteString buffer) {
+    if(queue->count >= UA_PUBSUB_MAXDEFERREDPACKETS)
+        return UA_STATUSCODE_BADTOOMANYOPERATIONS;
+    UA_PendingPacket *packet = (UA_PendingPacket*)UA_calloc(1, sizeof(UA_PendingPacket));
+    if(!packet)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode res = UA_ByteString_copy(&buffer, &packet->buffer);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_free(packet);
+        return res;
+    }
+    /* Session ids are GUIDs (or Null). A callback can close its session
+     * before we drain the queue, so look it up again by value. */
+    packet->target = target;
+    packet->callerId = caller->sessionId;
+    *queue->tail = packet;
+    queue->tail = &packet->next;
+    queue->count++;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+processPacket(UA_PubSubManager *psm, UA_PubSubConnection *c,
+              UA_ReaderGroup *target, UA_ByteString msg) {
+    /* A dedicated transport (e.g. an MQTT topic) addresses only its group. */
+    if(target) {
+        if(target->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
+           target->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+            return;
+        UA_StatusCode res = UA_ReaderGroup_receive(psm, target, msg);
+        if(UA_StatusCode_isBad(res))
+            UA_LOG_WARNING_PUBSUB(psm->logging, target,
+                                  "Verify, decrypt and decode network message failed");
+        return;
+    }
+
     UA_LOG_TRACE_PUBSUB(psm->logging, c, "Processing a received buffer");
 
 #ifdef UA_DEBUG_DUMP_PKGS
@@ -298,6 +356,45 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
             c->silenceErrorUntil = nowM + (UA_DateTime)(10.0 * UA_DATETIME_SEC);
         }
     }
+}
+
+void
+UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
+                            UA_ReaderGroup *target, UA_ByteString msg) {
+    UA_Server *server = psm->drv.server;
+    if(c->receiveQueue) {
+        UA_StatusCode res = deferPacket(c->receiveQueue, currentSession(server), target, msg);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_WARNING_PUBSUB(psm->logging, c, "Dropping nested packet: %s",
+                                  UA_StatusCode_name(res));
+        return;
+    }
+
+    /* Complete delivery to all groups before any callback can start the
+     * next packet. The removal guards also keep queued targets alive. */
+    struct UA_ReceiveQueue queue = {0};
+    queue.tail = &queue.first;
+    c->receiveQueue = &queue;
+    processPacket(psm, c, target, msg);
+
+    /* Drain in arrival order, including packets injected while draining. */
+    while(queue.first) {
+        UA_PendingPacket *packet = queue.first;
+        queue.first = packet->next;
+        if(!queue.first)
+            queue.tail = &queue.first;
+        UA_Session *caller = UA_NodeId_isNull(&packet->callerId) ?
+            &server->nullSession : getSessionById(server, &packet->callerId);
+        UA_Boolean push = currentSession(server) != caller;
+        if(caller && (!push || pushSession(server, caller) == UA_STATUSCODE_GOOD)) {
+            processPacket(psm, c, packet->target, packet->buffer);
+            if(push)
+                popSession(server);
+        }
+        UA_ByteString_clear(&packet->buffer);
+        UA_free(packet);
+    }
+    c->receiveQueue = NULL;
 }
 
 static void
@@ -590,7 +687,7 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     /* Message received */
     if(UA_LIKELY(recv && msg.length > 0))
-        UA_PubSubConnection_process(psm, psc, msg);
+        UA_PubSubConnection_process(psm, psc, NULL, msg);
     
     unlockServer(server);
 }
@@ -927,7 +1024,7 @@ UA_Server_processPubSubConnectionReceive(UA_Server *server,
         UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
         if(c) {
             res = UA_STATUSCODE_GOOD;
-            UA_PubSubConnection_process(psm, c, packet);
+            UA_PubSubConnection_process(psm, c, NULL, packet);
         } else {
             res = UA_STATUSCODE_BADNOTFOUND;
         }

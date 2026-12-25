@@ -618,7 +618,7 @@ sendAndReceive(UA_Int32 value,
         UA_PubSubConnection_find(getPSM(server), connection_test);
     ck_assert(connection != NULL);
     UA_LOCK(&server->serviceMutex);
-    UA_PubSubConnection_process(getPSM(server), connection, buf);
+    UA_PubSubConnection_process(getPSM(server), connection, NULL, buf);
     UA_UNLOCK(&server->serviceMutex);
     UA_ByteString_clear(&buf);
 }
