@@ -675,8 +675,8 @@ sendNetworkMessageBuffer(UA_PubSubManager *psm, UA_WriterGroup *wg,
  * cannot distinguish writers when the id is unassigned. */
 static void
 setWriterMetaData(UA_NetworkMessage *nm, UA_DataSetMessage_EncodingMetaData *emd,
-                  UA_DataSetWriter *const *writers) {
-    for(size_t i = 0; i < nm->messageCount; i++) {
+                  UA_DataSetWriter *const *writers, size_t dsmCount) {
+    for(size_t i = 0; i < dsmCount; i++) {
         UA_DataSetWriter *dsw = writers[i];
         nm->dataSetWriterIds[i] = dsw->config.dataSetWriterId;
         emd[i].dataSetWriterId = nm->dataSetWriterIds[i];
@@ -766,7 +766,7 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
         return UA_STATUSCODE_BADOUTOFMEMORY;
     ctx.eo.metaData = emd;
     ctx.eo.metaDataSize = dsmCount;
-    setWriterMetaData(&nm, emd, writers);
+    setWriterMetaData(&nm, emd, writers, dsmCount);
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
 
@@ -1009,7 +1009,7 @@ sendNetworkMessageBinary(UA_PubSubManager *psm, UA_PubSubConnection *connection,
         return UA_STATUSCODE_BADOUTOFMEMORY;
     ctx.eo.metaData = emd;
     ctx.eo.metaDataSize = dsmCount;
-    setWriterMetaData(&nm, emd, writers);
+    setWriterMetaData(&nm, emd, writers, dsmCount);
 
     /* Only writers without promoted fields can be batched together. */
     if(nm.promotedFieldsEnabled && dsmCount == 1) {
@@ -1938,7 +1938,7 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
                                  (UA_Byte)dsmCount, 1, &networkMessage);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
-    setWriterMetaData(&networkMessage, emd, writers);
+    setWriterMetaData(&networkMessage, emd, writers, dsmCount);
 
     /* Compute the message length and generate the old format offset-table (done
      * inside calcSizeBinary) */
