@@ -1037,6 +1037,74 @@ START_TEST(DiscardedDeltaIsReported) {
     ck_assert_uint_eq(warnings, 2);
 } END_TEST
 
+/* A restarted publisher leads to Error. The reader stays there until it is
+ * enabled again, and then accepts the lower sequence numbers. */
+START_TEST(PublisherRestart) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    UA_Boolean network = _i % 2 == 0;
+    UA_NodeId id = reader->head.identifier;
+    reader->config.messageReceiveTimeout = 100;
+    unsigned warnings = 0;
+    UA_Logger logger = {countWarnings, &warnings, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    ck_assert(processSequence(1000, 10, network, 17, 1, false));
+
+    /* The first number may repeat without a warning. */
+    psm->logging = &logger;
+    UA_Boolean accepted = processSequence(1000, 99, network, 17, 1, false);
+    unsigned duplicate = warnings;
+    UA_UInt32 number = 0;
+    for(; number < 10; number++) {
+        UA_fakeSleep(30);
+        el->run(el, 0);
+        accepted |= processSequence(number, 99, network, 17, 1, false);
+    }
+    psm->logging = original;
+    ck_assert(!accepted);
+    ck_assert_uint_eq(duplicate, 0);
+    ck_assert_uint_eq(warnings, 1);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+
+    /* No recovery without the application, even after the history expired. */
+    UA_fakeSleep(1000);
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+    ck_assert(!processSequence(number++, 99, network, 17, 1, false));
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert(processSequence(number++, 20, network, 17, 1, false));
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert(processSequence(number, 30, network, 17, 1, false));
+    assertTarget(true, 30, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Enable the reader right after the error, before the history could expire. */
+START_TEST(EnableRightAfterRestart) {
+    UA_EventLoop *el = server->config.eventLoop;
+    if(el->state != UA_EVENTLOOPSTATE_STARTED)
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    reader->config.messageReceiveTimeout = 100;
+    ck_assert(processSequence(1000, 10, false, 17, 1, false));
+    unsigned errors = 0, accepted = 0;
+    for(UA_UInt32 i = 0; i < 50; i++) {
+        UA_fakeSleep(30);
+        ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+        if(reader->head.state == UA_PUBSUBSTATE_ERROR) {
+            errors++;
+            ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
+                              UA_STATUSCODE_GOOD);
+        }
+        if(processSequence(i, 20, false, 17, 1, false))
+            accepted++;
+    }
+    ck_assert_uint_eq(errors, 1);
+    ck_assert_uint_eq(accepted, 47);
+} END_TEST
+
 static UA_Boolean readerReady;
 
 static UA_StatusCode
@@ -1158,6 +1226,8 @@ int main(void) {
     tcase_add_test(tc, EnableAfterReceiveTimeout);
     tcase_add_test(tc, ReaderWithoutTargets);
     tcase_add_test(tc, DiscardedDeltaIsReported);
+    tcase_add_loop_test(tc, PublisherRestart, 0, 2);
+    tcase_add_test(tc, EnableRightAfterRestart);
     tcase_add_test(tc, CustomReaderStartsDelivery);
     tcase_add_test(tc, CustomReaderOwnsTimeout);
     tcase_add_test(tc, FixedReaderOffsetRequiresCustomStateMachine);

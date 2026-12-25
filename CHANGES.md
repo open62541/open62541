@@ -34,6 +34,9 @@ Receiving a packet on an established channel no longer triggers
 While a connection dispatches a packet, removing it or adding or removing
 its ReaderGroups and DataSetReaders returns BadInvalidState.
 
+Enabling a DataSetReader after an error discards its sequence history. It
+then accepts a publisher that has restarted with lower sequence numbers.
+
 A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts.
 
