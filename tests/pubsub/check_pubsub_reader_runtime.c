@@ -138,7 +138,7 @@ encodeFields(UA_UInt16 groupId, UA_UInt16 number, UA_Int32 value,
     nm.groupHeader.writerGroupId = groupId;
     nm.groupHeader.sequenceNumberEnabled = network;
     nm.groupHeader.sequenceNumber = number;
-    UA_DataValue fields[2] = {{0}};
+    UA_DataValue fields[2] = {0};
     UA_Int32 second = value + 100;
     fields[0].hasValue = fields[1].hasValue = true;
     UA_Variant_setScalar(&fields[0].value, &value, &UA_TYPES[UA_TYPES_INT32]);
@@ -561,9 +561,9 @@ START_TEST(InterruptedBatch) {
     nm.groupHeaderEnabled = true;
     nm.groupHeader.sequenceNumberEnabled = true;
     nm.groupHeader.sequenceNumber = 9;
-    UA_DataValue fields[2] = {{0}};
+    UA_DataValue fields[2] = {0};
     UA_Int32 values[2] = {11, 22};
-    UA_DataSetMessage msg[2] = {{0}};
+    UA_DataSetMessage msg[2] = {0};
     for(size_t i = 0; i < 2; i++) {
         fields[i].hasValue = true;
         UA_Variant_setScalar(&fields[i].value, &values[i], &UA_TYPES[UA_TYPES_INT32]);
@@ -740,7 +740,7 @@ START_TEST(FirstMessageEligibility) {
     reader->config.messageReceiveTimeout = 100;
     reader->config.keyFrameCount = 10;
     UA_DataSetMessage dsm = {0};
-    UA_DataValue fields[2] = {{0}};
+    UA_DataValue fields[2] = {0};
     dsm.header.dataSetMessageValid = true;
     UA_NetworkMessage nm = {0};
     nm.messageCount = 1;
