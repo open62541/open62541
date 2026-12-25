@@ -909,6 +909,13 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
         rv = UA_DataSetMessage_decodeBinary(ctx, slot.metadata,
                                             &nm->payload.dataSetMessages[i],
                                             dataSetMessageSizes[i]);
+        if(rv != UA_STATUSCODE_GOOD && separable && rv != UA_STATUSCODE_BADOUTOFMEMORY) {
+            /* The wire length delimits each message. Drop only the invalid one. */
+            UA_DataSetMessage_clear(&nm->payload.dataSetMessages[i]);
+            if(ctx->dropped == UA_STATUSCODE_GOOD)
+                ctx->dropped = rv;
+            rv = UA_STATUSCODE_GOOD;
+        }
         UA_CHECK_STATUS(rv, return rv);
         /* A fixed slot also includes padding after a valid message. A
          * single message only has an upper bound which can include a footer. */

@@ -32,6 +32,7 @@ typedef struct {
     Ctx ctx;
     UA_NetworkMessage_EncodingOptions eo;
     UA_Boolean skipUnmatched; /* ReaderGroup supplies the selected layouts */
+    UA_StatusCode dropped; /* First error of a message that was left out */
 } PubSubDecodeCtx;
 
 #ifdef UA_ENABLE_JSON_ENCODING
@@ -45,6 +46,7 @@ typedef struct {
     UA_NetworkMessage_EncodingOptions eo;
     UA_Boolean skipUnmatched; /* ReaderGroup supplies the selected layouts */
     UA_Boolean requireWriterId; /* An omitted DataSetWriterId is ambiguous */
+    UA_StatusCode dropped; /* First error of a message that was left out */
     cj5_token tokens[UA_JSON_MAXTOKENCOUNT];
 } PubSubDecodeJsonCtx;
 

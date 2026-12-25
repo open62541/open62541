@@ -523,6 +523,19 @@ readerMetaData(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_NetworkMessage *nm,
     return interested ? UA_STATUSCODE_GOOD : UA_STATUSCODE_GOODNODATA;
 }
 
+/* The other messages of the packet are still delivered. */
+static void
+warnDropped(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_StatusCode dropped) {
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    UA_DateTime now = el->dateTime_nowMonotonic(el);
+    if(dropped == UA_STATUSCODE_GOOD || now < rg->silenceWarningUntil)
+        return;
+    rg->silenceWarningUntil = now + 10 * UA_DATETIME_SEC;
+    UA_LOG_WARNING_PUBSUB(psm->logging, rg, "DataSetMessage discarded: "
+                          "Decoding failed with StatusCode %s",
+                          UA_StatusCode_name(dropped));
+}
+
 UA_StatusCode
 UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
                                     UA_ReaderGroup *rg,
@@ -572,6 +585,8 @@ UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
     if(rv != UA_STATUSCODE_GOOD)
         goto cleanup;
 
+    warnDropped(psm, rg, ctx.dropped);
+
     rv = UA_NetworkMessage_decodeFooters(&ctx, nm);
 
  cleanup:
@@ -602,6 +617,7 @@ UA_ReaderGroup_decodeNetworkMessageJSON(UA_PubSubManager *psm,
         res = readerMetaData(psm, rg, nm, true, &ctx.eo, stackMetaData);
     if(res == UA_STATUSCODE_GOOD)
         res = UA_NetworkMessage_decodeJsonPayload(&ctx, nm);
+    warnDropped(psm, rg, ctx.dropped);
     freeEncodingMetaData(ctx.eo.metaData, stackMetaData);
     PubSubDecodeJsonCtx_clear(&ctx);
     if(res != UA_STATUSCODE_GOOD)

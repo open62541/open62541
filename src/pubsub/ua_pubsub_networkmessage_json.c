@@ -679,9 +679,18 @@ UA_NetworkMessage_decodeJsonPayload(PubSubDecodeJsonCtx *ctx, UA_NetworkMessage 
 
     /* Decode array members */
     for(size_t i = 0; i < length; ++i) {
+        size_t begin = ctx->ctx.index;
         status ret = DatasetMessage_Payload_decodeJsonInternal(ctx, nm, i);
-        if(ret != UA_STATUSCODE_GOOD)
+        if(ret == UA_STATUSCODE_GOOD)
+            continue;
+        if(!ctx->skipUnmatched || ret == UA_STATUSCODE_BADOUTOFMEMORY)
             return ret;
+        /* The tokens delimit each message. Drop only the invalid one. */
+        UA_DataSetMessage_clear(&nm->payload.dataSetMessages[i]);
+        if(ctx->dropped == UA_STATUSCODE_GOOD)
+            ctx->dropped = ret;
+        ctx->ctx.index = begin;
+        skipObject(&ctx->ctx);
     }
 
     return UA_STATUSCODE_GOOD;

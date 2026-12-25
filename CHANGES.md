@@ -44,6 +44,10 @@ there is only one.
 A DataSetReader with the WriterGroupId 0 accepts messages from every
 WriterGroup.
 
+A DataSetMessage that cannot be decoded no longer discards the other messages
+of a JSON message or of a UADP batch with a payload header. A warning reports
+the status code.
+
 Receiving a packet on an established channel no longer triggers
 `beforeStateChangeCallback` or the channel owner's custom state machine.
 
