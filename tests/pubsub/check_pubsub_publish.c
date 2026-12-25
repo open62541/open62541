@@ -340,6 +340,49 @@ START_TEST(AddDataSetFieldWithValidConfiguration){
         ck_assert_uint_eq(pds->fieldSize, 1);
     } END_TEST
 
+/* A variable with an abstract DataType (no UA_DataType description) must not
+ * crash the metadata generation. The field gets the BuiltInType Variant. */
+START_TEST(AddDataSetFieldWithAbstractDataType){
+        setupPublishedDataSetTestEnvironment();
+        setupDataSetFieldTestEnvironment();
+        UA_VariableAttributes attr = UA_VariableAttributes_default;
+        UA_Double value = 42.0;
+        UA_Variant_setScalar(&attr.value, &value, &UA_TYPES[UA_TYPES_DOUBLE]);
+        attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_NUMBER);
+        UA_NodeId varId;
+        UA_StatusCode retVal =
+            UA_Server_addVariableNode(server, UA_NODEID_NULL,
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                      UA_QUALIFIEDNAME(1, "AbstractNumber"),
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                      attr, NULL, &varId);
+        ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+
+        UA_DataSetFieldConfig fieldConfig;
+        memset(&fieldConfig, 0, sizeof(UA_DataSetFieldConfig));
+        fieldConfig.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
+        fieldConfig.field.variable.fieldNameAlias = UA_STRING("abstract field");
+        fieldConfig.field.variable.maxStringLength = 10;
+        fieldConfig.field.variable.publishParameters.publishedVariable = varId;
+        fieldConfig.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+        retVal = UA_Server_addDataSetField(server, publishedDataSet1,
+                                           &fieldConfig, NULL).result;
+        ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+
+        UA_DataSetMetaDataType metaData;
+        retVal = UA_Server_getPublishedDataSetMetaData(server, publishedDataSet1, &metaData);
+        ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(metaData.fieldsSize, 1);
+        ck_assert_uint_eq(metaData.fields[0].builtInType,
+                          UA_TYPES[UA_TYPES_VARIANT].typeId.identifier.numeric);
+        ck_assert(UA_NodeId_equal(&metaData.fields[0].dataType,
+                                  &attr.dataType));
+        ck_assert_uint_eq(metaData.fields[0].maxStringLength, 0);
+        UA_DataSetMetaDataType_clear(&metaData);
+        UA_NodeId_clear(&varId);
+    } END_TEST
+
 START_TEST(AddRemoveAddDataSetFieldWithValidConfiguration){
         setupPublishedDataSetTestEnvironment();
         setupDataSetFieldTestEnvironment();
@@ -588,6 +631,7 @@ int main(void) {
     TCase *tc_add_pubsub_datasetfields = tcase_create("PubSub DataSetField items handling");
     tcase_add_checked_fixture(tc_add_pubsub_datasetfields, setup, teardown);
     tcase_add_test(tc_add_pubsub_datasetfields, AddDataSetFieldWithValidConfiguration);
+    tcase_add_test(tc_add_pubsub_datasetfields, AddDataSetFieldWithAbstractDataType);
     tcase_add_test(tc_add_pubsub_datasetfields, AddRemoveAddDataSetFieldWithValidConfiguration);
     tcase_add_test(tc_add_pubsub_datasetfields, AddDataSetFieldWithNullConfig);
     tcase_add_test(tc_add_pubsub_datasetfields, AddDataSetFieldWithInvalidPDSId);
