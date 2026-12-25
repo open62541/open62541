@@ -386,9 +386,9 @@ START_TEST(Test_basic) {
     /* state of ReaderGroup should still be ok */
     ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-     /* but DataSetReader state shall be error */
+    /* but the DataSetReader waits for a new key frame */
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+    ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
     /* now we disable the reader */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable readergroup. writergroup is still working");
@@ -398,7 +398,7 @@ START_TEST(Test_basic) {
     ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+    ck_assert(state == UA_PUBSUBSTATE_PAUSED);
 
     ServerDoProcess("4", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
 
@@ -598,10 +598,17 @@ START_TEST(Test_wrong_timeout) {
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
-    ServerDoProcess("1", PublishingInterval_Conn1_WG1, 5);
+    /* The timeout is shorter than the publishing interval. The reader times
+     * out after each message and resumes with the next one. */
+    for(size_t i = 0; i < 3; i++) {
+        ServerDoProcess("2", 300, 1);
+        ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+        ServerDoProcess("3", 200, 1);
+        ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
+    }
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_wrong_timeout\n\n");
 } END_TEST
@@ -662,21 +669,15 @@ START_TEST(Test_update_config) {
 
     ServerDoProcess("2", SleepTime, NoOfRunIterateCycles);
 
-    /* The Reader is disabled now, since the timer has run out */
+    /* The Reader waits for a new key frame, since the timer has run out */
     UA_PubSubState state;
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+    ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "enable writer group");
     ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
-    /* re-enable the readergroup */
-    ck_assert(UA_Server_enableDataSetReader(server, DSRId_Conn1_RG1_DSR1) == UA_STATUSCODE_GOOD);
-
-    /* The reader waits for a new key frame */
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
-
+    /* The reader resumes without being enabled again */
     ServerDoProcess("4", SleepTime, NoOfRunIterateCycles);
 
     ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);

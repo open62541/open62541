@@ -39,8 +39,19 @@ waiting for a message. Use the state of its DataSetReaders to see whether data
 arrives. A group with message security waits in PreOperational for its first
 security key.
 
-Enabling a DataSetReader after an error discards its sequence history. It
-then accepts a publisher that has restarted with lower sequence numbers.
+After a receive timeout, a DataSetReader returns to PreOperational instead of
+Error and resumes with the next compatible key frame. The state change
+callback still reports BadTimeout. A reader also waits for a new key frame
+after a pause.
+
+Delta frames after a gap are not applied, but count towards the receive
+timeout. Older messages and duplicates do not.
+
+A DataSetReader forgets the sequence numbers of a sender after one receive
+timeout without a new message. A publisher that restarts with lower
+sequence numbers is then accepted again, also while other publishers keep the
+reader Operational. Enabling a reader after an error discards all sequence
+numbers.
 
 A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts.

@@ -1292,7 +1292,7 @@ START_TEST(ReceiveTimeoutSession) {
         traces[0].expected = server->adminSession.sessionId;
     UA_fakeSleep(11);
     ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
     ck_assert_uint_eq(traces[0].phases, BEFORE_CHANGE | AFTER_CHANGE);
     ck_assert_uint_eq(sessionAccesses > 0, _i == 0);
