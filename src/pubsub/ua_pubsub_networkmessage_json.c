@@ -473,6 +473,7 @@ decodeDataSetField(ParseCtx *ctx, UA_DataValue *dst, const UA_FieldMetaData *fie
 }
 
 struct PayloadData {
+    const UA_DataSetMessage_EncodingMetaData *metadata;
     UA_NetworkMessage *nm;
     size_t dsmIndex;
 };
@@ -501,8 +502,13 @@ DataSetPayload_decodeJsonInternal(ParseCtx *ctx_, void *data, const UA_DataType 
     if(length > UA_UINT16_MAX)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, nm, pd->dsmIndex);
+    const UA_DataSetMessage_EncodingMetaData *emd = pd->metadata;
+    /* A wildcard with no field descriptions can still consume a
+     * self-describing key frame in payload order. */
+    UA_Boolean wildcard = emd && emd->dataSetWriterId == 0 &&
+        nm->dataSetWriterIds[pd->dsmIndex] != 0;
+    if(wildcard && !emd->fieldsSize)
+        emd = NULL;
     size_t fieldsSize = emd ? emd->fieldsSize : length;
     if(fieldsSize > UA_UINT16_MAX || length > fieldsSize)
         return UA_STATUSCODE_BADDECODINGERROR;
@@ -539,6 +545,8 @@ DataSetPayload_decodeJsonInternal(ParseCtx *ctx_, void *data, const UA_DataType 
             break;
 
         size_t index = decodingFieldIndex(emd, fieldName, i);
+        if(index == fieldsSize && wildcard && emd && !emd->fields[i].name.length)
+            index = i; /* Unnamed fields retain their positional mapping */
         if(index >= fieldsSize || seen[index]) {
             UA_String_clear(&fieldName);
             ret = UA_STATUSCODE_BADDECODINGERROR;
@@ -586,10 +594,17 @@ DatasetMessage_Payload_decodeJsonInternal(PubSubDecodeJsonCtx *ctx, UA_NetworkMe
         UA_CHECK_STATUS(ret, return ret);
     } else {
         /* An omitted writer id is unambiguous only for one message and reader. */
-        if(nm->messageCount != 1 || ctx->eo.metaDataSize != 1)
+        if(ctx->requireWriterId || nm->messageCount != 1 || ctx->eo.metaDataSize != 1)
             return UA_STATUSCODE_BADDECODINGERROR;
         nm->dataSetWriterIds[dsmIndex] = ctx->eo.metaData[0].dataSetWriterId;
     }
+
+    UA_PubSubDecodeSlot slot = resolveDecodeSlot(&ctx->eo, nm, dsmIndex);
+    if(ctx->skipUnmatched && !slot.selected) {
+        skipObject(&ctx->ctx);
+        return UA_STATUSCODE_GOOD;
+    }
+    pd.metadata = slot.metadata;
 
     size_t messageTypeIndex;
     if(lookAheadForKey(&ctx->ctx, UA_DECODEKEY_MESSAGETYPE,
@@ -645,11 +660,8 @@ DatasetMessage_Payload_decodeJsonInternal(PubSubDecodeJsonCtx *ctx, UA_NetworkMe
     return UA_STATUSCODE_GOOD;
 }
 
-static status
-DatasetMessage_Array_decodeJsonInternal(ParseCtx *ctx_, void *UA_RESTRICT dst,
-                                        const UA_DataType *_) {
-    PubSubDecodeJsonCtx *ctx = (PubSubDecodeJsonCtx*)ctx_;
-
+UA_StatusCode
+UA_NetworkMessage_decodeJsonPayload(PubSubDecodeJsonCtx *ctx, UA_NetworkMessage *nm) {
     /* Array or object */
     size_t length = 1;
     if(currentTokenType(&ctx->ctx) == CJ5_TOKEN_ARRAY) {
@@ -666,7 +678,6 @@ DatasetMessage_Array_decodeJsonInternal(ParseCtx *ctx_, void *UA_RESTRICT dst,
     }
 
     /* Decode array members */
-    UA_NetworkMessage *nm = (UA_NetworkMessage*)dst;
     for(size_t i = 0; i < length; ++i) {
         status ret = DatasetMessage_Payload_decodeJsonInternal(ctx, nm, i);
         if(ret != UA_STATUSCODE_GOOD)
@@ -706,15 +717,13 @@ decodePublisherIdJsonInternal(ParseCtx *ctx, void *UA_RESTRICT dst,
     return UA_STATUSCODE_BADDECODINGERROR;
 }
 
-static status
-NetworkMessage_decodeJsonInternal(PubSubDecodeJsonCtx *ctx,
-                                  UA_NetworkMessage *dst) {
+UA_StatusCode
+UA_NetworkMessage_decodeJsonHeaders(PubSubDecodeJsonCtx *ctx,
+                                    const UA_ByteString *src, UA_NetworkMessage *dst) {
     memset(dst, 0, sizeof(UA_NetworkMessage));
-    dst->chunkMessage = false;
-    dst->groupHeaderEnabled = false;
-    dst->payloadHeaderEnabled = false;
-    dst->picosecondsEnabled = false;
-    dst->promotedFieldsEnabled = false;
+    ctx->ctx.tokens = ctx->tokens;
+    status res = tokenize(&ctx->ctx, src, UA_JSON_MAXTOKENCOUNT, NULL);
+    UA_CHECK_STATUS(res, return res);
 
     /* The NetworkMessage must be a JSON object */
     if(currentTokenType(&ctx->ctx) != CJ5_TOKEN_OBJECT)
@@ -775,7 +784,7 @@ NetworkMessage_decodeJsonInternal(PubSubDecodeJsonCtx *ctx,
         {UA_DECODEKEY_MESSAGETYPE, &messageType, NULL, false, NULL},
         {UA_DECODEKEY_PUBLISHERID, &dst->publisherId, decodePublisherIdJsonInternal, false, NULL},
         {UA_DECODEKEY_DATASETCLASSID, &dst->dataSetClassId, NULL, false, &UA_TYPES[UA_TYPES_GUID]},
-        {UA_DECODEKEY_MESSAGES, dst, DatasetMessage_Array_decodeJsonInternal, false, NULL}
+        {UA_DECODEKEY_MESSAGES, NULL, NULL, false, NULL}
     };
 
     status ret = decodeFieldsAllowUnknown(&ctx->ctx, entries, 5);
@@ -788,6 +797,7 @@ NetworkMessage_decodeJsonInternal(PubSubDecodeJsonCtx *ctx,
     dst->messageIdEnabled = entries[0].found;
     dst->dataSetClassIdEnabled = entries[3].found;
     dst->payloadHeaderEnabled = true;
+    ctx->ctx.index = searchResultMessages;
 
     return ret;
 }
@@ -798,10 +808,7 @@ UA_NetworkMessage_decodeJson(const UA_ByteString *src,
                              const UA_NetworkMessage_EncodingOptions *eo,
                              const UA_DecodeJsonOptions *jo) {
     /* Set up the context */
-    cj5_token tokens[UA_JSON_MAXTOKENCOUNT];
-    PubSubDecodeJsonCtx ctx;
-    memset(&ctx, 0, sizeof(PubSubDecodeJsonCtx));
-    ctx.ctx.tokens = tokens;
+    PubSubDecodeJsonCtx ctx = {0};
     if(eo)
         ctx.eo = *eo;
     if(jo) {
@@ -811,17 +818,11 @@ UA_NetworkMessage_decodeJson(const UA_ByteString *src,
         ctx.ctx.customTypes = jo->customTypes;
     }
 
-    status ret = tokenize(&ctx.ctx, src, UA_JSON_MAXTOKENCOUNT, NULL);
-    if(ret != UA_STATUSCODE_GOOD)
-        goto cleanup;
-
-    ret = NetworkMessage_decodeJsonInternal(&ctx, dst);
+    status ret = UA_NetworkMessage_decodeJsonHeaders(&ctx, src, dst);
+    if(ret == UA_STATUSCODE_GOOD)
+        ret = UA_NetworkMessage_decodeJsonPayload(&ctx, dst);
+    PubSubDecodeJsonCtx_clear(&ctx);
     if(ret != UA_STATUSCODE_GOOD)
         UA_NetworkMessage_clear(dst);
-
- cleanup:
-    /* Free token array on the heap */
-    if(ctx.ctx.tokens != tokens)
-        UA_free((void*)(uintptr_t)ctx.ctx.tokens);
     return ret;
 }

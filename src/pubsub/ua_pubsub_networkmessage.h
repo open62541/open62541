@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     Ctx ctx;
     UA_NetworkMessage_EncodingOptions eo;
+    UA_Boolean skipUnmatched; /* ReaderGroup supplies the selected layouts */
 } PubSubDecodeCtx;
 
 #ifdef UA_ENABLE_JSON_ENCODING
@@ -42,23 +43,30 @@ typedef struct {
 typedef struct {
     ParseCtx ctx;
     UA_NetworkMessage_EncodingOptions eo;
+    UA_Boolean skipUnmatched; /* ReaderGroup supplies the selected layouts */
+    UA_Boolean requireWriterId; /* An omitted DataSetWriterId is ambiguous */
+    cj5_token tokens[UA_JSON_MAXTOKENCOUNT];
 } PubSubDecodeJsonCtx;
+
+/* Decode the envelope first so callers can select metadata before decoding
+ * Messages, regardless of the order of the JSON object members. */
+UA_StatusCode
+UA_NetworkMessage_decodeJsonHeaders(PubSubDecodeJsonCtx *ctx,
+                                    const UA_ByteString *src, UA_NetworkMessage *nm);
+
+UA_StatusCode
+UA_NetworkMessage_decodeJsonPayload(PubSubDecodeJsonCtx *ctx, UA_NetworkMessage *nm);
+
+static UA_INLINE void
+PubSubDecodeJsonCtx_clear(PubSubDecodeJsonCtx *ctx) {
+    if(ctx->ctx.tokens != ctx->tokens)
+        UA_free((void*)(uintptr_t)ctx->ctx.tokens);
+}
 #endif
 
 /* Keep component-count-dependent encoding metadata off the stack for large
  * groups. Metadata borrows its field arrays, so only this array is freed. */
 #define UA_PUBSUB_METADATA_STACK_CAPACITY 16
-
-static UA_INLINE UA_DataSetMessage_EncodingMetaData *
-allocEncodingMetaData(size_t count, UA_DataSetMessage_EncodingMetaData *stack) {
-    if(count <= UA_PUBSUB_METADATA_STACK_CAPACITY) {
-        memset(stack, 0, count * sizeof(*stack));
-        return stack;
-    }
-    if(count > SIZE_MAX / sizeof(*stack))
-        return NULL;
-    return (UA_DataSetMessage_EncodingMetaData*)UA_calloc(count, sizeof(*stack));
-}
 
 static UA_INLINE void
 freeEncodingMetaData(UA_DataSetMessage_EncodingMetaData *metadata,
@@ -66,6 +74,17 @@ freeEncodingMetaData(UA_DataSetMessage_EncodingMetaData *metadata,
     if(metadata != stack)
         UA_free(metadata);
 }
+
+/* A selected slot can lack a unique layout. Self-describing messages
+ * still decode in that case, whereas RawData requires metadata. */
+typedef struct {
+    UA_Boolean selected;
+    const UA_DataSetMessage_EncodingMetaData *metadata;
+} UA_PubSubDecodeSlot;
+
+UA_PubSubDecodeSlot
+resolveDecodeSlot(const UA_NetworkMessage_EncodingOptions *eo,
+                  const UA_NetworkMessage *nm, size_t index);
 
 const UA_FieldMetaData *
 getFieldMetaData(const UA_DataSetMessage_EncodingMetaData *emd,

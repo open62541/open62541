@@ -157,7 +157,7 @@ processValue(UA_Int32 value, UA_StatusCode status) {
     nm.messageCount = 1;
     nm.payload.dataSetMessages = &message;
     lockServer(server);
-    UA_DataSetReader_process(getPSM(server), reader, &nm);
+    UA_DataSetReader_process(getPSM(server), reader, &nm, 0);
     unlockServer(server);
 }
 

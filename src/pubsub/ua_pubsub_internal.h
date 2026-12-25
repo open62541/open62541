@@ -572,7 +572,7 @@ UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id);
 /* Apply all matching DataSetMessages and commit the network sequence once. */
 UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
-                         UA_NetworkMessage *nm);
+                         UA_NetworkMessage *nm, size_t position);
 
 /* Only the legacy zero-initialized configuration is a wildcard.
  * An explicitly configured Byte zero is a valid PublisherId. */
@@ -582,6 +582,10 @@ UA_DataSetReader_hasPublisherIdFilter(const UA_DataSetReaderConfig *config) {
         config->publisherId.idType != UA_PUBLISHERIDTYPE_BYTE ||
         config->publisherId.id.byte != 0;
 }
+
+UA_Boolean
+UA_DataSetReader_matchesNetworkMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                       UA_NetworkMessage *msg);
 
 UA_StatusCode
 UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,

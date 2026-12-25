@@ -69,9 +69,9 @@ printPublisherId(char *out, size_t size, UA_PublisherId *id) {
 }
 #endif
 
-UA_StatusCode
-UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
-                                 UA_NetworkMessage *msg) {
+UA_Boolean
+UA_DataSetReader_matchesNetworkMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                       UA_NetworkMessage *msg) {
     UA_ReaderGroup *rg = dsr->linkedReaderGroup;
     UA_Boolean json =
         (rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON);
@@ -84,22 +84,11 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "PublisherId does not match. "
                             "Expected %s, received %s", idAStr, idBStr);
 #endif
-        return UA_STATUSCODE_BADNOTFOUND;
+        return false;
     }
 
-    if(json) {
-        /* Match the writer ids decoded from the JSON DataSetMessage headers.
-         * A zero reader id accepts messages from any writer. */
-        if(dsr->config.dataSetWriterId == 0)
-            return UA_STATUSCODE_GOOD;
-        for(size_t i = 0; i < msg->messageCount; i++) {
-            if(dsr->config.dataSetWriterId == msg->dataSetWriterIds[i])
-                return UA_STATUSCODE_GOOD;
-        }
-        UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "DataSetWriterId does not match. "
-                            "Expected %u", dsr->config.dataSetWriterId);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
+    if(json)
+        return true;
 
     /* Apply the optional UADP header filters. Nonzero settings require the
      * corresponding header field to be present and equal to the configured
@@ -112,42 +101,55 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         if(uadp->groupVersion != 0 &&
            (!msg->groupHeaderEnabled || !msg->groupHeader.groupVersionEnabled ||
             msg->groupHeader.groupVersion != uadp->groupVersion))
-            return UA_STATUSCODE_BADNOTFOUND;
+            return false;
         if(uadp->networkMessageNumber != 0 &&
            (!msg->groupHeaderEnabled || !msg->groupHeader.networkMessageNumberEnabled ||
             msg->groupHeader.networkMessageNumber != uadp->networkMessageNumber))
-            return UA_STATUSCODE_BADNOTFOUND;
+            return false;
         if(!UA_Guid_equal(&uadp->dataSetClassId, &UA_GUID_NULL) &&
            (!msg->dataSetClassIdEnabled ||
             !UA_Guid_equal(&uadp->dataSetClassId, &msg->dataSetClassId)))
-            return UA_STATUSCODE_BADNOTFOUND;
+            return false;
     }
 
-    if(msg->groupHeaderEnabled && msg->groupHeader.writerGroupIdEnabled) {
+    /* Part 14, 6.2.9.2: zero disables the WriterGroupId filter. The
+     * received group id still distinguishes independent sequence streams. */
+    if(dsr->config.writerGroupId != 0 && msg->groupHeaderEnabled &&
+       msg->groupHeader.writerGroupIdEnabled) {
         if(dsr->config.writerGroupId != msg->groupHeader.writerGroupId) {
             UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "WriterGroupId does not match. "
                                 "Expected %u, received %u", dsr->config.writerGroupId,
                                 msg->groupHeader.writerGroupId);
-            return UA_STATUSCODE_BADNOTFOUND;
+            return false;
         }
     }
 
-    if(msg->payloadHeaderEnabled) {
-        /* Spec 6.2.9.3: "If the value is 0 (null), the parameter shall be
-         * ignored and all received DataSetMessages pass the DataSetWriterId
-         * filter." A reader with dataSetWriterId == 0 matches any message. */
-        if(dsr->config.dataSetWriterId == 0)
-            return UA_STATUSCODE_GOOD;
-        for(size_t i = 0; i < msg->messageCount; i++) {
-            if(dsr->config.dataSetWriterId == msg->dataSetWriterIds[i])
-                return UA_STATUSCODE_GOOD;
-        }
-        UA_LOG_DEBUG_PUBSUB(psm->logging, dsr,
-                            "DataSetWriterIds in the payload do not match");
+    return true;
+}
+
+/* Part 14, 6.2.9.3: zero accepts every writer with an explicit id. */
+static UA_Boolean
+matchesDataSetMessage(const UA_DataSetReader *reader, const UA_NetworkMessage *nm,
+                      size_t index) {
+    return !reader->config.dataSetWriterId ||
+        reader->config.dataSetWriterId == nm->dataSetWriterIds[index];
+}
+
+/* Before decoding a UADP payload, check whether any reader is interested.
+ * Headerless packets acquire their positional mapping during decoding. */
+UA_StatusCode
+UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *reader,
+                                 UA_NetworkMessage *nm) {
+    if(!UA_DataSetReader_matchesNetworkMessage(psm, reader, nm))
         return UA_STATUSCODE_BADNOTFOUND;
+    if(!nm->payloadHeaderEnabled &&
+       reader->linkedReaderGroup->config.encodingMimeType != UA_PUBSUB_ENCODING_JSON)
+        return UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < nm->messageCount; i++) {
+        if(matchesDataSetMessage(reader, nm, i))
+            return UA_STATUSCODE_GOOD;
     }
-
-    return UA_STATUSCODE_GOOD;
+    return UA_STATUSCODE_BADNOTFOUND;
 }
 
 UA_DataSetReader *
@@ -498,10 +500,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     dsr->head.componentType = UA_PUBSUBCOMPONENT_DATASETREADER;
     dsr->linkedReaderGroup = rg;
 
-    /* Add the new reader to the group. Add to the end of the linked list to
-     * ensure the order for the realtime offsets is as expected. The received
-     * DataSetMessages are matched via UA_DataSetReader_checkIdentifier for the
-     * non-RT path. */
+    /* Preserve the configured order for headerless UADP and RT offsets. */
     UA_DataSetReader *after = LIST_FIRST(&rg->readers);
     if(!after) {
         LIST_INSERT_HEAD(&rg->readers, dsr, listEntry);
@@ -1365,21 +1364,31 @@ processDataSetMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 
 UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
-                         UA_NetworkMessage *nm) {
-    if(!UA_PubSubState_canReceive(reader->head.state))
+                         UA_NetworkMessage *nm, size_t position) {
+    if(!UA_PubSubState_canReceive(reader->head.state) ||
+       !UA_DataSetReader_matchesNetworkMessage(psm, reader, nm))
         return false;
-    if(UA_DataSetReader_checkIdentifier(psm, reader, nm) != UA_STATUSCODE_GOOD ||
-       !checkNetworkSequence(psm, reader, nm))
+
+    /* Without a payload header, each reader owns exactly one metadata
+     * slot. Synthetic writer ids can be equal, including zero. */
+    UA_Boolean positional = !nm->payloadHeaderEnabled &&
+        reader->linkedReaderGroup->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP;
+    size_t first = positional ? position : 0;
+    size_t end = positional ? position + 1 : nm->messageCount;
+    if(first >= nm->messageCount)
         return false;
 
     UA_Boolean processed = false;
-    reader->processing = true;
-    for(size_t i = 0; i < nm->messageCount; i++) {
-        /* Headerless messages use the configured writer as stream identity. */
-        UA_UInt16 writerId = nm->payloadHeaderEnabled ? nm->dataSetWriterIds[i] :
-            reader->config.dataSetWriterId;
-        if(reader->config.dataSetWriterId && reader->config.dataSetWriterId != writerId)
+    for(size_t i = first; i < end; i++) {
+        if(!positional && !matchesDataSetMessage(reader, nm, i))
             continue;
+        /* An unrelated writer must not refresh the reader's history. */
+        if(!reader->processing) {
+            if(!checkNetworkSequence(psm, reader, nm))
+                return false;
+            reader->processing = true;
+        }
+        UA_UInt16 writerId = nm->dataSetWriterIds[i];
         if(processDataSetMessage(psm, reader, nm, writerId, &nm->payload.dataSetMessages[i]))
             processed = true;
 

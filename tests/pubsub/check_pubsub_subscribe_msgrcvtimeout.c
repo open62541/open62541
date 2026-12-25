@@ -827,7 +827,7 @@ START_TEST(Test_timeout_range_recovery) {
     reader->linkedReaderGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader,
         UA_PUBSUBSTATE_OPERATIONAL, UA_STATUSCODE_GOOD), UA_STATUSCODE_GOOD);
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     UA_Int32 expected[] = {10, 60, 70, 40};
     assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
 
@@ -848,14 +848,14 @@ START_TEST(Test_timeout_range_recovery) {
         &reader->config.subscribedDataSet.target.targetVariables[0];
     UA_String savedRange = storedTarget->writeIndexRange;
     storedTarget->writeIndexRange = UA_STRING("10:11");
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     assertTargetArray(target, expected, status);
     storedTarget->writeIndexRange = savedRange;
 
     input[1] = 110;
     input[2] = 120;
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert(reader->msgRcvTimeoutTimerId != 0);
     expected[1] = 110;
@@ -866,7 +866,7 @@ START_TEST(Test_timeout_range_recovery) {
     input[1] = 999;
     field.hasStatus = true;
     field.status = UA_STATUSCODE_BADTIMEOUT;
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE) {
         expected[1] = 90;
@@ -878,7 +878,7 @@ START_TEST(Test_timeout_range_recovery) {
 
     field.hasStatus = false;
     input[1] = 130;
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     expected[1] = 130;
     expected[2] = 120;
     assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
@@ -890,7 +890,7 @@ START_TEST(Test_timeout_range_recovery) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_setVariableNode_callbackValueSource(server, target,
         callbacks), UA_STATUSCODE_GOOD);
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     ck_assert_uint_eq(writes, 1);
     UA_DataValue restored;
     UA_DataValue_init(&restored);
@@ -951,13 +951,13 @@ START_TEST(Test_custom_target_fallback) {
 
     lockServer(server);
     reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     UA_StatusCode reason = UA_STATUSCODE_BADTIMEOUT;
     reader->config.customStateMachine = customReaderWithFallback;
     reader->config.context = &reason;
     ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader,
         UA_PUBSUBSTATE_ERROR, reason), UA_STATUSCODE_GOOD);
-    ck_assert(!UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(!UA_DataSetReader_process(psm, reader, &nm, 0));
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
     reader->config.customStateMachine = NULL;
     reader->config.context = NULL;

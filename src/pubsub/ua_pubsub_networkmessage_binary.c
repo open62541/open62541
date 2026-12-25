@@ -375,6 +375,28 @@ findEncodingMetaData(const UA_NetworkMessage_EncodingOptions *eo,
     return NULL;
 }
 
+/* Exact ids take precedence, including positional, unassigned writers.
+ * A single default layout may supply missing metadata when decoding. */
+UA_PubSubDecodeSlot
+resolveDecodeSlot(const UA_NetworkMessage_EncodingOptions *eo,
+                  const UA_NetworkMessage *nm, size_t index) {
+    UA_PubSubDecodeSlot slot = {true, findEncodingMetaData(eo, nm, index)};
+    if(slot.metadata || !eo)
+        return slot;
+    slot.selected = false;
+    for(size_t i = 0; i < eo->metaDataSize; i++) {
+        if(eo->metaData[i].dataSetWriterId != 0)
+            continue;
+        if(slot.selected) {
+            slot.metadata = NULL; /* Ambiguous default layouts */
+            break;
+        }
+        slot.selected = true;
+        slot.metadata = &eo->metaData[i];
+    }
+    return slot;
+}
+
 const UA_FieldMetaData *
 getFieldMetaData(const UA_DataSetMessage_EncodingMetaData *emd,
                  size_t index) {
@@ -844,7 +866,6 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
 
     /* Get the payload sizes */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
-    UA_Boolean sizesDeclared = false;
     size_t dataSetMessageSizes[UA_NETWORKMESSAGE_MAXMESSAGECOUNT];
     if(nm->messageCount == 1) {
         /* Not contained in the message, but can be inferred from the remaining
@@ -862,7 +883,6 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
                 if(size == 0)
                     return UA_STATUSCODE_BADDECODINGERROR;
             }
-            sizesDeclared = true;
         } else {
             /* If no PayloadHeader is defined, then assume the EncodingOptions
              * reflect the DataSetMessages */
@@ -874,14 +894,25 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
     /* Decode the DataSetMessages. A size from the PayloadHeader states where
      * the next one begins, however far the decoding got. Part 14, 7.2.4.5.3. */
     for(size_t i = 0; i < nm->messageCount; i++) {
-        const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, nm, i);
+        UA_PubSubDecodeSlot slot = resolveDecodeSlot(&ctx->eo, nm, i);
+        /* Only explicit multi-message payloads have wire lengths. Check
+         * the span even for a message that no reader wants to decode. */
         UA_Byte *dsmBegin = ctx->ctx.pos;
-        rv = UA_DataSetMessage_decodeBinary(ctx, emd,
+        UA_Boolean separable = ctx->skipUnmatched && nm->payloadHeaderEnabled &&
+            nm->messageCount > 1;
+        if(separable && dataSetMessageSizes[i] > (size_t)(ctx->ctx.end - dsmBegin))
+            return UA_STATUSCODE_BADDECODINGERROR;
+        if(separable && !slot.selected) {
+            ctx->ctx.pos = dsmBegin + dataSetMessageSizes[i];
+            continue;
+        }
+        rv = UA_DataSetMessage_decodeBinary(ctx, slot.metadata,
                                             &nm->payload.dataSetMessages[i],
                                             dataSetMessageSizes[i]);
         UA_CHECK_STATUS(rv, return rv);
-        if(sizesDeclared)
+        /* A fixed slot also includes padding after a valid message. A
+         * single message only has an upper bound which can include a footer. */
+        if(nm->messageCount > 1 && dataSetMessageSizes[i] != 0)
             ctx->ctx.pos = dsmBegin + dataSetMessageSizes[i];
     }
 

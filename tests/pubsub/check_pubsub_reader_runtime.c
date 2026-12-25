@@ -235,6 +235,23 @@ receiveDuringActivation(UA_Server *s, UA_NodeId id, UA_PubSubState state,
     assertTarget(true, 123, UA_STATUSCODE_GOOD);
 }
 
+START_TEST(WireGroupFilter) {
+    waitForFirstPacket();
+    reader->config.writerGroupId = _i ? 42 : 0;
+    UA_ByteString a = encodeSample(42, 1, 11, true);
+    UA_ByteString b = encodeSample(43, 1, 22, true);
+    injectPacket(a);
+    assertTarget(true, 11, UA_STATUSCODE_GOOD);
+    injectPacket(b);
+    assertTarget(true, _i ? 11 : 22, UA_STATUSCODE_GOOD);
+    /* Retransmitting the first group must not overwrite the second. */
+    injectPacket(a);
+    assertTarget(true, _i ? 11 : 22, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&a);
+    UA_ByteString_clear(&b);
+    UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
 static UA_NodeId nestedCaller;
 static unsigned targetWrites;
 static UA_Boolean interruptWrite;
@@ -521,13 +538,12 @@ stopDuringBatch(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
         ck_assert_uint_eq(UA_Server_enableDataSetReader(s, id), UA_STATUSCODE_GOOD);
 }
 
-START_TEST(InterruptedBatch) {
-    waitForFirstPacket();
-    reader->config.dataSetWriterId = 0;
+static UA_ByteString
+encodeBatch(UA_Boolean payloadHeader) {
     UA_NetworkMessage nm = {0};
     nm.version = 1;
     nm.messageCount = 2;
-    nm.payloadHeaderEnabled = true;
+    nm.payloadHeaderEnabled = payloadHeader;
     nm.dataSetWriterIds[0] = 17;
     nm.dataSetWriterIds[1] = 18;
     nm.groupHeaderEnabled = true;
@@ -546,6 +562,45 @@ START_TEST(InterruptedBatch) {
     nm.payload.dataSetMessages = msg;
     UA_ByteString packet = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
+    return packet;
+}
+
+START_TEST(BatchRouting) {
+    /* The decoder assigns headerless slots in configuration order.
+     * Disabled readers retain their slots, even with repeated zero ids. */
+    UA_Boolean header = _i == 0;
+    UA_Boolean unassigned = _i >= 2;
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    if(unassigned)
+        reader->config.dataSetWriterId = 0;
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("second slot");
+    rc.dataSetWriterId = unassigned ? 0 : 18;
+    rc.dataSetMetaData = reader->config.dataSetMetaData;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, readerGroup->head.identifier, &rc, &id),
+                      UA_STATUSCODE_GOOD);
+    UA_FieldTargetDataType tv = {0};
+    tv.targetNodeId = addInteger("second target", 0);
+    tv.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, id, 1, &tv),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), id);
+    other->head.state = readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    other->hasReceived = true;
+    if(_i == 3)
+        reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_ByteString packet = encodeBatch(header);
+    injectPacket(packet);
+    assertTarget(true, _i == 3 ? 123 : 11, UA_STATUSCODE_GOOD);
+    assertNode(tv.targetNodeId, true, 22, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&packet);
+} END_TEST
+
+START_TEST(InterruptedBatch) {
+    waitForFirstPacket();
+    reader->config.dataSetWriterId = 0;
+    UA_ByteString packet = encodeBatch(true);
     targetWrites = 0;
     stopAt = (unsigned)(_i % 2) + 1;
     restartReader = _i >= 2;
@@ -694,6 +749,43 @@ countWarnings(void *context, UA_LogLevel level, UA_LogCategory category,
     if(level == UA_LOGLEVEL_WARNING)
         (*(unsigned*)context)++;
 }
+
+/* Messages for other writers or for a disabled reader are not a failure, also
+ * on a dedicated channel where only this group receives. */
+START_TEST(UnwantedMessageIsNotReported) {
+    UA_Boolean json = _i == 2 || _i == 3;
+    UA_ByteString packet;
+    if(json) {
+#ifdef UA_ENABLE_JSON_ENCODING
+        readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+        UA_ByteString text = UA_STRING("{\"MessageType\":\"ua-data\",\"Messages\":["
+                                       "{\"DataSetWriterId\":17,\"Payload\":{\"value\":61}}]}");
+        ck_assert_uint_eq(UA_ByteString_copy(&text, &packet), UA_STATUSCODE_GOOD);
+#else
+        return;
+#endif
+    } else {
+        packet = encodeBatch(_i != 4);
+        if(_i == 4) /* Undecodable, but the only reader is disabled */
+            packet.data[packet.length - 13] = UA_NS0ID_BYTESTRING;
+    }
+    if(_i == 0 || _i == 2)
+        reader->config.dataSetWriterId = 99;
+    else
+        reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    unsigned warnings = 0;
+    UA_Logger logger = {countWarnings, &warnings, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    lockServer(server);
+    UA_PubSubConnection_process(psm, readerGroup->linkedConnection, readerGroup, packet);
+    unlockServer(server);
+    psm->logging = original;
+    UA_ByteString_clear(&packet);
+    ck_assert_uint_eq(warnings, 0);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+} END_TEST
 
 /* A waiting reader needs a compatible key frame. Keep-alives only renew
  * the deadline of an already operational reader (Part 14, 6.2.1, 6.2.9.6). */
@@ -1207,7 +1299,7 @@ START_TEST(FixedReaderOffsetRequiresCustomStateMachine) {
     nm.messageCount = 1;
     nm.payload.dataSetMessages = &heartbeat;
     lockServer(server);
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm));
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
     unlockServer(server);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
 } END_TEST
@@ -1221,14 +1313,17 @@ int main(void) {
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
     tcase_add_test(tc, FirstPacketStartsReader);
     tcase_add_test(tc, FailedReaderActivation);
+    tcase_add_loop_test(tc, WireGroupFilter, 0, 2);
     tcase_add_test(tc, MixedTargetHistory);
     tcase_add_loop_test(tc, NestedTargetWrite, 0, 6);
     tcase_add_loop_test(tc, DeferredPackets, 0, 3);
     tcase_add_loop_test(tc, NestedWireDelivery, 0, 3);
     tcase_add_loop_test(tc, NestedGroupDelivery, 0, 3);
+    tcase_add_loop_test(tc, BatchRouting, 0, 4);
     tcase_add_loop_test(tc, InterruptedBatch, 0, 4);
     tcase_add_loop_test(tc, FirstMessageVersion, 0, 2);
     tcase_add_loop_test(tc, ReceiveTimerDeadline, 0, 3);
+    tcase_add_loop_test(tc, UnwantedMessageIsNotReported, 0, 5);
     tcase_add_loop_test(tc, FirstMessageEligibility, 0, 3);
     tcase_add_loop_test(tc, KeepAliveSequence, 0, 2);
     tcase_add_test(tc, InvalidDeltaLeavesTargetsIntact);

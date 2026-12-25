@@ -644,6 +644,17 @@ sendNetworkMessageBuffer(UA_PubSubManager *psm, UA_WriterGroup *wg,
     wg->sequenceNumber++;
 }
 
+static UA_DataSetMessage_EncodingMetaData *
+allocEncodingMetaData(size_t count, UA_DataSetMessage_EncodingMetaData *stack) {
+    if(count <= UA_PUBSUB_METADATA_STACK_CAPACITY) {
+        memset(stack, 0, count * sizeof(*stack));
+        return stack;
+    }
+    if(count > SIZE_MAX / sizeof(*stack))
+        return NULL;
+    return (UA_DataSetMessage_EncodingMetaData*)UA_calloc(count, sizeof(*stack));
+}
+
 /* Use only writers in this batch, in payload order. A wire id alone
  * cannot distinguish writers when the id is unassigned. */
 static void
