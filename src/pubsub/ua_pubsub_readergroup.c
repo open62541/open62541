@@ -946,18 +946,7 @@ UA_Server_addReaderGroup(UA_Server *server, const UA_NodeId connectionIdentifier
 
 UA_StatusCode
 UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId groupIdentifier) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupIdentifier);
-    if(rg)
-        res = UA_PubSubComponent_requestRemove(psm, &rg->head);
-    else
-        res = UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return res;
+    return removeComponentById(server, groupIdentifier, UA_PUBSUBCOMPONENT_READERGROUP);
 }
 
 UA_StatusCode
@@ -976,17 +965,7 @@ UA_Server_getReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
 UA_StatusCode
 UA_Server_getReaderGroupState(UA_Server *server, const UA_NodeId rgId,
                               UA_PubSubState *state) {
-    if(!server || !state)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_StatusCode ret = UA_STATUSCODE_BADNOTFOUND;
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(getPSM(server), rgId);
-    if(rg) {
-        *state = rg->head.state;
-        ret = UA_STATUSCODE_GOOD;
-    }
-    unlockServer(server);
-    return ret;
+    return getComponentStateById(server, rgId, UA_PUBSUBCOMPONENT_READERGROUP, state);
 }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
@@ -1029,40 +1008,14 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
     return res;
 }
 
-UA_StatusCode
-UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
-                                  const UA_ReaderGroupConfig *config) {
-    if(!server || !config)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    lockServer(server);
-
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, rgId);
-    if(!rg) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    if(rg->head.deleteFlag) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    }
-
-    if(UA_PubSubState_isEnabled(rg->head.state)) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, rg,
-                            "The ReaderGroup must be disabled to update the config");
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
+static UA_StatusCode
+updateReaderGroupConfig(UA_PubSubManager *psm, UA_ReaderGroup *rg,
+                        const UA_ReaderGroupConfig *config) {
     UA_StatusCode retval =
         UA_PubSubManager_validateGroup(psm, &rg->head, config->encodingMimeType,
                                        config->securityPolicy, config->securityMode);
-    if(retval != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
+    if(retval != UA_STATUSCODE_GOOD)
         return retval;
-    }
 
     /* The settings of the readers must match the new encoding */
     if(config->encodingMimeType != rg->config.encodingMimeType) {
@@ -1074,7 +1027,6 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
                 UA_LOG_WARNING_PUBSUB(psm->logging, reader,
                                       "The message settings do not match the "
                                       "new encoding of the group");
-                unlockServer(server);
                 return UA_STATUSCODE_BADCONFIGURATIONERROR;
             }
         }
@@ -1114,14 +1066,27 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     }
 
     UA_ReaderGroupConfig_clear(&oldConfig);
-    unlockServer(server);
     return UA_STATUSCODE_GOOD;
 
  errout:
     UA_ReaderGroupConfig_clear(&rg->config);
     rg->config = oldConfig;
-    unlockServer(server);
     return retval;
+}
+
+UA_StatusCode
+UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
+                                  const UA_ReaderGroupConfig *config) {
+    if(!server || !config)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, rgId);
+    UA_StatusCode res = checkComponentUpdate(psm, (UA_PubSubComponentHead*)rg);
+    if(res == UA_STATUSCODE_GOOD)
+        res = updateReaderGroupConfig(psm, rg, config);
+    unlockServer(server);
+    return res;
 }
 
 #endif /* UA_ENABLE_PUBSUB */

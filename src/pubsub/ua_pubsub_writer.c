@@ -676,17 +676,7 @@ UA_Server_getDataSetWriterConfig(UA_Server *server, const UA_NodeId dswId,
 UA_StatusCode
 UA_Server_getDataSetWriterState(UA_Server *server, const UA_NodeId dswId,
                                UA_PubSubState *state) {
-    if(!server || !state)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_DataSetWriter *dsw = UA_DataSetWriter_find(getPSM(server), dswId);
-    UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
-    if(dsw) {
-        *state = dsw->head.state;
-        res = UA_STATUSCODE_GOOD;
-    }
-    unlockServer(server);
-    return res;
+    return getComponentStateById(server, dswId, UA_PUBSUBCOMPONENT_DATASETWRITER, state);
 }
 
 UA_StatusCode
@@ -726,15 +716,24 @@ UA_Server_addDataSetWriter(UA_Server *server,
 
 UA_StatusCode
 UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
-    UA_StatusCode res = (dsw) ?
-        UA_PubSubComponent_requestRemove(psm, &dsw->head) : UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return res;
+    return removeComponentById(server, dswId, UA_PUBSUBCOMPONENT_DATASETWRITER);
+}
+
+static UA_StatusCode
+updateDataSetWriterConfig(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
+                          const UA_DataSetWriterConfig *config) {
+    UA_StatusCode res = validateWriterConfig(psm, dsw->linkedWriterGroup, dsw, config,
+                                             !dsw->connectedDataSet);
+    UA_CHECK_STATUS(res, return res);
+    UA_DataSetWriterConfig next;
+    res = UA_DataSetWriterConfig_copy(config, &next);
+    UA_CHECK_STATUS(res, return res);
+    UA_DataSetWriterConfig_clear(&dsw->config);
+    dsw->config = next;
+    psm->configChanges++;
+    /* The new writer settings may change the period or field encoding. */
+    dsw->intervalsUntilKeyFrame = 0;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -742,41 +741,12 @@ UA_Server_updateDataSetWriterConfig(UA_Server *server, const UA_NodeId dswId,
                                     const UA_DataSetWriterConfig *config) {
     if(!server || !config)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-
     lockServer(server);
-
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
-    if(!dsw) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    if(dsw->head.deleteFlag) {
-        unlockServer(server);
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    }
-
-    if(UA_PubSubState_isEnabled(dsw->head.state)) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, dsw,
-                            "The DataSetWriter must be disabled to update the config");
-        unlockServer(server);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    UA_StatusCode res = validateWriterConfig(psm, dsw->linkedWriterGroup, dsw, config,
-                                             !dsw->connectedDataSet);
-    UA_DataSetWriterConfig next;
+    UA_StatusCode res = checkComponentUpdate(psm, (UA_PubSubComponentHead*)dsw);
     if(res == UA_STATUSCODE_GOOD)
-        res = UA_DataSetWriterConfig_copy(config, &next);
-    if(res == UA_STATUSCODE_GOOD) {
-        UA_DataSetWriterConfig_clear(&dsw->config);
-        dsw->config = next;
-        psm->configChanges++;
-        /* The new writer settings may change the period or field encoding. */
-        dsw->intervalsUntilKeyFrame = 0;
-    }
-
+        res = updateDataSetWriterConfig(psm, dsw, config);
     unlockServer(server);
     return res;
 }

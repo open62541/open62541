@@ -1329,15 +1329,7 @@ UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
 
 UA_StatusCode
 UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId readerId) {
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, readerId);
-    UA_StatusCode res = (dsr) ?
-        UA_PubSubComponent_requestRemove(psm, &dsr->head) : UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return res;
+    return removeComponentById(server, readerId, UA_PUBSUBCOMPONENT_DATASETREADER);
 }
 
 UA_StatusCode
@@ -1357,17 +1349,7 @@ UA_Server_getDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
 UA_StatusCode
 UA_Server_getDataSetReaderState(UA_Server *server, const UA_NodeId dsrId,
                                 UA_PubSubState *state) {
-    if(!server || !state)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_DataSetReader *dsr = UA_DataSetReader_find(getPSM(server), dsrId);
-    UA_StatusCode res = UA_STATUSCODE_BADNOTFOUND;
-    if(dsr) {
-        res = UA_STATUSCODE_GOOD;
-        *state = dsr->head.state;
-    }
-    unlockServer(server);
-    return res;
+    return getComponentStateById(server, dsrId, UA_PUBSUBCOMPONENT_DATASETREADER, state);
 }
 
 UA_StatusCode
@@ -1411,19 +1393,14 @@ UA_StatusCode
 UA_DataSetReader_updateConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                               const UA_DataSetReaderConfig *config) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-    if(dsr->head.deleteFlag)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-    if(UA_PubSubState_isEnabled(dsr->head.state)) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
-                            "The DataSetReader must be disabled to update the config");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
+    UA_StatusCode res = checkComponentUpdate(psm, &dsr->head);
+    UA_CHECK_STATUS(res, return res);
 
     /* Finish lookup, validation and allocation before disturbing the live
      * reader. Only the change of the information model can still fail. */
     UA_DataSetReaderConfig next;
     UA_SubscribedDataSet *linked;
-    UA_StatusCode res = prepareReaderConfig(psm, dsr, config, &next, &linked);
+    res = prepareReaderConfig(psm, dsr, config, &next, &linked);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 

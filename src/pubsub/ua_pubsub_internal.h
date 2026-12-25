@@ -212,6 +212,19 @@ recordFirstFailure(UA_StatusCode *result, UA_StatusCode status) {
 UA_StatusCode
 UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head);
 
+/* The shared part of the public functions. They take the server lock. */
+UA_StatusCode
+removeComponentById(UA_Server *server, UA_NodeId id, UA_PubSubComponentType type);
+
+UA_StatusCode
+getComponentStateById(UA_Server *server, UA_NodeId id, UA_PubSubComponentType type,
+                      UA_PubSubState *state);
+
+/* The configuration can only change while the component is disabled and not
+ * being removed. The head can be NULL (not found). */
+UA_StatusCode
+checkComponentUpdate(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
 /* The connection of a group, the group of a writer or reader, or NULL */
 UA_PubSubComponentHead *
 UA_PubSubComponent_parent(const UA_PubSubComponentHead *head);

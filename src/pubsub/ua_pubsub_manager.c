@@ -1201,6 +1201,45 @@ UA_PubSubComponent_requestRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *
     return res;
 }
 
+UA_StatusCode
+removeComponentById(UA_Server *server, UA_NodeId id, UA_PubSubComponentType type) {
+    if(!server)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubComponentHead *head = UA_PubSubComponent_findByType(psm, id, type);
+    UA_StatusCode res = head ?
+        UA_PubSubComponent_requestRemove(psm, head) : UA_STATUSCODE_BADNOTFOUND;
+    unlockServer(server);
+    return res;
+}
+
+UA_StatusCode
+getComponentStateById(UA_Server *server, UA_NodeId id, UA_PubSubComponentType type,
+                      UA_PubSubState *state) {
+    if(!server || !state)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubComponentHead *head = UA_PubSubComponent_findByType(getPSM(server), id, type);
+    if(head)
+        *state = head->state;
+    unlockServer(server);
+    return head ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
+}
+
+UA_StatusCode
+checkComponentUpdate(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(!head)
+        return UA_STATUSCODE_BADNOTFOUND;
+    if(head->deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    if(!UA_PubSubState_isEnabled(head->state))
+        return UA_STATUSCODE_GOOD;
+    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                 "%SThe component must be disabled to update the config", head->logIdString);
+    return UA_STATUSCODE_BADINTERNALERROR;
+}
+
 /* Native enable and disable are idempotent. Information-model methods
  * check the requested state separately before dispatching. */
 static UA_StatusCode
