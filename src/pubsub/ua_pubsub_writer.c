@@ -765,7 +765,7 @@ dataSetMessageBinarySize(UA_DataSetWriter *dsw, UA_DataSetMessage *dsm) {
         emd.fieldsSize = dsw->connectedDataSet->dataSetMetaData.fieldsSize;
     }
     emd.dataSetWriterId = dsw->config.dataSetWriterId;
-    return UA_DataSetMessage_calcSizeBinary(&ctx, &emd, dsm, 0);
+    return UA_DataSetMessage_calcSizeBinary(&ctx, &emd, dsm);
 }
 
 static UA_StatusCode
