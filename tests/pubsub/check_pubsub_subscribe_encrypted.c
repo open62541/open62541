@@ -753,6 +753,10 @@ START_TEST(RejectReplayNonce) {
     res = UA_ReaderGroup_checkReplay(&rg, &nm);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
 
+    /* A restarted publisher needs a new key to use lower numbers again */
+    rg.securityTokenId = nm.securityHeader.securityTokenId = 8;
+    ck_assert_uint_eq(UA_ReaderGroup_checkReplay(&rg, &nm), UA_STATUSCODE_GOOD);
+
     /* Histories are independent for each publisher, but token and nonce
      * validation must apply before a history entry is accepted. */
     nm.publisherId.id.uint16++;
@@ -1039,6 +1043,41 @@ START_TEST(UnsecuredMessageIgnoredBySecureReaderGroup) {
         ck_assert(!receivedPublisherData(SUBSCRIBEVARIABLE_NODEID + 1));
     } END_TEST
 
+/* A secured ReaderGroup is ready to receive once it has a key. */
+START_TEST(ReaderGroup_waitsForFirstKey) {
+    UA_ReaderGroupConfig rgConfig;
+    memset(&rgConfig, 0, sizeof(UA_ReaderGroupConfig));
+    rgConfig.name = UA_STRING("ReaderGroup Encrypted");
+    rgConfig.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    rgConfig.securityPolicy = &config->pubSubConfig.securityPolicies[0];
+    UA_NodeId rgId = addInt32Reader(&rgConfig, 1, VARIABLE_FIRST);
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(getPSM(server), rgId);
+    ck_assert_ptr_ne(rg, NULL);
+    UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(rg->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+
+    /* A key does not enable a disabled group */
+    UA_ByteString sk = {UA_AES128CTR_SIGNING_KEY_LENGTH, signingKey};
+    UA_ByteString ek = {UA_AES128CTR_KEY_LENGTH, encryptingKey};
+    UA_ByteString kn = {UA_AES128CTR_KEYNONCE_LENGTH, keyNonce};
+    if(_i == 1)
+        ck_assert_uint_eq(UA_Server_disableReaderGroup(server, rgId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setReaderGroupEncryptionKeys(server, rgId, 1, sk, ek, kn),
+                      UA_STATUSCODE_GOOD);
+    if(_i == 1) {
+        ck_assert_uint_eq(rg->head.state, UA_PUBSUBSTATE_DISABLED);
+        ck_assert_uint_eq(UA_Server_enableReaderGroup(server, rgId), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(rg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(UA_Server_setReaderGroupEncryptionKeys(server, rgId, 2, sk, ek, kn),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(rg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
+
 int main(void) {
 
     /*Test case to run both publisher and subscriber */
@@ -1057,6 +1096,7 @@ int main(void) {
     tcase_add_test(tc_pubsub_readergroup_security, ReaderGroupsWithDifferentKeys);
     tcase_add_test(tc_pubsub_readergroup_security, ReaderGroup_failedDecryptPreservesReplayHistory);
     tcase_add_test(tc_pubsub_readergroup_security, ReaderGroup_failedUpdatePreservesReplayHistory);
+    tcase_add_loop_test(tc_pubsub_readergroup_security, ReaderGroup_waitsForFirstKey, 0, 2);
 
     TCase *tc_replay = tcase_create("Replay protection");
     tcase_add_test(tc_replay, RejectReplayNonce);

@@ -307,12 +307,6 @@ UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
     return UA_STATUSCODE_GOOD;
 }
 
-static void
-UA_ReaderGroup_stop(UA_ReaderGroup *rg) {
-    UA_ReaderGroup_disconnect(rg);
-    rg->hasReceived = false;
-}
-
 UA_StatusCode
 UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                               UA_PubSubState targetState) {
@@ -334,7 +328,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     if(ret != UA_STATUSCODE_GOOD) {
         UA_Boolean changed = UA_PubSubComponent_failStateChange(&rg->head);
         if(rg->head.state == UA_PUBSUBSTATE_ERROR)
-            UA_ReaderGroup_stop(rg);
+            UA_ReaderGroup_disconnect(rg);
         if(changed)
             goto propagate;
         return ret;
@@ -355,7 +349,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     case UA_PUBSUBSTATE_DISABLED:
     case UA_PUBSUBSTATE_ERROR:
         rg->head.state = targetState;
-        UA_ReaderGroup_stop(rg);
+        UA_ReaderGroup_disconnect(rg);
         break;
 
         /* Enabled */
@@ -375,11 +369,11 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         /* Connect RG-specific connections. For example for MQTT. */
         ret = UA_ReaderGroup_connect(psm, rg, false);
 
-        /* The reader sets hasReceived on the first matching
-         * message and runs this state machine again before delivery. A pause
-         * preserves that history. Disable and Error reset it. */
-        rg->head.state = (rg->hasReceived) ?
-            UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_PREOPERATIONAL;
+        /* A secured group waits for its first key. Installing the key runs
+         * the state machine again. */
+        rg->head.state = (rg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
+                          !rg->securityPolicyContext) ?
+            UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_OPERATIONAL;
         break;
 
         /* Unknown case */
@@ -391,7 +385,7 @@ UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     /* Failure */
     if(ret != UA_STATUSCODE_GOOD) {
         rg->head.state = UA_PUBSUBSTATE_ERROR;
-        UA_ReaderGroup_stop(rg);
+        UA_ReaderGroup_disconnect(rg);
     }
 
  finalize_state_machine:
@@ -439,23 +433,23 @@ UA_ReaderGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         rg->nonceSequenceNumber = 1;
     }
 
-    /* Create a new context */
-    if(!rg->securityPolicyContext) {
-        return sp->newGroupContext(sp, &signingKey, &encryptingKey, &keyNonce,
-                                   &rg->securityPolicyContext);
-    }
-
     /* Update the context */
-    return sp->setSecurityKeys(sp, rg->securityPolicyContext, &signingKey,
-                               &encryptingKey, &keyNonce);
+    if(rg->securityPolicyContext)
+        return sp->setSecurityKeys(sp, rg->securityPolicyContext, &signingKey,
+                                   &encryptingKey, &keyNonce);
+
+    /* Create a new context. A group waiting for its first key can start. */
+    UA_StatusCode res = sp->newGroupContext(sp, &signingKey, &encryptingKey, &keyNonce,
+                                            &rg->securityPolicyContext);
+    if(res == UA_STATUSCODE_GOOD && rg->head.state == UA_PUBSUBSTATE_PREOPERATIONAL)
+        res = UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+    return res;
 }
 
 UA_Boolean
 UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                        UA_NetworkMessage *nm) {
-    /* Check if the ReaderGroup is enabled */
-    if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-       rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+    if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL)
         return false;
 
     /* The dispatch guard prevents removal of the group and its readers. */

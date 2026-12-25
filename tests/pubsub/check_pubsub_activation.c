@@ -149,7 +149,7 @@ START_TEST(FileConfigurationActivation) {
                           UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(w->head.state, UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(r->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(dsw->head.state, writer.enabled ? UA_PUBSUBSTATE_OPERATIONAL :
                       UA_PUBSUBSTATE_DISABLED);
     ck_assert_uint_eq(dsr->head.state, reader.enabled ? UA_PUBSUBSTATE_PREOPERATIONAL :
@@ -232,7 +232,7 @@ START_TEST(ReaderActivationPreservesTarget) {
     /* Only the connection, group and reader entering their initial states. */
     ck_assert_uint_eq(stateChanges, 3);
     ck_assert_uint_eq(changedStates[0], UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert_uint_eq(changedStates[1], UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(changedStates[1], UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(changedStates[2], UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(targetWrites, 0);
     UA_ReadValueId rv = {0};
@@ -381,7 +381,7 @@ START_TEST(SynchronousTransportTransition) {
                                 UA_CONNECTIONSTATE_ESTABLISHED, NULL, &packet),
                               UA_STATUSCODE_GOOD);
         UA_ByteString_clear(&packet);
-        ck_assert(LIST_FIRST(&c->readerGroups)->hasReceived);
+        ck_assert(LIST_FIRST(&LIST_FIRST(&c->readerGroups)->readers)->hasReceived);
         ck_assert_uint_eq(beforeCount, 2);
         ck_assert_uint_eq(afterCount, 1);
         ck_assert_uint_eq(c->recvChannels.size, 1);

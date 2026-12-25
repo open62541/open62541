@@ -34,6 +34,11 @@ Receiving a packet on an established channel no longer triggers
 While a connection dispatches a packet, removing it or adding or removing
 its ReaderGroups and DataSetReaders returns BadInvalidState.
 
+A ReaderGroup becomes Operational as soon as it is ready to receive, without
+waiting for a message. Use the state of its DataSetReaders to see whether data
+arrives. A group with message security waits in PreOperational for its first
+security key.
+
 Enabling a DataSetReader after an error discards its sequence history. It
 then accepts a publisher that has restarted with lower sequence numbers.
 

@@ -292,17 +292,20 @@ START_TEST(SinglePublishSubscribeDateTime){
         ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
         /* Wait for the MQTT subscription, publish, and process the message.
-         * The ReaderGroup starts PREOPERATIONAL and becomes OPERATIONAL only
-         * after its first valid NetworkMessage has been received. */
+         * The DataSetReader starts PREOPERATIONAL and becomes OPERATIONAL only
+         * after its first compatible key frame has been received. */
         UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupIdent);
         ck_assert(rg != NULL);
+        UA_DataSetReader *dsr = LIST_FIRST(&rg->readers);
+        ck_assert(dsr != NULL);
         for(size_t i = 0;
-            i < 200 && rg->head.state != UA_PUBSUBSTATE_OPERATIONAL; i++) {
+            i < 200 && dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL; i++) {
             UA_fakeSleep(10);
             /* Give the external broker time to process the socket traffic. */
             server->config.eventLoop->run(server->config.eventLoop, 10);
         }
         ck_assert_int_eq(rg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_int_eq(dsr->head.state, UA_PUBSUBSTATE_OPERATIONAL);
 
         UA_Variant receivedValue;
         UA_Variant_init(&receivedValue);

@@ -307,8 +307,7 @@ processPacket(UA_PubSubManager *psm, UA_PubSubConnection *c,
               UA_ReaderGroup *target, UA_ByteString msg) {
     /* A dedicated transport (e.g. an MQTT topic) addresses only its group. */
     if(target) {
-        if(target->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-           target->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+        if(target->head.state != UA_PUBSUBSTATE_OPERATIONAL)
             return;
         UA_StatusCode res = UA_ReaderGroup_receive(psm, target, msg);
         if(UA_StatusCode_isBad(res))
@@ -329,8 +328,7 @@ processPacket(UA_PubSubManager *psm, UA_PubSubConnection *c,
      * Decryption is in-place, so retain the received ciphertext for the others. */
     UA_ReaderGroup *rg;
     LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-        if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-           rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+        if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL)
             continue;
         UA_ByteString copy = UA_BYTESTRING_NULL;
         UA_ByteString buffer = msg;
