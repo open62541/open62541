@@ -111,7 +111,6 @@ static void setup(void) {
     reader = UA_DataSetReader_find(getPSM(server), readerId);
     readerGroup = reader->linkedReaderGroup;
     readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-    readerGroup->hasReceived = true;
     reader->hasReceived = true;
     reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
 }

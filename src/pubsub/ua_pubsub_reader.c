@@ -1153,29 +1153,17 @@ matchMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     return true;
 }
 
-/* A first key frame can start the group and the matching reader in one
- * transition. Propagation visits the reader in its own session. A sibling
- * arriving later only needs to start itself. */
+/* The first compatible key frame starts the reader. An earlier successful
+ * activation is kept across a pause. */
 static UA_Boolean
 startReader(UA_PubSubManager *psm, UA_DataSetReader *reader) {
-    UA_ReaderGroup *rg = reader->linkedReaderGroup;
     UA_Boolean wasReady = reader->hasReceived;
     reader->hasReceived = true;
-    UA_StatusCode res;
-    if(rg->head.state == UA_PUBSUBSTATE_PREOPERATIONAL) {
-        rg->hasReceived = true;
-        res = UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-        if(res != UA_STATUSCODE_GOOD || rg->head.state != UA_PUBSUBSTATE_OPERATIONAL)
-            rg->hasReceived = false;
-    } else {
-        res = UA_DataSetReader_setPubSubState(psm, reader, reader->head.state,
-                                              UA_STATUSCODE_GOOD);
-    }
-
-    /* Readiness is provisional until callbacks and propagation succeed.
-     * Keep an earlier successful activation across a pause. */
+    UA_StatusCode res =
+        UA_DataSetReader_setPubSubState(psm, reader, reader->head.state,
+                                        UA_STATUSCODE_GOOD);
     if(res == UA_STATUSCODE_GOOD && reader->head.state == UA_PUBSUBSTATE_OPERATIONAL &&
-       rg->head.state == UA_PUBSUBSTATE_OPERATIONAL)
+       reader->linkedReaderGroup->head.state == UA_PUBSUBSTATE_OPERATIONAL)
         return true;
     if(!wasReady)
         reader->hasReceived = false;
@@ -1320,8 +1308,7 @@ static UA_Boolean
 processDataSetMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                       const UA_NetworkMessage *nm, UA_UInt16 writerId,
                       UA_DataSetMessage *msg) {
-    UA_Boolean waiting = dsr->head.state == UA_PUBSUBSTATE_PREOPERATIONAL ||
-        dsr->linkedReaderGroup->head.state == UA_PUBSUBSTATE_PREOPERATIONAL;
+    UA_Boolean waiting = dsr->head.state == UA_PUBSUBSTATE_PREOPERATIONAL;
     if(waiting && msg->header.dataSetMessageType != UA_DATASETMESSAGE_DATAKEYFRAME) {
         if(msg->header.dataSetMessageType == UA_DATASETMESSAGE_DATADELTAFRAME)
             warnDeltaFrame(psm, dsr, receiveTime(psm));

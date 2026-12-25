@@ -1146,33 +1146,18 @@ START_TEST(StateChangeSessions) {
     dsw->config.customStateMachine = NULL;
 } END_TEST
 
-static UA_StatusCode
-onFirstMessage(UA_Server *s, UA_NodeId id, void *ctx, UA_PubSubState *state,
-               UA_PubSubState target) {
-    recordPhase(s, id, CUSTOM_MACHINE);
-    *state = UA_PUBSUBSTATE_OPERATIONAL;
-    return UA_STATUSCODE_GOOD;
-}
-
 START_TEST(FirstMessageSessions) {
+    /* The first message starts only the reader, in its own session */
     createExecutionSession();
     reader->config.sessionId = expectedSession;
     reader->hasReceived = false;
     reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
-    readerGroup->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
-    readerGroup->hasReceived = false;
-    traceGroupAndReader();
-    server->config.pubSubConfig.beforeStateChangeCallback = beforeChange;
-    server->config.pubSubConfig.stateChangeCallback = afterChange;
-    readerGroup->config.customStateMachine = onFirstMessage;
-
+    traceReaderChanges();
     ck_assert(processSequence(1, 42, false, 17, 1, false));
-    ck_assert_uint_eq(traces[0].phases, ALL_PHASES);
-    ck_assert_uint_eq(traces[1].phases, BEFORE_CHANGE | AFTER_CHANGE);
+    ck_assert_uint_eq(traces[0].phases, BEFORE_CHANGE | AFTER_CHANGE);
     ck_assert_uint_gt(sessionAccesses, 0);
     checkAdminRestored();
     assertTarget(true, 42, UA_STATUSCODE_GOOD);
-    readerGroup->config.customStateMachine = NULL;
     stopTracing();
 } END_TEST
 

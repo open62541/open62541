@@ -165,8 +165,9 @@ static void
 waitForFirstPacket(void) {
     UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STARTED);
     readerGroup->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-    readerGroup->head.state = reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
-    readerGroup->hasReceived = reader->hasReceived = false;
+    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+    reader->hasReceived = false;
     reader->config.messageReceiveTimeout = 100;
 }
 
@@ -176,11 +177,9 @@ expectReaderActivation(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
     readerNotifications++;
 }
 
-START_TEST(ActiveGroupFirstPacket) {
-    /* A custom group can already be operational before the first packet.
-     * Only the waiting reader needs to enter its state machine. */
+START_TEST(FirstPacketStartsReader) {
+    /* Only the waiting reader enters its state machine. */
     waitForFirstPacket();
-    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     readerNotifications = 0;
     server->config.pubSubConfig.beforeStateChangeCallback = expectReaderActivation;
     UA_ByteString packet = encodeSample(0, 1, 11, true);
@@ -193,15 +192,7 @@ START_TEST(ActiveGroupFirstPacket) {
     UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
 } END_TEST
 
-START_TEST(FailedGroupActivation) {
-    UA_DataSetReaderConfig config = {0};
-    config.name = UA_STRING("heartbeat reader");
-    config.dataSetWriterId = 18;
-    UA_NodeId sibling;
-    UA_NodeId group = readerGroup->head.identifier;
-    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
-    ck_assert_uint_eq(UA_Server_addDataSetReader(server, group, &config, &sibling),
-                      UA_STATUSCODE_GOOD);
+START_TEST(FailedReaderActivation) {
     waitForFirstPacket();
     UA_ByteString first = encodeSample(0, 1, 11, true);
     for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
@@ -209,30 +200,16 @@ START_TEST(FailedGroupActivation) {
     injectPacket(first);
     for(size_t i = 0; i < UA_SESSIONSTACK_MAX; i++)
         ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_ERROR);
-    ck_assert(!readerGroup->hasReceived);
+    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
     ck_assert(!reader->hasReceived);
     assertTarget(true, 123, UA_STATUSCODE_GOOD);
 
-    /* A sibling can restart the group, but the failed reader must still
-     * wait for a retry of its own first key frame. */
-    ck_assert_uint_eq(UA_Server_enableReaderGroup(server, group), UA_STATUSCODE_GOOD);
+    /* The failed reader waits for a retry of its first key frame. */
+    injectPacket(first);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
     ck_assert_uint_eq(UA_Server_enableDataSetReader(server, reader->head.identifier),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, sibling), UA_STATUSCODE_GOOD);
-    UA_DataSetMessage heartbeat = {0};
-    heartbeat.header.dataSetMessageValid = true;
-    UA_NetworkMessage nm = {0};
-    nm.version = 1;
-    nm.payloadHeaderEnabled = true;
-    nm.messageCount = 1;
-    nm.dataSetWriterIds[0] = 18;
-    nm.payload.dataSetMessages = &heartbeat;
-    UA_ByteString packet = UA_BYTESTRING_NULL;
-    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
-    injectPacket(packet);
-    UA_ByteString_clear(&packet);
-    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
     injectPacket(first);
@@ -451,15 +428,10 @@ START_TEST(DeferredPackets) {
 } END_TEST
 
 START_TEST(NestedWireDelivery) {
-    /* Exercise promotion through the group and in an already running group,
-     * with either sequence counter enabled or both omitted. */
+    /* Start the reader with either sequence counter enabled or both omitted. */
     waitForFirstPacket();
-    if(_i >= 3) {
-        readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-        readerGroup->hasReceived = true;
-    }
-    UA_Boolean numbered = _i % 3 != 2;
-    UA_Boolean network = _i % 3 == 1;
+    UA_Boolean numbered = _i != 2;
+    UA_Boolean network = _i == 1;
     UA_ByteString first = encodeSample(0, numbered ? 1 : 0, 11, network);
     newerPacket = encodeSample(0, numbered ? 2 : 0, 22, network);
     server->config.pubSubConfig.stateChangeCallback = receiveDuringActivation;
@@ -515,7 +487,7 @@ START_TEST(NestedGroupDelivery) {
                       UA_STATUSCODE_GOOD);
     UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), readerId);
     other->head.state = other->linkedReaderGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-    other->hasReceived = other->linkedReaderGroup->hasReceived = true;
+    other->hasReceived = true;
 
     /* Groups are inserted at the head. Inject from the first group visited. */
     ck_assert_ptr_eq(LIST_FIRST(&readerGroup->linkedConnection->readerGroups),
@@ -618,8 +590,7 @@ START_TEST(FirstMessageVersion) {
     UA_DataSetReader *sibling = UA_DataSetReader_find(psm, siblingId);
     ck_assert_ptr_nonnull(sibling);
     readerGroup->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-    readerGroup->head.state = waiting ? UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_OPERATIONAL;
-    readerGroup->hasReceived = !waiting;
+    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     sibling->head.state = waiting ? UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_DISABLED;
     reader->hasReceived = false;
     reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
@@ -632,9 +603,6 @@ START_TEST(FirstMessageVersion) {
     version.majorVersion = 7;
     version.minorVersion = 4;
     ck_assert(!processVersionedSequence(1, 42, false, 17, 1, false, &version));
-    ck_assert_uint_eq(readerGroup->hasReceived, !waiting);
-    ck_assert_uint_eq(readerGroup->head.state, waiting ? UA_PUBSUBSTATE_PREOPERATIONAL :
-                      UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
     ck_assert_uint_eq(sibling->msgRcvTimeoutTimerId, 0);
@@ -644,7 +612,6 @@ START_TEST(FirstMessageVersion) {
     /* Retry the same sequence. Only the matching reader starts. */
     version.minorVersion = 3;
     ck_assert(processVersionedSequence(1, 42, false, 17, 1, false, &version));
-    ck_assert(readerGroup->hasReceived);
     ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
     ck_assert_uint_gt(reader->msgRcvTimeoutTimerId, 0);
@@ -728,15 +695,14 @@ countWarnings(void *context, UA_LogLevel level, UA_LogCategory category,
         (*(unsigned*)context)++;
 }
 
-/* A waiting group needs a compatible key frame. Keep-alives only renew
+/* A waiting reader needs a compatible key frame. Keep-alives only renew
  * the deadline of an already operational reader (Part 14, 6.2.1, 6.2.9.6). */
 START_TEST(FirstMessageEligibility) {
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
     readerGroup->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     reader->hasReceived = false;
-    readerGroup->head.state = reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
-    readerGroup->hasReceived = false;
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
     reader->config.messageReceiveTimeout = 100;
     reader->config.keyFrameCount = 10;
     UA_DataSetMessage dsm = {0};
@@ -757,7 +723,6 @@ START_TEST(FirstMessageEligibility) {
     }
     lockServer(server);
     ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
-    ck_assert(!readerGroup->hasReceived);
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
     ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
     ck_assert_ptr_null(reader->streams);
@@ -766,7 +731,6 @@ START_TEST(FirstMessageEligibility) {
     dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
     dsm.fieldCount = 0;
     ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
-    ck_assert(!readerGroup->hasReceived);
     UA_TargetVariablesDataType_clear(&reader->config.subscribedDataSet.target);
     ck_assert(!UA_ReaderGroup_process(psm, readerGroup, &nm));
     UA_DataSetMetaDataType_clear(&reader->config.dataSetMetaData);
@@ -1204,12 +1168,12 @@ int main(void) {
     tcase_add_loop_test(tc, FallbackQualityAndInitialDefault, 0, 3);
     tcase_add_loop_test(tc, StateChangesUpdateTargetsOnce, 0, 9);
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
-    tcase_add_test(tc, ActiveGroupFirstPacket);
-    tcase_add_test(tc, FailedGroupActivation);
+    tcase_add_test(tc, FirstPacketStartsReader);
+    tcase_add_test(tc, FailedReaderActivation);
     tcase_add_test(tc, MixedTargetHistory);
     tcase_add_loop_test(tc, NestedTargetWrite, 0, 6);
     tcase_add_loop_test(tc, DeferredPackets, 0, 3);
-    tcase_add_loop_test(tc, NestedWireDelivery, 0, 6);
+    tcase_add_loop_test(tc, NestedWireDelivery, 0, 3);
     tcase_add_loop_test(tc, NestedGroupDelivery, 0, 3);
     tcase_add_loop_test(tc, InterruptedBatch, 0, 4);
     tcase_add_loop_test(tc, FirstMessageVersion, 0, 2);

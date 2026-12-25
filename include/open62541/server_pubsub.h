@@ -240,9 +240,8 @@ typedef enum  {
  * the OPERATIONAL state when the external conditions allow it. The
  * PREOPERATIONAL state indicates that necessary measures to become OPERATIONAL
  * have been taken, but the OPERATIONAL state has not yet been achieved. For
- * example, a ReaderGroup becomes OPERATIONAL on the first compatible key
- * frame for any enabled DataSetReader. Each reader waits for its own key
- * frame before starting receive monitoring. A heartbeat is a key frame
+ * example, a group with message security waits for its first security key and
+ * a DataSetReader waits for a compatible key frame. A heartbeat is a key frame
  * for a reader with no fields and no targets.
  *
  * Notably, the state machines of the PubSubComponents are cascading. That is,
@@ -929,7 +928,18 @@ UA_Server_setDataSetReaderTargetVariables(
  * DataSetReader.
  *
  * The RT-levels go along with different requirements. The below listed levels
- * can be configured for a ReaderGroup. */
+ * can be configured for a ReaderGroup.
+ *
+ * ReaderGroup States
+ * ~~~~~~~~~~~~~~~~~~
+ * A disabled ReaderGroup is in ``Disabled`` or ``Error``. It starts again only
+ * when it is explicitly enabled. An enabled group is in one of three states
+ * and moves between them on its own. In ``Paused``, its PubSubConnection is
+ * not running. In ``PreOperational``, the group has message security
+ * configured and waits for its first security key. In ``Operational``, the
+ * group is ready to receive. Only a failure of the group itself leads to
+ * ``Error``, for example if its network channel cannot be opened. Received
+ * messages, or the lack of them, never change the state of the group. */
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON

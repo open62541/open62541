@@ -56,9 +56,9 @@
  * | DataSetWriter      | WriterGroup disabled, | WriterGroup is        | WriterGroup is        |
  * |                    | paused or in error.   | PreOperational.       | Operational.          |
  * +--------------------+-----------------------+-----------------------+-----------------------+
- * | ReaderGroup        | Manager or connection | Waiting for a         | An enabled reader has |
- * |                    | unavailable. Close    | compatible key frame  | received a compatible |
- * |                    | group channels.       | for an enabled reader | key frame.            |
+ * | ReaderGroup        | Manager or connection | Waiting for the first | Ready to receive.     |
+ * |                    | unavailable. Close    | security key when     |                       |
+ * |                    | group channels.       | security is enabled.  |                       |
  * +--------------------+-----------------------+-----------------------+-----------------------+
  * | DataSetReader      | ReaderGroup disabled, | Waiting for this      | Start monitoring on   |
  * |                    | paused or in error.   | reader's first        | this reader's first   |
@@ -620,8 +620,6 @@ struct UA_ReaderGroup {
 
     LIST_HEAD(, UA_DataSetReader) readers;
     UA_UInt32 readersCount;
-
-    UA_Boolean hasReceived; /* Received a message since the last _connect */
 
     /* The ConnectionManager pointer is stored in the Connection. The channels 
      * are either stored here or in the Connection, but never both. */
