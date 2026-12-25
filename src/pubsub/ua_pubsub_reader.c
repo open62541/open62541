@@ -287,9 +287,9 @@ receiveTime(UA_PubSubManager *psm) {
     return el->dateTime_nowMonotonic(el);
 }
 
-/* The history survives the first receive timeout. Part 14 7.2.3 discards
- * it after twice that interval without messages. Probing a candidate key
- * frame must neither refresh nor prune history. */
+/* Part 14 7.2.3 discards the history of a stream after twice the receive
+ * timeout without messages. Probing a candidate key frame must neither
+ * refresh nor prune history. */
 static UA_Boolean
 expired(const UA_DataSetReader *reader, const UA_ReaderStream *entry, UA_DateTime now) {
     return reader->config.messageReceiveTimeout > 0.0 &&
@@ -364,6 +364,26 @@ checkSequence(const UA_ReaderStream *stream, UA_UInt32 number, UA_Byte bits) {
     return distance < ((UA_UInt32)1 << (bits - 2)) ? SEQUENCE_GAP : SEQUENCE_REJECT;
 }
 
+/* Limit warnings that every received message could repeat. */
+static UA_Boolean
+mayWarn(UA_DataSetReader *dsr, UA_DateTime now) {
+    if(now < dsr->silenceWarningUntil)
+        return false;
+    dsr->silenceWarningUntil = now + 10 * UA_DATETIME_SEC;
+    return true;
+}
+
+/* An exact duplicate is harmless, for example with redundant networks. */
+static void
+warnSequence(UA_PubSubManager *psm, UA_DataSetReader *dsr, const char *messageType,
+             UA_UInt32 received, UA_UInt32 accepted, UA_DateTime now) {
+    if(received != accepted && mayWarn(dsr, now))
+        UA_LOG_WARNING_PUBSUB(psm->logging, dsr, "%s discarded: sequence number %u "
+                              "received after %u. If the publisher has restarted, "
+                              "disable and enable the reader", messageType,
+                              (unsigned)received, (unsigned)accepted);
+}
+
 static UA_Boolean
 checkNetworkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
                      const UA_NetworkMessage *nm) {
@@ -373,9 +393,14 @@ checkNetworkSequence(UA_PubSubManager *psm, UA_DataSetReader *reader,
     UA_ReaderStream *stream = findStream(reader, nm, NETWORK_STREAM, now);
     /* Even a duplicate or an unusable payload counts as network activity.
      * Only commitNetworkSequence updates the accepted counter. */
-    if(stream)
-        stream->lastReceived = now;
-    return checkSequence(stream, nm->groupHeader.sequenceNumber, 16) != SEQUENCE_REJECT;
+    if(!stream)
+        return true;
+    stream->lastReceived = now;
+    if(checkSequence(stream, nm->groupHeader.sequenceNumber, 16) != SEQUENCE_REJECT)
+        return true;
+    warnSequence(psm, reader, "NetworkMessage", nm->groupHeader.sequenceNumber,
+                 stream->sequenceNumber, now);
+    return false;
 }
 
 static void
@@ -842,14 +867,13 @@ resetReceiveTimer(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
                               UA_StatusCode_name(res));
 }
 
+/* Only an explicit enable ends Disabled and Error. The reader then starts
+ * over with a new key frame. It accepts any sequence number, as the
+ * publisher may have restarted. A paused reader keeps its history. */
 static void
-UA_DataSetReader_stop(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    /* Retain the last key frame while paused or waiting for the group. */
-    if(!UA_PubSubState_isEnabled(dsr->head.state)) {
-        for(UA_ReaderStream *it = dsr->streams; it; it = it->next)
-            it->remainingDeltas = 0;
-    }
-    stopReceiveTimer(psm, dsr);
+resetReception(UA_DataSetReader *dsr) {
+    dsr->hasReceived = false;
+    clearStreams(dsr);
 }
 
 UA_StatusCode
@@ -868,8 +892,8 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         UA_PubSubComponent_failStateChange(&dsr->head);
         dsr->processing = false;
         if(dsr->head.state == UA_PUBSUBSTATE_ERROR) {
-            dsr->hasReceived = false;
-            UA_DataSetReader_stop(psm, dsr);
+            resetReception(dsr);
+            stopReceiveTimer(psm, dsr);
         }
         return res;
     }
@@ -937,7 +961,7 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     if(dsr->head.state == UA_PUBSUBSTATE_OPERATIONAL)
         startReceiveTimer(psm, dsr);
     else
-        UA_DataSetReader_stop(psm, dsr);
+        stopReceiveTimer(psm, dsr);
 
     /* Apply the fallback value or status once on entry into each inactive
      * state. Re-evaluating the same state must leave later writes intact. */
@@ -953,12 +977,8 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
  finalize_state_machine:
     if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL)
         dsr->processing = false;
-    /* A stopped reader waits for a new key frame once it is enabled again.
-     * Forget stream history on disable, retain it across receive timeouts. */
     if(!UA_PubSubState_isEnabled(dsr->head.state))
-        dsr->hasReceived = false;
-    if(dsr->head.state == UA_PUBSUBSTATE_DISABLED)
-        clearStreams(dsr);
+        resetReception(dsr);
 
     /* Report the cause of the transition (e.g. a receive timeout) even
      * if a target write failed. Return the write error to the caller. */
@@ -1089,15 +1109,6 @@ compatibleMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     }
 }
 
-/* Limit warnings that every received message could repeat. */
-static UA_Boolean
-mayWarn(UA_DataSetReader *dsr, UA_DateTime now) {
-    if(now < dsr->silenceWarningUntil)
-        return false;
-    dsr->silenceWarningUntil = now + 10 * UA_DATETIME_SEC;
-    return true;
-}
-
 static void
 warnDeltaFrame(UA_PubSubManager *psm, UA_DataSetReader *dsr, UA_DateTime now) {
     UA_UInt32 period = dsr->config.keyFrameCount;
@@ -1132,7 +1143,10 @@ matchMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
             if(seq == SEQUENCE_GAP)
                 stream->remainingDeltas = 0;
         }
-        if(seq != SEQUENCE_REJECT)
+        if(stream && seq == SEQUENCE_REJECT)
+            warnSequence(psm, dsr, "DataSetMessage", msg->header.dataSetMessageSequenceNr,
+                         stream->sequenceNumber, now);
+        else
             warnDeltaFrame(psm, dsr, now);
         return false;
     }

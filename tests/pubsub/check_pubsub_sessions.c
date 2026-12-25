@@ -819,8 +819,8 @@ START_TEST(ComponentSessionPushFailure) {
     ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
     ck_assert_uint_eq(server->sessionStackDepth, depth);
 
-    ck_assert_ptr_nonnull(reader->streams);
-    ck_assert_uint_eq(reader->streams->remainingDeltas, 0);
+    ck_assert_ptr_null(reader->streams);
+    ck_assert(!reader->hasReceived);
     reader->head.state = UA_PUBSUBSTATE_DISABLED;
     ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader, UA_PUBSUBSTATE_OPERATIONAL,
                                                       UA_STATUSCODE_GOOD), expected);

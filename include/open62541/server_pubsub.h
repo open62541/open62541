@@ -838,11 +838,20 @@ typedef struct {
     UA_UInt16 dataSetWriterId;
     UA_DataSetMetaDataType dataSetMetaData;
     UA_DataSetFieldContentMask dataSetFieldContentMask;
-    UA_Double messageReceiveTimeout; /* The maximum interval (in milliseconds)
-                                      * after which we want to receive a
-                                      * message. Gets reset after every received
-                                      * message. If <= 0.0, then no timeout is
-                                      * configured. */
+    /* The maximum interval (in milliseconds) between two accepted messages.
+     * After that, the reader enters Error with BadTimeout. No timeout is
+     * configured if <= 0.0.
+     *
+     * Messages with old sequence numbers are discarded and do not reset the
+     * timeout. A publisher that restarts with lower numbers therefore leads to
+     * Error. The reader never leaves Error on its own. Enabling it again
+     * discards the sequence history and waits for a new key frame. Groups with
+     * message security additionally need a new key, as their replay protection
+     * rejects lower numbers for the current one.
+     *
+     * Without a timeout, the reader stays Operational while it discards the
+     * messages, and only the log shows the reason. */
+    UA_Double messageReceiveTimeout;
     UA_UInt32 keyFrameCount; /* Maximum key-frame period. A value <= 1
                               * accepts key frames only. */
     UA_String headerLayoutUri;
