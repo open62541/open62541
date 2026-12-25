@@ -700,18 +700,6 @@ UA_Server_setWriterGroupEncryptionKeys(UA_Server *server, const UA_NodeId wgId,
                                        const UA_ByteString encryptingKey,
                                        const UA_ByteString keyNonce);
 
-/* Legacy API */
-#define UA_Server_setWriterGroupOperational(server, wgId) \
-    UA_Server_enableWriterGroup(server, wgId)
-#define UA_Server_setWriterGroupDisabled(server, wgId) \
-    UA_Server_disableWriterGroup(server, wgId)
-#define UA_Server_WriterGroup_getState(server, wgId, state) \
-    UA_Server_getWriterGroupState(server, wgId, state)
-#define UA_WriterGroup_lastPublishTimestamp(server, wgId, timestamp) \
-    UA_Server_getWriterGroupLastPublishTimestamp(server, wgId, timestamp)
-#define UA_Server_WriterGroup_publish(server, wgId) \
-    UA_Server_triggerWriterGroupPublish(server, wgId)
-
 /**
  * .. _dsw:
  *
@@ -771,10 +759,6 @@ UA_Server_getDataSetWriterState(UA_Server *server, const UA_NodeId dswId,
 
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId);
-
-/* Legacy API */
-#define UA_Server_DataSetWriter_getState(server, dswId, state) \
-    UA_Server_getDataSetWriterState(server, dswId, state)
 
 /**
  * SubscribedDataSet
@@ -968,15 +952,6 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsrId,
                                           UA_StatusCode badStatus);
 
-/* Legacy API */
-#define UA_Server_DataSetReader_getConfig(server, dsrId, config) \
-    UA_Server_getDataSetReaderConfig(server, dsrId, config)
-#define UA_Server_DataSetReader_getState(server, dsrId, state) \
-    UA_Server_getDataSetReaderState(server, dsrId, state)
-#define UA_Server_DataSetReader_createTargetVariables(server, dsrId, \
-                                                      tvsSize, tvs)  \
-    UA_Server_setDataSetReaderTargetVariables(server, dsrId, tvsSize, tvs)
-
 /**
  * ReaderGroup
  * -----------
@@ -1059,16 +1034,6 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
                                        const UA_ByteString signingKey,
                                        const UA_ByteString encryptingKey,
                                        const UA_ByteString keyNonce);
-
-/* Legacy API */
-#define UA_Server_ReaderGroup_getConfig(server, rgId, config) \
-    UA_Server_getReaderGroupConfig(server, rgId, config)
-#define UA_Server_ReaderGroup_getState(server, rgId, state) \
-    UA_Server_getReaderGroupState(server, rgId, state)
-#define UA_Server_setReaderGroupOperational(server, rgId) \
-    UA_Server_enableReaderGroup(server, rgId)
-#define UA_Server_setReaderGroupDisabled(server, rgId) \
-    UA_Server_disableReaderGroup(server, rgId)
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
 

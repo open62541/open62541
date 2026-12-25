@@ -211,8 +211,8 @@ AddDataSetReader(UA_NodeId *pReaderGroupId, char *pName,
     targetVariable.targetNodeId = *opSubscriberVarId;
 
     ck_assert_int_eq(UA_STATUSCODE_GOOD,
-                     UA_Server_DataSetReader_createTargetVariables(server, *opDataSetReaderId,
-                                                                   1, &targetVariable));
+                     UA_Server_setDataSetReaderTargetVariables(server, *opDataSetReaderId,
+                                                               1, &targetVariable));
 
     UA_free(pDataSetMetaData->fields);
     pDataSetMetaData->fields = NULL;
@@ -326,8 +326,8 @@ static void DoTest_1_Connection(UA_PublisherId publisherId) {
     /* set groups to disabled */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1));
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, RGId_Conn1_RG1));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableWriterGroup(server, WGId_Conn1_WG1));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableReaderGroup(server, RGId_Conn1_RG1));
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connection");
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_removePubSubConnection(server, ConnId_1));
@@ -676,11 +676,11 @@ static void DoTest_multiple_Connections(void) {
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_CONNECTIONS_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD,
-                         UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
+                         UA_Server_disableWriterGroup(server, WriterGroupIds[i]));
     }
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_CONNECTIONS_MAX_COMPONENTS; i++) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD,
-                         UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
+                         UA_Server_disableReaderGroup(server, ReaderGroupIds[i]));
     }
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connection");
@@ -1008,10 +1008,10 @@ static void DoTest_string_PublisherId(void) {
     /* set groups to disabled */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_STRING_PUBLISHERID_MAX_COMPONENTS; i++) {
-        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
+        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableWriterGroup(server, WriterGroupIds[i]));
     }
     for (UA_UInt32 i = 0; i < DOTEST_STRING_PUBLISHERID_MAX_COMPONENTS; i++) {
-        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
+        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableReaderGroup(server, ReaderGroupIds[i]));
     }
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connection");
@@ -1616,10 +1616,10 @@ static void DoTest_multiple_Groups(void) {
     /* set groups to disabled */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_GROUPS_MAX_WRITERGROUPS; i++) {
-        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
+        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableWriterGroup(server, WriterGroupIds[i]));
     }
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_GROUPS_MAX_READERGROUPS; i++) {
-        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
+        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableReaderGroup(server, ReaderGroupIds[i]));
     }
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connections");
@@ -1866,10 +1866,10 @@ static void DoTest_multiple_DataSets(void) {
     /* set groups to disabled */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable groups");
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_DATASETS_MAX_WRITERGROUPS; i++) {
-        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setWriterGroupDisabled(server, WriterGroupIds[i]));
+        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableWriterGroup(server, WriterGroupIds[i]));
     }
     for (UA_UInt32 i = 0; i < DOTEST_MULTIPLE_DATASETS_MAX_READERGROUPS; i++) {
-        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_setReaderGroupDisabled(server, ReaderGroupIds[i]));
+        ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_disableReaderGroup(server, ReaderGroupIds[i]));
     }
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "remove Connections");

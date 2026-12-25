@@ -65,7 +65,7 @@ addDataSetField(UA_Server *server) {
 static void
 sksPullRequestCallback(UA_Server *server, UA_StatusCode sksPullRequestStatus, void *data) {
     UA_PubSubState state = UA_PUBSUBSTATE_OPERATIONAL;
-    UA_Server_WriterGroup_getState(server, writerGroupIdent, &state);
+    UA_Server_getWriterGroupState(server, writerGroupIdent, &state);
     if(sksPullRequestStatus == UA_STATUSCODE_GOOD && state == UA_PUBSUBSTATE_PREOPERATIONAL)
         UA_Server_setWriterGroupActivateKey(server, writerGroupIdent);
 }

@@ -127,7 +127,7 @@ START_TEST(SinglePublishDataSetField){
     retVal = UA_Server_enableAllPubSubComponents(server);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-    UA_Server_WriterGroup_publish(server, writerGroup1);
+    UA_Server_triggerWriterGroupPublish(server, writerGroup1);
 
     UA_PubSubManager *psm = getPSM(server);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup1);
@@ -135,7 +135,7 @@ START_TEST(SinglePublishDataSetField){
     UA_WriterGroup_publishCallback(psm, wg);
 
     UA_PubSubState state;
-    retVal = UA_Server_WriterGroup_getState(server, writerGroup1, &state);
+    retVal = UA_Server_getWriterGroupState(server, writerGroup1, &state);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     ck_assert_int_eq(state, UA_PUBSUBSTATE_OPERATIONAL);
 } END_TEST

@@ -281,8 +281,8 @@ START_TEST(SinglePublishSubscribeDateTime){
             targetVars[i].targetNodeId = newNode;
         }
 
-        retval = UA_Server_DataSetReader_createTargetVariables(server, subscribedDataSetIdent,
-                                                               readerConfig.dataSetMetaData.fieldsSize, targetVars);
+        retval = UA_Server_setDataSetReaderTargetVariables(server, subscribedDataSetIdent,
+                                                           readerConfig.dataSetMetaData.fieldsSize, targetVars);
         ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
         UA_free(targetVars);

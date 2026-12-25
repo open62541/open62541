@@ -213,8 +213,8 @@ AddDataSetReader(UA_NodeId *pReaderGroupId, char *pName,
     targetVariable.attributeId  = UA_ATTRIBUTEID_VALUE;
     targetVariable.targetNodeId = *opSubscriberVarId;
 
-    ck_assert(UA_Server_DataSetReader_createTargetVariables(server, *opDataSetReaderId,
-                                                            1, &targetVariable) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_setDataSetReaderTargetVariables(server, *opDataSetReaderId,
+                                                        1, &targetVariable) == UA_STATUSCODE_GOOD);
 
     UA_free(pDataSetMetaData->fields);
     pDataSetMetaData->fields = NULL;
@@ -263,41 +263,41 @@ START_TEST(Test_normal_operation) {
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "check state");
     UA_PubSubState state = UA_PUBSUBSTATE_ERROR;
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_DISABLED, state);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_DISABLED, state);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_ReaderGroup_getState(server, RGId_Conn1_RG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getReaderGroupState(server, RGId_Conn1_RG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_DISABLED, state);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_DISABLED, state);
 
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_OPERATIONAL, state);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_ReaderGroup_getState(server, RGId_Conn1_RG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getReaderGroupState(server, RGId_Conn1_RG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_OPERATIONAL, state);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PREOPERATIONAL, state);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_OPERATIONAL, state);
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "set groups disabled");
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert(UA_Server_disableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_DISABLED, state);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PAUSED, state);
 
-    ck_assert(UA_Server_setReaderGroupDisabled(server, RGId_Conn1_RG1) == UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_ReaderGroup_getState(server, RGId_Conn1_RG1, &state));
+    ck_assert(UA_Server_disableReaderGroup(server, RGId_Conn1_RG1) == UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getReaderGroupState(server, RGId_Conn1_RG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_DISABLED, state);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PAUSED, state);
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_normal_operation");
@@ -310,10 +310,10 @@ START_TEST(Test_corner_cases) {
     UA_NodeId id = UA_NODEID_NULL;
 
     UA_PubSubState state = UA_PUBSUBSTATE_ERROR;
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_WriterGroup_getState(0, id, 0));
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_WriterGroup_getState(server, id, 0));
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_WriterGroup_getState(0, id, &state));
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_WriterGroup_getState(server, id, &state));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getWriterGroupState(0, id, 0));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getWriterGroupState(server, id, 0));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getWriterGroupState(0, id, &state));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getWriterGroupState(server, id, &state));
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "configure pubsub");
 
@@ -353,43 +353,43 @@ START_TEST(Test_corner_cases) {
         MessageReceiveTimeout_Conn1_RG1_DSR1, &VarId_Conn1_RG1_DSR1, &DSRId_Conn1_RG1_DSR1);
 
     ck_assert(UA_Server_enableDataSetReader(server, DSRId_Conn1_RG1_DSR1) == UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PAUSED, state);
     
     ck_assert(UA_Server_enableDataSetWriter(server, DsWId_Conn1_WG1_DS1) == UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PAUSED, state);
 
     ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL || state == UA_PUBSUBSTATE_PREOPERATIONAL);
     /* DataSetReader should be operational as well */
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL || state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_ReaderGroup_getState(server, RGId_Conn1_RG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getReaderGroupState(server, RGId_Conn1_RG1, &state));
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL || state == UA_PUBSUBSTATE_PREOPERATIONAL);
     /* DataSetReader should be operational or paused as well */
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state));
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL || state == UA_PUBSUBSTATE_PREOPERATIONAL ||
               state == UA_PUBSUBSTATE_PAUSED);
 
     /* test wrong nodeIds */
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_DataSetReader_getState(server, RGId_Conn1_RG1, &state));
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_DataSetWriter_getState(server, RGId_Conn1_RG1, &state));
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_ReaderGroup_getState(server, WGId_Conn1_WG1, &state));
-    ck_assert(UA_STATUSCODE_GOOD != UA_Server_WriterGroup_getState(server, RGId_Conn1_RG1, &state));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getDataSetReaderState(server, RGId_Conn1_RG1, &state));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getDataSetWriterState(server, RGId_Conn1_RG1, &state));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getReaderGroupState(server, WGId_Conn1_WG1, &state));
+    ck_assert(UA_STATUSCODE_GOOD != UA_Server_getWriterGroupState(server, RGId_Conn1_RG1, &state));
 
     /* test multiple calls to enable */
     ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     /* test if reversing the enable call for DSW and WriterGroup affects the final */
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_disableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
     
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert(state == UA_PUBSUBSTATE_PAUSED);
 
     ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
@@ -398,7 +398,7 @@ START_TEST(Test_corner_cases) {
     UA_Server_run_iterate(server, true);
 
     ck_assert(UA_Server_enableDataSetWriter(server, DsWId_Conn1_WG1_DS1) == UA_STATUSCODE_GOOD);
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_OPERATIONAL, state);
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_corner_cases");
@@ -430,9 +430,9 @@ START_TEST(Test_error_case) {
 
     UA_PubSubState state;
     /* check WriterGroup and DataSetWriter state */
-    ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
 
     /* enable WriterGroup two time*/
@@ -442,7 +442,7 @@ START_TEST(Test_error_case) {
     UA_fakeSleep(15);
     UA_Server_run_iterate(server, true);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_OPERATIONAL, state);
 
     /* close the connection socket to generate error*/
@@ -463,19 +463,19 @@ START_TEST(Test_error_case) {
     UA_Server_run_iterate(server, true);
 
     /* send should fail and push the states of WriterGroup and DSW to error */
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PAUSED, state);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_ERROR, state);
 
     /* enable the WriterGroup again to check if error can be recovered */
     ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state));
     ck_assert(state == UA_PUBSUBSTATE_PAUSED);
 
-    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state));
+    ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state));
     ck_assert_int_eq(UA_PUBSUBSTATE_PAUSED, state);
 
 } END_TEST

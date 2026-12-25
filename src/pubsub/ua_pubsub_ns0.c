@@ -1051,7 +1051,7 @@ addPubSubConnectionAction(UA_Server *server,
             }
         }
 
-        /* TODO: Need to handle the UA_Server_setWriterGroupOperational based on
+        /* TODO: Need to handle the UA_Server_enableWriterGroup based on
          * the status variable in information model */
         UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupId);
         if(!wg)
@@ -1086,7 +1086,7 @@ addPubSubConnectionAction(UA_Server *server,
 
         }
 
-        /* TODO: Need to handle the UA_Server_setReaderGroupOperational based on
+        /* TODO: Need to handle the UA_Server_enableReaderGroup based on
          * the status variable in information model */
         UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
         if(!rg)
@@ -2034,7 +2034,7 @@ addWriterGroupAction(UA_Server *server,
         return retVal;
     }
 
-    /* TODO: Need to handle the UA_Server_setWriterGroupOperational based on
+    /* TODO: Need to handle the UA_Server_enableWriterGroup based on
      * the status variable in information model */
 
     UA_Variant_setScalarCopy(output, &writerGroupId, &UA_TYPES[UA_TYPES_NODEID]);
@@ -2220,7 +2220,7 @@ addReaderGroupAction(UA_Server *server,
         return retVal;
     }
 
-    /* TODO: Need to handle the UA_Server_setReaderGroupOperational based on
+    /* TODO: Need to handle the UA_Server_enableReaderGroup based on
      * the status variable in information model */
 
     UA_Variant_setScalarCopy(output, &readerGroupId, &UA_TYPES[UA_TYPES_NODEID]);

@@ -164,7 +164,7 @@ addDataSetWriter(UA_Server *server) {
 
 static void
 onDemandPublish(UA_Server *server, void *data){
-    UA_Server_WriterGroup_publish(server, writerGroupIdent);
+    UA_Server_triggerWriterGroupPublish(server, writerGroupIdent);
 }
 
 static void

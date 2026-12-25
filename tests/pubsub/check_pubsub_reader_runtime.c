@@ -500,7 +500,7 @@ START_TEST(NestedGroupDelivery) {
     UA_FieldTargetDataType tv = {0};
     tv.targetNodeId = addInteger("other", 0);
     tv.attributeId = UA_ATTRIBUTEID_VALUE;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, readerId, 1, &tv),
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 1, &tv),
                       UA_STATUSCODE_GOOD);
     UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), readerId);
     other->head.state = other->linkedReaderGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
@@ -579,7 +579,7 @@ START_TEST(InvalidMessageKeepsBatch) {
     UA_FieldTargetDataType tv = {0};
     tv.targetNodeId = addInteger("second target", 0);
     tv.attributeId = UA_ATTRIBUTEID_VALUE;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, id, 1, &tv),
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, id, 1, &tv),
                       UA_STATUSCODE_GOOD);
     UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), id);
     other->head.state = readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
@@ -615,7 +615,7 @@ START_TEST(BatchRouting) {
     UA_FieldTargetDataType tv = {0};
     tv.targetNodeId = addInteger("second target", 0);
     tv.attributeId = UA_ATTRIBUTEID_VALUE;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, id, 1, &tv),
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, id, 1, &tv),
                       UA_STATUSCODE_GOOD);
     UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), id);
     other->head.state = readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;

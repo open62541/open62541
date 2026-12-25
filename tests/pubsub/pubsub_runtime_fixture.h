@@ -106,7 +106,7 @@ static void setup(void) {
     target.attributeId = UA_ATTRIBUTEID_VALUE;
     UA_Int32 override = 99;
     UA_Variant_setScalar(&target.overrideValue, &override, &UA_TYPES[UA_TYPES_INT32]);
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, readerId, 1, &target),
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 1, &target),
                       UA_STATUSCODE_GOOD);
     reader = UA_DataSetReader_find(getPSM(server), readerId);
     readerGroup = reader->linkedReaderGroup;
