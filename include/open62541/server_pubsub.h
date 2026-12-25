@@ -253,7 +253,7 @@ typedef enum  {
 /* Enable all PubSub components. They are triggered in the following order:
  * DataSetWriter, WriterGroups, DataSetReader, ReaderGroups, PubSubConnections.
  * Returns the ORed statuscodes from enabling the individual components. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_enableAllPubSubComponents(UA_Server *server);
 
 /* Disable all PubSubComponents.
@@ -264,7 +264,7 @@ UA_Server_enableAllPubSubComponents(UA_Server *server);
  * in case of a loopback configuration on the same server.
  * So disable the reader side before the writer side.
  */
-UA_EXPORT void
+UA_EXPORT void UA_THREADSAFE
 UA_Server_disableAllPubSubComponents(UA_Server *server);
 
 /**
@@ -348,20 +348,20 @@ typedef struct {
  * The following functions operate on connections, groups, readers and writers. */
 
 /* Get the component-type enum from the identifier */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPubSubComponentType(UA_Server *server, UA_NodeId componentId,
                                  UA_PubSubComponentType *outType);
 
 /* Get the parent of a PubSubComponent (PubSubConnections have no parent).
  * Returns a deep copy of the parent's NodeId. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPubSubComponentParent(UA_Server *server, UA_NodeId componentId,
                                    UA_NodeId *outParent);
 
 /* Get the list of child-components. Allocates the output array. For
  * PubSubConnections, both the ReaderGroups and WriterGroups attached to it are
  * returned. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPubSubComponentChildren(UA_Server *server, UA_NodeId componentId,
                                      size_t *outChildrenSize,
                                      UA_NodeId **outChildren);
@@ -380,8 +380,8 @@ typedef struct {
     UA_PublisherId publisherId;
     UA_String transportProfileUri;
     UA_Variant address;
-    UA_KeyValueMap connectionProperties;
-    UA_Variant connectionTransportSettings;
+    UA_KeyValueMap connectionProperties;    /* Stored, but not evaluated */
+    UA_Variant connectionTransportSettings; /* Stored, but not evaluated */
 } UA_PubSubConnectionConfig;
 
 UA_EXPORT UA_StatusCode
@@ -452,9 +452,9 @@ UA_Server_removePubSubConnection(UA_Server *server,
 
 typedef enum {
     UA_PUBSUB_DATASET_PUBLISHEDITEMS,
-    UA_PUBSUB_DATASET_PUBLISHEDEVENTS,
+    UA_PUBSUB_DATASET_PUBLISHEDEVENTS, /* Not supported */
     UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE,
-    UA_PUBSUB_DATASET_PUBLISHEDEVENTS_TEMPLATE
+    UA_PUBSUB_DATASET_PUBLISHEDEVENTS_TEMPLATE /* Not supported */
 } UA_PublishedDataSetType;
 
 typedef struct {
@@ -513,7 +513,14 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
                                     UA_PublishedDataSetConfig *config);
 
-/* Returns a deep copy of the DataSetMetaData for an specific PDS */
+/* Update the settings of a disabled dataset in place. Name and NodeId are
+ * immutable. Disable attached writers/readers before updating and restore
+ * their states afterwards. Plain PublishedItems fields are retained. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
+                                       const UA_PublishedDataSetConfig *config);
+
+/* Returns a deep copy of the DataSetMetaData for a specific PDS */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPublishedDataSetMetaData(UA_Server *server, const UA_NodeId pdsId,
                                       UA_DataSetMetaDataType *metaData);
@@ -602,7 +609,7 @@ typedef struct {
     UA_UInt16 writerGroupId;
     UA_Duration publishingInterval;
     UA_Double keepAliveTime;
-    UA_Byte priority;
+    UA_Byte priority; /* Stored, but not evaluated */
     UA_ExtensionObject transportSettings;
     UA_ExtensionObject messageSettings;
 
@@ -626,16 +633,17 @@ typedef struct {
     /* Security Configuration
      * Message are encrypted if a SecurityPolicy is configured and the
      * securityMode set accordingly. The symmetric key is a runtime information
-     * and has to be set via UA_Server_setWriterGroupEncryptionKey. */
+     * and has to be set via UA_Server_setWriterGroupEncryptionKeys. */
     UA_MessageSecurityMode securityMode; /* via the UA_WriterGroupDataType */
     UA_PubSubSecurityPolicy *securityPolicy;
     UA_String securityGroupId;
 
-    /* Fields defined by PubSubGroupDataType and preserved by file-config
-     * save/load. securityPolicy remains the runtime policy implementation. */
+    UA_UInt32 maxNetworkMessageSize; /* No limit if zero */
+
+    /* Stored, but not evaluated. The header layout results from the content
+     * masks in the messageSettings. */
     size_t securityKeyServicesSize;
     UA_EndpointDescription *securityKeyServices;
-    UA_UInt32 maxNetworkMessageSize;
     size_t localeIdsSize;
     UA_String *localeIds;
     UA_String headerLayoutUri;
@@ -723,7 +731,7 @@ typedef struct {
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
     UA_String dataSetName;
-    UA_KeyValueMap dataSetWriterProperties;
+    UA_KeyValueMap dataSetWriterProperties; /* Stored, but not evaluated */
 } UA_DataSetWriterConfig;
 
 void UA_EXPORT
@@ -788,7 +796,7 @@ UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId);
 
 typedef enum {
     UA_PUBSUB_SDS_TARGET,
-    UA_PUBSUB_SDS_MIRROR
+    UA_PUBSUB_SDS_MIRROR /* Not supported */
 } UA_SubscribedDataSetType;
 
 typedef struct {
@@ -816,7 +824,17 @@ UA_Server_addSubscribedDataSet(UA_Server *server,
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
 
-/* TODO: Implementation of SubscribedDataSetMirrorType */
+/* Return an owned copy; release it with UA_SubscribedDataSetConfig_clear. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId sdsId,
+                                     UA_SubscribedDataSetConfig *config);
+
+/* Disable the attached reader before updating. Changing only the session or
+ * context preserves reader-specific targets and history. Changing metadata
+ * or targets replaces the reader's mapping with the DataSet's mapping. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId sdsId,
+                                        const UA_SubscribedDataSetConfig *config);
 
 /**
  * DataSetReader
@@ -881,8 +899,8 @@ typedef struct {
     UA_Double messageReceiveTimeout;
     UA_UInt32 keyFrameCount; /* Maximum key-frame period. A value <= 1
                               * accepts key frames only. */
-    UA_String headerLayoutUri;
-    UA_KeyValueMap dataSetReaderProperties;
+    UA_String headerLayoutUri; /* Stored, but not evaluated */
+    UA_KeyValueMap dataSetReaderProperties; /* Stored, but not evaluated */
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
     UA_SubscribedDataSetType subscribedDataSetType;
@@ -967,9 +985,6 @@ UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsr
  * is removed. All network message related filters are only available in the
  * DataSetReader.
  *
- * The RT-levels go along with different requirements. The below listed levels
- * can be configured for a ReaderGroup.
- *
  * ReaderGroup States
  * ~~~~~~~~~~~~~~~~~~
  * A disabled ReaderGroup is in ``Disabled`` or ``Error``. It starts again only
@@ -984,21 +999,22 @@ UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsr
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
 
-    /* non std. fields */
-    UA_KeyValueMap groupProperties;
-    UA_PubSubEncodingType encodingMimeType;
+    UA_KeyValueMap groupProperties; /* Stored, but not evaluated */
+    UA_PubSubEncodingType encodingMimeType; /* non std. field */
     UA_ExtensionObject transportSettings;
-    UA_ExtensionObject messageSettings;
+    UA_ExtensionObject messageSettings; /* Stored, but not evaluated */
 
     /* Messages are decrypted if a SecurityPolicy is configured and the
      * securityMode set accordingly. The symmetric key is a runtime information
-     * and has to be set via UA_Server_setReaderGroupEncryptionKey. */
+     * and has to be set via UA_Server_setReaderGroupEncryptionKeys. */
     UA_MessageSecurityMode securityMode;
     UA_PubSubSecurityPolicy *securityPolicy;
     UA_String securityGroupId;
+    UA_UInt32 maxNetworkMessageSize; /* No limit if zero */
+
+    /* Stored, but not evaluated */
     size_t securityKeyServicesSize;
     UA_EndpointDescription *securityKeyServices;
-    UA_UInt32 maxNetworkMessageSize;
 } UA_ReaderGroupConfig;
 
 void UA_EXPORT
@@ -1044,42 +1060,6 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
                                        const UA_ByteString encryptingKey,
                                        const UA_ByteString keyNonce);
 
-/* Return an owned copy; release it with UA_SubscribedDataSetConfig_clear. */
-UA_EXPORT UA_StatusCode UA_THREADSAFE
-UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                    UA_SubscribedDataSetConfig *config);
-
-/* Update the settings of a disabled dataset in place. Name and NodeId are
- * immutable. Disable attached writers/readers before updating and restore
- * their states afterwards. Plain PublishedItems fields are retained. */
-UA_EXPORT UA_StatusCode UA_THREADSAFE
-UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                      const UA_PublishedDataSetConfig *config);
-
-/* Disable the attached reader before updating. Changing only the session or
- * context preserves reader-specific targets and history. Changing metadata
- * or targets replaces the reader's mapping with the DataSet's mapping. */
-UA_EXPORT UA_StatusCode UA_THREADSAFE
-UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                       const UA_SubscribedDataSetConfig *config);
-
-#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
-
-/* Load a binary PubSub configuration, replacing the current configuration.
- * Disable all components with UA_Server_disableAllPubSubComponents before
- * loading. If the configuration is enabled, activate the enabled components
- * from parents to children. Enabled children of disabled parents wait in
- * PAUSED until their parent is enabled. */
-UA_EXPORT UA_StatusCode
-UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
-                                         const UA_ByteString buffer);
-
-/* Saves the current PubSub configuration of a server in a byteString. */
-UA_EXPORT UA_StatusCode
-UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
-                                               UA_ByteString *buffer);
-#endif
-
 /* Legacy API */
 #define UA_Server_ReaderGroup_getConfig(server, rgId, config) \
     UA_Server_getReaderGroupConfig(server, rgId, config)
@@ -1089,6 +1069,29 @@ UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
     UA_Server_enableReaderGroup(server, rgId)
 #define UA_Server_setReaderGroupDisabled(server, rgId) \
     UA_Server_disableReaderGroup(server, rgId)
+
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+
+/**
+ * Stored PubSub Configuration
+ * ---------------------------
+ * The PubSub configuration can be saved to and loaded from the binary
+ * format defined in Part 14. */
+
+/* Load a binary PubSub configuration, replacing the current configuration.
+ * Disable all components with UA_Server_disableAllPubSubComponents before
+ * loading. If the configuration is enabled, activate the enabled components
+ * from parents to children. Enabled children of disabled parents wait in
+ * PAUSED until their parent is enabled. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
+                                         const UA_ByteString buffer);
+
+/* Saves the current PubSub configuration of a server in a byteString. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
+                                               UA_ByteString *buffer);
+#endif /* UA_ENABLE_PUBSUB_FILE_CONFIG */
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 
@@ -1188,7 +1191,7 @@ typedef void
  *        of SKS Pull request.
  * @param context passed to the callback function
  * @return UA_StatusCode the returned status */
-UA_StatusCode UA_EXPORT
+UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_setSksClient(UA_Server *server, UA_String securityGroupId,
                        UA_ClientConfig *clientConfig, const char *endpointUrl,
                        UA_Server_sksPullRequestCallback callback, void *context);
