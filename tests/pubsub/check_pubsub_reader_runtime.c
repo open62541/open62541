@@ -7,10 +7,12 @@
 START_TEST(FallbackQualityAndInitialDefault) {
     setMode((unsigned)_i);
     processValue(20, UA_STATUSCODE_BADNOCOMMUNICATION);
+    ck_assert_ptr_null(reader->lastUsableValues);
     assertTarget(_i != 0, _i == 1 ? 0 : 99, _i == 0 ? UA_STATUSCODE_BADNOCOMMUNICATION :
         (_i == 1 ? UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE : UA_STATUSCODE_GOODLOCALOVERRIDE));
     processValue(30, UA_STATUSCODE_UNCERTAIN);
     assertTarget(true, 30, UA_STATUSCODE_UNCERTAIN);
+    ck_assert_uint_eq(reader->lastUsableValuesSize, _i == 1 ? 1 : 0);
     processValue(40, UA_STATUSCODE_BADNOCOMMUNICATION);
     assertTarget(_i != 0, _i == 1 ? 30 : 99, _i == 0 ? UA_STATUSCODE_BADNOCOMMUNICATION :
         (_i == 1 ? UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE : UA_STATUSCODE_GOODLOCALOVERRIDE));
@@ -123,7 +125,8 @@ START_TEST(UadpReaderFiltersAreEnforced) {
 } END_TEST
 
 static UA_ByteString
-encodeSample(UA_UInt16 groupId, UA_UInt16 number, UA_Int32 value, UA_Boolean network) {
+encodeFields(UA_UInt16 groupId, UA_UInt16 number, UA_Int32 value,
+             UA_Boolean network, UA_UInt16 count) {
     UA_NetworkMessage nm = {0};
     nm.version = 1;
     nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
@@ -135,19 +138,27 @@ encodeSample(UA_UInt16 groupId, UA_UInt16 number, UA_Int32 value, UA_Boolean net
     nm.groupHeader.writerGroupId = groupId;
     nm.groupHeader.sequenceNumberEnabled = network;
     nm.groupHeader.sequenceNumber = number;
-    UA_DataValue field = {0};
-    field.hasValue = true;
-    UA_Variant_setScalar(&field.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_DataValue fields[2] = {{0}};
+    UA_Int32 second = value + 100;
+    fields[0].hasValue = fields[1].hasValue = true;
+    UA_Variant_setScalar(&fields[0].value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Variant_setScalar(&fields[1].value, &second, &UA_TYPES[UA_TYPES_INT32]);
     UA_DataSetMessage msg = {0};
     msg.header.dataSetMessageValid = true;
-    msg.header.dataSetMessageSequenceNrEnabled = !network;
+    /* This fixture uses zero to request an unnumbered packet. */
+    msg.header.dataSetMessageSequenceNrEnabled = !network && number != 0;
     msg.header.dataSetMessageSequenceNr = number;
-    msg.fieldCount = 1;
-    msg.data.keyFrameFields = &field;
+    msg.fieldCount = count;
+    msg.data.keyFrameFields = fields;
     nm.payload.dataSetMessages = &msg;
     UA_ByteString packet = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, NULL), UA_STATUSCODE_GOOD);
     return packet;
+}
+
+static UA_ByteString
+encodeSample(UA_UInt16 groupId, UA_UInt16 number, UA_Int32 value, UA_Boolean network) {
+    return encodeFields(groupId, number, value, network, 1);
 }
 
 static void
@@ -229,6 +240,40 @@ START_TEST(FailedGroupActivation) {
     ck_assert_uint_ne(reader->msgRcvTimeoutTimerId, 0);
     assertTarget(true, 11, UA_STATUSCODE_GOOD);
     UA_PubSubManager_setState(getPSM(server), UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+/* The first target needs no history. The second keeps its own last
+ * sample until its mapping is replaced, even with the same target count. */
+START_TEST(MixedTargetHistory) {
+    UA_NodeId other = addInteger("other", 0);
+    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, other, UA_ACCESSLEVELMASK_READ |
+        UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_STATUSWRITE), UA_STATUSCODE_GOOD);
+    UA_FieldTargetDataType tv[2] = {0};
+    tv[0].targetNodeId = targetId;
+    tv[1].targetNodeId = other;
+    tv[0].attributeId = tv[1].attributeId = UA_ATTRIBUTEID_VALUE;
+    tv[1].overrideValueHandling = UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE;
+    UA_TargetVariablesDataType targets = {2, tv};
+    reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    UA_ByteString packet = encodeFields(0, 1, 11, false, 2);
+    injectPacket(packet);
+    UA_ByteString_clear(&packet);
+    assertTarget(true, 11, UA_STATUSCODE_GOOD);
+    assertNode(other, true, 111, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->lastUsableValuesSize, 2);
+    ck_assert(!reader->lastUsableValues[0].hasValue);
+    ck_assert(reader->lastUsableValues[1].hasValue);
+
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, reader->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    assertTarget(false, 0, UA_STATUSCODE_BADOUTOFSERVICE);
+    assertNode(other, true, 111, UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE);
+    tv[1].overrideValueHandling = UA_OVERRIDEVALUEHANDLING_DISABLED;
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(reader->lastUsableValues);
+    ck_assert_uint_eq(reader->lastUsableValuesSize, 0);
 } END_TEST
 
 /* A matching writer id alone must not start receive monitoring. */
@@ -769,6 +814,7 @@ int main(void) {
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
     tcase_add_test(tc, ActiveGroupFirstPacket);
     tcase_add_test(tc, FailedGroupActivation);
+    tcase_add_test(tc, MixedTargetHistory);
     tcase_add_loop_test(tc, FirstMessageVersion, 0, 2);
     tcase_add_loop_test(tc, ReceiveTimerDeadline, 0, 3);
     tcase_add_loop_test(tc, FirstMessageEligibility, 0, 3);
