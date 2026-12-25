@@ -452,11 +452,13 @@ UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL)
         return false;
 
-    /* The dispatch guard prevents removal of the group and its readers. */
+    /* Headerless UADP uses the same order as the decode metadata. Even
+     * disabled readers occupy a slot. Dispatch prevents removal here. */
+    size_t position = 0;
     UA_Boolean processed = false;
     UA_DataSetReader *reader;
     LIST_FOREACH(reader, &rg->readers, listEntry) {
-        if(UA_DataSetReader_process(psm, reader, nm))
+        if(UA_DataSetReader_process(psm, reader, nm, position++))
             processed = true;
     }
     return processed;
@@ -478,6 +480,47 @@ UA_ReaderGroup_receive(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         res = UA_STATUSCODE_GOODNODATA;
     UA_NetworkMessage_clear(&nm);
     return res;
+}
+
+/* Both decoders borrow field metadata in reader creation order. Keep
+ * disabled readers in place for headerless UADP slots. Return GoodNoData if
+ * no reader wants the message. This is not a decoding failure. */
+static UA_StatusCode
+readerMetaData(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_NetworkMessage *nm,
+               UA_Boolean json, UA_NetworkMessage_EncodingOptions *eo,
+               UA_DataSetMessage_EncodingMetaData *stack) {
+    eo->metaData = stack;
+    /* UADP already has the writer ids. JSON carries them in the individual
+     * message objects, so first filter by the envelope alone. Headerless
+     * UADP always retains every slot, even those ignored on delivery. */
+    UA_Boolean interested = false;
+    UA_DataSetReader *reader;
+    LIST_FOREACH(reader, &rg->readers, listEntry) {
+        UA_Boolean wanted = UA_PubSubState_canReceive(reader->head.state) &&
+            (json ? UA_DataSetReader_matchesNetworkMessage(psm, reader, nm) :
+             UA_DataSetReader_checkIdentifier(psm, reader, nm) == UA_STATUSCODE_GOOD);
+        if(wanted)
+            interested = true;
+        else if(nm->payloadHeaderEnabled)
+            continue;
+        /* Size the common path by matching readers. If they outgrow the
+         * stack, the group's reader count bounds the rest of this pass. */
+        if(eo->metaDataSize == UA_PUBSUB_METADATA_STACK_CAPACITY) {
+            size_t count = rg->readersCount;
+            if(count > SIZE_MAX / sizeof(*stack))
+                return UA_STATUSCODE_BADOUTOFMEMORY;
+            eo->metaData = (UA_DataSetMessage_EncodingMetaData*)UA_malloc(count * sizeof(*stack));
+            if(!eo->metaData)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
+            memcpy(eo->metaData, stack, eo->metaDataSize * sizeof(*stack));
+        }
+        UA_DataSetMessage_EncodingMetaData *m = &eo->metaData[eo->metaDataSize++];
+        m->dataSetWriterId = reader->config.dataSetWriterId;
+        m->fields = reader->config.dataSetMetaData.fields;
+        m->fieldsSize = reader->config.dataSetMetaData.fieldsSize;
+        m->configuredSize = 0; /* Not part of the reader configuration */
+    }
+    return interested ? UA_STATUSCODE_GOOD : UA_STATUSCODE_GOODNODATA;
 }
 
 UA_StatusCode
@@ -506,36 +549,11 @@ UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
         return rv;
     }
 
-    /* Find a matching reader. Otherwise skip for this ReaderGroup */
-    UA_DataSetReader *dsr;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        rv = UA_DataSetReader_checkIdentifier(psm, dsr, nm);
-        if(rv == UA_STATUSCODE_GOOD)
-            break;
-    }
-    if(!dsr) {
-        UA_NetworkMessage_clear(nm);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    /* Prepare the metadata with information from the readers to decode the
-     * DataSetMessages */
-    size_t i = 0;
+    ctx.skipUnmatched = nm->payloadHeaderEnabled;
     UA_DataSetMessage_EncodingMetaData stackMetaData[UA_PUBSUB_METADATA_STACK_CAPACITY];
-    UA_DataSetMessage_EncodingMetaData *emd =
-        allocEncodingMetaData(rg->readersCount, stackMetaData);
-    if(!emd) {
-        UA_NetworkMessage_clear(nm);
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-    ctx.eo.metaData = emd;
-    ctx.eo.metaDataSize = rg->readersCount;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        emd[i].dataSetWriterId = dsr->config.dataSetWriterId;
-        emd[i].fields = dsr->config.dataSetMetaData.fields;
-        emd[i].fieldsSize = dsr->config.dataSetMetaData.fieldsSize;
-        i++;
-    }
+    rv = readerMetaData(psm, rg, nm, false, &ctx.eo, stackMetaData);
+    if(rv != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     /* Handle missing payload header and "inject" metadata */
     if(!nm->payloadHeaderEnabled) {
@@ -557,7 +575,7 @@ UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
     rv = UA_NetworkMessage_decodeFooters(&ctx, nm);
 
  cleanup:
-    freeEncodingMetaData(emd, stackMetaData);
+    freeEncodingMetaData(ctx.eo.metaData, stackMetaData);
     if(rv != UA_STATUSCODE_GOOD)
         UA_NetworkMessage_clear(nm);
     return rv;
@@ -573,34 +591,21 @@ UA_ReaderGroup_decodeNetworkMessageJSON(UA_PubSubManager *psm,
        buffer.length > rg->config.maxNetworkMessageSize)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    /* Set up the decoding options */
-    UA_DecodeJsonOptions jo;
-    memset(&jo, 0, sizeof(jo));
-    jo.customTypes = psm->drv.server->config.customDataTypes;
-
-    /* Prepare the metadata with information from the readers to decode the
-     * DataSetMessages */
-    UA_NetworkMessage_EncodingOptions eo;
-    size_t i = 0;
+    PubSubDecodeJsonCtx ctx = {0};
+    ctx.skipUnmatched = true;
+    /* Do not guess the recipient because another reader is disabled. */
+    ctx.requireWriterId = rg->readersCount != 1;
+    ctx.ctx.customTypes = psm->drv.server->config.customDataTypes;
     UA_DataSetMessage_EncodingMetaData stackMetaData[UA_PUBSUB_METADATA_STACK_CAPACITY];
-    UA_DataSetMessage_EncodingMetaData *emd =
-        allocEncodingMetaData(rg->readersCount, stackMetaData);
-    if(!emd)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    eo.metaData = emd;
-    eo.metaDataSize = rg->readersCount;
-
-    UA_DataSetReader *dsr;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        emd[i].dataSetWriterId = dsr->config.dataSetWriterId;
-        emd[i].fields = dsr->config.dataSetMetaData.fields;
-        emd[i].fieldsSize = dsr->config.dataSetMetaData.fieldsSize;
-        i++;
-    }
-
-    /* Decode */
-    UA_StatusCode res = UA_NetworkMessage_decodeJson(&buffer, nm, &eo, &jo);
-    freeEncodingMetaData(emd, stackMetaData);
+    UA_StatusCode res = UA_NetworkMessage_decodeJsonHeaders(&ctx, &buffer, nm);
+    if(res == UA_STATUSCODE_GOOD)
+        res = readerMetaData(psm, rg, nm, true, &ctx.eo, stackMetaData);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NetworkMessage_decodeJsonPayload(&ctx, nm);
+    freeEncodingMetaData(ctx.eo.metaData, stackMetaData);
+    PubSubDecodeJsonCtx_clear(&ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_NetworkMessage_clear(nm);
     return res;
 }
 #endif

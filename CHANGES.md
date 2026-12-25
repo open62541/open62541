@@ -28,6 +28,22 @@ the transition result, including errors from callbacks and target writes.
 Each DataSetReader becomes Operational with its own first compatible key
 frame. Other messages no longer start a waiting reader.
 
+Without a UADP payload header, each DataSetReader receives the message at its
+own position in the batch, in the order in which the readers were created.
+Disabled readers keep their position. Use a payload header if the number of
+messages in a batch can change or if the writers pad their messages.
+
+In JSON and in UADP batches with a payload header, messages without a matching
+DataSetReader are skipped. They no longer need a reader that knows their fields.
+
+RawData and JSON messages are decoded with the metadata of a reader that matches
+the PublisherId, WriterGroupId and DataSetWriterId. If no reader has the exact
+DataSetWriterId, the metadata of a reader with the DataSetWriterId 0 is used, if
+there is only one.
+
+A DataSetReader with the WriterGroupId 0 accepts messages from every
+WriterGroup.
+
 Receiving a packet on an established channel no longer triggers
 `beforeStateChangeCallback` or the channel owner's custom state machine.
 

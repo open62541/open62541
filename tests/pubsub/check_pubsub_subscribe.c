@@ -2935,7 +2935,7 @@ processMessage(UA_PubSubManager *psm, UA_DataSetReader *reader, UA_DataSetMessag
     UA_NetworkMessage nm = {0};
     nm.messageCount = 1;
     nm.payload.dataSetMessages = message;
-    UA_DataSetReader_process(psm, reader, &nm);
+    UA_DataSetReader_process(psm, reader, &nm, 0);
 }
 
 START_TEST(DataSetReaderOverrideValueHandling) {

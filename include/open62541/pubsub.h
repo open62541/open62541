@@ -220,14 +220,17 @@ UA_NetworkMessage_clear(UA_NetworkMessage* p);
 typedef struct {
     /* The WriterId is used to find the matching encoding metadata. If the
      * NetworkMessage/DataSetMessage does not transmit the identifier, then the
-     * encoding metadata is used in-order for the received fields. */
+     * encoding metadata is used in-order for the received fields. When
+     * decoding an explicit id, a single entry with id zero can supply
+     * missing metadata if there is no exact match. */
     UA_UInt16 dataSetWriterId;
 
     /* FieldMetaData for JSON and RAW encoding */
     size_t fieldsSize;
     UA_FieldMetaData *fields;
 
-    /* Zero-padding if the DataSetMessage is shorter (UADP) */
+    /* UADP slot size including zero-padding. Also used to locate the
+     * next DataSetMessage when decoding a batch without a PayloadHeader. */
     UA_UInt16 configuredSize;
 } UA_DataSetMessage_EncodingMetaData;
 

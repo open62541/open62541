@@ -871,7 +871,10 @@ typedef struct {
     /* A zero-initialized config keeps the legacy wildcard behavior. Set this
      * to true to filter explicitly for the legitimate Byte PublisherId 0. */
     UA_Boolean publisherIdFilterEnabled;
-    UA_UInt16 writerGroupId;
+    UA_UInt16 writerGroupId; /* Zero accepts every WriterGroup */
+    /* Zero accepts any writer id. For UADP without a payload header,
+     * reader creation order determines the payload slot, including disabled
+     * readers and readers with a zero id. */
     UA_UInt16 dataSetWriterId;
     UA_DataSetMetaDataType dataSetMetaData;
     UA_DataSetFieldContentMask dataSetFieldContentMask;
