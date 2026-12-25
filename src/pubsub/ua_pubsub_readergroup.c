@@ -614,26 +614,8 @@ publisherIdEqual(const UA_PubSubReplayHistoryEntry *entry,
                  const UA_NetworkMessage *nm) {
     if(entry->publisherIdEnabled != nm->publisherIdEnabled)
         return false;
-    if(!nm->publisherIdEnabled)
-        return true;
-    if(entry->publisherId.idType != nm->publisherId.idType)
-        return false;
-
-    switch(nm->publisherId.idType) {
-    case UA_PUBLISHERIDTYPE_BYTE:
-        return entry->publisherId.id.byte == nm->publisherId.id.byte;
-    case UA_PUBLISHERIDTYPE_UINT16:
-        return entry->publisherId.id.uint16 == nm->publisherId.id.uint16;
-    case UA_PUBLISHERIDTYPE_UINT32:
-        return entry->publisherId.id.uint32 == nm->publisherId.id.uint32;
-    case UA_PUBLISHERIDTYPE_UINT64:
-        return entry->publisherId.id.uint64 == nm->publisherId.id.uint64;
-    case UA_PUBLISHERIDTYPE_STRING:
-        return UA_String_equal(&entry->publisherId.id.string,
-                               &nm->publisherId.id.string);
-    default:
-        return false;
-    }
+    return !nm->publisherIdEnabled ||
+        UA_PublisherId_equal(&entry->publisherId, &nm->publisherId);
 }
 
 /* Keep a bounded sequence history per token and PublisherId in each
@@ -992,8 +974,7 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    if (rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-        rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL) {
+    if(!UA_PubSubState_canReceive(rg->head.state)) {
         UA_LOG_WARNING_PUBSUB(psm->logging, rg,
             "Received a message for a disabled ReaderGroup");
         unlockServer(server);

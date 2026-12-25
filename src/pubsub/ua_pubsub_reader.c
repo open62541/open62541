@@ -24,17 +24,23 @@ static void
 UA_DataSetReader_handleMessageReceiveTimeout(void *application, void *context);
 
 static UA_Boolean
-publisherIdIsMatching(UA_NetworkMessage *msg, UA_PublisherId *idB,
-                      UA_Boolean filterEnabled,
+numericPublisherId(const UA_PublisherId *id, UA_UInt64 *value) {
+    switch(id->idType) {
+    case UA_PUBLISHERIDTYPE_BYTE:   *value = id->id.byte;   break;
+    case UA_PUBLISHERIDTYPE_UINT16: *value = id->id.uint16; break;
+    case UA_PUBLISHERIDTYPE_UINT32: *value = id->id.uint32; break;
+    case UA_PUBLISHERIDTYPE_UINT64: *value = id->id.uint64; break;
+    default: return false;
+    }
+    return true;
+}
+
+static UA_Boolean
+publisherIdIsMatching(UA_NetworkMessage *msg, const UA_DataSetReaderConfig *config,
                       UA_Boolean allowNumericWidthMismatch) {
-    if(!msg->publisherIdEnabled)
+    if(!msg->publisherIdEnabled || !UA_DataSetReader_hasPublisherIdFilter(config))
         return true;
-    /* Spec 6.2.9.1: "If the value is null, the parameter shall be ignored and
-     * all received NetworkMessages pass the PublisherId filter." A reader
-     * with a null (zero-initialized) PublisherId matches any message. */
-    if(!filterEnabled &&
-       idB->idType == UA_PUBLISHERIDTYPE_BYTE && idB->id.byte == 0)
-        return true;
+    const UA_PublisherId *idB = &config->publisherId;
     UA_PublisherId *idA = &msg->publisherId;
 
     /* JSON represents every numeric PublisherId as a string and therefore
@@ -43,40 +49,10 @@ publisherIdIsMatching(UA_NetworkMessage *msg, UA_PublisherId *idB,
     if(allowNumericWidthMismatch &&
        idA->idType != UA_PUBLISHERIDTYPE_STRING &&
        idB->idType != UA_PUBLISHERIDTYPE_STRING) {
-        UA_UInt64 a = 0;
-        UA_UInt64 b = 0;
-        switch(idA->idType) {
-        case UA_PUBLISHERIDTYPE_BYTE: a = idA->id.byte; break;
-        case UA_PUBLISHERIDTYPE_UINT16: a = idA->id.uint16; break;
-        case UA_PUBLISHERIDTYPE_UINT32: a = idA->id.uint32; break;
-        case UA_PUBLISHERIDTYPE_UINT64: a = idA->id.uint64; break;
-        default: return false;
-        }
-        switch(idB->idType) {
-        case UA_PUBLISHERIDTYPE_BYTE: b = idB->id.byte; break;
-        case UA_PUBLISHERIDTYPE_UINT16: b = idB->id.uint16; break;
-        case UA_PUBLISHERIDTYPE_UINT32: b = idB->id.uint32; break;
-        case UA_PUBLISHERIDTYPE_UINT64: b = idB->id.uint64; break;
-        default: return false;
-        }
-        return a == b;
+        UA_UInt64 a, b;
+        return numericPublisherId(idA, &a) && numericPublisherId(idB, &b) && a == b;
     }
-    if(idA->idType != idB->idType)
-        return false;
-    switch(idA->idType) {
-    case UA_PUBLISHERIDTYPE_BYTE:
-        return idA->id.byte == idB->id.byte;
-    case UA_PUBLISHERIDTYPE_UINT16:
-        return idA->id.uint16 == idB->id.uint16;
-    case UA_PUBLISHERIDTYPE_UINT32:
-        return idA->id.uint32 == idB->id.uint32;
-    case UA_PUBLISHERIDTYPE_UINT64:
-        return idA->id.uint64 == idB->id.uint64;
-    case UA_PUBLISHERIDTYPE_STRING:
-        return UA_String_equal(&idA->id.string, &idB->id.string);
-    default:
-        return false;
-    }
+    return UA_PublisherId_equal(idA, idB);
 }
 
 #if UA_LOGLEVEL <= 200
@@ -99,8 +75,7 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     UA_ReaderGroup *rg = dsr->linkedReaderGroup;
     UA_Boolean json =
         (rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON);
-    if(!publisherIdIsMatching(msg, &dsr->config.publisherId,
-                              dsr->config.publisherIdFilterEnabled, json)) {
+    if(!publisherIdIsMatching(msg, &dsr->config, json)) {
 #if UA_LOGLEVEL <= 200
         char idAStr[512];
         char idBStr[512];
@@ -273,12 +248,8 @@ matchesStream(const UA_ReaderStream *entry, const UA_NetworkMessage *nm,
        (group && entry->writerGroupId != nm->groupHeader.writerGroupId) ||
        entry->publisherIdEnabled != nm->publisherIdEnabled)
         return false;
-    if(!nm->publisherIdEnabled)
-        return true;
-    UA_Variant a, b;
-    UA_PublisherId_toVariant(&entry->publisherId, &a);
-    UA_PublisherId_toVariant(&nm->publisherId, &b);
-    return UA_Variant_equal(&a, &b);
+    return !nm->publisherIdEnabled ||
+        UA_PublisherId_equal(&entry->publisherId, &nm->publisherId);
 }
 
 static UA_DateTime
@@ -984,8 +955,7 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         /* Accept stored configuration before custom state machines are attached.
          * Only the built-in running reader rejects fixed byte positions. */
         if(!rg->config.customStateMachine &&
-           (rg->head.state == UA_PUBSUBSTATE_PREOPERATIONAL ||
-            rg->head.state == UA_PUBSUBSTATE_OPERATIONAL) &&
+           UA_PubSubState_canReceive(rg->head.state) &&
            UA_ExtensionObject_hasDecodedType(&dsr->config.messageSettings,
                &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE])) {
             const UA_UadpDataSetReaderMessageDataType *settings =
@@ -1396,8 +1366,7 @@ processDataSetMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
                          UA_NetworkMessage *nm) {
-    if(reader->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-       reader->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+    if(!UA_PubSubState_canReceive(reader->head.state))
         return false;
     if(UA_DataSetReader_checkIdentifier(psm, reader, nm) != UA_STATUSCODE_GOOD ||
        !checkNetworkSequence(psm, reader, nm))

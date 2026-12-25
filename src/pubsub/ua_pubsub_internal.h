@@ -110,6 +110,10 @@ typedef struct UA_PubSubKeyStorage UA_PubSubKeyStorage;
 UA_ConnectionManager *
 getCM(UA_EventLoop *el, UA_String protocol);
 
+/* Exact identity for received streams, including numeric width. */
+UA_Boolean
+UA_PublisherId_equal(const UA_PublisherId *a, const UA_PublisherId *b);
+
 const char *
 UA_PubSubState_name(UA_PubSubState state);
 
@@ -120,6 +124,13 @@ static UA_INLINE UA_Boolean
 UA_PubSubState_isEnabled(UA_PubSubState state) {
     return (state != UA_PUBSUBSTATE_DISABLED &&
             state != UA_PUBSUBSTATE_ERROR);
+}
+
+/* A PreOperational reader waits for its key frame. A Paused reader can resume,
+ * but cannot receive a packet yet. */
+static UA_INLINE UA_Boolean
+UA_PubSubState_canReceive(UA_PubSubState state) {
+    return state == UA_PUBSUBSTATE_OPERATIONAL || state == UA_PUBSUBSTATE_PREOPERATIONAL;
 }
 
 /* An enabled reader or writer follows its group. While the group is
@@ -562,6 +573,15 @@ UA_DataSetReader_find(UA_PubSubManager *psm, const UA_NodeId id);
 UA_Boolean
 UA_DataSetReader_process(UA_PubSubManager *psm, UA_DataSetReader *reader,
                          UA_NetworkMessage *nm);
+
+/* Only the legacy zero-initialized configuration is a wildcard.
+ * An explicitly configured Byte zero is a valid PublisherId. */
+static UA_INLINE UA_Boolean
+UA_DataSetReader_hasPublisherIdFilter(const UA_DataSetReaderConfig *config) {
+    return config->publisherIdFilterEnabled ||
+        config->publisherId.idType != UA_PUBLISHERIDTYPE_BYTE ||
+        config->publisherId.id.byte != 0;
+}
 
 UA_StatusCode
 UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
