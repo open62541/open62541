@@ -900,6 +900,7 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
 
     /* Remove the ReserveIds*/
     ZIP_ITER(UA_ReserveIdTree, &psm->reserveIds, removeReserveId, NULL);
+    ZIP_INIT(&psm->reserveIds);
     psm->reserveIdsSize = 0;
 
     /* Delete subscribed datasets */
