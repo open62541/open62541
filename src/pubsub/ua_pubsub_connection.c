@@ -705,7 +705,7 @@ UA_Server_addPubSubConnection(UA_Server *server,
     return res;
 }
 
-UA_StatusCode
+static UA_StatusCode
 removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_PubSubManager *psm = getPSM(server);

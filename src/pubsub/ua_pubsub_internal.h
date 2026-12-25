@@ -212,6 +212,10 @@ recordFirstFailure(UA_StatusCode *result, UA_StatusCode status) {
 UA_StatusCode
 UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head);
 
+/* The connection of a group, the group of a writer or reader, or NULL */
+UA_PubSubComponentHead *
+UA_PubSubComponent_parent(const UA_PubSubComponentHead *head);
+
 /* Accepts a NULL manager (no PubSub in the server configuration) */
 UA_PubSubComponentHead *
 UA_PubSubComponent_findByType(UA_PubSubManager *psm, UA_NodeId id,
@@ -784,9 +788,6 @@ loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer);
 UA_StatusCode
 UA_DataSetReader_updateConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                               const UA_DataSetReaderConfig *config);
-
-UA_StatusCode
-removePubSubConnection(UA_Server *server, const UA_NodeId cId);
 
 /* Check after callbacks that the reader can still move from one standalone
  * DataSet to the other (both can be NULL). */

@@ -48,8 +48,8 @@ activeSession(UA_Server *server, const UA_NodeId *id) {
     return (session && session->state == UA_SESSIONSTATE_ACTIVATED) ? session : NULL;
 }
 
-static UA_PubSubComponentHead *
-componentParent(const UA_PubSubComponentHead *head) {
+UA_PubSubComponentHead *
+UA_PubSubComponent_parent(const UA_PubSubComponentHead *head) {
     switch(head->componentType) {
     case UA_PUBSUBCOMPONENT_WRITERGROUP:
         return (UA_PubSubComponentHead*)((const UA_WriterGroup*)head)->linkedConnection;
@@ -120,7 +120,7 @@ nextChild(const UA_PubSubComponentHead *parent, const UA_PubSubComponentHead *ch
 UA_StatusCode
 UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *head) {
     UA_Session *session = NULL;
-    for(; head && !session; head = componentParent(head)) {
+    for(; head && !session; head = UA_PubSubComponent_parent(head)) {
         const CommonConfig *config = componentConfig(head);
         if(!config)
             return UA_STATUSCODE_BADNOTSUPPORTED;
@@ -153,7 +153,7 @@ startComponent(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     case UA_PUBSUBCOMPONENT_DATASETREADER:
         return UA_DataSetReader_start(psm, (UA_DataSetReader*)head);
     default: /* An enabled writer only follows its group */
-        head->state = UA_PubSubState_fromParent(componentParent(head)->state);
+        head->state = UA_PubSubState_fromParent(UA_PubSubComponent_parent(head)->state);
         return UA_STATUSCODE_GOOD;
     }
 }
@@ -410,7 +410,7 @@ UA_PubSubComponent_completeAdd(UA_PubSubManager *psm, UA_PubSubComponentHead *he
     }
 
     /* A nested add belongs to the enclosing registration. */
-    UA_PubSubComponentHead *parent = componentParent(head);
+    UA_PubSubComponentHead *parent = UA_PubSubComponent_parent(head);
     if(parent && !parent->registered)
         return UA_STATUSCODE_GOOD;
 
@@ -860,6 +860,10 @@ generateRandomUInt64(void) {
 UA_PubSubComponentHead *
 UA_PubSubComponent_findByType(UA_PubSubManager *psm, UA_NodeId id,
                               UA_PubSubComponentType type) {
+    if(type == UA_PUBSUBCOMPONENT_PUBLISHEDDATASET)
+        return (UA_PubSubComponentHead*)UA_PublishedDataSet_find(psm, id);
+    if(type == UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET)
+        return (UA_PubSubComponentHead*)UA_SubscribedDataSet_find(psm, id);
     UA_PubSubComponentHead *head = psm ? UA_PubSubComponent_find(psm, &id) : NULL;
     return (head && head->componentType == type) ? head : NULL;
 }
@@ -986,7 +990,7 @@ checkAvailable(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
 /* A writer or reader can only be removed on its own if its group is disabled */
 static UA_StatusCode
 checkGroupDisabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
-    const UA_PubSubComponentHead *parent = componentParent(head);
+    const UA_PubSubComponentHead *parent = UA_PubSubComponent_parent(head);
     if(!parent || parent->componentType == UA_PUBSUBCOMPONENT_CONNECTION ||
        !UA_PubSubState_isEnabled(parent->state))
         return UA_STATUSCODE_GOOD;
@@ -1370,7 +1374,7 @@ getPubSubComponentParent(UA_PubSubManager *psm, UA_NodeId componentId,
     if(!head)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    UA_PubSubComponentHead *parent = componentParent(head);
+    UA_PubSubComponentHead *parent = UA_PubSubComponent_parent(head);
     if(!parent)
         return UA_STATUSCODE_BADNOTSUPPORTED; /* Connections have no parent */
     return UA_NodeId_copy(&parent->identifier, outParent);

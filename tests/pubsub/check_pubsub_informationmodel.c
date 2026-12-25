@@ -1012,6 +1012,253 @@ START_TEST(ReadDataSetWriterIdWGAndCompareWithInternalValue){
     UA_Variant_clear(&value);
     } END_TEST
 
+/* Read a child of the component. A dot separates the browse path. */
+static UA_Variant
+readPath(UA_NodeId start, const char *path, UA_NodeId *found) {
+    UA_NodeId current;
+    ck_assert_uint_eq(UA_NodeId_copy(&start, &current), UA_STATUSCODE_GOOD);
+    while(*path) {
+        size_t len = strcspn(path, ".");
+        char name[64];
+        ck_assert_uint_lt(len, sizeof(name));
+        memcpy(name, path, len);
+        name[len] = 0;
+        UA_NodeId next = findSingleChildNode(server, UA_QUALIFIEDNAME(0, name),
+                                             UA_NS0ID(HASPROPERTY), current);
+        if(UA_NodeId_isNull(&next))
+            next = findSingleChildNode(server, UA_QUALIFIEDNAME(0, name),
+                                       UA_NS0ID(HASCOMPONENT), current);
+        ck_assert_msg(!UA_NodeId_isNull(&next), "%s is missing", name);
+        UA_NodeId_clear(&current);
+        current = next;
+        path += len + (path[len] == '.');
+    }
+    UA_Variant value;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Server_readValue(server, current, &value), UA_STATUSCODE_GOOD);
+    if(found)
+        *found = current;
+    else
+        UA_NodeId_clear(&current);
+    return value;
+}
+
+static void
+checkPath(UA_NodeId start, const char *path, const void *expected, const UA_DataType *type) {
+    UA_Variant value = readPath(start, path, NULL);
+    ck_assert_msg(UA_Variant_hasScalarType(&value, type), "%s has the wrong type", path);
+    ck_assert_msg(UA_equal(value.data, expected, type), "%s has the wrong value", path);
+    UA_Variant_clear(&value);
+}
+
+static void
+checkMethods(UA_NodeId component, UA_Boolean enabled, size_t count, const UA_UInt32 *methods) {
+    UA_NodeId status = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "Status"),
+                                           UA_NS0ID(HASCOMPONENT), component);
+    for(size_t i = 0; i < count + 2; i++) {
+        /* All components with a state can be enabled and disabled */
+        UA_Boolean isStatus = i >= count;
+        if(isStatus && UA_NodeId_isNull(&status))
+            break;
+        UA_NodeId method = UA_NODEID_NUMERIC(0, !isStatus ? methods[i] : i == count ?
+            UA_NS0ID_PUBSUBSTATUSTYPE_ENABLE : UA_NS0ID_PUBSUBSTATUSTYPE_DISABLE);
+        UA_BrowseDescription bd;
+        UA_BrowseDescription_init(&bd);
+        bd.nodeId = isStatus ? status : component;
+        bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+        UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+        UA_Boolean found = false;
+        for(size_t j = 0; j < br.referencesSize; j++)
+            found |= UA_NodeId_equal(&br.references[j].nodeId.nodeId, &method);
+        UA_BrowseResult_clear(&br);
+        ck_assert_msg(found == enabled, "method i=%u", method.identifier.numeric);
+    }
+    UA_NodeId_clear(&status);
+}
+
+/* Every component exposes its configuration, state and methods. The server
+ * does not have to run. */
+START_TEST(ComponentNodesExposeConfiguration) {
+    UA_Boolean methods = _i != 0;
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    UA_Server_getConfig(server)->pubSubConfig.enableInformationModelMethods = methods;
+    const UA_DataType *u16 = &UA_TYPES[UA_TYPES_UINT16];
+    const UA_DataType *string = &UA_TYPES[UA_TYPES_STRING];
+    const UA_DataType *stateType = &UA_TYPES[UA_TYPES_PUBSUBSTATE];
+    const UA_DataType *metaType = &UA_TYPES[UA_TYPES_DATASETMETADATATYPE];
+    UA_PubSubState disabled = UA_PUBSUBSTATE_DISABLED;
+
+    UA_PubSubConnectionConfig cc = {0};
+    cc.name = UA_STRING("Connection");
+    UA_NetworkAddressUrlDataType url = {UA_PubSubTest_getMulticastInterface(),
+                                        UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840)};
+    UA_Variant_setScalar(&cc.address, &url, &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    cc.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    cc.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
+    cc.publisherId.id.uint16 = 2234;
+    UA_KeyValuePair property;
+    UA_UInt32 ttl = 3;
+    property.key = UA_QUALIFIEDNAME(0, "ttl");
+    UA_Variant_setScalar(&property.value, &ttl, &UA_TYPES[UA_TYPES_UINT32]);
+    cc.connectionProperties.map = &property;
+    cc.connectionProperties.mapSize = 1;
+    UA_NodeId c;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &c), UA_STATUSCODE_GOOD);
+    checkPath(c, "PublisherId", &cc.publisherId.id.uint16, u16);
+    checkPath(c, "TransportProfileUri", &cc.transportProfileUri, string);
+    checkPath(c, "Address.Url", &url.url, string);
+    checkPath(c, "Address.NetworkInterface", &url.networkInterface, string);
+    checkPath(c, "Status.State", &disabled, stateType);
+    UA_Variant properties = readPath(c, "ConnectionProperties", NULL);
+    ck_assert(UA_Variant_hasArrayType(&properties, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]));
+    ck_assert_uint_eq(properties.arrayLength, 1);
+    ck_assert(UA_equal(properties.data, &property, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]));
+    UA_Variant_clear(&properties);
+    UA_UInt32 connectionMethods[] = {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP,
+                                     UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP,
+                                     UA_NS0ID_PUBSUBCONNECTIONTYPE_REMOVEGROUP};
+    checkMethods(c, methods, 3, connectionMethods);
+
+    UA_NodeId pds;
+    addPublishedDataSet(UA_STRING("Published"), &pds);
+    addDataSetField(pds);
+    UA_DataSetMetaDataType metaData;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, pds, &metaData),
+                      UA_STATUSCODE_GOOD);
+    checkPath(pds, "DataSetMetaData", &metaData, metaType);
+    checkPath(pds, "ConfigurationVersion", &metaData.configurationVersion,
+              &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
+    UA_Variant published = readPath(pds, "PublishedData", NULL);
+    ck_assert(UA_Variant_hasArrayType(&published, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]));
+    ck_assert_uint_eq(published.arrayLength, 1);
+    UA_Variant_clear(&published);
+    UA_UInt32 pdsMethods[] = {UA_NS0ID_PUBLISHEDDATAITEMSTYPE_ADDVARIABLES,
+                              UA_NS0ID_PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES};
+    checkMethods(pds, methods, 2, pdsMethods);
+
+    UA_WriterGroupConfig wc = {0};
+    wc.name = UA_STRING("Writers");
+    wc.publishingInterval = 125.5;
+    wc.keepAliveTime = 7;
+    wc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    UA_NodeId wg;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c, &wc, &wg), UA_STATUSCODE_GOOD);
+    checkPath(wg, "PublishingInterval", &wc.publishingInterval, &UA_TYPES[UA_TYPES_DURATION]);
+    checkPath(wg, "KeepAliveTime", &wc.keepAliveTime, &UA_TYPES[UA_TYPES_DURATION]);
+    checkPath(wg, "Status.State", &disabled, stateType);
+    UA_UInt32 wgMethods[] = {UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER,
+                             UA_NS0ID_WRITERGROUPTYPE_REMOVEDATASETWRITER};
+    checkMethods(wg, methods, 2, wgMethods);
+
+    UA_DataSetWriterConfig dc = {0};
+    dc.name = UA_STRING("Writer");
+    dc.dataSetWriterId = 62541;
+    UA_NodeId dsw;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wg, pds, &dc, &dsw), UA_STATUSCODE_GOOD);
+    checkPath(dsw, "DataSetWriterId", &dc.dataSetWriterId, u16);
+    checkPath(dsw, "Status.State", &disabled, stateType);
+    checkMethods(dsw, methods, 0, NULL);
+
+    UA_NodeId rg;
+    addReaderGroup(c, UA_STRING("Readers"), &rg);
+    checkPath(rg, "Status.State", &disabled, stateType);
+    UA_UInt32 rgMethods[] = {UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER,
+                             UA_NS0ID_READERGROUPTYPE_REMOVEDATASETREADER};
+    checkMethods(rg, methods, 2, rgMethods);
+
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("Reader");
+    rc.publisherId = cc.publisherId;
+    rc.writerGroupId = 100;
+    rc.dataSetWriterId = 5;
+    rc.dataSetMetaData = metaData;
+    UA_NodeId dsr;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, rg, &rc, &dsr), UA_STATUSCODE_GOOD);
+    checkPath(dsr, "PublisherId", &rc.publisherId.id.uint16, u16);
+    checkPath(dsr, "WriterGroupId", &rc.writerGroupId, u16);
+    checkPath(dsr, "DataSetWriterId", &rc.dataSetWriterId, u16);
+    checkPath(dsr, "DataSetMetaData", &metaData, metaType);
+    checkPath(dsr, "Status.State", &disabled, stateType);
+    checkMethods(dsr, methods, 0, NULL);
+
+    UA_SubscribedDataSetConfig sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.name = UA_STRING("Subscribed");
+    sc.subscribedDataSetType = UA_PUBSUB_SDS_TARGET;
+    UA_DataSetMetaDataType noFields; /* Every field would need a target */
+    UA_DataSetMetaDataType_init(&noFields);
+    noFields.name = UA_STRING("Subscribed");
+    sc.dataSetMetaData = noFields;
+    UA_NodeId sds;
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &sc, &sds), UA_STATUSCODE_GOOD);
+    checkPath(sds, "DataSetMetaData", &noFields, metaType);
+    UA_Boolean connected = false;
+    checkPath(sds, "IsConnected", &connected, &UA_TYPES[UA_TYPES_BOOLEAN]);
+
+    UA_DataSetMetaDataType_clear(&metaData);
+    UA_NodeId *ids[] = {&c, &pds, &wg, &dsw, &rg, &dsr, &sds};
+    for(size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        UA_NodeId_clear(ids[i]);
+    UA_Server_delete(server);
+} END_TEST
+
+/* A BrowseName has at most 512 characters */
+START_TEST(ComponentNameLimit) {
+    UA_Byte text[513];
+    memset(text, 'a', sizeof(text));
+    UA_String name = {(size_t)_i, text};
+    UA_StatusCode expected = _i <= 512 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADBROWSENAMEINVALID;
+
+    UA_NodeId c, pds, wg, rg, id;
+    addPubSubConnection(UA_STRING("Connection"),
+                        UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840), &c);
+    addPublishedDataSet(UA_STRING("Published"), &pds);
+    addWriterGroup(c, UA_STRING("Writers"), 10, &wg);
+    addReaderGroup(c, UA_STRING("Readers"), &rg);
+
+    UA_PubSubConnectionConfig cc;
+    ck_assert_uint_eq(UA_Server_getPubSubConnectionConfig(server, c, &cc), UA_STATUSCODE_GOOD);
+    UA_String oldName = cc.name;
+    cc.name = name;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &id), expected);
+    cc.name = oldName;
+    UA_PubSubConnectionConfig_clear(&cc);
+
+    UA_PublishedDataSetConfig pc = {0};
+    pc.name = name;
+    pc.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &pc, &id).addResult, expected);
+
+    UA_WriterGroupConfig wc = {0};
+    wc.name = name;
+    wc.publishingInterval = 10;
+    wc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c, &wc, &id), expected);
+
+    UA_DataSetWriterConfig dc = {0};
+    dc.name = name;
+    dc.dataSetWriterId = 1;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wg, pds, &dc, &id), expected);
+
+    UA_ReaderGroupConfig gc = {0};
+    gc.name = name;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c, &gc, &id), expected);
+
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = name;
+    rc.writerGroupId = 1;
+    rc.dataSetWriterId = 1;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, rg, &rc, &id), expected);
+
+    UA_SubscribedDataSetConfig sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.name = name;
+    sc.subscribedDataSetType = UA_PUBSUB_SDS_TARGET;
+    ck_assert_uint_eq(UA_Server_addSubscribedDataSet(server, &sc, &id), expected);
+} END_TEST
+
 int main(void) {
     TCase *tc_add_pubsub_informationmodel = tcase_create("PubSub add single elements and check information model representation");
     tcase_add_checked_fixture(tc_add_pubsub_informationmodel, setup, teardown);
@@ -1065,8 +1312,17 @@ int main(void) {
     tcase_add_checked_fixture(tc_add_pubsub_dataSetWriterElements, setup, teardown);
     tcase_add_test(tc_add_pubsub_dataSetWriterElements, ReadDataSetWriterIdWGAndCompareWithInternalValue);
 
+    TCase *tc_nodes = tcase_create("component nodes");
+    tcase_add_loop_test(tc_nodes, ComponentNodesExposeConfiguration, 0, 2);
+
+    TCase *tc_names = tcase_create("component names");
+    tcase_add_checked_fixture(tc_names, setup, teardown);
+    tcase_add_loop_test(tc_names, ComponentNameLimit, 512, 514);
+
     Suite *s = suite_create("PubSub WriterGroups/DataSetReader/Fields handling and publishing");
     suite_add_tcase(s, tc_add_pubsub_informationmodel);
+    suite_add_tcase(s, tc_nodes);
+    suite_add_tcase(s, tc_names);
     suite_add_tcase(s, tc_add_pubsub_writergroupelements);
     suite_add_tcase(s, tc_add_pubsub_pubsubconnectionelements);
     suite_add_tcase(s, tc_add_pubsub_dataSetReaderElements);
