@@ -1561,7 +1561,7 @@ UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
     /* Compute the offset */
     size_t fieldindex = 0;
     UA_FieldTargetDataType *tv = NULL;
-    size_t msgSize = UA_DataSetMessage_calcSizeBinary(&ctx, &emd, &dsm, 0);
+    size_t msgSize = UA_DataSetMessage_calcSizeBinary(&ctx, &emd, &dsm);
     if(msgSize == 0) {
         res = UA_STATUSCODE_BADINTERNALERROR;
         goto errout;

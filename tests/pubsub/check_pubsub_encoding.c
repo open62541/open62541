@@ -1982,6 +1982,35 @@ START_TEST(UA_PubSub_Encode_RejectsInconsistentSecurityFooter) {
     clearKeyFrame(&dataSetMessage);
 } END_TEST
 
+/* Sizing and encoding must agree on what cannot be sent */
+START_TEST(UA_PubSub_Encode_RejectsDeltaFrameWithoutFieldEncoding) {
+    UA_DataSetMessage_DeltaFrameField field;
+    memset(&field, 0, sizeof(field));
+    UA_UInt32 number = 1;
+    UA_Variant_setScalar(&field.value.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    field.value.hasValue = true;
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+    dsm.header.fieldEncoding = (UA_FieldEncoding)3; /* Not defined */
+    dsm.fieldCount = 1;
+    dsm.data.deltaFrameFields = &field;
+
+    UA_NetworkMessage message;
+    memset(&message, 0, sizeof(message));
+    message.version = 1;
+    message.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    message.payload.dataSetMessages = &dsm;
+    message.messageCount = 1;
+
+    ck_assert_uint_eq(UA_NetworkMessage_calcSizeBinary(&message, NULL), 0);
+    UA_Byte data[64];
+    UA_ByteString buffer = {sizeof(data), data};
+    ck_assert_uint_ne(UA_NetworkMessage_encodeBinary(&message, &buffer, NULL), UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(UA_PubSub_Encode_RejectsMissingRawFieldMetadata) {
     UA_NetworkMessage message;
     memset(&message, 0, sizeof(message));
@@ -2498,6 +2527,8 @@ int main(void) {
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DataSetClassIdRoundtrip);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DiscoveryRequestType);
     tcase_add_test(tc_nm_optional, UA_PubSub_Encode_RejectsInconsistentSecurityFooter);
+    tcase_add_test(tc_nm_optional,
+                   UA_PubSub_Encode_RejectsDeltaFrameWithoutFieldEncoding);
     tcase_add_test(tc_nm_optional,
                    UA_PubSub_Encode_RejectsMissingRawFieldMetadata);
 
