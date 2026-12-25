@@ -250,6 +250,20 @@ UA_PublisherId_fromVariant(UA_PublisherId *p, const UA_Variant *src) {
     return UA_STATUSCODE_GOOD;
 }
 
+UA_Boolean
+UA_PublisherId_equal(const UA_PublisherId *a, const UA_PublisherId *b) {
+    if(a->idType != b->idType)
+        return false;
+    switch(a->idType) {
+    case UA_PUBLISHERIDTYPE_BYTE:   return a->id.byte == b->id.byte;
+    case UA_PUBLISHERIDTYPE_UINT16: return a->id.uint16 == b->id.uint16;
+    case UA_PUBLISHERIDTYPE_UINT32: return a->id.uint32 == b->id.uint32;
+    case UA_PUBLISHERIDTYPE_UINT64: return a->id.uint64 == b->id.uint64;
+    case UA_PUBLISHERIDTYPE_STRING: return UA_String_equal(&a->id.string, &b->id.string);
+    default: return false;
+    }
+}
+
 void
 UA_PublisherId_toVariant(const UA_PublisherId *p, UA_Variant *dst) {
     UA_PublisherId *p2 = (UA_PublisherId*)(uintptr_t)p;
