@@ -335,7 +335,7 @@ START_TEST(GetReaderGroupConfigWithInvalidConfig) {
         readerGroupConfig.name = UA_STRING("ReaderGroup Test");
         retVal |=  UA_Server_addReaderGroup(server, connectionId, &readerGroupConfig, &localreaderGroup);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        retVal |= UA_Server_ReaderGroup_getConfig(server, UA_NODEID_NUMERIC(0, UA_UINT32_MAX), NULL);
+        retVal |= UA_Server_getReaderGroupConfig(server, UA_NODEID_NUMERIC(0, UA_UINT32_MAX), NULL);
         ck_assert_int_ne(retVal, UA_STATUSCODE_GOOD);
         UA_Server_removeReaderGroup(server, localreaderGroup);
     } END_TEST
@@ -349,7 +349,7 @@ START_TEST(GetReaderGroupConfigWithInvalidIdentifier) {
         readerGroupConfig.name = UA_STRING("ReaderGroup Test");
         retVal |=  UA_Server_addReaderGroup(server, connectionId, &readerGroupConfig, &localreaderGroup);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        retVal |= UA_Server_ReaderGroup_getConfig(server, UA_NODEID_NUMERIC(0, UA_UINT32_MAX), &readerGroupConfig);
+        retVal |= UA_Server_getReaderGroupConfig(server, UA_NODEID_NUMERIC(0, UA_UINT32_MAX), &readerGroupConfig);
         ck_assert_int_ne(retVal, UA_STATUSCODE_GOOD);
         UA_Server_removeReaderGroup(server, localreaderGroup);
     } END_TEST
@@ -363,7 +363,7 @@ START_TEST(GetReaderGroupConfigWithValidConfig) {
         readerGroupConfig.name = UA_STRING("ReaderGroup Test");
         retVal |=  UA_Server_addReaderGroup(server, connectionId, &readerGroupConfig, &localreaderGroup);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        retVal |= UA_Server_ReaderGroup_getConfig(server, localreaderGroup, &readerGroupConfig);
+        retVal |= UA_Server_getReaderGroupConfig(server, localreaderGroup, &readerGroupConfig);
         /* To Do: DeleteMembers of readergroup config has to be a separate function */
         UA_String_clear (&readerGroupConfig.name);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
@@ -500,7 +500,7 @@ START_TEST(GetDataSetReaderConfigWithValidConfiguration) {
         retVal |= UA_Server_addDataSetReader(server, localreaderGroup, &dataSetreaderConfig, &localDataSetreader);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-        retVal |= UA_Server_DataSetReader_getConfig(server, localDataSetreader, &dataSetreaderConfig);
+        retVal |= UA_Server_getDataSetReaderConfig(server, localDataSetreader, &dataSetreaderConfig);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_String_clear(&dataSetreaderConfig.name);
 } END_TEST
@@ -522,7 +522,7 @@ START_TEST(GetDataSetReaderConfigWithInvalidConfiguration) {
         retVal |= UA_Server_addDataSetReader(server, localreaderGroup, &dataSetreaderConfig, &localDataSetreader);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-        retVal |= UA_Server_DataSetReader_getConfig(server, localDataSetreader, NULL);
+        retVal |= UA_Server_getDataSetReaderConfig(server, localDataSetreader, NULL);
         ck_assert_int_ne(retVal, UA_STATUSCODE_GOOD);
 } END_TEST
 
@@ -543,7 +543,7 @@ START_TEST(GetDataSetReaderConfigWithInvalidIdentifier) {
         retVal |= UA_Server_addDataSetReader(server, localreaderGroup, &dataSetreaderConfig, &localDataSetreader);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-        retVal |= UA_Server_DataSetReader_getConfig(server, UA_NODEID_NUMERIC(0, UA_UINT32_MAX), &dataSetreaderConfig);
+        retVal |= UA_Server_getDataSetReaderConfig(server, UA_NODEID_NUMERIC(0, UA_UINT32_MAX), &dataSetreaderConfig);
         ck_assert_int_ne(retVal, UA_STATUSCODE_GOOD);
 } END_TEST
 
@@ -564,9 +564,9 @@ START_TEST(CreateTargetVariableWithInvalidConfiguration) {
         retVal |= UA_Server_addDataSetReader(server, localreaderGroup, &dataSetreaderConfig, &localDataSetreader);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server,
-                                                                UA_NODEID_NUMERIC(0, UA_UINT32_MAX),
-                                                                0, NULL);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server,
+                                                            UA_NODEID_NUMERIC(0, UA_UINT32_MAX),
+                                                            0, NULL);
         ck_assert_int_ne(retVal, UA_STATUSCODE_GOOD);
 } END_TEST
 
@@ -923,8 +923,8 @@ START_TEST(SinglePublishSubscribeInt32) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -1062,8 +1062,8 @@ START_TEST(SinglePublishSubscribeInt32StatusCode) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -1225,8 +1225,8 @@ START_TEST(SinglePublishSubscribeInt64) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -1364,8 +1364,8 @@ START_TEST(SinglePublishSubscribeBool) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -1506,8 +1506,8 @@ START_TEST(SinglePublishSubscribewithValidIdentifiers) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -1720,8 +1720,8 @@ START_TEST(SinglePublishSubscribeWithoutPayloadHeader) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -1860,7 +1860,7 @@ START_TEST(MultiPublishSubscribeInt32) {
     UA_FieldTargetDataType_init(&targetVar);
     targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
     targetVar.targetNodeId = newnodeId;
-    retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier, 1, &targetVar);
+    retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier, 1, &targetVar);
 
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
@@ -1880,7 +1880,7 @@ START_TEST(MultiPublishSubscribeInt32) {
 
     /* Create Targetvariable */
     targetVar.targetNodeId = newnodeId2;
-    retVal |= UA_Server_DataSetReader_createTargetVariables(server, reader2Id, 1, &targetVar);
+    retVal |= UA_Server_setDataSetReaderTargetVariables(server, reader2Id, 1, &targetVar);
 
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     UA_FieldTargetDataType_clear(&targetVar);
@@ -2178,8 +2178,8 @@ START_TEST(SinglePublishOnDemand) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_FieldTargetDataType_clear(&targetVar);
         UA_free(pMetaData->fields);
@@ -2188,7 +2188,7 @@ START_TEST(SinglePublishOnDemand) {
         ck_assert_int_eq(UA_STATUSCODE_GOOD, UA_Server_enableAllPubSubComponents(server));
 
         checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
-        retVal = UA_Server_WriterGroup_publish(server, writerGroup);
+        retVal = UA_Server_triggerWriterGroupPublish(server, writerGroup);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         checkReceived(readerIdentifier, UA_STATUSCODE_GOOD);
 
@@ -2327,8 +2327,8 @@ START_TEST(ValidConfiguredSizPublishSubscribe) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -2471,8 +2471,8 @@ START_TEST(InvalidConfiguredSizPublishSubscribe) {
         UA_FieldTargetDataType_init(&targetVar);
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                                1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                            1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -2973,7 +2973,7 @@ START_TEST(DataSetReaderOverrideValueHandling) {
         target.overrideValueHandling = modes[modeIndex];
         UA_Variant_setScalar(&target.overrideValue, &override,
                              &UA_TYPES[UA_TYPES_UINT32]);
-        res = UA_Server_DataSetReader_createTargetVariables(server, dsrId, 1,
+        res = UA_Server_setDataSetReaderTargetVariables(server, dsrId, 1,
                                                              &target);
         ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
 
@@ -3081,9 +3081,9 @@ START_TEST(DataSetReaderConfigurationVersionMatching) {
     UA_FieldTargetDataType_init(&target);
     target.attributeId = UA_ATTRIBUTEID_VALUE;
     target.targetNodeId = nodeId32;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, dsrId,
-                                                                    1, &target),
-                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, dsrId,
+                                                                1, &target),
+                  UA_STATUSCODE_GOOD);
 
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
@@ -3205,9 +3205,9 @@ START_TEST(DataSetReaderMatchesConfiguredKeyFramePeriod) {
     targets[0].targetNodeId = nodeId32;
     targets[1].attributeId = UA_ATTRIBUTEID_VALUE;
     targets[1].targetNodeId = nodeId32;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, dsrId,
-                                                                    2, targets),
-                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, dsrId,
+                                                                2, targets),
+                  UA_STATUSCODE_GOOD);
 
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
@@ -3329,7 +3329,7 @@ START_TEST(TargetWriteUsesSynchronousFacade) {
     UA_FieldTargetDataType_init(&target);
     target.attributeId = UA_ATTRIBUTEID_VALUE;
     target.targetNodeId = nodeId32;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, dsrId, 1, &target),
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, dsrId, 1, &target),
                       UA_STATUSCODE_GOOD);
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);

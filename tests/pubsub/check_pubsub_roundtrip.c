@@ -15,7 +15,7 @@ addTargetReader(UA_DataSetReaderConfig *rc) {
     UA_FieldTargetDataType tv = {0};
     tv.targetNodeId = addInteger("second target", 0);
     tv.attributeId = UA_ATTRIBUTEID_VALUE;
-    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, id, 1, &tv),
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, id, 1, &tv),
                       UA_STATUSCODE_GOOD);
     UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), id);
     other->head.state = readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;

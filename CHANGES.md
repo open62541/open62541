@@ -77,6 +77,27 @@ A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts. Use
 `UA_Server_updateDataSetReaderTargetValues` to write the fallback values.
 
+### PubSub legacy function names removed
+
+The former names of the following PubSub functions have been removed. The
+parameters are the same.
+
+| Removed | Use instead |
+|---|---|
+| `UA_Server_setWriterGroupOperational` | `UA_Server_enableWriterGroup` |
+| `UA_Server_setWriterGroupDisabled` | `UA_Server_disableWriterGroup` |
+| `UA_Server_WriterGroup_getState` | `UA_Server_getWriterGroupState` |
+| `UA_WriterGroup_lastPublishTimestamp` | `UA_Server_getWriterGroupLastPublishTimestamp` |
+| `UA_Server_WriterGroup_publish` | `UA_Server_triggerWriterGroupPublish` |
+| `UA_Server_DataSetWriter_getState` | `UA_Server_getDataSetWriterState` |
+| `UA_Server_DataSetReader_getConfig` | `UA_Server_getDataSetReaderConfig` |
+| `UA_Server_DataSetReader_getState` | `UA_Server_getDataSetReaderState` |
+| `UA_Server_DataSetReader_createTargetVariables` | `UA_Server_setDataSetReaderTargetVariables` |
+| `UA_Server_ReaderGroup_getConfig` | `UA_Server_getReaderGroupConfig` |
+| `UA_Server_ReaderGroup_getState` | `UA_Server_getReaderGroupState` |
+| `UA_Server_setReaderGroupOperational` | `UA_Server_enableReaderGroup` |
+| `UA_Server_setReaderGroupDisabled` | `UA_Server_disableReaderGroup` |
+
 ### DataSetWriter configuration updates
 
 `UA_Server_updateDataSetWriterConfig` applies the same checks as adding a

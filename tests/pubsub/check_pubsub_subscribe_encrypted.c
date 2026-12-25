@@ -380,7 +380,7 @@ START_TEST(SinglePublishSubscribeInt32) {
         memset(&targetVar, 0, sizeof(UA_FieldTargetDataType));
         targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
         targetVar.targetNodeId = newnodeId;
-        retVal |= UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier, 1, &targetVar);
+        retVal |= UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier, 1, &targetVar);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         UA_free(pMetaData->fields);
 
@@ -530,8 +530,8 @@ addReaderGroupWithReader(UA_MessageSecurityMode mode, TestKeys *keys,
     UA_FieldTargetDataType_init(&targetVar);
     targetVar.attributeId = UA_ATTRIBUTEID_VALUE;
     targetVar.targetNodeId = UA_NODEID_NUMERIC(1, variableId);
-    retVal = UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                           1, &targetVar);
+    retVal = UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                       1, &targetVar);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     UA_free(pMetaData->fields);
     retVal = UA_Server_enableAllPubSubComponents(server);
@@ -916,7 +916,7 @@ addInt32Reader(UA_ReaderGroupConfig *rgConfig, UA_UInt16 dataSetWriterId,
     memset(&targetVar, 0, sizeof(UA_FieldTargetDataType));
     targetVar.attributeId = UA_ATTRIBUTEID_VALUE;
     targetVar.targetNodeId = target;
-    retVal = UA_Server_DataSetReader_createTargetVariables(server, reader, 1, &targetVar);
+    retVal = UA_Server_setDataSetReaderTargetVariables(server, reader, 1, &targetVar);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     return rg;
 }

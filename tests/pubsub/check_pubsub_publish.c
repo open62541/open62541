@@ -69,7 +69,7 @@ START_TEST(AddWriterGroupWithValidConfiguration){
             writerGroupCount++;
         }
         ck_assert_uint_eq(writerGroupCount, 1);
-        UA_Server_setWriterGroupDisabled(server, localWriterGroup);
+        UA_Server_disableWriterGroup(server, localWriterGroup);
     } END_TEST
 
 START_TEST(AddRemoveAddWriterGroupWithMinimalValidConfiguration){
@@ -577,9 +577,9 @@ START_TEST(SinglePublishDataSetFieldAndPublishTimestampTest){
         retVal |= UA_Server_enableAllPubSubComponents(server);
 
         UA_DateTime currentTime = UA_DateTime_now();
-        UA_Server_WriterGroup_publish(server, writerGroup1);
+        UA_Server_triggerWriterGroupPublish(server, writerGroup1);
         UA_DateTime publishTime;
-        UA_WriterGroup_lastPublishTimestamp(server, writerGroup1, &publishTime);
+        UA_Server_getWriterGroupLastPublishTimestamp(server, writerGroup1, &publishTime);
         ck_assert((publishTime - currentTime) < UA_DATETIME_MSEC * 100);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     } END_TEST
@@ -1770,7 +1770,7 @@ START_TEST(DataSetOrderingReconfiguration) {
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
     /* Disable before reconfiguration */
-    retVal = UA_Server_setWriterGroupDisabled(server, writerGroup);
+    retVal = UA_Server_disableWriterGroup(server, writerGroup);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
     /* Reconfigure to ASCENDINGWRITERID */
@@ -1793,7 +1793,7 @@ START_TEST(DataSetOrderingReconfiguration) {
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
     /* Disable before reconfiguration */
-    retVal = UA_Server_setWriterGroupDisabled(server, writerGroup);
+    retVal = UA_Server_disableWriterGroup(server, writerGroup);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
     /* Reconfigure to ASCENDINGWRITERIDSINGLE */
