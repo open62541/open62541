@@ -645,7 +645,6 @@ createDataSetReader(UA_PubSubManager *psm, const UA_DataSetReaderDataType *dsrPa
                                          &dsrParams->publisherId);
         if(res != UA_STATUSCODE_GOOD)
             return res;
-        config.publisherIdFilterEnabled = true;
     }
 
     UA_NodeId localIdent;
@@ -1126,11 +1125,8 @@ generateDataSetReaderDataType(const UA_DataSetReader *src,
     dst->dataSetReaderPropertiesSize =
         dst->dataSetReaderProperties ? src->config.dataSetReaderProperties.mapSize : 0;
 
-    /* Serialize an active PublisherId filter, preserving an explicitly
-     * configured byte-zero id as distinct from an absent filter. */
-    if(src->config.publisherIdFilterEnabled ||
-       src->config.publisherId.idType != UA_PUBLISHERIDTYPE_BYTE ||
-       src->config.publisherId.id.byte != 0) {
+    /* A null PublisherId accepts every publisher */
+    if(UA_DataSetReader_hasPublisherIdFilter(&src->config)) {
         UA_Variant var;
         UA_Variant_init(&var);
         UA_PublisherId_toVariant(&src->config.publisherId, &var);
