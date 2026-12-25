@@ -127,6 +127,56 @@ START_TEST(UnassignedWriterSizes) {
     clearCapture(&capture);
 } END_TEST
 
+static UA_NodeId sampledWriter;
+static UA_NodeId sampledField;
+static size_t sourceReads;
+
+static UA_StatusCode
+removeSampledField(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                   const UA_NodeId *nodeId, void *nodeContext, UA_Boolean sourceTimeStamp,
+                   const UA_NumericRange *range, UA_DataValue *value) {
+    sourceReads++;
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, sampledWriter), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeDataSetField(s, sampledField).result,
+                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    value->hasStatus = true;
+    value->status = UA_STATUSCODE_BADNOCOMMUNICATION;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The substitute value is used after the read. Disabling the writer in the
+ * read callback must not release the field to the application. */
+START_TEST(SampledFieldCannotBeRemoved) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_PublishedDataSet *pds = dsw->connectedDataSet;
+    UA_DataSetField *field = TAILQ_FIRST(&pds->fields);
+    sampledWriter = dsw->head.identifier;
+    sampledField = field->identifier;
+    UA_Int32 substitute = 7;
+    ck_assert_uint_eq(UA_Variant_setScalarCopy(
+        &field->config.field.variable.publishParameters.substituteValue,
+        &substitute, &UA_TYPES[UA_TYPES_INT32]), UA_STATUSCODE_GOOD);
+
+    /* The fixture sets the state directly. Take the regular transition. */
+    dsw->head.state = UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, sampledWriter), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(pds->configurationFreezeCounter, 1);
+
+    UA_CallbackValueSource source = {removeSampledField, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_callbackValueSource(server, targetId, source),
+                      UA_STATUSCODE_GOOD);
+    sourceReads = 0;
+    PublishCapture capture = capturePublishes(wg, 1);
+    clearCapture(&capture);
+    ck_assert_uint_eq(sourceReads, 1);
+
+    /* The hold ends with the sample. */
+    ck_assert_uint_eq(pds->configurationFreezeCounter, 0);
+    ck_assert_uint_eq(UA_Server_removeDataSetField(server, sampledField).result,
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(PublishBaseTimeControlsSchedule) {
     /* Missing/wrongly typed properties retain the default policy. Both past
      * and future basetimes align publications to the configured phase. */
@@ -456,6 +506,7 @@ int main(void) {
     Suite *suite = suite_create("PubSub writer runtime");
     TCase *tc = tcase_create("Writer");
     tcase_add_checked_fixture(tc, setup, teardown);
+    tcase_add_test(tc, SampledFieldCannotBeRemoved);
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
     tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);
