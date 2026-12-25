@@ -368,6 +368,79 @@ START_TEST(CreateConfigWithStaticFieldSource) {
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     } END_TEST
 
+/* An abstract DataType has no fixed size. So the RT configuration must be
+ * rejected and not crash. */
+START_TEST(FreezeFixedSizeWithAbstractDataType) {
+    UA_NodeId connection1, writerGroup1, publishedDataSet1, dataSetWriter1, varId;
+    UA_PubSubConnectionConfig connectionConfig;
+    memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
+    connectionConfig.name = UA_STRING("UADP Connection");
+    UA_NetworkAddressUrlDataType networkAddressUrl =
+        UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
+    UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
+                         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    connectionConfig.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp");
+    UA_StatusCode retVal =
+        UA_Server_addPubSubConnection(server, &connectionConfig, &connection1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Double value = 42.0;
+    UA_Variant_setScalar(&attr.value, &value, &UA_TYPES[UA_TYPES_DOUBLE]);
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_NUMBER);
+    retVal = UA_Server_addVariableNode(server, UA_NODEID_NULL,
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                                       UA_QUALIFIEDNAME(1, "AbstractNumber"),
+                                       UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+                                       attr, NULL, &varId);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    UA_PublishedDataSetConfig pdsConfig;
+    memset(&pdsConfig, 0, sizeof(UA_PublishedDataSetConfig));
+    pdsConfig.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
+    pdsConfig.name = UA_STRING("PublishedDataSet 1");
+    retVal = UA_Server_addPublishedDataSet(server, &pdsConfig,
+                                           &publishedDataSet1).addResult;
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    /* The metadata is read from the information model */
+    UA_DataSetFieldConfig fieldConfig;
+    memset(&fieldConfig, 0, sizeof(UA_DataSetFieldConfig));
+    fieldConfig.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
+    fieldConfig.field.variable.fieldNameAlias = UA_STRING("abstract field");
+    fieldConfig.field.variable.publishParameters.publishedVariable = varId;
+    fieldConfig.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    fieldConfig.field.variable.rtValueSource.rtInformationModelNode = true;
+    retVal = UA_Server_addDataSetField(server, publishedDataSet1,
+                                       &fieldConfig, NULL).result;
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    UA_WriterGroupConfig writerGroupConfig;
+    memset(&writerGroupConfig, 0, sizeof(writerGroupConfig));
+    writerGroupConfig.name = UA_STRING("WriterGroup 1");
+    writerGroupConfig.publishingInterval = 10;
+    writerGroupConfig.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    writerGroupConfig.rtLevel = UA_PUBSUB_RT_FIXED_SIZE;
+    retVal = UA_Server_addWriterGroup(server, connection1,
+                                      &writerGroupConfig, &writerGroup1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    UA_DataSetWriterConfig dataSetWriterConfig;
+    memset(&dataSetWriterConfig, 0, sizeof(dataSetWriterConfig));
+    dataSetWriterConfig.name = UA_STRING("DataSetWriter 1");
+    retVal = UA_Server_addDataSetWriter(server, writerGroup1, publishedDataSet1,
+                                        &dataSetWriterConfig, &dataSetWriter1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+
+    retVal = UA_Server_freezeWriterGroupConfiguration(server, writerGroup1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_BADNOTSUPPORTED);
+    retVal = UA_Server_unfreezeWriterGroupConfiguration(server, writerGroup1);
+    ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&varId);
+} END_TEST
+
 int main(void) {
     TCase *tc_lock_configuration = tcase_create("Create and Lock");
     tcase_add_checked_fixture(tc_lock_configuration, setup, teardown);
@@ -376,6 +449,7 @@ int main(void) {
     tcase_add_test(tc_lock_configuration, CreateAndReleaseMultiplePDSLocks);
     tcase_add_test(tc_lock_configuration, CreateLockAndEditConfiguration);
     tcase_add_test(tc_lock_configuration, CreateConfigWithStaticFieldSource);
+    tcase_add_test(tc_lock_configuration, FreezeFixedSizeWithAbstractDataType);
 
     Suite *s = suite_create("PubSub RT configuration lock mechanism");
     suite_add_tcase(s, tc_lock_configuration);
