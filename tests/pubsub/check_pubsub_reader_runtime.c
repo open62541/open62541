@@ -565,6 +565,38 @@ encodeBatch(UA_Boolean payloadHeader) {
     return packet;
 }
 
+/* The PayloadHeader delimits every message. One that cannot be decoded
+ * must not take the data of its neighbors with it. */
+START_TEST(InvalidMessageKeepsBatch) {
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("second reader");
+    rc.dataSetWriterId = 18;
+    rc.dataSetMetaData = reader->config.dataSetMetaData;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, readerGroup->head.identifier, &rc, &id),
+                      UA_STATUSCODE_GOOD);
+    UA_FieldTargetDataType tv = {0};
+    tv.targetNodeId = addInteger("second target", 0);
+    tv.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_DataSetReader_createTargetVariables(server, id, 1, &tv),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReader *other = UA_DataSetReader_find(getPSM(server), id);
+    other->head.state = readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    other->hasReceived = true;
+
+    /* Each message ends in a Variant with the type and an Int32. Turn the
+     * type into a ByteString whose length exceeds the packet. */
+    UA_ByteString packet = encodeBatch(true);
+    size_t type = packet.length - (_i == 0 ? 13 : 5);
+    ck_assert_uint_eq(packet.data[type], UA_NS0ID_INT32);
+    packet.data[type] = UA_NS0ID_BYTESTRING;
+    injectPacket(packet);
+    assertTarget(true, _i == 0 ? 123 : 11, UA_STATUSCODE_GOOD);
+    assertNode(tv.targetNodeId, true, _i == 0 ? 22 : 0, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&packet);
+} END_TEST
+
 START_TEST(BatchRouting) {
     /* The decoder assigns headerless slots in configuration order.
      * Disabled readers retain their slots, even with repeated zero ids. */
@@ -845,6 +877,42 @@ START_TEST(FirstMessageEligibility) {
     unlockServer(server);
     assertTarget(true, 123, UA_STATUSCODE_GOOD);
     UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+} END_TEST
+
+/* A message that cannot be decoded is dropped on its own. Report it also on a
+ * dedicated channel, where no other warning follows. */
+START_TEST(UndecodableMessageIsReported) {
+    UA_ByteString packet;
+    if(_i == 0) {
+        packet = encodeBatch(true);
+        packet.data[packet.length - 13] = UA_NS0ID_BYTESTRING;
+    } else {
+#ifdef UA_ENABLE_JSON_ENCODING
+        readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+        UA_ByteString json = UA_STRING("{\"MessageType\":\"ua-data\",\"Messages\":["
+                                       "{\"DataSetWriterId\":17}]}");
+        ck_assert_uint_eq(UA_ByteString_copy(&json, &packet), UA_STATUSCODE_GOOD);
+#else
+        return;
+#endif
+    }
+    unsigned warnings = 0;
+    UA_Logger logger = {countWarnings, &warnings, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    lockServer(server);
+    for(size_t i = 0; i < 5; i++)
+        UA_PubSubConnection_process(psm, readerGroup->linkedConnection, readerGroup, packet);
+    unsigned first = warnings;
+    UA_fakeSleep(10001);
+    UA_PubSubConnection_process(psm, readerGroup->linkedConnection, readerGroup, packet);
+    unlockServer(server);
+    psm->logging = original;
+    UA_ByteString_clear(&packet);
+    ck_assert_uint_eq(first, 1);
+    ck_assert_uint_eq(warnings, 2);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* A keep-alive confirms the next data number without consuming it. A
@@ -1319,12 +1387,14 @@ int main(void) {
     tcase_add_loop_test(tc, DeferredPackets, 0, 3);
     tcase_add_loop_test(tc, NestedWireDelivery, 0, 3);
     tcase_add_loop_test(tc, NestedGroupDelivery, 0, 3);
+    tcase_add_loop_test(tc, InvalidMessageKeepsBatch, 0, 2);
     tcase_add_loop_test(tc, BatchRouting, 0, 4);
     tcase_add_loop_test(tc, InterruptedBatch, 0, 4);
     tcase_add_loop_test(tc, FirstMessageVersion, 0, 2);
     tcase_add_loop_test(tc, ReceiveTimerDeadline, 0, 3);
     tcase_add_loop_test(tc, UnwantedMessageIsNotReported, 0, 5);
     tcase_add_loop_test(tc, FirstMessageEligibility, 0, 3);
+    tcase_add_loop_test(tc, UndecodableMessageIsReported, 0, 2);
     tcase_add_loop_test(tc, KeepAliveSequence, 0, 2);
     tcase_add_test(tc, InvalidDeltaLeavesTargetsIntact);
     tcase_add_loop_test(tc, SequenceOrderingAndRollover, 0, 3);

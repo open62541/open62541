@@ -651,6 +651,7 @@ struct UA_ReaderGroup {
     UA_PubSubConnection *linkedConnection;
     UA_PubSubRecvChannels recvChannels;
     UA_Boolean deleteFlag;
+    UA_DateTime silenceWarningUntil; /* For undecodable messages */
 
     UA_UInt32 securityTokenId;
     UA_UInt64 replayUseCounter;

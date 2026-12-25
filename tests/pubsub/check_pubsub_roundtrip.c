@@ -385,6 +385,25 @@ START_TEST(PartialJsonBatch) {
     assertTarget(true, _i == 3 ? 123 : (_i == 1 ? 62 : 61), UA_STATUSCODE_GOOD);
 } END_TEST
 
+/* A wildcard reader selects every message, including those that do not fit
+ * its fields. They must not affect the reader of another writer. */
+START_TEST(InvalidJsonMessageKeepsBatch) {
+    readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    reader->config.dataSetMetaData.fields[0].name = UA_STRING_ALLOC("value");
+    UA_DataSetReaderConfig rc = {0};
+    UA_NodeId other = addTargetReader(&rc);
+    UA_ByteString packets[2] = {
+        UA_STRING_STATIC("{\"MessageType\":\"ua-data\",\"Messages\":["
+            "{\"DataSetWriterId\":18,\"Payload\":{\"a\":1,\"b\":{\"c\":2}}},"
+            "{\"DataSetWriterId\":17,\"Payload\":{\"value\":61}}]}"),
+        UA_STRING_STATIC("{\"MessageType\":\"ua-data\",\"Messages\":["
+            "{\"DataSetWriterId\":17,\"Payload\":{\"value\":61}},"
+            "{\"DataSetWriterId\":18}]}")
+    };
+    injectPacket(packets[_i]);
+    assertTarget(true, 61, UA_STATUSCODE_GOOD);
+    assertNode(other, true, 61, UA_STATUSCODE_GOOD);
+} END_TEST
 #endif
 
 int main(void) {
@@ -395,6 +414,7 @@ int main(void) {
 #ifdef UA_ENABLE_JSON_ENCODING
     tcase_add_loop_test(tc, OmittedJsonWriterId, 0, 3);
     tcase_add_loop_test(tc, PartialJsonBatch, 0, 4);
+    tcase_add_loop_test(tc, InvalidJsonMessageKeepsBatch, 0, 2);
     tcase_add_loop_test(tc, InactiveReaderMetadata, 0, 6);
 #else
     tcase_add_loop_test(tc, InactiveReaderMetadata, 0, 3);
