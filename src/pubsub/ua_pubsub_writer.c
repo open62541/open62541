@@ -1025,7 +1025,14 @@ UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
     UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsw->head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    /* Reading a source can disable the writer, which releases its own hold.
+     * Keep the DataSet and its fields until all samples are taken. */
+    UA_PublishedDataSet *pds = dsw->connectedDataSet;
+    if(pds)
+        pds->configurationFreezeCounter++;
     res = generateWriterMessage(psm, dsw, dsm);
+    if(pds)
+        pds->configurationFreezeCounter--;
     popSession(server);
     return res;
 }
