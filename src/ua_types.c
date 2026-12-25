@@ -587,6 +587,11 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
         pos++;
     UA_UInt64 yearDigits = 0;
     UA_CHECK(str.length - pos > 5, return UA_STATUSCODE_BADDECODINGERROR);
+    /* parseUInt64 also reads the JSON5 hexadecimal form for fields wider than
+     * two characters. The year is the only such field here and a DateTime is
+     * written with decimal digits. */
+    UA_CHECK(str.data[pos] != '0' || (str.data[pos + 1] | 32) != 'x',
+             return UA_STATUSCODE_BADDECODINGERROR);
     /* The optional sign has already been consumed. */
     size_t len = parseUInt64((char*)&str.data[pos], 5, &yearDigits);
     pos += len;
@@ -614,7 +619,7 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
     UA_CHECK(str.length - pos > 2, return UA_STATUSCODE_BADDECODINGERROR);
     len = parseUInt64((char*)&str.data[pos], 2, &day);
     pos += len;
-    UA_CHECK(len == 2 || str.data[pos] != 'T',
+    UA_CHECK(len == 2 && str.data[pos] == 'T',
              return UA_STATUSCODE_BADDECODINGERROR);
     dts.tm_mday = (UA_UInt16)day;
     pos++;
@@ -647,6 +652,21 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
     UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
     dts.tm_sec = (UA_UInt16)sec;
 
+    /* Check the ranges of the date and time components. musl_tm_to_secs
+     * normalizes out-of-range values into a neighbouring instant instead of
+     * reporting them. */
+    UA_UInt64 daysInMonth = 31;
+    if(month == 2) {
+        UA_Boolean leapYear =
+            (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        daysInMonth = leapYear ? 29 : 28;
+    } else if(month == 4 || month == 6 || month == 9 || month == 11) {
+        daysInMonth = 30;
+    }
+    UA_CHECK(month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth &&
+             hour <= 23 && min <= 59 && sec <= 59,
+             return UA_STATUSCODE_BADDECODINGERROR);
+
     /* Compute the seconds since the Unix epoch */
     long long sinceunix = musl_tm_to_secs(&dts);
 
@@ -676,11 +696,14 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
         pos++;
         double frac = 0.0;
         double denom = 0.1;
+        size_t fracDigits = 0;
         while(pos < str.length && str.data[pos] >= '0' && str.data[pos] <= '9') {
             frac += denom * (str.data[pos] - '0');
             denom *= 0.1;
+            fracDigits++;
             pos++;
         }
+        UA_CHECK(fracDigits > 0, return UA_STATUSCODE_BADDECODINGERROR);
         frac += 0.00000005; /* Correct rounding when converting to integer */
         dt += (UA_DateTime)(frac * UA_DATETIME_SEC);
     }
@@ -697,16 +720,19 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
         UA_CHECK(str.length - pos >= 2, return UA_STATUSCODE_BADDECODINGERROR);
         len = parseUInt64((char*)&str.data[pos], 2, &tzHour);
         pos += len;
-        UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
+        UA_CHECK(len == 2 && tzHour <= 23, return UA_STATUSCODE_BADDECODINGERROR);
 
-        UA_CHECK(str.length > pos, goto finish); /* Allow missing tz minutes */
-        if(str.data[pos] == ':')
-            pos++;
+        /* The tz minutes may be missing. Jumping to the finish label here
+         * would skip the offset below and keep the local time of the input. */
+        if(pos < str.length) {
+            if(str.data[pos] == ':')
+                pos++;
 
-        UA_CHECK(str.length - pos >= 2, return UA_STATUSCODE_BADDECODINGERROR);
-        len = parseUInt64((char*)&str.data[pos], 2, &tzMin);
-        pos += len;
-        UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
+            UA_CHECK(str.length - pos >= 2, return UA_STATUSCODE_BADDECODINGERROR);
+            len = parseUInt64((char*)&str.data[pos], 2, &tzMin);
+            pos += len;
+            UA_CHECK(len == 2 && tzMin <= 59, return UA_STATUSCODE_BADDECODINGERROR);
+        }
 
         offsetSeconds = (tzHour * 3600) + (tzMin * 60);
         if(tzSign == '-')

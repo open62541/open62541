@@ -4301,6 +4301,17 @@ START_TEST(UA_DateTime_json_decode_double_sign) {
 }
 END_TEST
 
+/* The year is the only field wide enough for parseUInt64 to read it in the
+ * JSON5 hexadecimal form. */
+START_TEST(UA_DateTime_json_decode_hex_year) {
+    UA_DateTime out = 0;
+    UA_ByteString buf = UA_STRING("\"0x12-01-02T01:02:03.005Z\"");
+    UA_StatusCode retval =
+        UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+}
+END_TEST
+
 START_TEST(UA_DateTime_micro_json_decode) {
     // given
     UA_DateTime out;
@@ -5788,6 +5799,7 @@ static Suite *testSuite_builtin_json(void) {
     tcase_add_test(tc_json_decode, UA_DateTime_json_decode_min);
     tcase_add_test(tc_json_decode, UA_DateTime_json_decode_max);
     tcase_add_test(tc_json_decode, UA_DateTime_json_decode_double_sign);
+    tcase_add_test(tc_json_decode, UA_DateTime_json_decode_hex_year);
     tcase_add_test(tc_json_decode, UA_DateTime_micro_json_decode);
 
     //Guid

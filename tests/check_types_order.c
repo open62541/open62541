@@ -540,6 +540,55 @@ START_TEST(datetime_parse_year_sign) {
     ck_assert_int_eq(UA_DateTime_toStruct(dt).year, 999);
 } END_TEST
 
+START_TEST(datetime_parse_malformed) {
+    /* The components were handed to musl_tm_to_secs without a range check,
+     * which normalizes anything out of range into a neighbouring instant. The
+     * 'T' between the date and the time was never required, so a day of fewer
+     * than two digits shifted the whole time part, and parseUInt64 read a
+     * four-character year in the JSON5 hexadecimal form. */
+    UA_DateTime dt = 0;
+    static const UA_String invalid[] = {
+        UA_STRING_STATIC("2025-01-1-00:00:00Z"),       /* one-digit day */
+        UA_STRING_STATIC("2025-01-:12:00:00Z"),        /* no day at all */
+        UA_STRING_STATIC("2025-01-01X00:00:00Z"),      /* separator is not 'T' */
+        UA_STRING_STATIC("2025-00-01T00:00:00Z"),      /* month zero */
+        UA_STRING_STATIC("2025-13-01T00:00:00Z"),      /* month out of range */
+        UA_STRING_STATIC("2025-01-00T00:00:00Z"),      /* day zero */
+        UA_STRING_STATIC("2025-02-29T00:00:00Z"),      /* 2025 is no leap year */
+        UA_STRING_STATIC("2025-04-31T00:00:00Z"),      /* April has 30 days */
+        UA_STRING_STATIC("2025-01-01T24:00:00Z"),      /* hour out of range */
+        UA_STRING_STATIC("2025-01-01T00:60:00Z"),      /* minute out of range */
+        UA_STRING_STATIC("2025-01-01T00:00:60Z"),      /* second out of range */
+        UA_STRING_STATIC("2025-01-01T00:00:00.Z"),     /* empty fraction */
+        UA_STRING_STATIC("2025-01-01T00:00:00+24:00"), /* zone hour */
+        UA_STRING_STATIC("2025-01-01T00:00:00+00:60"), /* zone minute */
+        UA_STRING_STATIC("0x123-01-01T00:00:00Z")      /* hexadecimal year */
+    };
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        ck_assert_msg(UA_DateTime_parse(&dt, invalid[i]) ==
+                      UA_STATUSCODE_BADDECODINGERROR,
+                      "element %u was not rejected", (unsigned)i);
+
+    /* The 29th of February is a date in a leap year */
+    ck_assert_uint_eq(UA_DateTime_parse(&dt, UA_STRING("2024-02-29T00:00:00Z")),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_DateTime_toStruct(dt).day, 29);
+} END_TEST
+
+START_TEST(datetime_parse_zoneWithoutMinutes) {
+    /* A zone offset without minutes left the parser through the finish label,
+     * which skips the offset computation below it. Both signs then yielded the
+     * local time of the input instead of the instant it denotes. */
+    UA_DateTime dt = 0;
+    ck_assert_uint_eq(UA_DateTime_parse(&dt, UA_STRING("1970-01-01T01:00:00+01")),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(dt, UA_DATETIME_UNIX_EPOCH);
+
+    ck_assert_uint_eq(UA_DateTime_parse(&dt, UA_STRING("1970-01-01T01:00:00-01")),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(dt, UA_DATETIME_UNIX_EPOCH + (7200 * UA_DATETIME_SEC));
+} END_TEST
+
 START_TEST(datetime_parse_invalid) {
     UA_DateTime dt = 0;
     UA_StatusCode res = UA_DateTime_parse(&dt, UA_STRING("not-a-date"));
@@ -882,6 +931,8 @@ static Suite *testSuite_types_order(void) {
     tcase_add_test(tc_datetime, datetime_parse_with_fractional);
     tcase_add_test(tc_datetime, datetime_parse_empty);
     tcase_add_test(tc_datetime, datetime_parse_year_sign);
+    tcase_add_test(tc_datetime, datetime_parse_malformed);
+    tcase_add_test(tc_datetime, datetime_parse_zoneWithoutMinutes);
     tcase_add_test(tc_datetime, datetime_parse_invalid);
     tcase_add_test(tc_datetime, datetime_parse_just_date);
     tcase_add_test(tc_datetime, datetime_parse_truncatedYear);

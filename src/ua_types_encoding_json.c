@@ -1881,6 +1881,12 @@ DECODE_JSON(DateTime) {
        tokenData[16] != ':')
         return UA_STATUSCODE_BADDECODINGERROR;
 
+    /* parseUInt64 also reads the JSON5 hexadecimal form for fields wider than
+     * two characters. The four-digit year is the only such field below and a
+     * DateTime is written with decimal digits. */
+    if(tokenData[0] == '0' && (tokenData[1] | 32) == 'x')
+        return UA_STATUSCODE_BADDECODINGERROR;
+
     const size_t positions[6] = {0, 5, 8, 11, 14, 17};
     UA_UInt16 values[6];
     for(size_t i = 0; i < 6; i++) {
