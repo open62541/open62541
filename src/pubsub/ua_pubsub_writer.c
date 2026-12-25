@@ -478,6 +478,22 @@ applyFieldContentMask(const UA_DataSetWriter *dsw, UA_DataValue *value) {
         value->hasServerPicoseconds = false;
 }
 
+/* RawData does not transmit the type. The receiver relies on the metadata. The
+ * BuiltInType settles all but structures, which compare the DataType. Abstract
+ * DataTypes have no concrete type to compare with. */
+static UA_Boolean
+matchesRawType(const UA_FieldMetaData *fmd, const UA_DataType *type) {
+    if(!type)
+        return false;
+    if(fmd->builtInType == UA_DATATYPEKIND_VARIANT + 1)
+        return true;
+    UA_UInt32 kind = (type->typeKind == UA_DATATYPEKIND_ENUM) ?
+        (UA_UInt32)UA_DATATYPEKIND_INT32 : type->typeKind;
+    if(kind + 1 == fmd->builtInType && kind != UA_DATATYPEKIND_EXTENSIONOBJECT)
+        return true;
+    return UA_NodeId_equal(&type->typeId, &fmd->dataType);
+}
+
 /* RawData has no per-field status. Bad fields must still carry a value with
  * the shape and type described by the metadata (Part 14, Table 34). */
 static UA_StatusCode
@@ -563,17 +579,17 @@ UA_PubSubDataSetWriter_generateKeyFrameMessage(UA_PubSubManager *psm,
         /* Aggregate before the content mask removes the field status. Variant
          * and DataValue in UADP retain Good in the header; JSON Variant raises
          * Uncertain because it cannot carry an uncertain field status. */
-        if(dfv->hasStatus) {
-            if(raw && UA_StatusCode_isBad(dfv->status)) {
-                badFields++;
-                UA_StatusCode res = setRawDefaultValue(psm, dsf, dfv);
-                if(res != UA_STATUSCODE_GOOD) {
-                    UA_DataSetMessage_clear(dataSetMessage);
-                    return res;
-                }
-            } else if((raw || jsonVariant) && UA_StatusCode_isUncertain(dfv->status)) {
-                dataSetMessage->header.status = UA_STATUSCODE_UNCERTAIN;
+        UA_StatusCode fieldStatus = dfv->hasStatus ? dfv->status : UA_STATUSCODE_GOOD;
+        if(raw && (UA_StatusCode_isBad(fieldStatus) ||
+                   !matchesRawType(&dsf->fieldMetaData, dfv->value.type))) {
+            badFields++;
+            UA_StatusCode res = setRawDefaultValue(psm, dsf, dfv);
+            if(res != UA_STATUSCODE_GOOD) {
+                UA_DataSetMessage_clear(dataSetMessage);
+                return res;
             }
+        } else if((raw || jsonVariant) && UA_StatusCode_isUncertain(fieldStatus)) {
+            dataSetMessage->header.status = UA_STATUSCODE_UNCERTAIN;
         }
 
         applyFieldContentMask(dsw, dfv);
