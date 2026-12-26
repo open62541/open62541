@@ -1816,9 +1816,10 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             if(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_EVENTNOTIFIER)
                 continue;
 
-            /* Only attached subscriptions can receive events. */
+            /* Only attached subscriptions can receive events. The subscription is
+             * NULL if a callback for an earlier item has deleted this item. */
             UA_Subscription *sub = mon->subscription;
-            if(!sub->session || (ed->sessionId &&
+            if(!sub || !sub->session || (ed->sessionId &&
                !UA_NodeId_equal(ed->sessionId, &sub->session->sessionId)))
                 continue;
 
