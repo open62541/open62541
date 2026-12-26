@@ -7,6 +7,7 @@
  */
 
 #include "pubsub_configuration_fixture.h"
+#include "testing_clock.h"
 
 START_TEST(FileConfigurationRollsBackPublishedDataSets) {
     UA_PublishedDataSetDataType published[2];
@@ -153,6 +154,112 @@ START_TEST(FileConfigurationRollsBackReaders) {
     config.connections = &connection;
     ck_assert_uint_eq(loadFileConfig(&config), expected);
     assertEmptyFileConfig();
+} END_TEST
+
+static UA_StatusCode
+closeNow(UA_ConnectionManager *cm, uintptr_t connectionId) {
+    return TestConnectionManager_inject(cm, connectionId, UA_CONNECTIONSTATE_CLOSING,
+                                        NULL, NULL);
+}
+
+static UA_PubSubComponentType vetoedType;
+static size_t vetoedTypeCount;
+
+static UA_StatusCode
+enableAndVetoSecond(UA_Server *s, const UA_NodeId id,
+                    const UA_PubSubComponentType type, UA_Boolean removing) {
+    if(removing || type != vetoedType || ++vetoedTypeCount < 2)
+        return UA_STATUSCODE_GOOD;
+    /* Fails for the current group, as it is not approved yet */
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(s), UA_STATUSCODE_BADINVALIDSTATE);
+    UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(s)->connections);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    return UA_STATUSCODE_BADUSERACCESSDENIED;
+}
+
+/* The rollback has to stop the timers and channels of the enabled components */
+START_TEST(FileConfigurationRollsBackEnabledComponents) {
+    testTransport("udp", NULL);
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_UInt32 publisherId = 23;
+    UA_PubSubConnectionDataType connection;
+    initFileConnection(&connection, &address, &publisherId);
+    UA_WriterGroupDataType writerGroups[2];
+    memset(writerGroups, 0, sizeof(writerGroups));
+    UA_UadpWriterGroupMessageDataType message = {0};
+    writerGroups[0].name = UA_STRING("First writer group");
+    writerGroups[0].publishingInterval = 10;
+    UA_ExtensionObject_setValueNoDelete(&writerGroups[0].messageSettings, &message,
+                                       &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    writerGroups[1] = writerGroups[0];
+    writerGroups[1].name = UA_STRING("Second writer group");
+    writerGroups[1].writerGroupId = 1;
+    UA_ReaderGroupDataType readerGroups[2];
+    memset(readerGroups, 0, sizeof(readerGroups));
+    readerGroups[0].name = UA_STRING("First reader group");
+    readerGroups[1].name = UA_STRING("Second reader group");
+    if(_i == 0) {
+        vetoedType = UA_PUBSUBCOMPONENT_WRITERGROUP;
+        connection.writerGroupsSize = 2;
+        connection.writerGroups = writerGroups;
+    } else {
+        vetoedType = UA_PUBSUBCOMPONENT_READERGROUP;
+        connection.readerGroupsSize = 2;
+        connection.readerGroups = readerGroups;
+    }
+    UA_PubSubConfigurationDataType config = {0};
+    config.connectionsSize = 1;
+    config.connections = &connection;
+
+    vetoedTypeCount = 0;
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    sc->pubSubConfig.componentLifecycleCallback = enableAndVetoSecond;
+    ck_assert_uint_eq(loadFileConfig(&config), UA_STATUSCODE_BADUSERACCESSDENIED);
+    sc->pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(vetoedTypeCount, 2);
+    assertEmptyFileConfig();
+    UA_Server_disableAllPubSubComponents(server);
+
+    for(size_t i = 0; i < 5; i++) {
+        UA_fakeSleep(20);
+        sc->eventLoop->run(sc->eventLoop, 0);
+    }
+    ck_assert_ptr_null(getPSM(server)->deleteList);
+} END_TEST
+
+/* Loading must not leave the manager stopped because a removed connection
+ * is still closing its channel. */
+START_TEST(FileConfigurationLoadWhileChannelCloses) {
+    uintptr_t closing = 0;
+    UA_ConnectionManager *cm = testTransport("udp", &closing);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, c->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(closing, 0);
+    ck_assert_ptr_nonnull(psm->deleteList);
+
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    c = TAILQ_FIRST(&psm->connections);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_ptr_nonnull(psm->deleteList);
+
+    /* The late callback only completes the removed connection. */
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, closing, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    closing = 0;
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+
+    /* The test transport also opens a send channel to validate the address.
+     * Close both without deferring the callbacks. */
+    cm->closeConnection = closeNow;
+    UA_Server_disableAllPubSubComponents(server);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
 } END_TEST
 
 START_TEST(FileConfigurationKeepsActiveConfiguration) {
@@ -309,6 +416,8 @@ int main(void) {
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackPublishedDataSets, 0, 6);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackWriterGroups, 0, 3);
     tcase_add_loop_test(tc_validation, FileConfigurationRollsBackReaders, 0, 4);
+    tcase_add_loop_test(tc_validation, FileConfigurationRollsBackEnabledComponents, 0, 2);
+    tcase_add_test(tc_validation, FileConfigurationLoadWhileChannelCloses);
     tcase_add_test(tc_validation, FileConfigurationKeepsActiveConfiguration);
     suite_add_tcase(s, tc_validation);
 

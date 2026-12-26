@@ -141,21 +141,6 @@ UA_PubSubComponent_pushSession(UA_Server *server, const UA_PubSubComponentHead *
     return pushSession(server, session ? session : currentSession(server));
 }
 
-/* Channels that are still open delay the deletion of the component */
-static UA_Boolean
-isPendingDeletion(const UA_PubSubComponentHead *head) {
-    switch(head->componentType) {
-    case UA_PUBSUBCOMPONENT_CONNECTION:
-        return ((const UA_PubSubConnection*)head)->deleteFlag;
-    case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        return ((const UA_WriterGroup*)head)->deleteFlag != UA_WG_DELETE_NONE;
-    case UA_PUBSUBCOMPONENT_READERGROUP:
-        return ((const UA_ReaderGroup*)head)->deleteFlag;
-    default:
-        return false;
-    }
-}
-
 /* Select the state and acquire resources. Paused is a valid result. */
 static UA_StatusCode
 startComponent(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
@@ -233,16 +218,11 @@ runStateMachine(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
 static UA_Boolean
 changeState(UA_PubSubManager *psm, UA_PubSubComponentHead *head, UA_PubSubState target,
             UA_StatusCode reason, UA_StatusCode *result) {
-    if(target != UA_PUBSUBSTATE_DISABLED && isPendingDeletion(head)) {
-        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SCan only disable "
-                       "a component pending deletion", head->logIdString);
-        *result = UA_STATUSCODE_BADINTERNALERROR;
-        return false;
-    }
-
+    /* A veto of the creation must not leave timers or channels behind. */
     UA_Server *server = psm->drv.server;
     UA_PubSubConfiguration *callbacks = &server->config.pubSubConfig;
-    *result = UA_PubSubComponent_pushSession(server, head);
+    *result = head->registered ?
+        UA_PubSubComponent_pushSession(server, head) : UA_STATUSCODE_BADINVALIDSTATE;
     if(*result != UA_STATUSCODE_GOOD) {
         /* No session was pushed. Leave disabled components alone. Otherwise
          * release resources locally and propagate only an outermost change to
@@ -261,6 +241,11 @@ changeState(UA_PubSubManager *psm, UA_PubSubComponentHead *head, UA_PubSubState 
     if(callbacks->beforeStateChangeCallback)
         UA_SESSION_CALLBACK(server, callbacks->
             beforeStateChangeCallback(server, head->identifier, &target));
+    if(head->deleteFlag && head->state == UA_PUBSUBSTATE_DISABLED) {
+        popSession(server);
+        *result = head->registered ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
+        return false;
+    }
     UA_PubSubState oldState = head->state;
 
     /* During the machine itself, synchronous transport callbacks only record
@@ -303,23 +288,24 @@ UA_StatusCode
 UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
                             UA_PubSubState target, UA_StatusCode reason,
                             UA_StatusCode *result) {
-    /* A callback can remove a writer or reader */
-    UA_Boolean leaf = head->componentType == UA_PUBSUBCOMPONENT_DATASETWRITER ||
-        head->componentType == UA_PUBSUBCOMPONENT_DATASETREADER;
+    /* The removal has already disabled the component. A traversal can still
+     * reach it if it was removed by a callback. */
+    if(head->deleteFlag && head->state == UA_PUBSUBSTATE_DISABLED)
+        return UA_STATUSCODE_GOOD;
+
     UA_StatusCode res;
     UA_Boolean changed = changeState(psm, head, target, reason, &res);
     recordFirstFailure(result, res);
-    if(!changed || leaf)
+    if(!changed || head->componentType == UA_PUBSUBCOMPONENT_DATASETWRITER ||
+       head->componentType == UA_PUBSUBCOMPONENT_DATASETREADER)
         return res;
 
     /* Passing a child's current state preserves the application's choice. A
      * disabled child stays disabled. An enabled child can pause with its
      * parent and resume when it comes back. */
-    UA_PubSubComponentHead *next;
-    for(UA_PubSubComponentHead *child = nextChild(head, NULL); child; child = next) {
-        next = nextChild(head, child); /* A callback can remove the child */
+    for(UA_PubSubComponentHead *child = nextChild(head, NULL); child;
+        child = nextChild(head, child))
         UA_PubSubComponent_setState(psm, child, child->state, UA_STATUSCODE_GOOD, result);
-    }
 
     /* During shutdown the last channel may just have closed. Recheck
      * whether the PubSubManager can move from STOPPING to STOPPED. */
@@ -327,7 +313,7 @@ UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
     return res;
 }
 
-UA_StatusCode
+static UA_StatusCode
 UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
                                    UA_Boolean removing) {
     if(!server->config.pubSubConfig.componentLifecycleCallback)
@@ -341,42 +327,45 @@ UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHe
 UA_StatusCode
 UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, false);
-    if(res != UA_STATUSCODE_GOOD)
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, head);
-    return res;
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_PubSubComponent_remove(psm, head);
+        return res;
+    }
+    head->registered = true;
+    return UA_STATUSCODE_GOOD;
 }
 
-/* See declaration in ua_pubsub_internal.h for full documentation. */
-void
-UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
-                                                UA_PubSubComponentHead *head) {
-    /* Suppress application lifecycle vetoes while rolling back partial
-     * creation, then restore the callback after releasing the component. */
-    UA_Server *server = psm->drv.server;
-    UA_StatusCode (*savedCb)(UA_Server*, const UA_NodeId,
-                             const UA_PubSubComponentType, UA_Boolean) =
-        server->config.pubSubConfig.componentLifecycleCallback;
-    server->config.pubSubConfig.componentLifecycleCallback = NULL;
-    switch(head->componentType) {
-    case UA_PUBSUBCOMPONENT_CONNECTION:
-        UA_PubSubConnection_delete(psm, (UA_PubSubConnection*)head);
-        break;
-    case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        UA_WriterGroup_remove(psm, (UA_WriterGroup*)head);
-        break;
-    case UA_PUBSUBCOMPONENT_READERGROUP:
-        UA_ReaderGroup_remove(psm, (UA_ReaderGroup*)head);
-        break;
-    case UA_PUBSUBCOMPONENT_DATASETWRITER:
-        UA_DataSetWriter_remove(psm, (UA_DataSetWriter*)head);
-        break;
-    case UA_PUBSUBCOMPONENT_DATASETREADER:
-        UA_DataSetReader_remove(psm, (UA_DataSetReader*)head);
-        break;
-    default:
-        break;
+UA_StatusCode
+UA_PubSubComponent_checkUsable(UA_PubSubManager *psm, const UA_PubSubComponentHead *head) {
+    if(head->registered && !head->deleteFlag)
+        return UA_STATUSCODE_GOOD;
+    UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SThe component is %s",
+                   head->logIdString, head->deleteFlag ?
+                   "being removed" : "not approved by the application yet");
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+/* Visit the ownership tree in state propagation order. Run an action
+ * before descending (preflight, approval) or on the way
+ * back up (shutdown). Stop at the first failed action. */
+typedef UA_StatusCode
+(*ComponentAction)(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+static UA_StatusCode
+visitSubtree(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+             ComponentAction before, ComponentAction after) {
+    UA_StatusCode res;
+    if(before) {
+        res = before(psm, head);
+        UA_CHECK_STATUS(res, return res);
     }
-    server->config.pubSubConfig.componentLifecycleCallback = savedCb;
+
+    for(UA_PubSubComponentHead *child = nextChild(head, NULL); child;
+        child = nextChild(head, child)) {
+        res = visitSubtree(psm, child, before, after);
+        UA_CHECK_STATUS(res, return res);
+    }
+    return after ? after(psm, head) : UA_STATUSCODE_GOOD;
 }
 
 /* The last channel close completes a pending shutdown. Only then can the
@@ -743,8 +732,330 @@ UA_PubSubComponent_findByType(UA_PubSubManager *psm, UA_NodeId id,
 UA_StatusCode
 UA_PubSubComponent_setEnabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
                               UA_Boolean enabled) {
+    if(enabled && head->deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     UA_PubSubState target = enabled ? UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED;
     return UA_PubSubComponent_setState(psm, head, target, UA_STATUSCODE_GOOD, NULL);
+}
+
+static UA_Boolean
+hasOpenChannels(const UA_PubSubComponentHead *head) {
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        return ((const UA_PubSubConnection*)head)->sendChannel != 0 ||
+            ((const UA_PubSubConnection*)head)->recvChannels.size > 0;
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        return ((const UA_WriterGroup*)head)->sendChannel != 0;
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        return ((const UA_ReaderGroup*)head)->recvChannels.size > 0;
+    default:
+        return false;
+    }
+}
+
+static void
+UA_PubSubComponent_delete(UA_PubSubComponentHead *head) {
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        UA_PubSubConnectionConfig_clear(&((UA_PubSubConnection*)head)->config); break;
+    case UA_PUBSUBCOMPONENT_WRITERGROUP:
+        UA_WriterGroup_clear((UA_WriterGroup*)head); break;
+    case UA_PUBSUBCOMPONENT_READERGROUP:
+        UA_ReaderGroup_clear((UA_ReaderGroup*)head); break;
+    case UA_PUBSUBCOMPONENT_DATASETWRITER:
+        UA_DataSetWriter_clear((UA_DataSetWriter*)head); break;
+    case UA_PUBSUBCOMPONENT_DATASETREADER:
+        UA_DataSetReader_clear((UA_DataSetReader*)head); break;
+    case UA_PUBSUBCOMPONENT_PUBLISHEDDATASET:
+        UA_PublishedDataSet_clear((UA_PublishedDataSet*)head); break;
+    default:
+        UA_SubscribedDataSetConfig_clear(&((UA_SubscribedDataSet*)head)->config); break;
+    }
+    UA_PubSubComponentHead_clear(head);
+    UA_free(head); /* The head is the first member of every component. */
+}
+
+static void
+deleteRemoved(UA_PubSubManager *psm) {
+    UA_DataSetField *field;
+    while((field = TAILQ_FIRST(&psm->deletedFields))) {
+        TAILQ_REMOVE(&psm->deletedFields, field, listEntry);
+        UA_DataSetField_delete(field);
+    }
+
+    UA_PubSubComponentHead *head, **pos = &psm->deleteList;
+    while((head = *pos)) {
+        if(hasOpenChannels(head)) {
+            pos = &head->nextDeleted;
+            continue;
+        }
+        *pos = head->nextDeleted;
+        UA_PubSubComponent_delete(head);
+    }
+}
+
+static void
+deleteRemovedCallback(void *application, void *context) {
+    UA_PubSubManager *psm = (UA_PubSubManager*)application;
+    UA_Server *server = psm->drv.server;
+    lockServer(server);
+    psm->dc.callback = NULL;
+    /* The application can run the EventLoop from a callback. Then the code that
+     * made the callback still uses the components. */
+    if(insideCallback(server))
+        UA_PubSubManager_scheduleDelete(psm);
+    else
+        deleteRemoved(psm);
+    unlockServer(server);
+}
+
+void
+UA_PubSubManager_scheduleDelete(UA_PubSubManager *psm) {
+    if(psm->dc.callback)
+        return;
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    psm->dc.callback = deleteRemovedCallback;
+    psm->dc.application = psm;
+    el->addDelayedCallback(el, &psm->dc);
+}
+
+static void
+addToDeleteList(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->nextDeleted = psm->deleteList;
+    psm->deleteList = head;
+    psm->configChanges++;
+    UA_PubSubManager_scheduleDelete(psm);
+}
+
+void
+UA_PubSubManager_addDeletedField(UA_PubSubManager *psm, UA_DataSetField *field) {
+    TAILQ_INSERT_TAIL(&psm->deletedFields, field, listEntry);
+    psm->configChanges++;
+    UA_PubSubManager_scheduleDelete(psm);
+}
+
+/* Each pass visits the same components. Check availability without calling
+ * application code, then collect approvals parent first. Only the final
+ * pass changes state, disabling children before releasing parent resources. */
+static UA_StatusCode
+checkAvailable(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    /* Finish the creation, an ongoing removal and the state machine first */
+    UA_StatusCode res = UA_PubSubComponent_checkUsable(psm, head);
+    if(res != UA_STATUSCODE_GOOD || !head->stateChangeDepth)
+        return res;
+    UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SCannot remove the component "
+                   "from its state machine", head->logIdString);
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+/* A writer or reader can only be removed on its own if its group is disabled */
+static UA_StatusCode
+checkGroupDisabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    const UA_PubSubComponentHead *parent = componentParent(head);
+    if(!parent || parent->componentType == UA_PUBSUBCOMPONENT_CONNECTION ||
+       !UA_PubSubState_isEnabled(parent->state))
+        return UA_STATUSCODE_GOOD;
+    UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SCannot remove the component "
+                   "while its group is enabled", head->logIdString);
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+static UA_StatusCode
+setDeleteFlag(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->deleteFlag = true;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+clearDeleteFlag(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->deleteFlag = false;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+approveRemoval(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_StatusCode res = checkPubSubNodeRemoval(psm, head->identifier);
+    UA_CHECK_STATUS(res, return res);
+    if(!componentConfig(head))
+        return UA_STATUSCODE_GOOD; /* DataSets have no lifecycle callback */
+    return UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, true);
+}
+
+static UA_StatusCode
+disableForRemoval(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    /* Only the resulting state counts. A callback may redirect the requested
+     * transition. But a disabled reader can be removed even if the fallback
+     * values could not be written to its targets. */
+    UA_StatusCode res = UA_PubSubComponent_setState(psm, head, UA_PUBSUBSTATE_DISABLED,
+                                                    UA_STATUSCODE_BADSHUTDOWN, NULL);
+    if(head->state == UA_PUBSUBSTATE_DISABLED)
+        return UA_STATUSCODE_GOOD;
+    return res != UA_STATUSCODE_GOOD ? res : UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+static UA_Boolean
+isDataSet(const UA_PubSubComponentHead *head) {
+    return head->componentType == UA_PUBSUBCOMPONENT_PUBLISHEDDATASET ||
+        head->componentType == UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET;
+}
+
+/* DataSets own no writers or readers, but these are removed with their DataSet.
+ * Only the actions can stop a pass. So the last pass reaches every component
+ * that was marked in the first one. */
+static UA_StatusCode
+visitRemoval(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+             ComponentAction before, ComponentAction after) {
+    if(!isDataSet(head))
+        return visitSubtree(psm, head, before, after);
+
+    UA_StatusCode res;
+    if(before) {
+        res = before(psm, head);
+        UA_CHECK_STATUS(res, return res);
+    }
+    if(head->componentType == UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET) {
+        UA_DataSetReader *reader = ((UA_SubscribedDataSet*)head)->connectedReader;
+        if(reader) {
+            res = visitSubtree(psm, &reader->head, before, after);
+            UA_CHECK_STATUS(res, return res);
+        }
+        return after ? after(psm, head) : UA_STATUSCODE_GOOD;
+    }
+
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry) {
+        UA_WriterGroup *wg;
+        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
+            UA_DataSetWriter *writer;
+            LIST_FOREACH(writer, &wg->writers, listEntry) {
+                if(writer->connectedDataSet != (UA_PublishedDataSet*)head)
+                    continue;
+                res = visitSubtree(psm, &writer->head, before, after);
+                UA_CHECK_STATUS(res, return res);
+            }
+        }
+    }
+    return after ? after(psm, head) : UA_STATUSCODE_GOOD;
+}
+
+void
+UA_PubSubSecurityPolicy_releaseContext(UA_PubSubSecurityPolicy *policy, void **context) {
+    if(policy && *context)
+        policy->deleteGroupContext(policy, *context);
+    *context = NULL;
+}
+
+/* Take the component out of the information model and its list. The children
+ * are already removed. It is deleted later with the delete list. */
+static UA_StatusCode
+removeComponent(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_StatusCode res = deletePubSubComponentNode(psm, head);
+    UA_CHECK_STATUS(res, return res);
+
+#ifdef UA_ENABLE_PUBSUB_SKS
+    UA_PubSubKeyStorage **keyStorage = NULL;
+#endif
+    switch(head->componentType) {
+    case UA_PUBSUBCOMPONENT_CONNECTION:
+        TAILQ_REMOVE(&psm->connections, (UA_PubSubConnection*)head, listEntry);
+        psm->connectionsSize--;
+        break;
+    case UA_PUBSUBCOMPONENT_WRITERGROUP: {
+        UA_WriterGroup *wg = (UA_WriterGroup*)head;
+        LIST_REMOVE(wg, listEntry);
+        wg->linkedConnection->writerGroupsSize--;
+        UA_PubSubSecurityPolicy_releaseContext(wg->config.securityPolicy,
+                                               &wg->securityPolicyContext);
+#ifdef UA_ENABLE_PUBSUB_SKS
+        keyStorage = &wg->keyStorage;
+#endif
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_READERGROUP: {
+        UA_ReaderGroup *rg = (UA_ReaderGroup*)head;
+        LIST_REMOVE(rg, listEntry);
+        rg->linkedConnection->readerGroupsSize--;
+        UA_PubSubSecurityPolicy_releaseContext(rg->config.securityPolicy,
+                                               &rg->securityPolicyContext);
+#ifdef UA_ENABLE_PUBSUB_SKS
+        keyStorage = &rg->keyStorage;
+#endif
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETWRITER: {
+        UA_DataSetWriter *dsw = (UA_DataSetWriter*)head;
+        LIST_REMOVE(dsw, listEntry);
+        dsw->linkedWriterGroup->writersCount--;
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETREADER: {
+        UA_DataSetReader *dsr = (UA_DataSetReader*)head;
+        UA_assert(!dsr->msgRcvTimeoutTimerId);
+        LIST_REMOVE(dsr, listEntry);
+        dsr->linkedReaderGroup->readersCount--;
+        if(dsr->connectedDataSet)
+            dsr->connectedDataSet->connectedReader = NULL;
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_PUBLISHEDDATASET:
+        TAILQ_REMOVE(&psm->publishedDataSets, (UA_PublishedDataSet*)head, listEntry);
+        psm->publishedDataSetsSize--;
+        break;
+    case UA_PUBSUBCOMPONENT_SUBSCRIBEDDDATASET:
+        TAILQ_REMOVE(&psm->subscribedDataSets, (UA_SubscribedDataSet*)head, listEntry);
+        psm->subscribedDataSetsSize--;
+        break;
+    }
+#ifdef UA_ENABLE_PUBSUB_SKS
+    if(keyStorage && *keyStorage) {
+        UA_PubSubKeyStorage_detachKeyStorage(psm, *keyStorage);
+        *keyStorage = NULL;
+    }
+#endif
+
+    UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SRemoved", head->logIdString);
+
+    head->registered = false;
+    head->deleteFlag = true;
+    addToDeleteList(psm, head);
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubComponent_remove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    /* The marked components can no longer be enabled. During a rollback a
+     * callback can already have enabled some of them. */
+    visitRemoval(psm, head, setDeleteFlag, NULL);
+    UA_StatusCode res = visitRemoval(psm, head, NULL, disableForRemoval);
+    if(res == UA_STATUSCODE_GOOD)
+        res = visitRemoval(psm, head, NULL, removeComponent);
+    if(res != UA_STATUSCODE_GOOD) {
+        visitRemoval(psm, head, clearDeleteFlag, NULL);
+        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SRemoving failed: %s",
+                     head->logIdString, UA_StatusCode_name(res));
+    }
+    return res;
+}
+
+UA_StatusCode
+UA_PubSubComponent_requestRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+
+    /* Removing a group or connection shuts down its children. The group of an
+     * individual writer or reader is only checked before the first callback.
+     * Afterwards the marked components can no longer be enabled. */
+    UA_StatusCode res = checkGroupDisabled(psm, head);
+    UA_CHECK_STATUS(res, return res);
+    res = visitRemoval(psm, head, checkAvailable, NULL);
+    if(res == UA_STATUSCODE_GOOD && isDataSet(head))
+        res = visitRemoval(psm, head, checkGroupDisabled, NULL);
+    UA_CHECK_STATUS(res, return res);
+    visitRemoval(psm, head, setDeleteFlag, NULL);
+    res = visitRemoval(psm, head, approveRemoval, NULL);
+    if(res == UA_STATUSCODE_GOOD)
+        return UA_PubSubComponent_remove(psm, head);
+    visitRemoval(psm, head, clearDeleteFlag, NULL);
+    return res;
 }
 
 /* Native enable and disable are idempotent. Information-model methods
@@ -855,13 +1166,11 @@ UA_Server_enableAllPubSubComponents(UA_Server *server) {
 
 /* Shutdown is best effort. Visit every child even if a custom state
  * machine rejects a request, stopping timers before their transports. */
-static void
-disableSubtree(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
-    for(UA_PubSubComponentHead *child = nextChild(head, NULL); child;
-        child = nextChild(head, child))
-        disableSubtree(psm, child);
+static UA_StatusCode
+disableForShutdown(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     UA_PubSubComponent_setState(psm, head, UA_PUBSUBSTATE_DISABLED,
                                 UA_STATUSCODE_BADSHUTDOWN, NULL);
+    return UA_STATUSCODE_GOOD;
 }
 
 void
@@ -921,23 +1230,9 @@ getPubSubComponentParent(UA_PubSubManager *psm, UA_NodeId componentId,
     if(!head)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    const UA_PubSubComponentHead *parent;
-    switch(head->componentType) {
-    case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        parent = &((UA_WriterGroup*)head)->linkedConnection->head;
-        break;
-    case UA_PUBSUBCOMPONENT_READERGROUP:
-        parent = &((UA_ReaderGroup*)head)->linkedConnection->head;
-        break;
-    case UA_PUBSUBCOMPONENT_DATASETWRITER:
-        parent = &((UA_DataSetWriter*)head)->linkedWriterGroup->head;
-        break;
-    case UA_PUBSUBCOMPONENT_DATASETREADER:
-        parent = &((UA_DataSetReader*)head)->linkedReaderGroup->head;
-        break;
-    default:
+    UA_PubSubComponentHead *parent = componentParent(head);
+    if(!parent)
         return UA_STATUSCODE_BADNOTSUPPORTED; /* Connections have no parent */
-    }
     return UA_NodeId_copy(&parent->identifier, outParent);
 }
 
@@ -1013,18 +1308,19 @@ UA_PubSubManager_checkStopped(UA_PubSubManager *psm) {
     if(psm->drv.state != UA_LIFECYCLESTATE_STOPPING)
         return;
 
+    UA_PubSubComponentHead *deleted = psm->deleteList;
+    for(; deleted; deleted = deleted->nextDeleted) {
+        if(hasOpenChannels(deleted))
+            return;
+    }
+
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry) {
-        if(c->sendChannel || c->recvChannels.size)
+        if(hasOpenChannels(&c->head))
             return;
-        UA_WriterGroup *wg;
-        LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-            if(wg->sendChannel)
-                return;
-        }
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-            if(rg->recvChannels.size)
+        UA_PubSubComponentHead *group = nextChild(&c->head, NULL);
+        for(; group; group = nextChild(&c->head, group)) {
+            if(hasOpenChannels(group))
                 return;
         }
     }
@@ -1093,7 +1389,7 @@ UA_PubSubManager_stop(UA_Driver *drv) {
     UA_PubSubManager *psm = (UA_PubSubManager*)drv;
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry)
-        disableSubtree(psm, &c->head);
+        visitSubtree(psm, &c->head, NULL, disableForShutdown);
     UA_PubSubManager_asyncStop(psm);
 }
 
@@ -1108,36 +1404,68 @@ UA_PubSubManager_setEnabled(UA_PubSubManager *psm, UA_Boolean enabled) {
     return resumeConnections(psm);
 }
 
+/* DataSets come after the writers and readers that use them */
+static UA_StatusCode
+visitConfiguration(UA_PubSubManager *psm, ComponentAction before, ComponentAction after) {
+    UA_StatusCode res;
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry) {
+        res = visitSubtree(psm, &c->head, before, after);
+        UA_CHECK_STATUS(res, return res);
+    }
+    UA_PublishedDataSet *pds;
+    TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry) {
+        res = visitSubtree(psm, &pds->head, before, after);
+        UA_CHECK_STATUS(res, return res);
+    }
+    UA_SubscribedDataSet *sds;
+    TAILQ_FOREACH(sds, &psm->subscribedDataSets, listEntry) {
+        res = visitSubtree(psm, &sds->head, before, after);
+        UA_CHECK_STATUS(res, return res);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* A callback can add components during the removal. They have not been approved
+ * for removal. */
+static UA_StatusCode
+disableFlagged(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    return head->deleteFlag ? disableForRemoval(psm, head) : UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+removeFlagged(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    return head->deleteFlag ? removeComponent(psm, head) : UA_STATUSCODE_GOOD;
+}
+
 UA_StatusCode
-UA_PubSubManager_clear(UA_PubSubManager *psm) {
-    /* The last channel close completes a pending shutdown. */
-    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING)
-        return UA_STATUSCODE_BADWOULDBLOCK;
-    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "Cannot delete the PubSubManager because "
-                     "it is not stopped");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
+UA_PubSubManager_removeConfiguration(UA_PubSubManager *psm) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    /* Remove Connections - this also remove WriterGroups and ReaderGroups */
-    UA_PubSubConnection *c, *tmpC;
-    TAILQ_FOREACH_SAFE(c, &psm->connections, listEntry, tmpC) {
-        UA_StatusCode res = UA_PubSubConnection_delete(psm, c);
-        if(res == UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY)
-            return UA_STATUSCODE_BADWOULDBLOCK;
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
+    UA_StatusCode res = visitConfiguration(psm, checkAvailable, NULL);
+    UA_CHECK_STATUS(res, return res);
+#ifdef UA_ENABLE_PUBSUB_SKS
+    UA_SecurityGroup *sg;
+    TAILQ_FOREACH(sg, &psm->securityGroups, listEntry) {
+        res = checkPubSubNodeRemoval(psm, sg->securityGroupNodeId);
+        UA_CHECK_STATUS(res, return res);
+    }
+#endif
+    visitConfiguration(psm, setDeleteFlag, NULL);
+    res = visitConfiguration(psm, approveRemoval, NULL);
+    if(res == UA_STATUSCODE_GOOD)
+        res = visitConfiguration(psm, NULL, disableFlagged);
+    if(res == UA_STATUSCODE_GOOD)
+        res = visitConfiguration(psm, NULL, removeFlagged);
+    if(res != UA_STATUSCODE_GOOD) {
+        visitConfiguration(psm, clearDeleteFlag, NULL);
+        return res;
     }
 
-    /* Remove the DataSets */
-    UA_PublishedDataSet *tmpPDS1, *tmpPDS2;
-    TAILQ_FOREACH_SAFE(tmpPDS1, &psm->publishedDataSets, listEntry, tmpPDS2) {
-        UA_StatusCode res = UA_PublishedDataSet_remove(psm, tmpPDS1);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
+    if(!TAILQ_EMPTY(&psm->connections) || !TAILQ_EMPTY(&psm->publishedDataSets) ||
+       !TAILQ_EMPTY(&psm->subscribedDataSets)) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                       "Components were added while the configuration was removed");
+        return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
     /* Remove the ReserveIds*/
@@ -1145,19 +1473,11 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     ZIP_INIT(&psm->reserveIds);
     psm->reserveIdsSize = 0;
 
-    /* Delete subscribed datasets */
-    UA_SubscribedDataSet *tmpSDS1, *tmpSDS2;
-    TAILQ_FOREACH_SAFE(tmpSDS1, &psm->subscribedDataSets, listEntry, tmpSDS2) {
-        UA_StatusCode res = UA_SubscribedDataSet_remove(psm, tmpSDS1);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
 #ifdef UA_ENABLE_PUBSUB_SKS
     /* Remove the SecurityGroups */
     UA_SecurityGroup *tmpSG1, *tmpSG2;
     TAILQ_FOREACH_SAFE(tmpSG1, &psm->securityGroups, listEntry, tmpSG2) {
-        UA_StatusCode res = UA_SecurityGroup_remove(psm, tmpSG1);
+        res = UA_SecurityGroup_remove(psm, tmpSG1);
         if(res != UA_STATUSCODE_GOOD)
             return res;
     }
@@ -1167,11 +1487,19 @@ UA_PubSubManager_clear(UA_PubSubManager *psm) {
     LIST_FOREACH_SAFE(ks, &psm->pubSubKeyList, keyStorageList, ksTmp) {
         UA_PubSubKeyStorage_delete(psm, ks);
     }
-    if(!LIST_EMPTY(&psm->pubSubKeyList))
-        return UA_STATUSCODE_BADWOULDBLOCK;
 #endif
 
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_PubSubManager_clear(UA_PubSubManager *psm) {
+    UA_StatusCode res = UA_PubSubManager_removeConfiguration(psm);
+#ifdef UA_ENABLE_PUBSUB_SKS
+    if(res == UA_STATUSCODE_GOOD && !LIST_EMPTY(&psm->pubSubKeyList))
+        return UA_STATUSCODE_BADWOULDBLOCK;
+#endif
+    return res;
 }
 
 static UA_StatusCode
@@ -1179,14 +1507,18 @@ UA_PubSubManager_free(UA_Driver *drv) {
     UA_PubSubManager *psm = (UA_PubSubManager *)drv;
     UA_Server *server = drv->server;
     lockServer(server);
-    UA_StatusCode res;
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    res = clearPubSubNodes(psm);
-#else
-    res = UA_PubSubManager_clear(psm);
-#endif
+    UA_StatusCode res = UA_PubSubManager_clear(psm);
+    deleteRemoved(psm);
+    if(res == UA_STATUSCODE_GOOD && psm->deleteList)
+        res = UA_STATUSCODE_BADWOULDBLOCK; /* Channels are still open */
+    if(res == UA_STATUSCODE_GOOD)
+        res = clearPubSubNodes(psm);
     if(res == UA_STATUSCODE_GOOD) {
-        drv->server->pubSubDriver = NULL;
+        if(psm->dc.callback) {
+            UA_EventLoop *el = server->config.eventLoop;
+            el->removeDelayedCallback(el, &psm->dc);
+        }
+        server->pubSubDriver = NULL;
         UA_free(psm);
     }
     unlockServer(server);
@@ -1214,6 +1546,7 @@ UA_PubSubManager_new(UA_Server *server) {
 
     TAILQ_INIT(&psm->connections);
     TAILQ_INIT(&psm->publishedDataSets);
+    TAILQ_INIT(&psm->deletedFields);
     TAILQ_INIT(&psm->subscribedDataSets);
 
 #ifdef UA_ENABLE_PUBSUB_SKS

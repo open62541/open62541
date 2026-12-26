@@ -86,7 +86,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     UA_WITH_PUBSUB_OWNER(psm->drv.server, ret,
         addPubSubConnectionRepresentation(psm->drv.server, c));
     if(ret != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &c->head);
+        UA_PubSubComponent_remove(psm, &c->head);
         return ret;
     }
 #else
@@ -100,7 +100,7 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
                      "Could not create the PubSubConnection. "
                      "The connection parameters did not validate.");
         /* The lifecycle callback has not run yet; free without invoking it. */
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &c->head);
+        UA_PubSubComponent_remove(psm, &c->head);
         return ret;
     }
 
@@ -128,146 +128,16 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     return UA_STATUSCODE_GOOD;
 }
 
-static void
-delayedPubSubConnection_delete(void *application, void *context) {
-    UA_PubSubManager *psm = (UA_PubSubManager*)application;
-    UA_Server *server = psm->drv.server;
-    UA_PubSubConnection *c = (UA_PubSubConnection*)context;
-    lockServer(server);
-    c->dc.callback = NULL;
-    UA_PubSubConnection_delete(psm, c);
-    unlockServer(server);
-}
-
-/* Clean up the PubSubConnection. If no EventLoop connection is attached we can
- * immediately free. Otherwise we close the EventLoop connections and free in
- * the connection callback. */
-UA_StatusCode
-UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    if(c->dc.callback)
-        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
-
-    if(c->receiveQueue)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-
-    /* The caller removes the information model. Channel callbacks only
-     * complete the teardown after the last socket and group have gone. */
-    UA_StatusCode res;
-    if(c->deleteFlag)
-        goto finalize;
-    UA_ReaderGroup *rg, *tmpRg;
-    UA_WriterGroup *wg, *tmpWg;
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    /* Check every component before disabling the connection. Another
-     * hierarchical parent can keep it out of the parent's deletion set. */
-    res = checkPubSubNodeRemoval(psm, c->head.identifier);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    LIST_FOREACH(rg, &c->readerGroups, listEntry) {
-        res = checkReaderGroupRemoval(psm, rg);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-    LIST_FOREACH(wg, &c->writerGroups, listEntry) {
-        res = checkWriterGroupRemoval(psm, wg);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-#endif
-    res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &c->head, true);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    /* Disable (and disconnect) and set the deleteFlag. This prevents a
-     * reconnect and triggers the deletion when the last open socket is
-     * closed. */
-    c->deleteFlag = true;
-    UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_DISABLED);
-
-    /* Disable all groups before removing them. */
-    LIST_FOREACH(rg, &c->readerGroups, listEntry)
-        UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED);
-    LIST_FOREACH(wg, &c->writerGroups, listEntry)
-        UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
-
-    LIST_FOREACH_SAFE(rg, &c->readerGroups, listEntry, tmpRg) {
-        res = UA_ReaderGroup_remove(psm, rg);
-        if(res != UA_STATUSCODE_GOOD)
-            goto failed;
-    }
-    LIST_FOREACH_SAFE(wg, &c->writerGroups, listEntry, tmpWg) {
-        res = UA_WriterGroup_remove(psm, wg);
-        if(res != UA_STATUSCODE_GOOD)
-            goto failed;
-    }
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    res = deletePubSubNode(psm, c->head.identifier);
-    if(res != UA_STATUSCODE_GOOD)
-        goto failed;
-#endif
-
- finalize:
-    /* Not all sockets are closed. This method will be called again */
-    if(c->sendChannel != 0 || c->recvChannels.size > 0)
-        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
-
-    /* The WriterGroups / ReaderGroups are not deleted. Try again in the next
-     * iteration of the event loop.*/
-    if(!LIST_EMPTY(&c->writerGroups) || !LIST_EMPTY(&c->readerGroups)) {
-        UA_EventLoop *el = psm->drv.server->config.eventLoop;
-        c->dc.callback = delayedPubSubConnection_delete;
-        c->dc.application = psm;
-        c->dc.context = c;
-        el->addDelayedCallback(el, &c->dc);
-        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
-    }
-
-    /* Unlink from the server */
-    TAILQ_REMOVE(&psm->connections, c, listEntry);
-    psm->connectionsSize--;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, c, "Connection deleted");
-
-    UA_PubSubConnectionConfig_clear(&c->config);
-    UA_PubSubComponentHead_clear(&c->head);
-    UA_free(c);
-
-    /* Complete a pending manager shutdown after the last connection is gone */
-    UA_PubSubManager_checkStopped(psm);
-
-    return UA_STATUSCODE_GOOD;
-
- failed:
-    c->deleteFlag = false;
-    return res;
-}
-
 /* Bound the total work per dispatch, even if each callback queues only
  * one more packet. This is independent of the session stack depth. */
 #define UA_PUBSUB_MAXDEFERREDPACKETS 16
 
 /* Any callback can inject another packet. Keep its original bytes and
- * caller until every reader has finished the current NetworkMessage and
- * committed its sequence number. The common path allocates nothing. */
-typedef struct UA_PendingPacket {
-    struct UA_PendingPacket *next;
-    UA_ByteString buffer;
-    UA_NodeId callerId;
-    UA_ReaderGroup *target; /* NULL for a shared channel */
-} UA_PendingPacket;
-
-struct UA_ReceiveQueue {
-    UA_PendingPacket *first;
-    UA_PendingPacket **tail;
-    size_t count;
-};
-
+ * caller until the current processing is complete. */
 static UA_StatusCode
-deferPacket(struct UA_ReceiveQueue *queue, UA_Session *caller,
+deferPacket(UA_PubSubManager *psm, UA_PubSubConnection *c,
             UA_ReaderGroup *target, UA_ByteString buffer) {
-    if(queue->count >= UA_PUBSUB_MAXDEFERREDPACKETS)
+    if(c->receiveQueueSize >= UA_PUBSUB_MAXDEFERREDPACKETS)
         return UA_STATUSCODE_BADTOOMANYOPERATIONS;
     UA_PendingPacket *packet = (UA_PendingPacket*)UA_calloc(1, sizeof(UA_PendingPacket));
     if(!packet)
@@ -279,11 +149,13 @@ deferPacket(struct UA_ReceiveQueue *queue, UA_Session *caller,
     }
     /* Session ids are GUIDs (or Null). A callback can close its session
      * before we drain the queue, so look it up again by value. */
+    packet->callerId = currentSession(psm->drv.server)->sessionId;
     packet->target = target;
-    packet->callerId = caller->sessionId;
-    *queue->tail = packet;
-    queue->tail = &packet->next;
-    queue->count++;
+    UA_PendingPacket **tail = &c->receiveQueue;
+    while(*tail)
+        tail = &(*tail)->next;
+    *tail = packet;
+    c->receiveQueueSize++;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -344,28 +216,23 @@ processPacket(UA_PubSubManager *psm, UA_PubSubConnection *c,
 void
 UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_ReaderGroup *target, UA_ByteString msg) {
-    UA_Server *server = psm->drv.server;
-    if(c->receiveQueue) {
-        UA_StatusCode res = deferPacket(c->receiveQueue, currentSession(server), target, msg);
+    /* Complete delivery to all groups before starting the next packet */
+    if(c->receiving) {
+        UA_StatusCode res = deferPacket(psm, c, target, msg);
         if(res != UA_STATUSCODE_GOOD)
             UA_LOG_WARNING_PUBSUB(psm->logging, c, "Dropping nested packet: %s",
                                   UA_StatusCode_name(res));
         return;
     }
-
-    /* Complete delivery to all groups before any callback can start the
-     * next packet. The removal guards also keep queued targets alive. */
-    struct UA_ReceiveQueue queue = {0};
-    queue.tail = &queue.first;
-    c->receiveQueue = &queue;
+    c->receiving = true;
     processPacket(psm, c, target, msg);
 
-    /* Drain in arrival order, including packets injected while draining. */
-    while(queue.first) {
-        UA_PendingPacket *packet = queue.first;
-        queue.first = packet->next;
-        if(!queue.first)
-            queue.tail = &queue.first;
+    /* Drain in arrival order, including packets injected while draining. The
+     * delete list keeps the connection and the target alive. */
+    UA_Server *server = psm->drv.server;
+    UA_PendingPacket *packet;
+    while((packet = c->receiveQueue)) {
+        c->receiveQueue = packet->next;
         UA_Session *caller = UA_NodeId_isNull(&packet->callerId) ?
             &server->nullSession : getSessionById(server, &packet->callerId);
         UA_Boolean push = currentSession(server) != caller;
@@ -377,7 +244,8 @@ UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
         UA_ByteString_clear(&packet->buffer);
         UA_free(packet);
     }
-    c->receiveQueue = NULL;
+    c->receiveQueueSize = 0;
+    c->receiving = false;
 }
 
 /* A connection can be Operational even with no groups attached. Open send or
@@ -482,8 +350,7 @@ UA_PubSubConnection_disconnect(UA_PubSubConnection *c) {
     if(!c->cm)
         return;
 
-    /* Request closure of every channel. Closing callbacks detach the channels
-     * and complete any pending connection deletion. */
+    /* Closing callbacks may run inline or on a later EventLoop iteration. */
     if(c->sendChannel != 0)
         c->cm->closeConnection(c->cm, c->sendChannel);
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
@@ -497,7 +364,7 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                       void *application, void **connectionContext,
                       UA_ConnectionState state, const UA_KeyValueMap *params,
                       UA_ByteString msg, UA_Boolean recv) {
-    if(!connectionContext)
+    if(!connectionContext || !*connectionContext)
         return;
 
     /* Get the context pointers */
@@ -510,8 +377,6 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     lockServer(server);
 
-    /* This is the last callback for the channel. Detach it before checking
-     * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
         if(psc->sendChannel == connectionId) {
             UA_LOG_INFO_PUBSUB(psm->logging, psc, "Detach send-connection %S %u",
@@ -522,16 +387,20 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                                cm->protocol, (unsigned)connectionId);
         }
 
-        /* Complete pending removal, or recover an unexpected close. Do not
-         * reopen a channel closed synchronously by the state machine. */
-        if(psc->deleteFlag && psc->recvChannels.size == 0 && psc->sendChannel == 0)
-            UA_PubSubConnection_delete(psm, psc);
+        if(psc->head.deleteFlag)
+            UA_PubSubManager_scheduleDelete(psm);
         else if(!psc->head.stateChangeDepth &&
                 psc->head.state == UA_PUBSUBSTATE_OPERATIONAL)
             UA_PubSubConnection_setPubSubState(psm, psc, psc->head.state);
 
         UA_PubSubManager_checkStopped(psm);
 
+        unlockServer(server);
+        return;
+    }
+
+    /* The transport can deliver a final packet before confirming close. */
+    if(psc->head.deleteFlag) {
         unlockServer(server);
         return;
     }
@@ -544,8 +413,7 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING_PUBSUB(psm->logging, psc,
                               "No more space for an additional EventLoop connection");
-        if(psc->cm)
-            psc->cm->closeConnection(psc->cm, connectionId);
+        UA_PubSubChannel_reject(cm, connectionId, connectionContext);
         unlockServer(server);
         return;
     }
@@ -562,7 +430,7 @@ PubSubChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         UA_PubSubConnection_setPubSubState(psm, psc, psc->head.state);
 
     /* Message received */
-    if(UA_LIKELY(recv && msg.length > 0))
+    if(UA_LIKELY(recv && msg.length > 0 && !psc->head.deleteFlag))
         UA_PubSubConnection_process(psm, psc, NULL, msg);
     
     unlockServer(server);
@@ -849,8 +717,7 @@ removePubSubConnection(UA_Server *server, const UA_NodeId cId) {
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, cId);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
-    UA_StatusCode res = UA_PubSubConnection_delete(psm, c);
-    return res == UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY ? UA_STATUSCODE_GOOD : res;
+    return UA_PubSubComponent_requestRemove(psm, &c->head);
 }
 
 UA_StatusCode
@@ -902,6 +769,11 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
+    if(c->head.deleteFlag) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+
     /* Verify the connection is disabled */
     if(UA_PubSubState_isEnabled(c->head.state)) {
         UA_LOG_ERROR_PUBSUB(psm->logging, c,
@@ -910,11 +782,7 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Store the old config */
     UA_PubSubConnectionConfig oldConfig = c->config;
-    memset(&c->config, 0, sizeof(UA_PubSubConnectionConfig));
-
-    /* Copy the connection config */
     UA_StatusCode res = UA_PubSubConnectionConfig_copy(config, &c->config);
     if(res != UA_STATUSCODE_GOOD)
         goto errout;
@@ -927,6 +795,7 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
     }
 
     UA_PubSubConnectionConfig_clear(&oldConfig);
+    psm->configChanges++;
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 

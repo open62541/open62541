@@ -14,15 +14,14 @@
  *     and UA_ReaderGroup_setPubSubState (the component ends up in the
  *     PAUSED state with a warning).
  *   - The pubSubConfig.beforeStateChangeCallback invocation path.
- *   - The "component marked for deletion" branch where enabling a group
- *     that has its deleteFlag set must fail with BADINTERNALERROR.
+ *   - Enabling a group after removal fails.
  *   - The pubSubConfig.componentLifecycleCallback early-exit path for
  *     addPubSubConnection (callback that refuses the new component).
  *   - The pubSubConfig.componentLifecycleCallback early-exit path for
  *     addReaderGroup/addWriterGroup.
  *   - Some null-argument and unknown-connection paths in the public
  *     addReaderGroup / addWriterGroup wrappers.
- *   - A deferred connection delete asks the componentLifecycleCallback once.
+ *   - Removing a connection notifies the application once per component.
  */
 
 #include <open62541/server.h>
@@ -482,48 +481,26 @@ START_TEST(ReaderGroup_BeforeStateChangeCallbackIsInvoked) {
                      UA_PUBSUBSTATE_DISABLED);
 } END_TEST
 
-/* Setting deleteFlag on a WriterGroup and then trying to enable it must
- * fail with UA_STATUSCODE_BADINTERNALERROR. */
-START_TEST(WriterGroup_EnableWhenDeleteFlagSet_Fails) {
+/* The configuration no longer exposes a removed group while its channel
+ * is closing. Preserve the native lookup error for each component type. */
+START_TEST(WriterGroup_EnableAfterRemoval_Fails) {
     UA_Server_run_startup(server);
     addMinimalPubSubConnection();
     addMinimalWriterGroup();
-
-    /* Reach into the internal structure to set deleteFlag without
-     * removing the group from the connection. The user-facing
-     * UA_Server_removeWriterGroup is asynchronous (delete + disable) and
-     * would set the state to DISABLED on its own. */
-    UA_PubSubManager *psm = getPSM(server);
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupIdent);
-    ck_assert_ptr_ne(wg, NULL);
-    wg->deleteFlag = UA_WG_DELETE_WRITERS;
-
-    UA_StatusCode res =
-        UA_Server_enableWriterGroup(server, writerGroupIdent);
-    ck_assert_int_eq(res, UA_STATUSCODE_BADINTERNALERROR);
-
-    /* Disabling is allowed even when deleteFlag is set. */
-    res = UA_Server_disableWriterGroup(server, writerGroupIdent);
-    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, writerGroupIdent), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, writerGroupIdent),
+                      UA_STATUSCODE_BADINTERNALERROR);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, writerGroupIdent),
+                      UA_STATUSCODE_BADINTERNALERROR);
 } END_TEST
 
-/* Same as above for ReaderGroup. */
-START_TEST(ReaderGroup_EnableWhenDeleteFlagSet_Fails) {
+START_TEST(ReaderGroup_EnableAfterRemoval_Fails) {
     UA_Server_run_startup(server);
     addMinimalPubSubConnection();
     addMinimalReaderGroup();
-
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupIdent);
-    ck_assert_ptr_ne(rg, NULL);
-    rg->deleteFlag = true;
-
-    UA_StatusCode res =
-        UA_Server_enableReaderGroup(server, readerGroupIdent);
-    ck_assert_int_eq(res, UA_STATUSCODE_BADINTERNALERROR);
-
-    res = UA_Server_disableReaderGroup(server, readerGroupIdent);
-    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(server, readerGroupIdent), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableReaderGroup(server, readerGroupIdent), UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, readerGroupIdent), UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
 /* A componentLifecycleCallback that returns a bad statuscode must
@@ -713,8 +690,8 @@ removeCountingCallback(UA_Server *s, const UA_NodeId id,
     return UA_STATUSCODE_GOOD;
 }
 
-/* A deferred delete (sockets still open) completes in later EventLoop
- * iterations. The application is asked only once per component. */
+/* Only socket closure can complete in a later EventLoop iteration.
+ * The application is asked only once per component. */
 START_TEST(DeferredDeleteNotifiesOnce) {
     UA_Server_run_startup(server);
     addMinimalPubSubConnection();
@@ -732,7 +709,7 @@ START_TEST(DeferredDeleteNotifiesOnce) {
     sc->pubSubConfig.componentLifecycleCallback = removeCountingCallback;
     res = UA_Server_removePubSubConnection(server, connectionIdent);
     ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
-    while(psm->connectionsSize > 0) {
+    while(psm->deleteList) {
         UA_fakeSleep(50);
         UA_Server_run_iterate(server, false);
     }
@@ -766,14 +743,14 @@ stateMachineSuite(void) {
     tcase_add_test(tc_wg_state, WriterGroup_UdpAddressBeforeStartup_IsAccepted);
     tcase_add_test(tc_wg_state, WriterGroup_EnableWhileConnectionDisabled_GoesToPaused);
     tcase_add_test(tc_wg_state, WriterGroup_BeforeStateChangeCallbackIsInvoked);
-    tcase_add_test(tc_wg_state, WriterGroup_EnableWhenDeleteFlagSet_Fails);
+    tcase_add_test(tc_wg_state, WriterGroup_EnableAfterRemoval_Fails);
     tcase_add_test(tc_wg_state, AddWriterGroup_InvalidArguments_Rejected);
 
     TCase *tc_rg_state = tcase_create("ReaderGroup state-machine branches");
     tcase_add_checked_fixture(tc_rg_state, setup, teardown);
     tcase_add_test(tc_rg_state, ReaderGroup_EnableWhileConnectionDisabled_GoesToPaused);
     tcase_add_test(tc_rg_state, ReaderGroup_BeforeStateChangeCallbackIsInvoked);
-    tcase_add_test(tc_rg_state, ReaderGroup_EnableWhenDeleteFlagSet_Fails);
+    tcase_add_test(tc_rg_state, ReaderGroup_EnableAfterRemoval_Fails);
     tcase_add_test(tc_rg_state, AddReaderGroup_InvalidArguments_Rejected);
 
     TCase *tc_api = tcase_create("PubSub public-API invalid-arg paths");

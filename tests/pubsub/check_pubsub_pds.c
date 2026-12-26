@@ -461,6 +461,35 @@ START_TEST(RemovePdsStopsOnVetoedWriterRemoval) {
     ck_assert_ptr_eq(dsw->connectedDataSet, pds);
 } END_TEST
 
+static unsigned writerApprovals;
+static UA_StatusCode
+rejectSecondWriter(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                   UA_Boolean removing) {
+    if(removing && type == UA_PUBSUBCOMPONENT_DATASETWRITER && ++writerApprovals == 2)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(RemovePdsChecksAllWritersBeforeDetach) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_NodeId pds = addTestPds("shared");
+    UA_NodeId c = addTestConnection();
+    UA_NodeId first = addTestWriter(addTestWriterGroup(c, "A", 1), pds, "one", 1);
+    UA_NodeId second = addTestWriter(addTestWriterGroup(c, "B", 2), pds, "two", 2);
+    writerApprovals = 0;
+    UA_Server_getConfig(server)->pubSubConfig.componentLifecycleCallback = rejectSecondWriter;
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, pds),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(writerApprovals, 2);
+    ck_assert_ptr_nonnull(UA_DataSetWriter_find(psm, first));
+    ck_assert_ptr_nonnull(UA_DataSetWriter_find(psm, second));
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, pds), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(writerApprovals, 4);
+    ck_assert_ptr_null(UA_DataSetWriter_find(psm, first));
+    ck_assert_ptr_null(UA_DataSetWriter_find(psm, second));
+    UA_Server_getConfig(server)->pubSubConfig.componentLifecycleCallback = NULL;
+} END_TEST
+
 /* The removal takes all connected writers along, over several groups, and
  * leaves the writers of other PDS in place */
 START_TEST(RemovePdsRemovesWritersInDisabledGroups) {
@@ -485,8 +514,8 @@ START_TEST(RemovePdsRemovesWritersInDisabledGroups) {
                      UA_PublishedDataSet_find(psm, pdsB));
 } END_TEST
 
-static UA_NodeId
-addTestUnicastWriterGroup(UA_NodeId connId) {
+static UA_StatusCode
+addUnicastWriterGroup(UA_NodeId connId, UA_NodeId *out) {
     UA_WriterGroupConfig wgc;
     memset(&wgc, 0, sizeof(wgc));
     wgc.name = UA_STRING("WG-Unicast-Remove");
@@ -501,9 +530,13 @@ addTestUnicastWriterGroup(UA_NodeId connId) {
                                &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     UA_ExtensionObject_setValue(&wgc.transportSettings, &transport,
                                &UA_TYPES[UA_TYPES_DATAGRAMWRITERGROUPTRANSPORT2DATATYPE]);
+    return UA_Server_addWriterGroup(server, connId, &wgc, out);
+}
+
+static UA_NodeId
+addTestUnicastWriterGroup(UA_NodeId connId) {
     UA_NodeId wgId;
-    UA_StatusCode rv = UA_Server_addWriterGroup(server, connId, &wgc, &wgId);
-    ck_assert_int_eq(rv, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(addUnicastWriterGroup(connId, &wgId), UA_STATUSCODE_GOOD);
     return wgId;
 }
 
@@ -514,6 +547,47 @@ iteratePubSub(void) {
         UA_Server_run_iterate(server, false);
     }
 }
+
+static UA_NodeId rejectedGroup;
+static size_t rollbackTransitions;
+
+static void
+countRollbackTransitions(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    rollbackTransitions++;
+}
+
+static UA_StatusCode
+rejectPendingGroup(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                UA_Boolean removing) {
+    ck_assert(!removing);
+    ck_assert_uint_eq(type, UA_PUBSUBCOMPONENT_WRITERGROUP);
+    rejectedGroup = id;
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(s), UA_STATUSCODE_BADINVALIDSTATE);
+    UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(s), id);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(wg->sendChannel, 0);
+    s->config.pubSubConfig.beforeStateChangeCallback = countRollbackTransitions;
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+/* Even bulk enable during registration cannot open a dedicated channel.
+ * A veto has no asynchronous cleanup and never refreshes the parent. */
+START_TEST(VetoPreventsWriterGroupActivation) {
+    UA_NodeId connId = addTestConnection();
+    UA_PubSubManager *psm = getPSM(server);
+    rollbackTransitions = 0;
+    server->config.pubSubConfig.componentLifecycleCallback = rejectPendingGroup;
+    UA_StatusCode res = addUnicastWriterGroup(connId, NULL);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_null(UA_WriterGroup_find(psm, rejectedGroup));
+    iteratePubSub();
+    ck_assert_ptr_null(psm->deleteList);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert_ptr_null(UA_WriterGroup_find(psm, rejectedGroup));
+    ck_assert_uint_eq(rollbackTransitions, 0);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connId), UA_STATUSCODE_GOOD);
+} END_TEST
 
 static size_t writerRemovalVetoes;
 static size_t writerRemovalNotifications;
@@ -553,8 +627,54 @@ denyNodeDeletion(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
     return context && !UA_NodeId_equal((const UA_NodeId*)context, &item->nodeId);
 }
 
-/* Groups are removed in reverse creation order. If a later child vetoes
- * removal, a group already released must also be gone from the model. */
+/* A caller may create or replace a DataSet without permission to delete
+ * existing nodes. Neither a failed template nor a staging node may remain. */
+START_TEST(TemplateCleanupWithoutDeleteRights) {
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->accessControl.allowDeleteNode = denyNodeDeletion;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+
+    UA_PublishedVariableDataType variable = {0};
+    variable.publishedVariable = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    variable.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_FieldMetaData field = {0};
+    field.name = UA_STRING("Countdown");
+    field.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_UINT32);
+    field.valueRank = UA_VALUERANK_SCALAR;
+    field.builtInType = UA_NS0ID_DOUBLE; /* Deliberate mismatch */
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Template");
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 1;
+    t->variablesToAdd = &variable;
+    t->metaData.fieldsSize = 1;
+    t->metaData.fields = &field;
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &config, NULL).addResult,
+                      UA_STATUSCODE_BADTYPEMISMATCH);
+    ck_assert_uint_eq(psm->publishedDataSetsSize, 0);
+
+    UA_NodeId id = addTestPds("Template");
+    field.builtInType = UA_NS0ID_UINT32;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->publishedDataSetsSize, 1);
+    field.builtInType = UA_NS0ID_DOUBLE;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_BADTYPEMISMATCH);
+    ck_assert_uint_eq(psm->publishedDataSetsSize, 1);
+    ck_assert_uint_eq(UA_PublishedDataSet_find(psm, id)->dataSetMetaData.fields[0].builtInType,
+                      UA_NS0ID_UINT32);
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, id),
+                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, id), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A late veto keeps earlier siblings registered, including their nodes. */
 START_TEST(ConnectionRemovalStopsOnWriterVeto) {
     UA_NodeId pdsId = addTestPds("PDS");
     UA_NodeId connId = addTestConnection();
@@ -567,8 +687,8 @@ START_TEST(ConnectionRemovalStopsOnWriterVeto) {
                       UA_STATUSCODE_BADUSERACCESSDENIED);
     sc->pubSubConfig.componentLifecycleCallback = NULL;
     UA_NodeClass cls;
-    ck_assert_ptr_null(UA_WriterGroup_find(getPSM(server), released));
-    ck_assert_uint_eq(UA_Server_readNodeClass(server, released, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_ptr_nonnull(UA_WriterGroup_find(getPSM(server), released));
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, released, &cls), UA_STATUSCODE_GOOD);
     ck_assert_ptr_nonnull(UA_WriterGroup_find(getPSM(server), kept));
     ck_assert_uint_eq(UA_Server_readNodeClass(server, kept, &cls), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connId), UA_STATUSCODE_GOOD);
@@ -648,9 +768,9 @@ START_TEST(DeferredWriterGroupDeleteChecksCaller) {
 } END_TEST
 #endif
 
-/* The group has its own socket, so closing it really resumes removal. A
- * previously vetoed writer must be removed without asking about the group again. */
-START_TEST(DeferredWriterGroupDeleteRetriesVetoedWriter) {
+/* Even an admin veto needs a new request. An independent channel close
+ * only acknowledges shutdown and cannot resume management. */
+START_TEST(WriterGroupVetoRequiresExplicitRetry) {
     UA_PubSubManager *psm = getPSM(server);
     UA_NodeId pdsId = addTestPds("PDS-Deferred-Veto");
     UA_NodeId connId = addTestConnection();
@@ -666,12 +786,17 @@ START_TEST(DeferredWriterGroupDeleteRetriesVetoedWriter) {
     setWriterRemovalVetoes(1);
     ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId),
                      UA_STATUSCODE_BADUSERACCESSDENIED);
-    ck_assert(wg->deleteFlag && wg->sendChannel != 0);
+    ck_assert_uint_ne(wg->sendChannel, 0);
     ck_assert_uint_eq(wg->writersCount, 1);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
+    iteratePubSub();
+    ck_assert_uint_eq(writerRemovalNotifications, 1);
+    ck_assert_ptr_nonnull(UA_DataSetWriter_find(psm, dswId));
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
     iteratePubSub();
     ck_assert_ptr_null(UA_WriterGroup_find(psm, wgId));
     ck_assert_ptr_null(UA_DataSetWriter_find(psm, dswId));
-    ck_assert_uint_eq(groupRemovalNotifications, 1);
+    ck_assert_uint_eq(groupRemovalNotifications, 2);
     ck_assert_uint_eq(writerRemovalNotifications, 2);
     ck_assert_uint_eq(pds->configurationFreezeCounter, 0);
     ck_assert_int_eq(UA_Server_removePublishedDataSet(server, pdsId), UA_STATUSCODE_GOOD);
@@ -697,7 +822,9 @@ START_TEST(WriterGroupDeletePreservesVetoedWriter) {
                      UA_STATUSCODE_BADUSERACCESSDENIED);
     iteratePubSub();
     ck_assert_ptr_eq(UA_WriterGroup_find(psm, wgId), wg);
-    ck_assert(wg->deleteFlag && wg->sendChannel == 0);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
+    iteratePubSub();
+    ck_assert_uint_eq(wg->sendChannel, 0);
     ck_assert_uint_eq(wg->writersCount, 1);
     UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
     ck_assert_ptr_nonnull(dsw);
@@ -712,7 +839,7 @@ START_TEST(WriterGroupDeletePreservesVetoedWriter) {
     ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
     ck_assert_ptr_null(UA_WriterGroup_find(psm, wgId));
     ck_assert_ptr_null(UA_DataSetWriter_find(psm, dswId));
-    ck_assert_uint_eq(groupRemovalNotifications, 1);
+    ck_assert_uint_eq(groupRemovalNotifications, 3);
     ck_assert_uint_eq(pds->configurationFreezeCounter, 0);
     ck_assert_int_eq(UA_Server_removePublishedDataSet(server, pdsId), UA_STATUSCODE_GOOD);
     UA_Server_getConfig(server)->pubSubConfig.componentLifecycleCallback = NULL;
@@ -729,17 +856,18 @@ START_TEST(DeferredWriterGroupDeleteRejectsNewWriters) {
     ck_assert(wg->sendChannel != 0);
     setWriterRemovalVetoes(0);
     ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
-    ck_assert(wg->deleteFlag && wg->sendChannel != 0);
+    ck_assert_ptr_null(UA_WriterGroup_find(psm, wgId));
+    ck_assert_ptr_nonnull(psm->deleteList);
 
     UA_DataSetWriterConfig dswc;
     memset(&dswc, 0, sizeof(dswc));
     dswc.name = UA_STRING("DSW-Late");
     dswc.dataSetWriterId = 1;
     ck_assert_int_eq(UA_Server_addDataSetWriter(server, wgId, pdsId, &dswc, NULL),
-                     UA_STATUSCODE_BADINVALIDSTATE);
-    ck_assert_uint_eq(wg->writersCount, 0);
+                     UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_PubSubConnection_find(psm, connId)->writerGroupsSize, 0);
     ck_assert_uint_eq(UA_PublishedDataSet_find(psm, pdsId)->configurationFreezeCounter, 0);
-    ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_BADNOTFOUND);
     iteratePubSub();
     ck_assert_ptr_null(UA_WriterGroup_find(psm, wgId));
     ck_assert_uint_eq(groupRemovalNotifications, 1);
@@ -777,6 +905,7 @@ START_TEST(DeferredWriterGroupVetoCompletesManagerStop) {
     setWriterRemovalVetoes(100);
     ck_assert_int_eq(UA_Server_removeWriterGroup(server, wgId),
                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
     lockServer(server);
     UA_PubSubManager_asyncStop(psm);
     unlockServer(server);
@@ -844,13 +973,16 @@ int main(void) {
     tcase_add_test(tc_pds_extra, GetPublishedDataSetConfigInvalidArgs);
     tcase_add_test(tc_pds_extra, RemovePdsWithWriterInEnabledGroupFails);
     tcase_add_test(tc_pds_extra, RemovePdsStopsOnVetoedWriterRemoval);
+    tcase_add_test(tc_pds_extra, RemovePdsChecksAllWritersBeforeDetach);
     tcase_add_test(tc_pds_extra, RemovePdsRemovesWritersInDisabledGroups);
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    tcase_add_test(tc_pds_extra, TemplateCleanupWithoutDeleteRights);
     tcase_add_test(tc_pds_extra, ConnectionRemovalStopsOnWriterVeto);
     tcase_add_loop_test(tc_pds_extra, DeniedRemovalPreservesWriters, 0, 2);
     tcase_add_test(tc_pds_extra, DeferredWriterGroupDeleteChecksCaller);
 #endif
-    tcase_add_test(tc_pds_extra, DeferredWriterGroupDeleteRetriesVetoedWriter);
+    tcase_add_test(tc_pds_extra, VetoPreventsWriterGroupActivation);
+    tcase_add_test(tc_pds_extra, WriterGroupVetoRequiresExplicitRetry);
     tcase_add_loop_test(tc_pds_extra, WriterGroupDeletePreservesVetoedWriter, 0, 2);
     tcase_add_test(tc_pds_extra, DeferredWriterGroupDeleteRejectsNewWriters);
     tcase_add_test(tc_pds_extra, DeferredWriterGroupVetoCompletesManagerStop);

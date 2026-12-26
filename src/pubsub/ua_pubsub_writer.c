@@ -87,8 +87,7 @@ UA_DataSetWriter_settle(UA_DataSetWriter *dsw) {
 static UA_StatusCode
 validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
                      const UA_DataSetWriter *current,
-                     const UA_DataSetWriterConfig *dswConfig, UA_Boolean heartbeat,
-                     UA_DataSetWriter **prev) {
+                     const UA_DataSetWriterConfig *dswConfig, UA_Boolean heartbeat) {
     /* Make checks for a heartbeat */
     if(heartbeat && dswConfig->keyFrameCount != 1) {
         UA_LOG_WARNING_PUBSUB(psm->logging, wg,
@@ -119,29 +118,16 @@ validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
             return UA_STATUSCODE_BADNOTSUPPORTED;
     }
 
-    /* Keep equal, unassigned ids in insertion order. Nonzero ids must
-     * be unique within the group. */
-    *prev = NULL;
+    /* Nonzero ids must be unique within the group */
     UA_DataSetWriter *other;
     LIST_FOREACH(other, &wg->writers, listEntry) {
         if(other == current)
             continue;
-        if(other->config.dataSetWriterId > dswConfig->dataSetWriterId)
-            break;
         if(dswConfig->dataSetWriterId != 0 &&
            other->config.dataSetWriterId == dswConfig->dataSetWriterId)
             return UA_STATUSCODE_BADCONFIGURATIONERROR;
-        *prev = other;
     }
     return UA_STATUSCODE_GOOD;
-}
-
-static void
-insertWriter(UA_WriterGroup *wg, UA_DataSetWriter *dsw, UA_DataSetWriter *prev) {
-    if(prev)
-        LIST_INSERT_AFTER(prev, dsw, listEntry);
-    else
-        LIST_INSERT_HEAD(&wg->writers, dsw, listEntry);
 }
 
 UA_StatusCode
@@ -157,9 +143,7 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
     if(!wg)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    /* A disabled group may still be waiting for its transport channel to close
-     * or for an existing writer's removal to be approved. */
-    if(wg->deleteFlag)
+    if(UA_PubSubComponent_checkUsable(psm, &wg->head) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     if(UA_PubSubState_isEnabled(wg->head.state)) {
@@ -169,9 +153,8 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
     }
 
-    UA_DataSetWriter *prev;
     UA_StatusCode res = validateWriterConfig(psm, wg, NULL, dswConfig,
-                                             UA_NodeId_isNull(&dataSet), &prev);
+                                             UA_NodeId_isNull(&dataSet));
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -185,6 +168,8 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
                                   "The PublishedDataSet was not found");
             return UA_STATUSCODE_BADNOTFOUND;
         }
+        if(UA_PubSubComponent_checkUsable(psm, &pds->head) != UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
     UA_DataSetWriter *dsw = (UA_DataSetWriter *)
@@ -235,7 +220,14 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
         dsw->connectedDataSet = NULL;
     }
 
-    insertWriter(wg, dsw, prev);
+    /* Keep the order of the creation */
+    UA_DataSetWriter *last = LIST_FIRST(&wg->writers);
+    while(last && LIST_NEXT(last, listEntry))
+        last = LIST_NEXT(last, listEntry);
+    if(last)
+        LIST_INSERT_AFTER(last, dsw, listEntry);
+    else
+        LIST_INSERT_HEAD(&wg->writers, dsw, listEntry);
     wg->writersCount++;
 
     /* Add to the information model */
@@ -244,7 +236,7 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
         addDataSetWriterRepresentation(psm->drv.server, dsw));
     if(res != UA_STATUSCODE_GOOD) {
         /* Do not leave a linked writer behind for a failed creation */
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsw->head);
+        UA_PubSubComponent_remove(psm, &dsw->head);
         return res;
     }
 #else
@@ -285,56 +277,10 @@ clearLastSamples(UA_DataSetWriter *dsw) {
     dsw->lastSamplesCount = 0;
 }
 
-UA_StatusCode
-UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_WriterGroup *wg = dsw->linkedWriterGroup;
-    UA_assert(wg);
-
-    /* Check if the WriterGroup is enabled. Disallow removal in that case. */
-    if(UA_PubSubState_isEnabled(wg->head.state)) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, dsw,
-                              "Removal of the DataSetWriter not possible while "
-                              "the WriterGroup is enabled");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    if(!wg->deleteFlag) {
-        UA_StatusCode res = checkPubSubNodeRemoval(psm, dsw->head.identifier);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-#endif
-
-    /* Check with the application if we can remove */
-    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &dsw->head, true);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    /* Disable and signal to the application */
-    UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_DISABLED);
-
-    /* Remove from information model */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    res = deletePubSubNode(psm, dsw->head.identifier);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-#endif
-
-    /* Remove DataSetWriter from group */
-    LIST_REMOVE(dsw, listEntry);
-    wg->writersCount--;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, dsw, "Writer deleted");
-
+void
+UA_DataSetWriter_clear(UA_DataSetWriter *dsw) {
     clearLastSamples(dsw);
     UA_DataSetWriterConfig_clear(&dsw->config);
-    UA_PubSubComponentHead_clear(&dsw->head);
-    UA_free(dsw);
-
-    return UA_STATUSCODE_GOOD;
 }
 
 /*********************************************************/
@@ -358,7 +304,8 @@ matchesRawType(const UA_FieldMetaData *fmd, const UA_DataType *type) {
 }
 
 /* Read all fields before looking at the values. The evaluation of the values then
- * runs without callbacks. */
+ * runs without callbacks. A read callback can add and remove fields. Then the
+ * values no longer belong to the fields and are dropped. */
 static UA_StatusCode
 readFields(UA_PubSubManager *psm, UA_DataSetWriter *dsw, UA_DataSetMessage *dsm) {
     dsm->header.dataSetMessageValid = true;
@@ -376,9 +323,12 @@ readFields(UA_PubSubManager *psm, UA_DataSetWriter *dsw, UA_DataSetMessage *dsm)
     size_t counter = 0;
     UA_DataSetField *field;
     TAILQ_FOREACH(field, &pds->fields, listEntry) {
+        if(counter == dsm->fieldCount)
+            break; /* Added in a callback */
         UA_PubSubDataSetField_sampleValue(psm, field, &dsm->data.keyFrameFields[counter++]);
     }
-    return UA_STATUSCODE_GOOD;
+    return (pds->fieldSize == dsm->fieldCount) ?
+        UA_STATUSCODE_GOOD : UA_STATUSCODE_GOODNODATA;
 }
 
 static UA_StatusCode
@@ -684,18 +634,11 @@ sampleWriter(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsw->head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    /* Reading a source can disable the writer, which releases its own hold.
-     * Keep the DataSet and its fields until all samples are taken. */
-    UA_PublishedDataSet *pds = dsw->connectedDataSet;
-    if(pds)
-        pds->configurationFreezeCounter++;
     prepareHeader(psm, dsw, &dsm->header);
     res = readFields(psm, dsw, dsm);
     if(res == UA_STATUSCODE_GOOD)
         res = layoutOnly ? prepareKeyFrame(psm, dsw, dsm) :
             preparePublication(psm, dsw, dsm);
-    if(pds)
-        pds->configurationFreezeCounter--;
     popSession(server);
     if(res != UA_STATUSCODE_GOOD)
         UA_DataSetMessage_clear(dsm);
@@ -777,7 +720,7 @@ UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId) {
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, dswId);
     UA_StatusCode res = (dsw) ?
-        UA_DataSetWriter_remove(psm, dsw) : UA_STATUSCODE_BADNOTFOUND;
+        UA_PubSubComponent_requestRemove(psm, &dsw->head) : UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
     return res;
 }
@@ -797,6 +740,11 @@ UA_Server_updateDataSetWriterConfig(UA_Server *server, const UA_NodeId dswId,
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
+    if(dsw->head.deleteFlag) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+
     if(UA_PubSubState_isEnabled(dsw->head.state)) {
         UA_LOG_ERROR_PUBSUB(psm->logging, dsw,
                             "The DataSetWriter must be disabled to update the config");
@@ -804,20 +752,15 @@ UA_Server_updateDataSetWriterConfig(UA_Server *server, const UA_NodeId dswId,
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    UA_WriterGroup *wg = dsw->linkedWriterGroup;
-    UA_DataSetWriter *prev;
-    UA_StatusCode res = validateWriterConfig(psm, wg, dsw, config,
-                                             !dsw->connectedDataSet, &prev);
-    UA_DataSetWriterConfig newConfig;
+    UA_StatusCode res = validateWriterConfig(psm, dsw->linkedWriterGroup, dsw, config,
+                                             !dsw->connectedDataSet);
+    UA_DataSetWriterConfig next;
     if(res == UA_STATUSCODE_GOOD)
-        res = UA_DataSetWriterConfig_copy(config, &newConfig);
+        res = UA_DataSetWriterConfig_copy(config, &next);
     if(res == UA_STATUSCODE_GOOD) {
-        if(newConfig.dataSetWriterId != dsw->config.dataSetWriterId) {
-            LIST_REMOVE(dsw, listEntry);
-            insertWriter(wg, dsw, prev);
-        }
         UA_DataSetWriterConfig_clear(&dsw->config);
-        dsw->config = newConfig;
+        dsw->config = next;
+        psm->configChanges++;
         /* The new writer settings may change the period or field encoding. */
         dsw->intervalsUntilKeyFrame = 0;
     }

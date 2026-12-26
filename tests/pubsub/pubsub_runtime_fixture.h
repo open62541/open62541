@@ -86,9 +86,7 @@ failOnResume(UA_Server *s, UA_NodeId id, void *context,
     return UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
 }
 
-static void setup(void) {
-    server = UA_Server_newForUnitTest();
-    ck_assert_ptr_nonnull(server);
+static void addReaderComponents(void) {
     UA_PubSubConnectionConfig cc;
     memset(&cc, 0, sizeof(cc));
     cc.name = UA_STRING("connection");
@@ -120,10 +118,12 @@ static void setup(void) {
         UA_ACCESSLEVELMASK_STATUSWRITE | UA_ACCESSLEVELMASK_TIMESTAMPWRITE;
     UA_Int32 initial = 123;
     UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
-    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+    /* The memory sanitizer detects the use of a string id after the release */
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_STRING(1, "target"),
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "target"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-        attr, NULL, &targetId), UA_STATUSCODE_GOOD);
+        attr, NULL, NULL), UA_STATUSCODE_GOOD);
+    targetId = UA_NODEID_STRING(1, "target");
     UA_FieldTargetDataType target;
     UA_FieldTargetDataType_init(&target);
     target.targetNodeId = targetId;
@@ -137,6 +137,12 @@ static void setup(void) {
     readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     reader->hasReceived = true;
     reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+}
+
+static void setup(void) {
+    server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    addReaderComponents();
 }
 
 static void
@@ -161,7 +167,7 @@ addInteger(char *name, UA_Int32 number) {
 }
 
 static void teardown(void) {
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 static void

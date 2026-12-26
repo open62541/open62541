@@ -139,7 +139,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connection);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
-    if(c->deleteFlag)
+    if(UA_PubSubComponent_checkUsable(psm, &c->head) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     /* Validate messageSettings type */
@@ -176,7 +176,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     UA_WITH_PUBSUB_OWNER(psm->drv.server, res,
         addWriterGroupRepresentation(psm->drv.server, wg));
     if(res != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
+        UA_PubSubComponent_remove(psm, &wg->head);
         return res;
     }
 #else
@@ -194,7 +194,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg,
                             "Could not validate the connection parameters");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
+        UA_PubSubComponent_remove(psm, &wg->head);
         return res;
     }
 
@@ -204,7 +204,7 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
         res = writerGroupAttachSKSKeystorage(psm, wg);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
+            UA_PubSubComponent_remove(psm, &wg->head);
             return res;
         }
     }
@@ -233,110 +233,9 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     return UA_STATUSCODE_GOOD;
 }
 
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-UA_StatusCode
-checkWriterGroupRemoval(UA_PubSubManager *psm, UA_WriterGroup *wg) {
-    UA_StatusCode res = checkPubSubNodeRemoval(psm, wg->head.identifier);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    UA_DataSetWriter *dsw;
-    LIST_FOREACH(dsw, &wg->writers, listEntry) {
-        res = checkPubSubNodeRemoval(psm, dsw->head.identifier);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-    return UA_STATUSCODE_GOOD;
-}
-#endif
-
-UA_StatusCode
-UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_PubSubConnection *connection = wg->linkedConnection;
-    UA_assert(connection);
-
-    UA_StatusCode res;
-    if(wg->deleteFlag == UA_WG_DELETE_WAIT_CHANNEL)
-        goto finalize;
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    if(!connection->deleteFlag) {
-        res = checkWriterGroupRemoval(psm, wg);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-#endif
-
-    /* Ask only once for the group. Remaining writers still need to be removed
-     * when a channel-close callback or an explicit retry resumes deletion. */
-    if(!wg->deleteFlag) {
-        res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &wg->head, true);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
-    /* Disable (and disconnect) and set the deleteFlag. This prevents a
-     * reconnect and triggers the deletion when the last open socket is
-     * closed. */
-    wg->deleteFlag = UA_WG_DELETE_WRITERS;
-    res = UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
-    if(res != UA_STATUSCODE_GOOD) {
-        wg->deleteFlag = UA_WG_DELETE_NONE;
-        return res;
-    }
-
-    /* A veto must leave the group linked so the writer remains reachable and
-     * can release its PublishedDataSet's configuration freeze on a later retry. */
-    UA_DataSetWriter *dsw, *dsw_tmp;
-    LIST_FOREACH_SAFE(dsw, &wg->writers, listEntry, dsw_tmp) {
-        res = UA_DataSetWriter_remove(psm, dsw);
-        if(res != UA_STATUSCODE_GOOD) {
-            /* Only an admin request may retry a veto from a channel callback. */
-            if(currentSession(psm->drv.server) != &psm->drv.server->adminSession)
-                wg->deleteFlag = UA_WG_DELETE_NONE;
-            return res;
-        }
-    }
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    res = deletePubSubNode(psm, wg->head.identifier);
-    if(res != UA_STATUSCODE_GOOD) {
-        wg->deleteFlag = UA_WG_DELETE_NONE;
-        return res;
-    }
-#endif
-    wg->deleteFlag = UA_WG_DELETE_WAIT_CHANNEL;
-
-    if(wg->config.securityPolicy && wg->securityPolicyContext) {
-        UA_PubSubSecurityPolicy *sp = wg->config.securityPolicy;
-        sp->deleteGroupContext(sp, wg->securityPolicyContext);
-        wg->securityPolicyContext = NULL;
-    }
-
-#ifdef UA_ENABLE_PUBSUB_SKS
-    if(wg->keyStorage) {
-        UA_PubSubKeyStorage_detachKeyStorage(psm, wg->keyStorage);
-        wg->keyStorage = NULL;
-    }
-#endif
-
- finalize:
-    if(wg->sendChannel == 0) {
-        /* Unlink from the connection */
-        LIST_REMOVE(wg, listEntry);
-        connection->writerGroupsSize--;
-        wg->linkedConnection = NULL;
-
-        UA_LOG_INFO_PUBSUB(psm->logging, wg, "WriterGroup deleted");
-
-        UA_WriterGroupConfig_clear(&wg->config);
-        UA_PubSubComponentHead_clear(&wg->head);
-        UA_free(wg);
-    }
-
-    /* Update the connection state */
-    UA_PubSubConnection_setPubSubState(psm, connection, connection->head.state);
-
-    return UA_STATUSCODE_GOOD;
+void
+UA_WriterGroup_clear(UA_WriterGroup *wg) {
+    UA_WriterGroupConfig_clear(&wg->config);
 }
 
 UA_StatusCode
@@ -641,8 +540,8 @@ writerOffset(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
 }
 
 /* Use the DataSetWriterIds if the DataSetOrdering requires it. Otherwise follow
- * the number and offset of the writers (Part 14, 6.3.1.1.3). */
-static UA_UInt32
+ * the number and offset of the writers first (Part 14, 6.3.1.1.3). */
+static UA_UInt64
 payloadOrder(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
     const UA_UadpWriterGroupMessageDataType *wgm = uadpGroupSettings(wg);
     if(wgm && wgm->dataSetOrdering != UA_DATASETORDERINGTYPE_UNDEFINED)
@@ -650,7 +549,8 @@ payloadOrder(const UA_WriterGroup *wg, const UA_DataSetWriter *dsw) {
     /* Zero wraps around and comes last */
     UA_UInt16 number = (UA_UInt16)(writerNumber(wg, dsw) - 1);
     UA_UInt16 offset = (UA_UInt16)(writerOffset(wg, dsw) - 1);
-    return ((UA_UInt32)number << 16) | offset;
+    return ((UA_UInt64)number << 32) | ((UA_UInt64)offset << 16) |
+        dsw->config.dataSetWriterId;
 }
 
 /* Insertion sort. Keeps the order of writers without a preference. */
@@ -658,7 +558,7 @@ static void
 sortWriters(const UA_WriterGroup *wg, UA_DataSetWriter **writers, size_t count) {
     for(size_t i = 1; i < count; i++) {
         UA_DataSetWriter *key = writers[i];
-        UA_UInt32 order = payloadOrder(wg, key);
+        UA_UInt64 order = payloadOrder(wg, key);
         size_t j = i;
         for(; j > 0 && payloadOrder(wg, writers[j - 1]) > order; j--)
             writers[j] = writers[j - 1];
@@ -1092,8 +992,7 @@ canAppend(const WriterLayout *layout, UA_DataSetWriter *const *batch, size_t cou
 /* Compact the samples and their writers together, including zero ids. */
 static size_t
 sampleWriters(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter **writers,
-              UA_DataSetMessage *dsmStore, size_t selectedWriters,
-              UA_NodeId **failed, size_t *failedSize) {
+              UA_DataSetMessage *dsmStore, size_t selectedWriters) {
     size_t sampled = 0;
     for(size_t i = 0; i < selectedWriters; i++) {
         UA_DataSetWriter *dsw = writers[i];
@@ -1107,8 +1006,7 @@ sampleWriters(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter **writ
         if(res != UA_STATUSCODE_GOODNODATA) {
             UA_LOG_ERROR_PUBSUB(psm->logging, dsw,
                                 "PubSub Publish: DataSetMessage creation failed");
-            UA_Array_appendCopy((void**)failed, failedSize, &dsw->head.identifier,
-                                &UA_TYPES[UA_TYPES_NODEID]);
+            dsw->publishFailed = true;
         }
         /* Subscribers expect a message at the offset. An empty message is
          * marked as invalid. */
@@ -1193,15 +1091,6 @@ sendBatches(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter **writer
 
 static void
 publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
-    /* Find the connection associated with the writer */
-    UA_PubSubConnection *connection = wg->linkedConnection;
-    if(!connection) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, wg,
-                            "Publish failed. PubSubConnection invalid");
-        UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_ERROR);
-        return;
-    }
-
     /* Snapshot in payload order. A callback can disable a writer and even
      * re-enable it, but it can only join again next cycle. */
     UA_DataSetWriter *stackWriters[UA_DATASETMESSAGE_STACK_CAPACITY];
@@ -1217,8 +1106,6 @@ publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     size_t selectedWriters = selectWriters(wg, writers, writersCount, true);
     UA_DataSetMessage stackMessages[UA_DATASETMESSAGE_STACK_CAPACITY];
     UA_DataSetMessage *dsmStore = stackMessages;
-    UA_NodeId *failed = NULL;
-    size_t failedSize = 0;
     if(selectedWriters == 0 || selectedWriters > writersCount) {
         UA_LOG_WARNING_PUBSUB(psm->logging, wg, "Cannot publish -- No Writers are enabled");
         goto cleanup;
@@ -1232,8 +1119,7 @@ publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
     }
 
     wg->publishing = true;
-    size_t sampled = sampleWriters(psm, wg, writers, dsmStore, selectedWriters,
-                                   &failed, &failedSize);
+    size_t sampled = sampleWriters(psm, wg, writers, dsmStore, selectedWriters);
     sendBatches(psm, wg, writers, dsmStore, sampled);
     wg->publishing = false;
 
@@ -1242,15 +1128,6 @@ publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
         UA_free(dsmStore);
     if(writers != stackWriters)
         UA_free(writers);
-
-    /* Report failures last. The application can remove the writers and the
-     * WriterGroup in the notification. */
-    for(size_t i = 0; i < failedSize; i++) {
-        UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, failed[i]);
-        if(dsw)
-            reportFailure(psm, &dsw->head);
-    }
-    UA_Array_delete(failed, failedSize, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
 /* Shared by the manual and the periodic trigger. A WriterGroup finishes its
@@ -1264,6 +1141,16 @@ triggerPublish(UA_PubSubManager *psm, UA_WriterGroup *wg) {
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
     publishWriterGroup(psm, wg);
+
+    /* Report failures last. Then a notification cannot cancel the messages of
+     * the other writers. */
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry) {
+        UA_Boolean failed = dsw->publishFailed;
+        dsw->publishFailed = false;
+        if(failed)
+            reportFailure(psm, &dsw->head);
+    }
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1320,7 +1207,7 @@ WriterGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                           void *application, void **connectionContext,
                           UA_ConnectionState state, const UA_KeyValueMap *params,
                           UA_ByteString msg) {
-    if(!connectionContext)
+    if(!connectionContext || !*connectionContext)
         return;
 
     /* Get the context pointers */
@@ -1330,24 +1217,25 @@ WriterGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     lockServer(server);
 
-    /* This is the last callback for the channel. Detach it before checking
-     * whether a pending deletion can complete. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
         UA_Boolean closing = wg->sendChannel == connectionId;
         if(closing)
             wg->sendChannel = 0;
 
-        /* Complete pending removal, or recover an unexpected close. A
-         * synchronous close is already part of the current transition. */
-        if(closing && wg->deleteFlag)
-            UA_WriterGroup_remove(psm, wg);
+        if(wg->head.deleteFlag)
+            UA_PubSubManager_scheduleDelete(psm);
         else if(!wg->head.stateChangeDepth &&
                 wg->head.state == UA_PUBSUBSTATE_OPERATIONAL)
             UA_WriterGroup_setPubSubState(psm, wg, wg->head.state);
 
-        /* The last socket is closed even if a child veto kept the group alive. */
         UA_PubSubManager_checkStopped(psm);
 
+        unlockServer(server);
+        return;
+    }
+
+    /* The transport can deliver a final packet before confirming close. */
+    if(wg->head.deleteFlag) {
         unlockServer(server);
         return;
     }
@@ -1356,6 +1244,7 @@ WriterGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     if(wg->sendChannel && wg->sendChannel != connectionId) {
         UA_LOG_WARNING_PUBSUB(psm->logging, wg,
                               "WriterGroup is already bound to a different channel");
+        UA_PubSubChannel_reject(cm, connectionId, connectionContext);
         unlockServer(server);
         return;
     }
@@ -1604,7 +1493,7 @@ UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId writerGroup) {
     UA_PubSubManager *psm = getPSM(server);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
     if(wg)
-        res = UA_WriterGroup_remove(psm, wg);
+        res = UA_PubSubComponent_requestRemove(psm, &wg->head);
     else
         res = UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
@@ -1731,6 +1620,11 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
+    if(wg->head.deleteFlag) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+
     if(UA_PubSubState_isEnabled(wg->head.state)) {
         UA_LOG_ERROR_PUBSUB(psm->logging, wg,
                             "The WriterGroup must be disabled to update the config");
@@ -1786,8 +1680,15 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     }
 #endif
 
-    /* Clean up and return */
+    /* The keys belong to the previous policy. The group needs new ones. */
+    if(wg->config.securityPolicy != oldConfig.securityPolicy) {
+        UA_PubSubSecurityPolicy_releaseContext(oldConfig.securityPolicy,
+                                               &wg->securityPolicyContext);
+        wg->securityTokenId = 0;
+    }
+
     UA_WriterGroupConfig_clear(&oldConfig);
+    psm->configChanges++;
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 
@@ -1859,14 +1760,19 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
     ctx.eo.metaData = emd;
     ctx.eo.metaDataSize = count;
 
-    /* Validate the DataSetWriters and generate their DataSetMessage */
     size_t msgSize;
     size_t dsmCount = 0;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     UA_DataSetMessage dsmStore[UA_NETWORKMESSAGE_MAXMESSAGECOUNT] = {0};
+    size_t configChanges = psm->configChanges;
     while(dsmCount < count) {
         res = UA_DataSetWriter_sampleKeyFrame(psm, writers[dsmCount], &dsmStore[dsmCount]);
         dsmCount++;
+        /* A read callback can remove the group or change the layout */
+        if(wg->head.deleteFlag)
+            res = UA_STATUSCODE_BADNOTFOUND;
+        else if(psm->configChanges != configChanges)
+            res = UA_STATUSCODE_BADINVALIDSTATE;
         if(res != UA_STATUSCODE_GOOD)
             goto cleanup;
     }
@@ -1954,9 +1860,8 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
     if(res != UA_STATUSCODE_GOOD)
         UA_PubSubOffsetTable_clear(ot);
 
-    for(size_t i = 0; i < dsmCount; i++) {
+    for(size_t i = 0; i < dsmCount; i++)
         UA_DataSetMessage_clear(&dsmStore[i]);
-    }
 
     unlockServer(server);
 

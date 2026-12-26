@@ -33,7 +33,9 @@ START_TEST(StandaloneMappingUpdate) {
         update.sessionId = newSession();
     } else if(_i == 1) {
         target = addInteger("replacement", 0);
-        update.subscribedDataSet.target.targetVariables[0].targetNodeId = target;
+        UA_NodeId *old = &update.subscribedDataSet.target.targetVariables[0].targetNodeId;
+        UA_NodeId_clear(old);
+        *old = target;
     } else {
         target = targetId;
         update.dataSetMetaData.configurationVersion.minorVersion++;

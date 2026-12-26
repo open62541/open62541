@@ -860,6 +860,13 @@ leaveSessionCallback(UA_Server *server, UA_CallbackContext saved) {
     server->sessionPopLimit = saved.sessionLimit;
 }
 
+/* An application callback or an operation in a pushed session is on the call
+ * stack. The code below it can continue to use its data. */
+static UA_INLINE UA_Boolean
+insideCallback(const UA_Server *server) {
+    return server->sessionPopLimit != 0;
+}
+
 #define UA_SESSION_CALLBACK(server, call) do {                       \
     UA_CallbackContext savedContext = enterSessionCallback(server);  \
     (void)(call);                                                    \
@@ -1403,8 +1410,9 @@ UA_StatusCode
 recursiveCallConstructors(UA_Server *server, const UA_NodeId *nodeId,
                           const UA_Node *type);
 
-void
-rollbackNode(UA_Server *server, UA_NodeId nodeId);
+/* Undo registration internally. With a driver, preserve transferred roots. */
+UA_StatusCode
+rollbackNode(UA_Server *server, UA_NodeId nodeId, const UA_Driver *driver);
 
 UA_StatusCode
 finishMethodNode(UA_Server *server, const UA_MethodNode *method,

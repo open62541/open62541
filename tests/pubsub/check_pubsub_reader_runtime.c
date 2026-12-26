@@ -219,6 +219,33 @@ START_TEST(FailedReaderActivation) {
     UA_PubSubManager_asyncStop(getPSM(server));
 } END_TEST
 
+static unsigned fallbackWrites;
+
+static void
+remapDuringFallback(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                    const UA_NodeId *nodeId, void *nodeContext,
+                    const UA_NumericRange *range, const UA_DataValue *value) {
+    fallbackWrites++;
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(s, id, &reader->config),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(s, id, 0, NULL),
+                      UA_STATUSCODE_GOOD);
+}
+
+/* The reader is already disabled when writing fallback values. The remaining
+ * writes end when a callback replaces the mapping. */
+START_TEST(ReplaceFallbackTargets) {
+    UA_ValueSourceNotifications n = {NULL, remapDuringFallback};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    fallbackWrites = 0;
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(fallbackWrites, 1);
+    ck_assert_uint_eq(reader->config.subscribedDataSet.target.targetVariablesSize, 0);
+} END_TEST
+
 static UA_ByteString newerPacket;
 
 static void
@@ -227,9 +254,6 @@ receiveDuringActivation(UA_Server *s, UA_NodeId id, UA_PubSubState state,
     if(state != UA_PUBSUBSTATE_OPERATIONAL || !UA_NodeId_equal(&id, &reader->head.identifier))
         return;
     s->config.pubSubConfig.stateChangeCallback = NULL;
-    ck_assert_uint_eq(UA_Server_removeDataSetReader(s, id), UA_STATUSCODE_BADINVALIDSTATE);
-    ck_assert_uint_eq(UA_Server_removeReaderGroup(s, readerGroup->head.identifier),
-                      UA_STATUSCODE_BADINVALIDSTATE);
     injectPacket(newerPacket);
     /* Activation belongs to the outer packet. Neither packet has written yet. */
     assertTarget(true, 123, UA_STATUSCODE_GOOD);
@@ -304,7 +328,7 @@ START_TEST(MixedTargetHistory) {
     tv[1].overrideValueHandling = UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE;
     UA_TargetVariablesDataType targets = {2, tv};
     reader->head.state = UA_PUBSUBSTATE_DISABLED;
-    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(getPSM(server), reader, &targets), UA_STATUSCODE_GOOD);
     reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     UA_ByteString packet = encodeFields(0, 1, 11, false, 2);
     injectPacket(packet);
@@ -320,7 +344,7 @@ START_TEST(MixedTargetHistory) {
     assertTarget(false, 0, UA_STATUSCODE_BADOUTOFSERVICE);
     assertNode(other, true, 111, UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE);
     tv[1].overrideValueHandling = UA_OVERRIDEVALUEHANDLING_DISABLED;
-    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(getPSM(server), reader, &targets), UA_STATUSCODE_GOOD);
     ck_assert_ptr_null(reader->lastUsableValues);
     ck_assert_uint_eq(reader->lastUsableValuesSize, 0);
 } END_TEST
@@ -343,7 +367,7 @@ START_TEST(NestedTargetWrite) {
             UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE;
     UA_TargetVariablesDataType targets = {2, tv};
     reader->head.state = UA_PUBSUBSTATE_DISABLED;
-    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(getPSM(server), reader, &targets), UA_STATUSCODE_GOOD);
     reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
 
     UA_ValueSourceNotifications n = {NULL, receiveDuringWrite};
@@ -473,9 +497,6 @@ injectFromFirstGroup(UA_Server *s, const UA_NodeId *sessionId, void *sessionCont
     targetWrites++;
     ck_assert_int_eq(*(UA_Int32*)value->value.data, (UA_Int32)targetWrites * 11);
     if(targetWrites == 1) {
-        UA_NodeId id = readerGroup->linkedConnection->head.identifier;
-        ck_assert_uint_eq(UA_Server_removePubSubConnection(s, id),
-                          UA_STATUSCODE_BADINVALIDSTATE);
         injectPacket(newerPacket);
         /* The second group has yet to see even the first packet. */
         assertTarget(true, 123, UA_STATUSCODE_GOOD);
@@ -525,6 +546,47 @@ START_TEST(NestedGroupDelivery) {
 } END_TEST
 
 static unsigned stopAt;
+
+static void
+removeDuringWrite(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext,
+                  const UA_NumericRange *range, const UA_DataValue *value) {
+    if(!value->hasValue || !value->value.data)
+        return;
+    targetWrites++;
+    UA_NodeId group = readerGroup->head.identifier;
+    injectPacket(newerPacket); /* Dropped, as its target is removed */
+    UA_StatusCode res;
+    if(stopAt == 0) {
+        ck_assert_uint_eq(UA_Server_disableReaderGroup(s, group), UA_STATUSCODE_GOOD);
+        res = UA_Server_removeDataSetReader(s, reader->head.identifier);
+    } else if(stopAt == 1) {
+        res = UA_Server_removeReaderGroup(s, group);
+    } else {
+        res = UA_Server_removePubSubConnection(s, readerGroup->linkedConnection->head.identifier);
+    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+}
+
+/* The current delivery ends without touching freed memory */
+START_TEST(RemoveDuringDelivery) {
+    UA_ValueSourceNotifications n = {NULL, removeDuringWrite};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_NodeId readerId = reader->head.identifier;
+    targetWrites = 0;
+    stopAt = (unsigned)_i;
+    UA_ByteString first = encodeSample(0, 1, 11, false);
+    newerPacket = encodeSample(0, 2, 22, false);
+    injectPacket(first);
+    ck_assert_uint_eq(targetWrites, 1);
+    ck_assert_ptr_null(UA_DataSetReader_find(psm, readerId));
+    ck_assert_ptr_nonnull(psm->deleteList);
+    UA_ByteString_clear(&first);
+    UA_ByteString_clear(&newerPacket);
+    reader = NULL;
+} END_TEST
 
 static void
 stopDuringBatch(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
@@ -1473,6 +1535,7 @@ int main(void) {
     Suite *suite = suite_create("PubSub reader runtime");
     TCase *tc = tcase_create("Reader");
     tcase_add_checked_fixture(tc, setup, teardown);
+    tcase_add_test(tc, ReplaceFallbackTargets);
     tcase_add_loop_test(tc, EnableAllTargetErrors, 0, 3);
     tcase_add_loop_test(tc, EnableAllFirstError, 0, 4);
     tcase_add_loop_test(tc, EnableAllPropagation, 0, 3);
@@ -1487,6 +1550,7 @@ int main(void) {
     tcase_add_loop_test(tc, DeferredPackets, 0, 3);
     tcase_add_loop_test(tc, NestedWireDelivery, 0, 3);
     tcase_add_loop_test(tc, NestedGroupDelivery, 0, 3);
+    tcase_add_loop_test(tc, RemoveDuringDelivery, 0, 3);
     tcase_add_loop_test(tc, InvalidMessageKeepsBatch, 0, 2);
     tcase_add_loop_test(tc, BatchRouting, 0, 4);
     tcase_add_loop_test(tc, InterruptedBatch, 0, 4);

@@ -24,6 +24,37 @@
 #include "ua_pubsub_networkmessage.h"
 #include "../server/ua_server_internal.h"
 
+/* PubSub Lifecycle and Reentrancy Rules
+ * ------------------------------------
+ * The recursive server lock serializes threads. Application and transport
+ * callbacks can still re-enter PubSub on the same thread.
+ *
+ * 1. Remove now, delete later.
+ *    A removed component is disabled and unlinked at once. It can no longer be
+ *    found or enabled. It moves to the delete list. A delayed callback deletes
+ *    the list when no application callback is active. Until then the memory
+ *    remains valid, including the links to the parent and the next sibling. So a
+ *    plain FOREACH can continue after a callback. (This excludes QUEUE_MACRO_DEBUG,
+ *    which overwrites the links of removed elements.) DataSet fields are freed
+ *    in the same way, as they are in use while their source is read. But the
+ *    delete list reuses their links. So a loop over the fields can end early.
+ *    Configurations, targets and the security context are released at once.
+ *    Never use a pointer into a configuration across a callback. Copy first.
+ *
+ * 2. Be consistent before a callback and check the state after it.
+ *    Callbacks can change states and add, remove and reconfigure components.
+ *    They can also receive, compute offsets and publish, except for a
+ *    WriterGroup that is already publishing. The session stack limits the
+ *    recursion. Afterwards continue only if the component is still running. A
+ *    removed component is Disabled. A reader clears processing when its state
+ *    changes. If a callback reconfigures what is being published, the message
+ *    can have old values or fail with an error, but must not crash. Without a
+ *    state to check, configChanges tells whether the content was changed.
+ *
+ * The before callback of a state change runs before the state snapshot. Requests
+ * from inside the state machine share the outermost notification. Restore the
+ * caller's session before the children resolve their own sessions. */
+
 /**
  * PubSub State Machine
  * --------------------
@@ -141,12 +172,15 @@ UA_PubSubState_fromParent(UA_PubSubState parent) {
 
 /* All PubSubComponents share the same header structure */
 
-typedef struct {
+typedef struct UA_PubSubComponentHead {
     UA_NodeId identifier;
     UA_PubSubComponentType componentType;
     UA_PubSubState state;
     UA_String logIdString; /* Precomputed logging prefix */
+    UA_Boolean registered; /* The application approved the creation */
+    UA_Boolean deleteFlag; /* Being removed, or removed and in the delete list */
     UA_Byte stateChangeDepth; /* Bounded by the session stack */
+    struct UA_PubSubComponentHead *nextDeleted;
 } UA_PubSubComponentHead;
 
 /* Bulk enable and resume collect the first failure across the hierarchy. A
@@ -175,19 +209,21 @@ UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
                             UA_PubSubState target, UA_StatusCode reason,
                             UA_StatusCode *result);
 
-UA_StatusCode
-UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHead *head,
-                                   UA_Boolean removing);
-
-/* Notify the application and roll back the component if creation is vetoed. */
+/* Notify the application. Register the component, or roll it back if
+ * creation is vetoed. */
 UA_StatusCode
 UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
 
-/* Roll back creation without invoking the lifecycle callback again.
- * Components with open EventLoop channels defer deletion until they close. */
-void
-UA_PubSubComponent_freeWithoutLifecycleCallback(UA_PubSubManager *psm,
-                                                UA_PubSubComponentHead *head);
+/* Children and users can only be added once the creation is approved and before
+ * the removal starts. Otherwise a veto or the removal would drop them without
+ * asking the application. */
+UA_StatusCode
+UA_PubSubComponent_checkUsable(UA_PubSubManager *psm, const UA_PubSubComponentHead *head);
+
+/* Disable and unlink the component with its children and delete them later. Does
+ * not ask the application. Used directly to roll back a creation. */
+UA_StatusCode
+UA_PubSubComponent_remove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
 
 #define UA_LOG_PUBSUB_INTERNAL(LOGGER, LEVEL, COMPONENT, MSG, ...)      \
     if(UA_LOGLEVEL <= UA_LOGLEVEL_##LEVEL) {                            \
@@ -247,8 +283,9 @@ UA_PublishedDataSet_create(UA_PubSubManager *psm,
 UA_StatusCode
 removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
 
-UA_StatusCode
-UA_PublishedDataSet_remove(UA_PubSubManager *psm, UA_PublishedDataSet *pds);
+/* Clears the content before the component is freed */
+void
+UA_PublishedDataSet_clear(UA_PublishedDataSet *pds);
 
 /*********************/
 /* SubscribedDataSet */
@@ -271,12 +308,17 @@ UA_SubscribedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
 UA_SubscribedDataSet *
 UA_SubscribedDataSet_findByName(UA_PubSubManager *psm, const UA_String name);
 
-UA_StatusCode
-UA_SubscribedDataSet_remove(UA_PubSubManager *psm, UA_SubscribedDataSet *sds);
-
 /**********************************************/
 /*               Connection                   */
 /**********************************************/
+
+/* An untracked channel cannot keep the component alive. Drop its context
+ * before asking for closure, which may call back inline or after removal. */
+static UA_INLINE void
+UA_PubSubChannel_reject(UA_ConnectionManager *cm, uintptr_t id, void **context) {
+    *context = NULL;
+    cm->closeConnection(cm, id);
+}
 
 /* Shared and group-specific receive channels have the same limits.
  * Keep slots stable while synchronous close callbacks detach channels. */
@@ -291,6 +333,24 @@ UA_PubSubRecvChannels_attach(UA_PubSubRecvChannels *channels, uintptr_t id,
 
 UA_Boolean
 UA_PubSubRecvChannels_detach(UA_PubSubRecvChannels *channels, uintptr_t id);
+
+/* Free the delete list from a delayed callback. It waits until no application
+ * callback is active. A transport holds its callback context until the last
+ * CLOSING event. So components with open channels remain in the list. */
+void
+UA_PubSubManager_scheduleDelete(UA_PubSubManager *psm);
+
+/* The field must be unlinked from its DataSet */
+void
+UA_PubSubManager_addDeletedField(UA_PubSubManager *psm, struct UA_DataSetField *field);
+
+/* A packet with the session that delivered it */
+typedef struct UA_PendingPacket {
+    struct UA_PendingPacket *next;
+    UA_ByteString buffer;
+    UA_NodeId callerId;
+    struct UA_ReaderGroup *target; /* NULL for a shared channel */
+} UA_PendingPacket;
 
 typedef struct UA_PubSubConnection {
     UA_PubSubComponentHead head;
@@ -315,14 +375,14 @@ typedef struct UA_PubSubConnection {
     size_t writerGroupsSize;
     LIST_HEAD(, UA_WriterGroup) writerGroups;
 
-    struct UA_ReceiveQueue *receiveQueue; /* Active across all ReaderGroups */
+    UA_Boolean receiving; /* Active across all ReaderGroups */
+    UA_PendingPacket *receiveQueue; /* Packets that arrive in the meantime */
+    size_t receiveQueueSize;
     size_t readerGroupsSize;
     LIST_HEAD(, UA_ReaderGroup) readerGroups;
 
     UA_DateTime silenceErrorUntil; /* Avoid generating too many logs */
 
-    UA_Boolean deleteFlag; /* To be deleted - in addition to the PubSubState */
-    UA_DelayedCallback dc; /* For delayed freeing */
 } UA_PubSubConnection;
 
 static UA_INLINE UA_PubSubConnection *
@@ -338,9 +398,6 @@ UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm,
                            const UA_PubSubConnectionConfig *connectionConfig,
                            UA_NodeId *connectionIdentifier);
-
-UA_StatusCode
-UA_PubSubConnection_delete(UA_PubSubManager *psm, UA_PubSubConnection *c);
 
 UA_StatusCode
 UA_PubSubConnection_start(UA_PubSubManager *psm, UA_PubSubConnection *c);
@@ -378,6 +435,7 @@ typedef struct UA_DataSetWriter {
     UA_DataSetWriterSample *lastSamples;
 
     UA_UInt32 nextSequenceNumber; /* UADP uses the low 16 bits */
+    UA_Boolean publishFailed; /* Go to Error at the end of the interval */
     UA_DateTime lastDataSetMessageTime;
     UA_Boolean configurationFrozen;
 } UA_DataSetWriter;
@@ -443,18 +501,13 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
                         const UA_DataSetWriterConfig *dataSetWriterConfig,
                         UA_NodeId *writerIdentifier);
 
-UA_StatusCode
-UA_DataSetWriter_remove(UA_PubSubManager *psm, UA_DataSetWriter *dsw);
+/* Clears the content before the component is freed */
+void
+UA_DataSetWriter_clear(UA_DataSetWriter *dsw);
 
 /**********************************************/
 /*               WriterGroup                  */
 /**********************************************/
-
-typedef enum {
-    UA_WG_DELETE_NONE,
-    UA_WG_DELETE_WRITERS,
-    UA_WG_DELETE_WAIT_CHANNEL
-} UA_WriterGroupDeleteState;
 
 struct UA_WriterGroup {
     UA_PubSubComponentHead head;
@@ -475,7 +528,6 @@ struct UA_WriterGroup {
      * are either stored here or in the Connection, but never both. */
     UA_PubSubConnection *linkedConnection;
     uintptr_t sendChannel;
-    UA_WriterGroupDeleteState deleteFlag;
 
     UA_UInt32 securityTokenId;
     UA_UInt32 nonceSequenceNumber; /* To be part of the MessageNonce */
@@ -490,8 +542,9 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
                       const UA_WriterGroupConfig *writerGroupConfig,
                       UA_NodeId *writerGroupIdentifier);
 
-UA_StatusCode
-UA_WriterGroup_remove(UA_PubSubManager *psm, UA_WriterGroup *wg);
+/* Clears the content before the component is freed */
+void
+UA_WriterGroup_clear(UA_WriterGroup *wg);
 
 /* Exposed so we can change the publish interval without having to stop */
 UA_StatusCode
@@ -549,6 +602,9 @@ typedef struct UA_DataSetField {
 UA_StatusCode
 UA_DataSetFieldConfig_copy(const UA_DataSetFieldConfig *src,
                            UA_DataSetFieldConfig *dst);
+
+void
+UA_DataSetField_delete(UA_DataSetField *field);
 
 UA_DataSetField *
 UA_DataSetField_find(UA_PubSubManager *psm, const UA_NodeId id);
@@ -658,8 +714,9 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
                         const UA_DataSetReaderConfig *dataSetReaderConfig,
                         UA_NodeId *readerIdentifier);
 
-UA_StatusCode
-UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr);
+/* Clears the content before the component is freed */
+void
+UA_DataSetReader_clear(UA_DataSetReader *dsr);
 
 UA_StatusCode
 loadPubSubConfigFromByteString(UA_Server *server, const UA_ByteString buffer);
@@ -671,16 +728,12 @@ updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
 UA_StatusCode
 removePubSubConnection(UA_Server *server, const UA_NodeId cId);
 
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 /* Check after callbacks that the reader can still move from one standalone
- * DataSet to the other (both can be NULL). The callbacks may have removed the
- * components. So the pointers are only used once the ids lead to them. */
+ * DataSet to the other (both can be NULL). */
 UA_StatusCode
-UA_DataSetReader_checkRelink(UA_PubSubManager *psm,
-                             UA_NodeId dsrId, const UA_DataSetReader *dsr,
+UA_DataSetReader_checkRelink(UA_PubSubManager *psm, const UA_DataSetReader *dsr,
                              const UA_SubscribedDataSet *previous,
-                             UA_NodeId nextId, const UA_SubscribedDataSet *next);
-#endif
+                             const UA_SubscribedDataSet *next);
 
 /* Cannot fail and calls nothing in the application. Takes over the content of
  * the configuration, if there is one. */
@@ -689,7 +742,7 @@ UA_DataSetReader_commitConfig(UA_DataSetReader *dsr, UA_SubscribedDataSet *linke
                               UA_DataSetReaderConfig *config);
 
 UA_StatusCode
-UA_DataSetReader_copyTargetVariables(UA_DataSetReader *dsr,
+UA_DataSetReader_copyTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                      const UA_TargetVariablesDataType *targets);
 
 UA_StatusCode
@@ -742,7 +795,6 @@ struct UA_ReaderGroup {
      * are either stored here or in the Connection, but never both. */
     UA_PubSubConnection *linkedConnection;
     UA_PubSubRecvChannels recvChannels;
-    UA_Boolean deleteFlag;
     UA_DateTime silenceWarningUntil; /* For undecodable messages */
 
     UA_UInt32 securityTokenId;
@@ -760,8 +812,9 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
                       const UA_ReaderGroupConfig *rgc,
                       UA_NodeId *readerGroupId);
 
-UA_StatusCode
-UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg);
+/* Clears the content before the component is freed */
+void
+UA_ReaderGroup_clear(UA_ReaderGroup *rg);
 
 UA_StatusCode
 UA_ReaderGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_ReaderGroup *rg,
@@ -883,6 +936,10 @@ struct UA_PubSubManager {
 
     UA_Logger *logging; /* shortcut to sc->server.logging */
 
+    UA_PubSubComponentHead *deleteList; /* Removed, but not freed yet */
+    TAILQ_HEAD(, UA_DataSetField) deletedFields; /* The same for DataSet fields */
+    UA_DelayedCallback dc; /* Frees both lists */
+    size_t configChanges; /* Detect changes of the published content after a callback */
     UA_UInt64 defaultPublisherId;
     /* Connections and PublishedDataSets can exist alone (own lifecycle) -> top
      * level components */
@@ -921,6 +978,11 @@ getPSM(UA_Server *server) {
     return (UA_PubSubManager*)server->pubSubDriver;
 }
 
+/* Logical removal completes in the caller. Replacement and driver destruction
+ * additionally require any asynchronous SKS cleanup to have finished. */
+UA_StatusCode
+UA_PubSubManager_removeConfiguration(UA_PubSubManager *psm);
+
 UA_StatusCode
 UA_PubSubManager_clear(UA_PubSubManager *psm);
 
@@ -948,6 +1010,10 @@ UA_PubSubManager_getPubSubState(const UA_PubSubManager *psm);
 UA_StatusCode
 UA_PubSubComponent_setEnabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
                               UA_Boolean enabled);
+
+/* Remove a component if the application approves */
+UA_StatusCode
+UA_PubSubComponent_requestRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
 
 /* Find a component with a state machine in the connection hierarchy. */
 UA_PubSubComponentHead *
@@ -978,6 +1044,11 @@ UA_StatusCode
 UA_PubSubSecurityPolicy_validate(const UA_PubSubSecurityPolicy *policy,
                                  UA_MessageSecurityMode securityMode);
 
+/* The application can clear its SecurityPolicy once it is no longer configured
+ * for a group. So the context cannot wait for the delete list. */
+void
+UA_PubSubSecurityPolicy_releaseContext(UA_PubSubSecurityPolicy *policy, void **context);
+
 /************************************/
 /* Information Model Representation */
 /************************************/
@@ -996,21 +1067,17 @@ UA_StatusCode
 configurePubSubSKSMethods(UA_Server *server, UA_Boolean install);
 #endif
 
+/* Check in the current session if the node can be deleted */
 UA_StatusCode
-checkWriterGroupRemoval(UA_PubSubManager *psm, UA_WriterGroup *wg);
+checkPubSubNodeRemoval(UA_PubSubManager *psm, UA_NodeId id);
 
 UA_StatusCode
-checkReaderGroupRemoval(UA_PubSubManager *psm, UA_ReaderGroup *rg);
+deletePubSubNode(UA_PubSubManager *psm, UA_NodeId id);
 
-static UA_INLINE UA_StatusCode
-checkPubSubNodeRemoval(UA_PubSubManager *psm, UA_NodeId id) {
-    return checkDeleteNode(psm->drv.server, id, true, &psm->drv);
-}
-
-static UA_INLINE UA_StatusCode
-deletePubSubNode(UA_PubSubManager *psm, UA_NodeId id) {
-    return deleteNodeWithCurrentSession(psm->drv.server, id, true, &psm->drv);
-}
+/* Rollback may undo our own registration without DeleteNodes grants.
+ * Both paths preserve nodes transferred to another owner. */
+UA_StatusCode
+deletePubSubComponentNode(UA_PubSubManager *psm, const UA_PubSubComponentHead *head);
 
 /* Create the component and its children in the caller's session. */
 #define UA_WITH_PUBSUB_OWNER(srv, result, call) do {                \
@@ -1051,6 +1118,24 @@ relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
 UA_StatusCode
 addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGroup);
 #endif /* UA_ENABLE_PUBSUB_SKS */
+
+#else
+
+/* Without the information model there are no nodes to delete */
+static UA_INLINE UA_StatusCode
+clearPubSubNodes(UA_PubSubManager *psm) {
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_INLINE UA_StatusCode
+checkPubSubNodeRemoval(UA_PubSubManager *psm, UA_NodeId id) {
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_INLINE UA_StatusCode
+deletePubSubComponentNode(UA_PubSubManager *psm, const UA_PubSubComponentHead *head) {
+    return UA_STATUSCODE_GOOD;
+}
 
 #endif /* UA_ENABLE_PUBSUB_INFORMATIONMODEL */
 
