@@ -1759,9 +1759,26 @@ START_TEST(UA_PubSub_Decode_InvalidDsmSizeStaysWithinBuffer) {
     ctx.ctx.pos = rawWithPayload;
     ctx.ctx.end = rawWithPayload + sizeof(rawWithPayload);
     memset(&dsm, 0, sizeof(dsm));
+    /* The content is not processed. Continue after the declared size. */
+    res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 1);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(ctx.ctx.pos, rawWithPayload + 1);
+    ck_assert_ptr_eq(ctx.ctx.end, rawWithPayload + sizeof(rawWithPayload));
+    UA_DataSetMessage_clear(&dsm);
+
+    /* The next message cannot be found without a size */
+    ctx.ctx.pos = rawWithPayload;
+    res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_DataSetMessage_clear(&dsm);
+
+    /* The header (with a second flags byte) exceeds the declared size */
+    UA_Byte longHeader[] = {0x80, 0x00, 0x00};
+    ctx.ctx.pos = longHeader;
+    ctx.ctx.end = longHeader + sizeof(longHeader);
     res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 1);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
-    ck_assert((uintptr_t)ctx.ctx.pos >= (uintptr_t)rawWithPayload);
+    ck_assert((uintptr_t)ctx.ctx.pos <= (uintptr_t)longHeader + 1);
     UA_DataSetMessage_clear(&dsm);
 } END_TEST
 

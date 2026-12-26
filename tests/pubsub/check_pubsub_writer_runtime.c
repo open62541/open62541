@@ -381,9 +381,10 @@ START_TEST(ConfiguredSizeReachesRuntimeEncoder) {
     ck_assert_uint_gt(buf->length, sizesOffset + 4);
     UA_UInt16 firstSize = (UA_UInt16)(buf->data[sizesOffset] | buf->data[sizesOffset + 1] << 8);
     UA_UInt16 secondSize = (UA_UInt16)(buf->data[sizesOffset + 2] | buf->data[sizesOffset + 3] << 8);
-    ck_assert_uint_eq(firstSize, _i == 0 ? 32 : 8);
+    ck_assert_uint_eq(firstSize, size); /* Fixed, even if the message does not fit */
     ck_assert_uint_eq(secondSize, firstSize);
     size_t payload = sizesOffset + 4;
+    ck_assert_uint_eq(buf->length, payload + 2 * (size_t)size);
     ck_assert_int_eq((buf->data[payload] & 1) != 0, _i == 0);
     ck_assert_int_eq((buf->data[payload + firstSize] & 1) != 0, _i == 0);
     if(_i == 0) {
