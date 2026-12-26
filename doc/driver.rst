@@ -54,3 +54,4 @@ that pushes a session temporarily should pop it before returning to the driver.
    driver_alarms_conditions
    driver_gds_receiver
    driver_file_transfer
+   driver_logobject

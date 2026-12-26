@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import io
 import os
 import sys
 from contextlib import ExitStack
@@ -49,6 +50,14 @@ CASES = (
         "dependencies": (NODESET_DIR / "DI" / "Opc.Ua.Di.NodeSet2.xml",),
         "imports": (("TYPES_DI",
                      NODESET_DIR / "DI" / "Opc.Ua.Di.Types.bsd"),),
+    },
+    {
+        "name": "optional fields",
+        "xml": HERE / "optional_fields.xml",
+        "bsd": HERE / "optional_fields.bsd",
+        "csv": HERE / "optional_fields.csv",
+        "dependencies": (),
+        "imports": (),
     },
     {
         "name": "testnodeset",
@@ -145,7 +154,8 @@ def type_signature(datatype):
         members = tuple((member.name, member.member_type.name,
                          bool(member.is_array), bool(member.is_optional))
                         for member in datatype.members)
-        return ("union" if datatype.is_union else "struct", members)
+        return ("union" if datatype.is_union else "struct", members,
+                bool(datatype.pointerfree))
     return (type(datatype).__name__,)
 
 
@@ -171,9 +181,65 @@ def compare_case(case):
     return errors
 
 
+DERIVED_LOG_RECORD_BSD = """
+<opc:TypeDictionary xmlns:opc="http://opcfoundation.org/BinarySchema/"
+                    xmlns:ua="http://opcfoundation.org/UA/"
+                    TargetNamespace="urn:open62541:test:derived-log-record">
+  <opc:StructuredType Name="MyLogRecord" BaseType="ua:LogRecord">
+    <opc:Field Name="Time" TypeName="opc:DateTime"/>
+    <opc:Field Name="Severity" TypeName="opc:UInt16"/>
+    <opc:Field Name="EventType" TypeName="ua:NodeId"/>
+    <opc:Field Name="SourceNode" TypeName="ua:NodeId"/>
+    <opc:Field Name="SourceName" TypeName="opc:String"/>
+    <opc:Field Name="Message" TypeName="ua:LocalizedText"/>
+    <opc:Field Name="TraceContext" TypeName="ua:TraceContextDataType"/>
+    <opc:Field Name="NoOfAdditionalData" TypeName="opc:Int32"/>
+    <opc:Field Name="AdditionalData" TypeName="ua:NameValuePair"
+               LengthField="NoOfAdditionalData"/>
+    <opc:Field Name="Line" TypeName="opc:UInt32"/>
+  </opc:StructuredType>
+</opc:TypeDictionary>
+"""
+
+LOG_RECORD_OPTIONAL = ["eventType", "sourceNode", "sourceName", "traceContext",
+                       "additionalData"]
+
+
+def optional_members(datatype):
+    return [member.name for member in datatype.members if member.is_optional]
+
+
+def check_imported_base():
+    """The optional fields of an imported base type are only declared in the
+    NodeSet XML next to its .bsd (LogRecord of OPC UA Part 26)."""
+    standard = NODESET_DIR / "Schema" / "Opc.Ua.Types.bsd"
+    parser = CSVBSDTypeParser(
+        [], [], True, "derived", [f"UA_TYPES#{standard}"],
+        [io.BytesIO(DERIVED_LOG_RECORD_BSD.encode("utf-8"))], [], [],
+        {"http://opcfoundation.org/UA/": 0})
+    parser.create_types()
+    derived = parser.types["urn:open62541:test:derived-log-record"]["MyLogRecord"]
+    if optional_members(derived) != LOG_RECORD_OPTIONAL:
+        return [f"imported base: MyLogRecord has the optional members "
+                f"{optional_members(derived)}"]
+    return []
+
+
+def check_inline_standard_types():
+    """The inline definitions are resolved against the standard types."""
+    nodeset = NodeSet()
+    nodeset.standardTypesSchema = NODESET_DIR / "Schema"
+    parser = nodeset.normalizeDataTypes("inline")
+    record = parser.types_by_id["ns=0;i=19361"]
+    if optional_members(record) != LOG_RECORD_OPTIONAL:
+        return [f"standard types: LogRecord has the optional members "
+                f"{optional_members(record)}"]
+    return []
+
+
 def main():
     """Compare every representative model and print focused differences."""
-    errors = []
+    errors = check_imported_base() + check_inline_standard_types()
     for case in CASES:
         try:
             case_errors = compare_case(case)

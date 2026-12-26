@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Structures that inherit optional fields. Used by
+     test_nodeset_bsd_equivalence.py. -->
+<UANodeSet xmlns="http://opcfoundation.org/UA/2011/03/UANodeSet.xsd">
+  <NamespaceUris>
+    <Uri>urn:open62541:test:optional-fields</Uri>
+  </NamespaceUris>
+  <Models>
+    <Model ModelUri="urn:open62541:test:optional-fields"/>
+  </Models>
+  <Aliases>
+    <Alias Alias="UInt32">i=7</Alias>
+    <Alias Alias="HasSubtype">i=45</Alias>
+  </Aliases>
+  <UADataType NodeId="ns=1;i=3001" BrowseName="1:Person">
+    <DisplayName>Person</DisplayName>
+    <References>
+      <Reference ReferenceType="HasSubtype" IsForward="false">i=22</Reference>
+    </References>
+    <Definition Name="1:Person">
+      <Field Name="Id" DataType="UInt32"/>
+      <Field Name="Age" DataType="UInt32" IsOptional="true"/>
+    </Definition>
+  </UADataType>
+  <UADataType NodeId="ns=1;i=3002" BrowseName="1:Teacher">
+    <DisplayName>Teacher</DisplayName>
+    <References>
+      <Reference ReferenceType="HasSubtype" IsForward="false">ns=1;i=3001</Reference>
+    </References>
+    <Definition Name="1:Teacher">
+      <Field Name="Subject" DataType="UInt32"/>
+    </Definition>
+  </UADataType>
+  <UADataType NodeId="ns=1;i=3003" BrowseName="1:Student">
+    <DisplayName>Student</DisplayName>
+    <References>
+      <Reference ReferenceType="HasSubtype" IsForward="false">ns=1;i=3001</Reference>
+    </References>
+    <Definition Name="1:Student">
+      <Field Name="University" DataType="UInt32" IsOptional="true"/>
+    </Definition>
+  </UADataType>
+  <UADataType NodeId="ns=1;i=3004" BrowseName="1:Assistant">
+    <DisplayName>Assistant</DisplayName>
+    <References>
+      <Reference ReferenceType="HasSubtype" IsForward="false">ns=1;i=3003</Reference>
+    </References>
+    <Definition Name="1:Assistant">
+      <Field Name="Salary" DataType="UInt32"/>
+    </Definition>
+  </UADataType>
+  <UADataType NodeId="ns=1;i=3005" BrowseName="1:Course">
+    <DisplayName>Course</DisplayName>
+    <References>
+      <Reference ReferenceType="HasSubtype" IsForward="false">i=22</Reference>
+    </References>
+    <Definition Name="1:Course">
+      <Field Name="Teacher" DataType="ns=1;i=3002"/>
+    </Definition>
+  </UADataType>
+</UANodeSet>

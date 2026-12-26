@@ -4,6 +4,7 @@ import json
 import xml.etree.ElementTree as etree
 import xml.dom.minidom as dom
 import copy
+import os
 import re
 import logging
 from collections import OrderedDict
@@ -295,6 +296,7 @@ class StructType(Type):
         self.is_union = False
         self.pointerfree = False
         self.own_members = []
+        self.bsd_base = None # Namespace and name of the base type in the .bsd
 
     @classmethod
     def from_bsd(cls, outname, namespace, types, xmlNamespaces, bsd):
@@ -437,6 +439,9 @@ class StructType(Type):
 
         bt = bsd.get("BaseType")
         self.is_union = bool(bt and get_type_name(bt)[1] == "Union")
+        if bt:
+            prefix, base_name = get_type_name(bt)
+            self.bsd_base = (xmlNamespaces.get(prefix), base_name)
         for child in bsd:
             length_field = child.get("LengthField")
             if length_field:
@@ -874,6 +879,8 @@ class CSVBSDTypeParser(TypeParser):
         self.type_csv = type_csv # csv files with nodeids, etc.
         self.type_xml = type_xml # xml files with symbolicNames etc.
         self.existing_types = [] # existing types that shall not be printed
+        self.imported_bsd = {} # bsd files of the existing types by outname
+        self.imported_optional = {} # their optional fields, read on demand
     def create_types(self):
         self._parse_types()
 
@@ -885,6 +892,7 @@ class CSVBSDTypeParser(TypeParser):
             outname_import = outname_import.lower()
             if outname_import.startswith("ua_"):
                 outname_import = outname_import[3:]
+            self.imported_bsd.setdefault(outname_import, []).append(file_import)
             self.parseTypeDefinitions(outname_import, file_import)
 
         # all types loaded up to now should be assumed as existing types and therefore
@@ -906,6 +914,15 @@ class CSVBSDTypeParser(TypeParser):
         table = {}
         for f in self.type_xml:
             table = self.createSymbolicNameTable(f)
+
+        # The NodeSet XML is authoritative for optional structure fields
+        # (Field IsOptional="true"). Some .bsd files omit the encoding-mask
+        # bits for them, e.g. the LogRecord of OPC UA Part 26.
+        optionalFields = {}
+        for f in self.type_xml:
+            for name, fields in self.createOptionalFieldTable(f.name).items():
+                optionalFields.setdefault(name, set()).update(fields)
+        self.applyOptionalFields(optionalFields)
 
         # extend the type definitions with nodeids, etc. from the csv file
         for f in self.type_csv:
@@ -934,6 +951,101 @@ class CSVBSDTypeParser(TypeParser):
                 result_string = re.sub(r'^\d+:', '', nd.attributes["BrowseName"].nodeValue)
                 table[nd.attributes["SymbolicName"].nodeValue] = result_string
         return table
+
+    @staticmethod
+    def createOptionalFieldTable(path):
+        """Map the DataType names of a NodeSet XML to the set of field names
+        that are declared optional (<Field IsOptional="true">)."""
+        nodeTags = ("UAObject", "UAVariable", "UAMethod", "UAObjectType",
+                    "UAVariableType", "UAReferenceType", "UADataType", "UAView")
+        table = {}
+        for _, elem in etree.iterparse(path, events=("end",)):
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag not in nodeTags:
+                continue
+            if tag == "UADataType":
+                fields = set()
+                definition = None
+                for child in elem:
+                    if child.tag.rsplit("}", 1)[-1] == "Definition":
+                        definition = child
+                        break
+                if definition is not None:
+                    for field in definition:
+                        if field.tag.rsplit("}", 1)[-1] == "Field" and \
+                           field.get("IsOptional", "false") == "true":
+                            fields.add(field.get("Name"))
+                if len(fields) > 0:
+                    names = set()
+                    for n in (elem.get("BrowseName"), definition.get("Name"),
+                              elem.get("SymbolicName")):
+                        if n:
+                            # Remove the optional namespace index prefix
+                            names.add(re.sub(r'^\d+:', '', n))
+                    for n in names:
+                        table.setdefault(n, set()).update(fields)
+            # Release the processed node to keep the memory footprint small
+            elem.clear()
+        return table
+
+    def importedOptionalFields(self, t):
+        """The optional fields of an imported type. They are read from the
+        NodeSet XML next to the .bsd file, if there is one."""
+        if t.outname not in self.imported_optional:
+            table = {}
+            for f in self.imported_bsd.get(t.outname, []):
+                xml = re.sub(r"\.Types\.bsd$", ".NodeSet2.xml", f)
+                if xml != f and os.path.exists(xml):
+                    table.update(self.createOptionalFieldTable(xml))
+            self.imported_optional[t.outname] = table
+        return self.imported_optional[t.outname].get(t.name, set())
+
+    def optionalMembers(self, t, table):
+        """The names of the optional members of a structure. A NodeSet
+        Definition lists only the own fields of a DataType. The .bsd repeats the
+        inherited ones, so they are collected from the base types."""
+        names = set()
+        seen = set()
+        while isinstance(t, StructType) and t not in seen:
+            seen.add(t)
+            own = table.get(t.name, set()) if t.outname == self.outname \
+                else self.importedOptionalFields(t)
+            names.update(n[:1].lower() + n[1:] for n in own)
+            names.update(m.name for m in t.members if m.is_optional)
+            t = self.types.get(t.bsd_base[0], {}).get(t.bsd_base[1]) \
+                if t.bsd_base else None
+        return names
+
+    def applyOptionalFields(self, table):
+        """Mark the members listed in table as optional, also in the derived
+        types. Only the types generated for this output are touched, imported
+        types keep the layout of their own generated header."""
+        changed = False
+        for ns in self.types:
+            for t in self.types[ns].values():
+                if not isinstance(t, StructType) or t.is_union or \
+                   t.outname != self.outname:
+                    continue
+                optional = self.optionalMembers(t, table)
+                for m in t.members:
+                    if m.name in optional and not m.is_optional:
+                        m.is_optional = True
+                        changed = True
+        if not changed:
+            return
+        # Optional members are pointers. Recompute pointerfree up to a
+        # fixpoint, as structs embedding a changed struct are affected too.
+        while changed:
+            changed = False
+            for ns in self.types:
+                for t in self.types[ns].values():
+                    if not isinstance(t, StructType) or not t.pointerfree:
+                        continue
+                    for m in t.members:
+                        if m.is_array or m.is_optional or not m.member_type.pointerfree:
+                            t.pointerfree = False
+                            changed = True
+                            break
 
     def _find_type_ns(self, typeName):
         """Find the namespace URI of a type by name, preferring the namespace
