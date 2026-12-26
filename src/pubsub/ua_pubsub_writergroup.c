@@ -671,6 +671,7 @@ uadpGroupSettings(const UA_WriterGroup *wg) {
     if(!UA_ExtensionObject_hasDecodedType(settings,
            &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]))
         return NULL;
+    UA_assert(settings->content.decoded.data); /* Checked with the type */
     return (const UA_UadpWriterGroupMessageDataType*)settings->content.decoded.data;
 }
 
@@ -2074,6 +2075,7 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
             res |= UA_NodeId_copy(&wg->head.identifier, &o->component);
             break;
         case UA_PUBSUBOFFSETTYPE_DATASETMESSAGE:
+            UA_assert(writerIndex < dsmCount); /* One entry per DataSetMessage */
             dsw = writers[writerIndex++];
             field = NULL;
             /* fall through */
