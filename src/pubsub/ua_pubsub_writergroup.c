@@ -864,6 +864,9 @@ UA_WriterGroup_setPubSubState(UA_Server *server, UA_WriterGroup *writerGroup,
                     LIST_FOREACH(dataSetWriter, &writerGroup->writers, listEntry) {
                         UA_DataSetWriter_setPubSubState(server, dataSetWriter,
                                                         UA_PUBSUBSTATE_OPERATIONAL, cause);
+                        /* The stateChangeCallback can disable the WriterGroup */
+                        if(writerGroup->state != UA_PUBSUBSTATE_OPERATIONAL)
+                            return UA_STATUSCODE_GOOD;
                     }
 
                     ret = UA_WriterGroup_connect(server, writerGroup, false);
