@@ -482,6 +482,16 @@ UA_ReaderGroup_receive(UA_PubSubManager *psm, UA_ReaderGroup *rg,
     return res;
 }
 
+static UA_UInt16
+readerOffset(const UA_DataSetReader *reader) {
+    const UA_ExtensionObject *settings = &reader->config.messageSettings;
+    if(!UA_ExtensionObject_hasDecodedType(settings,
+           &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]))
+        return 0;
+    return ((const UA_UadpDataSetReaderMessageDataType*)
+            settings->content.decoded.data)->dataSetOffset;
+}
+
 /* Both decoders borrow field metadata in reader creation order. Keep
  * disabled readers in place for headerless UADP slots. Return GoodNoData if
  * no reader wants the message. This is not a decoding failure. */
@@ -519,6 +529,7 @@ readerMetaData(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_NetworkMessage *nm,
         m->fields = reader->config.dataSetMetaData.fields;
         m->fieldsSize = reader->config.dataSetMetaData.fieldsSize;
         m->configuredSize = 0; /* Not part of the reader configuration */
+        m->dataSetOffset = wanted ? readerOffset(reader) : 0;
     }
     return interested ? UA_STATUSCODE_GOOD : UA_STATUSCODE_GOODNODATA;
 }

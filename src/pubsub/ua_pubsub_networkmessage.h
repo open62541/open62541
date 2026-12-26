@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     Ctx ctx;
     UA_NetworkMessage_EncodingOptions eo;
+    UA_Byte *begin; /* The DataSetOffset counts from here */
     UA_Boolean skipUnmatched; /* ReaderGroup supplies the selected layouts */
     UA_StatusCode dropped; /* First error of a message that was left out */
 } PubSubDecodeCtx;

@@ -226,7 +226,7 @@ START_TEST(ReaderActivationPreservesTarget) {
         server, target.targetNodeId, NULL, &notifications), UA_STATUSCODE_GOOD);
     targetWrites = stateChanges = 0;
     server->config.pubSubConfig.stateChangeCallback = recordStateChange;
-    ck_assert_uint_eq(loadReader(&target, true, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(loadReader(&target, true, false), UA_STATUSCODE_GOOD);
     server->config.pubSubConfig.stateChangeCallback = NULL;
 
     /* Only the connection, group and reader entering their initial states. */
@@ -267,13 +267,12 @@ START_TEST(ReaderActivationPreservesTarget) {
 
 START_TEST(ReaderActivationReportsFailure) {
     countUdpOpenRequests();
-    /* The built-in reader rejects a fixed offset only when the group runs. */
     if(_i == 0) {
-        ck_assert_uint_eq(loadReader(NULL, true, 1), UA_STATUSCODE_BADNOTSUPPORTED);
+        ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_BADNOTSUPPORTED);
         ck_assert_uint_eq(getPSM(server)->drv.state, UA_LIFECYCLESTATE_STOPPED);
         assertEmptyFileConfig();
     } else {
-        ck_assert_uint_eq(loadReader(NULL, false, 1), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(loadReader(NULL, false, true), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server),
                           UA_STATUSCODE_BADNOTSUPPORTED);
         UA_Server_disableAllPubSubComponents(server);
@@ -312,7 +311,7 @@ rejectOpen(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
 START_TEST(SynchronousTransportTransition) {
     /* The test transport reports ESTABLISHED and CLOSING inline. */
     UA_ConnectionManager *cm = testTransport("udp", NULL);
-    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_GOOD);
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
     ck_assert_ptr_nonnull(c);
@@ -420,7 +419,7 @@ enum { REOPEN_CONNECTION, FAIL_CONNECTION, REOPEN_GROUP, FAIL_GROUP };
 
 START_TEST(UnexpectedChannelClose) {
     UA_ConnectionManager *cm = testTransport("udp", NULL);
-    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_GOOD);
     UA_PubSubConnection *c = TAILQ_FIRST(&getPSM(server)->connections);
     UA_WriterGroup *wg = _i >= REOPEN_GROUP ? addUnicastGroup(c) : NULL;
     if(wg)
@@ -469,9 +468,9 @@ START_TEST(UnexpectedChannelClose) {
 START_TEST(ReaderActivationWaitsForTransportClose) {
     uintptr_t pending = 0;
     UA_ConnectionManager *cm = testTransport("udp", &pending);
-    /* The receive channel opens before the reader rejects the fixed offset. */
+    /* The receive channel opens before the reader fails. */
     UA_PubSubManager *psm = getPSM(server);
-    ck_assert_uint_eq(loadReader(NULL, true, 1), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_BADNOTSUPPORTED);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     ck_assert_uint_ne(pending, 0);
     UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
@@ -481,7 +480,7 @@ START_TEST(ReaderActivationWaitsForTransportClose) {
     ck_assert_uint_eq(c->recvChannels.ids[0], pending);
 
     /* Keep the callback context alive until the transport confirms closure. */
-    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), c);
     ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
@@ -490,7 +489,7 @@ START_TEST(ReaderActivationWaitsForTransportClose) {
 
     /* The same valid file now replaces the failed configuration. */
     pending = 0;
-    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
     ck_assert_uint_eq(psm->connectionsSize, 1);
     c = TAILQ_FIRST(&psm->connections);
@@ -525,7 +524,7 @@ shutdownOnReaderError(UA_Server *s, UA_NodeId id, UA_PubSubState state,
 START_TEST(ShutdownWithComponentSession) {
     uintptr_t pending = 0;
     UA_ConnectionManager *cm = testTransport("udp", &pending);
-    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_GOOD);
     UA_PubSubManager *psm = getPSM(server);
     UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
     UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);

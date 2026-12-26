@@ -826,6 +826,7 @@ UA_NetworkMessage_makeSyntheticPayloadHeader(const UA_NetworkMessage_EncodingOpt
 UA_StatusCode
 UA_NetworkMessage_decodeHeaders(PubSubDecodeCtx *ctx,
                                 UA_NetworkMessage *nm) {
+    ctx->begin = ctx->ctx.pos;
     UA_StatusCode rv = UA_NetworkMessageHeader_decodeBinary(ctx, nm);
     UA_CHECK_STATUS(rv, return rv);
 
@@ -848,6 +849,56 @@ UA_NetworkMessage_decodeHeaders(PubSubDecodeCtx *ctx,
     return rv;
 }
 
+/* The other messages can still be found. Leave out only the invalid one. */
+static UA_StatusCode
+dropMessage(PubSubDecodeCtx *ctx, UA_DataSetMessage *dsm, UA_StatusCode res) {
+    if(res == UA_STATUSCODE_GOOD || res == UA_STATUSCODE_BADOUTOFMEMORY)
+        return res;
+    UA_DataSetMessage_clear(dsm);
+    if(ctx->dropped == UA_STATUSCODE_GOOD)
+        ctx->dropped = res;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_Boolean
+hasOffset(const UA_NetworkMessage_EncodingOptions *eo) {
+    for(size_t i = 0; i < eo->metaDataSize; i++) {
+        if(eo->metaData[i].dataSetOffset != 0)
+            return true;
+    }
+    return false;
+}
+
+/* Decode the messages at their DataSetOffset, independent of each other */
+static UA_StatusCode
+decodeAtOffsets(PubSubDecodeCtx *ctx, UA_NetworkMessage *nm) {
+    /* The footer comes after all messages, also those without a reader */
+    size_t payload = (size_t)(ctx->ctx.pos - ctx->begin);
+    size_t end = (size_t)(ctx->ctx.end - ctx->begin);
+    size_t footer = (nm->securityEnabled && nm->securityHeader.securityFooterEnabled) ?
+        nm->securityHeader.securityFooterSize : 0;
+    if(footer > end - payload)
+        return UA_STATUSCODE_BADDECODINGERROR;
+    end -= footer;
+
+    for(size_t i = 0; i < nm->messageCount; i++) {
+        const UA_DataSetMessage_EncodingMetaData *emd = &ctx->eo.metaData[i];
+        size_t offset = emd->dataSetOffset;
+        if(offset == 0)
+            continue;
+        UA_StatusCode res = UA_STATUSCODE_BADDECODINGERROR;
+        if(offset >= payload && offset < end) {
+            ctx->ctx.pos = ctx->begin + offset;
+            res = UA_DataSetMessage_decodeBinary(ctx, emd, &nm->payload.dataSetMessages[i],
+                                                 end - offset);
+        }
+        res = dropMessage(ctx, &nm->payload.dataSetMessages[i], res);
+        UA_CHECK_STATUS(res, return res);
+    }
+    ctx->ctx.pos = ctx->begin + end;
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_StatusCode
 UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
                                 UA_NetworkMessage *nm) {
@@ -863,6 +914,11 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
         ctxCalloc(&ctx->ctx, nm->messageCount, sizeof(UA_DataSetMessage));
     UA_CHECK_MEM(nm->payload.dataSetMessages,
                  return UA_STATUSCODE_BADOUTOFMEMORY);
+
+    /* The position of a message without an offset is unknown if other messages
+     * have one */
+    if(!nm->payloadHeaderEnabled && hasOffset(&ctx->eo))
+        return decodeAtOffsets(ctx, nm);
 
     /* Get the payload sizes */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
@@ -909,13 +965,8 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
         rv = UA_DataSetMessage_decodeBinary(ctx, slot.metadata,
                                             &nm->payload.dataSetMessages[i],
                                             dataSetMessageSizes[i]);
-        if(rv != UA_STATUSCODE_GOOD && separable && rv != UA_STATUSCODE_BADOUTOFMEMORY) {
-            /* The wire length delimits each message. Drop only the invalid one. */
-            UA_DataSetMessage_clear(&nm->payload.dataSetMessages[i]);
-            if(ctx->dropped == UA_STATUSCODE_GOOD)
-                ctx->dropped = rv;
-            rv = UA_STATUSCODE_GOOD;
-        }
+        if(separable)
+            rv = dropMessage(ctx, &nm->payload.dataSetMessages[i], rv);
         UA_CHECK_STATUS(rv, return rv);
         /* A fixed slot also includes padding after a valid message. A
          * single message only has an upper bound which can include a footer. */

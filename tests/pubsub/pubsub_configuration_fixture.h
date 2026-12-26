@@ -110,8 +110,32 @@ countUdpOpenRequests(void) {
     openRequests = 0;
 }
 
+static UA_StatusCode
+failActivation(UA_Server *s, const UA_NodeId id, void *context,
+               UA_PubSubState *state, UA_PubSubState target) {
+    UA_Boolean enable = target != UA_PUBSUBSTATE_DISABLED && target != UA_PUBSUBSTATE_ERROR;
+    *state = enable ? UA_PUBSUBSTATE_ERROR : target;
+    return enable ? UA_STATUSCODE_BADNOTSUPPORTED : UA_STATUSCODE_GOOD;
+}
+
+/* Attach the failing state machine while the file is loaded */
+static UA_StatusCode
+failReaderActivation(UA_Server *s, const UA_NodeId id,
+                     const UA_PubSubComponentType type, UA_Boolean removing) {
+    if(type != UA_PUBSUBCOMPONENT_DATASETREADER || removing)
+        return UA_STATUSCODE_GOOD;
+    UA_DataSetReaderConfig config;
+    UA_StatusCode res = UA_Server_getDataSetReaderConfig(s, id, &config);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    config.customStateMachine = failActivation;
+    res = UA_Server_updateDataSetReaderConfig(s, id, &config);
+    UA_DataSetReaderConfig_clear(&config);
+    return res;
+}
+
 static UA_INLINE UA_StatusCode
-loadReader(UA_FieldTargetDataType *target, UA_Boolean enabled, UA_UInt16 offset) {
+loadReader(UA_FieldTargetDataType *target, UA_Boolean enabled, UA_Boolean fail) {
     UA_NetworkAddressUrlDataType address = {
         UA_STRING_NULL, UA_STRING("opc.udp://127.0.0.1:4840/")};
     UA_UInt32 publisherId = 23;
@@ -140,16 +164,15 @@ loadReader(UA_FieldTargetDataType *target, UA_Boolean enabled, UA_UInt16 offset)
     UA_TargetVariablesDataType targets = {target ? 1u : 0u, target};
     UA_ExtensionObject_setValueNoDelete(&reader.subscribedDataSet, &targets,
                                        &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]);
-    UA_UadpDataSetReaderMessageDataType settings = {0};
-    settings.dataSetOffset = offset;
-    UA_ExtensionObject_setValueNoDelete(&reader.messageSettings, &settings,
-                                       &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]);
 
     UA_PubSubConfigurationDataType config = {0};
     config.enabled = true;
     config.connectionsSize = 1;
     config.connections = &connection;
-    return loadFileConfig(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = fail ? failReaderActivation : NULL;
+    UA_StatusCode res = loadFileConfig(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    return res;
 }
 
 /* Record the close request. The test delivers the final callback later. */

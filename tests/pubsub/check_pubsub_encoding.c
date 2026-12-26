@@ -2057,7 +2057,7 @@ START_TEST(UA_PubSub_Encode_RejectsMissingRawFieldMetadata) {
     field.builtInType = UA_NS0ID_UINT32;
     field.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
     field.valueRank = UA_VALUERANK_SCALAR;
-    UA_DataSetMessage_EncodingMetaData metadata = {0, 1, &field, 0};
+    UA_DataSetMessage_EncodingMetaData metadata = {0, 1, &field, 0, 0};
     UA_NetworkMessage_EncodingOptions options = {1, &metadata};
 
     UA_ByteString buffer = UA_BYTESTRING_NULL;
