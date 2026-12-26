@@ -61,7 +61,15 @@ than `maxNetworkMessageSize`.
 
 A WriterGroup samples all writers before sending. Messages without a
 `networkMessageNumber` or `dataSetOffset` are ordered by the writer id.
-Promoted fields still have their own packet.
+Promoted fields still have their own packet. The message of a writer is
+only sent if the writer is still Operational then.
+
+`UA_Server_triggerWriterGroupPublish` returns BadInvalidState if it is called
+from a callback while the same WriterGroup is publishing.
+
+A packet rejected before transport handoff leaves the publication timestamp
+and sequence numbers unchanged. A transport error after handoff leaves
+them advanced. In either case the next publication starts with a key frame.
 
 ### PubSub receive behavior
 

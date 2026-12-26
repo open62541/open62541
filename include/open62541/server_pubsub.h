@@ -672,7 +672,14 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getWriterGroupState(UA_Server *server, const UA_NodeId wgId,
                               UA_PubSubState *state);
 
-/* Sample all Operational writers before sending. */
+/* Sample all Operational writers before sending. The message of a writer is only
+ * sent, including promoted fields, if the writer is still Operational then.
+ * Re-enabling a writer requests a fresh key frame.
+ * Returns BadInvalidState if called from a callback while the same WriterGroup
+ * is publishing. Other WriterGroups can be published.
+ * Good does not guarantee transmission. At transport handoff the publication
+ * timestamp and applicable sequence numbers advance. A send error forces a
+ * fresh key frame on recovery without rolling back those numbers. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_triggerWriterGroupPublish(UA_Server *server,
                                     const UA_NodeId wgId);

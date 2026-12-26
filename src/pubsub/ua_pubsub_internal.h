@@ -382,6 +382,16 @@ typedef struct UA_DataSetWriter {
     UA_Boolean configurationFrozen;
 } UA_DataSetWriter;
 
+/* Advance the wire number and publication clock only when the message
+ * is handed off for transmission. */
+static UA_INLINE void
+UA_DataSetWriter_commitPublication(UA_DataSetWriter *dsw, const UA_DataSetMessage *dsm,
+                                   UA_DateTime now) {
+    if(dsm->header.dataSetMessageType != UA_DATASETMESSAGE_KEEPALIVE)
+        dsw->nextSequenceNumber++;
+    dsw->lastDataSetMessageTime = now;
+}
+
 UA_StatusCode
 UA_DataSetWriterConfig_copy(const UA_DataSetWriterConfig *src,
                             UA_DataSetWriterConfig *dst);
@@ -404,6 +414,9 @@ UA_DataSetWriter_setPubSubState(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     return UA_PubSubComponent_setState(psm, &dsw->head, target, UA_STATUSCODE_GOOD, NULL);
 }
 
+/* Returns GoodNoData if there is nothing to send. A read callback can stop the
+ * writer. So the caller checks the state before sending. It commits the sequence
+ * and time at handoff. */
 UA_StatusCode
 UA_DataSetWriter_generateDataSetMessage(UA_PubSubManager *psm,
                                         UA_DataSetWriter *dsw,
@@ -452,6 +465,7 @@ struct UA_WriterGroup {
     LIST_HEAD(, UA_DataSetWriter) writers;
     UA_UInt32 writersCount;
 
+    UA_Boolean publishing; /* Refuse a nested publication */
     UA_UInt64 publishCallbackId; /* registered if != 0 */
     UA_UInt16 sequenceNumber; /* Increased after every sent message */
     UA_DateTime lastPublishTimeStamp;
