@@ -244,6 +244,13 @@ typedef enum  {
  * a DataSetReader waits for a compatible key frame. A heartbeat is a key frame
  * for a reader with no fields and no targets.
  *
+ * A successful add registers the configuration and returns the component
+ * identifier if requested. Once the entire hierarchy is accepted, the server
+ * applies the enabled flags from parents to children. Activation failures
+ * leave the configuration registered. Inspect the component states or use
+ * the state change callback to observe the outcome. To obtain an activation
+ * status code directly, add the component disabled and enable it explicitly.
+ *
  * Notably, the state machines of the PubSubComponents are cascading. That is,
  * the state depends on the state of the parent component. For example, an
  * OPERATIONAL WriterGroup becomes PAUSED when its parent PubSubConnection goes
@@ -311,8 +318,11 @@ UA_Server_disableAllPubSubComponents(UA_Server *server);
  *
  * As always, a DataSetWriter or DataSetReader can only be removed while its
  * group is disabled. A state machine cannot remove its own component or the
- * parents. This returns BadInvalidState, as do state requests on a component
- * whose creation has not been approved yet. */
+ * parents. This returns BadInvalidState.
+ *
+ * A registration callback can configure the new component and add children. Use
+ * the configuration's enabled flag to request activation. State requests on
+ * components still being registered and their removal return BadInvalidState. */
 
 typedef UA_StatusCode
 (*UA_PubSubStateMachine)(UA_Server *server, UA_NodeId componentId,
@@ -350,9 +360,12 @@ typedef struct {
      * the call returns, even if transport channels are still closing.
      *
      * During creation, inspect or change the configuration with _getConfig and
-     * _updateConfig. Children can only be added after the approval. A veto
-     * discards the component without running its state machine or the removal
-     * callbacks. */
+     * _updateConfig. Automatic activation uses the enabled flag in the
+     * configuration left by the callback. Children added here remain disabled
+     * and cannot be removed until the enclosing registration succeeds. A veto
+     * discards the new hierarchy without running state machines or removal
+     * callbacks. Acquire operational resources in the state machine, after
+     * registration. */
     UA_StatusCode
     (*componentLifecycleCallback)(UA_Server *server, const UA_NodeId id,
                                   const UA_PubSubComponentType componentType,

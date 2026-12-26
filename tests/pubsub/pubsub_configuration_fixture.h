@@ -45,6 +45,7 @@ setupFileValidation(void) {
 
 static void
 teardownFileValidation(void) {
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 

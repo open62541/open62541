@@ -53,7 +53,13 @@
  *
  * The before callback of a state change runs before the state snapshot. Requests
  * from inside the state machine share the outermost notification. Restore the
- * caller's session before the children resolve their own sessions. */
+ * caller's session before the children resolve their own sessions.
+ *
+ * Register first, then activate. Registration callbacks can configure the new
+ * components and add children. All of them stay Disabled until the application
+ * has approved the whole hierarchy. Then the enabled flags are applied from
+ * parents to children, unless a callback made another request in the meantime.
+ * A failed activation leaves the component registered. */
 
 /**
  * PubSub State Machine
@@ -62,6 +68,16 @@
  * UA_PubSubComponent_setState drives all components. The _start, _stop and
  * _settle functions contain what is specific to a type. The application can
  * replace the decision about the state with a custom state machine.
+ *
+ * State changes propagate to children. A child's state machine never
+ * re-enters its parent. But adding a group re-evaluates an Operational
+ * connection, which opens the shared channel even if the group starts
+ * disabled. Enabling the group later needs no parent transition.
+ *
+ * The connection owns shared channels. Groups determine which directions
+ * to open. Removing the last group or failing to activate it leaves
+ * the channel available for reuse until the connection disconnects.
+ * A dedicated group channel follows its own group's lifetime.
  *
  * The target state is a request. Disabled and Error stop a component.
  * Paused, PreOperational and Operational all mean that it is enabled.
@@ -177,7 +193,8 @@ typedef struct UA_PubSubComponentHead {
     UA_PubSubComponentType componentType;
     UA_PubSubState state;
     UA_String logIdString; /* Precomputed logging prefix */
-    UA_Boolean registered; /* The application approved the creation */
+    UA_Boolean registered; /* Accepted by the enclosing add or file load */
+    UA_Boolean activationPending; /* The enabled flag was not applied yet */
     UA_Boolean deleteFlag; /* Being removed, or removed and in the delete list */
     UA_Byte stateChangeDepth; /* Bounded by the session stack */
     struct UA_PubSubComponentHead *nextDeleted;
@@ -209,14 +226,17 @@ UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
                             UA_PubSubState target, UA_StatusCode reason,
                             UA_StatusCode *result);
 
-/* Notify the application. Register the component, or roll it back if
- * creation is vetoed. */
+/* Notify the application and roll back the component if creation is vetoed. */
 UA_StatusCode
-UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+UA_PubSubComponent_approveAdd(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
 
-/* Children and users can only be added once the creation is approved and before
- * the removal starts. Otherwise a veto or the removal would drop them without
- * asking the application. */
+/* Complete one native or method addition. Publish the id only on success. */
+UA_StatusCode
+UA_PubSubComponent_completeAdd(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                               UA_NodeId *outId);
+
+/* Children and users can only be added before the removal starts. Otherwise the
+ * removal would drop them without asking the application. */
 UA_StatusCode
 UA_PubSubComponent_checkUsable(UA_PubSubManager *psm, const UA_PubSubComponentHead *head);
 
@@ -394,10 +414,13 @@ void
 UA_PubSubConnection_process(UA_PubSubManager *psm, UA_PubSubConnection *c,
                             UA_ReaderGroup *target, UA_ByteString msg);
 
+/* The five component constructors register a disabled component and
+ * retain the requested enabled flag. The outer add or file load applies
+ * these flags once the whole hierarchy has been accepted. */
 UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm,
                            const UA_PubSubConnectionConfig *connectionConfig,
-                           UA_NodeId *connectionIdentifier);
+                           UA_PubSubConnection **out);
 
 UA_StatusCode
 UA_PubSubConnection_start(UA_PubSubManager *psm, UA_PubSubConnection *c);
@@ -496,10 +519,10 @@ UA_SecurityGroup_rotateKeys(UA_PubSubManager *psm, UA_SecurityGroup *sg);
 #endif
 
 UA_StatusCode
-UA_DataSetWriter_create(UA_PubSubManager *psm,
-                        const UA_NodeId writerGroup, const UA_NodeId dataSet,
+UA_DataSetWriter_create(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                        UA_PublishedDataSet *pds,
                         const UA_DataSetWriterConfig *dataSetWriterConfig,
-                        UA_NodeId *writerIdentifier);
+                        UA_DataSetWriter **out);
 
 /* Clears the content before the component is freed */
 void
@@ -538,9 +561,9 @@ struct UA_WriterGroup {
 };
 
 UA_StatusCode
-UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
+UA_WriterGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
                       const UA_WriterGroupConfig *writerGroupConfig,
-                      UA_NodeId *writerGroupIdentifier);
+                      UA_WriterGroup **out);
 
 /* Clears the content before the component is freed */
 void
@@ -710,9 +733,9 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                  UA_NetworkMessage *msg);
 
 UA_StatusCode
-UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
+UA_DataSetReader_create(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                         const UA_DataSetReaderConfig *dataSetReaderConfig,
-                        UA_NodeId *readerIdentifier);
+                        UA_DataSetReader **out);
 
 /* Clears the content before the component is freed */
 void
@@ -808,9 +831,9 @@ struct UA_ReaderGroup {
 };
 
 UA_StatusCode
-UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
+UA_ReaderGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
                       const UA_ReaderGroupConfig *rgc,
-                      UA_NodeId *readerGroupId);
+                      UA_ReaderGroup **out);
 
 /* Clears the content before the component is freed */
 void

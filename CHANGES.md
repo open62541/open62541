@@ -18,14 +18,28 @@ When PubSub is disabled as a whole or the server shuts down, the state change
 callback receives BadShutdown as the reason for all components. Previously
 only DataSetReaders reported it.
 
+Native add calls return Good and an identifier, if requested, when
+registration succeeds. The server applies the enabled flags from parents
+to children. If activation fails, the component stays registered. Check
+its state or use the state change callback. To get the activation status
+directly, add the component disabled and enable it explicitly.
+
+An operational connection opens any required shared channel when a
+group is added, even if the group starts disabled. You can then enable
+the group without re-enabling the connection. If opening the channel
+fails, the connection enters Error and the group stays registered.
+Re-enable the connection to retry.
+
 ### Reentrant PubSub callbacks
 
 Callbacks can use the entire PubSub API. This includes the value sources of
 sampled and written variables. They can change the state of all components and
 add, remove and reconfigure them, including the current one and its parents.
 Only a custom state machine cannot remove its own component or the parents.
-In the lifecycle callback of a component that is being created, enabling or
-disabling it and adding children to it return BadInvalidState.
+
+A registration callback can configure the new component and add children.
+Set the enabled flag to request activation. Enabling, disabling or removing
+a component that is still being registered returns BadInvalidState.
 
 Computing the offsets of a WriterGroup returns BadInvalidState if a callback
 changes the configuration of the publishers or removes a component.

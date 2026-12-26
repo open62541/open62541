@@ -286,7 +286,7 @@ createPubSubConnection(UA_PubSubManager *psm, const UA_PubSubConnectionDataType 
                        "TransportSettings can not be read");
     }
 
-    res = UA_PubSubConnection_create(psm, &config, connectionIdent);
+    res = UA_Server_addPubSubConnection(psm->drv.server, &config, connectionIdent);
     UA_PublisherId_clear(&config.publisherId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
@@ -415,7 +415,7 @@ createWriterGroup(UA_PubSubManager *psm,
 
     /* Load config. The enabled flag is "false" here.
      * Auto-enable only after adding the DataSetWriters. */
-    res = UA_WriterGroup_create(psm, connectionIdent, &config,
+    res = UA_Server_addWriterGroup(psm->drv.server, connectionIdent, &config,
                                 writerGroupIdent);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
@@ -500,7 +500,7 @@ createDataSetWriter(UA_PubSubManager *psm,
     UA_NodeId localIdent;
     UA_NodeId *ident = dataSetWriterIdent ? dataSetWriterIdent : &localIdent;
     UA_StatusCode res =
-        UA_DataSetWriter_create(psm, writerGroupIdent, pdsIdent[i],
+        UA_Server_addDataSetWriter(psm->drv.server, writerGroupIdent, pdsIdent[i],
                                 &config, ident);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
@@ -532,7 +532,7 @@ createReaderGroup(UA_PubSubManager *psm,
     config.groupProperties.map = readerGroupParameters->groupProperties;
     config.enabled = false;  /* Always create disabled, enabling during the last stage of updatePubSubConfig */
 
-    UA_StatusCode res = UA_ReaderGroup_create(psm, connectionIdent,
+    UA_StatusCode res = UA_Server_addReaderGroup(psm->drv.server, connectionIdent,
                                               &config, readerGroupIdent);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
@@ -649,7 +649,7 @@ createDataSetReader(UA_PubSubManager *psm, const UA_DataSetReaderDataType *dsrPa
 
     UA_NodeId localIdent;
     UA_NodeId *ident = dataSetReaderIdent ? dataSetReaderIdent : &localIdent;
-    res = UA_DataSetReader_create(psm, readerGroupIdent, &config, ident);
+    res = UA_Server_addDataSetReader(psm->drv.server, readerGroupIdent, &config, ident);
     UA_PublisherId_clear(&config.publisherId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,

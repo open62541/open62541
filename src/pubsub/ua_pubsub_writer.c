@@ -131,15 +131,14 @@ validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
 }
 
 UA_StatusCode
-UA_DataSetWriter_create(UA_PubSubManager *psm,
-                        const UA_NodeId writerGroup, const UA_NodeId dataSet,
+UA_DataSetWriter_create(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                        UA_PublishedDataSet *pds,
                         const UA_DataSetWriterConfig *dswConfig,
-                        UA_NodeId *writerIdentifier) {
+                        UA_DataSetWriter **out) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     if(!dswConfig)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
     if(!wg)
         return UA_STATUSCODE_BADNOTFOUND;
 
@@ -154,23 +153,12 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
     }
 
     UA_StatusCode res = validateWriterConfig(psm, wg, NULL, dswConfig,
-                                             UA_NodeId_isNull(&dataSet));
+                                             pds == NULL);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_PublishedDataSet *pds = NULL;
-
-    if(!UA_NodeId_isNull(&dataSet)) {
-        pds = UA_PublishedDataSet_find(psm, dataSet);
-        if(!pds) {
-            UA_LOG_WARNING_PUBSUB(psm->logging, wg,
-                                  "Cannot add the DataSetWriter: "
-                                  "The PublishedDataSet was not found");
-            return UA_STATUSCODE_BADNOTFOUND;
-        }
-        if(UA_PubSubComponent_checkUsable(psm, &pds->head) != UA_STATUSCODE_GOOD)
-            return UA_STATUSCODE_BADINVALIDSTATE;
-    }
+    if(pds && UA_PubSubComponent_checkUsable(psm, &pds->head) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
     UA_DataSetWriter *dsw = (UA_DataSetWriter *)
         UA_calloc(1, sizeof(UA_DataSetWriter));
@@ -210,15 +198,9 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
                 }
             }
         }
-
-        /* Connect PublishedDataSet with DataSetWriter */
-        dsw->connectedDataSet = pds;
-    } else {
-        /* If the dataSet is NULL, we are adding a heartbeat writer */
-        dsw->connectedDataSetVersion.majorVersion = 0;
-        dsw->connectedDataSetVersion.minorVersion = 0;
-        dsw->connectedDataSet = NULL;
     }
+    /* A heartbeat writer has no DataSet and a zero configuration version. */
+    dsw->connectedDataSet = pds;
 
     /* Keep the order of the creation */
     UA_DataSetWriter *last = LIST_FIRST(&wg->writers);
@@ -250,22 +232,14 @@ UA_DataSetWriter_create(UA_PubSubManager *psm,
                 dsw->head.identifier);
     dsw->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    res = UA_PubSubComponent_finishCreate(psm, &dsw->head);
+    res = UA_PubSubComponent_approveAdd(psm, &dsw->head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_LOG_INFO_PUBSUB(psm->logging, dsw,
-                       "DataSetWriter created (State: %s)",
-                       UA_PubSubState_name(dsw->head.state));
+    UA_LOG_INFO_PUBSUB(psm->logging, dsw, "DataSetWriter created");
 
-    if(writerIdentifier)
-        UA_NodeId_copy(&dsw->head.identifier, writerIdentifier);
-
-    /* Enable the DataSetReader immediately if the enabled flag is set */
-    if(dswConfig->enabled)
-        UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_OPERATIONAL);
-
-    return res;
+    *out = dsw;
+    return UA_STATUSCODE_GOOD;
 }
 
 static void
@@ -706,8 +680,22 @@ UA_Server_addDataSetWriter(UA_Server *server,
     }
     /* Delete the reserved IDs if the related session no longer exists. */
     UA_PubSubManager_freeIds(psm);
-    UA_StatusCode res = UA_DataSetWriter_create(psm, writerGroup, dataSet,
-                                                dataSetWriterConfig, writerIdentifier);
+    UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup);
+    UA_PublishedDataSet *pds = NULL;
+    if(!UA_NodeId_isNull(&dataSet)) {
+        pds = UA_PublishedDataSet_find(psm, dataSet);
+        if(!pds) {
+            UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "Cannot add the "
+                           "DataSetWriter: The PublishedDataSet was not found");
+            unlockServer(server);
+            return UA_STATUSCODE_BADNOTFOUND;
+        }
+    }
+
+    UA_DataSetWriter *dsw;
+    UA_StatusCode res = UA_DataSetWriter_create(psm, wg, pds, dataSetWriterConfig, &dsw);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubComponent_completeAdd(psm, &dsw->head, writerIdentifier);
     unlockServer(server);
     return res;
 }

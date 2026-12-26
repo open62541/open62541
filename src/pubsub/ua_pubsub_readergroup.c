@@ -83,15 +83,13 @@ readerGroupAttachSKSKeystorage(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
 #endif
 
 UA_StatusCode
-UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
+UA_ReaderGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
                       const UA_ReaderGroupConfig *rgc,
-                      UA_NodeId *readerGroupId) {
+                      UA_ReaderGroup **out) {
     /* Check for valid readergroup configuration */
     if(!psm || !rgc)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    /* Search the connection by the given connectionIdentifier */
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
     if(UA_PubSubComponent_checkUsable(psm, &c->head) != UA_STATUSCODE_GOOD)
@@ -120,12 +118,6 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     /* Add to the connection */
     LIST_INSERT_HEAD(&c->readerGroups, newGroup, listEntry);
     c->readerGroupsSize++;
-
-    /* Cache the log string */
-    char tmpLogIdStr[128];
-    mp_snprintf(tmpLogIdStr, 128, "%SReaderGroup %N\t| ",
-                c->head.logIdString, newGroup->head.identifier);
-    newGroup->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
     /* Validate the connection settings */
     retval = UA_ReaderGroup_connect(psm, newGroup, true);
@@ -162,26 +154,19 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     UA_PubSubManager_generateUniqueNodeId(psm, &newGroup->head.identifier);
 #endif
 
-    retval = UA_PubSubComponent_finishCreate(psm, &newGroup->head);
+    /* Cache the log string */
+    char tmpLogIdStr[128];
+    mp_snprintf(tmpLogIdStr, 128, "%SReaderGroup %N\t| ",
+                c->head.logIdString, newGroup->head.identifier);
+    newGroup->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
+
+    retval = UA_PubSubComponent_approveAdd(psm, &newGroup->head);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    UA_LOG_INFO_PUBSUB(psm->logging, newGroup, "ReaderGroup created (State: %s)",
-                   UA_PubSubState_name(newGroup->head.state));
+    UA_LOG_INFO_PUBSUB(psm->logging, newGroup, "ReaderGroup created");
 
-    /* Trigger the connection state machine. It might open a socket only when
-     * the first ReaderGroup is attached. */
-    if(rgc->enabled)
-        UA_PubSubConnection_setPubSubState(psm, c, c->head.state);
-
-    /* Copying a numeric NodeId always succeeds */
-    if(readerGroupId)
-        UA_NodeId_copy(&newGroup->head.identifier, readerGroupId);
-
-    /* Enable the ReaderGroup immediately if the enabled flag is set */
-    if(rgc->enabled)
-        UA_ReaderGroup_setPubSubState(psm, newGroup, UA_PUBSUBSTATE_OPERATIONAL);
-
+    *out = newGroup;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -969,9 +954,11 @@ UA_Server_addReaderGroup(UA_Server *server, const UA_NodeId connectionIdentifier
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    UA_StatusCode res =
-        UA_ReaderGroup_create(psm, connectionIdentifier,
-                              readerGroupConfig, readerGroupIdentifier);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionIdentifier);
+    UA_ReaderGroup *rg;
+    UA_StatusCode res = UA_ReaderGroup_create(psm, c, readerGroupConfig, &rg);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubComponent_completeAdd(psm, &rg->head, readerGroupIdentifier);
     unlockServer(server);
     return res;
 }
