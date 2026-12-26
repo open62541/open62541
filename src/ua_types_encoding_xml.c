@@ -1032,7 +1032,7 @@ decodeSigned(const UA_Byte *data, size_t dataSize, UA_Int64 *dst) {
     /* There must only be whitespace between the end of the parsed number and
      * the end of the XML section */
     for(size_t i = len; i < dataSize; i++) {
-        if(data[i] != ' ' && data[i] - '\t' >= 5)
+        if(data[i] != ' ' && (data[i] < '\t' || data[i] > '\r'))
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
@@ -1050,7 +1050,7 @@ decodeUnsigned(const UA_Byte *data, size_t dataSize, UA_UInt64 *dst) {
     /* There must only be whitespace between the end of the parsed number and
      * the end of the XML section */
     for(size_t i = len; i < dataSize; i++) {
-        if(data[i] != ' ' && data[i] - '\t' >= 5)
+        if(data[i] != ' ' && (data[i] < '\t' || data[i] > '\r'))
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
@@ -1252,7 +1252,7 @@ DECODE_XML(Double) {
     /* There must only be whitespace between the end of the parsed number and
      * the end of the token */
     for(size_t i = len; i < length; i++) {
-        if(data[i] != ' ' && data[i] -'\t' >= 5)
+        if(data[i] != ' ' && (data[i] < '\t' || data[i] > '\r'))
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
