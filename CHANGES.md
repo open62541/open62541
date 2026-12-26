@@ -18,6 +18,35 @@ When PubSub is disabled as a whole or the server shuts down, the state change
 callback receives BadShutdown as the reason for all components. Previously
 only DataSetReaders reported it.
 
+### Reentrant PubSub callbacks
+
+Callbacks can use the entire PubSub API. This includes the value sources of
+sampled and written variables. They can change the state of all components and
+add, remove and reconfigure them, including the current one and its parents.
+Only a custom state machine cannot remove its own component or the parents.
+In the lifecycle callback of a component that is being created, enabling or
+disabling it and adding children to it return BadInvalidState.
+
+Computing the offsets of a WriterGroup returns BadInvalidState if a callback
+changes the configuration of the publishers or removes a component.
+
+### Removing PubSub components
+
+Removal asks for the approval of all affected components before disabling them.
+After a veto or a failed disable, all of them remain registered and the removal
+has to be requested again. Components that were already disabled stay disabled.
+
+Removed components can no longer be found once the call returns, even if their
+transport channels are still closing. Shutdown waits for these channels.
+
+Removing a DataSetWriter or DataSetReader while its group is enabled now returns
+BadInvalidState instead of BadInternalError.
+
+### Changing the SecurityPolicy of a group
+
+Updating a WriterGroup or ReaderGroup with another SecurityPolicy discards the
+current keys. Set new keys afterwards.
+
 ### PubSubConnection creation
 
 `UA_Server_addPubSubConnection` now returns an error and removes the connection
@@ -120,9 +149,6 @@ following messages.
 
 Receiving a packet on an established channel no longer triggers
 `beforeStateChangeCallback` or the channel owner's custom state machine.
-
-While a connection dispatches a packet, removing it or adding or removing
-its ReaderGroups and DataSetReaders returns BadInvalidState.
 
 A ReaderGroup becomes Operational as soon as it is ready to receive, without
 waiting for a message. Use the state of its DataSetReaders to see whether data

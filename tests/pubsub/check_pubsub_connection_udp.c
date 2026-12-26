@@ -378,7 +378,8 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     else
         ck_assert(c->sendChannel != 0);
     ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connectionId), UA_STATUSCODE_GOOD);
-    ck_assert_ptr_ne(UA_PubSubConnection_find(psm, connectionId), NULL);
+    ck_assert_ptr_null(UA_PubSubConnection_find(psm, connectionId));
+    ck_assert_ptr_nonnull(psm->deleteList);
 
     /* Exercise shutdown's driver stop with a bounded event-loop drain. */
     lockServer(server);
@@ -392,6 +393,8 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     }
     ck_assert_ptr_null(UA_PubSubConnection_find(psm, connectionId));
     ck_assert_uint_eq(psm->connectionsSize, 0);
+    ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(psm->deleteList);
     ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
 } END_TEST
 
@@ -423,7 +426,7 @@ int main(void) {
     tcase_add_test(tc_add_pubsub_connections_maximal_config, GetMaximalConnectionConfigurationAndCompareValues);
 
     Suite *s = suite_create("PubSub UDP connection creation");
-    TCase *tc_shutdown = tcase_create("PubSub deferred removal shutdown");
+    TCase *tc_shutdown = tcase_create("PubSub shutdown with detached channels");
     tcase_add_checked_fixture(tc_shutdown, setup, teardown);
     tcase_add_test(tc_shutdown, ReceiveChannelSlots);
     tcase_add_loop_test(tc_shutdown, RemovalBeforeShutdownCompletesManagerStop, 0, 2);

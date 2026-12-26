@@ -378,6 +378,19 @@ resetReaderHistory(UA_DataSetReader *reader) {
     reader->hasReceived = false;
 }
 
+UA_StatusCode
+UA_DataSetReader_checkRelink(UA_PubSubManager *psm, const UA_DataSetReader *dsr,
+                             const UA_SubscribedDataSet *previous,
+                             const UA_SubscribedDataSet *next) {
+    if(!dsr->head.deleteFlag && !UA_PubSubState_isEnabled(dsr->head.state) &&
+       dsr->connectedDataSet == previous &&
+       (!next || (!next->head.deleteFlag && !next->connectedReader)))
+        return UA_STATUSCODE_GOOD;
+    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "A callback changed the "
+                 "DataSetReader or its SubscribedDataSet during the update");
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
 /* Borrow the standalone mapping only when selecting a new DataSet. A
  * reader keeping its current link may have its own target overrides. */
 static UA_StatusCode
@@ -403,8 +416,11 @@ selectReaderMapping(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     }
     if(sds->config.subscribedDataSetType != UA_PUBSUB_SDS_TARGET)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    UA_SubscribedDataSet *previous = dsr->connectedDataSet;
     UA_StatusCode res = checkTargetVariables(psm->drv.server,
                                               &sds->config.subscribedDataSet.target);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_DataSetReader_checkRelink(psm, dsr, previous, sds);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -429,23 +445,6 @@ prepareReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         return res;
     return UA_DataSetReaderConfig_copy(&config, dst);
 }
-
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-UA_StatusCode
-UA_DataSetReader_checkRelink(UA_PubSubManager *psm,
-                             UA_NodeId dsrId, const UA_DataSetReader *dsr,
-                             const UA_SubscribedDataSet *previous,
-                             UA_NodeId nextId, const UA_SubscribedDataSet *next) {
-    if(UA_DataSetReader_find(psm, dsrId) == dsr &&
-       !UA_PubSubState_isEnabled(dsr->head.state) &&
-       dsr->connectedDataSet == previous &&
-       (!next || (UA_SubscribedDataSet_find(psm, nextId) == next && !next->connectedReader)))
-        return UA_STATUSCODE_GOOD;
-    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "A callback changed the "
-                 "DataSetReader or its SubscribedDataSet during the update");
-    return UA_STATUSCODE_BADINVALIDSTATE;
-}
-#endif
 
 void
 UA_DataSetReader_commitConfig(UA_DataSetReader *dsr, UA_SubscribedDataSet *linked,
@@ -494,7 +493,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     if(!rg)
         return UA_STATUSCODE_BADNOTFOUND;
 
-    if(rg->deleteFlag || rg->linkedConnection->receiveQueue)
+    if(UA_PubSubComponent_checkUsable(psm, &rg->head) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     if(UA_PubSubState_isEnabled(rg->head.state)) {
@@ -516,6 +515,10 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     UA_SubscribedDataSet *linked;
     UA_StatusCode retVal = prepareReaderConfig(psm, dsr, dataSetReaderConfig,
                                                &dsr->config, &linked);
+    if(retVal == UA_STATUSCODE_GOOD && rg->head.deleteFlag) {
+        UA_DataSetReaderConfig_clear(&dsr->config);
+        retVal = UA_STATUSCODE_BADNOTFOUND; /* Removed in the access check */
+    }
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_free(dsr);
         return retVal;
@@ -538,7 +541,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, rg,
                             "Adding the DataSetReader to the information model failed");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
+        UA_PubSubComponent_remove(psm, &dsr->head);
         return retVal;
     }
 #else
@@ -554,7 +557,7 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
     /* The reader must exist in the information model before linking. */
     retVal = applyReaderConfig(psm, dsr, linked, NULL);
     if(retVal != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
+        UA_PubSubComponent_remove(psm, &dsr->head);
         return retVal;
     }
 
@@ -585,68 +588,11 @@ stopReceiveTimer(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
     dsr->msgRcvTimeoutTimerId = 0;
 }
 
-UA_StatusCode
-UA_DataSetReader_remove(UA_PubSubManager *psm, UA_DataSetReader *dsr) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_ReaderGroup *rg = dsr->linkedReaderGroup;
-    UA_assert(rg);
-
-    if(rg->linkedConnection->receiveQueue)
-        return UA_STATUSCODE_BADINVALIDSTATE;
-
-    /* Check if the ReaderGroup is enabled */
-    if(UA_PubSubState_isEnabled(rg->head.state)) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, dsr,
-                              "Removal of the DataSetReader not possible while "
-                              "the ReaderGroup is enabled");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    if(!rg->deleteFlag) {
-        UA_StatusCode res = checkPubSubNodeRemoval(psm, dsr->head.identifier);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-#endif
-
-    /* Check with the application if we can remove */
-    UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, &dsr->head, true);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    /* Disable and signal to the application */
-    UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_DISABLED,
-                                    UA_STATUSCODE_BADSHUTDOWN);
-
-    /* The timer holds a reader pointer even if a callback redirected disable. */
-    stopReceiveTimer(psm, dsr);
-
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    /* DeleteNodes preserves shared children that still have a parent in
-     * the standalone DataSet. Keep both references intact until it succeeds. */
-    res = deletePubSubNode(psm, dsr->head.identifier);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-#endif
-
-    if(dsr->connectedDataSet)
-        dsr->connectedDataSet->connectedReader = NULL;
-
-    /* Remove DataSetReader from group */
-    LIST_REMOVE(dsr, listEntry);
-    rg->readersCount--;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, dsr, "DataSetReader deleted");
-
+void
+UA_DataSetReader_clear(UA_DataSetReader *dsr) {
     clearLastUsableValues(dsr);
     clearStreams(dsr);
     UA_DataSetReaderConfig_clear(&dsr->config);
-    UA_PubSubComponentHead_clear(&dsr->head);
-    UA_free(dsr);
-
-    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -821,17 +767,23 @@ writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteV
 static UA_StatusCode
 updateTargetValues(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                    UA_StatusCode badStatus) {
-    UA_TargetVariablesDataType *tvs = &dsr->config.subscribedDataSet.target;
+    const UA_TargetVariablesDataType *tvs = &dsr->config.subscribedDataSet.target;
     UA_StatusCode result = UA_STATUSCODE_GOOD;
 
     /* Apply each target's fallback through the normal write service. Release
-     * temporary values and continue with other targets if a write fails. */
+     * temporary values and continue with other targets if a write fails. A
+     * callback can replace the targets. So write from a copy. */
     for(size_t i = 0; i < tvs->targetVariablesSize; i++) {
         UA_WriteValue wv;
         UA_WriteValue_init(&wv);
+        UA_FieldTargetDataType target;
+        UA_FieldTargetDataType_init(&target);
         UA_StatusCode res = getTargetFallback(psm, dsr, i, badStatus, &wv.value);
         if(res == UA_STATUSCODE_GOOD)
-            res = writeTargetFallback(psm->drv.server, &tvs->targetVariables[i], &wv);
+            res = UA_FieldTargetDataType_copy(&tvs->targetVariables[i], &target);
+        if(res == UA_STATUSCODE_GOOD)
+            res = writeTargetFallback(psm->drv.server, &target, &wv);
+        UA_FieldTargetDataType_clear(&target);
         UA_DataValue_clear(&wv.value);
         recordFirstFailure(&result, res);
     }
@@ -940,13 +892,15 @@ DataSetReader_createTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr
     UA_StatusCode res = checkTargetVariables(psm->drv.server, &targets);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return UA_DataSetReader_copyTargetVariables(dsr, &targets);
+    return UA_DataSetReader_copyTargetVariables(psm, dsr, &targets);
 }
 
 /* The caller has authorized the mappings or created the target variables. */
 UA_StatusCode
-UA_DataSetReader_copyTargetVariables(UA_DataSetReader *dsr,
+UA_DataSetReader_copyTargetVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                      const UA_TargetVariablesDataType *targets) {
+    if(dsr->head.deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     if(UA_PubSubState_isEnabled(dsr->head.state))
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
     UA_TargetVariablesDataType newVars;
@@ -1139,14 +1093,16 @@ writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
         &reader->config.subscribedDataSet.target.targetVariables[index];
     UA_WriteValue wv;
     UA_WriteValue_init(&wv);
-    wv.nodeId = tv->targetNodeId;
     wv.attributeId = tv->attributeId;
-    wv.indexRange = tv->writeIndexRange;
     wv.value = *field;
 
     UA_DataValue owned;
     UA_DataValue_init(&owned);
-    UA_StatusCode res;
+    /* A write callback can replace the targets */
+    UA_StatusCode res = UA_NodeId_copy(&tv->targetNodeId, &wv.nodeId);
+    res |= UA_String_copy(&tv->writeIndexRange, &wv.indexRange);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
     UA_Boolean bad = field->hasStatus && UA_StatusCode_isBad(field->status);
     UA_Boolean usable = field->hasValue && !bad;
     if(!usable) {
@@ -1183,6 +1139,8 @@ writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
     }
 
  cleanup:
+    UA_NodeId_clear(&wv.nodeId);
+    UA_String_clear(&wv.indexRange);
     UA_DataValue_clear(&owned);
     return res;
 }
@@ -1341,7 +1299,7 @@ UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId readerId) {
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetReader *dsr = UA_DataSetReader_find(psm, readerId);
     UA_StatusCode res = (dsr) ?
-        UA_DataSetReader_remove(psm, dsr) : UA_STATUSCODE_BADNOTFOUND;
+        UA_PubSubComponent_requestRemove(psm, &dsr->head) : UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
     return res;
 }
@@ -1422,6 +1380,8 @@ updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
     if(!dsr)
         return UA_STATUSCODE_BADNOTFOUND;
 
+    if(dsr->head.deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     if(UA_PubSubState_isEnabled(dsr->head.state)) {
         UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
                             "The DataSetReader must be disabled to update the config");
@@ -1457,28 +1417,29 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server, const UA_NodeId dsrId,
 /**********************/
 
 static UA_StatusCode
-sampleReaderKeyFrame(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetMessage *dsm) {
+sampleReaderKeyFrame(UA_Server *server, const UA_DataSetReaderConfig *config,
+                     UA_DataSetMessage *dsm) {
     /* Prepare DataSetMessageContent */
-    UA_TargetVariablesDataType *tv = &dsr->config.subscribedDataSet.target;
-    UA_DataSetMetaDataType *metaData = &dsr->config.dataSetMetaData;
-    if(tv->targetVariablesSize != metaData->fieldsSize)
-        metaData = NULL;
+    const UA_TargetVariablesDataType tv = config->subscribedDataSet.target;
+    const UA_FieldMetaData *fields = config->dataSetMetaData.fields;
+    if(tv.targetVariablesSize != config->dataSetMetaData.fieldsSize)
+        fields = NULL;
     dsm->header.dataSetMessageValid = true;
     dsm->header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
-    dsm->fieldCount = (UA_UInt16) tv->targetVariablesSize;
+    dsm->fieldCount = (UA_UInt16) tv.targetVariablesSize;
     dsm->data.keyFrameFields = (UA_DataValue *)
-            UA_Array_new(tv->targetVariablesSize, &UA_TYPES[UA_TYPES_DATAVALUE]);
+            UA_Array_new(tv.targetVariablesSize, &UA_TYPES[UA_TYPES_DATAVALUE]);
     if(!dsm->data.keyFrameFields)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    for(size_t counter = 0; counter < tv->targetVariablesSize; counter++) {
+    for(size_t counter = 0; counter < tv.targetVariablesSize; counter++) {
         /* Read the value and set the source in the reader config */
         UA_DataValue *dfv = &dsm->data.keyFrameFields[counter];
-        UA_FieldTargetDataType *ftv = &tv->targetVariables[counter];
+        const UA_FieldTargetDataType *ftv = &tv.targetVariables[counter];
 
         /* Synthesize the field value from the FieldMetaData. This allows us to
          * prevent a read from the information model during startup. */
-        UA_FieldMetaData *fieldMetaData = (metaData) ? &metaData->fields[counter] : NULL;
+        const UA_FieldMetaData *fieldMetaData = fields ? &fields[counter] : NULL;
         if(fieldMetaData && fieldMetaData->valueRank == UA_VALUERANK_SCALAR) {
             const UA_DataType *type =
                 UA_findDataTypeWithCustom(&fieldMetaData->dataType,
@@ -1525,7 +1486,7 @@ sampleReaderKeyFrame(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetMessage
             dfv->hasSourceTimestamp = true;
             dfv->hasServerTimestamp = true;
         }
-        applyFieldContentMask(dsr->config.dataSetFieldContentMask, dfv);
+        applyFieldContentMask(config->dataSetFieldContentMask, dfv);
     }
 
     return UA_STATUSCODE_GOOD;
@@ -1533,8 +1494,9 @@ sampleReaderKeyFrame(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetMessage
 
 /* Generate the UADP key frame used to compute reader offsets. */
 static UA_StatusCode
-prepareReaderOffsetMessage(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetMessage *dsm) {
-    const UA_ExtensionObject *settings = &dsr->config.messageSettings;
+prepareReaderOffsetMessage(UA_Server *server, UA_DataSetReader *dsr,
+                           const UA_DataSetReaderConfig *config, UA_DataSetMessage *dsm) {
+    const UA_ExtensionObject *settings = &config->messageSettings;
     if(!UA_ExtensionObject_hasDecodedType(settings,
            &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]))
         return UA_STATUSCODE_BADNOTSUPPORTED;
@@ -1542,10 +1504,10 @@ prepareReaderOffsetMessage(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetM
     const UA_UadpDataSetReaderMessageDataType *rm =
         (const UA_UadpDataSetReaderMessageDataType*)settings->content.decoded.data;
     UA_DataSetMessageHeader *header = &dsm->header;
-    header->fieldEncoding = fieldEncoding(dsr->config.dataSetFieldContentMask);
+    header->fieldEncoding = fieldEncoding(config->dataSetFieldContentMask);
     prepareUadpHeader(header, rm->dataSetMessageContentMask);
 
-    setHeaderVersionAndTime(server, header, &dsr->config.dataSetMetaData.configurationVersion);
+    setHeaderVersionAndTime(server, header, &config->dataSetMetaData.configurationVersion);
     if(header->dataSetMessageSequenceNrEnabled)
         header->dataSetMessageSequenceNr = 1;
 
@@ -1553,7 +1515,7 @@ prepareReaderOffsetMessage(UA_Server *server, UA_DataSetReader *dsr, UA_DataSetM
     UA_StatusCode res = UA_PubSubComponent_pushSession(server, &dsr->head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    res = sampleReaderKeyFrame(server, dsr, dsm);
+    res = sampleReaderKeyFrame(server, config, dsm);
     popSession(server);
     return res;
 }
@@ -1576,24 +1538,26 @@ UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
-    /* Generate the DataSetMessage */
+    /* A target read below can call back into the server. Then the reader can be
+     * removed or get another mapping. So describe the current configuration. */
+    memset(ot, 0, sizeof(UA_PubSubOffsetTable));
     UA_DataSetMessage dsm;
     memset(&dsm, 0, sizeof(UA_DataSetMessage));
-    UA_StatusCode res = prepareReaderOffsetMessage(server, dsr, &dsm);
-    if(res != UA_STATUSCODE_GOOD) {
-        unlockServer(server);
-        return res;
-    }
-
-    /* Reset the OffsetTable */
-    memset(ot, 0, sizeof(UA_PubSubOffsetTable));
+    UA_DataSetReaderConfig config;
+    UA_StatusCode res = UA_DataSetReaderConfig_copy(&dsr->config, &config);
+    if(res == UA_STATUSCODE_GOOD)
+        res = prepareReaderOffsetMessage(server, dsr, &config, &dsm);
+    if(res == UA_STATUSCODE_GOOD && dsr->head.deleteFlag)
+        res = UA_STATUSCODE_BADNOTFOUND;
+    if(res != UA_STATUSCODE_GOOD)
+        goto errout;
 
     /* Prepare the encoding context */
     UA_DataSetMessage_EncodingMetaData emd;
     memset(&emd, 0, sizeof(UA_DataSetMessage_EncodingMetaData));
-    emd.dataSetWriterId = dsr->config.dataSetWriterId;
-    emd.fields = dsr->config.dataSetMetaData.fields;
-    emd.fieldsSize = dsr->config.dataSetMetaData.fieldsSize;
+    emd.dataSetWriterId = config.dataSetWriterId;
+    emd.fields = config.dataSetMetaData.fields;
+    emd.fieldsSize = config.dataSetMetaData.fieldsSize;
 
     PubSubEncodeCtx ctx;
     memset(&ctx, 0, sizeof(PubSubEncodeCtx));
@@ -1635,7 +1599,7 @@ UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE:
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_VARIANT:
         case UA_PUBSUBOFFSETTYPE_DATASETFIELD_RAW:
-            tv = &dsr->config.subscribedDataSet.target.targetVariables[fieldindex];
+            tv = &config.subscribedDataSet.target.targetVariables[fieldindex];
             res |= UA_NodeId_copy(&tv->targetNodeId, &o->component);
             fieldindex++;
             break;
@@ -1648,6 +1612,7 @@ UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
     /* Clean up */
  errout:
     UA_DataSetMessage_clear(&dsm);
+    UA_DataSetReaderConfig_clear(&config);
     if(res != UA_STATUSCODE_GOOD)
         UA_PubSubOffsetTable_clear(ot);
     unlockServer(server);

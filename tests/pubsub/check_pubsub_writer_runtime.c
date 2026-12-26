@@ -105,6 +105,76 @@ START_TEST(PromotedDeltaSample) {
     clearCapture(&capture);
 } END_TEST
 
+/* Changing the ids in a callback must not skip or repeat a writer */
+static UA_NodeId firstWriter, secondWriter;
+static unsigned writerVisits;
+
+static UA_StatusCode
+changeWriterId(UA_Server *s, UA_NodeId id, UA_UInt16 newId) {
+    UA_DataSetWriterConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetWriterConfig(s, id, &config), UA_STATUSCODE_GOOD);
+    config.dataSetWriterId = newId;
+    UA_StatusCode res = UA_Server_updateDataSetWriterConfig(s, id, &config);
+    UA_DataSetWriterConfig_clear(&config);
+    return res;
+}
+
+static UA_StatusCode
+checkRemovalOrder(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                  UA_Boolean removing) {
+    if(!removing || type != UA_PUBSUBCOMPONENT_DATASETWRITER)
+        return UA_STATUSCODE_GOOD;
+    if(++writerVisits == 1) {
+        ck_assert(UA_NodeId_equal(&id, &firstWriter));
+        ck_assert_uint_eq(changeWriterId(s, id, 19), UA_STATUSCODE_BADINVALIDSTATE);
+        ck_assert_uint_eq(changeWriterId(s, secondWriter, 16), UA_STATUSCODE_BADINVALIDSTATE);
+        return UA_STATUSCODE_GOOD;
+    }
+    ck_assert(UA_NodeId_equal(&id, &secondWriter));
+    return UA_STATUSCODE_BADNOTSUPPORTED; /* The second writer can still veto. */
+}
+
+static void
+checkEnableOrder(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    if(*target != UA_PUBSUBSTATE_OPERATIONAL)
+        return;
+    if(UA_NodeId_equal(&id, &firstWriter)) {
+        writerVisits++;
+        ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, secondWriter), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(changeWriterId(s, id, 19), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(changeWriterId(s, secondWriter, 16), UA_STATUSCODE_GOOD);
+    } else if(UA_NodeId_equal(&id, &secondWriter)) {
+        writerVisits++;
+    }
+}
+
+START_TEST(StableWriterTraversal) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    UA_Server_disableAllPubSubComponents(server);
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    firstWriter = first->head.identifier;
+    secondWriter = second->head.identifier;
+    writerVisits = 0;
+    UA_PubSubConfiguration *config = &server->config.pubSubConfig;
+    if(_i == 0) {
+        config->componentLifecycleCallback = checkRemovalOrder;
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wg->head.identifier),
+                          UA_STATUSCODE_BADNOTSUPPORTED);
+        config->componentLifecycleCallback = NULL;
+    } else {
+        config->beforeStateChangeCallback = checkEnableOrder;
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        config->beforeStateChangeCallback = NULL;
+        ck_assert_uint_eq(first->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(second->head.state, UA_PUBSUBSTATE_PAUSED);
+        UA_Server_disableAllPubSubComponents(server);
+    }
+    ck_assert_uint_eq(writerVisits, 2);
+    ck_assert_ptr_eq(LIST_FIRST(&wg->writers), first);
+    ck_assert_ptr_eq(LIST_NEXT(first, listEntry), second);
+} END_TEST
+
 START_TEST(UpdateWriterOrder) {
     UA_WriterGroup *wg = createPublisher(2, 0);
     UA_UadpWriterGroupMessageDataType *settings = uadpSettings(wg);
@@ -236,7 +306,7 @@ START_TEST(MixedWriterOrder) {
     heartbeat.keyFrameCount = 1;
     ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wg->head.identifier, UA_NODEID_NULL,
                                                 &heartbeat, NULL), UA_STATUSCODE_GOOD);
-    LIST_FIRST(&wg->writers)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    LIST_NEXT(LIST_FIRST(&wg->writers), listEntry)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     wg->config.maxEncapsulatedDataSetMessageCount = 2;
     UA_UadpWriterGroupMessageDataType *settings = uadpSettings(wg);
@@ -716,16 +786,15 @@ removeSampledField(UA_Server *s, const UA_NodeId *sessionId, void *sessionContex
                    const UA_NumericRange *range, UA_DataValue *value) {
     sourceReads++;
     ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, sampledWriter), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_removeDataSetField(s, sampledField).result,
-                      UA_STATUSCODE_BADCONFIGURATIONERROR);
+    ck_assert_uint_eq(UA_Server_removeDataSetField(s, sampledField).result, UA_STATUSCODE_GOOD);
     value->hasStatus = true;
     value->status = UA_STATUSCODE_BADNOCOMMUNICATION;
     return UA_STATUSCODE_GOOD;
 }
 
-/* The substitute value is used after the read. Disabling the writer in the
- * read callback must not release the field to the application. */
-START_TEST(SampledFieldCannotBeRemoved) {
+/* The substitute value of the removed field is used after the read. The message
+ * is cancelled. */
+START_TEST(RemoveSampledField) {
     UA_WriterGroup *wg = createPublisher(1, 0);
     UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
     UA_PublishedDataSet *pds = dsw->connectedDataSet;
@@ -747,13 +816,12 @@ START_TEST(SampledFieldCannotBeRemoved) {
                       UA_STATUSCODE_GOOD);
     sourceReads = 0;
     PublishCapture capture = capturePublishes(wg, 1);
-    clearCapture(&capture);
+    ck_assert_uint_eq(capture.count, 0);
     ck_assert_uint_eq(sourceReads, 1);
-
-    /* The hold ends with the sample. */
     ck_assert_uint_eq(pds->configurationFreezeCounter, 0);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 0);
     ck_assert_uint_eq(UA_Server_removeDataSetField(server, sampledField).result,
-                      UA_STATUSCODE_GOOD);
+                      UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
 START_TEST(PublishBaseTimeControlsSchedule) {
@@ -1067,8 +1135,10 @@ START_TEST(FixedPlacementGrowingValue) {
         UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
         UA_QUALIFIEDNAME(1, "text"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
         attr, NULL, &source), UA_STATUSCODE_GOOD);
-    TAILQ_FIRST(&LIST_FIRST(&wg->writers)->connectedDataSet->fields)->
-        config.field.variable.publishParameters.publishedVariable = source;
+    UA_DataSetField *field = TAILQ_FIRST(&LIST_FIRST(&wg->writers)->connectedDataSet->fields);
+    UA_NodeId *variable = &field->config.field.variable.publishParameters.publishedVariable;
+    UA_NodeId_clear(variable);
+    *variable = source;
 
     static UA_Logger logger = {countWarnings, NULL, NULL};
     UA_PubSubManager *psm = getPSM(server);
@@ -1113,56 +1183,217 @@ START_TEST(PartlyFixedPlacement) {
 } END_TEST
 
 static UA_NodeId removalGroup;
-static UA_Boolean removeWholeGroup;
+static UA_NodeId removalSibling;
+static UA_Boolean removeGroup;
 static size_t removals;
 
 static void
 removeOnError(UA_Server *s, const UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
     if(state != UA_PUBSUBSTATE_ERROR)
         return;
-    UA_NodeId writerId = id; /* Numeric. The original is removed. */
     ck_assert_uint_eq(UA_Server_disableWriterGroup(s, removalGroup), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(removeWholeGroup ? UA_Server_removeWriterGroup(s, removalGroup) :
-                      UA_Server_removeDataSetWriter(s, writerId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(removeGroup ? UA_Server_removeWriterGroup(s, removalGroup) :
+                      UA_Server_removeDataSetWriter(s, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeDataSetWriter(s, id), UA_STATUSCODE_BADNOTFOUND);
+    if(!UA_NodeId_isNull(&removalSibling))
+        ck_assert_uint_eq(UA_Server_removeDataSetWriter(s, removalSibling), UA_STATUSCODE_GOOD);
     removals++;
 }
 
-/* The application can remove a failed writer or its group in the callback */
+/* The application can disable the group of a failed writer in the callback and
+ * remove either of them. In the last two cases, both writers fail. The first
+ * notification removes one or both. A remaining writer is only paused. */
 START_TEST(RemoveFailedWriter) {
     UA_WriterGroup *wg = createPublisher(2, 0);
     removalGroup = wg->head.identifier;
-    removeWholeGroup = (_i == 2);
+    removeGroup = (_i == 2);
     removals = 0;
     UA_DataSetWriter *failing = LIST_FIRST(&wg->writers);
-    if(_i > 0) {
+    UA_DataSetWriter *sibling = LIST_NEXT(failing, listEntry);
+    removalSibling = (_i == 4) ? sibling->head.identifier : UA_NODEID_NULL;
+    if(_i == 1 || _i == 2) {
         /* The failed writer leaves an invalid message */
         uadpSettings(wg)->networkMessageContentMask &=
             ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
         setWriterPlacement(failing, 1, 10);
-        setWriterPlacement(LIST_NEXT(failing, listEntry), 1, 30);
+        setWriterPlacement(sibling, 1, 30);
     }
 
     /* RawData cannot replace a missing value without a known type. */
     UA_DataSetField *field = TAILQ_FIRST(&failing->connectedDataSet->fields);
-    field->config.field.variable.publishParameters.publishedVariable =
-        UA_NODEID_NUMERIC(1, 999999);
+    UA_NodeId *variable = &field->config.field.variable.publishParameters.publishedVariable;
+    UA_NodeId_clear(variable);
+    *variable = UA_NODEID_NUMERIC(1, 999999);
     field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
     failing->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+    if(_i > 2)
+        sibling->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
 
     server->config.pubSubConfig.stateChangeCallback = removeOnError;
     PublishCapture c = capturePublishes(wg, 1);
     server->config.pubSubConfig.stateChangeCallback = NULL;
     ck_assert_uint_eq(removals, 1);
-    ck_assert_uint_eq(c.count, 1);
-    if(_i > 0) {
+    if(_i == 3)
+        ck_assert_uint_eq(sibling->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(c.count, _i > 2 ? 0 : 1);
+    if(c.count > 0 && _i > 0) {
         ck_assert_uint_eq(c.messages[0].data[10], 0);
         ck_assert_uint_eq(c.messages[0].data[30] & 1, 1);
     }
     clearCapture(&c);
     wg = UA_WriterGroup_find(getPSM(server), removalGroup);
-    ck_assert((wg == NULL) == removeWholeGroup);
+    ck_assert((wg == NULL) == (_i == 2));
     if(wg)
-        ck_assert_uint_eq(wg->writersCount, 1);
+        ck_assert_uint_eq(wg->writersCount, _i == 4 ? 0 : 1);
+} END_TEST
+
+/* Remove components from the callbacks of a state cascade. The cascade continues
+ * with the remaining components. */
+typedef enum {
+    REMOVE_SELF, REMOVE_NEXT, REMOVE_PREVIOUS, REMOVE_WRITERS, REMOVE_GROUP,
+    REMOVE_CONNECTION, REMOVE_ALL, REMOVE_KINDS
+} RemovalKind;
+
+static struct {
+    RemovalKind kind;
+    UA_NodeId trigger;
+    UA_NodeId connections[2];
+    UA_NodeId group;
+    UA_NodeId writers[3];
+    size_t calls;
+} cascade;
+
+static void
+removeInCascade(UA_Server *s, const UA_NodeId *id) {
+    if(cascade.calls || !UA_NodeId_equal(id, &cascade.trigger))
+        return;
+    cascade.calls++;
+    if(cascade.kind < REMOVE_GROUP) {
+        ck_assert_uint_eq(UA_Server_disableWriterGroup(s, cascade.group), UA_STATUSCODE_GOOD);
+        for(size_t i = 0; i < 3; i++) {
+            if((cascade.kind == REMOVE_SELF && i != 1) ||
+               (cascade.kind == REMOVE_NEXT && i != 2) ||
+               (cascade.kind == REMOVE_PREVIOUS && i != 0))
+                continue;
+            ck_assert_uint_eq(UA_Server_removeDataSetWriter(s, cascade.writers[i]),
+                              UA_STATUSCODE_GOOD);
+            ck_assert_uint_eq(UA_Server_removeDataSetWriter(s, cascade.writers[i]),
+                              UA_STATUSCODE_BADNOTFOUND);
+        }
+    } else if(cascade.kind == REMOVE_GROUP) {
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(s, cascade.group), UA_STATUSCODE_GOOD);
+    } else {
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(s, cascade.connections[0]),
+                          UA_STATUSCODE_GOOD);
+        if(cascade.kind == REMOVE_ALL)
+            ck_assert_uint_eq(UA_Server_removePubSubConnection(s, cascade.connections[1]),
+                              UA_STATUSCODE_GOOD);
+    }
+    /* The id passed to the callback remains valid */
+    ck_assert(UA_NodeId_equal(id, &cascade.trigger));
+}
+
+static void
+removeBeforeChange(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    removeInCascade(s, &id);
+}
+
+static void
+removeAfterChange(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
+    removeInCascade(s, &id);
+}
+
+START_TEST(RemoveInStateCallback) {
+    UA_Boolean before = _i % 2;
+    memset(&cascade, 0, sizeof(cascade));
+    cascade.kind = (RemovalKind)((_i / 2) % REMOVE_KINDS);
+    size_t level = (size_t)_i / (2 * REMOVE_KINDS);
+
+    UA_WriterGroup *wg = createPublisher(3, 0);
+    UA_PubSubConnection *c = wg->linkedConnection;
+    UA_PubSubConnectionConfig cc = c->config;
+    cc.name = UA_STRING("Other connection");
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &cascade.connections[1]),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_disableAllPubSubComponents(server);
+    cascade.connections[0] = c->head.identifier;
+    cascade.group = wg->head.identifier;
+    size_t i = 0;
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry)
+        cascade.writers[i++] = dsw->head.identifier;
+    cascade.trigger = level == 0 ? cascade.writers[1] :
+        level == 1 ? cascade.group : cascade.connections[0];
+
+    UA_PubSubConfiguration *config = &server->config.pubSubConfig;
+    if(before)
+        config->beforeStateChangeCallback = removeBeforeChange;
+    else
+        config->stateChangeCallback = removeAfterChange;
+    UA_StatusCode res = UA_Server_enableAllPubSubComponents(server);
+    config->beforeStateChangeCallback = NULL;
+    config->stateChangeCallback = NULL;
+    ck_assert_uint_eq(cascade.calls, 1);
+
+    /* Only the component that was to be enabled can be missing */
+    if(!before)
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    else
+        ck_assert(res == UA_STATUSCODE_GOOD || res == UA_STATUSCODE_BADNOTFOUND);
+
+    UA_PubSubManager *psm = getPSM(server);
+    c = UA_PubSubConnection_find(psm, cascade.connections[0]);
+    ck_assert((c == NULL) == (cascade.kind >= REMOVE_CONNECTION));
+    ck_assert_uint_eq(psm->connectionsSize, cascade.kind == REMOVE_ALL ? 0 :
+                      cascade.kind == REMOVE_CONNECTION ? 1 : 2);
+    UA_PubSubConnection *other = UA_PubSubConnection_find(psm, cascade.connections[1]);
+    if(other)
+        ck_assert_uint_eq(other->head.state, UA_PUBSUBSTATE_PAUSED);
+    if(c) {
+        ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_PAUSED);
+        ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PAUSED);
+    }
+    wg = UA_WriterGroup_find(psm, cascade.group);
+    ck_assert((wg == NULL) == (cascade.kind >= REMOVE_GROUP));
+    if(wg) {
+        ck_assert_uint_eq(wg->writersCount, cascade.kind == REMOVE_WRITERS ? 0 : 2);
+    }
+
+    /* The memory is released by the EventLoop or together with the server */
+    ck_assert_ptr_nonnull(psm->deleteList);
+    if(before == (level % 2)) {
+        UA_EventLoop *el = server->config.eventLoop;
+        ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+        el->run(el, 0);
+        ck_assert_ptr_null(psm->deleteList);
+    }
+} END_TEST
+
+/* A state machine has to finish before its component can be removed */
+static UA_StatusCode
+removeInStateMachine(UA_Server *s, UA_NodeId id, void *context, UA_PubSubState *state,
+                     UA_PubSubState target) {
+    if(target == UA_PUBSUBSTATE_OPERATIONAL) {
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(s, cascade.connections[0]),
+                          UA_STATUSCODE_BADINVALIDSTATE);
+        cascade.calls++;
+    }
+    *state = target;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(RemoveInStateMachine) {
+    memset(&cascade, 0, sizeof(cascade));
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    cascade.connections[0] = wg->linkedConnection->head.identifier;
+    wg->head.state = UA_PUBSUBSTATE_DISABLED;
+    wg->config.customStateMachine = removeInStateMachine;
+    UA_NodeId id = wg->head.identifier;
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(cascade.calls, 1);
+    ck_assert_ptr_eq(UA_WriterGroup_find(getPSM(server), id), wg);
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, id), UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* Promoted fields need their own NetworkMessage, but no special order */
@@ -1580,6 +1811,301 @@ START_TEST(PauseAfterFailedSample) {
     clearCapture(&c);
 } END_TEST
 
+static UA_DataSetWriter *guardedWriter;
+static unsigned guardedReads;
+
+static void
+nestDuringRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+               const UA_NodeId *nodeId, void *nodeContext,
+               const UA_NumericRange *range, const UA_DataValue *value) {
+    if(++guardedReads > 1)
+        return;
+    UA_WriterGroup *wg = guardedWriter->linkedWriterGroup;
+    UA_NodeId id = wg->head.identifier;
+    UA_PubSubOffsetTable nested = {0};
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(s, id, &nested),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(nested.offsetsSize, 0);
+    UA_PubSubOffsetTable_clear(&nested);
+    ck_assert_uint_eq(guardedReads, 2);
+    if(wg->linkedConnection->sendChannel != 0)
+        ck_assert_uint_eq(UA_Server_triggerWriterGroupPublish(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+}
+
+/* Computing the offsets in a callback does not disturb the publication or the
+ * computation of the offsets that it interrupts. */
+START_TEST(NestedOffsets) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    guardedWriter = LIST_FIRST(&wg->writers);
+    guardedReads = 0;
+    UA_PubSubConnection *connection = wg->linkedConnection;
+    connection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    if(_i == 2)
+        wg->head.state = guardedWriter->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_ValueSourceNotifications n = {nestDuringRead, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    if(_i == 0) {
+        PublishCapture c = capturePublishes(wg, 1);
+        ck_assert_uint_eq(c.count, 1);
+        ck_assert_uint_eq(guardedWriter->nextSequenceNumber, 1);
+        clearCapture(&c);
+    } else {
+        UA_PubSubOffsetTable ot;
+        ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier,
+                                                                  &ot), UA_STATUSCODE_GOOD);
+        ck_assert_uint_gt(ot.offsetsSize, 0);
+        UA_PubSubOffsetTable_clear(&ot);
+        ck_assert_uint_eq(guardedWriter->connectedDataSet->configurationFreezeCounter, 0);
+    }
+    ck_assert_uint_eq(guardedReads, 2);
+    ck_assert_uint_eq(connection->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(connection->readerGroupsSize, 1);
+    ck_assert_ptr_eq(LIST_FIRST(&connection->readerGroups), readerGroup);
+    ck_assert_uint_eq(readerGroup->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(wg->head.state, _i == 2 ? UA_PUBSUBSTATE_DISABLED :
+                                              UA_PUBSUBSTATE_OPERATIONAL);
+} END_TEST
+
+static RemovalKind sampleRemoval;
+
+static void
+removeDuringRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                 const UA_NodeId *nodeId, void *nodeContext,
+                 const UA_NumericRange *range, const UA_DataValue *value) {
+    if(guardedReads++)
+        return;
+    UA_WriterGroup *wg = guardedWriter->linkedWriterGroup;
+    UA_StatusCode res;
+    if(sampleRemoval == REMOVE_WRITERS) {
+        UA_NodeId pds = guardedWriter->connectedDataSet->head.identifier;
+        ck_assert_uint_eq(UA_Server_disableWriterGroup(s, wg->head.identifier),
+                          UA_STATUSCODE_GOOD);
+        UA_DataSetWriter *dsw;
+        LIST_FOREACH(dsw, &wg->writers, listEntry)
+            ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, dsw->head.identifier),
+                              UA_STATUSCODE_GOOD);
+        /* Also removes the writers */
+        res = UA_Server_removePublishedDataSet(s, pds);
+        ck_assert_ptr_null(UA_PublishedDataSet_find(getPSM(s), pds));
+    } else if(sampleRemoval == REMOVE_GROUP) {
+        res = UA_Server_removeWriterGroup(s, wg->head.identifier);
+    } else {
+        res = UA_Server_removePubSubConnection(s, wg->linkedConnection->head.identifier);
+    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+}
+
+/* Publishing ends without touching freed memory. Nothing is sent. */
+START_TEST(RemoveDuringSampling) {
+    UA_WriterGroup *wg = createPublisher(3, 0);
+    wg->config.maxEncapsulatedDataSetMessageCount = 3;
+    UA_PubSubManager *psm = getPSM(server);
+    guardedWriter = LIST_NEXT(LIST_FIRST(&wg->writers), listEntry);
+    UA_NodeId id = guardedWriter->head.identifier;
+    guardedReads = 0;
+    sampleRemoval = (RemovalKind)(REMOVE_WRITERS + _i / 2);
+    UA_ValueSourceNotifications n = {removeDuringRead, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    if(_i % 2 == 0) {
+        PublishCapture c = capturePublishes(wg, 1);
+        ck_assert_uint_eq(c.count, 0);
+        clearCapture(&c);
+    } else {
+        UA_PubSubOffsetTable ot;
+        ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot),
+                          sampleRemoval == REMOVE_WRITERS ?
+                          UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND);
+        ck_assert_uint_eq(ot.offsetsSize, 0);
+    }
+    ck_assert_uint_ge(guardedReads, 1);
+    ck_assert_ptr_null(UA_DataSetWriter_find(psm, id));
+    ck_assert_ptr_nonnull(psm->deleteList);
+} END_TEST
+
+static UA_DataSetWriter *reorderedWriter;
+static unsigned layoutReads;
+
+static void
+tryLayoutUpdate(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                const UA_NodeId *nodeId, void *nodeContext,
+                const UA_NumericRange *range, const UA_DataValue *value) {
+    if(++layoutReads > 1)
+        return;
+    if(reorderedWriter) {
+        UA_WriterGroup *wg = reorderedWriter->linkedWriterGroup;
+        UA_DataSetWriterConfig next = reorderedWriter->config;
+        next.dataSetWriterId = 25;
+        ck_assert_uint_eq(UA_Server_updateDataSetWriterConfig(s, reorderedWriter->head.identifier,
+                                                             &next), UA_STATUSCODE_GOOD);
+        UA_WriterGroupConfig group;
+        ck_assert_uint_eq(UA_Server_getWriterGroupConfig(s, wg->head.identifier, &group),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(s, wg->head.identifier, &group),
+                          UA_STATUSCODE_GOOD);
+        UA_WriterGroupConfig_clear(&group);
+        next = reorderedWriter->config;
+        next.dataSetWriterId = 26;
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(s, wg->head.identifier,
+            reorderedWriter->connectedDataSet->head.identifier, &next, NULL),
+            UA_STATUSCODE_GOOD);
+        return;
+    }
+
+    UA_NodeId id = reader->head.identifier;
+    UA_PubSubOffsetTable nested = {0};
+    ck_assert_uint_eq(UA_Server_computeDataSetReaderOffsetTable(s, id, &nested),
+                      UA_STATUSCODE_GOOD);
+    UA_PubSubOffsetTable_clear(&nested);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderConfig(s, id, &reader->config),
+                      UA_STATUSCODE_GOOD);
+}
+
+/* Both APIs can read application variables before startup. A configuration
+ * change in the callback never leads to a table for a mix of two layouts. */
+START_TEST(OffsetConfigurationSnapshot) {
+    layoutReads = 0;
+    reorderedWriter = NULL;
+    UA_WriterGroup *wg = NULL;
+    if(_i == 0) {
+        wg = createPublisher(2, 0);
+        wg->config.maxEncapsulatedDataSetMessageCount = 3;
+        reorderedWriter = LIST_FIRST(&wg->writers);
+        wg->head.state = UA_PUBSUBSTATE_DISABLED;
+        reorderedWriter->head.state = UA_PUBSUBSTATE_DISABLED;
+        LIST_NEXT(reorderedWriter, listEntry)->head.state = UA_PUBSUBSTATE_DISABLED;
+    } else {
+        UA_UadpDataSetReaderMessageDataType rm = {0};
+        ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&reader->config.messageSettings, &rm,
+            &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
+        reader->config.dataSetMetaData.fields[0].valueRank = UA_VALUERANK_ANY;
+        reader->head.state = readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    }
+
+    UA_ValueSourceNotifications n = {tryLayoutUpdate, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    UA_PubSubOffsetTable ot = {0};
+    if(wg) {
+        ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot),
+                          UA_STATUSCODE_BADINVALIDSTATE);
+        ck_assert_uint_eq(layoutReads, 1);
+        ck_assert_uint_eq(ot.offsetsSize, 0);
+        ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(layoutReads, 4);
+        UA_NetworkMessage nm = {0};
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&ot.networkMessage, &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nm.messageCount, 3);
+        ck_assert_uint_eq(nm.dataSetWriterIds[0], 18);
+        ck_assert_uint_eq(nm.dataSetWriterIds[1], 25);
+        ck_assert_uint_eq(nm.dataSetWriterIds[2], 26);
+        UA_NetworkMessage_clear(&nm);
+    } else {
+        /* Not affected by the update of the reader */
+        ck_assert_uint_eq(UA_Server_computeDataSetReaderOffsetTable(server, reader->head.identifier,
+                                                                   &ot), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(layoutReads, 2);
+        ck_assert_uint_gt(ot.offsetsSize, 0);
+        UA_PubSubOffsetTable_clear(&ot);
+        ck_assert_uint_eq(UA_Server_computeDataSetReaderOffsetTable(server, reader->head.identifier,
+                                                                   &ot), UA_STATUSCODE_GOOD);
+        ck_assert_uint_gt(ot.offsetsSize, 0);
+        ck_assert_uint_eq(UA_Server_removeDataSetReader(server, reader->head.identifier),
+                          UA_STATUSCODE_GOOD);
+    }
+    UA_PubSubOffsetTable_clear(&ot);
+} END_TEST
+
+static UA_NodeId siblingId;
+static UA_WriterGroup *independent;
+static unsigned sampleCalls;
+
+static void
+sampleSibling(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+              const UA_NodeId *nodeId, void *nodeContext,
+              const UA_NumericRange *range, const UA_DataValue *value) {
+    ck_assert_uint_eq(++sampleCalls, 1);
+    UA_WriterGroupConfig config = {0};
+    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(s, siblingId, &config), UA_STATUSCODE_GOOD);
+    config.publishingInterval = 200;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(s, siblingId, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_WriterGroupConfig_clear(&config);
+#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+    /* The interval property has a separate write path from updateConfig. */
+    UA_QualifiedName name = UA_QUALIFIEDNAME(0, "PublishingInterval");
+    UA_BrowsePathResult path = UA_Server_browseSimplifiedBrowsePath(s, siblingId, 1, &name);
+    ck_assert_uint_eq(path.targetsSize, 1);
+    UA_Duration interval = 300;
+    UA_Variant valueToWrite;
+    UA_Variant_setScalar(&valueToWrite, &interval, &UA_TYPES[UA_TYPES_DURATION]);
+    ck_assert_uint_eq(UA_Server_writeValue(s, path.targets[0].targetId.nodeId, valueToWrite),
+                      UA_STATUSCODE_GOOD);
+    UA_BrowsePathResult_clear(&path);
+#endif
+
+    /* The group of another connection has its own packets */
+    PublishCapture nested = capturePublishes(independent, 1);
+    ck_assert_uint_eq(nested.count, 1);
+    clearCapture(&nested);
+}
+
+/* Enter the application through a writer source read or a reader target read. */
+START_TEST(ConnectionSampling) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_PubSubConnection *c = wg->linkedConnection;
+    UA_WriterGroupConfig group = {0};
+    group.name = UA_STRING("Sibling");
+    group.publishingInterval = 100;
+    group.writerGroupId = 2;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &group, &siblingId),
+                      UA_STATUSCODE_GOOD);
+
+    UA_NodeId other, id;
+    UA_PubSubConnectionConfig cc = c->config;
+    cc.name = UA_STRING("Other connection");
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &other), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, other, &group, &id), UA_STATUSCODE_GOOD);
+    UA_DataSetWriterConfig heartbeat = {0};
+    heartbeat.name = UA_STRING("Heartbeat");
+    heartbeat.keyFrameCount = 1;
+    heartbeat.dataSetWriterId = 42;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &heartbeat, NULL),
+                      UA_STATUSCODE_GOOD);
+    independent = UA_WriterGroup_find(getPSM(server), id);
+    independent->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    LIST_FIRST(&independent->writers)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+
+    sampleCalls = 0;
+    UA_ValueSourceNotifications n = {sampleSibling, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    if(_i == 0) {
+        PublishCapture outer = capturePublishes(wg, 1);
+        ck_assert_uint_eq(outer.count, 1);
+        clearCapture(&outer);
+    } else {
+        UA_UadpDataSetReaderMessageDataType rm = {0};
+        ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&reader->config.messageSettings, &rm,
+            &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
+        reader->config.dataSetMetaData.fields[0].valueRank = UA_VALUERANK_ANY;
+        /* The changed WriterGroup does not matter for the reader */
+        UA_PubSubOffsetTable ot = {0};
+        ck_assert_uint_eq(UA_Server_computeDataSetReaderOffsetTable(server, reader->head.identifier,
+                                                                   &ot), UA_STATUSCODE_GOOD);
+        ck_assert_uint_gt(ot.offsetsSize, 0);
+        UA_PubSubOffsetTable_clear(&ot);
+    }
+    ck_assert_uint_eq(sampleCalls, 1);
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, siblingId, &group),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, siblingId), UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(EnableAllWriterPropagation) {
     UA_WriterGroup *wg = createPublisher(2, 0);
     UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
@@ -1603,10 +2129,13 @@ int main(void) {
     Suite *suite = suite_create("PubSub writer runtime");
     TCase *tc = tcase_create("Writer");
     tcase_add_checked_fixture(tc, setup, teardown);
+    tcase_add_test(tc, RemoveSampledField);
     tcase_add_test(tc, EnableAllWriterPropagation);
-    tcase_add_test(tc, SampledFieldCannotBeRemoved);
+    tcase_add_loop_test(tc, ConnectionSampling, 0, 2);
+    tcase_add_loop_test(tc, OffsetConfigurationSnapshot, 0, 2);
     tcase_add_loop_test(tc, PromotedKeyFrameSample, 0, 2);
     tcase_add_loop_test(tc, PromotedDeltaSample, 0, 3);
+    tcase_add_loop_test(tc, StableWriterTraversal, 0, 2);
     tcase_add_loop_test(tc, UpdateWriterOrder, 0, 3);
     tcase_add_loop_test(tc, OffsetPacketLayout, 0, 5);
     tcase_add_loop_test(tc, MixedWriterOrder, 0, 2);
@@ -1615,6 +2144,8 @@ int main(void) {
     tcase_add_loop_test(tc, CancelledOffset, 0, 3);
     tcase_add_loop_test(tc, NestedPublication, 0, 3);
     tcase_add_loop_test(tc, CancelDeltaDuringRead, 0, 2);
+    tcase_add_loop_test(tc, NestedOffsets, 0, 3);
+    tcase_add_loop_test(tc, RemoveDuringSampling, 0, 6);
 #ifdef UA_ENABLE_JSON_ENCODING
     tcase_add_loop_test(tc, RejectedPacketRecovery, 0, 2);
 #else
@@ -1633,7 +2164,9 @@ int main(void) {
     tcase_add_loop_test(tc, FixedPlacement, 0, 16);
     tcase_add_test(tc, FixedPlacementGrowingValue);
     tcase_add_test(tc, PartlyFixedPlacement);
-    tcase_add_loop_test(tc, RemoveFailedWriter, 0, 3);
+    tcase_add_loop_test(tc, RemoveFailedWriter, 0, 5);
+    tcase_add_loop_test(tc, RemoveInStateCallback, 0, 3 * 2 * REMOVE_KINDS);
+    tcase_add_test(tc, RemoveInStateMachine);
     tcase_add_test(tc, FixedNumberWithPromotedFields);
     tcase_add_loop_test(tc, FixedPlacementOffsetTable, 0, 4);
     tcase_add_loop_test(tc, ConfiguredSizePadsEmptyMessages, 0, 6);

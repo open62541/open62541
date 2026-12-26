@@ -42,22 +42,36 @@ static const struct {
 static UA_StatusCode configurePubSubCallbacks(UA_Server *server, UA_Boolean install);
 
 UA_StatusCode
+checkPubSubNodeRemoval(UA_PubSubManager *psm, UA_NodeId id) {
+    return checkDeleteNode(psm->drv.server, id, true, &psm->drv);
+}
+
+UA_StatusCode
+deletePubSubNode(UA_PubSubManager *psm, UA_NodeId id) {
+    return deleteNodeWithCurrentSession(psm->drv.server, id, true, &psm->drv);
+}
+
+UA_StatusCode
+deletePubSubComponentNode(UA_PubSubManager *psm, const UA_PubSubComponentHead *head) {
+    if(head->registered)
+        return deletePubSubNode(psm, head->identifier);
+    if(UA_NodeId_isNull(&head->identifier))
+        return UA_STATUSCODE_GOOD;
+    return rollbackNode(psm->drv.server, head->identifier, &psm->drv);
+}
+
+UA_StatusCode
 clearPubSubNodes(UA_PubSubManager *psm) {
     UA_Server *server = psm->drv.server;
-    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = UA_PubSubManager_clear(psm);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     /* DataSetFolders have no runtime component. The type identifies its
      * instances even when a client has moved a folder. */
     UA_NodeId type = UA_NS0ID(DATASETFOLDERTYPE);
     UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
     UA_ExpandedNodeId *folders = NULL;
     size_t foldersSize = 0;
-    res = browseRecursive(server, 1, &type, UA_BROWSEDIRECTION_INVERSE, &refs,
-                          UA_NODECLASS_OBJECT, false, &foldersSize, &folders);
+    UA_StatusCode res =
+        browseRecursive(server, 1, &type, UA_BROWSEDIRECTION_INVERSE, &refs,
+                        UA_NODECLASS_OBJECT, false, &foldersSize, &folders);
     for(size_t i = 0; i < foldersSize && res == UA_STATUSCODE_GOOD; i++) {
         if(UA_ExpandedNodeId_isLocal(&folders[i]))
             res = deletePubSubNode(psm, folders[i].nodeId);
@@ -442,6 +456,8 @@ WriteCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
     if(!writerGroup)
         return UA_STATUSCODE_BADNOTFOUND;
     UA_PubSubManager *psm = getPSM(server);
+    if(writerGroup->head.deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DURATION]) &&
        !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DOUBLE]))
         return UA_STATUSCODE_BADTYPEMISMATCH;
@@ -758,7 +774,7 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
 
     /* Set the TargetVariables in the DSR config */
     if(res == UA_STATUSCODE_GOOD)
-        res = UA_DataSetReader_copyTargetVariables(dsr, targetVars);
+        res = UA_DataSetReader_copyTargetVariables(getPSM(server), dsr, targetVars);
     if(res != UA_STATUSCODE_GOOD)
         deletePubSubNode(psm, folderId);
     return res;
@@ -840,7 +856,7 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
         if(retVal != UA_STATUSCODE_GOOD) {
             UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *dataSetReaderId);
             if(dsr)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
+                UA_PubSubComponent_remove(psm, &dsr->head);
         }
     }
     UA_DataSetReaderConfig_clear(&readerConfig);
@@ -1272,7 +1288,7 @@ removeDataSetReaderAction(UA_Server *server,
     if(!dsr || !dsr->linkedReaderGroup ||
        !UA_NodeId_equal(&dsr->linkedReaderGroup->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_DataSetReader_remove(psm, dsr);
+    return UA_PubSubComponent_requestRemove(psm, &dsr->head);
 }
 
 /*************************************************/
@@ -1500,7 +1516,7 @@ addPublishedDataItemsAction(UA_Server *server,
     UA_NodeId dataSetItemsNodeId;
     UA_PubSubManager *psm = getPSM(server);
     UA_AddPublishedDataSetResult pdsResult =
-        UA_PublishedDataSet_create(psm, &publishedDataSetConfig,
+        UA_Server_addPublishedDataSet(server, &publishedDataSetConfig,
                                       &dataSetItemsNodeId);
     retVal = pdsResult.addResult;
     if(retVal != UA_STATUSCODE_GOOD) {
@@ -2054,13 +2070,13 @@ removeGroupAction(UA_Server *server,
         if(!wg->linkedConnection ||
            !UA_NodeId_equal(&wg->linkedConnection->head.identifier, objectId))
             return UA_STATUSCODE_BADNODEIDUNKNOWN;
-        return UA_WriterGroup_remove(psm, wg);
+        return UA_PubSubComponent_requestRemove(psm, &wg->head);
     }
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, nodeToRemove);
     if(!rg || !rg->linkedConnection ||
        !UA_NodeId_equal(&rg->linkedConnection->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_ReaderGroup_remove(psm, rg);
+    return UA_PubSubComponent_requestRemove(psm, &rg->head);
 }
 
 /**********************************************/
@@ -2365,7 +2381,7 @@ removeDataSetWriterAction(UA_Server *server,
     if(!dsw || !dsw->linkedWriterGroup ||
        !UA_NodeId_equal(&dsw->linkedWriterGroup->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_DataSetWriter_remove(psm, dsw);
+    return UA_PubSubComponent_requestRemove(psm, &dsw->head);
 }
 
 /*************************************/
@@ -2738,17 +2754,12 @@ relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
         return res;
     popSession(server);
 
-    /* Callbacks can remove the reader and the DataSet */
     UA_SubscribedDataSet *previous = reader->connectedDataSet;
-    UA_NodeId id = UA_NODEID_NULL, nextId = UA_NODEID_NULL;
+    const UA_NodeId id = reader->head.identifier;
     DataSetNodes oldNodes = {0}, newNodes = {0};
-    res = UA_NodeId_copy(&reader->head.identifier, &id);
+    res = findDataSetNodes(server, id, &oldNodes);
     if(res == UA_STATUSCODE_GOOD && next)
-        res = UA_NodeId_copy(&next->head.identifier, &nextId);
-    if(res == UA_STATUSCODE_GOOD)
-        res = findDataSetNodes(server, id, &oldNodes);
-    if(res == UA_STATUSCODE_GOOD && next)
-        res = findDataSetNodes(server, nextId, &newNodes);
+        res = findDataSetNodes(server, next->head.identifier, &newNodes);
     if(res != UA_STATUSCODE_GOOD)
         goto done;
 
@@ -2769,7 +2780,7 @@ relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
         UA_WITH_PUBSUB_OWNER(server, res, addLocalNodes(server, id, &newNodes));
 
     if(res == UA_STATUSCODE_GOOD)
-        res = UA_DataSetReader_checkRelink(psm, id, reader, previous, nextId, next);
+        res = UA_DataSetReader_checkRelink(psm, reader, previous, next);
 
     /* The caller has the permission. The admin session skips the callbacks of
      * the AccessControl. */
@@ -2795,8 +2806,6 @@ relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
                      "Could not remove all unused nodes of the DataSetReader (%s)",
                      UA_StatusCode_name(cleanup));
  done:
-    UA_NodeId_clear(&id);
-    UA_NodeId_clear(&nextId);
     clearDataSetNodes(&oldNodes);
     clearDataSetNodes(&newNodes);
     return res;

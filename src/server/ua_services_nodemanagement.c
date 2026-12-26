@@ -1033,7 +1033,7 @@ copyChildNode(UA_Server *server,
  errout:
     /* Clean up */
     if(res != UA_STATUSCODE_GOOD)
-        rollbackNode(server, newNodeId);
+        rollbackNode(server, newNodeId, NULL);
     UA_NodeId_clear(&newNodeId);
     return res;
 }
@@ -1609,7 +1609,7 @@ addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
     if(retval == UA_STATUSCODE_GOOD)
         retval = callEarlyConstructors(server, nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        rollbackNode(server, *nodeId);
+        rollbackNode(server, *nodeId, NULL);
     return retval;
 }
 
@@ -2026,7 +2026,7 @@ Operation_addNode(UA_Server *server,
             recordModelChangeEvent(server, &result->addedNodeId,
                                    UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
         else {
-            rollbackNode(server, result->addedNodeId);
+            rollbackNode(server, result->addedNodeId, NULL);
             UA_NodeId_clear(&result->addedNodeId);
         }
     }
@@ -2697,14 +2697,14 @@ UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
 
 static UA_StatusCode
 deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
-                   DeleteMode mode) {
+                   DeleteMode mode, const UA_Driver *driver) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_DeleteNodesItem item = {nodeId, deleteReferences};
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     server->modelChangeSuppressionDepth++;
 #endif
     UA_StatusCode retval =
-        deleteNodeOperation_inner(server, &server->adminSession, &item, mode, NULL);
+        deleteNodeOperation_inner(server, &server->adminSession, &item, mode, driver);
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     UA_assert(server->modelChangeSuppressionDepth > 0);
     server->modelChangeSuppressionDepth--;
@@ -2712,15 +2712,15 @@ deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferen
     return retval;
 }
 
-void
-rollbackNode(UA_Server *server, UA_NodeId nodeId) {
-    deleteNodeInternal(server, nodeId, true, DELETE_ROLLBACK);
+UA_StatusCode
+rollbackNode(UA_Server *server, UA_NodeId nodeId, const UA_Driver *driver) {
+    return deleteNodeInternal(server, nodeId, true, DELETE_ROLLBACK, driver);
 }
 
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences) {
-    return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL);
+    return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL, NULL);
 }
 
 /******************/
@@ -3384,7 +3384,7 @@ addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
         recordModelChangeEvent(server, outNewNodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
     else
-        rollbackNode(server, *outNewNodeId);
+        rollbackNode(server, *outNewNodeId, NULL);
 
  cleanup:
     endModelChange(server);

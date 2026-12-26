@@ -281,8 +281,9 @@ START_TEST(DirectWriterSampling) {
     /* A failed sample must unwind the same frame. RawData cannot replace the
      * missing value without a known type. */
     UA_DataSetField *field = TAILQ_FIRST(&writer->connectedDataSet->fields);
-    field->config.field.variable.publishParameters.publishedVariable =
-        UA_NODEID_NUMERIC(1, 999999);
+    UA_NodeId *variable = &field->config.field.variable.publishParameters.publishedVariable;
+    UA_NodeId_clear(variable);
+    *variable = UA_NODEID_NUMERIC(1, 999999);
     field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
     writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
     ck_assert_uint_eq(UA_DataSetWriter_generateDataSetMessage(getPSM(server), writer, &msg),

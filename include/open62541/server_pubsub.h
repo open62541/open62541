@@ -285,7 +285,34 @@ UA_Server_disableAllPubSubComponents(UA_Server *server);
  *
  * While a DataSetReader is PreOperational, each compatible key frame runs
  * its state machine again. The message is delivered only if the reader and
- * its ReaderGroup are Operational afterwards. Otherwise it is discarded. */
+ * its ReaderGroup are Operational afterwards. Otherwise it is discarded.
+ *
+ * Removal requires a successful transition to Disabled. If the state machine
+ * fails, removal returns its error. If a callback redirects the transition
+ * and leaves the component in another state, removal returns BadInvalidState.
+ * The hierarchy remains registered. Components already disabled stay
+ * disabled. Retry explicitly after resolving the failure.
+ *
+ * Changes from Callbacks
+ * ^^^^^^^^^^^^^^^^^^^^^^
+ * Callbacks can use the entire PubSub API. This includes the value sources of
+ * sampled and written variables. Components can change their state and be added,
+ * removed and reconfigured.
+ *
+ * - A removed component can no longer be found or enabled once the call returns.
+ * - An added component takes part from the next message on.
+ * - The message of a DataSetWriter is only sent if the writer is still
+ *   Operational then. If it was reconfigured, the message can have old values or
+ *   fail with an error.
+ * - A WriterGroup that is publishing cannot be published again. This returns
+ *   BadInvalidState.
+ * - Nested calls are limited by the depth of the session stack. Beyond that, the
+ *   operation fails with BadTooManyOperations and the component goes to Error.
+ *
+ * As always, a DataSetWriter or DataSetReader can only be removed while its
+ * group is disabled. A state machine cannot remove its own component or the
+ * parents. This returns BadInvalidState, as do state requests on a component
+ * whose creation has not been approved yet. */
 
 typedef UA_StatusCode
 (*UA_PubSubStateMachine)(UA_Server *server, UA_NodeId componentId,
@@ -311,10 +338,21 @@ typedef UA_StatusCode
  * It configures behavior that is valid for all PubSubComponents. */
 
 typedef struct {
-    /* Called in the caller's session when adding or removing a component,
-     * including via information model methods. Return any status other
-     * than UA_STATUSCODE_GOOD to abort. When adding a component, the callback
-     * can call _getConfig and _updateConfig to inspect or change the config. */
+    /* Called in the caller's session when adding or removing a connection,
+     * WriterGroup, ReaderGroup, DataSetWriter or DataSetReader, including via
+     * information model methods. PublishedDataSets and standalone
+     * SubscribedDataSets have no lifecycle callback.
+     *
+     * Return any status other than UA_STATUSCODE_GOOD to abort. Removal
+     * asks for all affected components before disabling any of them.
+     * If one of them is vetoed, all remain registered. The removal has to be
+     * requested again. On success the components can no longer be found once
+     * the call returns, even if transport channels are still closing.
+     *
+     * During creation, inspect or change the configuration with _getConfig and
+     * _updateConfig. Children can only be added after the approval. A veto
+     * discards the component without running its state machine or the removal
+     * callbacks. */
     UA_StatusCode
     (*componentLifecycleCallback)(UA_Server *server, const UA_NodeId id,
                                   const UA_PubSubComponentType componentType,
@@ -393,7 +431,11 @@ UA_EXPORT void
 UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *cfg);
 
 /* Add a PubSub connection to the server. The connectionId can be NULL. If
- * defined, it is set to the NodeId of the created PubSubConnection. */
+ * defined, it is set to the NodeId of the created PubSubConnection.
+ *
+ * Shared channels belong to the connection. An operational connection
+ * can retain a shared listener or send channel after the last group is
+ * removed or its activation fails. Disable the connection to close them. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addPubSubConnection(UA_Server *server,
                               const UA_PubSubConnectionConfig *connectionConfig,
@@ -410,13 +452,12 @@ UA_Server_disablePubSubConnection(UA_Server *server,
 /* Manually "inject" a packet as if it had been received by the
  * PubSubConnection. This is intended to be used in combination with a custom
  * state machine where sockets (connections) are handled by user code.
- * Nested packets on this connection wait until all ReaderGroups finish
- * the current packet, including activation and target writes. They are
- * processed in arrival order before the outer call returns.
- * To bound callback feedback, a connection accepts up to 16 nested packets
- * per outer call. Excess packets and packets whose caller session has
- * ended before delivery are discarded. Good means the connection was
- * found and dispatch was attempted. It does not guarantee delivery. */
+ * Packets that arrive while the connection processes another packet wait until
+ * this is done. They are processed in arrival order before the outer call
+ * returns. To bound callback feedback, up to 16 packets can wait per outer call.
+ * Excess packets and packets whose caller session has ended before delivery are
+ * discarded. Good means the connection was found and dispatch was attempted. It
+ * does not guarantee delivery. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_processPubSubConnectionReceive(UA_Server *server,
                                          const UA_NodeId connectionId,
@@ -435,8 +476,7 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
                                        const UA_PubSubConnectionConfig *config);
 
 /* Deletion of a PubSubConnection removes all "below" WriterGroups and
- * ReaderGroups. This can fail if the PubSubConnection is enabled and
- * returns BadInvalidState during packet dispatch on this connection. */
+ * ReaderGroups. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_removePubSubConnection(UA_Server *server,
                                  const UA_NodeId connectionId);
@@ -689,9 +729,7 @@ UA_Server_getWriterGroupLastPublishTimestamp(UA_Server *server,
                                              const UA_NodeId wgId,
                                              UA_DateTime *timestamp);
 
-/* Remove the group and its DataSetWriters. A failed child removal is returned
- * and leaves the group pending deletion; retry after resolving the failure.
- * New writers cannot be added once group deletion has started. */
+/* Remove the group and its DataSetWriters */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId wgId);
 
@@ -786,6 +824,7 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getDataSetWriterState(UA_Server *server, const UA_NodeId dswId,
                                 UA_PubSubState *state);
 
+/* The WriterGroup must be disabled */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId);
 
@@ -944,7 +983,6 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getDataSetReaderState(UA_Server *server, const UA_NodeId dsrId,
                                 UA_PubSubState *state);
 
-/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
                            const UA_DataSetReaderConfig *config,
@@ -958,7 +996,7 @@ UA_Server_updateDataSetReaderConfig(UA_Server *server,
                                     const UA_NodeId dsrId,
                                     const UA_DataSetReaderConfig *config);
 
-/* Returns BadInvalidState during packet dispatch on this connection. */
+/* The ReaderGroup must be disabled */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 
@@ -1039,7 +1077,6 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getReaderGroupState(UA_Server *server, const UA_NodeId rgId,
                               UA_PubSubState *state);
 
-/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_addReaderGroup(UA_Server *server, const UA_NodeId connectionId,
                          const UA_ReaderGroupConfig *config,
@@ -1051,7 +1088,6 @@ UA_Server_updateReaderGroupConfig(UA_Server *server,
                                   const UA_NodeId rgId,
                                   const UA_ReaderGroupConfig *config);
 
-/* Returns BadInvalidState during packet dispatch on this connection. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId rgId);
 
@@ -1266,7 +1302,12 @@ UA_PubSubOffsetTable_clear(UA_PubSubOffsetTable *ot);
  * DataSetMessages do not share one NetworkMessage or if one of them is larger
  * than the space reserved for it. JSON returns BadNotSupported.
  * Returns BadEncodingLimitsExceeded if the packet including its signature
- * exceeds maxNetworkMessageSize. The offset table omits the signature. */
+ * exceeds maxNetworkMessageSize. The offset table omits the signature.
+ * Sampling for offsets does not advance the publication schedule.
+ *
+ * The value sources are read. If a callback removes the group, this returns
+ * BadNotFound. If it changes the configuration of the publishers or removes any
+ * component, this returns BadInvalidState. Then call it again. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
                                         const UA_NodeId writerGroupId,
@@ -1284,7 +1325,9 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
  * and the DataSetWriterIds) can then be used to iterate over the
  * DataSetMessages in the payload with their respective offset tables. */
 
-/* The offsets begin at zero for the DataSetMessage */
+/* The offsets begin at zero for the DataSetMessage. This can read the target
+ * variables. The table describes the configuration at the time of the call.
+ * Returns BadNotFound if a callback removes the reader. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
                                           const UA_NodeId dataSetReaderId,

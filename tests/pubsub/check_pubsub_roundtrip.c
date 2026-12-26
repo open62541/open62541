@@ -64,7 +64,7 @@ connectTargets(UA_DataSetWriter *dsw, UA_NodeId first, UA_NodeId second) {
     UA_DataSetMetaDataType_clear(&reader->config.dataSetMetaData);
     ck_assert_uint_eq(UA_DataSetMetaDataType_copy(&dsw->connectedDataSet->dataSetMetaData,
         &reader->config.dataSetMetaData), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(reader, &targets), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(getPSM(server), reader, &targets), UA_STATUSCODE_GOOD);
     reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
 }
 
