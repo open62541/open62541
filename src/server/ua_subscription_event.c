@@ -6,7 +6,6 @@
  *    Copyright 2020 (c) Christian von Arnim, ISW University of Stuttgart (for VDW and umati)
  *    Copyright 2021 (c) Fraunhofer IOSB (Author: Andreas Ebner)
  *    Copyright 2022, 2025 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
- *    Copyright (c) 2026 Pilz GmbH & Co. KG, Author: Marcel Patzlaff
  */
 
 #include <open62541/types.h>
@@ -1538,6 +1537,9 @@ evaluateSelectClause(UA_FilterEvalContext *ctx, UA_EventFieldList *efl) {
  * mons notification queue */
 static UA_StatusCode
 UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
+    UA_Server *server = ctx->server;
+    UA_Session *session = currentSession(server);
+
 #ifdef UA_ENABLE_RBAC
     /* OPC UA Part 3 v1.05 §8.55, bit 11 (ReceiveEvents):
      * "A Client only receives an Event if this bit is set on the
@@ -1548,8 +1550,6 @@ UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
      * either EventType or SourceNode. AdminSession is exempt.
      * UA_PERMISSIONTYPE_ALL means no RBAC entries for that node
      * and is treated as permissive for compatibility. */
-    UA_Server *server = ctx->server;
-    UA_Session *session = currentSession(server);
     if(session != &server->adminSession) {
         if(!(getEffectivePermissions(server, &ctx->ed.eventType) & UA_PERMISSIONTYPE_RECEIVEEVENTS) ||
            !(getEffectivePermissions(server, &ctx->ed.sourceNode) & UA_PERMISSIONTYPE_RECEIVEEVENTS)) {
@@ -1557,6 +1557,18 @@ UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
         }
     }
 #endif
+
+    /* Ask the AccessControl plugin. AdminSession is exempt. */
+    UA_AccessControl *ac = &server->config.accessControl;
+    if(ac->allowReceiveEvents && session != &server->adminSession) {
+        UA_Boolean allowed;
+        UA_SESSION_CALLBACK(server,
+            allowed = ac->allowReceiveEvents(server, ac, &session->sessionId,
+                                             session->context, &ctx->ed.sourceNode,
+                                             &ctx->ed.eventType));
+        if(!allowed)
+            return UA_STATUSCODE_GOOD;
+    }
 
     if(UA_MonitoredItem_isDeleting(mon))
         return UA_STATUSCODE_GOOD;
@@ -1663,26 +1675,6 @@ setHistoricalEvent(UA_Server *server, const UA_NodeId *emitNode,
     UA_EventFieldList_clear(&efl);
 }
 #endif
-
-/* Utility function to fetch the event type node from the various possible locations.*/
-static const UA_Node*
-getEventTypeNode(UA_FilterEvalContext *ctx) {
-    /* Read the /EventType event field */
-    static UA_QualifiedName eventTypeName = {0, UA_STRING_STATIC("EventType")};
-    UA_SimpleAttributeOperand sao;
-    UA_SimpleAttributeOperand_init(&sao);
-    sao.attributeId = UA_ATTRIBUTEID_VALUE;
-    sao.browsePath = &eventTypeName;
-    sao.browsePathSize = 1;
-    UA_Variant eventType;
-    UA_Variant_init(&eventType);
-    if(UA_STATUSCODE_GOOD != resolveSAO(ctx, &sao, &eventType))
-        return NULL;
-
-    const UA_Node *typeNode = UA_NODESTORE_GET(ctx->server, (UA_NodeId*) eventType.data);
-    UA_Variant_clear(&eventType);
-    return typeNode;
-}
 
 #define EMIT_REFS_ROOT_COUNT 4
 static const UA_NodeId emitReferencesRoots[EMIT_REFS_ROOT_COUNT] =
@@ -1800,13 +1792,6 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
         }
     }
 
-    const UA_Node *evTypeNode = getEventTypeNode(&ctx);
-    if(!evTypeNode) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "Events: Could not fetch event type node");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
     /* Loop over all nodes that emit this event instance */
     for(size_t i = 0; i < emitNodesSize; i++) {
         /* We can only emit on local nodes */
@@ -1845,23 +1830,6 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             if(ed->monitoredItemId && *ed->monitoredItemId != mon->monitoredItemId)
                 continue;
 
-            /* Check ReceiveEvents permission */
-            if(sub->session && server->config.accessControl.allowReceiveEvents) {
-                if(!server->config.accessControl.
-                    allowReceiveEvents(server, &server->config.accessControl,
-                                       &sub->session->sessionId, sub->session->context,
-                                       &node->head.nodeId, node->head.context,
-                                       &evTypeNode->head.nodeId, evTypeNode->head.context)
-                ) {
-                    UA_LOG_INFO_SUBSCRIPTION(server->config.logging, mon->subscription,
-                                             "Session %N is not allowed to receive "
-                                             "event of type %N from source %N",
-                                             sub->session->sessionId, evTypeNode->head.nodeId,
-                                             node->head.nodeId);
-                    continue;
-                }
-            }
-
             /* Get the EventFilter from the MonitoredItem */
             if(!UA_ExtensionObject_hasDecodedType(&mon->parameters.filter,
                                                   &UA_TYPES[UA_TYPES_EVENTFILTER])) {
@@ -1895,8 +1863,6 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             setHistoricalEvent(server, &emitNodes[i].nodeId, ed);
 #endif
     }
-
-    UA_NODESTORE_RELEASE(server, evTypeNode);
 
     /* Clean up and return */
     if(outEventId && res != UA_STATUSCODE_GOOD)

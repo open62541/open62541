@@ -124,14 +124,18 @@ struct UA_AccessControl {
                                   const UA_NodeId *nodeId, void *nodeContext);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    /* Allow reception of events
-     * The nodes to be checked are the source node (event origin) and the
-     * event type node.*/
+    /* Allow a Session to receive an Event. NULL allows all Events. The
+     * sourceNodeId and typeNodeId are taken from the UA_EventDescription. The
+     * typeNodeId is a null NodeId if only the eventInstance was defined there.
+     *
+     * This is called for every Event and listening MonitoredItem before the
+     * EventFilter is evaluated. So the callback should return quickly. Use
+     * UA_Server_getNodeContext if the context of the nodes is required. The
+     * admin session (used for local MonitoredItems) bypasses the check. */
     UA_Boolean (*allowReceiveEvents)(UA_Server *server, UA_AccessControl *ac,
                                      const UA_NodeId *sessionId, void *sessionContext,
-                                     const UA_NodeId *sourceNodeId, void *sourceNodeContext,
-                                     const UA_NodeId *typeNodeId, void *typeNodeContext);
-
+                                     const UA_NodeId *sourceNodeId,
+                                     const UA_NodeId *typeNodeId);
 #endif
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS

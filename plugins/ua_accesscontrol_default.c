@@ -371,17 +371,6 @@ allowBrowseNode_default(UA_Server *server, UA_AccessControl *ac,
 #endif
 }
 
-#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-static UA_Boolean
-allowReceiveEvents_default(UA_Server *server, UA_AccessControl *ac,
-                           const UA_NodeId *sessionId, void *sessionContext,
-                           const UA_NodeId *sourceNodeId, void *sourceNodeContext,
-                           const UA_NodeId *typeNodeId, void *typeNodeContext) {
-    return true;
-}
-
-#endif
-
 #ifdef UA_ENABLE_SUBSCRIPTIONS
 static UA_Boolean
 allowCreateSubscription_default(UA_Server *server, UA_AccessControl *ac,
@@ -609,7 +598,7 @@ setDefaultAccessControl(UA_ServerConfig *config,
     ac->allowBrowseNode = allowBrowseNode_default;
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    ac->allowReceiveEvents = allowReceiveEvents_default;
+    ac->allowReceiveEvents = NULL; /* Allow all without a callback per Event */
 #endif
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS
