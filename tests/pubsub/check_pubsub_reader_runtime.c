@@ -1331,47 +1331,6 @@ START_TEST(CustomReaderOwnsTimeout) {
     ck_assert_uint_eq(UA_Server_removeDataSetReader(server, id), UA_STATUSCODE_GOOD);
 } END_TEST
 
-START_TEST(FixedReaderOffsetRequiresCustomStateMachine) {
-    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
-    UA_UadpDataSetReaderMessageDataType rm;
-    UA_UadpDataSetReaderMessageDataType_init(&rm);
-    rm.dataSetOffset = 40;
-    UA_DataSetReaderConfig rc;
-    memset(&rc, 0, sizeof(rc));
-    rc.name = UA_STRING("fixed reader");
-    UA_ExtensionObject_setValue(&rc.messageSettings, &rm,
-                               &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]);
-    /* Store fixed offsets before a custom state machine is attached. */
-    UA_NodeId readerId;
-    ck_assert_uint_eq(UA_Server_addDataSetReader(server, readerGroup->head.identifier,
-                                                &rc, &readerId), UA_STATUSCODE_GOOD);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_DataSetReader *reader = UA_DataSetReader_find(psm, readerId);
-    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
-    lockServer(server);
-    UA_StatusCode res = UA_DataSetReader_setPubSubState(psm, reader,
-        UA_PUBSUBSTATE_PREOPERATIONAL, UA_STATUSCODE_GOOD);
-    unlockServer(server);
-    ck_assert_uint_eq(res, UA_STATUSCODE_BADNOTSUPPORTED);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
-    readerGroup->config.customStateMachine = acceptState;
-    lockServer(server);
-    res = UA_DataSetReader_setPubSubState(psm, reader,
-        UA_PUBSUBSTATE_PREOPERATIONAL, UA_STATUSCODE_GOOD);
-    unlockServer(server);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
-    UA_DataSetMessage heartbeat = {0};
-    heartbeat.header.dataSetMessageValid = true;
-    UA_NetworkMessage nm = {0};
-    nm.messageCount = 1;
-    nm.payload.dataSetMessages = &heartbeat;
-    lockServer(server);
-    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
-    unlockServer(server);
-    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
-} END_TEST
-
 int main(void) {
     Suite *suite = suite_create("PubSub reader runtime");
     TCase *tc = tcase_create("Reader");
@@ -1412,7 +1371,6 @@ int main(void) {
     tcase_add_test(tc, ErrorRequiresEnable);
     tcase_add_test(tc, CustomReaderStartsDelivery);
     tcase_add_test(tc, CustomReaderOwnsTimeout);
-    tcase_add_test(tc, FixedReaderOffsetRequiresCustomStateMachine);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);

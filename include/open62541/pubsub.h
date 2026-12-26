@@ -232,6 +232,10 @@ typedef struct {
     /* UADP slot size including zero-padding. Also used to locate the
      * next DataSetMessage when decoding a batch without a PayloadHeader. */
     UA_UInt16 configuredSize;
+
+    /* Position of the DataSetMessage from the beginning of the NetworkMessage.
+     * Used to decode without a PayloadHeader. Zero if unspecified. */
+    UA_UInt16 dataSetOffset;
 } UA_DataSetMessage_EncodingMetaData;
 
 typedef struct {

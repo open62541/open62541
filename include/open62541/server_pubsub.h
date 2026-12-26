@@ -872,9 +872,12 @@ typedef struct {
     UA_PublisherId publisherId; /* Zero-initialized accepts every publisher.
                                  * Zero is not a valid PublisherId. */
     UA_UInt16 writerGroupId; /* Zero accepts every WriterGroup */
-    /* Zero accepts any writer id. For UADP without a payload header,
-     * reader creation order determines the payload slot, including disabled
-     * readers and readers with a zero id. */
+    /* Zero accepts any writer id. UADP messages without a payload header have
+     * no writer ids. Then the reader finds its message at the dataSetOffset
+     * from its messageSettings, counted from the beginning of the
+     * NetworkMessage. If no reader of the NetworkMessage has an offset, the
+     * messages are assigned in the order in which the readers were created,
+     * including disabled readers. This requires messages without padding. */
     UA_UInt16 dataSetWriterId;
     UA_DataSetMetaDataType dataSetMetaData;
     UA_DataSetFieldContentMask dataSetFieldContentMask;

@@ -951,21 +951,6 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     case UA_PUBSUBSTATE_PAUSED:
     case UA_PUBSUBSTATE_PREOPERATIONAL:
     case UA_PUBSUBSTATE_OPERATIONAL:
-        /* Accept stored configuration before custom state machines are attached.
-         * Only the built-in running reader rejects fixed byte positions. */
-        if(!rg->config.customStateMachine &&
-           UA_PubSubState_canReceive(rg->head.state) &&
-           UA_ExtensionObject_hasDecodedType(&dsr->config.messageSettings,
-               &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE])) {
-            const UA_UadpDataSetReaderMessageDataType *settings =
-                (const UA_UadpDataSetReaderMessageDataType*)dsr->config.messageSettings.content.decoded.data;
-            if(settings->dataSetOffset != 0) {
-                dsr->head.state = UA_PUBSUBSTATE_ERROR;
-                res = errorReason = UA_STATUSCODE_BADNOTSUPPORTED;
-                break;
-            }
-        }
-
         /* An enabled reader follows its group. Pause it while the group
          * is unavailable so it can resume without another enable request. */
         dsr->head.state = UA_PubSubState_fromParent(rg->head.state);

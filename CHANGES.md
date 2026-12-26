@@ -30,8 +30,15 @@ frame. Other messages no longer start a waiting reader.
 
 Without a UADP payload header, each DataSetReader receives the message at its
 own position in the batch, in the order in which the readers were created.
-Disabled readers keep their position. Use a payload header if the number of
-messages in a batch can change or if the writers pad their messages.
+Disabled readers keep their position. Use a payload header or a `dataSetOffset`
+if the number of messages in a batch can change or if the writers pad their
+messages.
+
+DataSetReaders support the `dataSetOffset` in their UADP message settings.
+Without a payload header, such a reader finds its message at this offset,
+independent of all other readers. Previously it went to the Error state. Set the
+offset for all readers of a NetworkMessage or for none. Otherwise the readers
+without an offset receive nothing.
 
 In JSON and in UADP batches with a payload header, messages without a matching
 DataSetReader are skipped. They no longer need a reader that knows their fields.

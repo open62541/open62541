@@ -258,6 +258,150 @@ START_TEST(PaddedBatchDelivery) {
         assertNode(destination, true, _i == 0 ? 0 : 123, UA_STATUSCODE_GOOD);
 } END_TEST
 
+static unsigned warnings;
+
+static void
+countWarnings(void *context, UA_LogLevel level, UA_LogCategory category,
+              const char *msg, va_list args) {
+    if(level == UA_LOGLEVEL_WARNING)
+        warnings++;
+}
+
+static void
+setReaderPlacement(UA_DataSetReader *dsr, UA_UInt16 number, size_t offset) {
+    UA_UadpDataSetReaderMessageDataType settings;
+    UA_UadpDataSetReaderMessageDataType_init(&settings);
+    settings.networkMessageNumber = number;
+    settings.dataSetOffset = (UA_UInt16)offset;
+    UA_ExtensionObject_clear(&dsr->config.messageSettings);
+    ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&dsr->config.messageSettings, &settings,
+        &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
+}
+
+/* Without a payload header, the offset locates each message independent of the
+ * padding, the creation order and the state or layout of the other readers. */
+START_TEST(FixedOffsetDelivery) {
+    enum {IN_ORDER, REVERSED, SAME_MESSAGE, OTHER_WITHOUT_OFFSET, DISABLED, OTHER_NUMBER,
+          OTHER_NUMBER_WITHOUT_OFFSET, INVALID_FLAG, WRONG_LAYOUT, INSIDE_HEADER, BEYOND_END,
+          UNUSED_OFFSET};
+    /* Two messages in slots of 24 bytes. Change the values afterwards. */
+    UA_WriterGroup *wg = createPublisher(2, 24);
+    wg->config.maxEncapsulatedDataSetMessageCount = 2;
+    uadpSettings(wg)->networkMessageContentMask &=
+        ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    UA_ByteString packet = c.messages[0];
+    size_t offset1 = packet.length - 48, offset2 = packet.length - 24;
+    packet.data[offset1 + 4] = 61; /* After the flags, FieldCount and type */
+    packet.data[offset2 + 4] = 62;
+
+    UA_DataSetReaderConfig rc = {0};
+    rc.dataSetWriterId = 18;
+    UA_NodeId target2 = addTargetReader(&rc);
+    UA_DataSetReader *reader2 = LIST_NEXT(reader, listEntry);
+    ck_assert_ptr_nonnull(reader2);
+    setReaderPlacement(reader, 1, offset1);
+    setReaderPlacement(reader2, 1, offset2);
+
+    UA_Int32 value1 = 61, value2 = 62;
+    UA_Boolean warn = false;
+    switch(_i) {
+    case REVERSED:
+        setReaderPlacement(reader, 1, offset2);
+        setReaderPlacement(reader2, 1, offset1);
+        value1 = 62;
+        value2 = 61;
+        break;
+    case SAME_MESSAGE:
+        setReaderPlacement(reader2, 1, offset1);
+        value2 = 61;
+        break;
+    case OTHER_WITHOUT_OFFSET:
+        /* Must not receive the message of another reader */
+        setReaderPlacement(reader2, 0, 0);
+        value2 = 0;
+        break;
+    case UNUSED_OFFSET:
+        /* Without an offset for this message, readers keep their position. The
+         * padding of the first message prevents that. Remove it. */
+        setReaderPlacement(reader, 2, offset1);
+        setReaderPlacement(reader2, 0, 0);
+        memmove(&packet.data[offset1 + 8], &packet.data[offset2], 24);
+        packet.length -= 16;
+        value1 = 123;
+        break;
+    case DISABLED:
+        reader->head.state = UA_PUBSUBSTATE_DISABLED;
+        useDoubleLayout();
+        reader->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+        value1 = 123;
+        break;
+    case OTHER_NUMBER:
+        setReaderPlacement(reader, 2, packet.length + 10);
+        value1 = 123;
+        break;
+    case OTHER_NUMBER_WITHOUT_OFFSET:
+        /* The first message would not decode with its layout */
+        setReaderPlacement(reader, 2, 0);
+        packet.data[offset1 + 3] = UA_NS0ID_BYTESTRING;
+        value1 = 123;
+        break;
+    case INVALID_FLAG:
+        memset(&packet.data[offset1], 0, 24);
+        value1 = 123;
+        break;
+    case WRONG_LAYOUT:
+        packet.data[offset1 + 3] = UA_NS0ID_BYTESTRING;
+        packet.data[offset1 + 7] = 0x7f;
+        value1 = 123;
+        warn = true;
+        break;
+    case INSIDE_HEADER:
+        setReaderPlacement(reader, 1, offset1 - 1);
+        value1 = 123;
+        warn = true;
+        break;
+    case BEYOND_END:
+        setReaderPlacement(reader, 1, packet.length);
+        value1 = 123;
+        warn = true;
+        break;
+    default:
+        break;
+    }
+
+    UA_Logger logger = {countWarnings, NULL, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    warnings = 0;
+    injectPacket(packet);
+    psm->logging = original;
+    clearCapture(&c);
+    ck_assert_uint_eq(warnings, warn ? 1 : 0);
+    assertTarget(true, value1, UA_STATUSCODE_GOOD);
+    assertNode(target2, true, value2, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A reader with a fixed offset uses the built-in state machine */
+START_TEST(FixedOffsetActivation) {
+    setReaderPlacement(reader, 0, 40);
+    UA_NodeId id = reader->head.identifier;
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetReader(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+} END_TEST
+
+/* With a payload header, the writer ids and sizes locate the messages */
+START_TEST(PayloadHeaderIgnoresOffset) {
+    UA_WriterGroup *wg = createPublisher(2, 24);
+    wg->config.maxEncapsulatedDataSetMessageCount = 2;
+    setReaderPlacement(reader, 0, 1);
+    publishAndDeliver(wg);
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+} END_TEST
+
 /* An inactive reader's stale layout must not prevent a sibling from
  * decoding an independently framed message in the same packet. */
 START_TEST(InactiveReaderMetadata) {
@@ -432,6 +576,9 @@ int main(void) {
 #endif
     tcase_add_loop_test(tc, WildcardMetadataPriority, 0, 2);
     tcase_add_loop_test(tc, PaddedBatchDelivery, 0, 3);
+    tcase_add_loop_test(tc, FixedOffsetDelivery, 0, 12);
+    tcase_add_test(tc, FixedOffsetActivation);
+    tcase_add_test(tc, PayloadHeaderIgnoresOffset);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);
