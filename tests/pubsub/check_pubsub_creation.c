@@ -72,6 +72,277 @@ addReaderGroup(UA_Server *s, UA_PubSubConnection *c, UA_NodeId *id) {
     return UA_Server_addReaderGroup(s, c->head.identifier, &gc, id);
 }
 
+/* Validation must not establish a channel. Only the operational connection
+ * may open one, after its first group in that direction is attached. */
+static UA_StatusCode
+validateOnly(UA_ConnectionManager *cm, const UA_KeyValueMap *params, void *application,
+             void *context, UA_ConnectionManager_connectionCallback callback) {
+    const UA_Boolean *validate = (const UA_Boolean*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "validate"), &UA_TYPES[UA_TYPES_BOOLEAN]);
+    return validate && *validate ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCOMMUNICATIONERROR;
+}
+
+static UA_PubSubConnection *
+emptyOperationalConnection(UA_Boolean failOpen) {
+    UA_ConnectionManager *cm = TestConnectionManager_new("udp", NULL);
+    ck_assert_ptr_nonnull(cm);
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    lockServer(server);
+    UA_StatusCode res = psm->drv.start(&psm->drv);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    TestConnectionManager_CallbackOverloads saved = {0};
+    saved.openConnection = cm->openConnection;
+    cm->openConnection = validateOnly;
+    UA_PubSubConnectionConfig cc = readerGroup->linkedConnection->config;
+    cc.name = UA_STRING("Late groups");
+    cc.enabled = true;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &id), UA_STATUSCODE_GOOD);
+    if(!failOpen)
+        cm->openConnection = saved.openConnection;
+    UA_PubSubConnection *c = UA_PubSubConnection_find(getPSM(server), id);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_ptr_eq(c->cm, cm);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c->sendChannel, 0);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
+    return c;
+}
+
+static UA_NodeId observedConnection;
+static unsigned connectionRefreshes;
+
+static void
+countConnectionRefresh(UA_Server *s, const UA_NodeId id, UA_PubSubState *target) {
+    if(UA_NodeId_equal(&id, &observedConnection))
+        connectionRefreshes++;
+}
+
+START_TEST(EnableGroupsAfterAttachment) {
+    UA_PubSubConnection *c = emptyOperationalConnection(false);
+    observedConnection = c->head.identifier;
+    connectionRefreshes = 0;
+    server->config.pubSubConfig.beforeStateChangeCallback = countConnectionRefresh;
+    UA_NodeId w, r;
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Late writer group");
+    wg.publishingInterval = 100;
+    UA_UadpWriterGroupMessageDataType settings = {0};
+    settings.networkMessageContentMask = UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    UA_ExtensionObject_setValueNoDelete(&wg.messageSettings, &settings,
+        &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c->head.identifier, &wg, &w),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(connectionRefreshes, 1);
+    ck_assert_uint_ne(c->sendChannel, 0);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
+    ck_assert_uint_eq(addReaderGroup(server, c, &r), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(connectionRefreshes, 2);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+    ck_assert_uint_eq(LIST_FIRST(&c->writerGroups)->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(LIST_FIRST(&c->readerGroups)->head.state, UA_PUBSUBSTATE_DISABLED);
+
+    /* Enable the groups later and deliver an encoded heartbeat over the
+     * two shared channels, without another connection enable. */
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Heartbeat");
+    writer.dataSetWriterId = 17;
+    writer.keyFrameCount = 1;
+    writer.enabled = true;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, w, UA_NODEID_NULL, &writer, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("Heartbeat reader");
+    rc.dataSetWriterId = writer.dataSetWriterId;
+    rc.enabled = true;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, r, &rc, &id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableReaderGroup(server, r), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, w), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_triggerWriterGroupPublish(server, w), UA_STATUSCODE_GOOD);
+    const UA_ByteString *packet = TestConnectionManager_getLastSent(c->cm);
+    ck_assert_ptr_nonnull(packet);
+    ck_assert_uint_gt(packet->length, 0);
+    ck_assert_uint_eq(TestConnectionManager_inject(c->cm, c->recvChannels.ids[0],
+                      UA_CONNECTIONSTATE_ESTABLISHED, NULL, packet), UA_STATUSCODE_GOOD);
+    UA_PubSubState state;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderState(server, id, &state), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(connectionRefreshes, 2);
+
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, w), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(server, r), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(connectionRefreshes, 2);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
+START_TEST(KeepGroupOnSharedChannelFailure) {
+    UA_PubSubConnection *c = emptyOperationalConnection(true);
+    UA_NodeId id = UA_NODEID_NULL;
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Registered group");
+    wg.publishingInterval = 100;
+    UA_StatusCode res = _i ? addReaderGroup(server, c, &id) :
+        UA_Server_addWriterGroup(server, c->head.identifier, &wg, &id);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(!UA_NodeId_isNull(&id));
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(c->writerGroupsSize, _i ? 0 : 1);
+    ck_assert_uint_eq(c->readerGroupsSize, _i ? 1 : 0);
+    UA_PubSubComponentHead *group = UA_PubSubComponent_find(getPSM(server), &id);
+    ck_assert_ptr_nonnull(group);
+    ck_assert_uint_eq(group->state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, c->head.identifier),
+                      UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
+
+static UA_StatusCode
+rejectActivation(UA_Server *s, UA_NodeId id, void *context,
+                 UA_PubSubState *state, UA_PubSubState target) {
+    if(target != UA_PUBSUBSTATE_OPERATIONAL) {
+        *state = target;
+        return UA_STATUSCODE_GOOD;
+    }
+    *state = UA_PUBSUBSTATE_ERROR;
+    return UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
+}
+
+/* The shared channel outlives the last group, even after a failed
+ * activation. The next group reuses it without opening a new one. */
+START_TEST(SharedChannelLifetime) {
+    UA_PubSubConnection *c = emptyOperationalConnection(false);
+    UA_Boolean send = (_i < 2);
+    UA_Boolean reject = (_i % 2 != 0);
+    UA_NodeId id = UA_NODEID_NULL;
+    uintptr_t channel = 0;
+    for(unsigned i = 0; i < 2; i++) {
+        UA_StatusCode res;
+        if(send) {
+            UA_WriterGroupConfig wg = {0};
+            wg.name = UA_STRING("Shared sender");
+            wg.publishingInterval = 100;
+            wg.enabled = reject;
+            wg.customStateMachine = reject ? rejectActivation : NULL;
+            res = UA_Server_addWriterGroup(server, c->head.identifier, &wg, &id);
+        } else {
+            UA_ReaderGroupConfig rg = {0};
+            rg.name = UA_STRING("Shared receiver");
+            rg.enabled = reject;
+            rg.customStateMachine = reject ? rejectActivation : NULL;
+            res = UA_Server_addReaderGroup(server, c->head.identifier, &rg, &id);
+        }
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_PubSubComponentHead *group = UA_PubSubComponent_find(getPSM(server), &id);
+        ck_assert_ptr_nonnull(group);
+        ck_assert_uint_eq(group->state, reject ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_DISABLED);
+        reject = false;
+        res = send ? UA_Server_removeWriterGroup(server, id) :
+            UA_Server_removeReaderGroup(server, id);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(c->writerGroupsSize + c->readerGroupsSize, 0);
+        ck_assert_uint_eq(c->recvChannels.size, send ? 0 : 1);
+        uintptr_t current = send ? c->sendChannel : c->recvChannels.ids[0];
+        ck_assert_uint_ne(current, 0);
+        if(i > 0)
+            ck_assert_uint_eq(current, channel);
+        channel = current;
+        c->cm->openConnection = validateOnly; /* No further opens can succeed. */
+    }
+    ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, c->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(c->sendChannel, 0);
+    ck_assert_uint_eq(c->recvChannels.size, 0);
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
+/* Every native add returns a usable id even when automatic activation
+ * fails. Explicit enable still returns the state machine's error. */
+START_TEST(NativeActivationFailure) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = readerGroup->linkedConnection;
+    UA_WriterGroup *wg = createPublisher(0, 0);
+    wg->head.state = UA_PUBSUBSTATE_DISABLED;
+    readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_NodeId id = UA_NODEID_NULL;
+    UA_NodeId caller = newSession();
+    ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    UA_StatusCode res;
+    switch((UA_PubSubComponentType)_i) {
+    case UA_PUBSUBCOMPONENT_CONNECTION: {
+        UA_PubSubConnectionConfig config = c->config;
+        config.name = UA_STRING("Rejected connection");
+        config.enabled = true;
+        config.customStateMachine = rejectActivation;
+        res = UA_Server_addPubSubConnection(server, &config, &id);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_WRITERGROUP: {
+        UA_WriterGroupConfig config = wg->config;
+        config.name = UA_STRING("Rejected writers");
+        config.enabled = true;
+        config.customStateMachine = rejectActivation;
+        res = UA_Server_addWriterGroup(server, c->head.identifier, &config, &id);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETWRITER: {
+        UA_DataSetWriterConfig config = {0};
+        config.name = UA_STRING("Rejected writer");
+        config.keyFrameCount = 1;
+        config.enabled = true;
+        config.customStateMachine = rejectActivation;
+        res = UA_Server_addDataSetWriter(server, wg->head.identifier, UA_NODEID_NULL,
+                                         &config, &id);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_READERGROUP: {
+        UA_ReaderGroupConfig config = {0};
+        config.name = UA_STRING("Rejected readers");
+        config.enabled = true;
+        config.customStateMachine = rejectActivation;
+        res = UA_Server_addReaderGroup(server, c->head.identifier, &config, &id);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETREADER: {
+        UA_DataSetReaderConfig config = {0};
+        config.name = UA_STRING("Rejected reader");
+        config.enabled = true;
+        config.customStateMachine = rejectActivation;
+        res = UA_Server_addDataSetReader(server, readerGroup->head.identifier, &config, &id);
+        break;
+    }
+    default:
+        ck_abort_msg("Unexpected component type %d", _i);
+        return;
+    }
+    checkCurrentSession(caller);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(!UA_NodeId_isNull(&id));
+    UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &id);
+    ck_assert_ptr_nonnull(head);
+    ck_assert_uint_eq(head->state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(head->componentType, _i);
+    lockServer(server);
+    res = UA_PubSubComponent_setEnabled(psm, head, true);
+    UA_StatusCode removed = UA_PubSubComponent_requestRemove(psm, head);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADRESOURCEUNAVAILABLE);
+    ck_assert_uint_eq(removed, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(UA_PubSubComponent_find(psm, &id));
+    ck_assert_uint_eq(psm->connectionsSize, 1);
+    ck_assert_uint_eq(c->readerGroupsSize, 1);
+    ck_assert_uint_eq(c->writerGroupsSize, 1);
+    ck_assert_uint_eq(wg->writersCount, 0);
+    ck_assert_uint_eq(readerGroup->readersCount, 1);
+} END_TEST
+
 static UA_Boolean redirectRemovalDisable;
 
 static UA_StatusCode
@@ -146,6 +417,123 @@ START_TEST(RemoveReaderWithoutTarget) {
     ck_assert_ptr_null(UA_PubSubComponent_find(psm, &id));
 } END_TEST
 
+START_TEST(MissingDataSetIsNotAHeartbeat) {
+    UA_WriterGroup *wg = createPublisher(0, 0);
+    wg->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_DataSetWriterConfig config = {0};
+    config.name = UA_STRING("Heartbeat");
+    config.keyFrameCount = 1;
+    UA_NodeId id = wg->head.identifier;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NUMERIC(1, 999999),
+                                                &config, NULL), UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(wg->writersCount, 0);
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &config, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(wg->writersCount, 1);
+    ck_assert_ptr_null(LIST_FIRST(&wg->writers)->connectedDataSet);
+} END_TEST
+
+/* Native add calls apply enabled immediately, even before startup.
+ * Enabled leaves wait for their still-disabled parent groups. */
+START_TEST(NativeAddAppliesEnabled) {
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnectionConfig cc = readerGroup->linkedConnection->config;
+    cc.name = UA_STRING("Native");
+    cc.enabled = true;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &id), UA_STATUSCODE_GOOD);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, id);
+    ck_assert_ptr_nonnull(c);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_PAUSED);
+
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    wg.enabled = (_i == 0);
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("Readers");
+    rg.enabled = wg.enabled;
+    UA_NodeId w, r;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, id, &wg, &w), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, id, &rg, &r), UA_STATUSCODE_GOOD);
+    UA_WriterGroup *writers = UA_WriterGroup_find(psm, w);
+    UA_ReaderGroup *readers = UA_ReaderGroup_find(psm, r);
+    ck_assert_ptr_nonnull(writers);
+    ck_assert_ptr_nonnull(readers);
+    UA_PubSubState expected = wg.enabled ? UA_PUBSUBSTATE_PAUSED : UA_PUBSUBSTATE_DISABLED;
+    ck_assert_uint_eq(writers->head.state, expected);
+    ck_assert_uint_eq(readers->head.state, expected);
+    if(wg.enabled)
+        return;
+
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.enabled = true;
+    writer.keyFrameCount = 1;
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("Reader");
+    rc.enabled = true;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, w, UA_NODEID_NULL, &writer, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, r, &rc, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(LIST_FIRST(&writers->writers)->head.state, UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(LIST_FIRST(&readers->readers)->head.state, UA_PUBSUBSTATE_PAUSED);
+} END_TEST
+
+/* Use the public configuration APIs just as an application would. */
+static UA_StatusCode
+toggleEnabled(UA_Server *s, UA_NodeId id, UA_PubSubComponentType component,
+              UA_Boolean removing) {
+    if(removing)
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res;
+    switch(component) {
+    case UA_PUBSUBCOMPONENT_CONNECTION: {
+        UA_PubSubConnectionConfig config;
+        ck_assert_uint_eq(UA_Server_getPubSubConnectionConfig(s, id, &config), UA_STATUSCODE_GOOD);
+        config.enabled = !config.enabled;
+        res = UA_Server_updatePubSubConnectionConfig(s, id, &config);
+        UA_PubSubConnectionConfig_clear(&config);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_WRITERGROUP: {
+        UA_WriterGroupConfig config;
+        ck_assert_uint_eq(UA_Server_getWriterGroupConfig(s, id, &config), UA_STATUSCODE_GOOD);
+        config.enabled = !config.enabled;
+        res = UA_Server_updateWriterGroupConfig(s, id, &config);
+        UA_WriterGroupConfig_clear(&config);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_READERGROUP: {
+        UA_ReaderGroupConfig config;
+        ck_assert_uint_eq(UA_Server_getReaderGroupConfig(s, id, &config), UA_STATUSCODE_GOOD);
+        config.enabled = !config.enabled;
+        res = UA_Server_updateReaderGroupConfig(s, id, &config);
+        UA_ReaderGroupConfig_clear(&config);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETWRITER: {
+        UA_DataSetWriterConfig config;
+        ck_assert_uint_eq(UA_Server_getDataSetWriterConfig(s, id, &config), UA_STATUSCODE_GOOD);
+        config.enabled = !config.enabled;
+        res = UA_Server_updateDataSetWriterConfig(s, id, &config);
+        UA_DataSetWriterConfig_clear(&config);
+        break;
+    }
+    case UA_PUBSUBCOMPONENT_DATASETREADER: {
+        UA_DataSetReaderConfig config;
+        ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(s, id, &config), UA_STATUSCODE_GOOD);
+        config.enabled = !config.enabled;
+        res = UA_Server_updateDataSetReaderConfig(s, id, &config);
+        UA_DataSetReaderConfig_clear(&config);
+        break;
+    }
+    default:
+        return UA_STATUSCODE_BADUNEXPECTEDERROR;
+    }
+    return res;
+}
+
 static UA_StatusCode
 unexpectedLifecycle(UA_Server *s, UA_NodeId id, UA_PubSubComponentType component,
                     UA_Boolean removing) {
@@ -164,6 +552,48 @@ START_TEST(DataSetsHaveNoLifecycleCallback) {
     ck_assert_uint_eq(UA_Server_removeSubscribedDataSet(server, target), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, source), UA_STATUSCODE_GOOD);
     server->config.pubSubConfig.componentLifecycleCallback = NULL;
+} END_TEST
+
+START_TEST(NativeLifecycleUpdatesEnabled) {
+    /* With the server stopped, enabled components wait in Paused. */
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Boolean input = (_i != 0);
+    UA_PubSubState expected = input ? UA_PUBSUBSTATE_DISABLED : UA_PUBSUBSTATE_PAUSED;
+    server->config.pubSubConfig.componentLifecycleCallback = toggleEnabled;
+    UA_PubSubConnectionConfig cc = readerGroup->linkedConnection->config;
+    cc.name = UA_STRING("Native");
+    cc.enabled = input;
+    UA_NodeId c, w, r, writerId, readerId;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &cc, &c), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_PubSubConnection_find(psm, c)->head.state, expected);
+
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("Writers");
+    wg.publishingInterval = 100;
+    wg.enabled = input;
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("Readers");
+    rg.enabled = input;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, c, &wg, &w), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, c, &rg, &r), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_WriterGroup_find(psm, w)->head.state, expected);
+    ck_assert_uint_eq(UA_ReaderGroup_find(psm, r)->head.state, expected);
+
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, w), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_disableReaderGroup(server, r), UA_STATUSCODE_GOOD);
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Writer");
+    writer.enabled = input;
+    writer.keyFrameCount = 1;
+    UA_DataSetReaderConfig rc = {0};
+    rc.name = UA_STRING("Reader");
+    rc.enabled = input;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, w, UA_NODEID_NULL, &writer, &writerId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, r, &rc, &readerId), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(UA_DataSetWriter_find(psm, writerId)->head.state, expected);
+    ck_assert_uint_eq(UA_DataSetReader_find(psm, readerId)->head.state, expected);
 } END_TEST
 
 /* The same cleanup contract applies to connections, groups and writers. */
@@ -298,68 +728,6 @@ START_TEST(GroupStartsDuringDataSetRemoval) {
     ck_assert_uint_eq(removeDataSet(server, removedDataSet), UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
-static UA_WriterGroupConfig childGroupConfig;
-static unsigned childAttempts;
-
-static void
-addChildren(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type, UA_StatusCode expected) {
-    UA_ReaderGroupConfig rgc = {0};
-    rgc.name = UA_STRING("child");
-    UA_DataSetWriterConfig dwc = {0};
-    dwc.name = UA_STRING("child");
-    dwc.dataSetWriterId = 5;
-    dwc.keyFrameCount = 1;
-    UA_DataSetReaderConfig drc = {0};
-    drc.name = UA_STRING("child");
-    childAttempts++;
-    if(type == UA_PUBSUBCOMPONENT_CONNECTION) {
-        ck_assert_uint_eq(UA_Server_addWriterGroup(s, id, &childGroupConfig, NULL), expected);
-        ck_assert_uint_eq(UA_Server_addReaderGroup(s, id, &rgc, NULL), expected);
-    } else if(type == UA_PUBSUBCOMPONENT_WRITERGROUP) {
-        ck_assert_uint_eq(UA_Server_addDataSetWriter(s, id, UA_NODEID_NULL, &dwc, NULL), expected);
-    } else {
-        ck_assert_uint_eq(UA_Server_addDataSetReader(s, id, &drc, NULL), expected);
-    }
-}
-
-static UA_StatusCode
-addChildrenDuringCreation(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
-                          UA_Boolean removing) {
-    if(!removing)
-        addChildren(s, id, type, UA_STATUSCODE_BADINVALIDSTATE);
-    return UA_STATUSCODE_GOOD;
-}
-
-/* A veto of the creation must not drop registered children */
-START_TEST(ChildrenNeedApprovedParent) {
-    static const UA_PubSubComponentType types[] = {
-        UA_PUBSUBCOMPONENT_CONNECTION, UA_PUBSUBCOMPONENT_WRITERGROUP,
-        UA_PUBSUBCOMPONENT_READERGROUP
-    };
-    UA_WriterGroup *wg = createPublisher(0, 0);
-    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(server, wg->head.identifier,
-                                                     &childGroupConfig), UA_STATUSCODE_GOOD);
-    UA_PubSubConnection *c = readerGroup->linkedConnection;
-    childAttempts = 0;
-    server->config.pubSubConfig.componentLifecycleCallback = addChildrenDuringCreation;
-    UA_NodeId id = UA_NODEID_NULL;
-    UA_StatusCode res;
-    if(_i == 0) {
-        UA_PubSubConnectionConfig cc = c->config;
-        cc.name = UA_STRING("parent");
-        res = UA_Server_addPubSubConnection(server, &cc, &id);
-    } else if(_i == 1) {
-        res = UA_Server_addWriterGroup(server, c->head.identifier, &childGroupConfig, &id);
-    } else {
-        res = addReaderGroup(server, c, &id);
-    }
-    server->config.pubSubConfig.componentLifecycleCallback = NULL;
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(childAttempts, 1);
-    addChildren(server, id, types[_i], UA_STATUSCODE_GOOD);
-    UA_WriterGroupConfig_clear(&childGroupConfig);
-} END_TEST
-
 static UA_NodeId dispatchGroup;
 static unsigned received;
 
@@ -403,6 +771,266 @@ START_TEST(CreationDuringDispatch) {
     clearCapture(&c);
     ck_assert_uint_eq(received, 1);
     ck_assert_uint_eq(UA_Server_removeReaderGroup(server, dispatchGroup), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Each registration protects the list it joined, leaving the new
+ * component free to build its own children in the same callback. */
+static UA_NodeId addedGroup, addedWriter;
+
+static UA_StatusCode
+populateChildren(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                 UA_Boolean removing) {
+    ck_assert(!removing);
+    if(type == UA_PUBSUBCOMPONENT_CONNECTION) {
+        UA_WriterGroupConfig group = {0};
+        group.name = UA_STRING("Nested group");
+        group.publishingInterval = 100;
+        ck_assert_uint_eq(UA_Server_addWriterGroup(s, id, &group, &addedGroup),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+    } else if(type == UA_PUBSUBCOMPONENT_WRITERGROUP) {
+        UA_DataSetWriterConfig writer = {0};
+        writer.name = UA_STRING("Nested writer");
+        writer.keyFrameCount = 1;
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(s, id, UA_NODEID_NULL, &writer, &addedWriter),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+    } else {
+        ck_assert_uint_eq(type, UA_PUBSUBCOMPONENT_DATASETWRITER);
+        ck_assert_uint_eq(UA_Server_removeDataSetWriter(s, id), UA_STATUSCODE_BADINVALIDSTATE);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(RegistrationCanPopulateChildren) {
+    UA_PubSubConnectionConfig config = readerGroup->linkedConnection->config;
+    config.name = UA_STRING("Nested connection");
+    UA_NodeId id;
+    server->config.pubSubConfig.componentLifecycleCallback = populateChildren;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &config, &id), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), addedGroup);
+    ck_assert_ptr_nonnull(wg);
+    ck_assert(UA_NodeId_equal(&wg->linkedConnection->head.identifier, &id));
+    ck_assert_uint_eq(wg->writersCount, 1);
+    ck_assert(UA_NodeId_equal(&LIST_FIRST(&wg->writers)->head.identifier, &addedWriter));
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Nested adds stay disabled until the outermost registration succeeds. */
+static unsigned groupRequests, writerRequests;
+static UA_Boolean customMachine, stopWriter;
+
+static UA_StatusCode
+countRequests(UA_Server *s, UA_NodeId id, void *context,
+              UA_PubSubState *state, UA_PubSubState target) {
+    if(target == UA_PUBSUBSTATE_OPERATIONAL) {
+        ++*(unsigned*)context;
+        *state = UA_PUBSUBSTATE_PAUSED;
+    } else {
+        *state = target;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+addEnabledChildren(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                   UA_Boolean removing) {
+    if(type == UA_PUBSUBCOMPONENT_CONNECTION) {
+        UA_WriterGroupConfig group = {0};
+        group.name = UA_STRING("Nested group");
+        group.enabled = true;
+        group.publishingInterval = 100;
+        group.context = &groupRequests;
+        if(customMachine)
+            group.customStateMachine = countRequests;
+        ck_assert_uint_eq(UA_Server_addWriterGroup(s, id, &group, &addedGroup),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(groupRequests, 0);
+        ck_assert_uint_eq(writerRequests, 0);
+        ck_assert_uint_eq(UA_Server_enableWriterGroup(s, addedGroup),
+                          UA_STATUSCODE_BADINVALIDSTATE);
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(s, addedGroup),
+                          UA_STATUSCODE_BADINVALIDSTATE);
+    }
+    if(type == UA_PUBSUBCOMPONENT_WRITERGROUP) {
+        UA_DataSetWriterConfig writer = {0};
+        writer.name = UA_STRING("Nested writer");
+        writer.keyFrameCount = 1;
+        writer.enabled = true;
+        writer.context = &writerRequests;
+        if(customMachine)
+            writer.customStateMachine = countRequests;
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(s, id, UA_NODEID_NULL, &writer, &addedWriter),
+                          UA_STATUSCODE_GOOD);
+        if(stopWriter) {
+            ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, addedWriter),
+                              UA_STATUSCODE_BADINVALIDSTATE);
+            writer.enabled = false;
+            return UA_Server_updateDataSetWriterConfig(s, addedWriter, &writer);
+        }
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(NestedActivationOnce) {
+    groupRequests = writerRequests = 0;
+    stopWriter = (_i != 0);
+    customMachine = (_i != 2);
+    UA_PubSubConnectionConfig config = readerGroup->linkedConnection->config;
+    config.name = UA_STRING("Nested activation");
+    config.enabled = false;
+    UA_NodeId id;
+    server->config.pubSubConfig.componentLifecycleCallback = addEnabledChildren;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &config, &id), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    if(customMachine) {
+        ck_assert_uint_eq(groupRequests, 1);
+        ck_assert_uint_eq(writerRequests, stopWriter ? 0 : 1);
+    }
+    UA_PubSubState state;
+    ck_assert_uint_eq(UA_Server_getDataSetWriterState(server, addedWriter, &state),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(state, stopWriter ? UA_PUBSUBSTATE_DISABLED : UA_PUBSUBSTATE_PAUSED);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getDataSetWriterState(server, addedWriter, &state),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(state, stopWriter ? UA_PUBSUBSTATE_DISABLED : UA_PUBSUBSTATE_PAUSED);
+} END_TEST
+
+/* The parent can adjust a pending child's configuration. It cannot run
+ * the child early or cause its enabled flag to be applied twice. */
+static void
+configurePendingWriter(UA_Server *s, UA_NodeId id, UA_PubSubState state,
+                       UA_StatusCode status) {
+    if(!UA_NodeId_equal(&id, &addedGroup))
+        return;
+    UA_DataSetWriterConfig writer;
+    ck_assert_uint_eq(UA_Server_getDataSetWriterConfig(s, addedWriter, &writer),
+                      UA_STATUSCODE_GOOD);
+    writer.enabled = false;
+    UA_StatusCode res = UA_Server_updateDataSetWriterConfig(s, addedWriter, &writer);
+    UA_DataSetWriterConfig_clear(&writer);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+}
+
+/* A callback of the connection runs before the group is activated */
+static int stopRequest;
+
+static void
+stopActivation(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode status) {
+    if(!UA_NodeId_equal(&id, &observedConnection) || !UA_PubSubState_isEnabled(state))
+        return;
+    if(stopRequest == 0)
+        UA_Server_disableAllPubSubComponents(s);
+    else if(stopRequest == 1)
+        ck_assert_uint_eq(UA_Server_disableWriterGroup(s, addedGroup), UA_STATUSCODE_GOOD);
+    else if(stopRequest == 2)
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(s, addedGroup), UA_STATUSCODE_GOOD);
+    else
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(s, id), UA_STATUSCODE_GOOD);
+}
+
+static UA_StatusCode
+addObservedConnection(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                      UA_Boolean removing) {
+    if(removing)
+        return UA_STATUSCODE_GOOD;
+    if(type == UA_PUBSUBCOMPONENT_CONNECTION)
+        observedConnection = id;
+    return addEnabledChildren(s, id, type, removing);
+}
+
+START_TEST(StopDuringActivation) {
+    UA_PubSubManager *psm = getPSM(server);
+    groupRequests = writerRequests = 0;
+    customMachine = true;
+    stopWriter = false;
+    stopRequest = _i;
+    UA_PubSubConnectionConfig config = readerGroup->linkedConnection->config;
+    config.name = UA_STRING("Stopped activation");
+    config.enabled = true;
+    server->config.pubSubConfig.componentLifecycleCallback = addObservedConnection;
+    server->config.pubSubConfig.stateChangeCallback = stopActivation;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &config, &id), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(groupRequests, 0);
+    UA_PubSubComponentHead *c = UA_PubSubComponent_find(psm, &id);
+    UA_PubSubComponentHead *group = UA_PubSubComponent_find(psm, &addedGroup);
+    ck_assert((c != NULL) == (_i < 3));
+    ck_assert((group != NULL) == (_i < 2));
+    if(group)
+        ck_assert_uint_eq(group->state, UA_PUBSUBSTATE_DISABLED);
+    if(c)
+        ck_assert_uint_eq(c->state, _i == 0 ? UA_PUBSUBSTATE_DISABLED : UA_PUBSUBSTATE_PAUSED);
+    /* Only the group was stopped explicitly. The writer follows its group. */
+    ck_assert_uint_eq(writerRequests, _i == 1 ? 1 : 0);
+    if(c)
+        ck_assert_uint_eq(UA_Server_removePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+} END_TEST
+
+START_TEST(ParentConfiguresPendingWriter) {
+    groupRequests = writerRequests = 0;
+    customMachine = true;
+    stopWriter = false;
+    UA_PubSubConnectionConfig config = readerGroup->linkedConnection->config;
+    config.name = UA_STRING("Parent activation");
+    config.enabled = true;
+    server->config.pubSubConfig.componentLifecycleCallback = addEnabledChildren;
+    server->config.pubSubConfig.stateChangeCallback = configurePendingWriter;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &config, &id), UA_STATUSCODE_GOOD);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(groupRequests, 1);
+    ck_assert_uint_eq(writerRequests, 0);
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, addedWriter), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(writerRequests, 1);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static unsigned stateEntries;
+
+static void
+countStateEntries(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    stateEntries++;
+}
+
+static UA_StatusCode
+rejectParent(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+             UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_CONNECTION)
+        return UA_STATUSCODE_GOOD;
+    UA_ReaderGroupConfig rg = {0};
+    rg.name = UA_STRING("child reader group");
+    rg.enabled = true;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(s, id, &rg, NULL), UA_STATUSCODE_GOOD);
+    UA_WriterGroupConfig wg = {0};
+    wg.name = UA_STRING("child writer group");
+    wg.enabled = true;
+    wg.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    wg.publishingInterval = 100;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(s, id, &wg, NULL), UA_STATUSCODE_GOOD);
+    return UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+/* Neither disabling a child nor refreshing its parent should enter the
+ * application's state machines while unwinding a rejected hierarchy. */
+START_TEST(ConnectionRollbackSkipsStateMachines) {
+    UA_PubSubConnectionConfig cc = readerGroup->linkedConnection->config;
+    cc.name = UA_STRING("rejected hierarchy");
+    size_t before = getPSM(server)->connectionsSize;
+    stateEntries = 0;
+    server->config.pubSubConfig.beforeStateChangeCallback = countStateEntries;
+    server->config.pubSubConfig.componentLifecycleCallback = rejectParent;
+    UA_StatusCode res = UA_Server_addPubSubConnection(server, &cc, NULL);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(getPSM(server)->connectionsSize, before);
+    ck_assert_uint_eq(stateEntries, 0);
 } END_TEST
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
@@ -699,11 +1327,23 @@ main(void) {
     tcase_add_test(tc, ConnectionRepresentationFailure);
     tcase_add_loop_test(tc, UnfinishedConnection, 0, 2);
 #endif
+    tcase_add_test(tc, RegistrationCanPopulateChildren);
+    tcase_add_loop_test(tc, NestedActivationOnce, 0, 3);
+    tcase_add_test(tc, ConnectionRollbackSkipsStateMachines);
+    tcase_add_test(tc, EnableGroupsAfterAttachment);
+    tcase_add_loop_test(tc, StopDuringActivation, 0, 4);
+    tcase_add_test(tc, ParentConfiguresPendingWriter);
+    tcase_add_loop_test(tc, SharedChannelLifetime, 0, 4);
+    tcase_add_loop_test(tc, KeepGroupOnSharedChannelFailure, 0, 2);
+    tcase_add_loop_test(tc, NativeActivationFailure, UA_PUBSUBCOMPONENT_CONNECTION,
+                        UA_PUBSUBCOMPONENT_DATASETREADER + 1);
     tcase_add_loop_test(tc, RemovalRequiresDisable, 0, 10);
     tcase_add_loop_test(tc, RemoveReaderWithoutTarget, 0, 2);
     tcase_add_loop_test(tc, GroupStartsDuringDataSetRemoval, 0, 4);
-    tcase_add_loop_test(tc, ChildrenNeedApprovedParent, 0, 3);
+    tcase_add_test(tc, MissingDataSetIsNotAHeartbeat);
+    tcase_add_loop_test(tc, NativeAddAppliesEnabled, 0, 2);
     tcase_add_test(tc, DataSetsHaveNoLifecycleCallback);
+    tcase_add_loop_test(tc, NativeLifecycleUpdatesEnabled, 0, 2);
     tcase_add_loop_test(tc, ComponentLifecycleVeto, 0, 4);
     tcase_add_test(tc, CreationDuringDispatch);
     tcase_add_test(tc, VetoBeforeWriterActivation);

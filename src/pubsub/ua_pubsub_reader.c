@@ -475,21 +475,14 @@ applyReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 }
 
 UA_StatusCode
-UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
+UA_DataSetReader_create(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                         const UA_DataSetReaderConfig *dataSetReaderConfig,
-                        UA_NodeId *readerIdentifier) {
+                        UA_DataSetReader **out) {
     if(!psm || !dataSetReaderConfig)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
-    UA_StatusCode access = checkTargetVariables(psm->drv.server,
-                                                &dataSetReaderConfig->subscribedDataSet.target);
-    if(access != UA_STATUSCODE_GOOD)
-        return access;
-
-    /* Search the reader group by the given readerGroupIdentifier */
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupIdentifier);
     if(!rg)
         return UA_STATUSCODE_BADNOTFOUND;
 
@@ -561,21 +554,13 @@ UA_DataSetReader_create(UA_PubSubManager *psm, UA_NodeId readerGroupIdentifier,
         return retVal;
     }
 
-    retVal = UA_PubSubComponent_finishCreate(psm, &dsr->head);
+    retVal = UA_PubSubComponent_approveAdd(psm, &dsr->head);
     if(retVal != UA_STATUSCODE_GOOD)
         return retVal;
 
-    UA_LOG_INFO_PUBSUB(psm->logging, dsr, "DataSetReader created (State: %s)",
-                       UA_PubSubState_name(dsr->head.state));
+    UA_LOG_INFO_PUBSUB(psm->logging, dsr, "DataSetReader created");
 
-    if(readerIdentifier)
-        UA_NodeId_copy(&dsr->head.identifier, readerIdentifier);
-
-    /* Enable the DataSetReader immediately if the enabled flag is set */
-    if(dataSetReaderConfig->enabled)
-        UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_OPERATIONAL,
-                                        UA_STATUSCODE_GOOD);
-
+    *out = dsr;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1285,8 +1270,18 @@ UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
     if(!server || !config)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_StatusCode res =
-        UA_DataSetReader_create(getPSM(server), readerGroupId, config, dsrId);
+    UA_PubSubManager *psm = getPSM(server);
+    /* Access callbacks can change the hierarchy. Resolve the group afterwards. */
+    UA_StatusCode res = checkTargetVariables(server, &config->subscribedDataSet.target);
+    if(res != UA_STATUSCODE_GOOD) {
+        unlockServer(server);
+        return res;
+    }
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
+    UA_DataSetReader *dsr;
+    res = UA_DataSetReader_create(psm, rg, config, &dsr);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubComponent_completeAdd(psm, &dsr->head, dsrId);
     unlockServer(server);
     return res;
 }

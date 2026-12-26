@@ -127,20 +127,18 @@ validateWriterGroupConfig(UA_PubSubManager *psm, UA_PubSubComponentHead *logHead
 }
 
 UA_StatusCode
-UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
+UA_WriterGroup_create(UA_PubSubManager *psm, UA_PubSubConnection *c,
                       const UA_WriterGroupConfig *config,
-                      UA_NodeId *writerGroupIdentifier) {
-    /* Delete the reserved IDs if the related session no longer exists. */
-    UA_PubSubManager_freeIds(psm);
+                      UA_WriterGroup **out) {
     if(!config)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-
-    /* Search the connection by the given connectionIdentifier */
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connection);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
     if(UA_PubSubComponent_checkUsable(psm, &c->head) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
+
+    /* Delete the reserved IDs if the related session no longer exists */
+    UA_PubSubManager_freeIds(psm);
 
     /* Validate messageSettings type */
     UA_StatusCode res = validateWriterGroupConfig(psm, &c->head, config);
@@ -210,26 +208,13 @@ UA_WriterGroup_create(UA_PubSubManager *psm, const UA_NodeId connection,
     }
 #endif
 
-    res = UA_PubSubComponent_finishCreate(psm, &wg->head);
+    res = UA_PubSubComponent_approveAdd(psm, &wg->head);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_LOG_INFO_PUBSUB(psm->logging, wg, "WriterGroup created (State: %s)",
-                       UA_PubSubState_name(wg->head.state));
+    UA_LOG_INFO_PUBSUB(psm->logging, wg, "WriterGroup created");
 
-    /* Trigger the connection state machine. It might open a socket only when
-     * the first WriterGroup is attached. */
-    if(config->enabled)
-        UA_PubSubConnection_setPubSubState(psm, c, c->head.state);
-
-    /* Copying a numeric NodeId always succeeds */
-    if(writerGroupIdentifier)
-        UA_NodeId_copy(&wg->head.identifier, writerGroupIdentifier);
-
-    /* Enable the WriterGroup immediately if the enabled flag is set */
-    if(config->enabled)
-        UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL);
-
+    *out = wg;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1478,8 +1463,11 @@ UA_Server_addWriterGroup(UA_Server *server, const UA_NodeId connection,
         unlockServer(server);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    UA_StatusCode res = UA_WriterGroup_create(psm, connection, writerGroupConfig,
-                                              writerGroupIdentifier);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connection);
+    UA_WriterGroup *wg;
+    UA_StatusCode res = UA_WriterGroup_create(psm, c, writerGroupConfig, &wg);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubComponent_completeAdd(psm, &wg->head, writerGroupIdentifier);
     unlockServer(server);
     return res;
 }

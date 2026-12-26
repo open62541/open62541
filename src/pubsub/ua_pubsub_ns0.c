@@ -520,7 +520,7 @@ addPubSubConnectionConfig(UA_Server *server, UA_PubSubConnectionDataType *pubsub
         return retVal;
     }
 
-    retVal = UA_PubSubConnection_create(psm, &connectionConfig, connectionId);
+    retVal = UA_Server_addPubSubConnection(server, &connectionConfig, connectionId);
     UA_PublisherId_clear(&connectionConfig.publisherId);
     UA_NetworkAddressUrlDataType_clear(&networkAddressUrl);
     return retVal;
@@ -573,7 +573,7 @@ addWriterGroupConfig(UA_Server *server, UA_NodeId connectionId,
         return UA_STATUSCODE_BADTYPEMISMATCH;
     }
 
-    return UA_WriterGroup_create(psm, connectionId, &config, writerGroupId);
+    return UA_Server_addWriterGroup(server, connectionId, &config, writerGroupId);
 }
 
 /**
@@ -613,7 +613,7 @@ addDataSetWriterConfig(UA_Server *server, const UA_NodeId *writerGroupId,
     dataSetWriterConfig.dataSetWriterId = dataSetWriter->dataSetWriterId;
     dataSetWriterConfig.keyFrameCount = dataSetWriter->keyFrameCount;
     dataSetWriterConfig.dataSetFieldContentMask =  dataSetWriter->dataSetFieldContentMask;
-    return UA_DataSetWriter_create(psm, *writerGroupId, publishedDataSetId,
+    return UA_Server_addDataSetWriter(server, *writerGroupId, publishedDataSetId,
                                    &dataSetWriterConfig, dataSetWriterId);
 }
 
@@ -654,7 +654,7 @@ addReaderGroupConfig(UA_Server *server, UA_NodeId connectionId,
             readerGroupConfig.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
     }
     if(retVal == UA_STATUSCODE_GOOD)
-        retVal = UA_ReaderGroup_create(psm, connectionId,
+        retVal = UA_Server_addReaderGroup(server, connectionId,
                                        &readerGroupConfig, readerGroupId);
     readerGroupConfig.groupProperties = UA_KEYVALUEMAP_NULL;
     UA_ReaderGroupConfig_clear(&readerGroupConfig);
@@ -842,7 +842,7 @@ addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
         }
     }
 
-    retVal |= UA_DataSetReader_create(psm, readerGroupId,
+    retVal |= UA_Server_addDataSetReader(server, readerGroupId,
                                       &readerConfig, dataSetReaderId);
     UA_DataSetMetaDataType *pMetaData = &readerConfig.dataSetMetaData;
     if(retVal != UA_STATUSCODE_GOOD) {

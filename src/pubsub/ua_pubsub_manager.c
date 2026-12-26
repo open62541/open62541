@@ -218,7 +218,8 @@ runStateMachine(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
 static UA_Boolean
 changeState(UA_PubSubManager *psm, UA_PubSubComponentHead *head, UA_PubSubState target,
             UA_StatusCode reason, UA_StatusCode *result) {
-    /* A veto of the creation must not leave timers or channels behind. */
+    /* Nested adds are visible for configuration. Neither an explicit
+     * request nor a cascade may run them before the outer add succeeds. */
     UA_Server *server = psm->drv.server;
     UA_PubSubConfiguration *callbacks = &server->config.pubSubConfig;
     *result = head->registered ?
@@ -293,6 +294,7 @@ UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
     if(head->deleteFlag && head->state == UA_PUBSUBSTATE_DISABLED)
         return UA_STATUSCODE_GOOD;
 
+    head->activationPending = false; /* Superseded by this request */
     UA_StatusCode res;
     UA_Boolean changed = changeState(psm, head, target, reason, &res);
     recordFirstFailure(result, res);
@@ -302,10 +304,13 @@ UA_PubSubComponent_setState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
 
     /* Passing a child's current state preserves the application's choice. A
      * disabled child stays disabled. An enabled child can pause with its
-     * parent and resume when it comes back. */
+     * parent and resume when it comes back. A new child is activated in its
+     * own turn. */
     for(UA_PubSubComponentHead *child = nextChild(head, NULL); child;
-        child = nextChild(head, child))
-        UA_PubSubComponent_setState(psm, child, child->state, UA_STATUSCODE_GOOD, result);
+        child = nextChild(head, child)) {
+        if(!child->activationPending)
+            UA_PubSubComponent_setState(psm, child, child->state, UA_STATUSCODE_GOOD, result);
+    }
 
     /* During shutdown the last channel may just have closed. Recheck
      * whether the PubSubManager can move from STOPPING to STOPPED. */
@@ -325,28 +330,24 @@ UA_PubSubComponent_notifyLifecycle(UA_Server *server, const UA_PubSubComponentHe
 }
 
 UA_StatusCode
-UA_PubSubComponent_finishCreate(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+UA_PubSubComponent_approveAdd(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     UA_StatusCode res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, false);
-    if(res != UA_STATUSCODE_GOOD) {
+    if(res != UA_STATUSCODE_GOOD)
         UA_PubSubComponent_remove(psm, head);
-        return res;
-    }
-    head->registered = true;
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_StatusCode
 UA_PubSubComponent_checkUsable(UA_PubSubManager *psm, const UA_PubSubComponentHead *head) {
-    if(head->registered && !head->deleteFlag)
+    if(!head->deleteFlag)
         return UA_STATUSCODE_GOOD;
-    UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SThe component is %s",
-                   head->logIdString, head->deleteFlag ?
-                   "being removed" : "not approved by the application yet");
+    UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SThe component is being removed",
+                   head->logIdString);
     return UA_STATUSCODE_BADINVALIDSTATE;
 }
 
 /* Visit the ownership tree in state propagation order. Run an action
- * before descending (preflight, approval) or on the way
+ * before descending (activation, preflight, approval) or on the way
  * back up (shutdown). Stop at the first failed action. */
 typedef UA_StatusCode
 (*ComponentAction)(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
@@ -366,6 +367,55 @@ visitSubtree(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
         UA_CHECK_STATUS(res, return res);
     }
     return after ? after(psm, head) : UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+setRegistered(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    const CommonConfig *config = componentConfig(head);
+    head->registered = true;
+    head->activationPending = config && config->enabled;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Callbacks can change or remove components before it is their turn.
+ * Activation errors belong to the component and do not stop the traversal. */
+static UA_StatusCode
+activatePending(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(head->activationPending && componentConfig(head)->enabled)
+        UA_PubSubComponent_setEnabled(psm, head, true);
+    head->activationPending = false;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* An added group can require another shared channel */
+static void
+refreshConnection(UA_PubSubManager *psm, UA_PubSubComponentHead *parent) {
+    if(!parent || parent->componentType != UA_PUBSUBCOMPONENT_CONNECTION ||
+       parent->state != UA_PUBSUBSTATE_OPERATIONAL)
+        return;
+    UA_PubSubConnection_setPubSubState(psm, (UA_PubSubConnection*)parent, parent->state);
+}
+
+UA_StatusCode
+UA_PubSubComponent_completeAdd(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
+                               UA_NodeId *outId) {
+    /* Finish all fallible registration work before entering a state machine. */
+    if(outId) {
+        UA_StatusCode res = UA_NodeId_copy(&head->identifier, outId);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_PubSubComponent_remove(psm, head);
+            return res;
+        }
+    }
+
+    /* A nested add belongs to the enclosing registration. */
+    UA_PubSubComponentHead *parent = componentParent(head);
+    if(parent && !parent->registered)
+        return UA_STATUSCODE_GOOD;
+
+    refreshConnection(psm, parent);
+    visitSubtree(psm, head, setRegistered, NULL);
+    return visitSubtree(psm, head, activatePending, NULL);
 }
 
 /* The last channel close completes a pending shutdown. Only then can the
@@ -841,10 +891,10 @@ static UA_StatusCode
 checkAvailable(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     /* Finish the creation, an ongoing removal and the state machine first */
     UA_StatusCode res = UA_PubSubComponent_checkUsable(psm, head);
-    if(res != UA_STATUSCODE_GOOD || !head->stateChangeDepth)
+    if(res != UA_STATUSCODE_GOOD || (head->registered && !head->stateChangeDepth))
         return res;
     UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "%SCannot remove the component "
-                   "from its state machine", head->logIdString);
+                   "during its creation or from its state machine", head->logIdString);
     return UA_STATUSCODE_BADINVALIDSTATE;
 }
 

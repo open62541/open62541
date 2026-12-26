@@ -116,6 +116,21 @@ TestConnectionManager_createConnection(UA_ConnectionManager *cm,
 }
 
 UA_StatusCode
+TestConnectionManager_createSibling(UA_ConnectionManager *cm, uintptr_t connectionId,
+                                    uintptr_t *outConnectionId) {
+    TestCM *tcm = (TestCM *)(void *)cm;
+    if(!tcm)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    for(size_t i = 0; i < TEST_CM_MAX_CONNS; i++) {
+        TestCMConnection *c = &tcm->conns[i];
+        if(c->callback && c->connId == connectionId)
+            return TestConnectionManager_createConnection(cm, c->application, c->context,
+                                                          c->callback, outConnectionId);
+    }
+    return UA_STATUSCODE_BADNOTFOUND;
+}
+
+UA_StatusCode
 TestConnectionManager_removeConnection(UA_ConnectionManager *cm,
                                        uintptr_t connectionId) {
     TestCM *tcm = (TestCM *)(void *)cm;

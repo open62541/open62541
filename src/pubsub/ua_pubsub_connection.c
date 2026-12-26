@@ -58,7 +58,7 @@ UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *connectionConfig) {
 
 UA_StatusCode
 UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfig *cc,
-                           UA_NodeId *cId) {
+                           UA_PubSubConnection **out) {
     if(!cc)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(!UA_Variant_hasScalarType(&cc->address,
@@ -109,22 +109,13 @@ UA_PubSubConnection_create(UA_PubSubManager *psm, const UA_PubSubConnectionConfi
     mp_snprintf(tmpLogIdStr, 128, "PubSubConnection %N\t| ", c->head.identifier);
     c->head.logIdString = UA_STRING_ALLOC(tmpLogIdStr);
 
-    ret = UA_PubSubComponent_finishCreate(psm, &c->head);
+    ret = UA_PubSubComponent_approveAdd(psm, &c->head);
     if(ret != UA_STATUSCODE_GOOD)
         return ret;
 
-    UA_LOG_INFO_PUBSUB(psm->logging, c, "Connection created (State: %s)",
-                       UA_PubSubState_name(c->head.state));
+    UA_LOG_INFO_PUBSUB(psm->logging, c, "Connection created");
 
-    /* Copy the created NodeId to the output. Cannot fail as we create a
-     * numerical NodeId. */
-    if(cId)
-        UA_NodeId_copy(&c->head.identifier, cId);
-
-    /* Enable the Connection immediately if the enabled flag is set */
-    if(cc->enabled)
-        UA_PubSubConnection_setPubSubState(psm, c, UA_PUBSUBSTATE_OPERATIONAL);
-
+    *out = c;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -704,8 +695,12 @@ UA_Server_addPubSubConnection(UA_Server *server,
         return UA_STATUSCODE_BADINTERNALERROR;
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    UA_StatusCode res = (psm) ?
-        UA_PubSubConnection_create(psm, cc, cId) : UA_STATUSCODE_BADINTERNALERROR;
+    UA_PubSubConnection *c;
+    UA_StatusCode res =
+        psm ? UA_PubSubConnection_create(psm, cc, &c) :
+        UA_STATUSCODE_BADINTERNALERROR;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubComponent_completeAdd(psm, &c->head, cId);
     unlockServer(server);
     return res;
 }
