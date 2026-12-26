@@ -447,6 +447,80 @@ START_TEST(uppropagation) {
     UA_DeleteMonitoredItemsResponse_clear(&deleteResponse);
 } END_TEST
 
+/* The AccessControl denies Events of the deniedEventType */
+static UA_NodeId deniedEventType;
+static UA_NodeId checkedSource;
+static size_t receivedAllowed;
+static size_t receivedDenied;
+
+static UA_Boolean
+denyEventType(UA_Server *s, UA_AccessControl *ac,
+              const UA_NodeId *sessionId, void *sessionContext,
+              const UA_NodeId *sourceNodeId, const UA_NodeId *typeNodeId) {
+    /* The server API can be used in the callback */
+    void *typeContext = NULL;
+    ck_assert_uint_eq(UA_Server_getNodeContext(s, *typeNodeId, &typeContext),
+                      UA_STATUSCODE_GOOD);
+    checkedSource = *sourceNodeId; /* numeric NodeId */
+    return typeContext != &deniedEventType;
+}
+
+static void
+handler_events_accessControl(UA_Client *lclient, UA_UInt32 subId, void *subContext,
+                             UA_UInt32 monId, void *monContext,
+                             UA_KeyValueMap eventFields) {
+    UA_Variant *type = &eventFields.map[2].value; /* selectClauses[2] = EventType */
+    ck_assert(UA_Variant_hasScalarType(type, &UA_TYPES[UA_TYPES_NODEID]));
+    if(UA_NodeId_equal((UA_NodeId*)type->data, &deniedEventType))
+        receivedDenied++;
+    else
+        receivedAllowed++;
+}
+
+START_TEST(accessControlReceiveEvents) {
+    UA_MonitoredItemCreateResult createResult =
+        addMonitoredItem(handler_events_accessControl, true, false);
+    ck_assert_uint_eq(createResult.statusCode, UA_STATUSCODE_GOOD);
+
+    joinServer();
+    UA_StatusCode retval =
+        UA_Server_addObjectTypeNode(server, UA_NODEID_NULL,
+                                    UA_NS0ID(BASEEVENTTYPE), UA_NS0ID(HASSUBTYPE),
+                                    UA_QUALIFIEDNAME(1, "DeniedEventType"),
+                                    UA_ObjectTypeAttributes_default,
+                                    &deniedEventType, &deniedEventType);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    receivedAllowed = 0;
+    receivedDenied = 0;
+    UA_AccessControl *ac = &UA_Server_getConfig(server)->accessControl;
+    ac->allowReceiveEvents = denyEventType;
+
+    /* The callback gets the SourceNode and not the monitored Server object */
+    UA_NodeId source = UA_NS0ID(SERVER_VENDORSERVERINFO);
+    retval = UA_Server_createEvent(server, source, deniedEventType,
+                                   100, message, NULL, NULL, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&checkedSource, &source));
+
+    retval = UA_Server_createEvent(server, source, eventType,
+                                   100, message, NULL, NULL, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    for(size_t i = 0; i < 20 && receivedAllowed == 0; i++) {
+        UA_fakeSleep(500);
+        UA_Server_run_iterate(server, false);
+        ck_assert_uint_eq(UA_Client_run_iterate(client, 0), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(receivedAllowed, 1);
+    ck_assert_uint_eq(receivedDenied, 0);
+
+    ac->allowReceiveEvents = NULL;
+    forkServer();
+    retval = UA_Client_MonitoredItems_deleteSingle(client, subscriptionId,
+                                                   createResult.monitoredItemId);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+} END_TEST
+
 static void
 handler_events_overflow(UA_Client *lclient, UA_UInt32 subId, void *subContext,
                         UA_UInt32 monId, void *monContext,
@@ -2889,6 +2963,7 @@ static Suite *testSuite_Client(void) {
     tcase_add_test(tc_server, generateEvents);
     tcase_add_test(tc_server, generateEventWithoutCallback);
     tcase_add_test(tc_server, uppropagation);
+    tcase_add_test(tc_server, accessControlReceiveEvents);
     tcase_add_test(tc_server, eventOverflow);
     tcase_add_test(tc_server, multipleMonitoredItemsOneNode);
     tcase_add_test(tc_server, discardNewestOverflow);

@@ -3,6 +3,15 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### AccessControl: check for received Events
+
+`UA_AccessControl` has the new callback `allowReceiveEvents` to deny Events for
+a Session based on their SourceNode and EventType. `NULL` allows all Events.
+Rebuild custom AccessControl plugins, as the struct layout has changed.
+
+With RBAC, the `ReceiveEvents` permission is now also checked on the
+ConditionType of alarm events.
+
 ### Local session attributes
 
 `UA_Server_createSession` now takes an initial attribute map before the

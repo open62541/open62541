@@ -2697,6 +2697,46 @@ START_TEST(conditionRefresh_keepsEventId) {
     acDriver_ac->deleteCondition(acDriver_ac, cond, source);
 } END_TEST
 
+static UA_Boolean
+denyAlarms(UA_Server *server, UA_AccessControl *ac,
+           const UA_NodeId *sessionId, void *sessionContext,
+           const UA_NodeId *sourceNodeId, const UA_NodeId *typeNodeId) {
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    return !UA_NodeId_equal(typeNodeId, &alarmType);
+}
+
+/* The AccessControl sees the ConditionType for triggered and refreshed events */
+START_TEST(conditionEvents_accessControl) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType,
+                                         "AccessControlCondition", source);
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+
+    UA_AccessControl *ac = &UA_Server_getConfig(server_ac)->accessControl;
+    ac->allowReceiveEvents = denyAlarms;
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString received = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType,
+                                       &received), 0);
+
+    ac->allowReceiveEvents = NULL;
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(getQueuedEventId(session, subscriptionId, alarmType,
+                                       &received), 1);
+    ck_assert(UA_ByteString_equal(&received, &eventId));
+
+    UA_ByteString_clear(&received);
+    UA_ByteString_clear(&eventId);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
 /* ConditionRefresh follows a Subscription to the Session it is transferred to.
  * The refresh targets are removed with the MonitoredItems. */
 START_TEST(conditionRefresh_transferredSubscription) {
@@ -3032,6 +3072,7 @@ int main(void) {
     tcase_add_test(tc_call, conditionRefresh_afterInputArgumentsDeleted);
     tcase_add_loop_test(tc_call, conditionRefresh_acceptsIntegerId, 0, 4);
     tcase_add_test(tc_call, conditionRefresh_keepsEventId);
+    tcase_add_test(tc_call, conditionEvents_accessControl);
     tcase_add_test(tc_call, conditionRefresh_transferredSubscription);
     tcase_add_test(tc_call, conditionRefresh_noEventItems);
 #endif

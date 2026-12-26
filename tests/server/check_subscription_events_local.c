@@ -852,6 +852,82 @@ START_TEST(semanticChangeDataNotification) {
                       UA_STATUSCODE_SEMANTICSCHANGED, 0);
 } END_TEST
 
+static UA_NodeId closedSessionId;
+static size_t closeSessionCalls;
+
+static UA_Boolean
+closeSessionOnEvent(UA_Server *s, UA_AccessControl *ac,
+                    const UA_NodeId *sessionId, void *sessionContext,
+                    const UA_NodeId *sourceNodeId, const UA_NodeId *typeNodeId) {
+    closeSessionCalls++;
+    ck_assert_uint_eq(UA_Server_closeSession(s, &closedSessionId),
+                      UA_STATUSCODE_GOOD);
+    return true;
+}
+
+/* A callback can delete the next MonitoredItem registered in the same Node */
+START_TEST(closeSessionInReceiveEventsCallback) {
+    UA_CreateSessionRequest sessionRequest;
+    UA_CreateSessionRequest_init(&sessionRequest);
+    sessionRequest.requestedSessionTimeout = UA_UINT32_MAX;
+    UA_CreateSubscriptionRequest subRequest;
+    UA_CreateSubscriptionRequest_init(&subRequest);
+    UA_SimpleAttributeOperand select;
+    ck_assert_uint_eq(UA_SimpleAttributeOperand_parse(&select, UA_STRING("/EventType")),
+                      UA_STATUSCODE_GOOD);
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClauses = &select;
+    filter.selectClausesSize = 1;
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NS0ID(SERVER);
+    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+    UA_ExtensionObject_setValue(&item.requestedParameters.filter, &filter,
+                                &UA_TYPES[UA_TYPES_EVENTFILTER]);
+    UA_CreateMonitoredItemsRequest itemRequest;
+    UA_CreateMonitoredItemsRequest_init(&itemRequest);
+    itemRequest.itemsToCreate = &item;
+    itemRequest.itemsToCreateSize = 1;
+
+    lockServer(server);
+    UA_Session *session = NULL;
+    ck_assert_uint_eq(UA_Session_create(server, NULL, &sessionRequest, &session),
+                      UA_STATUSCODE_GOOD);
+    session->state = UA_SESSIONSTATE_ACTIVATED;
+    server->activeSessionCount++;
+    closedSessionId = session->sessionId;
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+
+    /* The first Subscription is deleted first. Its item is added last, so that
+     * it comes first in the Node. */
+    UA_CreateSubscriptionResponse sub[2];
+    for(size_t i = 0; i < 2; i++) {
+        UA_CreateSubscriptionResponse_init(&sub[i]);
+        Service_CreateSubscription(server, &subRequest, &sub[i]);
+    }
+    for(size_t i = 2; i > 0; i--) {
+        itemRequest.subscriptionId = sub[i-1].subscriptionId;
+        UA_CreateMonitoredItemsResponse response;
+        UA_CreateMonitoredItemsResponse_init(&response);
+        Service_CreateMonitoredItems(server, &itemRequest, &response);
+        ck_assert_uint_eq(response.resultsSize, 1);
+        ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+        UA_CreateMonitoredItemsResponse_clear(&response);
+    }
+    popSession(server);
+    unlockServer(server);
+
+    UA_Server_getConfig(server)->accessControl.allowReceiveEvents = closeSessionOnEvent;
+    UA_StatusCode res =
+        UA_Server_createEvent(server, UA_NS0ID(SERVER), UA_NS0ID(BASEEVENTTYPE), 100,
+                              UA_LOCALIZEDTEXT("", "Event"), NULL, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(closeSessionCalls, 1);
+    UA_SimpleAttributeOperand_clear(&select);
+} END_TEST
+
 static Suite *testSuite_event(void) {
     Suite *s = suite_create("Server Local Subscription Events");
     TCase *tc_server = tcase_create("Server Local Subscription Events");
@@ -860,6 +936,7 @@ static Suite *testSuite_event(void) {
     tcase_add_test(tc_server, Server_createEventMonitoredItemEx_wrongAttribute);
     tcase_add_test(tc_server, Server_createEventMonitoredItemEx_wrongFilterType);
     tcase_add_test(tc_server, Server_createEventMonitoredItemEx_noSelectClauses);
+    tcase_add_test(tc_server, closeSessionInReceiveEventsCallback);
     tcase_add_test(tc_server, modelChangeFromLocalApi);
     tcase_add_test(tc_server, modelChangeReferenceDeleteAndNodeDelete);
     tcase_add_test(tc_server, modelChangeNodeAdded);
