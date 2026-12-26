@@ -55,6 +55,12 @@ A DataSetMessage that cannot be decoded no longer discards the other messages
 of a JSON message or of a UADP batch with a payload header. A warning reports
 the status code.
 
+DataSetWriters support the `networkMessageNumber` and `dataSetOffset` in their
+UADP message settings. Previously such writers were rejected. DataSetMessages
+follow these settings if the `dataSetOrdering` is undefined. If a writer is
+disabled, has nothing to send or its message reaches into the next offset, the
+DataSetMessage at its `dataSetOffset` is marked as invalid.
+
 If a DataSetWriter has a `configuredSize`, its DataSetMessages always have
 exactly this size. A larger message is replaced by zeros, which mark it as
 invalid. Previously it was sent as invalid with its full content and moved the

@@ -26,6 +26,8 @@ typedef struct {
     Ctx ctx;
     UA_NetworkMessage_EncodingOptions eo;
     UA_PubSubOffsetTable *ot;
+    const UA_Byte *begin; /* The DataSetOffset counts from here */
+    const UA_DataSetMessage_EncodingMetaData *oversized; /* Last message replaced by zeros */
 } PubSubEncodeCtx;
 
 typedef struct {
@@ -129,9 +131,9 @@ UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
 /* NetworkMessage */
 /******************/
 
-size_t
+UA_StatusCode
 UA_NetworkMessage_calcSizeBinaryInternal(PubSubEncodeCtx *ctx,
-                                         const UA_NetworkMessage *src);
+                                         const UA_NetworkMessage *src, size_t *size);
 
 UA_StatusCode
 UA_NetworkMessage_encodeHeaders(PubSubEncodeCtx *ctx,
