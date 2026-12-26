@@ -502,8 +502,20 @@ START_TEST(Test_different_timeouts) {
 
     ServerDoProcess("1", (UA_UInt32) (PublishingInterval_Conn1_WG1+1), 2);
 
-    /* check that all dataset writers- and readers are operational */
+    /* The connections receive the same message on different sockets. The second
+     * socket can become readable only after the EventLoop iteration in which the
+     * first one was processed. */
     UA_PubSubState state = UA_PUBSUBSTATE_DISABLED;
+    for(size_t i = 0; i < 20; i++) {
+        ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        if(state == UA_PUBSUBSTATE_OPERATIONAL)
+            ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        if(state == UA_PUBSUBSTATE_OPERATIONAL)
+            break;
+        ServerDoProcess("wait for both readers", (UA_UInt32) PublishingInterval_Conn1_WG1, 1);
+    }
+
+    /* check that all dataset writers- and readers are operational */
     ck_assert(UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
