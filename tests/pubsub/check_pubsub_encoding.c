@@ -1946,6 +1946,52 @@ START_TEST(UA_PubSub_EnDecode_SecurityHeaderAndFooter) {
     clearKeyFrame(&dmkf);
 } END_TEST
 
+/* The footer is found behind messages without a reader */
+START_TEST(FixedOffsetSecurityFooter) {
+    UA_DataSetMessage dsm[2];
+    fillKeyFrame(&dsm[0], 33);
+    fillKeyFrame(&dsm[1], 34);
+    UA_Byte footer[4] = {0x10, 0x20, 0x30, 0x40};
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(UA_NetworkMessage));
+    m.version = 1;
+    m.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    m.securityEnabled = true;
+    m.securityHeader.networkMessageSigned = true;
+    m.securityHeader.securityFooterEnabled = true;
+    m.securityHeader.securityFooterSize = 4;
+    m.securityFooter.length = 4;
+    m.securityFooter.data = footer;
+    m.payload.dataSetMessages = dsm;
+    m.messageCount = 2;
+    m.dataSetWriterIds[0] = 1;
+    m.dataSetWriterIds[1] = 2;
+    UA_DataSetMessage_EncodingMetaData metadata[2] = {{1, 0, NULL, 0, 20}, {2, 0, NULL, 0, 40}};
+    UA_NetworkMessage_EncodingOptions options = {2, metadata};
+    UA_ByteString buffer = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&m, &buffer, &options), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(buffer.length, 40 + 8 + 4);
+
+    /* Only the first message. */
+    options.metaDataSize = 1;
+    UA_NetworkMessage m2;
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&buffer, &m2, &options, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(m2.messageCount, 1);
+    ck_assert(m2.payload.dataSetMessages[0].header.dataSetMessageValid);
+    ck_assert_uint_eq(m2.securityFooter.length, 4);
+    ck_assert_int_eq(memcmp(m2.securityFooter.data, footer, 4), 0);
+    UA_NetworkMessage_clear(&m2);
+
+    /* The remaining bytes are too short for the footer */
+    UA_ByteString truncated = {12, buffer.data}; /* 10 bytes of headers */
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&truncated, &m2, &options, NULL),
+                      UA_STATUSCODE_BADDECODINGERROR);
+    UA_ByteString_clear(&buffer);
+    clearKeyFrame(&dsm[0]);
+    clearKeyFrame(&dsm[1]);
+} END_TEST
+
 static void
 assertSecurityHeaderRejected(UA_Byte securityFlags, UA_Byte nonceLength) {
     UA_Byte raw[10 + UA_NETWORKMESSAGE_MAX_NONCE_LENGTH] = {
@@ -2541,6 +2587,7 @@ int main(void) {
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_PicosecondsRoundtrip);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_GroupHeaderSequenceNumber);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_SecurityHeaderAndFooter);
+    tcase_add_test(tc_nm_optional, FixedOffsetSecurityFooter);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DataSetClassIdRoundtrip);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DiscoveryRequestType);
     tcase_add_test(tc_nm_optional, UA_PubSub_Encode_RejectsInconsistentSecurityFooter);

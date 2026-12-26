@@ -438,6 +438,7 @@ struct UA_WriterGroup {
     UA_UInt64 publishCallbackId; /* registered if != 0 */
     UA_UInt16 sequenceNumber; /* Increased after every sent message */
     UA_DateTime lastPublishTimeStamp;
+    UA_DateTime silenceWarningUntil; /* For oversized messages */
 
     /* The ConnectionManager pointer is stored in the Connection. The channels
      * are either stored here or in the Connection, but never both. */

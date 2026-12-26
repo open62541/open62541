@@ -161,17 +161,6 @@ validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
     }
 
-    /* Validate UADP placement before storing the writer configuration. The
-     * default sender supports padding but not fixed message or byte
-     * positions. */
-    if(UA_ExtensionObject_hasDecodedType(&dswConfig->messageSettings,
-           &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE])) {
-        const UA_UadpDataSetWriterMessageDataType *settings =
-            (const UA_UadpDataSetWriterMessageDataType*)dswConfig->messageSettings.content.decoded.data;
-        if(settings->networkMessageNumber != 0 || settings->dataSetOffset != 0)
-            return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
-
     /* Accept only JSON header masks the encoder can honor. WriterId and
      * MessageType are required; unsupported optional fields are rejected. */
     if(UA_ExtensionObject_hasDecodedType(&dswConfig->messageSettings,
@@ -815,11 +804,6 @@ generateWriterMessage(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
     }
 
     if(dsm) {
-        /* Recheck placement settings before generation, including
-         * configurations changed through application callbacks. */
-        if(dsm->networkMessageNumber != 0 || dsm->dataSetOffset != 0)
-            return UA_STATUSCODE_BADNOTSUPPORTED;
-
         /* Std: 'The DataSetMessageContentMask defines the flags for the content
          * of the DataSetMessage header.' */
         if((u64)dsm->dataSetMessageContentMask &

@@ -234,7 +234,7 @@ typedef struct {
     UA_UInt16 configuredSize;
 
     /* Position of the DataSetMessage from the beginning of the NetworkMessage.
-     * Used to decode without a PayloadHeader. Zero if unspecified. */
+     * Used only without a PayloadHeader. Zero if unspecified. */
     UA_UInt16 dataSetOffset;
 } UA_DataSetMessage_EncodingMetaData;
 

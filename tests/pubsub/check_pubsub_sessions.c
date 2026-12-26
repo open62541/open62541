@@ -276,12 +276,16 @@ START_TEST(DirectWriterSampling) {
     UA_DataSetMessage_clear(&msg);
     checkCurrentSession(caller);
 
-    /* A rejected placement must unwind the same frame. */
-    UA_UadpDataSetWriterMessageDataType *settings = (UA_UadpDataSetWriterMessageDataType*)
-        writer->config.messageSettings.content.decoded.data;
-    settings->dataSetOffset = 1;
+    /* A failed sample must unwind the same frame. RawData cannot replace the
+     * missing value without a known type. */
+    UA_DataSetField *field = TAILQ_FIRST(&writer->connectedDataSet->fields);
+    field->config.field.variable.publishParameters.publishedVariable =
+        UA_NODEID_NUMERIC(1, 999999);
+    field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
+    writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
     ck_assert_uint_eq(UA_DataSetWriter_generateDataSetMessage(getPSM(server), writer, &msg),
-                      UA_STATUSCODE_BADNOTSUPPORTED);
+                      UA_STATUSCODE_BADTYPEMISMATCH);
+    UA_DataSetMessage_clear(&msg);
     checkCurrentSession(caller);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);

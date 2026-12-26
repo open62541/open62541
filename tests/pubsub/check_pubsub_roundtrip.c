@@ -25,15 +25,21 @@ addTargetReader(UA_DataSetReaderConfig *rc) {
 
 /* Change the source after capture so a missed write cannot pass unnoticed. */
 static void
-publishAndDeliver(UA_WriterGroup *wg) {
+publishAndDeliverMessages(UA_WriterGroup *wg, size_t messages) {
     PublishCapture c = capturePublishes(wg, 1);
-    ck_assert_uint_eq(c.count, 1);
+    ck_assert_uint_eq(c.count, messages);
     UA_Int32 sentinel = 44;
     UA_Variant update;
     UA_Variant_setScalar(&update, &sentinel, &UA_TYPES[UA_TYPES_INT32]);
     ck_assert_uint_eq(UA_Server_writeValue(server, targetId, update), UA_STATUSCODE_GOOD);
-    injectPacket(c.messages[0]);
+    for(size_t i = 0; i < messages; i++)
+        injectPacket(c.messages[i]);
     clearCapture(&c);
+}
+
+static void
+publishAndDeliver(UA_WriterGroup *wg) {
+    publishAndDeliverMessages(wg, 1);
 }
 
 static void
@@ -371,7 +377,7 @@ START_TEST(FixedOffsetDelivery) {
         break;
     }
 
-    UA_Logger logger = {countWarnings, NULL, NULL};
+    static UA_Logger logger = {countWarnings, NULL, NULL};
     UA_PubSubManager *psm = getPSM(server);
     UA_Logger *original = psm->logging;
     psm->logging = &logger;
@@ -382,6 +388,50 @@ START_TEST(FixedOffsetDelivery) {
     ck_assert_uint_eq(warnings, warn ? 1 : 0);
     assertTarget(true, value1, UA_STATUSCODE_GOOD);
     assertNode(target2, true, value2, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Fixed layout with RawData. The readers use the offsets of the publisher. */
+START_TEST(FixedLayoutRoundTrip) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    uadpSettings(wg)->networkMessageContentMask &=
+        ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    first->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+    second->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+    setWriterPlacement(first, 1, 16);
+    setWriterPlacement(second, 1, 40);
+
+    UA_PubSubOffsetTable ot;
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot),
+                      UA_STATUSCODE_GOOD);
+    size_t offsets[2] = {0, 0}, found = 0;
+    for(size_t i = 0; i < ot.offsetsSize; i++) {
+        if(ot.offsets[i].offsetType == UA_PUBSUBOFFSETTYPE_DATASETMESSAGE && found < 2)
+            offsets[found++] = ot.offsets[i].offset;
+    }
+    UA_PubSubOffsetTable_clear(&ot);
+    ck_assert_uint_eq(found, 2);
+
+    UA_DataSetReaderConfig rc = {0};
+    rc.dataSetWriterId = 18;
+    rc.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+    reader->config.dataSetFieldContentMask = rc.dataSetFieldContentMask;
+    UA_NodeId target2 = addTargetReader(&rc);
+    setReaderPlacement(reader, 1, offsets[0]);
+    setReaderPlacement(LIST_NEXT(reader, listEntry), 1, offsets[1]);
+    if(_i == 1)
+        first->head.state = UA_PUBSUBSTATE_DISABLED;
+    if(_i == 2) {
+        /* One group receives both NetworkMessages. The first reader must not
+         * take the message of the second one. */
+        setWriterPlacement(second, 2, 16);
+        setReaderPlacement(LIST_NEXT(reader, listEntry), 2, 16);
+        first->head.state = UA_PUBSUBSTATE_DISABLED;
+    }
+    publishAndDeliverMessages(wg, _i == 2 ? 2 : 1);
+    assertTarget(true, _i == 0 ? 123 : 44, UA_STATUSCODE_GOOD);
+    assertNode(target2, true, 123, UA_STATUSCODE_GOOD);
 } END_TEST
 
 /* A reader with a fixed offset uses the built-in state machine */
@@ -577,6 +627,7 @@ int main(void) {
     tcase_add_loop_test(tc, WildcardMetadataPriority, 0, 2);
     tcase_add_loop_test(tc, PaddedBatchDelivery, 0, 3);
     tcase_add_loop_test(tc, FixedOffsetDelivery, 0, 12);
+    tcase_add_loop_test(tc, FixedLayoutRoundTrip, 0, 3);
     tcase_add_test(tc, FixedOffsetActivation);
     tcase_add_test(tc, PayloadHeaderIgnoresOffset);
     suite_add_tcase(suite, tc);

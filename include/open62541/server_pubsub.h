@@ -627,7 +627,7 @@ typedef struct {
     UA_PubSubEncodingType encodingMimeType;
 
     /* non std. config parameter. maximum count of embedded DataSetMessage in
-     * one NetworkMessage */
+     * one NetworkMessage. Not used for writers with a networkMessageNumber. */
     UA_UInt16 maxEncapsulatedDataSetMessageCount;
 
     /* Security Configuration
@@ -709,7 +709,26 @@ UA_Server_setWriterGroupEncryptionKeys(UA_Server *server, const UA_NodeId wgId,
  * PublishedDataSets. The DataSetWriter contain configuration parameters and
  * flags which influence the creation of DataSet messages. These messages are
  * encapsulated inside the network message. The DataSetWriter must be linked
- * with an existing PublishedDataSet and be contained within a WriterGroup. */
+ * with an existing PublishedDataSet and be contained within a WriterGroup.
+ *
+ * The ``UadpDataSetWriterMessageDataType`` in the ``messageSettings`` can define
+ * where the DataSetMessage is placed. Zero leaves the choice to the server.
+ *
+ * - ``networkMessageNumber``: Number of the NetworkMessage within the
+ *   PublishingInterval, starting at one. Writers with the same number share the
+ *   NetworkMessage, regardless of ``maxEncapsulatedDataSetMessageCount``.
+ * - ``dataSetOffset``: Position in bytes from the beginning of the
+ *   NetworkMessage. Not used with a payload header.
+ * - ``configuredSize``: Size in bytes. Shorter messages are padded with zeros.
+ *   Without a size, a message can use the space up to the next
+ *   ``dataSetOffset``.
+ *
+ * A message that is too large is replaced by zeros, which mark it as invalid.
+ * This also happens at the ``dataSetOffset`` of a writer that is disabled or has
+ * nothing to send, unless no writer of the group has anything to send.
+ *
+ * The WriterGroup goes to ``Error`` when it publishes with contradicting
+ * settings, for example if messages overlap. */
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
@@ -1228,7 +1247,9 @@ typedef struct {
 UA_EXPORT void
 UA_PubSubOffsetTable_clear(UA_PubSubOffsetTable *ot);
 
-/* Compute the offset table for a WriterGroup */
+/* Compute the offset table for a WriterGroup. Returns BADCONFIGURATIONERROR if
+ * the DataSetMessages do not share one NetworkMessage or if one of them is
+ * larger than the space reserved for it. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
                                         const UA_NodeId writerGroupId,

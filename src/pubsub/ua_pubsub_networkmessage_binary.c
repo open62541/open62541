@@ -335,6 +335,8 @@ UA_SecurityHeader_encodeBinary(PubSubEncodeCtx *ctx,
 UA_StatusCode
 UA_NetworkMessage_encodeHeaders(PubSubEncodeCtx *ctx,
                                 const UA_NetworkMessage* src) {
+    ctx->begin = ctx->ctx.pos;
+
     /* Message Header */
     UA_StatusCode rv = UA_NetworkMessageHeader_encodeBinary(ctx, src);
 
@@ -440,6 +442,15 @@ UA_NetworkMessage_encodePayload(PubSubEncodeCtx *ctx,
         UA_DataSetMessage *dsm = &src->payload.dataSetMessages[i];
         const UA_DataSetMessage_EncodingMetaData *emd =
             findEncodingMetaData(&ctx->eo, src, i);
+        if(emd && emd->dataSetOffset != 0 && !src->payloadHeaderEnabled) {
+            size_t pos = isSizing(ctx) ? ctx->ctx.encodedSize :
+                (size_t)(ctx->ctx.pos - ctx->begin);
+            if(pos > emd->dataSetOffset)
+                return UA_STATUSCODE_BADCONFIGURATIONERROR; /* Overlap */
+            rv = encodePadding(ctx, emd->dataSetOffset - pos);
+            UA_CHECK_STATUS(rv, return rv);
+        }
+
         /* Not part of the DataSetMessage. A reader describes it alone. */
         rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETMESSAGE);
         UA_CHECK_STATUS(rv, return rv);
@@ -1100,16 +1111,20 @@ UA_NetworkMessage_calcSizeBinary(const UA_NetworkMessage *p,
     memset(&ctx, 0, sizeof(PubSubEncodeCtx));
     if(eo)
         ctx.eo = *eo;
-    return UA_NetworkMessage_calcSizeBinaryInternal(&ctx, p);
+    size_t size;
+    UA_StatusCode res = UA_NetworkMessage_calcSizeBinaryInternal(&ctx, p, &size);
+    return (res == UA_STATUSCODE_GOOD) ? size : 0;
 }
 
-size_t
+UA_StatusCode
 UA_NetworkMessage_calcSizeBinaryInternal(PubSubEncodeCtx *ctx,
-                                         const UA_NetworkMessage *p) {
+                                         const UA_NetworkMessage *p, size_t *size) {
     PubSubEncodeCtx sizeCtx = *ctx;
     memset(&sizeCtx.ctx, 0, sizeof(Ctx));
     UA_StatusCode res = UA_NetworkMessage_encodeBinaryWithEncryptStart(&sizeCtx, p, NULL);
-    return (res == UA_STATUSCODE_GOOD) ? sizeCtx.ctx.encodedSize : 0;
+    *size = sizeCtx.ctx.encodedSize;
+    ctx->oversized = sizeCtx.oversized;
+    return res;
 }
 
 void
@@ -1540,8 +1555,10 @@ UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
         unconfigured.configuredSize = 0;
         PubSubEncodeCtx sizeCtx = *ctx;
         sizeCtx.ot = NULL;
-        if(UA_DataSetMessage_calcSizeBinary(&sizeCtx, &unconfigured, src) > configured)
+        if(UA_DataSetMessage_calcSizeBinary(&sizeCtx, &unconfigured, src) > configured) {
+            ctx->oversized = emd;
             return encodePadding(ctx, configured);
+        }
     }
 
     /* Encode Header */

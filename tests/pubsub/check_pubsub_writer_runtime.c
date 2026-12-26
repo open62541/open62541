@@ -116,9 +116,11 @@ START_TEST(UpdateWriterOrder) {
     ck_assert_uint_eq(UA_Server_getDataSetWriterConfig(server, id, &config), UA_STATUSCODE_GOOD);
     config.dataSetWriterId = _i == 0 ? 18 : 19;
     if(_i == 1) {
-        UA_UadpDataSetWriterMessageDataType *ms =
-            (UA_UadpDataSetWriterMessageDataType*)config.messageSettings.content.decoded.data;
-        ms->dataSetOffset = 1;
+        /* JSON settings without the required headers */
+        UA_JsonDataSetWriterMessageDataType ms = {0};
+        UA_ExtensionObject_clear(&config.messageSettings);
+        ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&config.messageSettings, &ms,
+            &UA_TYPES[UA_TYPES_JSONDATASETWRITERMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
     }
     const UA_StatusCode expected[] = {UA_STATUSCODE_BADCONFIGURATIONERROR,
                                       UA_STATUSCODE_BADNOTSUPPORTED, UA_STATUSCODE_GOOD};
@@ -396,22 +398,354 @@ START_TEST(ConfiguredSizeReachesRuntimeEncoder) {
     clearCapture(&capture);
 } END_TEST
 
-START_TEST(UnsupportedFixedPlacementIsRejected) {
+/* The headers take 4 bytes and each DataSetMessage 8 bytes. An invalid message
+ * without content takes 3 bytes. */
+START_TEST(FixedPlacement) {
+    enum {OFFSETS, SECOND_DISABLED, LAST_DISABLED, ALL_DISABLED, NUMBERS, EMPTY_NUMBER,
+          UNSORTED_NUMBERS, UNSORTED_OFFSETS, SINGLE, PAYLOAD_HEADER, PARTIAL_DATA,
+          NO_DATA, TOO_LARGE, OVERLAP, INSIDE_HEADERS, REUSED_NUMBER};
+    UA_WriterGroup *wg = createPublisher(3, 0); /* Batch size of one */
+    if(_i != PAYLOAD_HEADER)
+        uadpSettings(wg)->networkMessageContentMask &=
+            ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    UA_DataSetWriter *w[3];
+    w[0] = LIST_FIRST(&wg->writers);
+    w[1] = LIST_NEXT(w[0], listEntry);
+    w[2] = LIST_NEXT(w[1], listEntry);
+    size_t offsets[3] = {10, 30, 50};
+    for(size_t i = 0; i < 3; i++)
+        setWriterPlacement(w[i], 1, offsets[i]);
+
+    size_t cycles = 1, messages = 1, length = 58;
+    UA_Byte numbers[3] = {1, 0, 0};
+    UA_Boolean valid[3] = {true, true, true};
+    UA_PubSubState state = UA_PUBSUBSTATE_OPERATIONAL;
+    switch(_i) {
+    case SECOND_DISABLED:
+        w[1]->head.state = UA_PUBSUBSTATE_DISABLED;
+        valid[1] = false;
+        break;
+    case LAST_DISABLED:
+        w[2]->head.state = UA_PUBSUBSTATE_ERROR;
+        valid[2] = false;
+        length = 53;
+        break;
+    case ALL_DISABLED:
+        for(size_t i = 0; i < 3; i++)
+            w[i]->head.state = UA_PUBSUBSTATE_DISABLED;
+        messages = 0;
+        break;
+    case NUMBERS:
+        setWriterPlacement(w[2], 3, 10);
+        messages = 2;
+        numbers[1] = 3;
+        break;
+    case EMPTY_NUMBER:
+        /* The second NetworkMessage has only an invalid message */
+        setWriterPlacement(w[1], 2, 10);
+        setWriterPlacement(w[2], 3, 10);
+        w[1]->head.state = UA_PUBSUBSTATE_DISABLED;
+        messages = 3;
+        numbers[1] = 2;
+        numbers[2] = 3;
+        break;
+    case UNSORTED_NUMBERS:
+        setWriterPlacement(w[0], 2, 10);
+        setWriterPlacement(w[2], 0, 0); /* Not fixed. Needs its own message. */
+        messages = 3;
+        numbers[1] = 2;
+        numbers[2] = 3;
+        break;
+    case UNSORTED_OFFSETS:
+        setWriterPlacement(w[0], 1, 50);
+        setWriterPlacement(w[2], 1, 10);
+        break;
+    case SINGLE:
+        uadpSettings(wg)->dataSetOrdering = UA_DATASETORDERINGTYPE_ASCENDINGWRITERIDSINGLE;
+        state = UA_PUBSUBSTATE_ERROR; /* Three writers need number one */
+        break;
+    case PAYLOAD_HEADER:
+        /* Count, three ids and three sizes. The offsets are not used. */
+        length = 4 + 1 + 3 * 2 + 3 * 2 + 3 * 8;
+        break;
+    case NO_DATA:
+        /* An interval without data has no NetworkMessage */
+        server->config.pubSubConfig.enableDeltaFrames = true;
+        addSecondField(w[0], false);
+        for(size_t i = 0; i < 3; i++)
+            w[i]->config.keyFrameCount = 10;
+        cycles = 3;
+        messages = 2;
+        numbers[1] = 1;
+        break;
+    case TOO_LARGE:
+        /* Only 7 bytes are left until the second message */
+        offsets[1] = 17;
+        setWriterPlacement(w[1], 1, offsets[1]);
+        valid[0] = false;
+        break;
+    case PARTIAL_DATA:
+        /* Two key frames until the samples are complete. Then only the second
+         * writer has data. */
+        server->config.pubSubConfig.enableDeltaFrames = true;
+        addSecondField(w[0], false);
+        w[0]->config.keyFrameCount = w[2]->config.keyFrameCount = 10;
+        cycles = messages = 3;
+        numbers[1] = numbers[2] = 1;
+        break;
+    case OVERLAP:
+        ((UA_UadpDataSetWriterMessageDataType*)
+         w[0]->config.messageSettings.content.decoded.data)->configuredSize = 21;
+        messages = 0;
+        state = UA_PUBSUBSTATE_ERROR;
+        break;
+    case INSIDE_HEADERS:
+        setWriterPlacement(w[0], 1, 3);
+        messages = 0;
+        state = UA_PUBSUBSTATE_ERROR;
+        break;
+    case REUSED_NUMBER:
+        uadpSettings(wg)->dataSetOrdering = UA_DATASETORDERINGTYPE_ASCENDINGWRITERID;
+        setWriterPlacement(w[0], 2, 10);
+        numbers[0] = 2;
+        state = UA_PUBSUBSTATE_ERROR;
+        break;
+    default:
+        break;
+    }
+
+    PublishCapture c = capturePublishes(wg, cycles);
+    ck_assert_uint_eq(c.count, messages);
+    ck_assert_uint_eq(wg->head.state, state);
+    for(size_t i = 0; i < messages; i++)
+        ck_assert_uint_eq(c.messages[i].data[2], numbers[i]);
+    if(_i == PARTIAL_DATA) {
+        for(size_t i = 0; i < 3; i++) {
+            ck_assert_uint_eq(c.messages[0].data[offsets[i]] & 1, 1);
+            ck_assert_uint_eq(c.messages[2].data[offsets[i]] & 1, i == 1);
+        }
+    } else if(_i == OFFSETS || _i == SECOND_DISABLED || _i == LAST_DISABLED ||
+              _i == UNSORTED_OFFSETS || _i == TOO_LARGE || _i == PAYLOAD_HEADER) {
+        const UA_ByteString *msg = &c.messages[0];
+        ck_assert_uint_eq(msg->length, length);
+        size_t pos = 4;
+        for(size_t i = 0; _i != PAYLOAD_HEADER && i < 3; i++) {
+            for(; pos < offsets[i]; pos++)
+                ck_assert_uint_eq(msg->data[pos], 0);
+            ck_assert_uint_eq(msg->data[pos], valid[i] ? 1 : 0);
+            if(valid[i])
+                pos += 8;
+        }
+    }
+    clearCapture(&c);
+} END_TEST
+
+static unsigned warnings;
+
+static void
+countWarnings(void *context, UA_LogLevel level, UA_LogCategory category,
+              const char *msg, va_list args) {
+    if(level == UA_LOGLEVEL_WARNING)
+        warnings++;
+}
+
+/* A growing value must neither move the other messages nor stop the group */
+START_TEST(FixedPlacementGrowingValue) {
+    UA_WriterGroup *wg = createPublisher(3, 0);
+    uadpSettings(wg)->networkMessageContentMask &=
+        ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    size_t offset = 10;
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry) {
+        setWriterPlacement(dsw, 1, offset);
+        offset += 20;
+    }
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_STRING].typeId;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    UA_String values[3] = {UA_STRING("short"), UA_STRING("longer than the free space"),
+                           UA_STRING("short")};
+    UA_Variant_setScalar(&attr.value, &values[0], &UA_TYPES[UA_TYPES_STRING]);
+    UA_NodeId source;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "text"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &source), UA_STATUSCODE_GOOD);
+    TAILQ_FIRST(&LIST_FIRST(&wg->writers)->connectedDataSet->fields)->
+        config.field.variable.publishParameters.publishedVariable = source;
+
+    static UA_Logger logger = {countWarnings, NULL, NULL};
+    UA_PubSubManager *psm = getPSM(server);
+    UA_Logger *original = psm->logging;
+    psm->logging = &logger;
+    warnings = 0;
+    for(size_t i = 0; i < 3; i++) {
+        UA_Variant_setScalar(&attr.value, &values[i], &UA_TYPES[UA_TYPES_STRING]);
+        ck_assert_uint_eq(UA_Server_writeValue(server, source, attr.value), UA_STATUSCODE_GOOD);
+        PublishCapture c = capturePublishes(wg, 2);
+        ck_assert_uint_eq(c.count, 2);
+        ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+        ck_assert_uint_eq(c.messages[0].data[10] & 1, i != 1);
+        ck_assert_uint_eq(c.messages[0].data[30] & 1, i != 1);
+        ck_assert_uint_eq(c.messages[0].data[50] & 1, 1); /* The last can grow */
+        ck_assert_uint_eq(warnings, i == 0 ? 0 : 1); /* Do not flood the log */
+        clearCapture(&c);
+    }
+    psm->logging = original;
+} END_TEST
+
+/* Only the first number is fixed. The second message moves on to the next
+ * NetworkMessage if its offset is already used. */
+START_TEST(PartlyFixedPlacement) {
+    UA_WriterGroup *wg = createPublisher(3, 0);
+    uadpSettings(wg)->networkMessageContentMask &=
+        ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    wg->config.maxEncapsulatedDataSetMessageCount = 3;
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    setWriterPlacement(dsw, 1, 10);
+    dsw = LIST_NEXT(dsw, listEntry);
+    setWriterPlacement(dsw, 0, 10);
+    setWriterPlacement(LIST_NEXT(dsw, listEntry), 0, 30);
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c.count, 2);
+    ck_assert_uint_eq(c.messages[0].data[2], 1);
+    ck_assert_uint_eq(c.messages[1].data[2], 2);
+    ck_assert_uint_eq(c.messages[0].length, 18);
+    ck_assert_uint_eq(c.messages[1].length, 38);
+    clearCapture(&c);
+} END_TEST
+
+static UA_NodeId removalGroup;
+static UA_Boolean removeWholeGroup;
+static size_t removals;
+
+static void
+removeOnError(UA_Server *s, const UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
+    if(state != UA_PUBSUBSTATE_ERROR)
+        return;
+    UA_NodeId writerId = id; /* Numeric. The original is removed. */
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(s, removalGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(removeWholeGroup ? UA_Server_removeWriterGroup(s, removalGroup) :
+                      UA_Server_removeDataSetWriter(s, writerId), UA_STATUSCODE_GOOD);
+    removals++;
+}
+
+/* The application can remove a failed writer or its group in the callback */
+START_TEST(RemoveFailedWriter) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    removalGroup = wg->head.identifier;
+    removeWholeGroup = (_i == 2);
+    removals = 0;
+    UA_DataSetWriter *failing = LIST_FIRST(&wg->writers);
+    if(_i > 0) {
+        /* The failed writer leaves an invalid message */
+        uadpSettings(wg)->networkMessageContentMask &=
+            ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+        setWriterPlacement(failing, 1, 10);
+        setWriterPlacement(LIST_NEXT(failing, listEntry), 1, 30);
+    }
+
+    /* RawData cannot replace a missing value without a known type. */
+    UA_DataSetField *field = TAILQ_FIRST(&failing->connectedDataSet->fields);
+    field->config.field.variable.publishParameters.publishedVariable =
+        UA_NODEID_NUMERIC(1, 999999);
+    field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
+    failing->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+
+    server->config.pubSubConfig.stateChangeCallback = removeOnError;
+    PublishCapture c = capturePublishes(wg, 1);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(removals, 1);
+    ck_assert_uint_eq(c.count, 1);
+    if(_i > 0) {
+        ck_assert_uint_eq(c.messages[0].data[10], 0);
+        ck_assert_uint_eq(c.messages[0].data[30] & 1, 1);
+    }
+    clearCapture(&c);
+    wg = UA_WriterGroup_find(getPSM(server), removalGroup);
+    ck_assert((wg == NULL) == removeWholeGroup);
+    if(wg)
+        ck_assert_uint_eq(wg->writersCount, 1);
+} END_TEST
+
+/* Promoted fields need their own NetworkMessage, but no special order */
+START_TEST(FixedNumberWithPromotedFields) {
     UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *promoted = LIST_FIRST(&wg->writers);
+    promoteFirstField(wg);
+    setWriterPlacement(promoted, 2, 0);
+
     wg->head.state = UA_PUBSUBSTATE_DISABLED;
-    UA_DataSetWriter *existing = LIST_FIRST(&wg->writers);
-    UA_UadpDataSetWriterMessageDataType ms;
-    UA_UadpDataSetWriterMessageDataType_init(&ms);
-    if(_i == 0) ms.networkMessageNumber = 2;
-    else ms.dataSetOffset = 40;
+    UA_PublishedDataSetConfig pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.name = UA_STRING("other source");
+    UA_NodeId pdsId;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &pc, &pdsId).addResult,
+                      UA_STATUSCODE_GOOD);
+    UA_UadpDataSetWriterMessageDataType settings;
+    UA_UadpDataSetWriterMessageDataType_init(&settings);
+    settings.networkMessageNumber = 1;
     UA_DataSetWriterConfig dc;
     memset(&dc, 0, sizeof(dc));
-    dc.name = UA_STRING("fixed");
+    dc.name = UA_STRING("other writer");
     dc.dataSetWriterId = 42;
-    UA_ExtensionObject_setValue(&dc.messageSettings, &ms,
+    UA_ExtensionObject_setValue(&dc.messageSettings, &settings,
                                &UA_TYPES[UA_TYPES_UADPDATASETWRITERMESSAGEDATATYPE]);
-    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wg->head.identifier,
-        existing->connectedDataSet->head.identifier, &dc, NULL), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, wg->head.identifier, pdsId, &dc, NULL),
+                      UA_STATUSCODE_GOOD);
+    LIST_NEXT(promoted, listEntry)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    wg->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 2);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    const UA_UInt16 ids[2] = {42, 17};
+    for(UA_UInt16 i = 0; i < 2; i++) {
+        UA_NetworkMessage nm;
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[i], &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nm.groupHeader.networkMessageNumber, i + 1);
+        ck_assert_uint_eq(nm.dataSetWriterIds[0], ids[i]);
+        ck_assert_uint_eq(nm.promotedFieldsSize, i);
+        UA_NetworkMessage_clear(&nm);
+    }
+    clearCapture(&c);
+} END_TEST
+
+/* The offset table describes a single NetworkMessage */
+START_TEST(FixedPlacementOffsetTable) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    uadpSettings(wg)->networkMessageContentMask &=
+        ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    setWriterPlacement(first, 2, _i == 2 ? 30 : 10);
+    setWriterPlacement(second, 2, _i == 2 ? 10 : 30);
+    if(_i == 1)
+        setWriterPlacement(first, 1, 10);
+    if(_i == 3)
+        setWriterPlacement(second, 2, 17); /* The first message does not fit */
+    UA_PubSubOffsetTable ot;
+    UA_StatusCode res =
+        UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot);
+    if(_i == 1 || _i == 3) {
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADCONFIGURATIONERROR);
+        return;
+    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    size_t found = 0;
+    for(size_t i = 0; i < ot.offsetsSize; i++) {
+        if(ot.offsets[i].offsetType != UA_PUBSUBOFFSETTYPE_DATASETMESSAGE)
+            continue;
+        const UA_DataSetWriter *dsw = (found == 0) == (_i == 0) ? first : second;
+        ck_assert(UA_NodeId_equal(&ot.offsets[i].component, &dsw->head.identifier));
+        ck_assert_uint_eq(ot.offsets[i].offset, found++ == 0 ? 10 : 30);
+    }
+    ck_assert_uint_eq(found, 2);
+    ck_assert_uint_eq(ot.networkMessage.length, 38);
+    ck_assert_uint_eq(ot.networkMessage.data[2], 2);
+    UA_PubSubOffsetTable_clear(&ot);
 } END_TEST
 
 START_TEST(ConfiguredSizePadsEmptyMessages) {
@@ -594,7 +928,12 @@ int main(void) {
     tcase_add_loop_test(tc, PublishBaseTimeControlsSchedule, 0, 4);
     tcase_add_test(tc, NetworkMessageNumbersRestartEachCycle);
     tcase_add_loop_test(tc, ConfiguredSizeReachesRuntimeEncoder, 0, 2);
-    tcase_add_loop_test(tc, UnsupportedFixedPlacementIsRejected, 0, 2);
+    tcase_add_loop_test(tc, FixedPlacement, 0, 16);
+    tcase_add_test(tc, FixedPlacementGrowingValue);
+    tcase_add_test(tc, PartlyFixedPlacement);
+    tcase_add_loop_test(tc, RemoveFailedWriter, 0, 3);
+    tcase_add_test(tc, FixedNumberWithPromotedFields);
+    tcase_add_loop_test(tc, FixedPlacementOffsetTable, 0, 4);
     tcase_add_loop_test(tc, ConfiguredSizePadsEmptyMessages, 0, 6);
 #ifdef UA_ENABLE_JSON_ENCODING
     tcase_add_loop_test(tc, JsonNetworkContentMaskControlsOutput, 0, 8);

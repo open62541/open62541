@@ -177,6 +177,14 @@ uadpSettings(UA_WriterGroup *wg) {
 }
 
 static void
+setWriterPlacement(UA_DataSetWriter *dsw, UA_UInt16 number, size_t offset) {
+    UA_UadpDataSetWriterMessageDataType *settings = (UA_UadpDataSetWriterMessageDataType*)
+        dsw->config.messageSettings.content.decoded.data;
+    settings->networkMessageNumber = number;
+    settings->dataSetOffset = (UA_UInt16)offset;
+}
+
+static void
 enablePromotedFields(UA_WriterGroup *wg) {
     UA_UadpWriterGroupMessageDataType *settings = uadpSettings(wg);
     settings->networkMessageContentMask |= UA_UADPNETWORKMESSAGECONTENTMASK_PROMOTEDFIELDS;
