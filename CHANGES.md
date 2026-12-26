@@ -48,6 +48,11 @@ A DataSetMessage that cannot be decoded no longer discards the other messages
 of a JSON message or of a UADP batch with a payload header. A warning reports
 the status code.
 
+If a DataSetWriter has a `configuredSize`, its DataSetMessages always have
+exactly this size. A larger message is replaced by zeros, which mark it as
+invalid. Previously it was sent as invalid with its full content and moved the
+following messages.
+
 Receiving a packet on an established channel no longer triggers
 `beforeStateChangeCallback` or the channel owner's custom state machine.
 

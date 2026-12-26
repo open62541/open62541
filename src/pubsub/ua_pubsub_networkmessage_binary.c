@@ -1481,20 +1481,20 @@ UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
     const UA_Byte *begin = ctx->ctx.pos;
     const size_t beginSize = ctx->ctx.encodedSize;
 
-    /* A message that exceeds the configured size is sent as invalid. The flag
-     * comes first on the wire. Do not mutate the caller's message. */
-    UA_DataSetMessageHeader header = src->header;
-    if(configured > 0 && !isSizing(ctx)) {
+    /* Always use exactly the configured size, so that the following messages do
+     * not move. Replace a larger message by zeros. The first bit then marks it
+     * as invalid. */
+    if(configured > 0) {
         UA_DataSetMessage_EncodingMetaData unconfigured = *emd;
         unconfigured.configuredSize = 0;
         PubSubEncodeCtx sizeCtx = *ctx;
         sizeCtx.ot = NULL;
         if(UA_DataSetMessage_calcSizeBinary(&sizeCtx, &unconfigured, src) > configured)
-            header.dataSetMessageValid = false;
+            return encodePadding(ctx, configured);
     }
 
     /* Encode Header */
-    UA_StatusCode rv = UA_DataSetMessageHeader_encodeBinary(ctx, &header);
+    UA_StatusCode rv = UA_DataSetMessageHeader_encodeBinary(ctx, &src->header);
     UA_CHECK_STATUS(rv, return rv);
 
     /* Encode Payload */
@@ -1732,6 +1732,17 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
     UA_StatusCode rv = UA_DataSetMessageHeader_decodeBinary(ctx, &dsm->header);
     if(rv != UA_STATUSCODE_GOOD)
         goto cleanup;
+
+    /* The content of an invalid message must not be processed. Skip it if the
+     * size is known. Otherwise the next message cannot be found. */
+    if(!dsm->header.dataSetMessageValid) {
+        if(dsmSize == 0)
+            rv = UA_STATUSCODE_BADDECODINGERROR;
+        else
+            ctx->ctx.pos = begin + dsmSize;
+        goto cleanup;
+    }
+
     switch(dsm->header.dataSetMessageType) {
     case UA_DATASETMESSAGE_DATAKEYFRAME:
         rv = UA_DataSetMessage_keyFrame_decodeBinary(ctx, em, dsm);
@@ -1743,23 +1754,7 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
         break; /* Keep-Alive Message contains no Payload Data */
     default:
         rv = UA_STATUSCODE_BADNOTIMPLEMENTED;
-        goto cleanup;
-    }
-
-    /* An invalid message with a known size is skipped to the next DSM. */
-    if(!dsm->header.dataSetMessageValid) {
-        if(dsmSize == 0) { /* Only possible if the size is known */
-            rv = UA_STATUSCODE_BADDECODINGERROR;
-            goto cleanup;
-        }
-        /* The declared span contains the consumed header and remaining data. */
-        size_t remaining = (size_t)(ctx->ctx.end - begin);
-        size_t consumed = (size_t)(ctx->ctx.pos - begin);
-        if(dsmSize > remaining || dsmSize < consumed) {
-            rv = UA_STATUSCODE_BADDECODINGERROR;
-            goto cleanup;
-        }
-        ctx->ctx.pos = begin + dsmSize;
+        break;
     }
  cleanup:
     ctx->ctx.end = end;
