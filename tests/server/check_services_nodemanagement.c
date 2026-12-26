@@ -2165,7 +2165,8 @@ START_TEST(AddReferences_SelfReferences_batch) {
     }
     items[1].sourceNodeId = UA_NODEID_NUMERIC(1, 77777);
     items[1].targetNodeId.nodeId = items[1].sourceNodeId;
-    /* The same NodeId on a different server is not a local self-reference. */
+    /* The same NodeId on a different server is not a local self-reference,
+     * but references to another server are not implemented. */
     items[2].targetNodeId.serverIndex = 1;
 
     UA_AddReferencesRequest request;
@@ -2183,10 +2184,10 @@ START_TEST(AddReferences_SelfReferences_batch) {
     ck_assert_uint_eq(response.resultsSize, 3);
     ck_assert_uint_eq(response.results[0], UA_STATUSCODE_BADINVALIDSELFREFERENCE);
     ck_assert_uint_eq(response.results[1], UA_STATUSCODE_BADSOURCENODEIDINVALID);
-    ck_assert_uint_eq(response.results[2], UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.results[2], UA_STATUSCODE_BADNOTIMPLEMENTED);
     UA_AddReferencesResponse_clear(&response);
 
-    /* Browse omits remote targets; neither rejected local reference is present. */
+    /* None of the three rejected references is present. */
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = sourceId;
@@ -2197,12 +2198,11 @@ START_TEST(AddReferences_SelfReferences_batch) {
     ck_assert_uint_eq(br.referencesSize, 0);
     UA_BrowseResult_clear(&br);
 
-    /* Successful deletion confirms the remote reference was actually stored
-     * in the requested direction, rather than silently ignored. */
+    /* The remote reference was rejected, so nothing was stored to delete. */
     UA_StatusCode st = UA_Server_deleteReference(server, sourceId, refTypeId,
                                                  (UA_Boolean)_i,
                                                  items[2].targetNodeId, false);
-    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(st, UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED);
 } END_TEST
 
 START_TEST(DeleteReference_InvalidRefType_rejected) {
