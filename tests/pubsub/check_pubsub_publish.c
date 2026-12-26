@@ -230,6 +230,52 @@ START_TEST(AddRemoveAddDataSetWriterWithValidConfiguration){
         ck_assert_uint_eq(wg2->writersCount, 1);
     } END_TEST
 
+static void
+disableWriterGroup1(UA_Server *s, UA_NodeId *id, UA_PubSubState state,
+                    UA_StatusCode status) {
+    if(state == UA_PUBSUBSTATE_OPERATIONAL)
+        UA_Server_setWriterGroupDisabled(s, writerGroup1);
+}
+
+/* The publish timer must not be started for a WriterGroup that is disabled by
+ * the stateChangeCallback. It would outlive the removal of the WriterGroup. */
+START_TEST(DisableWriterGroupInStateChangeCallback) {
+    setupDataSetWriterTestEnvironment();
+    setupPublishedDataSetTestEnvironment();
+    UA_StatusCode retVal = UA_Server_setWriterGroupDisabled(server, writerGroup1);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    UA_DataSetWriterConfig dataSetWriterConfig;
+    memset(&dataSetWriterConfig, 0, sizeof(dataSetWriterConfig));
+    dataSetWriterConfig.name = UA_STRING("DataSetWriter");
+    for(size_t i = 0; i < 2; i++) {
+        retVal = UA_Server_addDataSetWriter(server, writerGroup1, publishedDataSet1,
+                                            &dataSetWriterConfig, NULL);
+        ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    }
+
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->pubSubConfig.stateChangeCallback = disableWriterGroup1;
+    retVal = UA_Server_setWriterGroupOperational(server, writerGroup1);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    UA_WriterGroup *wg = UA_WriterGroup_findWGbyId(server, writerGroup1);
+    ck_assert_ptr_ne(wg, NULL);
+    ck_assert_int_eq(wg->state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(wg->publishCallbackId, 0);
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry) {
+        ck_assert_int_eq(dsw->state, UA_PUBSUBSTATE_DISABLED);
+    }
+
+    /* The WriterGroup can still be enabled afterwards */
+    config->pubSubConfig.stateChangeCallback = NULL;
+    retVal = UA_Server_setWriterGroupOperational(server, writerGroup1);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(wg->state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_ne(wg->publishCallbackId, 0);
+    retVal = UA_Server_removeWriterGroup(server, writerGroup1);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(AddDataSetWriterWithNullConfig){
         setupDataSetWriterTestEnvironment();
         UA_StatusCode retVal;
@@ -621,6 +667,7 @@ int main(void) {
     tcase_add_checked_fixture(tc_add_pubsub_datasetwriter, setup, teardown);
     tcase_add_test(tc_add_pubsub_datasetwriter, AddDataSetWriterWithValidConfiguration);
     tcase_add_test(tc_add_pubsub_datasetwriter, AddRemoveAddDataSetWriterWithValidConfiguration);
+    tcase_add_test(tc_add_pubsub_datasetwriter, DisableWriterGroupInStateChangeCallback);
     tcase_add_test(tc_add_pubsub_datasetwriter, AddDataSetWriterWithNullConfig);
     tcase_add_test(tc_add_pubsub_datasetwriter, AddDataSetWriterWithInvalidPDSId);
     tcase_add_test(tc_add_pubsub_datasetwriter, GetDataSetWriterConfigurationAndCompareValues);
