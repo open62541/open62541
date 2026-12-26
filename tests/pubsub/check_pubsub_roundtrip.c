@@ -343,6 +343,50 @@ START_TEST(KeepAliveClockOrigin) {
     el->dateTime_nowMonotonic = original;
 } END_TEST
 
+/* A transport error leaves delivery uncertain. If the receiver got the
+ * packet, it must not reject the next one as a duplicate. If it missed
+ * the packet, it must be able to resume without the lost baseline. */
+START_TEST(TransportErrorRecovery) {
+    UA_Boolean delivered = _i == 0;
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    UA_NodeId source = addSecondField(writer, false);
+    writer->config.keyFrameCount = delivered ? 1 : 4;
+    wg->config.publishingInterval = 100;
+    uadpSettings(wg)->networkMessageContentMask |= UA_UADPNETWORKMESSAGECONTENTMASK_SEQUENCENUMBER;
+    UA_UadpDataSetWriterMessageDataType *settings =
+        (UA_UadpDataSetWriterMessageDataType*)writer->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+
+    /* Model a remote subscriber independently of the sender's disconnect. */
+    readerGroup->head.state = reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    getPSM(server)->drv.state = UA_LIFECYCLESTATE_STARTED;
+    wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    PublishCapture c = capturePublications(wg, 1, false, UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ck_assert_uint_eq(c.count, 1);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);
+
+    wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, wg->head.identifier), UA_STATUSCODE_GOOD);
+    UA_NodeId destination = addInteger("destination", 0);
+    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    connectTargets(writer, targetId, destination);
+    if(delivered) {
+        injectPacket(c.messages[0]);
+        assertNode(destination, true, 42, UA_STATUSCODE_GOOD);
+    }
+    clearCapture(&c);
+
+    UA_Int32 value = 77;
+    UA_Variant update;
+    UA_Variant_setScalar(&update, &value, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, source, update), UA_STATUSCODE_GOOD);
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, 1);
+    assertNode(destination, true, value, UA_STATUSCODE_GOOD);
+    UA_PubSubManager_asyncStop(getPSM(server));
+} END_TEST
+
 START_TEST(PublicationRoundTrip) {
     server->config.pubSubConfig.enableDeltaFrames = true;
     UA_WriterGroup *wg = createPublisher(1, 0);
@@ -996,6 +1040,7 @@ int main(void) {
     tcase_add_loop_test(tc, OffsetPacketLimit, 0, 3);
     tcase_add_loop_test(tc, RawArraysReachSubscriberTargets, 0, 2);
     tcase_add_loop_test(tc, KeepAliveClockOrigin, 0, 3);
+    tcase_add_loop_test(tc, TransportErrorRecovery, 0, 2);
     tcase_add_loop_test(tc, PublicationRoundTrip, 0, 3);
     tcase_add_loop_test(tc, QualityDeltaRoundTrip, 0, 3);
     tcase_add_loop_test(tc, MatchingWireOffsets, 0, 6);

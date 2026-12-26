@@ -21,6 +21,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Direct generation tests take the place of the transport. Production
+ * sampling never advances the sequence or the publication clock itself. */
+static UA_StatusCode
+generateAndCommit(UA_PubSubManager *psm, UA_DataSetWriter *writer,
+                  UA_DataSetMessage *message) {
+    UA_StatusCode res = UA_DataSetWriter_generateDataSetMessage(psm, writer, message);
+    if(res == UA_STATUSCODE_GOOD) {
+        UA_EventLoop *el = psm->drv.server->config.eventLoop;
+        UA_DataSetWriter_commitPublication(writer, message, el->dateTime_nowMonotonic(el));
+    }
+    return res;
+}
+
 UA_Server *server = NULL;
 UA_NodeId connection1, connection2, writerGroup1, writerGroup2, writerGroup3,
         publishedDataSet1, publishedDataSet2, dataSetWriter1, dataSetWriter2, dataSetWriter3;
@@ -1011,7 +1024,7 @@ START_TEST(RawFieldsMatchTheMetadataType) {
     UA_DataSetMessage dsm;
     memset(&dsm, 0, sizeof(dsm));
     lockServer(server);
-    UA_StatusCode res = UA_DataSetWriter_generateDataSetMessage(getPSM(server), ctx.dsw, &dsm);
+    UA_StatusCode res = generateAndCommit(getPSM(server), ctx.dsw, &dsm);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(dsm.fieldCount, 1);
@@ -1121,7 +1134,7 @@ START_TEST(DataSetMessageStatusFollowsFieldRepresentation) {
 
         UA_DataSetMessage dsm;
         lockServer(server);
-        UA_StatusCode res = UA_DataSetWriter_generateDataSetMessage(getPSM(server), ctx.dsw, &dsm);
+        UA_StatusCode res = generateAndCommit(getPSM(server), ctx.dsw, &dsm);
         unlockServer(server);
         ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
         ck_assert(dsm.header.statusEnabled);
@@ -1348,7 +1361,7 @@ START_TEST(DeltaFrameFieldCountMatchesChangedFields){
         ck_assert_ptr_nonnull(dsw);
         dsw->config.keyFrameCount = 3;
 
-        retVal = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &keyFrame);
+        retVal = generateAndCommit(psm, dsw, &keyFrame);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(keyFrame.header.dataSetMessageType,
                           UA_DATASETMESSAGE_DATAKEYFRAME);
@@ -1369,7 +1382,7 @@ START_TEST(DeltaFrameFieldCountMatchesChangedFields){
         psm = getPSM(server);
         dsw = UA_DataSetWriter_find(psm, dataSetWriter1);
         ck_assert_ptr_nonnull(dsw);
-        retVal = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &deltaFrame);
+        retVal = generateAndCommit(psm, dsw, &deltaFrame);
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(deltaFrame.header.dataSetMessageType,
                           UA_DATASETMESSAGE_DATADELTAFRAME);
@@ -1426,7 +1439,7 @@ START_TEST(DataSetWriterResizesSamplesAfterFieldAddition) {
     memset(&message, 0, sizeof(message));
     lockServer(server);
     UA_StatusCode res =
-        UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+        generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     /* One field always uses key frames. The second field enables deltas. */
@@ -1442,7 +1455,7 @@ START_TEST(DataSetWriterResizesSamplesAfterFieldAddition) {
                       UA_STATUSCODE_GOOD);
     memset(&message, 0, sizeof(message));
     lockServer(server);
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(dsw->lastSamplesCount, 2);
@@ -1455,7 +1468,7 @@ START_TEST(DataSetWriterResizesSamplesAfterFieldAddition) {
                                                 &field, NULL).result,
                       UA_STATUSCODE_GOOD);
     lockServer(server);
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(dsw->lastSamplesCount, 3);
@@ -1529,7 +1542,7 @@ START_TEST(KeepAliveAndDeltaSizeSelection) {
     UA_DataSetMessage message;
     memset(&message, 0, sizeof(message));
     UA_StatusCode res =
-        UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+        generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(message.header.dataSetMessageType,
@@ -1539,14 +1552,14 @@ START_TEST(KeepAliveAndDeltaSizeSelection) {
 
     /* No change before KeepAliveTime produces no message. */
     lockServer(server);
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOODNODATA);
     UA_EventLoop *el = server->config.eventLoop;
     lockServer(server);
     dsw->lastDataSetMessageTime = el->dateTime_nowMonotonic(el) -
         (UA_DateTime)(wg->config.keepAliveTime * UA_DATETIME_MSEC) - 1;
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(message.header.dataSetMessageType,
@@ -1568,7 +1581,7 @@ START_TEST(KeepAliveAndDeltaSizeSelection) {
     lockServer(server);
     memset(&message, 0, sizeof(message));
     deltaSizeReadCount = 0;
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(message.header.dataSetMessageType,
@@ -1662,7 +1675,7 @@ START_TEST(PublishedVariableDeadbandAndSubstituteValue) {
     UA_DataSetMessage message;
     memset(&message, 0, sizeof(message));
     UA_StatusCode res =
-        UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+        generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(message.fieldCount, 2);
@@ -1678,7 +1691,7 @@ START_TEST(PublishedVariableDeadbandAndSubstituteValue) {
     ck_assert_uint_eq(UA_Server_writeValue(server, sourceId, updated),
                       UA_STATUSCODE_GOOD);
     lockServer(server);
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOODNODATA);
 
@@ -1687,7 +1700,7 @@ START_TEST(PublishedVariableDeadbandAndSubstituteValue) {
     ck_assert_uint_eq(UA_Server_writeValue(server, sourceId, updated),
                       UA_STATUSCODE_GOOD);
     lockServer(server);
-    res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+    res = generateAndCommit(psm, dsw, &message);
     unlockServer(server);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     /* Only the changed field is needed, including its DataValue encoding. */
@@ -1705,7 +1718,7 @@ START_TEST(PublishedVariableDeadbandAndSubstituteValue) {
         ck_assert_uint_eq(UA_Server_writeValue(server, sourceId, updated),
                           UA_STATUSCODE_GOOD);
         lockServer(server);
-        res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &message);
+        res = generateAndCommit(psm, dsw, &message);
         unlockServer(server);
         ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
         UA_DataSetMessage_clear(&message);

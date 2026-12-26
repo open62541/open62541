@@ -542,30 +542,46 @@ encodeNetworkMessage(UA_WriterGroup *wg, PubSubEncodeCtx *ctx,
     return encryptAndSign(wg, nm, networkMessageStart, payloadStart, footerEnd);
 }
 
+/* A callback can disable the component before the failure is reported. Then the
+ * explicit request wins. A paused component resumes with its parent. */
+static void
+reportFailure(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(head->state == UA_PUBSUBSTATE_OPERATIONAL ||
+       head->state == UA_PUBSUBSTATE_PREOPERATIONAL)
+        UA_PubSubComponent_setState(psm, head, UA_PUBSUBSTATE_ERROR,
+                                    UA_STATUSCODE_GOOD, NULL);
+}
+
 /* The transport takes ownership of the encoded packet. A transport
  * error can follow handoff, so commit before entering its callback. */
 static void
 sendNetworkMessageBuffer(UA_PubSubManager *psm, UA_WriterGroup *wg,
+                         UA_DataSetWriter *const *writers, UA_NetworkMessage *nm,
                          uintptr_t connectionId, UA_ByteString *buffer) {
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    wg->sequenceNumber++;
     wg->lastPublishTimeStamp = el->dateTime_nowMonotonic(el);
+    for(size_t i = 0; i < nm->messageCount; i++) {
+        if(nm->payload.dataSetMessages[i].header.dataSetMessageValid) /* Not an empty slot */
+            UA_DataSetWriter_commitPublication(writers[i], &nm->payload.dataSetMessages[i],
+                                               wg->lastPublishTimeStamp);
+    }
 
     UA_PubSubConnection *connection = wg->linkedConnection;
     UA_StatusCode res = connection->cm->
         sendWithConnection(connection->cm, connectionId,
                            &UA_KEYVALUEMAP_NULL, buffer);
 
-    /* Failure, set the WriterGroup into an error mode */
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR_PUBSUB(psm->logging, wg,
-                            "Sending NetworkMessage failed");
-        UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_ERROR);
-        UA_PubSubConnection_setPubSubState(psm, connection, UA_PUBSUBSTATE_ERROR);
+    if(res == UA_STATUSCODE_GOOD)
         return;
-    }
 
-    /* Sending successful - increase the sequence number */
-    wg->sequenceNumber++;
+    /* The receiver may have seen this packet. Never reuse its sequence
+     * numbers, but send a fresh key frame in case the packet was lost. */
+    for(size_t i = 0; i < nm->messageCount; i++)
+        writers[i]->intervalsUntilKeyFrame = 0;
+    UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Sending NetworkMessage failed");
+    reportFailure(psm, &wg->head);
+    reportFailure(psm, &connection->head);
 }
 
 static UA_DataSetMessage_EncodingMetaData *
@@ -901,7 +917,7 @@ computeWireSize(const UA_WriterGroup *wg, const UA_NetworkMessage *nm,
 
 /* Both encodings share the channel, size limit and buffer lifetime. */
 static UA_StatusCode
-encodeAndSend(UA_PubSubManager *psm, UA_WriterGroup *wg,
+encodeAndSend(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter *const *writers,
               PubSubEncodeCtx *ctx, UA_NetworkMessage *nm, size_t msgSize) {
     size_t wireSize;
     UA_StatusCode res = computeWireSize(wg, nm, msgSize, &wireSize);
@@ -929,7 +945,7 @@ encodeAndSend(UA_PubSubManager *psm, UA_WriterGroup *wg,
         return res;
     }
 
-    sendNetworkMessageBuffer(psm, wg, channel, &buf);
+    sendNetworkMessageBuffer(psm, wg, writers, nm, channel, &buf);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -982,7 +998,7 @@ sendNetworkMessage(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetMessage 
     if(ctx.oversized)
         warnOversized(psm, wg, writers[ctx.oversized - ctx.eo.metaData]);
     if(res == UA_STATUSCODE_GOOD)
-        res = encodeAndSend(psm, wg, &ctx, &nm, msgSize);
+        res = encodeAndSend(psm, wg, writers, &ctx, &nm, msgSize);
     freeEncodingMetaData(ctx.eo.metaData, stackMetaData);
     UA_Array_delete(nm.promotedFields, nm.promotedFieldsSize, &UA_TYPES[UA_TYPES_VARIANT]);
     return res;
@@ -1073,21 +1089,18 @@ canAppend(const WriterLayout *layout, UA_DataSetWriter *const *batch, size_t cou
         (offset == 0 || offset > writerOffset(layout->wg, batch[count - 1]));
 }
 
-/* Compact the samples and their writers together, including zero ids. Return
- * zero if no writer has something to send. */
+/* Compact the samples and their writers together, including zero ids. */
 static size_t
 sampleWriters(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter **writers,
               UA_DataSetMessage *dsmStore, size_t selectedWriters,
               UA_NodeId **failed, size_t *failedSize) {
     size_t sampled = 0;
-    UA_Boolean valid = false;
     for(size_t i = 0; i < selectedWriters; i++) {
         UA_DataSetWriter *dsw = writers[i];
         UA_StatusCode res = UA_STATUSCODE_GOODNODATA;
         if(dsw->head.state == UA_PUBSUBSTATE_OPERATIONAL)
             res = UA_DataSetWriter_generateDataSetMessage(psm, dsw, &dsmStore[sampled]);
         if(res == UA_STATUSCODE_GOOD) {
-            valid = true;
             writers[sampled++] = dsw;
             continue;
         }
@@ -1104,38 +1117,74 @@ sampleWriters(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter **writ
             writers[sampled++] = dsw;
         }
     }
-    return valid ? sampled : 0;
+    return sampled;
+}
+
+/* A callback can stop the writer after its message was sampled */
+static UA_Boolean
+canSend(const UA_DataSetWriter *dsw, const UA_DataSetMessage *dsm) {
+    return dsm->header.dataSetMessageValid &&
+        dsw->head.state == UA_PUBSUBSTATE_OPERATIONAL;
 }
 
 static void
 sendBatches(UA_PubSubManager *psm, UA_WriterGroup *wg, UA_DataSetWriter **writers,
             UA_DataSetMessage *dsmStore, size_t sampled) {
-    /* Use the same packet boundaries as layout inspection. */
+    /* Empty slots are only sent if the interval has other messages */
+    UA_Boolean keepSlots = false;
+    for(size_t i = 0; i < sampled; i++)
+        keepSlots |= canSend(writers[i], &dsmStore[i]);
+
+    /* Compact one batch at a time. Both a later read and the transport
+     * callback of the previous batch can stop a writer. */
     WriterLayout layout = writerLayout(wg);
     UA_UInt32 number = 1;
-    for(size_t start = 0, count = 0; start < sampled; start += count, number++) {
-        /* Continue with the number of the writer. Numbers cannot be reused
-         * within a PublishingInterval. */
-        UA_StatusCode res = UA_STATUSCODE_GOOD;
-        UA_UInt16 requested = writerNumber(wg, writers[start]);
-        if(requested >= number)
-            number = requested;
-        else if(requested != 0)
-            res = UA_STATUSCODE_BADCONFIGURATIONERROR;
-
-        count = 1;
-        while(start + count < sampled &&
-              canAppend(&layout, &writers[start], count, number, writers[start + count]))
+    for(size_t i = 0; i < sampled; number++) {
+        size_t start = i, count = 0;
+        UA_UInt16 requested = 0;
+        for(; i < sampled; i++) {
+            if(!canSend(writers[i], &dsmStore[i])) {
+                /* The baseline contains the unsent values. So continue with a
+                 * key frame. Leave an invalid message at the offset. */
+                if(dsmStore[i].header.dataSetMessageValid)
+                    writers[i]->intervalsUntilKeyFrame = 0;
+                UA_DataSetMessage_clear(&dsmStore[i]);
+                if(!keepSlots || wg->head.state != UA_PUBSUBSTATE_OPERATIONAL ||
+                   writerOffset(wg, writers[i]) == 0)
+                    continue;
+            }
+            if(count == 0) {
+                /* Continue with the number of the writer */
+                requested = writerNumber(wg, writers[i]);
+                if(requested > number)
+                    number = requested;
+            } else if(!canAppend(&layout, &writers[start], count, number, writers[i])) {
+                break;
+            }
+            if(start + count != i) {
+                writers[start + count] = writers[i];
+                dsmStore[start + count] = dsmStore[i];
+            }
             count++;
-        if(res == UA_STATUSCODE_GOOD)
+        }
+        if(!count)
+            break;
+
+        /* Numbers cannot be reused within a PublishingInterval */
+        UA_StatusCode res = UA_STATUSCODE_BADCONFIGURATIONERROR;
+        if(requested == 0 || requested == number)
             res = sendNetworkMessage(psm, wg, &dsmStore[start], &writers[start],
                                      count, number);
         if(res != UA_STATUSCODE_GOOD) {
+            /* No handoff. Discard the provisional baseline even if the
+             * group uses a custom state machine and stays operational. */
+            for(size_t j = 0; j < count; j++)
+                writers[start + j]->intervalsUntilKeyFrame = 0;
             UA_LOG_ERROR_PUBSUB(psm->logging, wg, "Could not send the NetworkMessage "
                                 "with the number %u: %s",
                                 (unsigned)(requested ? requested : number),
                                 UA_StatusCode_name(res));
-            UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_ERROR);
+            reportFailure(psm, &wg->head);
         }
         for(size_t j = 0; j < count; j++)
             UA_DataSetMessage_clear(&dsmStore[start + j]);
@@ -1153,7 +1202,8 @@ publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
         return;
     }
 
-    /* Snapshot the writers in payload order. */
+    /* Snapshot in payload order. A callback can disable a writer and even
+     * re-enable it, but it can only join again next cycle. */
     UA_DataSetWriter *stackWriters[UA_DATASETMESSAGE_STACK_CAPACITY];
     UA_DataSetWriter **writers = stackWriters;
     size_t writersCount = wg->writersCount;
@@ -1181,9 +1231,11 @@ publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
             goto cleanup;
     }
 
+    wg->publishing = true;
     size_t sampled = sampleWriters(psm, wg, writers, dsmStore, selectedWriters,
                                    &failed, &failedSize);
     sendBatches(psm, wg, writers, dsmStore, sampled);
+    wg->publishing = false;
 
  cleanup:
     if(dsmStore != stackMessages)
@@ -1195,10 +1247,24 @@ publishWriterGroup(UA_PubSubManager *psm, UA_WriterGroup *wg) {
      * WriterGroup in the notification. */
     for(size_t i = 0; i < failedSize; i++) {
         UA_DataSetWriter *dsw = UA_DataSetWriter_find(psm, failed[i]);
-        if(dsw && UA_PubSubState_isEnabled(dsw->head.state))
-            UA_DataSetWriter_setPubSubState(psm, dsw, UA_PUBSUBSTATE_ERROR);
+        if(dsw)
+            reportFailure(psm, &dsw->head);
     }
     UA_Array_delete(failed, failedSize, &UA_TYPES[UA_TYPES_NODEID]);
+}
+
+/* Shared by the manual and the periodic trigger. A WriterGroup finishes its
+ * publication before it starts the next one. Otherwise a nested publication
+ * compares with samples that were not sent and misses the changes. */
+static UA_StatusCode
+triggerPublish(UA_PubSubManager *psm, UA_WriterGroup *wg) {
+    if(wg->publishing) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, wg, "Cannot publish from a callback "
+                              "while the WriterGroup is publishing");
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    publishWriterGroup(psm, wg);
+    return UA_STATUSCODE_GOOD;
 }
 
 /* This callback triggers the collection and publish of NetworkMessages and the
@@ -1214,7 +1280,7 @@ UA_WriterGroup_publishCallback(void *application /* UA_PubSubManager */,
     UA_LOG_DEBUG_PUBSUB(psm->logging, wg, "Publish Callback");
 
     lockServer(psm->drv.server);
-    publishWriterGroup(psm, wg);
+    triggerPublish(psm, wg);
     unlockServer(psm->drv.server);
 }
 
@@ -1610,9 +1676,9 @@ UA_Server_triggerWriterGroupPublish(UA_Server *server,
         unlockServer(server);
         return UA_STATUSCODE_BADNOTFOUND;
     }
-    publishWriterGroup(psm, wg);
+    UA_StatusCode res = triggerPublish(psm, wg);
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_StatusCode

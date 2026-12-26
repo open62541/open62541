@@ -271,6 +271,8 @@ START_TEST(DirectWriterSampling) {
     lockServer(server);
     ck_assert_uint_eq(UA_DataSetWriter_generateDataSetMessage(getPSM(server), writer, &msg),
                       UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(writer->nextSequenceNumber, 0);
+    ck_assert_int_eq(writer->lastDataSetMessageTime, 0);
     ck_assert_uint_gt(sessionAccesses, 0);
     ck_assert_uint_eq(msg.fieldCount, 1);
     UA_DataSetMessage_clear(&msg);
@@ -285,7 +287,6 @@ START_TEST(DirectWriterSampling) {
     writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
     ck_assert_uint_eq(UA_DataSetWriter_generateDataSetMessage(getPSM(server), writer, &msg),
                       UA_STATUSCODE_BADTYPEMISMATCH);
-    UA_DataSetMessage_clear(&msg);
     checkCurrentSession(caller);
     unlockServer(server);
     ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
@@ -616,6 +617,11 @@ START_TEST(ManualPublishFailureSessions) {
     server->config.pubSubConfig.stateChangeCallback = NULL;
     ck_assert_uint_gt(sessionAccesses, 0);
     ck_assert_uint_eq(capture.count, 1);
+    /* The transport received the packet. Its error cannot undo handoff. */
+    ck_assert_uint_eq(dsw->nextSequenceNumber, 1);
+    ck_assert_int_gt(dsw->lastDataSetMessageTime, 0);
+    ck_assert_int_eq(wg->lastPublishTimeStamp, dsw->lastDataSetMessageTime);
+    ck_assert_uint_eq(wg->sequenceNumber, 1);
     clearCapture(&capture);
     ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_ERROR);
     ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);

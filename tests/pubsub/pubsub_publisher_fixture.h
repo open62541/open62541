@@ -17,12 +17,16 @@ static void connectionCallback(UA_ConnectionManager *cm, uintptr_t id,
     void *app, void **context, UA_ConnectionState state,
     const UA_KeyValueMap *params, UA_ByteString msg) { }
 
+static void (*afterFirstSend)(void);
+
 static UA_StatusCode captureMessage(UA_ConnectionManager *cm, uintptr_t id,
     const UA_KeyValueMap *params, UA_ByteString *msg) {
     PublishCapture *capture = (PublishCapture*)TestConnectionManager_getContext(cm);
     ck_assert_uint_lt(capture->count, 16);
     UA_StatusCode res = UA_ByteString_copy(msg, &capture->messages[capture->count++]);
     cm->freeNetworkBuffer(cm, id, msg);
+    if(capture->count == 1 && afterFirstSend)
+        afterFirstSend();
     return res == UA_STATUSCODE_GOOD ? capture->sendResult : res;
 }
 

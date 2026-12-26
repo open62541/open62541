@@ -211,6 +211,21 @@ START_TEST(OffsetPacketLayout) {
     UA_PubSubOffsetTable_clear(&ot);
 } END_TEST
 
+static UA_NodeId cancelWriterId;
+static unsigned readsBeforeCancel;
+static UA_Boolean restartInCallback;
+
+static void
+disableDuringRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext,
+                  const UA_NumericRange *range, const UA_DataValue *value) {
+    if(!readsBeforeCancel || --readsBeforeCancel)
+        return;
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(s, cancelWriterId), UA_STATUSCODE_GOOD);
+    if(restartInCallback)
+        ck_assert_uint_eq(UA_Server_enableDataSetWriter(s, cancelWriterId), UA_STATUSCODE_GOOD);
+}
+
 START_TEST(MixedWriterOrder) {
     UA_WriterGroup *wg = createPublisherWithIds(1, 0, 18);
     promoteFirstField(wg);
@@ -240,6 +255,255 @@ START_TEST(MixedWriterOrder) {
         ck_assert_uint_eq(nm.promotedFieldsSize, i);
         UA_NetworkMessage_clear(&nm);
     }
+    clearCapture(&c);
+} END_TEST
+
+static void
+cancelBetweenBatches(void) {
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(server, cancelWriterId), UA_STATUSCODE_GOOD);
+}
+
+START_TEST(CompactCancelledBatch) {
+    /* Cancel the middle writer either while sampling the last writer or
+     * from the transport callback of the preceding three-writer packet. */
+    UA_WriterGroup *wg = createPublisher(_i ? 6 : 3, 0);
+    wg->config.maxEncapsulatedDataSetMessageCount = 3;
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    for(size_t i = 0; i < (_i ? 4u : 1u); i++)
+        writer = LIST_NEXT(writer, listEntry);
+    cancelWriterId = writer->head.identifier;
+    if(_i) {
+        afterFirstSend = cancelBetweenBatches;
+    } else {
+        readsBeforeCancel = 3;
+        restartInCallback = false;
+        UA_ValueSourceNotifications n = {disableDuringRead, NULL};
+        ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                          UA_STATUSCODE_GOOD);
+    }
+
+    PublishCapture c = capturePublishes(wg, 1);
+    afterFirstSend = NULL;
+    ck_assert_uint_eq(c.count, _i ? 2 : 1);
+    ck_assert_uint_eq(writer->nextSequenceNumber, 0);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[_i], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 2);
+    ck_assert_uint_eq(nm.dataSetWriterIds[0], _i ? 20 : 17);
+    ck_assert_uint_eq(nm.dataSetWriterIds[1], _i ? 22 : 19);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&c);
+} END_TEST
+
+/* A cancelled message leaves an invalid message at its offset, unless no other
+ * writer has something to send. */
+START_TEST(CancelledOffset) {
+    UA_WriterGroup *wg = createPublisher(_i == 2 ? 1 : 2, 0);
+    uadpSettings(wg)->networkMessageContentMask &=
+        ~UA_UADPNETWORKMESSAGECONTENTMASK_PAYLOADHEADER;
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    setWriterPlacement(first, 1, 10);
+    if(second)
+        setWriterPlacement(second, _i == 1 ? 2 : 1, _i == 1 ? 10 : 30);
+
+    UA_DataSetWriter *cancelled = _i == 1 ? second : first;
+    cancelWriterId = cancelled->head.identifier;
+    if(_i == 1) {
+        afterFirstSend = cancelBetweenBatches;
+    } else {
+        readsBeforeCancel = _i == 0 ? 2 : 1;
+        restartInCallback = false;
+        UA_ValueSourceNotifications n = {disableDuringRead, NULL};
+        ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                          UA_STATUSCODE_GOOD);
+    }
+    PublishCapture c = capturePublishes(wg, 1);
+    afterFirstSend = NULL;
+    ck_assert_uint_eq(cancelled->head.state, UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(cancelled->nextSequenceNumber, 0);
+    ck_assert_int_eq(cancelled->lastDataSetMessageTime, 0);
+    const size_t messages[3] = {1, 2, 0};
+    ck_assert_uint_eq(c.count, messages[_i]);
+    if(_i < 2)
+        ck_assert_uint_eq(c.messages[_i].data[10], 0);
+    if(_i == 0)
+        ck_assert_uint_eq(c.messages[0].data[30] & 1, 1);
+    clearCapture(&c);
+} END_TEST
+
+START_TEST(CancelPendingWriter) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    wg->config.maxEncapsulatedDataSetMessageCount = 2;
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    first->config.keyFrameCount = second->config.keyFrameCount = 10;
+    /* A later read can cancel either an ordinary or a promoted message. */
+    addSecondField(first, _i < 2 || _i == 6);
+
+    UA_DataSetWriter *cancel = (_i == 1 || _i == 3) ? second : first;
+    cancelWriterId = cancel->head.identifier;
+    readsBeforeCancel = (_i == 4 || _i == 6) ? 2 : 1;
+    restartInCallback = _i == 5;
+    UA_ValueSourceNotifications n = {disableDuringRead, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(readsBeforeCancel, 0);
+    ck_assert_uint_eq(c.count, 1);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    if(restartInCallback) {
+        /* The writer runs again. Its values are still current. */
+        ck_assert_uint_eq(nm.messageCount, 2);
+        ck_assert_uint_eq(cancel->nextSequenceNumber, 1);
+        UA_NetworkMessage_clear(&nm);
+        clearCapture(&c);
+        return;
+    }
+    ck_assert_uint_eq(nm.messageCount, 1);
+    ck_assert_uint_eq(nm.dataSetWriterIds[0], cancel == first ? 18 : 17);
+    ck_assert_uint_eq(cancel->nextSequenceNumber, 0);
+    ck_assert_int_eq(cancel->lastDataSetMessageTime, 0);
+    ck_assert_uint_eq(cancel->intervalsUntilKeyFrame, 0);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&c);
+
+    /* With unchanged values only the restarted writer needs to send. */
+    if(!restartInCallback)
+        ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, cancelWriterId), UA_STATUSCODE_GOOD);
+    c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    ck_assert_uint_eq(nm.dataSetWriterIds[0], cancel->config.dataSetWriterId);
+    ck_assert_uint_eq(nm.payload.dataSetMessages->header.dataSetMessageType,
+                      UA_DATASETMESSAGE_DATAKEYFRAME);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&c);
+} END_TEST
+
+static UA_NodeId nestedGroup;
+static UA_StatusCode nestedResult;
+
+static void
+publishNested(void) {
+    nestedResult = UA_Server_triggerWriterGroupPublish(server, nestedGroup);
+}
+
+static void
+publishDuringSecondRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                        const UA_NodeId *nodeId, void *nodeContext,
+                        const UA_NumericRange *range, const UA_DataValue *value) {
+    if(readsBeforeCancel && --readsBeforeCancel == 0)
+        publishNested();
+}
+
+/* A callback cannot publish the WriterGroup that is publishing. Every writer
+ * still sends its first key frame. Another WriterGroup can be published. */
+START_TEST(NestedPublication) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
+    UA_DataSetWriter *second = LIST_NEXT(first, listEntry);
+    first->config.keyFrameCount = second->config.keyFrameCount = 10;
+    addSecondField(first, false); /* Enables delta frames */
+    nestedGroup = wg->head.identifier;
+    if(_i == 2) {
+        UA_WriterGroupConfig wc = wg->config;
+        wc.name = UA_STRING("other");
+        ck_assert_uint_eq(UA_Server_addWriterGroup(server, wg->linkedConnection->head.identifier,
+                                                   &wc, &nestedGroup), UA_STATUSCODE_GOOD);
+        UA_DataSetWriterConfig dc = first->config;
+        dc.dataSetWriterId = 19;
+        UA_NodeId id;
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(server, nestedGroup,
+            first->connectedDataSet->head.identifier, &dc, &id), UA_STATUSCODE_GOOD);
+        UA_WriterGroup_find(getPSM(server), nestedGroup)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+        UA_DataSetWriter_find(getPSM(server), id)->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+        UA_NodeId_clear(&id);
+    }
+    if(_i == 1) {
+        afterFirstSend = publishNested;
+    } else {
+        readsBeforeCancel = 2;
+        UA_ValueSourceNotifications n = {publishDuringSecondRead, NULL};
+        ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                          UA_STATUSCODE_GOOD);
+    }
+    nestedResult = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    PublishCapture c = capturePublishes(wg, 1);
+    afterFirstSend = NULL;
+    ck_assert_uint_eq(nestedResult, _i == 2 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(c.count, _i == 2 ? 3 : 2);
+    size_t keyFrames[3] = {0, 0, 0};
+    for(size_t i = 0; i < c.count; i++) {
+        UA_NetworkMessage nm = {0};
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[i], &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(nm.messageCount, 1);
+        ck_assert_uint_eq(nm.payload.dataSetMessages->header.dataSetMessageType,
+                          UA_DATASETMESSAGE_DATAKEYFRAME);
+        ck_assert_uint_ge(nm.dataSetWriterIds[0], 17);
+        ck_assert_uint_le(nm.dataSetWriterIds[0], 19);
+        keyFrames[nm.dataSetWriterIds[0] - 17]++;
+        UA_NetworkMessage_clear(&nm);
+    }
+    ck_assert_uint_eq(keyFrames[0], 1);
+    ck_assert_uint_eq(keyFrames[1], 1);
+    ck_assert_uint_eq(keyFrames[2], _i == 2 ? 1 : 0);
+    clearCapture(&c);
+    if(_i == 2)
+        UA_NodeId_clear(&nestedGroup);
+} END_TEST
+
+START_TEST(CancelDeltaDuringRead) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_NodeId second = addSecondField(dsw, false);
+    dsw->config.keyFrameCount = 4;
+    wg->config.keepAliveTime = 100;
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    clearCapture(&c);
+    UA_DateTime published = dsw->lastDataSetMessageTime;
+    ck_assert_uint_eq(dsw->intervalsUntilKeyFrame, 3);
+
+    /* A keep-alive is due. Cancellation on the first or second field is
+     * not a quiet interval and must leave the new key frame pending. */
+    UA_fakeSleep(101);
+    cancelWriterId = dsw->head.identifier;
+    readsBeforeCancel = 1;
+    restartInCallback = false;
+    UA_ValueSourceNotifications n = {disableDuringRead, NULL};
+    UA_NodeId source = _i ? second : targetId;
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, source, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(readsBeforeCancel, 0);
+    ck_assert_uint_eq(c.count, 0);
+    ck_assert_int_eq(dsw->lastDataSetMessageTime, published);
+    ck_assert_uint_eq(dsw->nextSequenceNumber, 1);
+    ck_assert_uint_eq(dsw->intervalsUntilKeyFrame, 0);
+    clearCapture(&c);
+
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, cancelWriterId), UA_STATUSCODE_GOOD);
+    c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    ck_assert_uint_eq(nm.payload.dataSetMessages->header.dataSetMessageType,
+                      UA_DATASETMESSAGE_DATAKEYFRAME);
+    ck_assert_uint_eq(nm.payload.dataSetMessages->fieldCount, 2);
+    UA_NetworkMessage_clear(&nm);
     clearCapture(&c);
 } END_TEST
 
@@ -434,6 +698,7 @@ START_TEST(WriterSequenceRollover) {
         UA_StatusCode res = UA_DataSetWriter_generateDataSetMessage(getPSM(server), &dsw, &dsm);
         unlockServer(server);
         ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_DataSetWriter_commitPublication(&dsw, &dsm, 0);
         ck_assert(dsm.header.dataSetMessageSequenceNrEnabled);
         ck_assert_uint_eq(dsm.header.dataSetMessageSequenceNr, json ? number : (UA_UInt16)number);
         ck_assert(processSequence(dsm.header.dataSetMessageSequenceNr, i, false, 17, 1, false));
@@ -1169,6 +1434,152 @@ START_TEST(UnsupportedJsonDataSetHeadersAreRejected) {
 } END_TEST
 #endif
 
+/* A rejected packet never reaches the transport. Its samples cannot serve
+ * as a delta baseline, even if the group is re-enabled immediately. */
+START_TEST(RejectedPacketRecovery) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    writer->config.keyFrameCount = 4;
+    addSecondField(writer, false);
+#ifdef UA_ENABLE_JSON_ENCODING
+    if(_i == 1) {
+        configureJsonPublisher(wg, jsonHeaders);
+        UA_JsonDataSetWriterMessageDataType *ms =
+            (UA_JsonDataSetWriterMessageDataType*)writer->config.messageSettings.content.decoded.data;
+        ms->dataSetMessageContentMask |= UA_JSONDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    } else
+#endif
+    {
+        UA_UadpDataSetWriterMessageDataType *ms =
+            (UA_UadpDataSetWriterMessageDataType*)writer->config.messageSettings.content.decoded.data;
+        ms->dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    }
+    wg->config.maxNetworkMessageSize = 1;
+    wg->config.publishingInterval = 100;
+    wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    getPSM(server)->drv.state = UA_LIFECYCLESTATE_STARTED;
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 0);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(wg->sequenceNumber, 0);
+    ck_assert_int_eq(wg->lastPublishTimeStamp, 0);
+    ck_assert_uint_eq(writer->nextSequenceNumber, 0);
+    ck_assert_int_eq(writer->lastDataSetMessageTime, 0);
+    ck_assert_uint_eq(writer->intervalsUntilKeyFrame, 0);
+    clearCapture(&c);
+
+    UA_WriterGroupConfig config;
+    UA_NodeId id = wg->head.identifier;
+    ck_assert_uint_eq(UA_Server_getWriterGroupConfig(server, id, &config), UA_STATUSCODE_GOOD);
+    config.maxNetworkMessageSize = 0;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, id, &config), UA_STATUSCODE_GOOD);
+    UA_WriterGroupConfig_clear(&config);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, id), UA_STATUSCODE_GOOD);
+    c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    UA_NetworkMessage nm = {0};
+    UA_StatusCode res;
+#ifdef UA_ENABLE_JSON_ENCODING
+    if(_i == 1)
+        res = UA_NetworkMessage_decodeJson(&c.messages[0], &nm, NULL, NULL);
+    else
+#endif
+        res = UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    const UA_DataSetMessage *dsm = nm.payload.dataSetMessages;
+    ck_assert_uint_eq(dsm->header.dataSetMessageType, UA_DATASETMESSAGE_DATAKEYFRAME);
+    ck_assert(dsm->header.dataSetMessageSequenceNrEnabled);
+    ck_assert_uint_eq(dsm->header.dataSetMessageSequenceNr, 0);
+    ck_assert_uint_eq(dsm->fieldCount, 2);
+    ck_assert_uint_eq(writer->nextSequenceNumber, 1);
+    ck_assert_int_eq(writer->lastDataSetMessageTime, wg->lastPublishTimeStamp);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&c);
+    UA_PubSubManager_asyncStop(getPSM(server));
+} END_TEST
+
+static UA_NodeId sendingGroup, sendingConnection;
+
+static void
+disableGroupDuringSend(void) {
+    ck_assert_uint_eq(UA_Server_disableWriterGroup(server, sendingGroup), UA_STATUSCODE_GOOD);
+}
+
+static void
+disableConnectionDuringSend(void) {
+    ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, sendingConnection),
+                      UA_STATUSCODE_GOOD);
+}
+
+static void
+disableConnectionOnError(UA_Server *s, const UA_NodeId id, UA_PubSubState state,
+                         UA_StatusCode status) {
+    if(state == UA_PUBSUBSTATE_ERROR && UA_NodeId_equal(&id, &sendingGroup))
+        disableConnectionDuringSend();
+}
+
+/* A failed send must not override a disable from a callback */
+START_TEST(DisableDuringFailedSend) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_PubSubConnection *connection = wg->linkedConnection;
+    connection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    sendingGroup = wg->head.identifier;
+    sendingConnection = connection->head.identifier;
+    if(_i == 1)
+        afterFirstSend = disableGroupDuringSend;
+    else if(_i == 2)
+        afterFirstSend = disableConnectionDuringSend;
+    else if(_i == 3)
+        server->config.pubSubConfig.stateChangeCallback = disableConnectionOnError;
+    PublishCapture capture =
+        capturePublications(wg, 1, false, UA_STATUSCODE_BADCONNECTIONCLOSED);
+    afterFirstSend = NULL;
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    ck_assert_uint_eq(capture.count, 1);
+    clearCapture(&capture);
+
+    static const UA_PubSubState groupStates[4] = {
+        UA_PUBSUBSTATE_ERROR, UA_PUBSUBSTATE_DISABLED,
+        UA_PUBSUBSTATE_PAUSED, UA_PUBSUBSTATE_ERROR};
+    static const UA_PubSubState connectionStates[4] = {
+        UA_PUBSUBSTATE_ERROR, UA_PUBSUBSTATE_ERROR,
+        UA_PUBSUBSTATE_DISABLED, UA_PUBSUBSTATE_DISABLED};
+    ck_assert_uint_eq(wg->head.state, groupStates[_i]);
+    ck_assert_uint_eq(connection->head.state, connectionStates[_i]);
+} END_TEST
+
+static void
+disableConnectionDuringSecondRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                                  const UA_NodeId *nodeId, void *nodeContext,
+                                  const UA_NumericRange *range, const UA_DataValue *value) {
+    if(readsBeforeCancel && --readsBeforeCancel == 0)
+        disableConnectionDuringSend();
+}
+
+/* The first writer cannot encode its value as RawData. If a callback pauses the
+ * writer before the failure is reported, it resumes with its connection. */
+START_TEST(PauseAfterFailedSample) {
+    UA_WriterGroup *wg = createPublisher(2, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    UA_DataSetField *field = TAILQ_FIRST(&writer->connectedDataSet->fields);
+    field->fieldMetaData.builtInType = 0;
+    field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
+    writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+    wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    sendingConnection = wg->linkedConnection->head.identifier;
+    readsBeforeCancel = _i == 0 ? 0 : 2;
+    UA_ValueSourceNotifications n = {disableConnectionDuringSecondRead, NULL};
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, targetId, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(readsBeforeCancel, 0);
+    ck_assert_uint_eq(c.count, _i == 0 ? 1 : 0);
+    ck_assert_uint_eq(writer->head.state, _i == 0 ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_PAUSED);
+    clearCapture(&c);
+} END_TEST
+
 START_TEST(EnableAllWriterPropagation) {
     UA_WriterGroup *wg = createPublisher(2, 0);
     UA_DataSetWriter *first = LIST_FIRST(&wg->writers);
@@ -1199,6 +1610,18 @@ int main(void) {
     tcase_add_loop_test(tc, UpdateWriterOrder, 0, 3);
     tcase_add_loop_test(tc, OffsetPacketLayout, 0, 5);
     tcase_add_loop_test(tc, MixedWriterOrder, 0, 2);
+    tcase_add_loop_test(tc, CompactCancelledBatch, 0, 2);
+    tcase_add_loop_test(tc, CancelPendingWriter, 0, 7);
+    tcase_add_loop_test(tc, CancelledOffset, 0, 3);
+    tcase_add_loop_test(tc, NestedPublication, 0, 3);
+    tcase_add_loop_test(tc, CancelDeltaDuringRead, 0, 2);
+#ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_loop_test(tc, RejectedPacketRecovery, 0, 2);
+#else
+    tcase_add_test(tc, RejectedPacketRecovery);
+#endif
+    tcase_add_loop_test(tc, DisableDuringFailedSend, 0, 4);
+    tcase_add_loop_test(tc, PauseAfterFailedSample, 0, 2);
     tcase_add_test(tc, WriterRestartAfterStackFailure);
     tcase_add_loop_test(tc, DeltaHistoryLifetime, 0, 3);
     tcase_add_loop_test(tc, DeltaFrameSizeBoundary, 0, 2);
