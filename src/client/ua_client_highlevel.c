@@ -105,13 +105,13 @@ __Client_browseRemaining(UA_Client *client, UA_BrowseResult *br,
 UA_StatusCode
 UA_Client_forEachChildNodeCall(UA_Client *client, UA_NodeId parentNodeId,
                                UA_ClientNodeIteratorCallback callback, void *handle) {
-    return UA_Client_forEachChildNodeCall_Ex(client, parentNodeId, callback, handle, NULL);
+    return UA_Client_forEachChildNodeCallEx(client, parentNodeId, callback, handle, NULL);
 }
 
 UA_StatusCode
-UA_Client_forEachChildNodeCall_Ex(UA_Client *client, UA_NodeId parentNodeId,
-                               UA_ClientNodeIteratorCallback callback, void *handle,
-                               const UA_BrowseOptions* const options) {
+UA_Client_forEachChildNodeCallEx(UA_Client *client, UA_NodeId parentNodeId,
+                                 UA_ClientNodeIteratorCallback callback, void *handle,
+                                 const UA_BrowseOptions *options) {
     UA_BrowseRequest bReq;
     UA_BrowseRequest_init(&bReq);
     bReq.requestedMaxReferencesPerNode = 0;
@@ -119,17 +119,19 @@ UA_Client_forEachChildNodeCall_Ex(UA_Client *client, UA_NodeId parentNodeId,
     if(!bReq.nodesToBrowse)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     bReq.nodesToBrowseSize = 1;
-    UA_NodeId_copy(&parentNodeId, &bReq.nodesToBrowse[0].nodeId); // Deep copy
-    bReq.nodesToBrowse[0].resultMask = UA_BROWSERESULTMASK_ALL; // return everything
-    if (options != NULL) {
-        bReq.nodesToBrowse[0].browseDirection = options->direction;
+    UA_NodeId_copy(&parentNodeId, &bReq.nodesToBrowse[0].nodeId);
+    bReq.nodesToBrowse[0].resultMask = UA_BROWSERESULTMASK_ALL; //return everything
+    bReq.nodesToBrowse[0].browseDirection = UA_BROWSEDIRECTION_BOTH;
+    if(options) {
+        bReq.nodesToBrowse[0].browseDirection = options->browseDirection;
         bReq.nodesToBrowse[0].includeSubtypes = options->includeSubtypes;
-        if (options->refType != NULL) {
-            UA_NodeId_copy(options->refType, &bReq.nodesToBrowse[0].referenceTypeId); // Deep copy
+        bReq.nodesToBrowse[0].nodeClassMask = options->nodeClassMask;
+        UA_StatusCode res = UA_NodeId_copy(&options->referenceTypeId,
+                                           &bReq.nodesToBrowse[0].referenceTypeId);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_BrowseRequest_clear(&bReq);
+            return res;
         }
-    }
-    else {
-        bReq.nodesToBrowse[0].browseDirection = UA_BROWSEDIRECTION_BOTH;
     }
 
     UA_BrowseResponse bResp = UA_Client_Service_browse(client, bReq);

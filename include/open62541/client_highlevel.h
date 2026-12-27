@@ -471,23 +471,29 @@ typedef UA_StatusCode
 (*UA_ClientNodeIteratorCallback)(UA_NodeId childId, UA_Boolean isInverse,
                                  UA_NodeId referenceTypeId, void *handle);
 
-typedef struct{
-    UA_BrowseDirection direction;
-    UA_Boolean includeSubtypes;
-    UA_NodeId* refType;
-} UA_BrowseOptions;
-
-UA_StatusCode UA_EXPORT
-UA_Client_forEachChildNodeCall_Ex(UA_Client *client, UA_NodeId parentNodeId,
-                               UA_ClientNodeIteratorCallback callback, void *handle,
-                               const UA_BrowseOptions* options);
-
 /* Returns the first error from browsing or from the callback. If browsing fails,
  * the callback is still called for the references received so far. */
 UA_StatusCode UA_EXPORT
 UA_Client_forEachChildNodeCall(
     UA_Client *client, UA_NodeId parentNodeId,
     UA_ClientNodeIteratorCallback callback, void *handle);
+
+/* Select the references to follow. The members have the same meaning as in the
+ * UA_BrowseDescription. If zeroed out, all forward references are followed. */
+typedef struct {
+    UA_BrowseDirection browseDirection;
+    UA_NodeId referenceTypeId; /* Null for all reference types */
+    UA_Boolean includeSubtypes; /* Of the reference type */
+    UA_UInt32 nodeClassMask; /* Zero for all node classes */
+} UA_BrowseOptions;
+
+/* The same as UA_Client_forEachChildNodeCall if the options are NULL. Then all
+ * references in both directions are followed. */
+UA_StatusCode UA_EXPORT
+UA_Client_forEachChildNodeCallEx(
+    UA_Client *client, UA_NodeId parentNodeId,
+    UA_ClientNodeIteratorCallback callback, void *handle,
+    const UA_BrowseOptions *options);
 
 _UA_END_DECLS
 
