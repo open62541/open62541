@@ -66,12 +66,13 @@ static UA_StatusCode readNodeValue(UA_NodeId nodeId, UA_Variant *out) {
 /* === Server Status reads === */
 
 /* Helper: read with indexRange set. Returns the serviceResult. */
-static UA_StatusCode readNodeValueWithRange(UA_NodeId nodeId, UA_DataValue *out) {
+static UA_StatusCode
+readNodeValueWithRange(UA_NodeId nodeId, char *range, UA_DataValue *out) {
     UA_ReadValueId rvi;
     UA_ReadValueId_init(&rvi);
     rvi.nodeId = nodeId;
     rvi.attributeId = UA_ATTRIBUTEID_VALUE;
-    rvi.indexRange = UA_STRING("0");
+    rvi.indexRange = UA_STRING(range);
     UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
     UA_StatusCode res = dv.status;
     *out = dv;
@@ -478,35 +479,74 @@ START_TEST(read_sessionSecurityDiagnosticsArray) {
 
 /* === Diagnostics: readDiagnostics guards === */
 
-START_TEST(readDiagnostics_range_rejected) {
-    /* src/server/ua_server_ns0_diagnostics.c:538-542:
-     *   if(range) {
-     *     value->hasStatus = true;
-     *     value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-     *     return UA_STATUSCODE_GOOD;
-     *   }
-     * The readDiagnostics function (called for any ServerDiagnostics
-     * sub-node) must reject indexRange with BADINDEXRANGEINVALID.
-     * None of the existing tests passes a non-empty indexRange. */
+/* An IndexRange that selects nothing from the value returns BadIndexRangeNoData.
+ * BadIndexRangeInvalid is only for a range with invalid syntax. */
+static void
+assertRangeNoData(UA_NodeId nodeId, char *range) {
     UA_DataValue dv;
-    UA_DataValue_init(&dv);
-    UA_StatusCode res = readNodeValueWithRange(
-        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERDIAGNOSTICS_ENABLEDFLAG), &dv);
-    /* The DataValue status is BADINDEXRANGENODATA -- the read of
-     * the SCALAR EnableFlag with NumericRange "0" goes through
-     * readInternalValueAttribute -> UA_DataValue_copyRange ->
-     * UA_Variant_copyRange, which rejects applying a range to
-     * a scalar value with BADINDEXRANGENODATA (ua_types.c:1476
-     * and 1673). Note: readDiagnostics is *not* the callback for
-     * EnableFlag (only the ServerDiagnosticsSummary sub-nodes
-     * are), so the readDiagnostics early-return on range is not
-     * reached for this node. */
-    ck_assert(dv.hasStatus);
-    ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADINDEXRANGENODATA);
-    /* The header response from UA_Server_read carries the same
-     * status because UA_Variant_copyRange returned an error. */
+    UA_StatusCode res = readNodeValueWithRange(nodeId, range, &dv);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADINDEXRANGENODATA);
+    ck_assert(UA_Variant_isEmpty(&dv.value));
     UA_DataValue_clear(&dv);
+}
+
+static void
+assertRangeArrayLength(UA_NodeId nodeId, char *range, size_t length) {
+    UA_DataValue dv;
+    UA_StatusCode res = readNodeValueWithRange(nodeId, range, &dv);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(dv.hasValue);
+    ck_assert(!UA_Variant_isScalar(&dv.value));
+    ck_assert_uint_eq(dv.value.arrayLength, length);
+    UA_DataValue_clear(&dv);
+}
+
+START_TEST(read_range_namespaceArray) {
+    UA_NodeId nsArray = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_NAMESPACEARRAY);
+    UA_String ns0Uri = UA_STRING("http://opcfoundation.org/UA/");
+
+    UA_DataValue dv;
+    UA_StatusCode res = readNodeValueWithRange(nsArray, "0", &dv);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&dv.value, &UA_TYPES[UA_TYPES_STRING]));
+    ck_assert_uint_eq(dv.value.arrayLength, 1);
+    ck_assert(UA_String_equal((UA_String*)dv.value.data, &ns0Uri));
+    UA_DataValue_clear(&dv);
+
+    assertRangeArrayLength(nsArray, "0:1", 2);
+    assertRangeArrayLength(nsArray, "1:7", 1); /* Partial result */
+    assertRangeNoData(nsArray, "7");
+} END_TEST
+
+START_TEST(read_range_string) {
+    UA_String expected = UA_STRING("open");
+    UA_DataValue dv;
+    UA_StatusCode res = readNodeValueWithRange(
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_BUILDINFO_MANUFACTURERNAME),
+        "0:3", &dv);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&dv.value, &UA_TYPES[UA_TYPES_STRING]));
+    ck_assert(UA_String_equal((UA_String*)dv.value.data, &expected));
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+START_TEST(read_range_scalar) {
+    const UA_UInt32 ids[] = {
+        UA_NS0ID_SERVER_SERVERSTATUS,
+        UA_NS0ID_SERVER_SERVERSTATUS_STATE,
+        UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN,
+        UA_NS0ID_SERVER_SERVERSTATUS_BUILDINFO,
+        UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME,
+        UA_NS0ID_SERVER_SERVICELEVEL,
+        UA_NS0ID_SERVER_AUDITING,
+        UA_NS0ID_SERVER_SERVERCAPABILITIES_MINSUPPORTEDSAMPLERATE,
+        UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREAD,
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_ENABLEDFLAG,
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY,
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SERVERDIAGNOSTICSSUMMARY_SERVERVIEWCOUNT
+    };
+    for(size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        assertRangeNoData(UA_NODEID_NUMERIC(0, ids[i]), "0");
 } END_TEST
 
 START_TEST(readDiagnostics_sourceTimestamp_populated) {
@@ -1319,6 +1359,67 @@ START_TEST(subscription_diagnostic_entry_valueRank_scalar) {
     UA_Client_disconnect(client);
     UA_Client_delete(client);
 } END_TEST
+
+START_TEST(read_range_sessionAndSubscriptionDiagnostics) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client_getConfig(client)->sessionName = UA_STRING_ALLOC("range");
+    UA_StatusCode res = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_CreateSubscriptionRequest subReq = UA_CreateSubscriptionRequest_default();
+    UA_CreateSubscriptionResponse subResp =
+        UA_Client_Subscriptions_create(client, subReq, NULL, NULL, NULL);
+    ck_assert_uint_eq(subResp.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+
+    /* One session with one subscription */
+    const UA_UInt32 arrays[] = {
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY,
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY_SESSIONDIAGNOSTICSARRAY,
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY_SESSIONSECURITYDIAGNOSTICSARRAY
+    };
+    for(size_t i = 0; i < sizeof(arrays) / sizeof(arrays[0]); i++) {
+        assertRangeArrayLength(UA_NODEID_NUMERIC(0, arrays[i]), "0", 1);
+        assertRangeNoData(UA_NODEID_NUMERIC(0, arrays[i]), "1");
+    }
+
+    /* The variable of the subscription is a scalar */
+    char subIdStr[32];
+    snprintf(subIdStr, sizeof(subIdStr), "%u", (unsigned)subResp.subscriptionId);
+    UA_QualifiedName bp = UA_QUALIFIEDNAME(0, subIdStr);
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(
+        server, UA_NODEID_NUMERIC(0, arrays[0]), 1, &bp);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert(bpr.targetsSize > 0);
+    assertRangeNoData(bpr.targets[0].targetId.nodeId, "0");
+    UA_BrowsePathResult_clear(&bpr);
+
+    /* The variables of the session are read from within the session */
+    UA_QualifiedName sessionPath[2] = {
+        UA_QUALIFIEDNAME(0, "range"), UA_QUALIFIEDNAME(0, "SessionDiagnostics")
+    };
+    bpr = UA_Server_browseSimplifiedBrowsePath(
+        server, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SESSIONSDIAGNOSTICSSUMMARY),
+        2, sessionPath);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert(bpr.targetsSize > 0);
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = bpr.targets[0].targetId.nodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue dv = UA_Client_read(client, &rvi);
+    ck_assert(UA_Variant_hasScalarType(&dv.value,
+                                       &UA_TYPES[UA_TYPES_SESSIONDIAGNOSTICSDATATYPE]));
+    UA_DataValue_clear(&dv);
+    rvi.indexRange = UA_STRING("0");
+    dv = UA_Client_read(client, &rvi);
+    ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADINDEXRANGENODATA);
+    UA_DataValue_clear(&dv);
+    UA_BrowsePathResult_clear(&bpr);
+
+    UA_Client_Subscriptions_deleteSingle(client, subResp.subscriptionId);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
 
 /* === Max capabilities reads === */
@@ -1395,8 +1496,13 @@ static Suite *testSuite_ns0Ext(void) {
     tcase_add_test(tc_diag, diagnostics_changingSamplingInterval);
     tcase_add_test(tc_diag, read_sessionDiagnosticsArray);
     tcase_add_test(tc_diag, read_sessionSecurityDiagnosticsArray);
-    tcase_add_test(tc_diag, readDiagnostics_range_rejected);
     tcase_add_test(tc_diag, readDiagnostics_sourceTimestamp_populated);
+
+    TCase *tc_range = tcase_create("IndexRange");
+    tcase_add_checked_fixture(tc_range, setup_serveronly, teardown_serveronly);
+    tcase_add_test(tc_range, read_range_namespaceArray);
+    tcase_add_test(tc_range, read_range_string);
+    tcase_add_test(tc_range, read_range_scalar);
 
     TCase *tc_attr = tcase_create("AttrReadWrite");
     tcase_add_checked_fixture(tc_attr, setup_serveronly, teardown_serveronly);
@@ -1443,6 +1549,7 @@ static Suite *testSuite_ns0Ext(void) {
     tcase_add_checked_fixture(tc_subdiag, setup, teardown);
     tcase_add_test(tc_subdiag, subscription_diagnostic_reads);
     tcase_add_test(tc_subdiag, subscription_diagnostic_entry_valueRank_scalar);
+    tcase_add_test(tc_subdiag, read_range_sessionAndSubscriptionDiagnostics);
 #endif
 
     Suite *s = suite_create("NS0 Extended");
@@ -1450,6 +1557,7 @@ static Suite *testSuite_ns0Ext(void) {
     suite_add_tcase(s, tc_svcLevel);
     suite_add_tcase(s, tc_caps);
     suite_add_tcase(s, tc_diag);
+    suite_add_tcase(s, tc_range);
     suite_add_tcase(s, tc_attr);
     suite_add_tcase(s, tc_refs);
     suite_add_tcase(s, tc_disc);

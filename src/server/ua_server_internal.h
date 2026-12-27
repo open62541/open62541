@@ -849,6 +849,12 @@ UA_StatusCode initNS0(UA_Server *server);
 /* Connect data sources to existing NS0 nodes */
 UA_StatusCode initNS0_dataSources(UA_Server *server);
 
+/* Reduce the full value to the elements selected by the IndexRange. No-op if
+ * the range is NULL. The value is cleared if an error is returned, e.g.
+ * BadIndexRangeNoData if the range selects nothing (Part 4, 7.27). */
+UA_StatusCode
+applyIndexRange(UA_DataValue *value, const UA_NumericRange *range);
+
 #ifdef UA_ENABLE_GDS_PUSHMANAGEMENT
 UA_StatusCode
 initNS0PushManagement(UA_Server *server);
