@@ -30,13 +30,17 @@ getRoleOfProperty(UA_Server *server, const UA_NodeId *propertyId, UA_Role *role)
     bd.nodeClassMask = UA_NODECLASS_OBJECT;
     bd.resultMask = UA_BROWSERESULTMASK_NONE;
 
-    UA_BrowseResult br = browse(server, 1, &bd);
+    UA_BrowseResult br = browseAll(server, &bd);
     UA_StatusCode res = br.statusCode;
     if(res == UA_STATUSCODE_GOOD) {
-        if(br.referencesSize > 0)
-            res = getRoleById(server, br.references[0].nodeId.nodeId, role);
-        else
-            res = UA_STATUSCODE_BADNOTFOUND;
+        res = UA_STATUSCODE_BADNOTFOUND;
+        for(size_t i = 0; i < br.referencesSize; i++) {
+            /* The NodeId of a remote target can coincide with a local Role */
+            if(!UA_ExpandedNodeId_isLocal(&br.references[i].nodeId))
+                continue;
+            res = getRoleById(server, br.references[i].nodeId.nodeId, role);
+            break;
+        }
     }
     UA_BrowseResult_clear(&br);
     return res;

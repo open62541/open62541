@@ -1801,7 +1801,11 @@ checkSetIsDynamicVariable(UA_Server *server, const UA_NodeId *nodeId) {
     bd.includeSubtypes = false;
     bd.nodeClassMask = UA_NODECLASS_METHOD;
     UA_BrowseResult br = browseAll(server, &bd);
-    UA_Boolean hasParentMethod = (br.referencesSize > 0);
+    UA_Boolean hasParentMethod = false;
+    for(size_t i = 0; i < br.referencesSize && !hasParentMethod; i++) {
+        /* The NodeClass of a remote parent is unknown */
+        hasParentMethod = UA_ExpandedNodeId_isLocal(&br.references[i].nodeId);
+    }
     UA_BrowseResult_clear(&br);
     if(hasParentMethod)
         return UA_STATUSCODE_GOOD;
