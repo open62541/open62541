@@ -183,6 +183,10 @@ without an offset receive nothing.
 In JSON and in UADP batches with a payload header, messages without a matching
 DataSetReader are skipped. They no longer need a reader that knows their fields.
 
+Variant and RawData fields in UADP messages use the timestamp of their
+DataSetMessage as the SourceTimestamp of the target variable. Previously this
+was the time of the write.
+
 RawData and JSON messages are decoded with the metadata of a reader that matches
 the PublisherId, WriterGroupId and DataSetWriterId. If no reader has the exact
 DataSetWriterId, the metadata of a reader with the DataSetWriterId 0 is used, if
