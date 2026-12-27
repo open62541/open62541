@@ -2214,6 +2214,42 @@ START_TEST(AddReferences_SelfReferences_batch) {
     UA_BrowseResult_clear(&br);
 } END_TEST
 
+/* Reproduction from PR #8886: add, browse and delete a remote reference, with
+ * each edit repeated. */
+START_TEST(RemoteReference_repeatedAddAndDelete) {
+    UA_NodeId sourceId = addObjInstance(UA_NS0ID(OBJECTSFOLDER), "remoteRepeat");
+    UA_ExpandedNodeId remote = UA_EXPANDEDNODEID_NUMERIC(1, 7001);
+    remote.serverIndex = 1;
+
+    ck_assert_uint_eq(UA_Server_addReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                             remote, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                             remote, true),
+                      UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED);
+
+    /* The reference is reported once, independent of the result mask */
+    const UA_UInt32 masks[2] = {UA_BROWSERESULTMASK_NONE, UA_BROWSERESULTMASK_ALL};
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = sourceId;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    for(size_t i = 0; i < 2; i++) {
+        bd.resultMask = masks[i];
+        UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+        ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(br.referencesSize, 1);
+        ck_assert(UA_ExpandedNodeId_equal(&br.references[0].nodeId, &remote));
+        UA_BrowseResult_clear(&br);
+    }
+
+    ck_assert_uint_eq(UA_Server_deleteReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                                true, remote, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                                true, remote, true),
+                      UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED);
+} END_TEST
+
 /* A remote HasProperty parent has an unknown NodeClass. It must not be taken
  * for the parent Method of an argument property. */
 START_TEST(AddNode_RemoteParentKeepsVariableDynamic) {
@@ -4008,6 +4044,7 @@ int main(void) {
     tcase_add_loop_test(tc_addreferences, AddReference_SourceEqualsTarget_unknownNode_rejected, 0, 2);
     tcase_add_loop_test(tc_addreferences, AddReferences_SelfReferences_batch, 0, 2);
     tcase_add_loop_test(tc_addreferences, Browse_StoredRemoteTargets_paged, 0, 2);
+    tcase_add_test(tc_addreferences, RemoteReference_repeatedAddAndDelete);
     tcase_add_test(tc_addreferences, AddNode_RemoteParentKeepsVariableDynamic);
     tcase_add_test(tc_addreferences, DeleteReference_InvalidRefType_rejected);
     tcase_add_test(tc_addreferences, DeleteReference_SourceNodeUnknown_rejected);
