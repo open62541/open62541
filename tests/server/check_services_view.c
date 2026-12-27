@@ -1213,6 +1213,49 @@ START_TEST(BrowseSimplifiedBrowsePath_tooLong_returnsInternalError) {
     UA_Server_delete(server);
 } END_TEST
 
+/* A stored reference to a target on another server carries the BrowseName hash
+ * zero, so a path element whose BrowseName hashes to zero reaches it. The
+ * remaining path stays unresolved for it. The callers of the simplified form
+ * use the returned target as a local NodeId, which would address the unrelated
+ * local Node with the same identifier. */
+START_TEST(BrowseSimplifiedBrowsePath_remoteTarget_noMatch) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+
+    UA_NodeId sourceId = UA_NODEID_STRING(1, "RemoteRefSource");
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, sourceId,
+                          UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                          UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+                          UA_QUALIFIEDNAME(0, "RemoteRefSource"),
+                          UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE),
+                          attr, NULL, NULL), UA_STATUSCODE_GOOD);
+
+    /* The identifier of the remote target coincides with the local Server
+     * Object */
+    UA_ExpandedNodeId remote = UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    remote.serverIndex = 1;
+    ck_assert_uint_eq(UA_Server_addReference(server, sourceId,
+                          UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), remote, true),
+                      UA_STATUSCODE_GOOD);
+
+    /* UA_ByteString_hash of a single zero byte in namespace zero is zero */
+    UA_Byte zeroByte = 0;
+    UA_QualifiedName path[2];
+    path[0].namespaceIndex = 0;
+    path[0].name.length = 1;
+    path[0].name.data = &zeroByte;
+    path[1] = UA_QUALIFIEDNAME(0, "ServerStatus");
+
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server, sourceId, 2, path);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_BADNOMATCH);
+    ck_assert_uint_eq(bpr.targetsSize, 0);
+    UA_BrowsePathResult_clear(&bpr);
+
+    UA_Server_delete(server);
+} END_TEST
+
 static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     Suite *s = suite_create("Service_TranslateBrowsePathsToNodeIds");
     TCase *tc_browse = tcase_create("Browse Service");
@@ -1254,6 +1297,7 @@ static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     tcase_add_test(tc_view_edge, Service_UnregisterNodes_tooMany);
     tcase_add_test(tc_view_edge, Service_TranslateBrowsePathsToNodeIds_maxNodesPerTranslate);
     tcase_add_test(tc_view_edge, BrowseSimplifiedBrowsePath_tooLong_returnsInternalError);
+    tcase_add_test(tc_view_edge, BrowseSimplifiedBrowsePath_remoteTarget_noMatch);
     suite_add_tcase(s, tc_view_edge);
 
     TCase *tc_translate = tcase_create("TranslateBrowsePathsToNodeIds");

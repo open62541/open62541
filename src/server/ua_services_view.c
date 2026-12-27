@@ -1916,7 +1916,25 @@ browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
     /* Browse */
     UA_UInt32 nodeClassMask = UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE | UA_NODECLASS_OBJECTTYPE;
 
-    return translateBrowsePath(server, NULL, nodeClassMask, &bp);
+    bpr = translateBrowsePath(server, NULL, nodeClassMask, &bp);
+
+    /* Drop targets on another server. Their path is not resolved and the
+     * callers of the simplified form use the target as a local NodeId, which
+     * can address an unrelated local Node with the same identifier. A stored
+     * reference to a remote target has the BrowseName hash zero, so it is
+     * reached from any path element whose BrowseName hashes to zero. */
+    size_t resolved = 0;
+    for(size_t j = 0; j < bpr.targetsSize; j++) {
+        if(!UA_ExpandedNodeId_isLocal(&bpr.targets[j].targetId)) {
+            UA_BrowsePathTarget_clear(&bpr.targets[j]);
+            continue;
+        }
+        bpr.targets[resolved++] = bpr.targets[j];
+    }
+    bpr.targetsSize = resolved;
+    if(resolved == 0 && bpr.statusCode == UA_STATUSCODE_GOOD)
+        bpr.statusCode = UA_STATUSCODE_BADNOMATCH;
+    return bpr;
 }
 
 UA_BrowsePathResult
