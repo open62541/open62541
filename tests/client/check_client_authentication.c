@@ -548,6 +548,65 @@ START_TEST(client_authenticate_none_with_certificate) {
 }
 END_TEST
 
+/* Session nonces shorter than the 32 bytes of the specification */
+static size_t shortNonceLength;
+
+static UA_StatusCode
+generateShortNonce(const UA_SecurityPolicy *policy, void *channelContext,
+                   UA_ByteString *out) {
+    if(out->length > shortNonceLength)
+        out->length = shortNonceLength;
+    for(size_t i = 0; i < out->length; i++)
+        out->data[i] = (UA_Byte)i;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+useShortNonce(size_t length) {
+    running = false;
+    THREAD_JOIN(server_thread);
+    shortNonceLength = length;
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    for(size_t i = 0; i < config->securityPoliciesSize; i++)
+        config->securityPolicies[i].generateNonce = generateShortNonce;
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+}
+
+/* The password is encrypted together with the session nonce, also on a
+ * SecureChannel without security. A short nonce is not accepted then. */
+START_TEST(client_connect_none_username_shortNonce) {
+    UA_ByteString certificate;
+    certificate.length = CLIENT_CERT_DER_LENGTH;
+    certificate.data = CLIENT_CERT_DER_DATA;
+
+    UA_ByteString privateKey;
+    privateKey.length = CLIENT_KEY_DER_LENGTH;
+    privateKey.data = CLIENT_KEY_DER_DATA;
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_ClientConfig *cc = UA_Client_getConfig(client);
+    cc->securityMode = UA_MESSAGESECURITYMODE_NONE;
+    UA_String_clear(&cc->clientDescription.applicationUri);
+    cc->clientDescription.applicationUri = UA_STRING_ALLOC("urn:open62541.server.application");
+    UA_ClientConfig_setDefaultEncryption(cc, certificate, privateKey, NULL, 0, NULL, 0);
+    UA_CertificateGroup_AcceptAll(&cc->certificateVerification);
+
+    UA_StatusCode retval =
+        UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "admin", "admin");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(client->utpSp->policyType, UA_SECURITYPOLICYTYPE_NONE);
+    UA_Client_disconnect(client);
+
+    useShortNonce(1);
+    retval = UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "admin", "admin");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Client");
     TCase *tc_client = tcase_create("Client with Authentication");
@@ -555,6 +614,7 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client, Client_connect_certificate);
     tcase_add_test(tc_client, Client_connect_invalid_certificate);
     tcase_add_test(tc_client, client_connect_none_username_basic256Sha256);
+    tcase_add_test(tc_client, client_connect_none_username_shortNonce);
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL)
     tcase_add_test(tc_client, client_connect_none_username_eccpnist256);
     tcase_add_test(tc_client, client_connect_ecc_username_eccpnist256);
