@@ -109,6 +109,48 @@ START_TEST(binary_uint64) {
 } END_TEST
 
 /* ========== Float/Double special values ========== */
+START_TEST(binary_float_boundaries) {
+    const UA_Float tiny = FLT_MIN * FLT_EPSILON;
+    const UA_Float values[] = {0.0f, tiny, FLT_MIN - tiny, FLT_MIN};
+    const UA_UInt32 bits[] = {0, 1, 0x007fffff, 0x00800000};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_FLOAT];
+    for(size_t i = 0; i < 4; i++) {
+        for(unsigned sign = 0; sign < 2; sign++) {
+            const UA_Float src = sign ? -values[i] : values[i];
+            const UA_UInt32 expected = bits[i] | ((UA_UInt32)sign << 31);
+            UA_Byte data[4];
+            UA_ByteString buf = {sizeof(data), data};
+            ck_assert_uint_eq(UA_encodeBinary(&src, type, &buf, NULL), UA_STATUSCODE_GOOD);
+            for(size_t j = 0; j < sizeof(data); j++)
+                ck_assert_uint_eq(data[j], (UA_Byte)(expected >> (8 * j)));
+            UA_Float dst;
+            ck_assert_uint_eq(UA_decodeBinary(&buf, &dst, type, NULL), UA_STATUSCODE_GOOD);
+            ck_assert(dst == src && signbit(dst) == signbit(src));
+        }
+    }
+} END_TEST
+
+START_TEST(binary_double_boundaries) {
+    const UA_Double tiny = DBL_MIN * DBL_EPSILON;
+    const UA_Double values[] = {0.0, tiny, DBL_MIN - tiny, DBL_MIN};
+    const UA_UInt64 bits[] = {0, 1, 0x000fffffffffffffULL, 0x0010000000000000ULL};
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_DOUBLE];
+    for(size_t i = 0; i < 4; i++) {
+        for(unsigned sign = 0; sign < 2; sign++) {
+            const UA_Double src = sign ? -values[i] : values[i];
+            const UA_UInt64 expected = bits[i] | ((UA_UInt64)sign << 63);
+            UA_Byte data[8];
+            UA_ByteString buf = {sizeof(data), data};
+            ck_assert_uint_eq(UA_encodeBinary(&src, type, &buf, NULL), UA_STATUSCODE_GOOD);
+            for(size_t j = 0; j < sizeof(data); j++)
+                ck_assert_uint_eq(data[j], (UA_Byte)(expected >> (8 * j)));
+            UA_Double dst;
+            ck_assert_uint_eq(UA_decodeBinary(&buf, &dst, type, NULL), UA_STATUSCODE_GOOD);
+            ck_assert(dst == src && signbit(dst) == signbit(src));
+        }
+    }
+} END_TEST
+
 START_TEST(binary_float_nan) {
     UA_Float src = NAN, dst = 0;
     ck_assert_uint_eq(roundtripBinary(&src, &UA_TYPES[UA_TYPES_FLOAT], &dst),
@@ -1333,6 +1375,8 @@ int main(void) {
     tcase_add_test(tc_basic, binary_uint32);
     tcase_add_test(tc_basic, binary_int64);
     tcase_add_test(tc_basic, binary_uint64);
+    tcase_add_test(tc_basic, binary_float_boundaries);
+    tcase_add_test(tc_basic, binary_double_boundaries);
     tcase_add_test(tc_basic, binary_float_nan);
     tcase_add_test(tc_basic, binary_float_inf);
     tcase_add_test(tc_basic, binary_float_neginf);
