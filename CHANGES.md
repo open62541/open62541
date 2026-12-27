@@ -194,6 +194,15 @@ take ownership of existing application nodes at first start and delete them
 when the driver is freed. Use `UA_Server_getNodeOwner` to identify the driver
 of a captured Object. Its context remains available to the application.
 
+### Browse returns stored references to remote targets
+
+Browse and BrowseNext return references to targets on other servers that were
+added with `UA_Server_addReference` or the AddReferences service. Only the
+ExpandedNodeId, reference type and direction are set. The NodeClass of a remote
+target is unknown, so it is returned regardless of the `nodeClassMask`. Check
+`UA_ExpandedNodeId_isLocal` before using the target as a local NodeId.
+Adding such a reference again returns `Bad_DuplicateReferenceNotAllowed`.
+
 ### Optional Nodestore callbacks for editing and browsing references
 
 `UA_Nodestore` has a new optional callback. `editReference` adds or removes

@@ -747,7 +747,7 @@ struct BrowseContext {
     UA_Boolean done;
 };
 
-/* curr is NULL for an additional reference to a remote target. */
+/* curr is NULL for a reference to a remote target. */
 static UA_StatusCode
 addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
                         const UA_Node *curr) {
@@ -847,9 +847,9 @@ browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
             UA_NODESTORE_RELEASE(bc->server, target);
             return NULL;
         }
-    } else if(!cp->nodeReferencesDone) {
-        return NULL; /* Only the additional-reference hook supplies remote targets. */
     }
+    /* The attributes of a remote target are unknown. Return it regardless of
+     * the nodeClassMask with only the ExpandedNodeId and the reference. */
 
     /* A matching target beyond the page limit is left for BrowseNext. */
     UA_Boolean full = (bc->rr.size >= cp->maxReferences);
