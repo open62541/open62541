@@ -165,9 +165,14 @@ initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
                 "%s: Using UserTokenPolicy %S", logPrefix, utp->policyId);
 
     /* If not specifically defined in the UserTokenPolicy, then the
-     * SecurityPolicy of the underlying endpoint (SecureChannel) is used. */
-    UA_String tokenSecurityPolicyUri = (utp->securityPolicyUri.length > 0) ?
-        utp->securityPolicyUri : client->endpoint.securityPolicyUri;
+     * SecurityPolicy of the underlying endpoint (SecureChannel) is used (Part 4
+     * v1.05, 7.41). Do the same for the anonymous token. It has no credentials
+     * (Part 4 v1.05, 7.40.3) and is neither signed nor encrypted. So don't
+     * require the SecurityPolicy that some servers define for it. */
+    UA_String tokenSecurityPolicyUri = client->endpoint.securityPolicyUri;
+    if(utp->tokenType != UA_USERTOKENTYPE_ANONYMOUS &&
+       utp->securityPolicyUri.length > 0)
+        tokenSecurityPolicyUri = utp->securityPolicyUri;
 
     /* Get the SecurityPolicy for the UserIdentityToken. X509 tokens sign with
      * a private key, so they must use an authSecurityPolicy (matched by

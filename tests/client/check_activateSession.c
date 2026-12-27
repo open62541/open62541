@@ -541,6 +541,51 @@ START_TEST(Client_activateSession_nullToken) {
 }
 END_TEST
 
+/* Some servers define a SecurityPolicy for the anonymous token. It is not used
+ * and the client does not need to have it (Part 4 v1.05, 7.40.3 and 7.41). */
+START_TEST(Client_activateSession_anonymousUnknownSecurityPolicy) {
+    running = false;
+    THREAD_JOIN(server_thread);
+
+    /* The policyId postfix selects the SecurityPolicy in the server */
+    UA_UserTokenPolicy anonymous;
+    UA_UserTokenPolicy_init(&anonymous);
+    anonymous.tokenType = UA_USERTOKENTYPE_ANONYMOUS;
+    anonymous.policyId = UA_STRING("anonymous#None");
+    anonymous.securityPolicyUri =
+        UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256");
+
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    for(size_t i = 0; i < sc->endpointsSize; i++) {
+        UA_EndpointDescription *ed = &sc->endpoints[i];
+        ck_assert_uint_eq(ed->userIdentityTokensSize, 0);
+        UA_StatusCode res =
+            UA_Array_appendCopy((void**)&ed->userIdentityTokens,
+                                &ed->userIdentityTokensSize, &anonymous,
+                                &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* The client has received the SecurityPolicy defined by the server */
+    ck_assert_uint_eq(client->endpoint.userIdentityTokensSize, 1);
+    ck_assert(UA_String_equal(&client->endpoint.userIdentityTokens[0].securityPolicyUri,
+                              &anonymous.securityPolicyUri));
+
+    retval = UA_Client_activateCurrentSession(client);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 START_TEST(Client_activateSessionClose) {
     // restart server
     teardown();
@@ -681,6 +726,7 @@ static Suite* testSuite_Client(void) {
 #endif
 
     tcase_add_test(tc_client, Client_activateSession_nullToken);
+    tcase_add_test(tc_client, Client_activateSession_anonymousUnknownSecurityPolicy);
     tcase_add_test(tc_client, Client_activateSessionClose);
     tcase_add_test(tc_client, Client_activateSessionTimeout);
     tcase_add_test(tc_client, Client_activateSessionLocaleIds);
