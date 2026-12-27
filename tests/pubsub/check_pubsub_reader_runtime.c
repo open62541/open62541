@@ -177,6 +177,77 @@ expectReaderActivation(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
     readerNotifications++;
 }
 
+/* Receive a message with a timestamp. Return the SourceTimestamp of the target. */
+static UA_DateTime
+receiveTimestamp(UA_FieldEncoding encoding, UA_Boolean delta, UA_UInt16 number,
+                 UA_Int32 value, UA_DateTime timestamp) {
+    UA_DataSetMessage_DeltaFrameField field = {0};
+    field.value.hasValue = true;
+    UA_Variant_setScalar(&field.value.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_DataSetMessage msg = {0};
+    msg.header.dataSetMessageValid = true;
+    msg.header.fieldEncoding = encoding;
+    msg.header.dataSetMessageSequenceNrEnabled = true;
+    msg.header.dataSetMessageSequenceNr = number;
+    msg.header.timestampEnabled = true;
+    msg.header.timestamp = timestamp;
+    msg.fieldCount = 1;
+    if(delta) {
+        msg.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+        msg.data.deltaFrameFields = &field;
+    } else {
+        msg.data.keyFrameFields = &field.value;
+    }
+    UA_NetworkMessage nm = {0};
+    nm.version = 1;
+    nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    nm.payloadHeaderEnabled = true;
+    nm.messageCount = 1;
+    nm.dataSetWriterIds[0] = 17;
+    nm.payload.dataSetMessages = &msg;
+    UA_DataSetMessage_EncodingMetaData emd = {0};
+    emd.dataSetWriterId = 17;
+    emd.fieldsSize = 1;
+    emd.fields = reader->config.dataSetMetaData.fields;
+    UA_NetworkMessage_EncodingOptions eo = {1, &emd};
+    UA_ByteString packet = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&nm, &packet, &eo), UA_STATUSCODE_GOOD);
+    injectPacket(packet);
+    UA_ByteString_clear(&packet);
+    assertTarget(true, value, UA_STATUSCODE_GOOD);
+
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = targetId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_SOURCE);
+    ck_assert(dv.hasSourceTimestamp);
+    UA_DateTime res = dv.sourceTimestamp;
+    UA_DataValue_clear(&dv);
+    return res;
+}
+
+START_TEST(SharedMessageTimestamp) {
+    UA_DateTime ts = 1000 * UA_DATETIME_SEC;
+    reader->config.keyFrameCount = 10;
+    ck_assert_int_eq(receiveTimestamp(UA_FIELDENCODING_VARIANT, false, 1, 10, ts), ts);
+    ck_assert_int_eq(receiveTimestamp(UA_FIELDENCODING_VARIANT, true, 2, 11, ts + 1), ts + 1);
+    ck_assert_int_eq(receiveTimestamp(UA_FIELDENCODING_RAWDATA, false, 3, 12, ts + 2), ts + 2);
+
+    /* The publisher has left out the timestamp of the DataValue */
+    ck_assert_int_ne(receiveTimestamp(UA_FIELDENCODING_DATAVALUE, false, 4, 13, ts + 3), ts + 3);
+} END_TEST
+
+/* Without TimestampWrite the session still updates the value */
+START_TEST(SharedTimestampWithoutPermission) {
+    UA_FieldEncoding encoding = _i ? UA_FIELDENCODING_RAWDATA : UA_FIELDENCODING_VARIANT;
+    UA_DateTime ts = 1000 * UA_DATETIME_SEC;
+    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, targetId, UA_ACCESSLEVELMASK_READ |
+                                                 UA_ACCESSLEVELMASK_WRITE), UA_STATUSCODE_GOOD);
+    reader->config.sessionId = newSession();
+    ck_assert_int_ne(receiveTimestamp(encoding, false, 1, 10, ts), ts);
+} END_TEST
+
 START_TEST(FirstPacketStartsReader) {
     /* Only the waiting reader enters its state machine. */
     waitForFirstPacket();
@@ -1542,6 +1613,8 @@ int main(void) {
     tcase_add_loop_test(tc, FallbackQualityAndInitialDefault, 0, 3);
     tcase_add_loop_test(tc, StateChangesUpdateTargetsOnce, 0, 9);
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
+    tcase_add_test(tc, SharedMessageTimestamp);
+    tcase_add_loop_test(tc, SharedTimestampWithoutPermission, 0, 2);
     tcase_add_test(tc, FirstPacketStartsReader);
     tcase_add_test(tc, FailedReaderActivation);
     tcase_add_loop_test(tc, WireGroupFilter, 0, 2);

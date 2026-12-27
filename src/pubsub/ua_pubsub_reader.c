@@ -1100,13 +1100,21 @@ storeLastUsableValue(UA_DataSetReader *reader, size_t index, const UA_DataValue 
  * needs temporary storage. A failed target write is local to this target. */
 static UA_StatusCode
 writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
-            const UA_DataValue *field) {
+            const UA_DataSetMessageHeader *header, const UA_DataValue *field) {
     const UA_FieldTargetDataType *tv =
         &reader->config.subscribedDataSet.target.targetVariables[index];
     UA_WriteValue wv;
     UA_WriteValue_init(&wv);
     wv.attributeId = tv->attributeId;
     wv.value = *field;
+
+    /* Variant and RawData fields share the timestamp of the DataSetMessage */
+    UA_Boolean sharedTimestamp = header->timestampEnabled &&
+        header->fieldEncoding != UA_FIELDENCODING_DATAVALUE;
+    if(sharedTimestamp) {
+        wv.value.hasSourceTimestamp = true;
+        wv.value.sourceTimestamp = header->timestamp;
+    }
 
     UA_DataValue owned;
     UA_DataValue_init(&owned);
@@ -1141,6 +1149,12 @@ writeTarget(UA_PubSubManager *psm, UA_DataSetReader *reader, size_t index,
     }
 
     res = writeTargetValue(psm->drv.server, &wv, UA_WRITE_SERVICE);
+    if(usable && sharedTimestamp && (res == UA_STATUSCODE_BADWRITENOTSUPPORTED ||
+                                     res == UA_STATUSCODE_BADUSERACCESSDENIED)) {
+        /* The session may lack TimestampWrite. The value is still written. */
+        wv.value.hasSourceTimestamp = false;
+        res = writeTargetValue(psm->drv.server, &wv, UA_WRITE_SERVICE);
+    }
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_INFO_PUBSUB(psm->logging, reader, "Error writing field %u: %s",
                            (unsigned)index, UA_StatusCode_name(res));
@@ -1174,7 +1188,7 @@ deliverMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr, UA_DataSetMessage *
         size_t index = deltaFrame ? msg->data.deltaFrameFields[i].index : i;
         const UA_DataValue *field = deltaFrame ? &msg->data.deltaFrameFields[i].value :
             &msg->data.keyFrameFields[i];
-        UA_StatusCode res = writeTarget(psm, dsr, index, field);
+        UA_StatusCode res = writeTarget(psm, dsr, index, &msg->header, field);
         if(!dsr->processing)
             return false;
         if(res != UA_STATUSCODE_GOOD) {
