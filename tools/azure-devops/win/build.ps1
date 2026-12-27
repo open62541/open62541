@@ -13,7 +13,7 @@ if ($env:CC_SHORTNAME -eq "mingw" -or $env:CC_SHORTNAME -eq "clang-mingw") {
     $env:PATH = ($env:PATH.Split(';') | Where-Object { $_ -ne 'C:\Program Files\Git\bin' }) -join ';'
     $env:PATH = ($env:PATH.Split(';') | Where-Object { $_ -ne 'C:\Program Files\Git\usr\bin' }) -join ';'
     # Add mingw to path so that CMake finds e.g. clang
-    $env:PATH = "$env:MSYS2_ROOT\mingw64\bin;$env:PATH"
+    $env:PATH = "$env:MSYS2_ROOT\ucrt64\bin;$env:PATH"
     [System.Environment]::SetEnvironmentVariable('Path', $path, 'Machine')
 }
 
