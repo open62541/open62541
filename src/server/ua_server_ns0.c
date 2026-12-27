@@ -284,6 +284,21 @@ createNS0_base(UA_Server *server) {
 /* Data Sources */
 /****************/
 
+UA_StatusCode
+applyIndexRange(UA_DataValue *value, const UA_NumericRange *range) {
+    if(!range)
+        return UA_STATUSCODE_GOOD;
+
+    UA_Variant selection;
+    UA_StatusCode res = UA_Variant_copyRange(&value->value, &selection, *range);
+    UA_Variant_clear(&value->value);
+    if(res == UA_STATUSCODE_GOOD)
+        value->value = selection;
+    else
+        value->hasValue = false;
+    return res;
+}
+
 static UA_StatusCode
 writeStatus(UA_Server *server, const UA_NodeId *sessionId,
             void *sessionContext, const UA_NodeId *nodeId,
@@ -321,12 +336,6 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
            const UA_NumericRange *range, UA_DataValue *value) {
     UA_EventLoop *el = server->config.eventLoop;
 
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
-
     if(sourceTimestamp) {
         value->hasSourceTimestamp = true;
         value->sourceTimestamp = el->dateTime_now(el);
@@ -346,7 +355,7 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         value->value.data = shutdown;
         value->value.type = &UA_TYPES[UA_TYPES_UINT32];
         value->hasValue = true;
-        return UA_STATUSCODE_GOOD;
+        return applyIndexRange(value, range);
     }
 
     case UA_NS0ID_SERVER_SERVERSTATUS_STATE: {
@@ -358,7 +367,7 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         value->value.data = state;
         value->value.type = &UA_TYPES[UA_TYPES_SERVERSTATE];
         value->hasValue = true;
-        return UA_STATUSCODE_GOOD;
+        return applyIndexRange(value, range);
     }
 
     case UA_NS0ID_SERVER_SERVERSTATUS: {
@@ -379,7 +388,11 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
         value->value.data = statustype;
         value->value.type = &UA_TYPES[UA_TYPES_SERVERSTATUSDATATYPE];
         value->hasValue = true;
-        return UA_BuildInfo_copy(&server->config.buildInfo, &statustype->buildInfo);
+        UA_StatusCode res =
+            UA_BuildInfo_copy(&server->config.buildInfo, &statustype->buildInfo);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        return applyIndexRange(value, range);
     }
 
     case UA_NS0ID_SERVER_SERVERSTATUS_BUILDINFO:
@@ -430,7 +443,10 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
     }
 
     value->hasValue = true;
-    return UA_copy(data, value->value.data, value->value.type);
+    UA_StatusCode res = UA_copy(data, value->value.data, value->value.type);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return applyIndexRange(value, range);
 }
 
 #ifdef UA_GENERATED_NAMESPACE_ZERO
@@ -439,12 +455,6 @@ readServiceLevel(UA_Server *server, const UA_NodeId *sessionId, void *sessionCon
                  const UA_NodeId *nodeId, void *nodeContext, UA_Boolean includeSourceTimeStamp,
                  const UA_NumericRange *range, UA_DataValue *value) {
     UA_EventLoop *el = server->config.eventLoop;
-
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
 
     value->value.type = &UA_TYPES[UA_TYPES_BYTE];
     value->value.arrayLength = 0;
@@ -460,7 +470,7 @@ readServiceLevel(UA_Server *server, const UA_NodeId *sessionId, void *sessionCon
         value->hasSourceTimestamp = true;
         value->sourceTimestamp = el->dateTime_now(el);
     }
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
@@ -468,12 +478,6 @@ readAuditing(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
              const UA_NodeId *nodeId, void *nodeContext, UA_Boolean includeSourceTimeStamp,
              const UA_NumericRange *range, UA_DataValue *value) {
     UA_EventLoop *el = server->config.eventLoop;
-
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
 
     value->value.type = &UA_TYPES[UA_TYPES_BOOLEAN];
     value->value.arrayLength = 0;
@@ -489,7 +493,7 @@ readAuditing(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
         value->hasSourceTimestamp = true;
         value->sourceTimestamp = el->dateTime_now(el);
     }
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 #endif
 
@@ -503,11 +507,6 @@ readNamespaces(UA_Server *server, const UA_NodeId *sessionId, void *sessionConte
     /* ensure that the uri for ns1 is set up from the app description */
     setupNs1Uri(server);
 
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
     UA_StatusCode retval;
     retval = UA_Variant_setArrayCopy(&value->value, server->namespaces,
                                      server->namespacesSize, &UA_TYPES[UA_TYPES_STRING]);
@@ -518,7 +517,7 @@ readNamespaces(UA_Server *server, const UA_NodeId *sessionId, void *sessionConte
         value->hasSourceTimestamp = true;
         value->sourceTimestamp = el->dateTime_now(el);
     }
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
@@ -566,12 +565,6 @@ readCurrentTime(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
                 const UA_NumericRange *range, UA_DataValue *value) {
     UA_EventLoop *el = server->config.eventLoop;
 
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
-
     UA_DateTime currentTime = el->dateTime_now(el);
     UA_StatusCode retval = UA_Variant_setScalarCopy(&value->value, &currentTime,
                                                     &UA_TYPES[UA_TYPES_DATETIME]);
@@ -582,7 +575,7 @@ readCurrentTime(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
         value->hasSourceTimestamp = true;
         value->sourceTimestamp = currentTime;
     }
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 #ifdef UA_GENERATED_NAMESPACE_ZERO
@@ -634,7 +627,9 @@ readOperationLimits(UA_Server *server, const UA_NodeId *sessionId, void *session
         default:
             retval = UA_STATUSCODE_BADNOTSUPPORTED;
     }
-    return retval;
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
@@ -642,12 +637,6 @@ readMinSamplingInterval(UA_Server *server, const UA_NodeId *sessionId, void *ses
                const UA_NodeId *nodeid, void *nodeContext, UA_Boolean includeSourceTimeStamp,
                const UA_NumericRange *range, UA_DataValue *value) {
     UA_EventLoop *el = server->config.eventLoop;
-
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
 
     UA_StatusCode retval;
     UA_Duration minInterval;
@@ -664,7 +653,7 @@ readMinSamplingInterval(UA_Server *server, const UA_NodeId *sessionId, void *ses
         value->hasSourceTimestamp = true;
         value->sourceTimestamp = el->dateTime_now(el);
     }
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 #endif
 

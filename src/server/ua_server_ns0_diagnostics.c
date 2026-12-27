@@ -124,8 +124,10 @@ readSubscriptionDiagnostics(UA_Server *server,
 
     void *content = (void*)(((uintptr_t)&sddt) + memberOffset);
     res = UA_Variant_setScalarCopy(&value->value, content, memberType);
-    if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
+    if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
         value->hasValue = true;
+        res = applyIndexRange(value, range);
+    }
 
     UA_SubscriptionDiagnosticsDataType_clear(&sddt);
     UA_QualifiedName_clear(&bn);
@@ -172,7 +174,7 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
                         &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]);
 
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 void
@@ -345,7 +347,7 @@ readSessionDiagnosticsArray(UA_Server *server,
                         &UA_TYPES[UA_TYPES_SESSIONDIAGNOSTICSDATATYPE]);
 
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 static void
@@ -451,8 +453,10 @@ readSessionDiagnostics(UA_Server *server,
         content = *(void**)((uintptr_t)content + sizeof(size_t));
         res = UA_Variant_setArrayCopy(&value->value, content, len, type);
     }
-    if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
+    if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
         value->hasValue = true;
+        res = applyIndexRange(value, range);
+    }
 
     if(securityDiagnostics)
         UA_SessionSecurityDiagnosticsDataType_clear(&data.ssddt);
@@ -494,7 +498,7 @@ readSessionSecurityDiagnostics(UA_Server *server,
                         &UA_TYPES[UA_TYPES_SESSIONSECURITYDIAGNOSTICSDATATYPE]);
 
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 void
@@ -552,12 +556,6 @@ UA_StatusCode
 readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                 const UA_NodeId *nodeId, void *nodeContext, UA_Boolean sourceTimestamp,
                 const UA_NumericRange *range, UA_DataValue *value) {
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
-
     if(sourceTimestamp) {
         UA_EventLoop *el = server->config.eventLoop;
         value->hasSourceTimestamp = true;
@@ -620,8 +618,10 @@ readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
     }
 
     UA_StatusCode res = UA_Variant_setScalarCopy(&value->value, data, type);
-    if(res == UA_STATUSCODE_GOOD)
+    if(res == UA_STATUSCODE_GOOD) {
         value->hasValue = true;
+        res = applyIndexRange(value, range);
+    }
 
     unlockServer(server);
     return res;
