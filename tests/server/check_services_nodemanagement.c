@@ -2186,23 +2186,142 @@ START_TEST(AddReferences_SelfReferences_batch) {
     ck_assert_uint_eq(response.results[2], UA_STATUSCODE_GOOD);
     UA_AddReferencesResponse_clear(&response);
 
-    /* Browse omits remote targets; neither rejected local reference is present. */
+    /* Only the remote reference is present. Its target has no local attributes. */
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = sourceId;
     bd.referenceTypeId = refTypeId;
     bd.browseDirection = UA_BROWSEDIRECTION_BOTH;
+    bd.resultMask = UA_BROWSERESULTMASK_ALL;
     UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
     ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(br.referencesSize, 0);
+    ck_assert_uint_eq(br.referencesSize, 1);
+    UA_ReferenceDescription *rd = &br.references[0];
+    ck_assert(UA_ExpandedNodeId_equal(&rd->nodeId, &items[2].targetNodeId));
+    ck_assert(UA_NodeId_equal(&rd->referenceTypeId, &refTypeId));
+    ck_assert_uint_eq(rd->isForward, (UA_Boolean)_i);
+    ck_assert_uint_eq(rd->nodeClass, UA_NODECLASS_UNSPECIFIED);
+    ck_assert_uint_eq(rd->browseName.name.length, 0);
     UA_BrowseResult_clear(&br);
 
-    /* Successful deletion confirms the remote reference was actually stored
-     * in the requested direction, rather than silently ignored. */
     UA_StatusCode st = UA_Server_deleteReference(server, sourceId, refTypeId,
                                                  (UA_Boolean)_i,
                                                  items[2].targetNodeId, false);
     ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(br.referencesSize, 0);
+    UA_BrowseResult_clear(&br);
+} END_TEST
+
+/* Reproduction from PR #8886: add, browse and delete a remote reference, with
+ * each edit repeated. */
+START_TEST(RemoteReference_repeatedAddAndDelete) {
+    UA_NodeId sourceId = addObjInstance(UA_NS0ID(OBJECTSFOLDER), "remoteRepeat");
+    UA_ExpandedNodeId remote = UA_EXPANDEDNODEID_NUMERIC(1, 7001);
+    remote.serverIndex = 1;
+
+    ck_assert_uint_eq(UA_Server_addReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                             remote, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                             remote, true),
+                      UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED);
+
+    /* The reference is reported once, independent of the result mask */
+    const UA_UInt32 masks[2] = {UA_BROWSERESULTMASK_NONE, UA_BROWSERESULTMASK_ALL};
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = sourceId;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    for(size_t i = 0; i < 2; i++) {
+        bd.resultMask = masks[i];
+        UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+        ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(br.referencesSize, 1);
+        ck_assert(UA_ExpandedNodeId_equal(&br.references[0].nodeId, &remote));
+        UA_BrowseResult_clear(&br);
+    }
+
+    ck_assert_uint_eq(UA_Server_deleteReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                                true, remote, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, sourceId, UA_NS0ID(HASCOMPONENT),
+                                                true, remote, true),
+                      UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED);
+} END_TEST
+
+/* A remote HasProperty parent has an unknown NodeClass. It must not be taken
+ * for the parent Method of an argument property. */
+START_TEST(AddNode_RemoteParentKeepsVariableDynamic) {
+    UA_NodeId varId;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    ck_assert_uint_eq(UA_Server_addNode_begin(
+        server, UA_NODECLASS_VARIABLE, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+        UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "RemoteParentVar"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES],
+        NULL, &varId), UA_STATUSCODE_GOOD);
+    UA_ExpandedNodeId parent = UA_EXPANDEDNODEID_NUMERIC(1, 1000);
+    parent.serverIndex = 1;
+    ck_assert_uint_eq(UA_Server_addReference(server, varId, UA_NS0ID(HASPROPERTY),
+                                             parent, false), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addNode_finish(server, varId), UA_STATUSCODE_GOOD);
+
+    lockServer(server);
+    const UA_Node *node = UA_NODESTORE_GET(server, &varId);
+    ck_assert_ptr_nonnull(node);
+    UA_Boolean isDynamic = node->variableNode.isDynamic;
+    UA_NODESTORE_RELEASE(server, node);
+    unlockServer(server);
+    ck_assert(isDynamic);
+} END_TEST
+
+/* Stored remote targets are returned once each across BrowseNext. Few targets
+ * are stored in an array, many in a tree. */
+START_TEST(Browse_StoredRemoteTargets_paged) {
+    const UA_UInt32 targets = (_i == 0) ? 3 : 40;
+    UA_NodeId sourceId = addObjInstance(UA_NS0ID(OBJECTSFOLDER), "remotePaged");
+    UA_NodeId refTypeId = registerRefType("HasRemotePaged", "IsRemotePagedOf");
+    for(UA_UInt32 i = 0; i < targets; i++) {
+        /* String identifiers need a deep copy in the continuation point */
+        char id[32];
+        snprintf(id, sizeof(id), "remote-target-%u", (unsigned)i);
+        UA_ExpandedNodeId target = UA_EXPANDEDNODEID_STRING(1, id);
+        target.serverIndex = i + 1;
+        ck_assert_uint_eq(UA_Server_addReference(server, sourceId, refTypeId,
+                                                 target, true), UA_STATUSCODE_GOOD);
+    }
+    /* Mix in a local target */
+    ck_assert_uint_eq(UA_Server_addReference(server, sourceId, refTypeId,
+                                             UA_NS0EXID(VIEWSFOLDER), true),
+                      UA_STATUSCODE_GOOD);
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = sourceId;
+    bd.referenceTypeId = refTypeId;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.resultMask = UA_BROWSERESULTMASK_ALL;
+
+    UA_Boolean seen[41] = {false};
+    UA_UInt32 total = 0;
+    UA_BrowseResult br = UA_Server_browse(server, 1, &bd);
+    while(true) {
+        ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(br.referencesSize, 1);
+        UA_UInt32 index = br.references[0].nodeId.serverIndex;
+        ck_assert_uint_le(index, targets);
+        ck_assert(!seen[index]);
+        seen[index] = true;
+        total++;
+        if(br.continuationPoint.length == 0)
+            break;
+        UA_BrowseResult next =
+            UA_Server_browseNext(server, false, &br.continuationPoint);
+        UA_BrowseResult_clear(&br);
+        br = next;
+    }
+    UA_BrowseResult_clear(&br);
+    ck_assert_uint_eq(total, targets + 1);
 } END_TEST
 
 START_TEST(DeleteReference_InvalidRefType_rejected) {
@@ -3924,6 +4043,9 @@ int main(void) {
     tcase_add_loop_test(tc_addreferences, AddReference_SourceEqualsTarget_rejected, 0, 2);
     tcase_add_loop_test(tc_addreferences, AddReference_SourceEqualsTarget_unknownNode_rejected, 0, 2);
     tcase_add_loop_test(tc_addreferences, AddReferences_SelfReferences_batch, 0, 2);
+    tcase_add_loop_test(tc_addreferences, Browse_StoredRemoteTargets_paged, 0, 2);
+    tcase_add_test(tc_addreferences, RemoteReference_repeatedAddAndDelete);
+    tcase_add_test(tc_addreferences, AddNode_RemoteParentKeepsVariableDynamic);
     tcase_add_test(tc_addreferences, DeleteReference_InvalidRefType_rejected);
     tcase_add_test(tc_addreferences, DeleteReference_SourceNodeUnknown_rejected);
     tcase_add_test(tc_addreferences, DeleteReference_BidirectionalSecondDirection);
