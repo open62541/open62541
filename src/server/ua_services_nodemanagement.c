@@ -2910,6 +2910,9 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
                                       item->isForward, &item->targetNodeId, 0, false);
             firstChanged = false;
         }
+    } else if(firstExisted) {
+        /* A remote target has no second direction to add */
+        *retval = UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED;
     }
 
  cleanup:

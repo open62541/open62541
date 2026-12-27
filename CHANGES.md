@@ -201,6 +201,7 @@ added with `UA_Server_addReference` or the AddReferences service. Only the
 ExpandedNodeId, reference type and direction are set. The NodeClass of a remote
 target is unknown, so it is returned regardless of the `nodeClassMask`. Check
 `UA_ExpandedNodeId_isLocal` before using the target as a local NodeId.
+Adding such a reference again returns `Bad_DuplicateReferenceNotAllowed`.
 
 ### Optional Nodestore callbacks for editing and browsing references
 
