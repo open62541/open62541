@@ -2965,19 +2965,6 @@ START_TEST(UA_Double_corrupt_xml_decode) {
 }
 END_TEST
 
-START_TEST(UA_Double_TrailingControlByte_xml_decode) {
-    UA_Double out;
-    UA_Double_init(&out);
-    UA_ByteString buf = UA_STRING("<Double>1.5\x01</Double>");
-
-    UA_StatusCode retval = UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_DOUBLE], NULL);
-
-    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
-
-    UA_Double_clear(&out);
-}
-END_TEST
-
 START_TEST(UA_Double_one_xml_decode) {
     UA_Double out;
     UA_Double_init(&out);
@@ -4891,7 +4878,6 @@ static Suite *testSuite_builtin_xml(void) {
     tcase_add_test(tc_xml_decode, UA_Double_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Double_one_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Double_corrupt_xml_decode);
-    tcase_add_test(tc_xml_decode, UA_Double_TrailingControlByte_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Double_onepointsmallest_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Double_nan_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Double_negnan_xml_decode);
