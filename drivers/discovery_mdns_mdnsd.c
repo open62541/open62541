@@ -116,6 +116,11 @@ typedef struct ServerOnNetworkRecord {
     UA_UInt32 ttl;          /* Local: the interval before sending again */
 } ServerOnNetworkRecord;
 
+typedef struct MdnsSendConnection {
+    LIST_ENTRY(MdnsSendConnection) listPointers;
+    uintptr_t connectionId;
+} MdnsSendConnection;
+
 typedef struct {
     UA_MdnsDriver mdns;
 
@@ -124,7 +129,8 @@ typedef struct {
     mdns_daemon_t *mdnsDaemon;
 
     UA_ConnectionManager *cm;
-    uintptr_t mdnsSendConnection;
+    LIST_HEAD(, MdnsSendConnection) mdnsSendConnections;
+    size_t mdnsSendConnectionsSize;
     uintptr_t mdnsRecvConnections[UA_MAXMDNSRECVSOCKETS];
     size_t mdnsRecvConnectionsSize;
     UA_UInt64 sendCallbackId;
@@ -542,7 +548,7 @@ processRecord(const struct resource *r, void *data) {
 static void
 flushMulticastMessages(MdnsdDriver *md) {
     UA_ConnectionManager *cm = md->cm;
-    if(!cm || md->mdnsSendConnection == 0)
+    if(!cm || md->mdnsSendConnectionsSize == 0)
         return;
 
     struct message mm;
@@ -555,14 +561,18 @@ flushMulticastMessages(MdnsdDriver *md) {
         char* buf = (char*)message_packet(&mm);
         if(len <= 0)
             continue;
-        UA_ByteString sendBuf = UA_BYTESTRING_NULL;
-        UA_StatusCode rv = cm->allocNetworkBuffer(cm, md->mdnsSendConnection,
-                                                  &sendBuf, (size_t)len);
-        if(rv != UA_STATUSCODE_GOOD)
-            continue;
-        memcpy(sendBuf.data, buf, sendBuf.length);
-        cm->sendWithConnection(cm, md->mdnsSendConnection,
-                               &UA_KEYVALUEMAP_NULL, &sendBuf);
+        MdnsSendConnection *sendConnection;
+        LIST_FOREACH(sendConnection, &md->mdnsSendConnections, listPointers) {
+            uintptr_t connectionId = sendConnection->connectionId;
+            UA_ByteString sendBuf = UA_BYTESTRING_NULL;
+            UA_StatusCode rv = cm->allocNetworkBuffer(cm, connectionId,
+                                                      &sendBuf, (size_t)len);
+            if(rv != UA_STATUSCODE_GOOD)
+                continue;
+            memcpy(sendBuf.data, buf, sendBuf.length);
+            cm->sendWithConnection(cm, connectionId, &UA_KEYVALUEMAP_NULL,
+                                   &sendBuf);
+        }
     }
 }
 
@@ -975,7 +985,24 @@ static void
 addConnection(MdnsdDriver *md, uintptr_t connectionId,
               UA_Boolean recv) {
     if(!recv) {
-        md->mdnsSendConnection = connectionId;
+        MdnsSendConnection *sendConnection;
+        LIST_FOREACH(sendConnection, &md->mdnsSendConnections, listPointers) {
+            if(sendConnection->connectionId == connectionId)
+                return;
+        }
+
+        sendConnection = (MdnsSendConnection*)
+            UA_malloc(sizeof(MdnsSendConnection));
+        if(!sendConnection) {
+            UA_LOG_ERROR(md->logging, UA_LOGCATEGORY_DISCOVERY,
+                         "mDNS: Could not track UDP multicast send connection");
+            md->cm->closeConnection(md->cm, connectionId);
+            return;
+        }
+
+        sendConnection->connectionId = connectionId;
+        LIST_INSERT_HEAD(&md->mdnsSendConnections, sendConnection, listPointers);
+        md->mdnsSendConnectionsSize++;
         return;
     }
     size_t freeIdx = UA_MAXMDNSRECVSOCKETS;
@@ -995,8 +1022,13 @@ addConnection(MdnsdDriver *md, uintptr_t connectionId,
 
 static void
 removeConnection(MdnsdDriver *md, uintptr_t connectionId) {
-    if(md->mdnsSendConnection == connectionId) {
-        md->mdnsSendConnection = 0;
+    MdnsSendConnection *sendConnection;
+    LIST_FOREACH(sendConnection, &md->mdnsSendConnections, listPointers) {
+        if(sendConnection->connectionId != connectionId)
+            continue;
+        LIST_REMOVE(sendConnection, listPointers);
+        UA_free(sendConnection);
+        md->mdnsSendConnectionsSize--;
         return;
     }
     for(size_t i = 0; i < UA_MAXMDNSRECVSOCKETS; i++) {
@@ -1010,7 +1042,7 @@ removeConnection(MdnsdDriver *md, uintptr_t connectionId) {
 
 static UA_Boolean
 allConnectionsClosed(MdnsdDriver *md) {
-    if(md->mdnsSendConnection != 0)
+    if(md->mdnsSendConnectionsSize != 0)
         return false;
     for(size_t i = 0; i < UA_MAXMDNSRECVSOCKETS; i++) {
         if(md->mdnsRecvConnections[i] != 0)
@@ -1055,8 +1087,116 @@ sendsMessages(const MdnsdDriver *md) {
 static UA_Boolean
 connectionMissing(const MdnsdDriver *md) {
     if(sendsMessages(md))
-        return md->mdnsSendConnection == 0;
+        return md->mdnsSendConnectionsSize == 0;
     return md->listen && md->mdnsRecvConnectionsSize == 0;
+}
+
+#if defined(UA_HAS_GETIFADDR)
+
+#define UA_MDNS_MAX_SEND_INTERFACES 64
+
+/* Accept IPv4 unicast addresses that can source mDNS traffic. Reject
+ * 0.0.0.0/8 and link-local 169.254.0.0/16 (APIPA) addresses. */
+static const struct in_addr *
+getUsableIPv4(const struct sockaddr *sa) {
+    if(!sa || sa->sa_family != AF_INET)
+        return NULL;
+    const struct in_addr *in = &((const struct sockaddr_in*)sa)->sin_addr;
+    UA_UInt32 addr = ntohl(in->s_addr);
+    if((addr & 0xFF000000u) == 0 ||          /* 0.0.0.0/8 */
+       (addr & 0xFFFF0000u) == 0xA9FE0000u)  /* 169.254.0.0/16 */
+        return NULL;
+    return in;
+}
+
+/* Open a send connection for the interface address unless it was already
+ * opened during this enumeration */
+static void
+openSendConnectionForInterface(MdnsdDriver *md, UA_KeyValueMap *kvm,
+                               size_t ifaceIdx, const struct in_addr *in,
+                               UA_UInt32 *opened, size_t *openedSize) {
+    for(size_t i = 0; i < *openedSize; i++) {
+        if(opened[i] == in->s_addr)
+            return;
+    }
+
+    char sourceAddr[INET_ADDRSTRLEN];
+    if(!inet_ntop(AF_INET, in, sourceAddr, INET_ADDRSTRLEN))
+        return;
+    if(*openedSize >= UA_MDNS_MAX_SEND_INTERFACES) {
+        UA_LOG_WARNING(md->logging, UA_LOGCATEGORY_DISCOVERY,
+                       "mDNS: More than %u usable interfaces. Skipping '%s'",
+                       (unsigned)UA_MDNS_MAX_SEND_INTERFACES, sourceAddr);
+        return;
+    }
+
+    UA_String ifaceAddr = UA_STRING(sourceAddr);
+    UA_Variant_setScalar(&kvm->map[ifaceIdx].value, &ifaceAddr,
+                         &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode res =
+        md->cm->openConnection(md->cm, kvm, md->mdns.drv.server, md,
+                               MulticastDiscoverySendCallback);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_WARNING(md->logging, UA_LOGCATEGORY_DISCOVERY,
+                       "mDNS: Could not create the UDP multicast send "
+                       "connection for '%s'", sourceAddr);
+        return;
+    }
+    UA_LOG_INFO(md->logging, UA_LOGCATEGORY_DISCOVERY,
+                "mDNS: UDP multicast send connection created for '%s'",
+                sourceAddr);
+    opened[(*openedSize)++] = in->s_addr;
+}
+
+#endif
+
+/* Open a send connection on every usable IPv4 interface (up, multicast-capable,
+ * not loopback). Returns the number of connections whose opening was
+ * successfully initiated. Zero lets the caller fall back to the default
+ * interface, also on platforms without getifaddrs. */
+static size_t
+createMultiSendConnections(MdnsdDriver *md, UA_KeyValueMap *kvm) {
+#if !defined(UA_HAS_GETIFADDR)
+    (void)md;
+    (void)kvm;
+    return 0;
+#else
+    UA_UInt32 opened[UA_MDNS_MAX_SEND_INTERFACES];
+    size_t openedSize = 0;
+
+    /* The caller reserves one free slot in the map for the interface */
+    size_t ifaceIdx = kvm->mapSize;
+    kvm->map[ifaceIdx].key = UA_QUALIFIEDNAME(0, "interface");
+    kvm->mapSize++;
+
+    struct ifaddrs *ifaddr = NULL;
+    if(getifaddrs(&ifaddr) == -1) {
+        UA_LOG_WARNING(md->logging, UA_LOGCATEGORY_DISCOVERY,
+                       "mDNS: Could not enumerate the network interfaces");
+        ifaddr = NULL;
+    }
+    for(struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if(!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+# ifdef IFF_RUNNING
+        if(!(ifa->ifa_flags & IFF_RUNNING))
+            continue;
+# endif
+# ifdef IFF_MULTICAST
+        if(!(ifa->ifa_flags & IFF_MULTICAST))
+            continue;
+# endif
+        const struct in_addr *in = getUsableIPv4(ifa->ifa_addr);
+        if(in)
+            openSendConnectionForInterface(md, kvm, ifaceIdx, in,
+                                           opened, &openedSize);
+    }
+    if(ifaddr)
+        freeifaddrs(ifaddr);
+
+    kvm->mapSize--;
+    return openedSize;
+#endif
 }
 
 /* Create multicast 224.0.0.251:5353 socket */
@@ -1126,14 +1266,23 @@ createMulticastSocket(MdnsdDriver *md) {
                          "mDNS: Could not create the UDP multicast listen connection");
     }
 
-    /* Open the send connection */
+    /* Open the send connection(s). If no interface is configured, send on all
+     * usable interfaces. */
     listen = false;
-    if(sendsMessages(md) && md->mdnsSendConnection == 0) {
-        res = md->cm->openConnection(md->cm, &kvm, md->mdns.drv.server, md,
-                                     MulticastDiscoverySendCallback);
-        if(res != UA_STATUSCODE_GOOD)
-            UA_LOG_ERROR(md->logging, UA_LOGCATEGORY_DISCOVERY,
-                         "mDNS: Could not create the UDP multicast send connection");
+    if(sendsMessages(md) && md->mdnsSendConnectionsSize == 0) {
+        size_t opened = 0;
+        if(md->interfaceName.length == 0)
+            opened = createMultiSendConnections(md, &kvm);
+
+        /* Fall back to the ConnectionManager's default interface if explicit
+         * enumeration is unavailable or no per-interface connection opened. */
+        if(md->interfaceName.length > 0 || opened == 0) {
+            res = md->cm->openConnection(md->cm, &kvm, md->mdns.drv.server, md,
+                                         MulticastDiscoverySendCallback);
+            if(res != UA_STATUSCODE_GOOD)
+                UA_LOG_ERROR(md->logging, UA_LOGCATEGORY_DISCOVERY,
+                             "mDNS: Could not create the UDP multicast send connection");
+        }
     }
 }
 
@@ -1422,8 +1571,11 @@ MdnsdDriver_stop(UA_Driver *drv) {
 
     /* Close the sockets (async) */
     if(md->cm) {
-        if(md->mdnsSendConnection)
-            md->cm->closeConnection(md->cm, md->mdnsSendConnection);
+        MdnsSendConnection *sendConnection, *sendConnectionTmp;
+        LIST_FOREACH_SAFE(sendConnection, &md->mdnsSendConnections,
+                          listPointers, sendConnectionTmp) {
+            md->cm->closeConnection(md->cm, sendConnection->connectionId);
+        }
         for(size_t i = 0; i < UA_MAXMDNSRECVSOCKETS; i++)
             if(md->mdnsRecvConnections[i] != 0)
                 md->cm->closeConnection(md->cm, md->mdnsRecvConnections[i]);
@@ -1615,6 +1767,8 @@ UA_MdnsDriver_Mdnsd(const UA_KeyValueMap params) {
         UA_calloc(1, sizeof(MdnsdDriver));
     if(!md)
         return NULL;
+
+    LIST_INIT(&md->mdnsSendConnections);
 
     /* Copy over the parameters */
     UA_StatusCode res =
