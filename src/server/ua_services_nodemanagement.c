@@ -1033,7 +1033,7 @@ copyChildNode(UA_Server *server,
  errout:
     /* Clean up */
     if(res != UA_STATUSCODE_GOOD)
-        rollbackNode(server, newNodeId);
+        rollbackNode(server, newNodeId, NULL);
     UA_NodeId_clear(&newNodeId);
     return res;
 }
@@ -1387,6 +1387,30 @@ addNode_addRefs(UA_Server *server, const UA_NodeId *nodeId,
                  (session)->context, item));                                    \
 } while(0)
 
+UA_StatusCode
+checkReferenceChange(UA_Server *server, UA_NodeId sourceId, UA_NodeId referenceTypeId,
+                     UA_NodeId targetId, UA_Boolean add) {
+    UA_StatusCode res;
+    UA_Session *session = getServiceSession(server, &res);
+    if(!session)
+        return res;
+    UA_Boolean allowed;
+    if(add) {
+        UA_AddReferencesItem item;
+        UA_AddReferencesItem_init(&item);
+        item.sourceNodeId = sourceId;
+        item.referenceTypeId = referenceTypeId;
+        item.isForward = true;
+        item.targetNodeId.nodeId = targetId;
+        CHECK_NODE_CHANGE(server, session, allowAddReference, &item, allowed);
+    } else {
+        UA_DeleteReferencesItem item = {sourceId, referenceTypeId, true,
+                                        UA_NODEID2EXPANDEDNODEID(targetId), true};
+        CHECK_NODE_CHANGE(server, session, allowDeleteReference, &item, allowed);
+    }
+    return allowed ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADUSERACCESSDENIED;
+}
+
 /* Create the node and add it to the nodestore. But don't typecheck and add
  * references so far */
 UA_StatusCode
@@ -1585,7 +1609,7 @@ addNode_prepare(UA_Server *server, const UA_NodeId *nodeId,
     if(retval == UA_STATUSCODE_GOOD)
         retval = callEarlyConstructors(server, nodeId);
     if(retval != UA_STATUSCODE_GOOD)
-        rollbackNode(server, *nodeId);
+        rollbackNode(server, *nodeId, NULL);
     return retval;
 }
 
@@ -2006,7 +2030,7 @@ Operation_addNode(UA_Server *server,
             recordModelChangeEvent(server, &result->addedNodeId,
                                    UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
         else {
-            rollbackNode(server, result->addedNodeId);
+            rollbackNode(server, result->addedNodeId, NULL);
             UA_NodeId_clear(&result->addedNodeId);
         }
     }
@@ -2677,14 +2701,14 @@ UA_Server_deleteNode(UA_Server *server, const UA_NodeId nodeId,
 
 static UA_StatusCode
 deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
-                   DeleteMode mode) {
+                   DeleteMode mode, const UA_Driver *driver) {
     UA_LOCK_ASSERT(&server->serviceMutex);
     UA_DeleteNodesItem item = {nodeId, deleteReferences};
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     server->modelChangeSuppressionDepth++;
 #endif
     UA_StatusCode retval =
-        deleteNodeOperation_inner(server, &server->adminSession, &item, mode, NULL);
+        deleteNodeOperation_inner(server, &server->adminSession, &item, mode, driver);
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
     UA_assert(server->modelChangeSuppressionDepth > 0);
     server->modelChangeSuppressionDepth--;
@@ -2692,15 +2716,15 @@ deleteNodeInternal(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferen
     return retval;
 }
 
-void
-rollbackNode(UA_Server *server, UA_NodeId nodeId) {
-    deleteNodeInternal(server, nodeId, true, DELETE_ROLLBACK);
+UA_StatusCode
+rollbackNode(UA_Server *server, UA_NodeId nodeId, const UA_Driver *driver) {
+    return deleteNodeInternal(server, nodeId, true, DELETE_ROLLBACK, driver);
 }
 
 UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences) {
-    return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL);
+    return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL, NULL);
 }
 
 /******************/
@@ -3367,7 +3391,7 @@ addCallbackValueSourceVariableNode(UA_Server *server, UA_Boolean lock,
         recordModelChangeEvent(server, outNewNodeId,
                                UA_MODELCHANGESTRUCTUREVERBMASK_NODEADDED);
     else
-        rollbackNode(server, *outNewNodeId);
+        rollbackNode(server, *outNewNodeId, NULL);
 
  cleanup:
     endModelChange(server);

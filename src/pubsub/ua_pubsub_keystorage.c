@@ -585,6 +585,8 @@ UA_PubSubKeyStorage_activateKeyToChannelContext(UA_PubSubManager *psm,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
+    /* The state callbacks can remove the last group that uses the keys */
+    ks->referenceCount++;
     if(!UA_NodeId_isNull(&pubSubGroupId))
         retval = setPubSubGroupEncryptingKey(psm, pubSubGroupId, securityTokenId,
                                              signingKey, encryptKey, keyNonce);
@@ -597,6 +599,7 @@ UA_PubSubKeyStorage_activateKeyToChannelContext(UA_PubSubManager *psm,
                      "Failed to set Encrypting keys with Error: %s",
                      UA_StatusCode_name(retval));
 
+    UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
     return retval;
 }
 
@@ -643,6 +646,7 @@ UA_PubSubKeyStorage_keyRolloverCallback(void *application /* UA_PubSubManager */
     if(ks->currentItem &&
        ks->currentItem != TAILQ_LAST(&ks->keyList, keyListItems)) {
         ks->currentItem = TAILQ_NEXT(ks->currentItem, keyListEntry);
+        ks->referenceCount++; /* The activation enters the application */
         retval = UA_PubSubKeyStorage_activateKeyToChannelContext(psm, UA_NODEID_NULL,
                                                                  ks->securityGroupID);
         if(retval != UA_STATUSCODE_GOOD) {
@@ -650,6 +654,7 @@ UA_PubSubKeyStorage_keyRolloverCallback(void *application /* UA_PubSubManager */
                          "Failed to update keys for security group id '%S'. Reason: '%s'.",
                          ks->securityGroupID, UA_StatusCode_name(retval));
         }
+        UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
     } else if(!UA_String_isEmpty(&ks->sksConfig.endpointUrl) &&
               !ks->sksConfig.requestActive && ks->refetchCallbackId == 0) {
         /* Publishers using a central SKS shall call GetSecurityKeys at a period

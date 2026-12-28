@@ -30,7 +30,7 @@ static UA_INLINE void setup(void) {
 
 static UA_INLINE void teardown(void) {
     UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 /* Configuration validation only needs the EventLoop, without listening for
@@ -45,7 +45,7 @@ setupFileValidation(void) {
 
 static void
 teardownFileValidation(void) {
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 static UA_StatusCode

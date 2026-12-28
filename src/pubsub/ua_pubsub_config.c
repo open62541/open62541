@@ -153,22 +153,17 @@ updatePubSubConfig(UA_PubSubManager *psm,
     }
 
     /* Check if the PubSubManager is in an active state and has connections attached. */
-    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED && psm->connectionsSize > 0) {
+    if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING ||
+       (psm->drv.state != UA_LIFECYCLESTATE_STOPPED && psm->connectionsSize > 0)) {
         UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
                        "[UA_PubSubManager_updatePubSubConfig] PubSub configured and active. "
                        "Disable the PublishSubscribe state before loading a pubsub configuration");
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
-    /* Ensure the PubSubManager is stopped before clearing */
-    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED) {
-        UA_LOG_INFO(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                    "[UA_PubSubManager_updatePubSubConfig] Stopping PubSubManager before loading configuration");
-        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
-    }
-
-    /* Clear the PubSubManager to load a new config.
-     * The PubSubManager is now guaranteed to be stopped. */
+    /* Clear the PubSubManager to load a new config. An empty manager can
+     * keep running, also while the channels of a removed connection close.
+     * New components stay disabled until the hierarchy is complete. */
     UA_StatusCode res = UA_PubSubManager_clear(psm);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -201,6 +196,8 @@ updatePubSubConfig(UA_PubSubManager *psm,
                        "[UA_PubSubManager_updatePubSubConfig] no connection in "
                        "UA_PubSubConfigurationDataType");
         UA_free(publishedDataSetIdent);
+        if(!configurationParameters->enabled && psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
+            UA_PubSubManager_asyncStop(psm);
         return UA_STATUSCODE_GOOD;
     }
 
@@ -220,19 +217,22 @@ updatePubSubConfig(UA_PubSubManager *psm,
         c->config.enabled = params->enabled;
     }
 
-    /* Start with all components disabled, then apply the saved flags once. */
-    if(res == UA_STATUSCODE_GOOD && configurationParameters->enabled) {
-        UA_assert(psm->drv.state == UA_LIFECYCLESTATE_STOPPED);
-        UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STARTED);
-        res = activateConfiguration(psm);
-        if(res != UA_STATUSCODE_GOOD)
-            psm->drv.stop(&psm->drv);
-    }
-
-    /* Open channels may still be closing asynchronously. In that case the
-     * next load clears the stopped configuration before installing its own. */
-    if(res != UA_STATUSCODE_GOOD && psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
+    if(res != UA_STATUSCODE_GOOD) {
         UA_PubSubManager_clear(psm);
+    } else if(configurationParameters->enabled) {
+        /* Start with all components disabled, then apply the saved flags once. */
+        psm->drv.state = UA_LIFECYCLESTATE_STARTED;
+        res = activateConfiguration(psm);
+        /* Open channels may still be closing asynchronously. In that case the
+         * next load clears the stopped configuration before installing its own. */
+        if(res != UA_STATUSCODE_GOOD) {
+            psm->drv.stop(&psm->drv);
+            if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
+                UA_PubSubManager_clear(psm);
+        }
+    } else if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED) {
+        UA_PubSubManager_asyncStop(psm);
+    }
 
     UA_free(publishedDataSetIdent);
     return res;
@@ -335,7 +335,7 @@ rollback:
     {
         UA_PubSubConnection *created = UA_PubSubConnection_find(psm, *connectionIdent);
         if(created)
-            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &created->head);
+            UA_PubSubComponent_remove(psm, &created->head);
     }
     return res;
 }
@@ -449,7 +449,7 @@ rollback:
     {
         UA_WriterGroup *wg = UA_WriterGroup_find(psm, *writerGroupIdent);
         if(wg)
-            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &wg->head);
+            UA_PubSubComponent_remove(psm, &wg->head);
     }
     return res;
 }
@@ -564,7 +564,7 @@ rollback:
     {
         UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, *readerGroupIdent);
         if(rg)
-            UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &rg->head);
+            UA_PubSubComponent_remove(psm, &rg->head);
     }
     return res;
 }
@@ -666,7 +666,7 @@ createDataSetReader(UA_PubSubManager *psm, const UA_DataSetReaderDataType *dsrPa
                      "Create subscribedDataSet failed");
         UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *ident);
         if(dsr)
-            UA_DataSetReader_remove(psm, dsr);
+            UA_PubSubComponent_requestRemove(psm, &dsr->head);
         return res;
     }
 
@@ -720,7 +720,7 @@ createPublishedDataSet(UA_PubSubManager *psm,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    res = UA_PublishedDataSet_create(psm, &config, pdsIdent).addResult;
+    res = UA_Server_addPublishedDataSet(psm->drv.server, &config, pdsIdent).addResult;
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
                      "[UA_PubSubManager_createPublishedDataSet] "
@@ -736,7 +736,7 @@ createPublishedDataSet(UA_PubSubManager *psm,
                      "Creating DataSetFieldConfig failed.");
         UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, *pdsIdent);
         if(pds)
-            UA_PublishedDataSet_remove(psm, pds);
+            UA_PubSubComponent_remove(psm, &pds->head);
     }
 
     return res;

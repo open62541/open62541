@@ -860,6 +860,13 @@ leaveSessionCallback(UA_Server *server, UA_CallbackContext saved) {
     server->sessionPopLimit = saved.sessionLimit;
 }
 
+/* An application callback or an operation in a pushed session is on the call
+ * stack. The code below it can continue to use its data. */
+static UA_INLINE UA_Boolean
+insideCallback(const UA_Server *server) {
+    return server->sessionPopLimit != 0;
+}
+
 #define UA_SESSION_CALLBACK(server, call) do {                       \
     UA_CallbackContext savedContext = enterSessionCallback(server);  \
     (void)(call);                                                    \
@@ -876,6 +883,12 @@ UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
 UA_StatusCode
 checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
                 const UA_Driver *driver);
+
+/* Ask the AccessControl if the current session can add or delete a reference.
+ * This changes nothing. */
+UA_StatusCode
+checkReferenceChange(UA_Server *server, UA_NodeId sourceId, UA_NodeId referenceTypeId,
+                     UA_NodeId targetId, UA_Boolean add);
 
 UA_StatusCode
 deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
@@ -1397,8 +1410,9 @@ UA_StatusCode
 recursiveCallConstructors(UA_Server *server, const UA_NodeId *nodeId,
                           const UA_Node *type);
 
-void
-rollbackNode(UA_Server *server, UA_NodeId nodeId);
+/* Undo registration internally. With a driver, preserve transferred roots. */
+UA_StatusCode
+rollbackNode(UA_Server *server, UA_NodeId nodeId, const UA_Driver *driver);
 
 UA_StatusCode
 finishMethodNode(UA_Server *server, const UA_MethodNode *method,
