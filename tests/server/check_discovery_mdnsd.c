@@ -191,6 +191,7 @@ addDriverInterfaceTests(Suite *s) {
 #if defined(UA_ENABLE_DRIVER_MDNS_MDNSD)
 
 #define TEST_UDP_CAPTURED_MESSAGES 64
+#define TEST_UDP_MAX_SEND_CONNECTIONS 256
 #define TEST_MDNS_RECV_CONNECTION_ID 100
 
 static UA_Server *server;
@@ -208,6 +209,12 @@ typedef struct {
     size_t openedSendConnections;
     size_t openedSendConnectionsWithInterface;
     size_t openedSendConnectionsWithoutInterface;
+    /* Failure injection for send connections */
+    UA_Boolean failSendOpenWithInterface;
+    UA_Boolean failSendOpenWithoutInterface;
+    size_t failedSendOpens;
+    uintptr_t sendConnectionIds[TEST_UDP_MAX_SEND_CONNECTIONS];
+    size_t sendConnectionIdsSize;
     size_t sentMessages;
     size_t sentNonEmptyMessages;
     UA_ByteString lastMessage;
@@ -448,6 +455,17 @@ interceptingOpen(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
     if(!intercept || !listen)
         return UA_STATUSCODE_BADINTERNALERROR;
 
+    const UA_String *interfaceName = (const UA_String*)
+        UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "interface"),
+                                 &UA_TYPES[UA_TYPES_STRING]);
+    UA_Boolean hasInterface = (interfaceName && interfaceName->length > 0);
+    if(!*listen &&
+       ((hasInterface && intercept->failSendOpenWithInterface) ||
+        (!hasInterface && intercept->failSendOpenWithoutInterface))) {
+        intercept->failedSendOpens++;
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    }
+
     uintptr_t connectionId;
     UA_StatusCode res =
         TestConnectionManager_createConnection(cm, application, context,
@@ -459,13 +477,13 @@ interceptingOpen(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
         intercept->openedListenConnections++;
     } else {
         intercept->openedSendConnections++;
-        const UA_String *interfaceName = (const UA_String*)
-            UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "interface"),
-                                     &UA_TYPES[UA_TYPES_STRING]);
-        if(interfaceName && interfaceName->length > 0)
+        if(hasInterface)
             intercept->openedSendConnectionsWithInterface++;
         else
             intercept->openedSendConnectionsWithoutInterface++;
+        if(intercept->sendConnectionIdsSize < TEST_UDP_MAX_SEND_CONNECTIONS)
+            intercept->sendConnectionIds[intercept->sendConnectionIdsSize++] =
+                connectionId;
     }
 
     return TestConnectionManager_inject(cm, connectionId,
@@ -2260,6 +2278,169 @@ START_TEST(MdnsListenOnlyStartsWithoutSendConnection) {
 }
 END_TEST
 
+typedef struct {
+    UA_Server *server;
+    UA_ConnectionManager *cm;
+    TestUdpIntercept *intercept;
+    UA_MdnsDriver *mdns;
+} LocalMdnsServer;
+
+/* Start a server with an announcing mDNS driver on the intercepting UDP
+ * ConnectionManager. The failure flags apply to the send connections opened
+ * during the startup. An empty interfaceName leaves 0:interface unset. */
+static void
+startLocalMdnsServer(LocalMdnsServer *ls, char *interfaceName,
+                     UA_Boolean failSendOpenWithInterface,
+                     UA_Boolean failSendOpenWithoutInterface) {
+    memset(ls, 0, sizeof(LocalMdnsServer));
+    ls->server = UA_Server_newForUnitTest();
+    ck_assert_ptr_ne(ls->server, NULL);
+    UA_ServerConfig *config = UA_Server_getConfig(ls->server);
+    config->serversOnNetworkEnabled = true;
+    config->discoveryNotificationCallback = serverDiscoveryNotificationCallback;
+
+    replaceUdpConnectionManagerFor(ls->server, &ls->cm, &ls->intercept);
+    ls->intercept->failSendOpenWithInterface = failSendOpenWithInterface;
+    ls->intercept->failSendOpenWithoutInterface = failSendOpenWithoutInterface;
+
+    UA_Boolean listen = true;
+    UA_Boolean announce = true;
+    UA_String iface = UA_STRING(interfaceName);
+    UA_KeyValuePair params[3];
+    size_t paramsSize = 2;
+    params[0].key = UA_QUALIFIEDNAME(0, "listen");
+    UA_Variant_setScalar(&params[0].value, &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    params[1].key = UA_QUALIFIEDNAME(0, "announce");
+    UA_Variant_setScalar(&params[1].value, &announce, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    if(iface.length > 0) {
+        params[2].key = UA_QUALIFIEDNAME(0, "interface");
+        UA_Variant_setScalar(&params[2].value, &iface, &UA_TYPES[UA_TYPES_STRING]);
+        paramsSize++;
+    }
+    UA_KeyValueMap paramsMap = {paramsSize, params};
+    ls->mdns = UA_MdnsDriver_Mdnsd(paramsMap);
+    ck_assert_ptr_ne(ls->mdns, NULL);
+    ck_assert_uint_eq(UA_Server_addDriver(ls->server, &ls->mdns->drv),
+                      UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(UA_Server_run_startup(ls->server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(ls->intercept->openedListenConnections, 1);
+}
+
+/* Shut down and check that every tracked connection was closed. The driver
+ * only reaches STOPPED once its send and receive lists are empty. */
+static void
+stopLocalMdnsServer(LocalMdnsServer *ls) {
+    UA_Server_run_shutdown(ls->server);
+    ck_assert_int_eq(ls->mdns->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    for(size_t i = 0; i < ls->intercept->sendConnectionIdsSize; i++) {
+        ck_assert_uint_eq(TestConnectionManager_getCounters(
+                              ls->cm, ls->intercept->sendConnectionIds[i],
+                              NULL, NULL),
+                          UA_STATUSCODE_BADNOTFOUND);
+    }
+    UA_Server_delete(ls->server);
+    clearTestUdpIntercept(&ls->intercept);
+}
+
+START_TEST(MdnsConfiguredInterfaceOpensSingleSendConnection) {
+    LocalMdnsServer ls;
+    startLocalMdnsServer(&ls, "127.0.0.1", false, false);
+    ck_assert_int_eq(ls.mdns->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(ls.intercept->openedSendConnections, 1);
+    ck_assert_uint_eq(ls.intercept->openedSendConnectionsWithInterface, 1);
+    ck_assert_uint_eq(ls.intercept->openedSendConnectionsWithoutInterface, 0);
+    stopLocalMdnsServer(&ls);
+}
+END_TEST
+
+/* Per-interface opens fail. The driver falls back to one send connection
+ * on the default interface of the ConnectionManager. */
+START_TEST(MdnsInterfaceSendOpenFailureFallsBackToDefault) {
+    LocalMdnsServer ls;
+    startLocalMdnsServer(&ls, "", true, false);
+    ck_assert_int_eq(ls.mdns->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(ls.intercept->openedSendConnectionsWithInterface, 0);
+    ck_assert_uint_eq(ls.intercept->openedSendConnectionsWithoutInterface, 1);
+    ck_assert_uint_eq(ls.intercept->openedSendConnections, 1);
+
+    const char *capabilities[] = {"NA"};
+    registerServerOnNetwork(ls.server, "Fallback_test", "opc.tcp://localhost:4840",
+                            capabilities, 1);
+    size_t txCount = 0;
+    ck_assert_uint_eq(TestConnectionManager_getCounters(
+                          ls.cm, ls.intercept->sendConnectionIds[0],
+                          NULL, &txCount),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(txCount, 0);
+    stopLocalMdnsServer(&ls);
+}
+END_TEST
+
+/* No send connection can be opened at all. The driver closes its listen
+ * connection again and does not start. */
+START_TEST(MdnsSendOpenFailureStopsDriver) {
+    LocalMdnsServer ls;
+    startLocalMdnsServer(&ls, "", true, true);
+    ck_assert_int_eq(ls.mdns->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    ck_assert_uint_eq(ls.intercept->openedSendConnections, 0);
+    ck_assert_uint_gt(ls.intercept->failedSendOpens, 0);
+    ck_assert_uint_eq(ls.intercept->sentMessages, 0);
+    ck_assert_uint_eq(TestConnectionManager_getCounters(
+                          ls.cm, TEST_MDNS_RECV_CONNECTION_ID, NULL, NULL),
+                      UA_STATUSCODE_BADNOTFOUND);
+    stopLocalMdnsServer(&ls);
+}
+END_TEST
+
+/* A repeated ESTABLISHED event must not track a send connection twice.
+ * Otherwise the driver would never reach STOPPED during the shutdown. */
+START_TEST(MdnsRepeatedEstablishedDoesNotDuplicateSendConnection) {
+    LocalMdnsServer ls;
+    startLocalMdnsServer(&ls, "", false, false);
+    ck_assert_int_eq(ls.mdns->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_gt(ls.intercept->sendConnectionIdsSize, 0);
+    for(size_t i = 0; i < ls.intercept->sendConnectionIdsSize; i++) {
+        ck_assert_uint_eq(TestConnectionManager_inject(
+                              ls.cm, ls.intercept->sendConnectionIds[i],
+                              UA_CONNECTIONSTATE_ESTABLISHED, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(ls.intercept->openedSendConnections,
+                      ls.intercept->sendConnectionIdsSize);
+    stopLocalMdnsServer(&ls);
+}
+END_TEST
+
+/* Closing all send connections while the driver runs removes them from the
+ * tracking list and opens a new set of send connections. */
+START_TEST(MdnsClosedSendConnectionsAreReopened) {
+    LocalMdnsServer ls;
+    startLocalMdnsServer(&ls, "", false, false);
+    size_t initialSendConnections = ls.intercept->openedSendConnections;
+    ck_assert_uint_gt(initialSendConnections, 0);
+    ck_assert_uint_eq(ls.intercept->sendConnectionIdsSize, initialSendConnections);
+
+    for(size_t i = 0; i < initialSendConnections; i++) {
+        uintptr_t connectionId = ls.intercept->sendConnectionIds[i];
+        ck_assert_uint_eq(TestConnectionManager_inject(
+                              ls.cm, connectionId, UA_CONNECTIONSTATE_CLOSING,
+                              NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(TestConnectionManager_getCounters(ls.cm, connectionId,
+                                                            NULL, NULL),
+                          UA_STATUSCODE_BADNOTFOUND);
+    }
+
+    /* The send connections are reopened once the last one was closed */
+    ck_assert_int_eq(ls.mdns->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(ls.intercept->openedListenConnections, 1);
+    ck_assert_uint_eq(ls.intercept->openedSendConnections,
+                      2 * initialSendConnections);
+    stopLocalMdnsServer(&ls);
+}
+END_TEST
+
 START_TEST(PublicApiFindServersOnNetworkListsRegisteredServers) {
 #ifndef DISCOVERY_TEST_AUTHENTICATED_REGISTER
     return; /* RegisterServer(2) needs an authenticated SecureChannel */
@@ -3379,6 +3560,15 @@ testSuite_DiscoveryMdnsd(void) {
     tcase_add_test(tc_query, MdnsQueryDetailsSendsSrvQueryForTxtOnly);
     tcase_add_test(tc_query, MdnsListenOnlyStartsWithoutSendConnection);
     suite_add_tcase(s, tc_query);
+
+    TCase *tc_send_conns = tcase_create("Send connection management");
+    tcase_add_test(tc_send_conns, MdnsConfiguredInterfaceOpensSingleSendConnection);
+    tcase_add_test(tc_send_conns, MdnsInterfaceSendOpenFailureFallsBackToDefault);
+    tcase_add_test(tc_send_conns, MdnsSendOpenFailureStopsDriver);
+    tcase_add_test(tc_send_conns,
+                   MdnsRepeatedEstablishedDoesNotDuplicateSendConnection);
+    tcase_add_test(tc_send_conns, MdnsClosedSendConnectionsAreReopened);
+    suite_add_tcase(s, tc_send_conns);
 
     TCase *tc_config = tcase_create("Driver config mirroring");
     /* DISABLED: hangs after returning. See git log.
