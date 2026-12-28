@@ -3029,6 +3029,8 @@ START_TEST(managedApplicationUpdateCertificate) {
     initWritableApplication(&app, "App");
     app.supportedPrivateKeyFormats = privateKeyFormats;
     app.supportedPrivateKeyFormatsSize = 2;
+    if(_i == 2) /* The type must fit the RSA key of the certificate */
+        testGroups[2].certificateTypes = &rsaSha256CertificateType;
     ck_assert_uint_eq(UA_GDSReceiver_addManagedApplication(receiver, &app,
                                                            &app.nodeId),
                       UA_STATUSCODE_GOOD);
@@ -3084,7 +3086,7 @@ START_TEST(managedApplicationUpdateCertificate) {
          * CertificateGroup */
         UA_NodeId groupId = findTestGroup(&app.nodeId, 3);
         ck_assert_uint_eq(callManagedUpdateCertificate(
-                              &app.nodeId, &groupId, &eccNistP256CertificateType,
+                              &app.nodeId, &groupId, &rsaSha256CertificateType,
                               &applicationCertificate, NULL, 0, NULL, NULL),
                           UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
         ck_assert_uint_eq(callApplyChanges(&app.nodeId),
