@@ -56,7 +56,6 @@
 
 static UA_Boolean UA_NetworkMessage_ExtendedFlags1Enabled(const UA_NetworkMessage* src);
 static UA_Boolean UA_NetworkMessage_ExtendedFlags2Enabled(const UA_NetworkMessage* src);
-static UA_Boolean UA_DataSetMessageHeader_DataSetFlags2Enabled(const UA_DataSetMessageHeader* src);
 
 static UA_StatusCode
 validateSecurityHeader(const UA_NetworkMessage *nm, UA_Boolean encoding) {
@@ -90,6 +89,46 @@ validateSecurityHeader(const UA_NetworkMessage *nm, UA_Boolean encoding) {
             return UA_STATUSCODE_BADENCODINGERROR;
         }
     }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* One description of the layout serves transmission, sizing and offset tables.
+ * Without a buffer the encoder only counts bytes in encodedSize. An offset
+ * table is filled during that pass. */
+static UA_Boolean
+isSizing(const PubSubEncodeCtx *ctx) {
+    return ctx->ctx.end == NULL;
+}
+
+/* Remember where the next value begins */
+static UA_StatusCode
+recordOffset(PubSubEncodeCtx *ctx, UA_PubSubOffsetType type) {
+    UA_PubSubOffsetTable *ot = ctx->ot;
+    if(!ot || !isSizing(ctx))
+        return UA_STATUSCODE_GOOD;
+    UA_PubSubOffset *offsets = (UA_PubSubOffset*)
+        UA_realloc(ot->offsets, sizeof(UA_PubSubOffset) * (ot->offsetsSize + 1));
+    UA_CHECK_MEM(offsets, return UA_STATUSCODE_BADOUTOFMEMORY);
+    ot->offsets = offsets;
+    UA_PubSubOffset *offset = &offsets[ot->offsetsSize++];
+    memset(offset, 0, sizeof(UA_PubSubOffset));
+    offset->offset = ctx->ctx.encodedSize;
+    offset->offsetType = type;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+encodePadding(PubSubEncodeCtx *ctx, size_t padding) {
+    if(isSizing(ctx)) {
+        if(padding > SIZE_MAX - ctx->ctx.encodedSize)
+            return UA_STATUSCODE_BADENCODINGERROR;
+        ctx->ctx.encodedSize += padding;
+        return UA_STATUSCODE_GOOD;
+    }
+    if(padding > (size_t)(ctx->ctx.end - ctx->ctx.pos))
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+    memset(ctx->ctx.pos, 0, padding);
+    ctx->ctx.pos += padding;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -197,14 +236,18 @@ UA_GroupHeader_encodeBinary(PubSubEncodeCtx *ctx, const UA_NetworkMessage* src) 
     if(src->groupHeader.writerGroupIdEnabled)
         rv |= _ENCODE_BINARY(&src->groupHeader.writerGroupId, UINT16);
 
-    if(src->groupHeader.groupVersionEnabled)
+    if(src->groupHeader.groupVersionEnabled) {
+        rv |= recordOffset(ctx, UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_GROUPVERSION);
         rv |= _ENCODE_BINARY(&src->groupHeader.groupVersion, UINT32);
+    }
 
     if(src->groupHeader.networkMessageNumberEnabled)
         rv |= _ENCODE_BINARY(&src->groupHeader.networkMessageNumber, UINT16);
 
-    if(src->groupHeader.sequenceNumberEnabled)
+    if(src->groupHeader.sequenceNumberEnabled) {
+        rv |= recordOffset(ctx, UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_SEQUENCENUMBER);
         rv |= _ENCODE_BINARY(&src->groupHeader.sequenceNumber, UINT16);
+    }
 
     return rv;
 }
@@ -225,11 +268,15 @@ static UA_StatusCode
 UA_ExtendedNetworkMessageHeader_encodeBinary(PubSubEncodeCtx *ctx,
                                              const UA_NetworkMessage* src) {
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
-    if(src->timestampEnabled)
+    if(src->timestampEnabled) {
+        rv |= recordOffset(ctx, UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_TIMESTAMP);
         rv |= _ENCODE_BINARY(&src->timestamp, DATETIME);
+    }
 
-    if(src->picosecondsEnabled)
+    if(src->picosecondsEnabled) {
+        rv |= recordOffset(ctx, UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_PICOSECONDS);
         rv |= _ENCODE_BINARY(&src->picoseconds, UINT16);
+    }
 
     if(src->promotedFieldsEnabled) {
         /* Size (calculate & encode) */
@@ -287,6 +334,8 @@ UA_SecurityHeader_encodeBinary(PubSubEncodeCtx *ctx,
 UA_StatusCode
 UA_NetworkMessage_encodeHeaders(PubSubEncodeCtx *ctx,
                                 const UA_NetworkMessage* src) {
+    ctx->begin = ctx->ctx.pos;
+
     /* Message Header */
     UA_StatusCode rv = UA_NetworkMessageHeader_encodeBinary(ctx, src);
 
@@ -327,6 +376,28 @@ findEncodingMetaData(const UA_NetworkMessage_EncodingOptions *eo,
     return NULL;
 }
 
+/* Exact ids take precedence, including positional, unassigned writers.
+ * A single default layout may supply missing metadata when decoding. */
+UA_PubSubDecodeSlot
+resolveDecodeSlot(const UA_NetworkMessage_EncodingOptions *eo,
+                  const UA_NetworkMessage *nm, size_t index) {
+    UA_PubSubDecodeSlot slot = {true, findEncodingMetaData(eo, nm, index)};
+    if(slot.metadata || !eo)
+        return slot;
+    slot.selected = false;
+    for(size_t i = 0; i < eo->metaDataSize; i++) {
+        if(eo->metaData[i].dataSetWriterId != 0)
+            continue;
+        if(slot.selected) {
+            slot.metadata = NULL; /* Ambiguous default layouts */
+            break;
+        }
+        slot.selected = true;
+        slot.metadata = &eo->metaData[i];
+    }
+    return slot;
+}
+
 const UA_FieldMetaData *
 getFieldMetaData(const UA_DataSetMessage_EncodingMetaData *emd,
                  size_t index) {
@@ -352,7 +423,8 @@ UA_NetworkMessage_encodePayload(PubSubEncodeCtx *ctx,
             UA_DataSetMessage *dsm = &src->payload.dataSetMessages[i];
             const UA_DataSetMessage_EncodingMetaData *emd =
                 findEncodingMetaData(&ctx->eo, src, i);
-            size_t dsmSize = UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm, 0);
+            size_t dsmSize = isSizing(ctx) ? 0 :
+                UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm);
             /* Spec Table 161: "If the payload size exceeds 65535, the
              * DataSetMessages shall be allocated to separate NetworkMessages."
              * The Sizes field is UInt16, so oversized DSMs are invalid. */
@@ -369,6 +441,18 @@ UA_NetworkMessage_encodePayload(PubSubEncodeCtx *ctx,
         UA_DataSetMessage *dsm = &src->payload.dataSetMessages[i];
         const UA_DataSetMessage_EncodingMetaData *emd =
             findEncodingMetaData(&ctx->eo, src, i);
+        if(emd && emd->dataSetOffset != 0 && !src->payloadHeaderEnabled) {
+            size_t pos = isSizing(ctx) ? ctx->ctx.encodedSize :
+                (size_t)(ctx->ctx.pos - ctx->begin);
+            if(pos > emd->dataSetOffset)
+                return UA_STATUSCODE_BADCONFIGURATIONERROR; /* Overlap */
+            rv = encodePadding(ctx, emd->dataSetOffset - pos);
+            UA_CHECK_STATUS(rv, return rv);
+        }
+
+        /* Not part of the DataSetMessage. A reader describes it alone. */
+        rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETMESSAGE);
+        UA_CHECK_STATUS(rv, return rv);
         rv = UA_DataSetMessage_encodeBinary(ctx, emd, dsm);
         UA_CHECK_STATUS(rv, return rv);
     }
@@ -752,6 +836,7 @@ UA_NetworkMessage_makeSyntheticPayloadHeader(const UA_NetworkMessage_EncodingOpt
 UA_StatusCode
 UA_NetworkMessage_decodeHeaders(PubSubDecodeCtx *ctx,
                                 UA_NetworkMessage *nm) {
+    ctx->begin = ctx->ctx.pos;
     UA_StatusCode rv = UA_NetworkMessageHeader_decodeBinary(ctx, nm);
     UA_CHECK_STATUS(rv, return rv);
 
@@ -774,6 +859,56 @@ UA_NetworkMessage_decodeHeaders(PubSubDecodeCtx *ctx,
     return rv;
 }
 
+/* The other messages can still be found. Leave out only the invalid one. */
+static UA_StatusCode
+dropMessage(PubSubDecodeCtx *ctx, UA_DataSetMessage *dsm, UA_StatusCode res) {
+    if(res == UA_STATUSCODE_GOOD || res == UA_STATUSCODE_BADOUTOFMEMORY)
+        return res;
+    UA_DataSetMessage_clear(dsm);
+    if(ctx->dropped == UA_STATUSCODE_GOOD)
+        ctx->dropped = res;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_Boolean
+hasOffset(const UA_NetworkMessage_EncodingOptions *eo) {
+    for(size_t i = 0; i < eo->metaDataSize; i++) {
+        if(eo->metaData[i].dataSetOffset != 0)
+            return true;
+    }
+    return false;
+}
+
+/* Decode the messages at their DataSetOffset, independent of each other */
+static UA_StatusCode
+decodeAtOffsets(PubSubDecodeCtx *ctx, UA_NetworkMessage *nm) {
+    /* The footer comes after all messages, also those without a reader */
+    size_t payload = (size_t)(ctx->ctx.pos - ctx->begin);
+    size_t end = (size_t)(ctx->ctx.end - ctx->begin);
+    size_t footer = (nm->securityEnabled && nm->securityHeader.securityFooterEnabled) ?
+        nm->securityHeader.securityFooterSize : 0;
+    if(footer > end - payload)
+        return UA_STATUSCODE_BADDECODINGERROR;
+    end -= footer;
+
+    for(size_t i = 0; i < nm->messageCount; i++) {
+        const UA_DataSetMessage_EncodingMetaData *emd = &ctx->eo.metaData[i];
+        size_t offset = emd->dataSetOffset;
+        if(offset == 0)
+            continue;
+        UA_StatusCode res = UA_STATUSCODE_BADDECODINGERROR;
+        if(offset >= payload && offset < end) {
+            ctx->ctx.pos = ctx->begin + offset;
+            res = UA_DataSetMessage_decodeBinary(ctx, emd, &nm->payload.dataSetMessages[i],
+                                                 end - offset);
+        }
+        res = dropMessage(ctx, &nm->payload.dataSetMessages[i], res);
+        UA_CHECK_STATUS(res, return res);
+    }
+    ctx->ctx.pos = ctx->begin + end;
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_StatusCode
 UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
                                 UA_NetworkMessage *nm) {
@@ -790,9 +925,13 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
     UA_CHECK_MEM(nm->payload.dataSetMessages,
                  return UA_STATUSCODE_BADOUTOFMEMORY);
 
+    /* The position of a message without an offset is unknown if other messages
+     * have one */
+    if(!nm->payloadHeaderEnabled && hasOffset(&ctx->eo))
+        return decodeAtOffsets(ctx, nm);
+
     /* Get the payload sizes */
     UA_StatusCode rv = UA_STATUSCODE_GOOD;
-    UA_Boolean sizesDeclared = false;
     size_t dataSetMessageSizes[UA_NETWORKMESSAGE_MAXMESSAGECOUNT];
     if(nm->messageCount == 1) {
         /* Not contained in the message, but can be inferred from the remaining
@@ -810,7 +949,6 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
                 if(size == 0)
                     return UA_STATUSCODE_BADDECODINGERROR;
             }
-            sizesDeclared = true;
         } else {
             /* If no PayloadHeader is defined, then assume the EncodingOptions
              * reflect the DataSetMessages */
@@ -822,14 +960,27 @@ UA_NetworkMessage_decodePayload(PubSubDecodeCtx *ctx,
     /* Decode the DataSetMessages. A size from the PayloadHeader states where
      * the next one begins, however far the decoding got. Part 14, 7.2.4.5.3. */
     for(size_t i = 0; i < nm->messageCount; i++) {
-        const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, nm, i);
+        UA_PubSubDecodeSlot slot = resolveDecodeSlot(&ctx->eo, nm, i);
+        /* Only explicit multi-message payloads have wire lengths. Check
+         * the span even for a message that no reader wants to decode. */
         UA_Byte *dsmBegin = ctx->ctx.pos;
-        rv = UA_DataSetMessage_decodeBinary(ctx, emd,
+        UA_Boolean separable = ctx->skipUnmatched && nm->payloadHeaderEnabled &&
+            nm->messageCount > 1;
+        if(separable && dataSetMessageSizes[i] > (size_t)(ctx->ctx.end - dsmBegin))
+            return UA_STATUSCODE_BADDECODINGERROR;
+        if(separable && !slot.selected) {
+            ctx->ctx.pos = dsmBegin + dataSetMessageSizes[i];
+            continue;
+        }
+        rv = UA_DataSetMessage_decodeBinary(ctx, slot.metadata,
                                             &nm->payload.dataSetMessages[i],
                                             dataSetMessageSizes[i]);
+        if(separable)
+            rv = dropMessage(ctx, &nm->payload.dataSetMessages[i], rv);
         UA_CHECK_STATUS(rv, return rv);
-        if(sizesDeclared)
+        /* A fixed slot also includes padding after a valid message. A
+         * single message only has an upper bound which can include a footer. */
+        if(nm->messageCount > 1 && dataSetMessageSizes[i] != 0)
             ctx->ctx.pos = dsmBegin + dataSetMessageSizes[i];
     }
 
@@ -952,17 +1103,6 @@ UA_NetworkMessage_decodeBinaryHeaders(const UA_ByteString *src,
     return rv;
 }
 
-static UA_Boolean
-incrOffsetTable(UA_PubSubOffsetTable *ot) {
-    UA_PubSubOffset *tmpOffsets = (UA_PubSubOffset *)
-        UA_realloc(ot->offsets, sizeof(UA_PubSubOffset) * (ot->offsetsSize + 1));
-    UA_CHECK_MEM(tmpOffsets, return false);
-    memset(&tmpOffsets[ot->offsetsSize], 0, sizeof(UA_PubSubOffset));
-    ot->offsets = tmpOffsets;
-    ot->offsetsSize++;
-    return true;
-}
-
 size_t
 UA_NetworkMessage_calcSizeBinary(const UA_NetworkMessage *p,
                                  const UA_NetworkMessage_EncodingOptions *eo) {
@@ -970,161 +1110,20 @@ UA_NetworkMessage_calcSizeBinary(const UA_NetworkMessage *p,
     memset(&ctx, 0, sizeof(PubSubEncodeCtx));
     if(eo)
         ctx.eo = *eo;
-    return UA_NetworkMessage_calcSizeBinaryInternal(&ctx, p);
+    size_t size;
+    UA_StatusCode res = UA_NetworkMessage_calcSizeBinaryInternal(&ctx, p, &size);
+    return (res == UA_STATUSCODE_GOOD) ? size : 0;
 }
 
-size_t
+UA_StatusCode
 UA_NetworkMessage_calcSizeBinaryInternal(PubSubEncodeCtx *ctx,
-                                         const UA_NetworkMessage *p) {
-    if(validateSecurityHeader(p, true) != UA_STATUSCODE_GOOD)
-        return 0;
-    UA_PubSubOffsetTable *ot = ctx->ot;
-
-    size_t size = 1; /* byte */
-    if(UA_NetworkMessage_ExtendedFlags1Enabled(p)) {
-        size += 1; /* byte */
-        if(UA_NetworkMessage_ExtendedFlags2Enabled(p))
-            size += 1; /* byte */
-    }
-
-    if(p->publisherIdEnabled) {
-        switch(p->publisherId.idType) {
-            case UA_PUBLISHERIDTYPE_BYTE:
-                size += 1; /* byte */
-                break;
-            case UA_PUBLISHERIDTYPE_UINT16:
-                size += 2; /* uint16 */
-                break;
-            case UA_PUBLISHERIDTYPE_UINT32:
-                size += 4; /* uint32 */
-                break;
-            case UA_PUBLISHERIDTYPE_UINT64:
-                size += 8; /* uint64 */
-                break;
-            case UA_PUBLISHERIDTYPE_STRING:
-                size += UA_String_calcSizeBinary(&p->publisherId.id.string);
-                break;
-        }
-    }
-
-    if(p->dataSetClassIdEnabled)
-        size += 16; /* guid */
-
-    /* Group Header */
-    if(p->groupHeaderEnabled) {
-        size += 1; /* byte */
-
-        if(p->groupHeader.writerGroupIdEnabled)
-            size += 2; /* UA_UInt16_calcSizeBinary(&p->groupHeader.writerGroupId) */
-
-        if(p->groupHeader.groupVersionEnabled) {
-            if(ot) {
-                size_t pos = ot->offsetsSize;
-                if(!incrOffsetTable(ot))
-                    return 0;
-                ot->offsets[pos].offset = size;
-                ot->offsets[pos].offsetType =
-                    UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_GROUPVERSION;
-            }
-            size += 4; /* UA_UInt32_calcSizeBinary(&p->groupHeader.groupVersion) */
-        }
-
-        if(p->groupHeader.networkMessageNumberEnabled) {
-            size += 2; /* UA_UInt16_calcSizeBinary(&p->groupHeader.networkMessageNumber) */
-        }
-
-        if(p->groupHeader.sequenceNumberEnabled){
-            if(ot){
-                size_t pos = ot->offsetsSize;
-                if(!incrOffsetTable(ot))
-                    return 0;
-                ot->offsets[pos].offset = size;
-                ot->offsets[pos].offsetType =
-                    UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_SEQUENCENUMBER;
-            }
-            size += 2; /* UA_UInt16_calcSizeBinary(&p->groupHeader.sequenceNumber) */
-        }
-    }
-
-    /* Payload Header */
-    if(p->payloadHeaderEnabled) {
-        if(p->networkMessageType != UA_NETWORKMESSAGE_DATASET)
-            return 0; /* not implemented */
-        size += 1; /* p->messageCount */
-        size += (size_t)(2LU * p->messageCount); /* uint16 */
-    }
-
-    if(p->timestampEnabled) {
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_TIMESTAMP;
-        }
-        size += 8; /* UA_DateTime_calcSizeBinary(&p->timestamp) */
-    }
-
-    if(p->picosecondsEnabled){
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_NETWORKMESSAGE_PICOSECONDS;
-        }
-        size += 2; /* UA_UInt16_calcSizeBinary(&p->picoseconds) */
-    }
-
-    if(p->promotedFieldsEnabled) {
-        size += 2; /* UA_UInt16_calcSizeBinary(&p->promotedFieldsSize) */
-        for(UA_UInt16 i = 0; i < p->promotedFieldsSize; i++)
-            size += UA_Variant_calcSizeBinary(&p->promotedFields[i]);
-    }
-
-    if(p->securityEnabled) {
-        size += 1; /* UA_Byte_calcSizeBinary(&byte) */
-        size += 4; /* UA_UInt32_calcSizeBinary(&p->securityHeader.securityTokenId) */
-        size += 1; /* UA_Byte_calcSizeBinary(&p->securityHeader.nonceLength) */
-        size += p->securityHeader.messageNonceSize;
-        if(p->securityHeader.securityFooterEnabled)
-            size += 2; /* UA_UInt16_calcSizeBinary(&p->securityHeader.securityFooterSize) */
-    }
-
-    /* Encode the payload */
-    if(p->networkMessageType != UA_NETWORKMESSAGE_DATASET)
-        return 0; /* not implemented */
-
-    UA_Byte count = p->messageCount;
-    if(p->payloadHeaderEnabled && count > 1)
-        size += (size_t)(2LU * count); /* DataSetMessagesSize (uint16) */
-    for(size_t i = 0; i < count; i++) {
-        /* Add the offset here and not inside UA_DataSetMessage_calcSizeBinary.
-         * We don't want the offset marking the beginning of the DataSetMessage
-         * if we compute the offsets of a single DataSetMessage (without looking
-         * at the entire NetworkMessage). */
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_DATASETMESSAGE;
-        }
-
-        /* size = ... as the original size is used as the starting point in
-         * UA_DataSetMessage_calcSizeBinary */
-        UA_DataSetMessage *dsm = &p->payload.dataSetMessages[i];
-        const UA_DataSetMessage_EncodingMetaData *emd =
-            findEncodingMetaData(&ctx->eo, p, i);
-        size = UA_DataSetMessage_calcSizeBinary(ctx, emd, dsm, size);
-        if(size == 0)
-            return 0;
-    }
-
-    if(p->securityEnabled && p->securityHeader.securityFooterEnabled)
-        size += p->securityHeader.securityFooterSize;
-
-    return size;
+                                         const UA_NetworkMessage *p, size_t *size) {
+    PubSubEncodeCtx sizeCtx = *ctx;
+    memset(&sizeCtx.ctx, 0, sizeof(Ctx));
+    UA_StatusCode res = UA_NetworkMessage_encodeBinaryWithEncryptStart(&sizeCtx, p, NULL);
+    *size = sizeCtx.ctx.encodedSize;
+    ctx->oversized = sizeCtx.oversized;
+    return res;
 }
 
 void
@@ -1224,6 +1223,8 @@ UA_DataSetMessageHeader_encodeBinary(PubSubEncodeCtx *ctx,
 
     /* DataSetMessageSequenceNr */
     if(src->dataSetMessageSequenceNrEnabled) {
+        rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_SEQUENCENUMBER);
+        UA_CHECK_STATUS(rv, return rv);
         if(src->dataSetMessageSequenceNr > UA_UINT16_MAX)
             return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
         UA_UInt16 sequenceNumber = (UA_UInt16)src->dataSetMessageSequenceNr;
@@ -1233,18 +1234,24 @@ UA_DataSetMessageHeader_encodeBinary(PubSubEncodeCtx *ctx,
 
     /* Timestamp */
     if(src->timestampEnabled) {
+        rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_TIMESTAMP);
+        UA_CHECK_STATUS(rv, return rv);
         rv = _ENCODE_BINARY(&src->timestamp, DATETIME);
         UA_CHECK_STATUS(rv, return rv);
     }
 
     /* PicoSeconds */
     if(src->picoSecondsIncluded) {
+        rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_PICOSECONDS);
+        UA_CHECK_STATUS(rv, return rv);
         rv = _ENCODE_BINARY(&src->picoSeconds, UINT16);
         UA_CHECK_STATUS(rv, return rv);
     }
 
     /* UADP carries only the upper 16 bits of the StatusCode. */
     if(src->statusEnabled) {
+        rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_STATUS);
+        UA_CHECK_STATUS(rv, return rv);
         UA_UInt16 status = (UA_UInt16)(src->status >> 16);
         rv = _ENCODE_BINARY(&status, UINT16);
         UA_CHECK_STATUS(rv, return rv);
@@ -1411,65 +1418,55 @@ UA_DataSetMessage_keyFrame_rawScalar_encodeBinary(PubSubEncodeCtx *ctx,
         UA_String *str = (UA_String *)p;
         if(str->length > fmd->maxStringLength)
             return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
-        size_t padding = fmd->maxStringLength - str->length;
-        if(ctx->ctx.pos > ctx->ctx.end ||
-           padding > (size_t)(ctx->ctx.end - ctx->ctx.pos))
-            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
-        memset(ctx->ctx.pos, 0, padding);
-        ctx->ctx.pos += padding;
+        return encodePadding(ctx, fmd->maxStringLength - str->length);
     }
     return UA_STATUSCODE_GOOD;
+}
+
+/* Fixed offsets need values with a fixed size */
+static UA_Boolean
+hasFixedSize(const UA_DataType *type, const UA_FieldMetaData *fmd) {
+    return type->pointerFree ||
+        (fmd->maxStringLength > 0 && (type->typeKind == UA_DATATYPEKIND_STRING ||
+                                      type->typeKind == UA_DATATYPEKIND_BYTESTRING));
 }
 
 static UA_StatusCode
 UA_DataSetMessage_keyFrame_raw_encodeBinary(PubSubEncodeCtx *ctx,
                                             const UA_FieldMetaData *fmd,
                                             const UA_Variant *v) {
-    if(!v->type)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    if(!v->type || !fmd)
+        return UA_STATUSCODE_BADENCODINGERROR;
+    if(ctx->ot && !hasFixedSize(v->type, fmd))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
-    /* Scalar encoding */
-    if(UA_Variant_isScalar(v))
-        return UA_DataSetMessage_keyFrame_rawScalar_encodeBinary(ctx, fmd, v->data, v->type);
+    UA_StatusCode rv = UA_STATUSCODE_GOOD;
+    size_t count = 1;
+    if(!UA_Variant_isScalar(v)) {
+        /* No defined ArrayDimensions -> use one-dimensional */
+        count = v->arrayLength;
+        UA_UInt32 length = (UA_UInt32)count;
+        const UA_UInt32 *dims = v->arrayDimensions ? v->arrayDimensions : &length;
+        size_t dimsSize = v->arrayDimensions ? v->arrayDimensionsSize : 1;
 
-    /* Set up the Arraydimensions of the value.
-     * No defined ArrayDimensions -> use one-dimensional */
-    UA_UInt32 tmpDim;
-    UA_UInt32 *arrayDims = v->arrayDimensions;
-    size_t arrayDimsSize = v->arrayDimensionsSize;
-    if(!arrayDims) {
-        tmpDim = (UA_UInt32)v->arrayLength;
-        arrayDims = &tmpDim;
-        arrayDimsSize = 1;
-    }
-
-    /* Verify the value-arraydimensions match the fmd->arraydimensions.
-     * TODO: Fill up with padding when the content is lacking. */
-    if(fmd && fmd->arrayDimensionsSize > 0) {
-        if(fmd->arrayDimensionsSize != arrayDimsSize)
+        /* TODO: Fill up with padding when the content is lacking. */
+        if(fmd->arrayDimensionsSize > 0 && fmd->arrayDimensionsSize != dimsSize)
             return UA_STATUSCODE_BADENCODINGERROR;
-        for(size_t i = 0; i < arrayDimsSize; i++) {
-            if(arrayDims[i] != fmd->arrayDimensions[i])
+        for(size_t i = 0; i < dimsSize; i++) {
+            if(fmd->arrayDimensionsSize > 0 && dims[i] != fmd->arrayDimensions[i])
                 return UA_STATUSCODE_BADENCODINGERROR;
+            rv |= _ENCODE_BINARY(&dims[i], UINT32);
         }
     }
 
-    /* For arrays encode the dimension sizes before the actual data */
-    UA_StatusCode rv = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < arrayDimsSize; i++) {
-        rv |= _ENCODE_BINARY(&arrayDims[i], UINT32);
+    /* The offset skips the dimensions and points to the first value */
+    rv |= recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETFIELD_RAW);
+    uintptr_t ptr = (uintptr_t)v->data;
+    for(size_t i = 0; i < count && rv == UA_STATUSCODE_GOOD; i++) {
+        rv = UA_DataSetMessage_keyFrame_rawScalar_encodeBinary(ctx, fmd, (void*)ptr, v->type);
+        ptr += v->type->memSize;
     }
-    UA_CHECK_STATUS(rv, return rv);
-
-    /* Encode the array of values */
-    uintptr_t valuePtr = (uintptr_t)v->data;
-    for(size_t i = 0; i < v->arrayLength; i++) {
-        rv = UA_DataSetMessage_keyFrame_rawScalar_encodeBinary(ctx, fmd,
-                                                               (void*)valuePtr, v->type);
-        UA_CHECK_STATUS(rv, return rv);
-        valuePtr += v->type->memSize;
-    }
-    return UA_STATUSCODE_GOOD;
+    return rv;
 }
 
 static UA_StatusCode
@@ -1478,6 +1475,8 @@ UA_DataSetMessage_keyFrame_encodeBinary(PubSubEncodeCtx *ctx,
                                         const UA_DataSetMessage *src) {
     if(src->header.fieldEncoding == UA_FIELDENCODING_RAWDATA &&
        (!emd || src->fieldCount > emd->fieldsSize))
+        return UA_STATUSCODE_BADENCODINGERROR;
+    if(src->fieldCount > 0 && !src->data.keyFrameFields)
         return UA_STATUSCODE_BADENCODINGERROR;
     /* Heartbeat: "DataSetMessage is a key frame that only contains header
      * information". For non-RawData encoding, FieldCount=0 is part of the
@@ -1500,9 +1499,11 @@ UA_DataSetMessage_keyFrame_encodeBinary(PubSubEncodeCtx *ctx,
     for(UA_UInt16 i = 0; i < src->fieldCount; i++) {
         const UA_DataValue *v = &src->data.keyFrameFields[i];
         if(src->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
-            rv = _ENCODE_BINARY(&v->value, VARIANT);
+            rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETFIELD_VARIANT);
+            rv |= _ENCODE_BINARY(&v->value, VARIANT);
         } else if(src->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE) {
-            rv = _ENCODE_BINARY(v, DATAVALUE);
+            rv = recordOffset(ctx, UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE);
+            rv |= _ENCODE_BINARY(v, DATAVALUE);
         } else if(src->header.fieldEncoding == UA_FIELDENCODING_RAWDATA) {
             const UA_FieldMetaData *fmd = getFieldMetaData(emd, i);
             rv = UA_DataSetMessage_keyFrame_raw_encodeBinary(ctx, fmd, &v->value);
@@ -1517,20 +1518,21 @@ UA_DataSetMessage_keyFrame_encodeBinary(PubSubEncodeCtx *ctx,
 static UA_StatusCode
 UA_DataSetMessage_deltaFrame_encodeBinary(PubSubEncodeCtx *ctx,
                                           const UA_DataSetMessage* src) {
-    if(src->header.fieldEncoding == UA_FIELDENCODING_RAWDATA)
+    if(ctx->ot)
+        return UA_STATUSCODE_BADNOTSUPPORTED; /* No fixed layout */
+    if(src->header.fieldEncoding != UA_FIELDENCODING_VARIANT &&
+       src->header.fieldEncoding != UA_FIELDENCODING_DATAVALUE)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
 
     /* Here the FieldCount is always present */
     UA_StatusCode rv = _ENCODE_BINARY(&src->fieldCount, UINT16);
-    if(src->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
-        for(UA_UInt16 i = 0; i < src->fieldCount; i++) {
-            rv |= _ENCODE_BINARY(&src->data.deltaFrameFields[i].index, UINT16);
-            rv |= _ENCODE_BINARY(&src->data.deltaFrameFields[i].value.value, VARIANT);
-        }
-    } else if(src->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE) {
-        for(UA_UInt16 i = 0; i < src->fieldCount; i++) {
-            rv |= _ENCODE_BINARY(&src->data.deltaFrameFields[i].index, UINT16);
-            rv |= _ENCODE_BINARY(&src->data.deltaFrameFields[i].value, DATAVALUE);
+    for(UA_UInt16 i = 0; i < src->fieldCount; i++) {
+        const UA_DataSetMessage_DeltaFrameField *f = &src->data.deltaFrameFields[i];
+        rv |= _ENCODE_BINARY(&f->index, UINT16);
+        if(src->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
+            rv |= _ENCODE_BINARY(&f->value.value, VARIANT);
+        } else {
+            rv |= _ENCODE_BINARY(&f->value, DATAVALUE);
         }
     }
     return rv;
@@ -1540,26 +1542,26 @@ UA_StatusCode
 UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
                                const UA_DataSetMessage_EncodingMetaData *emd,
                                const UA_DataSetMessage* src) {
-    /* Store the beginning */
-    UA_Byte *begin = ctx->ctx.pos;
-    
-    /* Compute the Valid bit without mutating the caller's message. */
-    UA_DataSetMessageHeader header = src->header;
-    if(emd && emd->configuredSize > 0) {
+    size_t configured = emd ? emd->configuredSize : 0;
+    const UA_Byte *begin = ctx->ctx.pos;
+    const size_t beginSize = ctx->ctx.encodedSize;
+
+    /* Always use exactly the configured size, so that the following messages do
+     * not move. Replace a larger message by zeros. The first bit then marks it
+     * as invalid. */
+    if(configured > 0) {
         UA_DataSetMessage_EncodingMetaData unconfigured = *emd;
         unconfigured.configuredSize = 0;
-        /* Size calculation must not append a second set of entries to an
-         * offset table that belongs to the actual encoding operation. */
         PubSubEncodeCtx sizeCtx = *ctx;
         sizeCtx.ot = NULL;
-        size_t actualSize = UA_DataSetMessage_calcSizeBinary(
-            &sizeCtx, &unconfigured, src, 0);
-        if(actualSize > emd->configuredSize)
-            header.dataSetMessageValid = false;
+        if(UA_DataSetMessage_calcSizeBinary(&sizeCtx, &unconfigured, src) > configured) {
+            ctx->oversized = emd;
+            return encodePadding(ctx, configured);
+        }
     }
 
     /* Encode Header */
-    UA_StatusCode rv = UA_DataSetMessageHeader_encodeBinary(ctx, &header);
+    UA_StatusCode rv = UA_DataSetMessageHeader_encodeBinary(ctx, &src->header);
     UA_CHECK_STATUS(rv, return rv);
 
     /* Encode Payload */
@@ -1576,22 +1578,13 @@ UA_DataSetMessage_encodeBinary(PubSubEncodeCtx *ctx,
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
     }
 
-    /* Zero-padding according to a ConfiguredSize. Oversized payloads are
-     * marked invalid without mutating the caller's message. */
-    if(emd && emd->configuredSize > 0 && header.dataSetMessageValid) {
-        size_t remaining = (size_t)(ctx->ctx.end - begin);
-        if(emd->configuredSize > remaining)
-            return UA_STATUSCODE_BADENCODINGERROR;
-        UA_Byte *configuredEnd = begin + emd->configuredSize;
-        if(configuredEnd > ctx->ctx.pos) {
-            size_t padding = (size_t)(configuredEnd - ctx->ctx.pos);
-            memset(ctx->ctx.pos, 0, padding);
-            ctx->ctx.pos += padding;
-        }
-    }
     UA_CHECK_STATUS(rv, return rv);
 
-    return UA_STATUSCODE_GOOD;
+    /* Zero-padding of a shorter message */
+    size_t length = isSizing(ctx) ? ctx->ctx.encodedSize - beginSize :
+        (size_t)(ctx->ctx.pos - begin);
+    return (configured > length) ? encodePadding(ctx, configured - length) :
+        UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode
@@ -1806,6 +1799,17 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
     UA_StatusCode rv = UA_DataSetMessageHeader_decodeBinary(ctx, &dsm->header);
     if(rv != UA_STATUSCODE_GOOD)
         goto cleanup;
+
+    /* The content of an invalid message must not be processed. Skip it if the
+     * size is known. Otherwise the next message cannot be found. */
+    if(!dsm->header.dataSetMessageValid) {
+        if(dsmSize == 0)
+            rv = UA_STATUSCODE_BADDECODINGERROR;
+        else
+            ctx->ctx.pos = begin + dsmSize;
+        goto cleanup;
+    }
+
     switch(dsm->header.dataSetMessageType) {
     case UA_DATASETMESSAGE_DATAKEYFRAME:
         rv = UA_DataSetMessage_keyFrame_decodeBinary(ctx, em, dsm);
@@ -1817,249 +1821,21 @@ UA_DataSetMessage_decodeBinary(PubSubDecodeCtx *ctx,
         break; /* Keep-Alive Message contains no Payload Data */
     default:
         rv = UA_STATUSCODE_BADNOTIMPLEMENTED;
-        goto cleanup;
-    }
-
-    /* An invalid message with a known size is skipped to the next DSM. */
-    if(!dsm->header.dataSetMessageValid) {
-        if(dsmSize == 0) { /* Only possible if the size is known */
-            rv = UA_STATUSCODE_BADDECODINGERROR;
-            goto cleanup;
-        }
-        /* The declared span contains the consumed header and remaining data. */
-        size_t remaining = (size_t)(ctx->ctx.end - begin);
-        size_t consumed = (size_t)(ctx->ctx.pos - begin);
-        if(dsmSize > remaining || dsmSize < consumed) {
-            rv = UA_STATUSCODE_BADDECODINGERROR;
-            goto cleanup;
-        }
-        ctx->ctx.pos = begin + dsmSize;
+        break;
     }
  cleanup:
     ctx->ctx.end = end;
     return rv;
 }
 
-static size_t
-UA_DataSetMessage_rawScalar_calcSizeBinary(void *p, const UA_DataType *type,
-                                           const UA_FieldMetaData *fmd,
-                                           size_t size) {
-    /* TODO: Padding not yet supported for strings inside structures */
-    size += UA_calcSizeBinary(p, type, NULL);
-    if(fmd && fmd->maxStringLength != 0 &&
-       (type->typeKind == UA_DATATYPEKIND_STRING ||
-        type->typeKind == UA_DATATYPEKIND_BYTESTRING)) {
-        UA_String *str = (UA_String *)p;
-        if(str->length > fmd->maxStringLength)
-            return 0;
-        size_t padding = fmd->maxStringLength - str->length;
-        size += padding;
-    }
-    return size;
-}
-
-static size_t
-UA_DataSetMessage_raw_calcSizeBinary(const UA_Variant *v, const UA_FieldMetaData *fmd,
-                                     UA_PubSubOffsetTable *ot, size_t size) {
-    if(!v->type || !fmd)
-        return 0;
-
-    /* Scalar encoding */
-    if(UA_Variant_isScalar(v))
-        return UA_DataSetMessage_rawScalar_calcSizeBinary(v->data, v->type, fmd, size);
-
-    /* Set up the Arraydimensions of the value.
-     * No defined ArrayDimensions -> use one-dimensional */
-    UA_UInt32 tmpDim;
-    UA_UInt32 *arrayDims = v->arrayDimensions;
-    size_t arrayDimsSize = v->arrayDimensionsSize;
-    if(!arrayDims) {
-        tmpDim = (UA_UInt32)v->arrayLength;
-        arrayDims = &tmpDim;
-        arrayDimsSize = 1;
-    }
-
-    /* Verify the value-arraydimensions match the fmd->arraydimensions.
-     * TODO: Fill up with padding when the content is lacking. */
-    if(fmd->arrayDimensionsSize > 0) {
-        if(fmd->arrayDimensionsSize != arrayDimsSize)
-            return 0;
-        for(size_t i = 0; i < arrayDimsSize; i++) {
-            if(arrayDims[i] != fmd->arrayDimensions[i])
-                return 0;
-        }
-    }
-
-    /* For arrays add the dimension sizes before the actual data */
-    size += arrayDimsSize * sizeof(UA_UInt32);
-    if(ot) {
-        /* Start the offset at beginning of the payload, after the dimensions */
-        UA_PubSubOffset *offset = &ot->offsets[ot->offsetsSize-1];
-        offset->offset += arrayDimsSize * sizeof(UA_UInt32);
-    }
-
-    /* Add the array of values */
-    uintptr_t valuePtr = (uintptr_t)v->data;
-    for(size_t i = 0; i < v->arrayLength; i++) {
-        size = UA_DataSetMessage_rawScalar_calcSizeBinary((void*)valuePtr, v->type, fmd, size);
-        if(size == 0)
-            return 0;
-        valuePtr += v->type->memSize;
-    }
-    return size;
-}
-
 size_t
 UA_DataSetMessage_calcSizeBinary(PubSubEncodeCtx *ctx,
                                  const UA_DataSetMessage_EncodingMetaData *emd,
-                                 const UA_DataSetMessage *p,
-                                 size_t size) {
-    /* Remember the start of this DataSetMessage so padding is measured
-     * relative to the payload, even when size already includes outer headers.
-     */
-    const size_t start = size;
-    UA_PubSubOffsetTable *ot = ctx->ot;
-
-    size += 1; /* byte: DataSetMessage Type + Flags */
-    if(UA_DataSetMessageHeader_DataSetFlags2Enabled(&p->header))
-        size += 1; /* byte */
-
-    if(p->header.dataSetMessageSequenceNrEnabled) {
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_SEQUENCENUMBER;
-        }
-        size += 2; /* UA_UInt16_calcSizeBinary(&p->header.dataSetMessageSequenceNr) */
-    }
-
-    if(p->header.timestampEnabled) {
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_TIMESTAMP;
-        }
-        size += 8; /* UA_DateTime_calcSizeBinary(&p->header.timestamp) */
-    }
-
-    if(p->header.picoSecondsIncluded) {
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_PICOSECONDS;
-        }
-        size += 2; /* UA_UInt16_calcSizeBinary(&p->header.picoSeconds) */
-    }
-
-    if(p->header.statusEnabled) {
-        if(ot) {
-            size_t pos = ot->offsetsSize;
-            if(!incrOffsetTable(ot))
-                return 0;
-            ot->offsets[pos].offset = size;
-            ot->offsets[pos].offsetType = UA_PUBSUBOFFSETTYPE_DATASETMESSAGE_STATUS;
-        }
-        size += 2; /* UA_UInt16_calcSizeBinary(&p->header.status) */
-    }
-
-    if(p->header.configVersionMajorVersionEnabled)
-        size += 4; /* UA_UInt32_calcSizeBinary(&p->header.configVersionMajorVersion) */
-
-    if(p->header.configVersionMinorVersionEnabled)
-        size += 4; /* UA_UInt32_calcSizeBinary(&p->header.configVersionMinorVersion) */
-
-    /* Count the key-frame payload and record field offsets. Empty non-RawData
-     * frames still include the field count; keep-alive messages have no
-     * payload. */
-    if(p->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME) {
-        if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA &&
-           (!emd || p->fieldCount > emd->fieldsSize))
-            return 0;
-        if(p->header.fieldEncoding != UA_FIELDENCODING_RAWDATA)
-            size += 2; /* p->data.keyFrameData.fieldCount */
-
-        for(UA_UInt16 i = 0; i < p->fieldCount; i++){
-            if(!p->data.keyFrameFields)
-                return 0;
-            UA_PubSubOffset *offset = NULL;
-            const UA_DataValue *v = &p->data.keyFrameFields[i];
-            const UA_FieldMetaData *fmd = NULL;
-            if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA)
-                fmd = getFieldMetaData(emd, i);
-            if(ot) {
-                size_t pos = ot->offsetsSize;
-                if(!incrOffsetTable(ot))
-                    return 0;
-                offset = &ot->offsets[pos];
-                offset->offset = size;
-                if(p->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
-                    offset->offsetType = UA_PUBSUBOFFSETTYPE_DATASETFIELD_VARIANT;
-                } else if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA) {
-                    if(!v->value.type)
-                        return 0;
-                    UA_Boolean fixedSizeString =
-                        fmd && fmd->maxStringLength > 0 &&
-                        (v->value.type->typeKind == UA_DATATYPEKIND_STRING ||
-                         v->value.type->typeKind == UA_DATATYPEKIND_BYTESTRING);
-                    if(!v->value.type->pointerFree && !fixedSizeString)
-                        return 0;
-                    offset->offsetType = UA_PUBSUBOFFSETTYPE_DATASETFIELD_RAW;
-                } else if(p->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE) {
-                    offset->offsetType = UA_PUBSUBOFFSETTYPE_DATASETFIELD_DATAVALUE;
-                }
-            }
-
-            if(p->header.fieldEncoding == UA_FIELDENCODING_VARIANT) {
-                size += UA_calcSizeBinary(&v->value, &UA_TYPES[UA_TYPES_VARIANT], NULL);
-            } else if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA) {
-                size = UA_DataSetMessage_raw_calcSizeBinary(&v->value, fmd, ot, size);
-                if(size == 0)
-                    return 0;
-            } else if(p->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE) {
-                size += UA_calcSizeBinary(v, &UA_TYPES[UA_TYPES_DATAVALUE], NULL);
-            } else {
-                return 0;
-            }
-        }
-    } else if(p->header.dataSetMessageType == UA_DATASETMESSAGE_DATADELTAFRAME) {
-        if(ot)
-            return 0; /* Not supported for RT */
-
-        if(p->header.fieldEncoding == UA_FIELDENCODING_RAWDATA)
-            return 0; /* not supported */
-
-        size += 2; /* p->data.deltaFrameData.fieldCount */
-        size += (size_t)(2LU * p->fieldCount); /* index per field */
-
-        for(UA_UInt16 i = 0; i < p->fieldCount; i++) {
-            const UA_DataValue *v = &p->data.deltaFrameFields[i].value;
-            if(p->header.fieldEncoding == UA_FIELDENCODING_VARIANT)
-                size += UA_calcSizeBinary(&v->value, &UA_TYPES[UA_TYPES_VARIANT], NULL);
-            else if(p->header.fieldEncoding == UA_FIELDENCODING_DATAVALUE)
-                size += UA_calcSizeBinary(v, &UA_TYPES[UA_TYPES_DATAVALUE], NULL);
-        }
-    } else if(p->header.dataSetMessageType != UA_DATASETMESSAGE_KEEPALIVE) {
-        /* Unknown message type */
-        return 0;
-    }
-
-    /* A configured size pads smaller messages. Oversized messages retain their
-     * actual size and are marked invalid by the encoder without mutating p. */
-    if(emd && emd->configuredSize > 0) {
-        if(emd->configuredSize > size - start) {
-            if(emd->configuredSize > SIZE_MAX - start)
-                return 0;
-            size = start + emd->configuredSize;
-        }
-    }
-    
-    return size;
+                                 const UA_DataSetMessage *p) {
+    PubSubEncodeCtx sizeCtx = *ctx;
+    memset(&sizeCtx.ctx, 0, sizeof(Ctx));
+    UA_StatusCode res = UA_DataSetMessage_encodeBinary(&sizeCtx, emd, p);
+    return (res == UA_STATUSCODE_GOOD) ? sizeCtx.ctx.encodedSize : 0;
 }
 
 void

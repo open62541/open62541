@@ -119,8 +119,45 @@ _UA_BEGIN_DECLS
  * When a session configures a mapping, it needs read access to the published
  * source attribute or write access to an existing subscribed target. A method
  * that creates a new target uses the session's AddNodes permissions. Mappings
- * remain active after the configuring session closes. Background PubSub
- * processing uses the server's admin session.
+ * remain active after the configuring session closes.
+ *
+ * Execution sessions
+ * ------------------
+ * A component's ``sessionId`` determines whose permissions apply to sampling,
+ * target writes and offset table computation. Manual publishing and packet
+ * injection use the same sessions as timer and transport callbacks.
+ *
+ * For each operation, the server starts at the component performing it and
+ * uses the first activated session it finds in this order.
+ *
+ * 1. DataSetWriter or DataSetReader
+ * 2. Linked PublishedDataSet or SubscribedDataSet, if any
+ * 3. WriterGroup or ReaderGroup
+ * 4. PubSubConnection
+ *
+ * ``UA_NODEID_NULL`` (the default) means inherit. The server skips unknown,
+ * inactive, closed and expired sessions. If none applies, it uses the session
+ * at the top of the stack when the operation began. For background work this
+ * is normally the admin session. An access denial never triggers fallback.
+ *
+ * .. warning::
+ *    Closing or expiring a restricted session can leave background operations
+ *    running with greater permissions, including admin rights. To prevent
+ *    this, disable the affected components or assign a suitable long-lived
+ *    session before the restricted session ends.
+ *
+ * Each component resolves its own session on every state change, including
+ * explicit enable and disable. Both state callbacks, the state machine and
+ * any writes of status or fallback values use that session. Changes to
+ * ``sessionId`` take effect on the next lookup.
+ *
+ * Management checks and ``componentLifecycleCallback`` use the caller's
+ * session. Configuring a component does not assign that session. Authorize
+ * callers before letting them trigger operations that may run with greater
+ * permissions or return sampled data.
+ *
+ * For a long-lived session, use ``UA_Server_createSession``. PubSub copies
+ * only the id. It neither keeps the session alive nor serializes the id.
  *
  * PublisherId
  * -----------
@@ -203,8 +240,9 @@ typedef enum  {
  * the OPERATIONAL state when the external conditions allow it. The
  * PREOPERATIONAL state indicates that necessary measures to become OPERATIONAL
  * have been taken, but the OPERATIONAL state has not yet been achieved. For
- * example, a ReaderGroup only becomes OPERATIONAL, once the first message for
- * it has been received.
+ * example, a group with message security waits for its first security key and
+ * a DataSetReader waits for a compatible key frame. A heartbeat is a key frame
+ * for a reader with no fields and no targets.
  *
  * Notably, the state machines of the PubSubComponents are cascading. That is,
  * the state depends on the state of the parent component. For example, an
@@ -212,10 +250,11 @@ typedef enum  {
  * to DISABLED. The PAUSED WriterGroup automatically returns to OPERATIONAL once
  * the parent PubSubConnection becomes OPERATIONAL again. */
 
-/* Enable all PubSub components. They are triggered in the following order:
- * DataSetWriter, WriterGroups, DataSetReader, ReaderGroups, PubSubConnections.
- * Returns the ORed statuscodes from enabling the individual components. */
-UA_EXPORT UA_StatusCode
+/* Enable components from the leaves up, visiting readers before writers
+ * on each connection. After manager startup succeeds, attempt every component
+ * and return the first failure, including failures during propagation to
+ * children, or Good if all succeeded. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_enableAllPubSubComponents(UA_Server *server);
 
 /* Disable all PubSubComponents.
@@ -226,39 +265,71 @@ UA_Server_enableAllPubSubComponents(UA_Server *server);
  * in case of a loopback configuration on the same server.
  * So disable the reader side before the writer side.
  */
-UA_EXPORT void
+UA_EXPORT void UA_THREADSAFE
 UA_Server_disableAllPubSubComponents(UA_Server *server);
 
 /**
- * The default implementation of the state machines manages resources via the
- * configured EventLoop. Most notably these are connections (sockets) and timed
- * callbacks. A *custom state machine* can be configured when these resources
- * needto be managed outside of the EventLoop. An example are realtime-capable
- * connections that should not end up in the same ``select`` syscall as the
- * server TCP connections. Custom state machines are set in the configuration
- * structure of the individual PubSubComponents. The custom state machine only
- * needs to handle the state of its "local" PubSubComponent. The open62541
- * implementation automatically triggers the child PubSubComponents after a
- * state change.
+ * PubSub Custom State Machine
+ * ---------------------------
+ * Connections, groups, writers and readers share the configuration fields
+ * below. Leave customStateMachine NULL to use the default EventLoop resources.
+ * For example, a realtime application can supply its own state machine to
+ * manage sockets and periodic callbacks outside the server's EventLoop.
  *
- * The following definitions are part of the configuration for all active
- * PubSubComponents (not the dataset PubSubComponents). */
+ * The callback runs in the component's execution session. It receives the
+ * requested ``targetState`` and the current state in ``*state``. Store the
+ * resulting state there. On failure, set it to Error and return a bad
+ * status code.
+ * Each state machine manages only its own component. The server notifies the
+ * application of state changes and then re-evaluates the children.
+ *
+ * While a DataSetReader is PreOperational, each compatible key frame runs
+ * its state machine again. The message is delivered only if the reader and
+ * its ReaderGroup are Operational afterwards. Otherwise it is discarded.
+ *
+ * Removal requires a successful transition to Disabled. If the state machine
+ * fails, removal returns its error. If a callback redirects the transition
+ * and leaves the component in another state, removal returns BadInvalidState.
+ * The hierarchy remains registered. Components already disabled stay
+ * disabled. Retry explicitly after resolving the failure.
+ *
+ * Changes from Callbacks
+ * ^^^^^^^^^^^^^^^^^^^^^^
+ * Callbacks can use the entire PubSub API. This includes the value sources of
+ * sampled and written variables. Components can change their state and be added,
+ * removed and reconfigured.
+ *
+ * - A removed component can no longer be found or enabled once the call returns.
+ * - An added component takes part from the next message on.
+ * - The message of a DataSetWriter is only sent if the writer is still
+ *   Operational then. If it was reconfigured, the message can have old values or
+ *   fail with an error.
+ * - A WriterGroup that is publishing cannot be published again. This returns
+ *   BadInvalidState.
+ * - Nested calls are limited by the depth of the session stack. Beyond that, the
+ *   operation fails with BadTooManyOperations and the component goes to Error.
+ *
+ * As always, a DataSetWriter or DataSetReader can only be removed while its
+ * group is disabled. A state machine cannot remove its own component or the
+ * parents. This returns BadInvalidState, as do state requests on a component
+ * whose creation has not been approved yet. */
+
+typedef UA_StatusCode
+(*UA_PubSubStateMachine)(UA_Server *server, UA_NodeId componentId,
+                         void *componentContext, UA_PubSubState *state,
+                         UA_PubSubState targetState);
 
 #define UA_PUBSUBCOMPONENT_COMMON                                     \
     UA_String name; /* For logging and in the information model */    \
     void *context;  /* Custom pointer forwarded to callbacks */       \
+    UA_NodeId sessionId; /* Optional execution session */             \
     UA_Boolean enabled; /* Component is auto-enabled at creation */   \
-                                                                      \
-    /* The custom state machine callback is optional (can be */       \
-    /* NULL). It gets called with a request to change the state to */ \
-    /* targetState. The state pointer has the old (and afterwards */  \
-    /* the new) state. When the state machine returns a bad */        \
-    /* statuscode, the state must be set to ERROR before. */          \
-    UA_StatusCode (*customStateMachine)(UA_Server *server,            \
-                                        const UA_NodeId componentId,  \
-                                        void *componentContext,       \
-                                        UA_PubSubState *state,        \
-                                        UA_PubSubState targetState);  \
+    UA_PubSubStateMachine customStateMachine;
+
+/* Retained for applications declaring their own context and callback pair. */
+#define UA_PUBSUB_COMPONENT_CONTEXT                                   \
+    void *context;                                                    \
+    UA_PubSubStateMachine customStateMachine;
 
 /**
  * Global PubSub Configuration
@@ -267,28 +338,35 @@ UA_Server_disableAllPubSubComponents(UA_Server *server);
  * It configures behavior that is valid for all PubSubComponents. */
 
 typedef struct {
-    /* Notify the application when a new PubSubComponent is added or removed.
-     * That way it is possible to keep track of the changes from the methods in
-     * the information model.
+    /* Called in the caller's session when adding or removing a connection,
+     * WriterGroup, ReaderGroup, DataSetWriter or DataSetReader, including via
+     * information model methods. PublishedDataSets and standalone
+     * SubscribedDataSets have no lifecycle callback.
      *
-     * When the return StatusCode is not good, then adding/removing the
-     * component is aborted. When a component is added, it is possible to call
-     * the public API _getConfig and _updateConfig methods on it from within the
-     * lifecycle callback. */
+     * Return any status other than UA_STATUSCODE_GOOD to abort. Removal
+     * asks for all affected components before disabling any of them.
+     * If one of them is vetoed, all remain registered. The removal has to be
+     * requested again. On success the components can no longer be found once
+     * the call returns, even if transport channels are still closing.
+     *
+     * During creation, inspect or change the configuration with _getConfig and
+     * _updateConfig. Children can only be added after the approval. A veto
+     * discards the component without running its state machine or the removal
+     * callbacks. */
     UA_StatusCode
     (*componentLifecycleCallback)(UA_Server *server, const UA_NodeId id,
                                   const UA_PubSubComponentType componentType,
                                   UA_Boolean remove);
 
-    /* The callback is executed first thing in the state machine. The component
-     * config can be modified from within the beforeStateChangeCallback if the
-     * component is not enabled. Also the TargetState can be changed. For
-     * example to prevent a component that is not ready from getting enabled. */
+    /* Called in the component's execution session before the state machine
+     * runs. Change *targetState to redirect the transition, for example to
+     * prevent enabling a component that is not ready. The callback can also
+     * update the configuration of a disabled component. */
     void (*beforeStateChangeCallback)(UA_Server *server, const UA_NodeId id,
                                       UA_PubSubState *targetState);
 
-    /* Callback to notify the application about PubSub component state changes.
-     * The status code provides additional information. */
+    /* Called in the same execution session if the component changed state.
+     * The status code gives the reason for the change. */
     void (*stateChangeCallback)(UA_Server *server, const UA_NodeId id,
                                 UA_PubSubState state, UA_StatusCode status);
 
@@ -304,49 +382,25 @@ typedef struct {
 } UA_PubSubConfiguration;
 
 /**
- * PubSub Custom State Machine
- * ---------------------------
- * All PubSubComponents (Connection, Reader, ReaderGroup, ...) have a two
- * configuration items in common: A void context-pointer and a callback to
- * override the default state machine with a custom implementation.
- *
- * When a custom state machine is set, then internally no sockets are opened and
- * no periodic callbacks are registered. All "active behavior" has to be
- * managed/configured entirely in the custom state machine. */
-
-/* The custom state machine callback is optional (can be NULL). It gets called
- * with a request to change the state targetState. The state pointer contains
- * the old (and afterwards the new) state. The notification stateChangeCallback
- * is called afterwards. When a bad statuscode is returned, the component must
- * be set to an ERROR state. */
-#define UA_PUBSUB_COMPONENT_CONTEXT                                   \
-    void *context;                                                    \
-    UA_StatusCode (*customStateMachine)(UA_Server *server,            \
-                                        const UA_NodeId componentId,  \
-                                        void *componentContext,       \
-                                        UA_PubSubState *state,        \
-                                        UA_PubSubState targetState);  \
-
-/**
- * The following methods are used to retrieve the metadata of PubSubComponents.
- * So gar they are implemented to operate only on the components with a state
- * machine (connection, ReaderGroup, Reder, WriterGroup, Writer). */
+ * PubSub Component Metadata
+ * -------------------------
+ * The following functions operate on connections, groups, readers and writers. */
 
 /* Get the component-type enum from the identifier */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPubSubComponentType(UA_Server *server, UA_NodeId componentId,
                                  UA_PubSubComponentType *outType);
 
 /* Get the parent of a PubSubComponent (PubSubConnections have no parent).
  * Returns a deep copy of the parent's NodeId. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPubSubComponentParent(UA_Server *server, UA_NodeId componentId,
                                    UA_NodeId *outParent);
 
 /* Get the list of child-components. Allocates the output array. For
  * PubSubConnections, both the ReaderGroups and WriterGroups attached to it are
  * returned. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPubSubComponentChildren(UA_Server *server, UA_NodeId componentId,
                                      size_t *outChildrenSize,
                                      UA_NodeId **outChildren);
@@ -365,8 +419,8 @@ typedef struct {
     UA_PublisherId publisherId;
     UA_String transportProfileUri;
     UA_Variant address;
-    UA_KeyValueMap connectionProperties;
-    UA_Variant connectionTransportSettings;
+    UA_KeyValueMap connectionProperties;    /* Stored, but not evaluated */
+    UA_Variant connectionTransportSettings; /* Stored, but not evaluated */
 } UA_PubSubConnectionConfig;
 
 UA_EXPORT UA_StatusCode
@@ -377,7 +431,11 @@ UA_EXPORT void
 UA_PubSubConnectionConfig_clear(UA_PubSubConnectionConfig *cfg);
 
 /* Add a PubSub connection to the server. The connectionId can be NULL. If
- * defined, it is set to the NodeId of the created PubSubConnection. */
+ * defined, it is set to the NodeId of the created PubSubConnection.
+ *
+ * Shared channels belong to the connection. An operational connection
+ * can retain a shared listener or send channel after the last group is
+ * removed or its activation fails. Disable the connection to close them. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_addPubSubConnection(UA_Server *server,
                               const UA_PubSubConnectionConfig *connectionConfig,
@@ -393,7 +451,13 @@ UA_Server_disablePubSubConnection(UA_Server *server,
 
 /* Manually "inject" a packet as if it had been received by the
  * PubSubConnection. This is intended to be used in combination with a custom
- * state machine where sockets (connections) are handled by user code. */
+ * state machine where sockets (connections) are handled by user code.
+ * Packets that arrive while the connection processes another packet wait until
+ * this is done. They are processed in arrival order before the outer call
+ * returns. To bound callback feedback, up to 16 packets can wait per outer call.
+ * Excess packets and packets whose caller session has ended before delivery are
+ * discarded. Good means the connection was found and dispatch was attempted. It
+ * does not guarantee delivery. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_processPubSubConnectionReceive(UA_Server *server,
                                          const UA_NodeId connectionId,
@@ -412,7 +476,7 @@ UA_Server_updatePubSubConnectionConfig(UA_Server *server,
                                        const UA_PubSubConnectionConfig *config);
 
 /* Deletion of a PubSubConnection removes all "below" WriterGroups and
- * ReaderGroups. This can fail if the PubSubConnection is enabled. */
+ * ReaderGroups. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_removePubSubConnection(UA_Server *server,
                                  const UA_NodeId connectionId);
@@ -429,9 +493,9 @@ UA_Server_removePubSubConnection(UA_Server *server,
 
 typedef enum {
     UA_PUBSUB_DATASET_PUBLISHEDITEMS,
-    UA_PUBSUB_DATASET_PUBLISHEDEVENTS,
+    UA_PUBSUB_DATASET_PUBLISHEDEVENTS, /* Not supported */
     UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE,
-    UA_PUBSUB_DATASET_PUBLISHEDEVENTS_TEMPLATE
+    UA_PUBSUB_DATASET_PUBLISHEDEVENTS_TEMPLATE /* Not supported */
 } UA_PublishedDataSetType;
 
 typedef struct {
@@ -467,6 +531,7 @@ typedef struct {
 
     void *context; /* Context Configuration (PublishedDataSet has no state
                     * machine) */
+    UA_NodeId sessionId; /* Optional execution session */
 } UA_PublishedDataSetConfig;
 
 void UA_EXPORT
@@ -489,7 +554,14 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
                                     UA_PublishedDataSetConfig *config);
 
-/* Returns a deep copy of the DataSetMetaData for an specific PDS */
+/* Update the settings of a disabled dataset in place. Name and NodeId are
+ * immutable. Disable attached writers/readers before updating and restore
+ * their states afterwards. Plain PublishedItems fields are retained. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
+                                       const UA_PublishedDataSetConfig *config);
+
+/* Returns a deep copy of the DataSetMetaData for a specific PDS */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getPublishedDataSetMetaData(UA_Server *server, const UA_NodeId pdsId,
                                       UA_DataSetMetaDataType *metaData);
@@ -578,7 +650,7 @@ typedef struct {
     UA_UInt16 writerGroupId;
     UA_Duration publishingInterval;
     UA_Double keepAliveTime;
-    UA_Byte priority;
+    UA_Byte priority; /* Stored, but not evaluated */
     UA_ExtensionObject transportSettings;
     UA_ExtensionObject messageSettings;
 
@@ -596,22 +668,23 @@ typedef struct {
     UA_PubSubEncodingType encodingMimeType;
 
     /* non std. config parameter. maximum count of embedded DataSetMessage in
-     * one NetworkMessage */
+     * one NetworkMessage. Not used for writers with a networkMessageNumber. */
     UA_UInt16 maxEncapsulatedDataSetMessageCount;
 
     /* Security Configuration
      * Message are encrypted if a SecurityPolicy is configured and the
      * securityMode set accordingly. The symmetric key is a runtime information
-     * and has to be set via UA_Server_setWriterGroupEncryptionKey. */
+     * and has to be set via UA_Server_setWriterGroupEncryptionKeys. */
     UA_MessageSecurityMode securityMode; /* via the UA_WriterGroupDataType */
     UA_PubSubSecurityPolicy *securityPolicy;
     UA_String securityGroupId;
 
-    /* Fields defined by PubSubGroupDataType and preserved by file-config
-     * save/load. securityPolicy remains the runtime policy implementation. */
+    UA_UInt32 maxNetworkMessageSize; /* No limit if zero */
+
+    /* Stored, but not evaluated. The header layout results from the content
+     * masks in the messageSettings. */
     size_t securityKeyServicesSize;
     UA_EndpointDescription *securityKeyServices;
-    UA_UInt32 maxNetworkMessageSize;
     size_t localeIdsSize;
     UA_String *localeIds;
     UA_String headerLayoutUri;
@@ -639,6 +712,14 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getWriterGroupState(UA_Server *server, const UA_NodeId wgId,
                               UA_PubSubState *state);
 
+/* Sample all Operational writers before sending. The message of a writer is only
+ * sent, including promoted fields, if the writer is still Operational then.
+ * Re-enabling a writer requests a fresh key frame.
+ * Returns BadInvalidState if called from a callback while the same WriterGroup
+ * is publishing. Other WriterGroups can be published.
+ * Good does not guarantee transmission. At transport handoff the publication
+ * timestamp and applicable sequence numbers advance. A send error forces a
+ * fresh key frame on recovery without rolling back those numbers. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_triggerWriterGroupPublish(UA_Server *server,
                                     const UA_NodeId wgId);
@@ -648,9 +729,7 @@ UA_Server_getWriterGroupLastPublishTimestamp(UA_Server *server,
                                              const UA_NodeId wgId,
                                              UA_DateTime *timestamp);
 
-/* Remove the group and its DataSetWriters. A failed child removal is returned
- * and leaves the group pending deletion; retry after resolving the failure.
- * New writers cannot be added once group deletion has started. */
+/* Remove the group and its DataSetWriters */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeWriterGroup(UA_Server *server, const UA_NodeId wgId);
 
@@ -668,18 +747,6 @@ UA_Server_setWriterGroupEncryptionKeys(UA_Server *server, const UA_NodeId wgId,
                                        const UA_ByteString encryptingKey,
                                        const UA_ByteString keyNonce);
 
-/* Legacy API */
-#define UA_Server_setWriterGroupOperational(server, wgId) \
-    UA_Server_enableWriterGroup(server, wgId)
-#define UA_Server_setWriterGroupDisabled(server, wgId) \
-    UA_Server_disableWriterGroup(server, wgId)
-#define UA_Server_WriterGroup_getState(server, wgId, state) \
-    UA_Server_getWriterGroupState(server, wgId, state)
-#define UA_WriterGroup_lastPublishTimestamp(server, wgId, timestamp) \
-    UA_Server_getWriterGroupLastPublishTimestamp(server, wgId, timestamp)
-#define UA_Server_WriterGroup_publish(server, wgId) \
-    UA_Server_triggerWriterGroupPublish(server, wgId)
-
 /**
  * .. _dsw:
  *
@@ -689,17 +756,37 @@ UA_Server_setWriterGroupEncryptionKeys(UA_Server *server, const UA_NodeId wgId,
  * PublishedDataSets. The DataSetWriter contain configuration parameters and
  * flags which influence the creation of DataSet messages. These messages are
  * encapsulated inside the network message. The DataSetWriter must be linked
- * with an existing PublishedDataSet and be contained within a WriterGroup. */
+ * with an existing PublishedDataSet and be contained within a WriterGroup.
+ *
+ * The ``UadpDataSetWriterMessageDataType`` in the ``messageSettings`` can define
+ * where the DataSetMessage is placed. Zero leaves the choice to the server.
+ *
+ * - ``networkMessageNumber``: Number of the NetworkMessage within the
+ *   PublishingInterval, starting at one. Writers with the same number share the
+ *   NetworkMessage, regardless of ``maxEncapsulatedDataSetMessageCount``.
+ * - ``dataSetOffset``: Position in bytes from the beginning of the
+ *   NetworkMessage. Not used with a payload header.
+ * - ``configuredSize``: Size in bytes. Shorter messages are padded with zeros.
+ *   Without a size, a message can use the space up to the next
+ *   ``dataSetOffset``.
+ *
+ * A message that is too large is replaced by zeros, which mark it as invalid.
+ * This also happens at the ``dataSetOffset`` of a writer that is disabled or has
+ * nothing to send, unless no writer of the group has anything to send.
+ *
+ * The WriterGroup goes to ``Error`` when it publishes with contradicting
+ * settings, for example if messages overlap. */
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
     UA_UInt16 dataSetWriterId;
     UA_DataSetFieldContentMask dataSetFieldContentMask;
-    UA_UInt32 keyFrameCount;
+    UA_UInt32 keyFrameCount; /* Maximum publishing intervals between key
+                              * frames, including intervals without data. */
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
     UA_String dataSetName;
-    UA_KeyValueMap dataSetWriterProperties;
+    UA_KeyValueMap dataSetWriterProperties; /* Stored, but not evaluated */
 } UA_DataSetWriterConfig;
 
 void UA_EXPORT
@@ -737,12 +824,9 @@ UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_getDataSetWriterState(UA_Server *server, const UA_NodeId dswId,
                                 UA_PubSubState *state);
 
+/* The WriterGroup must be disabled */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId);
-
-/* Legacy API */
-#define UA_Server_DataSetWriter_getState(server, dswId, state) \
-    UA_Server_getDataSetWriterState(server, dswId, state)
 
 /**
  * SubscribedDataSet
@@ -764,7 +848,7 @@ UA_Server_removeDataSetWriter(UA_Server *server, const UA_NodeId dswId);
 
 typedef enum {
     UA_PUBSUB_SDS_TARGET,
-    UA_PUBSUB_SDS_MIRROR
+    UA_PUBSUB_SDS_MIRROR /* Not supported */
 } UA_SubscribedDataSetType;
 
 typedef struct {
@@ -778,6 +862,7 @@ typedef struct {
 
     void *context; /* Context Configuration (SubscribedDataSet has no state
                     * machine) */
+    UA_NodeId sessionId; /* Optional execution session */
 } UA_SubscribedDataSetConfig;
 
 UA_EXPORT void
@@ -791,7 +876,17 @@ UA_Server_addSubscribedDataSet(UA_Server *server,
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
 
-/* TODO: Implementation of SubscribedDataSetMirrorType */
+/* Return an owned copy; release it with UA_SubscribedDataSetConfig_clear. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId sdsId,
+                                     UA_SubscribedDataSetConfig *config);
+
+/* Disable the attached reader before updating. Changing only the session or
+ * context preserves reader-specific targets and history. Changing metadata
+ * or targets replaces the reader's mapping with the DataSet's mapping. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId sdsId,
+                                        const UA_SubscribedDataSetConfig *config);
 
 /**
  * DataSetReader
@@ -800,27 +895,67 @@ UA_Server_removeSubscribedDataSet(UA_Server *server, const UA_NodeId sdsId);
  * of interest sent by the Publisher. DataSetReaders represent
  * the configuration necessary to receive and process DataSetMessages
  * on the Subscriber side. DataSetReader must be linked with a
- * SubscribedDataSet and be contained within a ReaderGroup. */
+ * SubscribedDataSet and be contained within a ReaderGroup.
+ *
+ * Reader States
+ * ~~~~~~~~~~~~~
+ * A DataSetReader is either disabled (``Disabled``, ``Error``) or enabled
+ * (``Paused``, ``PreOperational``, ``Operational``). A disabled reader starts
+ * again only when it is explicitly enabled. An enabled reader moves between
+ * its three states on its own. It is ``Paused`` while its ReaderGroup is not
+ * running, for example because the connection is down. While the group is
+ * running, the reader waits in ``PreOperational`` for a compatible key frame
+ * and then becomes ``Operational``. If it receives no new message within the
+ * receive timeout, it returns to ``PreOperational`` with the reason
+ * ``BadTimeout``. The receive timeout only runs while the reader is
+ * ``Operational``. A reader that never receives a key frame stays in
+ * ``PreOperational``. Only a failure of the reader itself leads to ``Error``.
+ *
+ * Whenever the reader is disabled, pauses, fails or returns to
+ * ``PreOperational``, each target variable is updated once according to its
+ * ``overrideValueHandling``: it keeps the last usable value with an uncertain
+ * status, takes the configured override value, or has no value and a bad
+ * status. A target with a ``writeIndexRange`` keeps its value in the last case,
+ * as the bad status applies to the complete variable. The reader also forgets
+ * all senders and needs a new key frame to become ``Operational`` again.
+ *
+ * Senders and Sequence Numbers
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * A reader with a configured publisher id accepts messages from that publisher
+ * and messages without a publisher id. Otherwise it accepts messages from
+ * every publisher. Each sender, identified by publisher, group and writer id,
+ * is checked separately. Older messages and duplicates are ignored and do not
+ * count towards the receive timeout. After a gap, delta frames are not applied
+ * until the next key frame, but they still show that the sender is alive.
+ *
+ * A sender without a new message within the receive timeout is forgotten. This
+ * is how a restarted publisher is accepted again, even while other senders
+ * keep the reader ``Operational``. Without a receive timeout, the reader has
+ * to be disabled and enabled. Groups with message security additionally need a
+ * new key, because their replay protection rejects lower numbers for the
+ * current one. */
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
-    UA_PublisherId publisherId;
-    /* A zero-initialized config keeps the legacy wildcard behavior. Set this
-     * to true to filter explicitly for the legitimate Byte PublisherId 0. */
-    UA_Boolean publisherIdFilterEnabled;
-    UA_UInt16 writerGroupId;
+    UA_PublisherId publisherId; /* Zero-initialized accepts every publisher.
+                                 * Zero is not a valid PublisherId. */
+    UA_UInt16 writerGroupId; /* Zero accepts every WriterGroup */
+    /* Zero accepts any writer id. UADP messages without a payload header have
+     * no writer ids. Then the reader finds its message at the dataSetOffset
+     * from its messageSettings, counted from the beginning of the
+     * NetworkMessage. If no reader of the NetworkMessage has an offset, the
+     * messages are assigned in the order in which the readers were created,
+     * including disabled readers. This requires messages without padding. */
     UA_UInt16 dataSetWriterId;
     UA_DataSetMetaDataType dataSetMetaData;
     UA_DataSetFieldContentMask dataSetFieldContentMask;
-    UA_Double messageReceiveTimeout; /* The maximum interval (in milliseconds)
-                                      * after which we want to receive a
-                                      * message. Gets reset after every received
-                                      * message. If <= 0.0, then no timeout is
-                                      * configured. */
+    /* The maximum interval (in milliseconds) between two new messages.
+     * No timeout if <= 0.0. See the reader states above. */
+    UA_Double messageReceiveTimeout;
     UA_UInt32 keyFrameCount; /* Maximum key-frame period. A value <= 1
                               * accepts key frames only. */
-    UA_String headerLayoutUri;
-    UA_KeyValueMap dataSetReaderProperties;
+    UA_String headerLayoutUri; /* Stored, but not evaluated */
+    UA_KeyValueMap dataSetReaderProperties; /* Stored, but not evaluated */
     UA_ExtensionObject messageSettings;
     UA_ExtensionObject transportSettings;
     UA_SubscribedDataSetType subscribedDataSetType;
@@ -853,12 +988,15 @@ UA_Server_addDataSetReader(UA_Server *server, UA_NodeId readerGroupId,
                            const UA_DataSetReaderConfig *config,
                            UA_NodeId *dsrId);
 
-/* The DataSetReader must be disabled to update the config */
+/* Update a disabled reader. On success the reader waits for a new key
+ * frame, with empty sequence and fallback history. A rejected update
+ * preserves the previous mapping and history. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_updateDataSetReaderConfig(UA_Server *server,
                                     const UA_NodeId dsrId,
                                     const UA_DataSetReaderConfig *config);
 
+/* The ReaderGroup must be disabled */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_removeDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 
@@ -868,20 +1006,24 @@ UA_Server_enableDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_disableDataSetReader(UA_Server *server, const UA_NodeId dsrId);
 
+/* Replacing targets resets the same history as a full reader update. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_setDataSetReaderTargetVariables(
     UA_Server *server, const UA_NodeId dsrId,
     size_t targetVariablesSize,
     const UA_FieldTargetDataType *targetVariables);
 
-/* Legacy API */
-#define UA_Server_DataSetReader_getConfig(server, dsrId, config) \
-    UA_Server_getDataSetReaderConfig(server, dsrId, config)
-#define UA_Server_DataSetReader_getState(server, dsrId, state) \
-    UA_Server_getDataSetReaderState(server, dsrId, state)
-#define UA_Server_DataSetReader_createTargetVariables(server, dsrId, \
-                                                      tvsSize, tvs)  \
-    UA_Server_setDataSetReaderTargetVariables(server, dsrId, tvsSize, tvs)
+/* Update all target variables according to their overrideValueHandling, in the
+ * execution session of the reader. The status has to be Bad. It applies to
+ * targets that have neither an override value nor keep the last usable value.
+ * All targets are attempted. Returns an error if one of them failed.
+ *
+ * The built-in state machine does this on its own. A custom state machine can
+ * call this function from its callback. It does not change the state of the
+ * reader. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updateDataSetReaderTargetValues(UA_Server *server, const UA_NodeId dsrId,
+                                          UA_StatusCode badStatus);
 
 /**
  * ReaderGroup
@@ -891,27 +1033,36 @@ UA_Server_setDataSetReaderTargetVariables(
  * is removed. All network message related filters are only available in the
  * DataSetReader.
  *
- * The RT-levels go along with different requirements. The below listed levels
- * can be configured for a ReaderGroup. */
+ * ReaderGroup States
+ * ~~~~~~~~~~~~~~~~~~
+ * A disabled ReaderGroup is in ``Disabled`` or ``Error``. It starts again only
+ * when it is explicitly enabled. An enabled group is in one of three states
+ * and moves between them on its own. In ``Paused``, its PubSubConnection is
+ * not running. In ``PreOperational``, the group has message security
+ * configured and waits for its first security key. In ``Operational``, the
+ * group is ready to receive. Only a failure of the group itself leads to
+ * ``Error``, for example if its network channel cannot be opened. Received
+ * messages, or the lack of them, never change the state of the group. */
 
 typedef struct {
     UA_PUBSUBCOMPONENT_COMMON
 
-    /* non std. fields */
-    UA_KeyValueMap groupProperties;
-    UA_PubSubEncodingType encodingMimeType;
+    UA_KeyValueMap groupProperties; /* Stored, but not evaluated */
+    UA_PubSubEncodingType encodingMimeType; /* non std. field */
     UA_ExtensionObject transportSettings;
-    UA_ExtensionObject messageSettings;
+    UA_ExtensionObject messageSettings; /* Stored, but not evaluated */
 
     /* Messages are decrypted if a SecurityPolicy is configured and the
      * securityMode set accordingly. The symmetric key is a runtime information
-     * and has to be set via UA_Server_setReaderGroupEncryptionKey. */
+     * and has to be set via UA_Server_setReaderGroupEncryptionKeys. */
     UA_MessageSecurityMode securityMode;
     UA_PubSubSecurityPolicy *securityPolicy;
     UA_String securityGroupId;
+    UA_UInt32 maxNetworkMessageSize; /* No limit if zero */
+
+    /* Stored, but not evaluated */
     size_t securityKeyServicesSize;
     UA_EndpointDescription *securityKeyServices;
-    UA_UInt32 maxNetworkMessageSize;
 } UA_ReaderGroupConfig;
 
 void UA_EXPORT
@@ -955,50 +1106,28 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
                                        const UA_ByteString encryptingKey,
                                        const UA_ByteString keyNonce);
 
-/* Return an owned copy; release it with UA_SubscribedDataSetConfig_clear. */
-UA_EXPORT UA_StatusCode UA_THREADSAFE
-UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                    UA_SubscribedDataSetConfig *config);
-
-/* Update the settings of a disabled dataset in place. Name and NodeId are
- * immutable. Disable attached writers/readers before updating and restore
- * their states afterwards. Plain PublishedItems fields are retained. */
-UA_EXPORT UA_StatusCode UA_THREADSAFE
-UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                      const UA_PublishedDataSetConfig *config);
-UA_EXPORT UA_StatusCode UA_THREADSAFE
-UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                       const UA_SubscribedDataSetConfig *config);
-
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
 
-/* Decodes the information from the ByteString. If the decoded content is a
- * PubSubConfiguration in a UABinaryFileDataType-object. It will overwrite the
- * current PubSub configuration from the server. The added components are
- * enabled automatically if their enabled-flag is set in the config.
- * Child-components are enabled first.
- *
- * Note that you need to disable all components with
- * UA_Server_disableAllPubSubComponents before loading the config. */
-UA_EXPORT UA_StatusCode
+/**
+ * Stored PubSub Configuration
+ * ---------------------------
+ * The PubSub configuration can be saved to and loaded from the binary
+ * format defined in Part 14. */
+
+/* Load a binary PubSub configuration, replacing the current configuration.
+ * Disable all components with UA_Server_disableAllPubSubComponents before
+ * loading. If the configuration is enabled, activate the enabled components
+ * from parents to children. Enabled children of disabled parents wait in
+ * PAUSED until their parent is enabled. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
                                          const UA_ByteString buffer);
 
 /* Saves the current PubSub configuration of a server in a byteString. */
-UA_EXPORT UA_StatusCode
+UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
                                                UA_ByteString *buffer);
-#endif
-
-/* Legacy API */
-#define UA_Server_ReaderGroup_getConfig(server, rgId, config) \
-    UA_Server_getReaderGroupConfig(server, rgId, config)
-#define UA_Server_ReaderGroup_getState(server, rgId, state) \
-    UA_Server_getReaderGroupState(server, rgId, state)
-#define UA_Server_setReaderGroupOperational(server, rgId) \
-    UA_Server_enableReaderGroup(server, rgId)
-#define UA_Server_setReaderGroupDisabled(server, rgId) \
-    UA_Server_disableReaderGroup(server, rgId)
+#endif /* UA_ENABLE_PUBSUB_FILE_CONFIG */
 
 #ifdef UA_ENABLE_PUBSUB_SKS
 
@@ -1098,7 +1227,7 @@ typedef void
  *        of SKS Pull request.
  * @param context passed to the callback function
  * @return UA_StatusCode the returned status */
-UA_StatusCode UA_EXPORT
+UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_setSksClient(UA_Server *server, UA_String securityGroupId,
                        UA_ClientConfig *clientConfig, const char *endpointUrl,
                        UA_Server_sksPullRequestCallback callback, void *context);
@@ -1167,7 +1296,18 @@ typedef struct {
 UA_EXPORT void
 UA_PubSubOffsetTable_clear(UA_PubSubOffsetTable *ot);
 
-/* Compute the offset table for a WriterGroup */
+/* Compute the offsets of a single UADP key-frame packet. Use operational
+ * writers and those with a dataSetOffset, or all configured writers when none
+ * are operational (e.g. before startup). Returns BadConfigurationError if the
+ * DataSetMessages do not share one NetworkMessage or if one of them is larger
+ * than the space reserved for it. JSON returns BadNotSupported.
+ * Returns BadEncodingLimitsExceeded if the packet including its signature
+ * exceeds maxNetworkMessageSize. The offset table omits the signature.
+ * Sampling for offsets does not advance the publication schedule.
+ *
+ * The value sources are read. If a callback removes the group, this returns
+ * BadNotFound. If it changes the configuration of the publishers or removes any
+ * component, this returns BadInvalidState. Then call it again. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
                                         const UA_NodeId writerGroupId,
@@ -1185,7 +1325,9 @@ UA_Server_computeWriterGroupOffsetTable(UA_Server *server,
  * and the DataSetWriterIds) can then be used to iterate over the
  * DataSetMessages in the payload with their respective offset tables. */
 
-/* The offsets begin at zero for the DataSetMessage */
+/* The offsets begin at zero for the DataSetMessage. This can read the target
+ * variables. The table describes the configuration at the time of the call.
+ * Returns BadNotFound if a callback removes the reader. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_computeDataSetReaderOffsetTable(UA_Server *server,
                                           const UA_NodeId dataSetReaderId,

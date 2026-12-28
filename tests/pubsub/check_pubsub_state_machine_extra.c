@@ -9,7 +9,7 @@
  *
  *   - UA_PubSubConnection_setPubSubState
  *     * the "server not started" branch (psm->sc.state != STARTED)
- *     * the deleteFlag + non-disabled rejection
+ *     * enabling a removed connection
  *     * the beforeStateChangeCallback invocation
  *     * the stateChangeCallback invocation
  *     * the default (unknown target) state branch
@@ -236,7 +236,7 @@ START_TEST(Connection_EnableWhilePubSubManagerStopped_GoesToPaused) {
     addMinimalDataSetWriter();
 
     UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubManager_setState(psm, UA_LIFECYCLESTATE_STOPPED);
+    UA_PubSubManager_asyncStop(psm);
     ck_assert_int_ne(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
 
     UA_StatusCode res =
@@ -256,25 +256,11 @@ START_TEST(Connection_EnableWhilePubSubManagerStopped_GoesToPaused) {
     ck_assert_int_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
 } END_TEST
 
-/* Connection: setting the deleteFlag and then enabling must return
- * BADINTERNALERROR. The flag is set via internal access to mimic the
- * state the connection is in when UA_PubSubConnection_delete has been
- * triggered. */
-START_TEST(Connection_EnableWhenDeleteFlagSet_Fails) {
+START_TEST(Connection_EnableAfterRemoval_Fails) {
     addMinimalConnection();
-
-    UA_PubSubManager *psm = getPSM(server);
-    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionIdent);
-    ck_assert_ptr_ne(c, NULL);
-    c->deleteFlag = true;
-
-    UA_StatusCode res =
-        UA_Server_enablePubSubConnection(server, connectionIdent);
-    ck_assert_int_eq(res, UA_STATUSCODE_BADINTERNALERROR);
-
-    /* Disable is still allowed. */
-    res = UA_Server_disablePubSubConnection(server, connectionIdent);
-    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connectionIdent), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enablePubSubConnection(server, connectionIdent), UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_disablePubSubConnection(server, connectionIdent), UA_STATUSCODE_BADNOTFOUND);
 } END_TEST
 
 /* Connection: the public beforeStateChangeCallback must be invoked
@@ -568,7 +554,7 @@ stateMachineExtraSuite(void) {
     TCase *tc_conn = tcase_create("PubSubConnection state-machine branches");
     tcase_add_checked_fixture(tc_conn, setup, teardown);
     tcase_add_test(tc_conn, Connection_EnableWhilePubSubManagerStopped_GoesToPaused);
-    tcase_add_test(tc_conn, Connection_EnableWhenDeleteFlagSet_Fails);
+    tcase_add_test(tc_conn, Connection_EnableAfterRemoval_Fails);
     tcase_add_test(tc_conn, Connection_BeforeStateChangeCallbackIsInvoked);
     tcase_add_test(tc_conn, Connection_StateChangeCallbackIsInvoked);
 

@@ -221,6 +221,10 @@ UA_StatusCode
 decodeFieldsAllowUnknown(ParseCtx *ctx, DecodeEntry *entries,
                          size_t entryCount);
 
+/* Advance past one complete JSON value, including any nested tokens. */
+void
+skipObject(ParseCtx *ctx);
+
 UA_StatusCode
 lookAheadForKey(ParseCtx *ctx, const char *search, size_t *resultIndex);
 

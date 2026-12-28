@@ -550,7 +550,7 @@ addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
     for(size_t i = 0; i < 2; i++) {
         UA_DataValue_clear(&saved[i].value);
         if(retval != UA_STATUSCODE_GOOD && added[i])
-            rollbackNode(server, ids[i]);
+            rollbackNode(server, ids[i], NULL);
         if(retval == UA_STATUSCODE_GOOD && def && def->properties[i].outId)
             *def->properties[i].outId = ids[i];
         else
@@ -680,7 +680,7 @@ addMethodNode(UA_Server *server, UA_Boolean lock,
         }};
         retval = addMethodNodeEx_finish(server, newId, &def);
         if(retval != UA_STATUSCODE_GOOD)
-            rollbackNode(server, newId);
+            rollbackNode(server, newId, NULL);
     }
     if(retval == UA_STATUSCODE_GOOD && outNewNodeId)
         *outNewNodeId = newId;

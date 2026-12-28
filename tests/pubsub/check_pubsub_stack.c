@@ -115,10 +115,15 @@ addWriters(UA_WriterGroup *wg, size_t count) {
     UA_DataSetWriter *writers = (UA_DataSetWriter*)UA_calloc(count, sizeof(*writers));
     ck_assert_ptr_ne(writers, NULL);
     for(size_t i = 0; i < count; i++) {
+        writers[i].head.componentType = UA_PUBSUBCOMPONENT_DATASETWRITER;
         writers[i].linkedWriterGroup = wg;
         writers[i].connectedDataSet = UA_PublishedDataSet_find(getPSM(server), dataSetId);
         writers[i].config.dataSetWriterId = (UA_UInt16)(i + 1);
-        LIST_INSERT_HEAD(&wg->writers, &writers[i], listEntry);
+        /* Match the sorted list maintained by DataSetWriter creation. */
+        if(i == 0)
+            LIST_INSERT_HEAD(&wg->writers, &writers[i], listEntry);
+        else
+            LIST_INSERT_AFTER(&writers[i - 1], &writers[i], listEntry);
     }
     wg->writersCount = (UA_UInt32)count;
     return writers;
@@ -184,7 +189,7 @@ START_TEST(publishManyWriters) {
     connection->cm = originalCM;
     connection->sendChannel = 0;
 
-    UA_UInt16 generated = writers[0].actualDataSetMessageSequenceCount;
+    UA_UInt32 generated = writers[0].nextSequenceNumber;
     UA_PublishedDataSet *pds = writers[0].connectedDataSet;
     removeWriters(wg, writers);
     ck_assert_uint_eq(sentCount, (enabled + UA_NETWORKMESSAGE_MAXMESSAGECOUNT - 1) /
@@ -271,10 +276,11 @@ START_TEST(offsetTableWriterLimits) {
                             UA_NETWORKMESSAGE_MAXMESSAGECOUNT + 1, 8192};
     UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), writerGroupId);
     UA_DataSetWriter *writers = addWriters(wg, counts[_i]);
+    wg->config.maxEncapsulatedDataSetMessageCount = UA_NETWORKMESSAGE_MAXMESSAGECOUNT;
     OffsetContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     runOnSmallStack(computeOffsets, &ctx);
-    UA_UInt16 generated = writers[0].actualDataSetMessageSequenceCount;
+    UA_UInt32 generated = writers[0].nextSequenceNumber;
     size_t length = ctx.table.networkMessage.length;
     UA_Boolean empty = (ctx.table.networkMessage.data == NULL);
     UA_PubSubOffsetTable_clear(&ctx.table);
@@ -283,7 +289,7 @@ START_TEST(offsetTableWriterLimits) {
         ck_assert_uint_eq(ctx.result, UA_STATUSCODE_GOOD);
         ck_assert_uint_gt(length, 0);
     } else {
-        ck_assert_uint_eq(ctx.result, UA_STATUSCODE_BADINTERNALERROR);
+        ck_assert_uint_eq(ctx.result, UA_STATUSCODE_BADCONFIGURATIONERROR);
         ck_assert(empty);
         /* Rejection must precede message generation as well as allocation. */
         ck_assert_uint_eq(generated, 0);
@@ -315,11 +321,13 @@ decode(void *context) {
 }
 
 START_TEST(decodeManyReaders) {
-    const size_t counts[] = {16, 17, 8192};
-    size_t count = counts[_i % 3];
+    const size_t counts[] = {16, 17, 8192, 8192, 8192};
+    size_t scenario = (size_t)_i % 5;
+    size_t count = counts[scenario];
     DecodeContext ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.json = (_i >= 3);
+    ctx.json = (_i >= 5);
+    ctx.group.head.componentType = UA_PUBSUBCOMPONENT_READERGROUP;
     ctx.group.readersCount = (UA_UInt32)count;
     UA_DataSetReader *readers = (UA_DataSetReader*)UA_calloc(count, sizeof(*readers));
     ck_assert_ptr_ne(readers, NULL);
@@ -330,8 +338,18 @@ START_TEST(decodeManyReaders) {
     field.builtInType = UA_NS0ID_UINT32;
     field.valueRank = UA_VALUERANK_SCALAR;
     for(size_t i = 0; i < count; i++) {
+        readers[i].head.componentType = UA_PUBSUBCOMPONENT_DATASETREADER;
+        readers[i].head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
         readers[i].linkedReaderGroup = &ctx.group;
-        readers[i].config.dataSetWriterId = (UA_UInt16)(i + 1);
+        /* In a large group exercise both sides of the metadata stack
+         * boundary with exactly 16 or 17 eligible readers. */
+        if(scenario >= 3) {
+            readers[i].config.dataSetWriterId = 1;
+            if(i >= (scenario == 3 ? 16u : 17u))
+                readers[i].head.state = UA_PUBSUBSTATE_DISABLED;
+        } else {
+            readers[i].config.dataSetWriterId = (UA_UInt16)(i + 1);
+        }
         readers[i].config.dataSetMetaData.fields = &field;
         readers[i].config.dataSetMetaData.fieldsSize = 1;
         LIST_INSERT_HEAD(&ctx.group.readers, &readers[i], listEntry);
@@ -409,7 +427,7 @@ int main(void) {
     formats = 2;
 #endif
     tcase_add_loop_test(tc, publishManyWriters, 0, 6 * formats);
-    tcase_add_loop_test(tc, decodeManyReaders, 0, 3 * formats);
+    tcase_add_loop_test(tc, decodeManyReaders, 0, 5 * formats);
     tcase_add_loop_test(tc, publishRejectsOversizeMessage, 0, formats);
     tcase_add_loop_test(tc, offsetTableWriterLimits, 0, 5);
     suite_add_tcase(s, tc);

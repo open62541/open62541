@@ -347,7 +347,7 @@ START_TEST(deleteChildTransferredByAccessHook) {
     ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, parent, UA_NS0ID(ORGANIZES),
         UA_QUALIFIEDNAME(1, "Child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
         NULL, &child), UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(UA_Server_createSession(server, &child, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, &child, NULL, &session), UA_STATUSCODE_GOOD);
     UA_Server_getConfig(server)->accessControl.allowDeleteNode = transferChildOnDelete;
     ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_deleteNode(server, parent, true), UA_STATUSCODE_GOOD);
@@ -408,7 +408,7 @@ START_TEST(deleteNodeRespectsOwnership) {
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_checkDeleteNode(server, parent, true), UA_STATUSCODE_GOOD);
     UA_NodeId session;
-    ck_assert_uint_eq(UA_Server_createSession(server, &child, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, &child, NULL, &session), UA_STATUSCODE_GOOD);
     UA_Server_getConfig(server)->accessControl.allowDeleteNode = allowExceptChild;
     ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_checkDeleteNode(server, parent, true),

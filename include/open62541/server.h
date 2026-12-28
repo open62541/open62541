@@ -373,17 +373,23 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * timeout if the client makes no requests. Applications can also create a
  * local session with the C API. Both kinds of session have a GUID NodeId. */
 
-/* Create an active local session and return its id. The optional context is
- * available to callbacks from creation onwards. Push the id to run local
- * services under this session's access rights. Local sessions count towards
- * maxSessions and live until explicit close or server shutdown. They have no
- * network authentication token. The application owns the context.
+/* Create an active local session and return its id in *outSessionId.
+ * Both server and outSessionId are required. The optional sessionContext
+ * and attributes arguments may each be NULL. The application owns the
+ * context. Callbacks can access it from creation onwards.
  *
- * With RBAC enabled, assign registered role NodeIds to the session using
- * UA_Server_setSessionAttribute with the qualified name "0:roles". */
+ * Pass NULL or an empty map for no initial attributes. Otherwise, map must
+ * point to mapSize entries. The server copies and validates the entries
+ * using the rules of UA_Server_setSessionAttribute. An invalid entry aborts
+ * creation before the SESSION_CREATED and SESSION_ACTIVATED notifications.
+ * With RBAC enabled, set "0:roles" to an array of registered role NodeIds.
+ *
+ * Use UA_Server_pushSession to run local services with the session's rights.
+ * Local sessions count towards maxSessions, have no network authentication
+ * token and remain active until explicitly closed or the server shuts down. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_createSession(UA_Server *server, void *sessionContext,
-                        UA_NodeId *outSessionId);
+                        const UA_KeyValueMap *attributes, UA_NodeId *outSessionId);
 
 /* Close a local or network session and reject new requests immediately.
  * Closing the admin session returns BadInvalidState. While the server is
