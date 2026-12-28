@@ -66,11 +66,10 @@ newServer(void) {
 
 static void
 assertNodeExists(UA_Server *server, const char *namespaceUri, UA_UInt32 numericId) {
-    size_t namespaceIndex;
+    UA_UInt16 namespaceIndex;
     UA_StatusCode res = UA_Server_getNamespaceByName(
         server, UA_STRING((char *)(uintptr_t)namespaceUri), &namespaceIndex);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(namespaceIndex <= UA_UINT16_MAX);
 
     UA_NodeClass nodeClass;
     UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)namespaceIndex, numericId);
@@ -81,11 +80,10 @@ assertNodeExists(UA_Server *server, const char *namespaceUri, UA_UInt32 numericI
 
 static UA_NodeId
 nodeIdForNamespace(UA_Server *server, const char *namespaceUri, UA_UInt32 numericId) {
-    size_t namespaceIndex;
+    UA_UInt16 namespaceIndex;
     UA_StatusCode res = UA_Server_getNamespaceByName(
         server, UA_STRING((char *)(uintptr_t)namespaceUri), &namespaceIndex);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(namespaceIndex <= UA_UINT16_MAX);
     return UA_NODEID_NUMERIC((UA_UInt16)namespaceIndex, numericId);
 }
 
@@ -132,11 +130,10 @@ START_TEST(loadAllNodesetsIntoOneServer) {
                       UA_StatusCode_name(res));
     }
 
-    size_t bacnetNamespace;
+    UA_UInt16 bacnetNamespace;
     res = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/BACnet_V2/"),
                                        &bacnetNamespace);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(bacnetNamespace <= UA_UINT16_MAX);
     for(size_t i = 0; i < sizeof(bacnetDataTypeIds) / sizeof(bacnetDataTypeIds[0]); i++) {
         UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)bacnetNamespace, bacnetDataTypeIds[i]);
         const UA_DataType *type = UA_Server_findDataType(server, &id);
@@ -151,11 +148,10 @@ START_TEST(loadAllNodesetsIntoOneServer) {
     assertNodeExists(server, "http://opcfoundation.org/UA/MachineVision/AMCM/", 5006);
     assertNodeExists(server, "http://opcfoundation.org/UA/RSL/", 6038);
 
-    size_t amlNamespace;
+    UA_UInt16 amlNamespace;
     res = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/AMLLibs/"),
                                        &amlNamespace);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(amlNamespace <= UA_UINT16_MAX);
     for(size_t i = 0; i < sizeof(amlInvalidValueRankIds) / sizeof(amlInvalidValueRankIds[0]);
         i++) {
         UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)amlNamespace, amlInvalidValueRankIds[i]);
@@ -193,11 +189,10 @@ START_TEST(loadAllNodesetsIntoOneServer) {
         UA_Variant_clear(&value);
     }
 
-    size_t powerlinkNamespace;
+    UA_UInt16 powerlinkNamespace;
     res = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/POWERLINK/"),
                                        &powerlinkNamespace);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert(powerlinkNamespace <= UA_UINT16_MAX);
     for(size_t i = 0;
         i < sizeof(powerlinkInheritedDataTypeIds) / sizeof(powerlinkInheritedDataTypeIds[0]); i++) {
         UA_NodeId id =

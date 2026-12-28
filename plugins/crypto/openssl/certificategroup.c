@@ -11,6 +11,7 @@
 #include <open62541/plugin/certificategroup_default.h>
 
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL)
+#include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
@@ -18,6 +19,7 @@
 
 #include "libc_time.h"
 #include "securitypolicy_common.h"
+#include "utf8.h"
 
 #define SHA1_DIGEST_LENGTH 20
 
@@ -854,6 +856,52 @@ UA_CertificateUtils_verifyApplicationUri(const UA_ByteString *certificate,
 }
 
 UA_StatusCode
+UA_CertificateUtils_getApplicationUri(const UA_ByteString *certificate,
+                                      UA_String *applicationUri) {
+    if(applicationUri)
+        *applicationUri = UA_STRING_NULL;
+    if(!certificate || certificate->length == 0 || !certificate->data ||
+       !applicationUri)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    X509 *x509 = UA_OpenSSL_LoadCertificate(certificate, EVP_PKEY_NONE);
+    if(!x509)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+
+    /* NULL if the extension is missing or occurs more than once */
+    GENERAL_NAMES *names = (GENERAL_NAMES *)
+        X509_get_ext_d2i(x509, NID_subject_alt_name, NULL, NULL);
+    X509_free(x509);
+    if(!names)
+        return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+
+    /* The subjectAltName shall have exactly one URI (Part 6 §6.2.2) */
+    const ASN1_IA5STRING *uri = NULL;
+    size_t uriCount = 0;
+    for(int i = 0; i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *name = sk_GENERAL_NAME_value(names, i);
+        if(name->type != GEN_URI)
+            continue;
+        uri = name->d.uniformResourceIdentifier;
+        uriCount++;
+    }
+
+    UA_StatusCode res = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    if(uriCount == 1 && ASN1_STRING_length(uri) > 0) {
+        size_t length = (size_t)ASN1_STRING_length(uri);
+        applicationUri->data = (UA_Byte*)UA_malloc(length);
+        if(applicationUri->data) {
+            memcpy(applicationUri->data, ASN1_STRING_get0_data(uri), length);
+            applicationUri->length = length;
+            res = UA_STATUSCODE_GOOD;
+        } else {
+            res = UA_STATUSCODE_BADOUTOFMEMORY;
+        }
+    }
+    sk_GENERAL_NAME_pop_free(names, GENERAL_NAME_free);
+    return res;
+}
+
+UA_StatusCode
 UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
                                       UA_DateTime *expiryDateTime) {
     X509 *x509 = UA_OpenSSL_LoadCertificate(certificate, EVP_PKEY_NONE);
@@ -917,6 +965,125 @@ UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
     if(retval == UA_STATUSCODE_GOOD)
         *subjectName = result;
     return retval;
+}
+
+/* The string types of names, as in the mbedTLS plugin. PrintableString and
+ * IA5String are ASCII. OpenSSL would read other bytes as Latin-1. */
+static UA_Boolean
+x509NameStringType(const ASN1_STRING *value) {
+    switch(ASN1_STRING_type(value)) {
+    case V_ASN1_PRINTABLESTRING:
+    case V_ASN1_IA5STRING: {
+        const unsigned char *data = ASN1_STRING_get0_data(value);
+        int length = ASN1_STRING_length(value);
+        for(int i = 0; i < length; i++) {
+            if(data[i] >= 0x80)
+                return false;
+        }
+        return true;
+    }
+    case V_ASN1_UTF8STRING:
+    case V_ASN1_T61STRING:       /* Read as Latin-1 */
+    case V_ASN1_BMPSTRING:       /* UCS-2, without surrogate pairs */
+    case V_ASN1_UNIVERSALSTRING: /* UCS-4 */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Valid UTF-8 without the surrogates U+D800 to U+DFFF */
+static UA_Boolean
+x509NameValueUtf8(const UA_Byte *utf8, size_t length) {
+    unsigned codepoint = 0;
+    for(size_t i = 0; i < length;) {
+        unsigned codepointLength =
+            utf8_to_codepoint(&utf8[i], length - i, &codepoint);
+        if(codepointLength == 0 ||
+           (codepoint >= 0xd800 && codepoint <= 0xdfff))
+            return false;
+        i += codepointLength;
+    }
+    return true;
+}
+
+/* The OID in dotted form */
+static UA_StatusCode
+x509NameOid(const ASN1_OBJECT *oid, UA_QualifiedName *key) {
+    int length = OBJ_obj2txt(NULL, 0, oid, 1);
+    if(length <= 0)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    key->name.data = (UA_Byte*)UA_malloc((size_t)length + 1);
+    if(!key->name.data)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    OBJ_obj2txt((char*)key->name.data, length + 1, oid, 1);
+    key->name.length = (size_t)length;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The value in UTF-8. Remains empty if it cannot be decoded. */
+static UA_StatusCode
+x509NameValue(const ASN1_STRING *data, UA_Variant *value) {
+    if(!x509NameStringType(data))
+        return UA_STATUSCODE_GOOD;
+    unsigned char *utf8 = NULL;
+    int length = ASN1_STRING_to_UTF8(&utf8, data);
+    if(length < 0)
+        return UA_STATUSCODE_GOOD;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(x509NameValueUtf8(utf8, (size_t)length)) {
+        UA_String string = {(size_t)length, utf8};
+        res = UA_Variant_setScalarCopy(value, &string, &UA_TYPES[UA_TYPES_STRING]);
+    }
+    OPENSSL_free(utf8);
+    return res;
+}
+
+UA_StatusCode
+UA_CertificateUtils_getNameAttributes(const UA_ByteString *certificate,
+                                      UA_Boolean issuer,
+                                      size_t *attributesSize,
+                                      UA_KeyValuePair **attributes) {
+    if(attributesSize)
+        *attributesSize = 0;
+    if(attributes)
+        *attributes = NULL;
+    if(!certificate || certificate->length == 0 || !certificate->data ||
+       !attributesSize || !attributes)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    X509 *x509 = UA_OpenSSL_LoadCertificate(certificate, EVP_PKEY_NONE);
+    if(!x509)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+
+    const X509_NAME *name =
+        issuer ? X509_get_issuer_name(x509) : X509_get_subject_name(x509);
+    int count = X509_NAME_entry_count(name);
+    if(count <= 0) {
+        X509_free(x509);
+        return UA_STATUSCODE_GOOD;
+    }
+    UA_KeyValuePair *result = (UA_KeyValuePair*)
+        UA_Array_new((size_t)count, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    if(!result) {
+        X509_free(x509);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    for(int i = 0; res == UA_STATUSCODE_GOOD && i < count; i++) {
+        const X509_NAME_ENTRY *entry = X509_NAME_get_entry(name, i);
+        res = x509NameOid(X509_NAME_ENTRY_get_object(entry), &result[i].key);
+        if(res == UA_STATUSCODE_GOOD)
+            res = x509NameValue(X509_NAME_ENTRY_get_data(entry), &result[i].value);
+    }
+    X509_free(x509);
+
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_Array_delete(result, (size_t)count, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+        return res;
+    }
+    *attributesSize = (size_t)count;
+    *attributes = result;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -1071,6 +1238,9 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
     X509 *cert2 = NULL;
     X509_REQ *csr1 = NULL;
     X509_REQ *csr2 = NULL;
+    /* Probing the encoding and object type can report errors even on a
+     * successful match. Keep them out of the caller's error queue. */
+    ERR_set_mark();
     /* Try to read the certificate as PEM first */
     cert1 = PEM_read_bio_X509(dataBio1, NULL, 0, NULL);
     if(!cert1) {
@@ -1087,12 +1257,14 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
             csr1 = d2i_X509_REQ_bio(dataBio1, NULL);
         }
     }
+    ERR_pop_to_mark();
     if(!cert1 && !csr1) {
         BIO_free(dataBio1);
         BIO_free(dataBio2);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    ERR_set_mark();
     cert2 = PEM_read_bio_X509(dataBio2, NULL, 0, NULL);
     if(!cert2) {
         /* If PEM read fails, reset BIO and try reading as DER */
@@ -1108,6 +1280,7 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
             csr2 = d2i_X509_REQ_bio(dataBio2, NULL);
         }
     }
+    ERR_pop_to_mark();
     if(!cert2 && !csr2) {
         X509_free(cert1);
         X509_REQ_free(csr1);
@@ -1234,6 +1407,71 @@ UA_CertificateUtils_checkPrivateKey(const UA_ByteString *privateKey) {
         UA_STATUSCODE_GOOD : UA_STATUSCODE_BADSECURITYCHECKSFAILED;
     EVP_PKEY_free(pkey);
     return retval;
+}
+
+/* The public key required by an ApplicationCertificateType (Part 12, 7.8.4) */
+static UA_Boolean
+certificateTypeKey(const UA_NodeId *certificateTypeId,
+                   int *keyType, int *curveNid) {
+    if(certificateTypeId->namespaceIndex != 0 ||
+       certificateTypeId->identifierType != UA_NODEIDTYPE_NUMERIC)
+        return false;
+    *curveNid = NID_undef;
+    switch(certificateTypeId->identifier.numeric) {
+    case UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE:
+    case UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_RSA;
+        return true;
+    case UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_X9_62_prime256v1;
+        return true;
+    case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_secp384r1;
+        return true;
+    case UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_brainpoolP256r1;
+        return true;
+    case UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_brainpoolP384r1;
+        return true;
+#ifdef EVP_PKEY_ED25519
+    case UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_ED25519;
+        return true;
+#endif
+#ifdef EVP_PKEY_ED448
+    case UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_ED448;
+        return true;
+#endif
+    default:
+        return false;
+    }
+}
+
+UA_StatusCode
+UA_CertificateUtils_checkCertificateType(const UA_ByteString *certificate,
+                                         const UA_NodeId *certificateTypeId) {
+    if(!certificate || !certificateTypeId)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    int keyType = EVP_PKEY_NONE;
+    int curveNid = NID_undef;
+    if(!certificateTypeKey(certificateTypeId, &keyType, &curveNid))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+
+    X509 *cert = UA_OpenSSL_LoadCertificate(certificate, EVP_PKEY_NONE);
+    if(!cert)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    EVP_PKEY *pkey = X509_get_pubkey(cert);
+    UA_Boolean matches = UA_OpenSSL_publicKeyMatches(pkey, keyType, curveNid);
+    EVP_PKEY_free(pkey);
+    X509_free(cert);
+    return matches ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCERTIFICATEINVALID;
 }
 
 UA_StatusCode

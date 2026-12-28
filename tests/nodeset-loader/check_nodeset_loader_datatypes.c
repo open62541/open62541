@@ -25,11 +25,10 @@ setup(void) {
     res = loadNodesetFile(server, OPEN62541_TESTNODESET_DIR "datatype_edge_cases.xml", NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
-    size_t index = 0;
+    UA_UInt16 index = 0;
     res = UA_Server_getNamespaceByName(
         server, UA_STRING("http://open62541.org/test/datatype-edge-cases/"), &index);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert_uint_le(index, UA_UINT16_MAX);
     namespaceIndex = (UA_UInt16)index;
 }
 

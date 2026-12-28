@@ -405,8 +405,8 @@ void
 UA_HTTP_closeClientRequests(HTTPConnection *connection) {
     HTTPClientRequest *request;
     LIST_FOREACH(request, &connection->clientRequests, next) {
+        /* Keep wsi so the close callback or timeout can detach the request */
         UA_HTTP_closeWsi(request->wsi);
-        request->wsi = NULL;
     }
 }
 

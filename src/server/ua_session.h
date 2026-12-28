@@ -123,6 +123,13 @@ struct UA_Session {
 
 void UA_Session_init(UA_Session *session);
 void UA_Session_clear(UA_Session *session, UA_Server *server);
+
+/* Initialize a new session before registration, with the service lock held.
+ * On failure the caller clears the partially initialized session. */
+UA_StatusCode
+UA_Session_initAttributes(UA_Server *server, UA_Session *session,
+                          const UA_KeyValueMap *attributes);
+
 void UA_Session_attachToSecureChannel(UA_Server *server, UA_Session *session,
                                       UA_SecureChannel *channel);
 void UA_Session_detachFromSecureChannel(UA_Server *server, UA_Session *session);

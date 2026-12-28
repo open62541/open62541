@@ -1088,6 +1088,32 @@ START_TEST(wellKnownRoles_identitiesFromRegistry) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 }
 END_TEST
+
+/* A remote parent of a role property must not resolve to the local role with
+ * the same NodeId. */
+START_TEST(wellKnownRoles_identitiesIgnoreRemoteParent) {
+    UA_NodeId identities = UA_NS0ID(WELLKNOWNROLE_OBSERVER_IDENTITIES);
+    UA_ExpandedNodeId remoteRole = UA_NS0EXID(WELLKNOWNROLE_ANONYMOUS);
+    remoteRole.serverIndex = 1;
+    UA_StatusCode res = UA_Server_addReference(server, identities, UA_NS0ID(HASPROPERTY),
+                                               remoteRole, false);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    /* Resolves to Observer, which starts without rules */
+    UA_Variant v;
+    res = UA_Server_readValue(server, identities, &v);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(v.arrayLength, 0);
+    UA_Variant_clear(&v);
+
+    /* Only the remote parent is left */
+    res = UA_Server_deleteReference(server, identities, UA_NS0ID(HASPROPERTY), false,
+                                    UA_NS0EXID(WELLKNOWNROLE_OBSERVER), true);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_readValue(server, identities, &v);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADNOTFOUND);
+}
+END_TEST
 #endif /* UA_GENERATED_NAMESPACE_ZERO_FULL */
 
 START_TEST(addedRole_ns0NodeFields) {
@@ -1786,22 +1812,23 @@ START_TEST(recursivePermissions_onBuildInfo) {
                        buildInfoChildren[i]);
     }
 
-    /* Read RolePermissions attribute via read service */
-    UA_NodeId adminSessionId = UA_NODEID_GUID(0, (UA_Guid){1, 0, 0, {0,0,0,0,0,0,0,0}});
-    {
-        UA_Variant rv;
-        UA_Variant_setArray(&rv, &operatorRole, 1, &UA_TYPES[UA_TYPES_NODEID]);
-        res = UA_Server_setSessionAttribute(server, &adminSessionId,
-                                            UA_QUALIFIEDNAME(0, "roles"), &rv);
-        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    }
-
     UA_NodeId productUriId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_BUILDINFO_PRODUCTURI);
     UA_ReadValueId rvid;
     UA_ReadValueId_init(&rvid);
     rvid.nodeId = productUriId;
     rvid.attributeId = UA_ATTRIBUTEID_ROLEPERMISSIONS;
 
+    UA_NodeId sessionId;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &sessionId), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &sessionId), UA_STATUSCODE_GOOD);
+    UA_DataValue denied = UA_Server_read(server, &rvid, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(denied.hasStatus);
+    ck_assert_uint_eq(denied.status, UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_DataValue_clear(&denied);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &sessionId), UA_STATUSCODE_GOOD);
+
+    /* Admin can inspect the permissions without assigning itself a role. */
     UA_DataValue dv = UA_Server_read(server, &rvid, UA_TIMESTAMPSTORETURN_NEITHER);
     ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
     ck_assert(dv.hasValue);
@@ -2623,6 +2650,7 @@ static Suite *testSuite_InformationModel(void) {
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     tcase_add_test(tc, wellKnownRoles_nodeFields);
     tcase_add_test(tc, wellKnownRoles_identitiesFromRegistry);
+    tcase_add_test(tc, wellKnownRoles_identitiesIgnoreRemoteParent);
 #endif /* UA_GENERATED_NAMESPACE_ZERO_FULL */
     tcase_add_test(tc, addedRole_ns0NodeFields);
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL

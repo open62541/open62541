@@ -8,6 +8,9 @@
 #include "server/ua_server_internal.h"
 #include "server/ua_services.h"
 #include "server/ua_subscription.h"
+#ifdef UA_ENABLE_RBAC
+#include "test_helpers_rbac.h"
+#endif
 
 #include <check.h>
 #include <math.h>
@@ -65,13 +68,14 @@ monitoredItemNotificationCallback(UA_Server *server,
                                   UA_ApplicationNotificationType type,
                                   UA_KeyValueMap data) {
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_CREATED) {
+        const UA_Variant *sessionId = UA_KeyValueMap_get(
+            &data, UA_QUALIFIEDNAME(0, "session-id"));
+        ck_assert_ptr_ne(sessionId, NULL);
+        ck_assert_ptr_ne(sessionId->data, NULL);
+        ck_assert_ptr_eq(currentSession(server), &server->adminSession);
         monitored++;
         if(closeSessionAtMonitoredItemCreated) {
             closeSessionAtMonitoredItemCreated = false;
-            const UA_Variant *sessionId = UA_KeyValueMap_get(
-                &data, UA_QUALIFIEDNAME(0, "session-id"));
-            ck_assert_ptr_ne(sessionId, NULL);
-            ck_assert_ptr_ne(sessionId->data, NULL);
             closeSessionAtMonitoredItemCreatedResult =
                 UA_Server_closeSession(server,
                                        (const UA_NodeId*)sessionId->data);
@@ -136,6 +140,10 @@ createSession(void) {
     request.requestedSessionTimeout = UA_UINT32_MAX;
     lockServer(server);
     UA_StatusCode retval = UA_Session_create(server, NULL, &request, &session);
+    if(retval == UA_STATUSCODE_GOOD) {
+        session->state = UA_SESSIONSTATE_ACTIVATED;
+        server->activeSessionCount++;
+    }
     unlockServer(server);
     ck_assert_uint_eq(retval, 0);
 }
@@ -148,6 +156,10 @@ createSecondSession(void) {
     request.requestedSessionTimeout = UA_UINT32_MAX;
     lockServer(server);
     UA_StatusCode retval = UA_Session_create(server, NULL, &request, &session2);
+    if(retval == UA_STATUSCODE_GOOD) {
+        session2->state = UA_SESSIONSTATE_ACTIVATED;
+        server->activeSessionCount++;
+    }
     unlockServer(server);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert(session2 != NULL);
@@ -202,6 +214,16 @@ observeCleanup(void *application, void *context) {
     observed->callback(observed->application, observed->context);
 }
 
+/* Invoke the service in the same session scope as a network request. */
+static UA_Boolean
+callAsSession(UA_Session *caller, UA_Service service,
+              const void *request, void *response) {
+    ck_assert_uint_eq(pushSession(server, caller), UA_STATUSCODE_GOOD);
+    UA_Boolean done = service(server, request, response);
+    popSession(server);
+    return done;
+}
+
 static void
 createSubscription(void) {
     UA_CreateSubscriptionRequest request;
@@ -212,7 +234,7 @@ createSubscription(void) {
     UA_CreateSubscriptionResponse_init(&response);
 
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     subscriptionId = response.subscriptionId;
@@ -245,7 +267,7 @@ createMonitoredItem(void) {
     UA_CreateMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_CreateMonitoredItems, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult,
                       expectedCreateMonitoredItemsServiceResult);
@@ -268,7 +290,7 @@ START_TEST(Server_createSubscription) {
     UA_CreateSubscriptionResponse response;
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     subscriptionId = response.subscriptionId;
@@ -296,7 +318,7 @@ START_TEST(Server_modifySubscription) {
     UA_ModifySubscriptionResponse_init(&response);
 
     lockServer(server);
-    Service_ModifySubscription(server, session, &request, &response);
+    callAsSession(session, Service_ModifySubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
 
@@ -317,7 +339,7 @@ START_TEST(Server_setPublishingMode) {
     UA_SetPublishingModeResponse_init(&response);
 
     lockServer(server);
-    Service_SetPublishingMode(server, session, &request, &response);
+    callAsSession(session, Service_SetPublishingMode, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -340,7 +362,7 @@ START_TEST(Server_republish) {
     UA_RepublishResponse_init(&response);
 
     lockServer(server);
-    Service_Republish(server, session, &request, &response);
+    callAsSession(session, Service_Republish, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
 
@@ -359,7 +381,7 @@ START_TEST(Server_republish_invalid) {
     UA_RepublishResponse_init(&response);
 
     lockServer(server);
-    Service_Republish(server, session, &request, &response);
+    callAsSession(session, Service_Republish, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
 
@@ -380,7 +402,7 @@ START_TEST(Server_deleteSubscription) {
     UA_DeleteSubscriptionsResponse_init(&del_response);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session, &del_request, &del_response);
+    callAsSession(session, Service_DeleteSubscriptions, &del_request, &del_response);
     unlockServer(server);
     ck_assert_uint_eq(del_response.resultsSize, 1);
     ck_assert_uint_eq(del_response.results[0], UA_STATUSCODE_GOOD);
@@ -406,7 +428,7 @@ START_TEST(Server_deleteSubscription_closeSessionFromMonitoredItemCallback) {
     UA_DeleteSubscriptionsResponse_init(&response);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session, &request, &response);
+    callAsSession(session, Service_DeleteSubscriptions, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(closeAtMonitoredItemDeletedResult, UA_STATUSCODE_GOOD);
@@ -440,7 +462,7 @@ START_TEST(Server_deleteSubscription_callbackSeesConsistentIndex) {
 
     UA_DeleteSubscriptionsResponse response;
     UA_DeleteSubscriptionsResponse_init(&response);
-    Service_DeleteSubscriptions(server, session, &request, &response);
+    callAsSession(session, Service_DeleteSubscriptions, &request, &response);
     deletingSubscription = NULL;
     unlockServer(server);
 
@@ -451,6 +473,36 @@ START_TEST(Server_deleteSubscription_callbackSeesConsistentIndex) {
 }
 END_TEST
 
+static void
+checkExpiredSubscriptionSession(UA_Server *s, UA_ApplicationNotificationType type,
+                                UA_KeyValueMap data) {
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SUBSCRIPTION_DELETED) {
+        ck_assert_ptr_eq(currentSession(s), &s->adminSession);
+        subscriptionNotificationCalled = true;
+    }
+}
+
+START_TEST(Server_publishTimerNotifiesAsAdmin) {
+    createSubscription();
+    lockServer(server);
+    UA_Subscription *sub = UA_Session_getSubscriptionById(session, subscriptionId);
+    ck_assert_ptr_ne(sub, NULL);
+    sub->currentLifetimeCount = sub->lifeTimeCount;
+    UA_UInt32 interval = (UA_UInt32)sub->publishingInterval;
+    unlockServer(server);
+
+    /* Expiration invokes the deletion callback from the publishing timer. */
+    subscriptionNotificationCalled = false;
+    UA_Server_getConfig(server)->subscriptionNotificationCallback = checkExpiredSubscriptionSession;
+    UA_fakeSleep(interval + 1);
+    UA_Server_run_iterate(server, false);
+    ck_assert(subscriptionNotificationCalled);
+    UA_Server_getConfig(server)->subscriptionNotificationCallback = NULL;
+    lockServer(server);
+    ck_assert_ptr_eq(currentSession(server), &server->adminSession);
+    unlockServer(server);
+} END_TEST
+
 START_TEST(Server_publishCallback) {
     /* Create a subscription */
     UA_CreateSubscriptionRequest request;
@@ -460,7 +512,7 @@ START_TEST(Server_publishCallback) {
     request.publishingEnabled = true;
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 subscriptionId1 = response.subscriptionId;
@@ -471,7 +523,7 @@ START_TEST(Server_publishCallback) {
     request.publishingEnabled = true;
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 subscriptionId2 = response.subscriptionId;
@@ -504,7 +556,7 @@ START_TEST(Server_publishCallback) {
     UA_DeleteSubscriptionsResponse_init(&del_response);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session, &del_request, &del_response);
+    callAsSession(session, Service_DeleteSubscriptions, &del_request, &del_response);
     unlockServer(server);
     ck_assert_uint_eq(del_response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(del_response.resultsSize, 2);
@@ -547,7 +599,7 @@ START_TEST(Server_modifyMonitoredItems) {
     UA_ModifyMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_ModifyMonitoredItems, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -567,7 +619,7 @@ START_TEST(Server_overflow) {
     createSubscriptionRequest.publishingEnabled = true;
     UA_CreateSubscriptionResponse_init(&createSubscriptionResponse);
     lockServer(server);
-    Service_CreateSubscription(server, session, &createSubscriptionRequest, &createSubscriptionResponse);
+    callAsSession(session, Service_CreateSubscription, &createSubscriptionRequest, &createSubscriptionResponse);
     unlockServer(server);
     ck_assert_uint_eq(createSubscriptionResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 localSubscriptionId = createSubscriptionResponse.subscriptionId;
@@ -601,7 +653,7 @@ START_TEST(Server_overflow) {
     UA_CreateMonitoredItemsResponse_init(&createMonitoredItemsResponse);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &createMonitoredItemsRequest, &createMonitoredItemsResponse);
+    callAsSession(session, Service_CreateMonitoredItems, &createMonitoredItemsRequest, &createMonitoredItemsResponse);
     unlockServer(server);
     ck_assert_uint_eq(createMonitoredItemsResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(createMonitoredItemsResponse.resultsSize, 1);
@@ -682,7 +734,7 @@ START_TEST(Server_overflow) {
     UA_ModifyMonitoredItemsResponse_init(&modifyMonitoredItemsResponse);
 
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &modifyMonitoredItemsRequest,
+    callAsSession(session, Service_ModifyMonitoredItems, &modifyMonitoredItemsRequest,
                                  &modifyMonitoredItemsResponse);
     unlockServer(server);
     ck_assert_uint_eq(modifyMonitoredItemsResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -714,7 +766,7 @@ START_TEST(Server_overflow) {
     UA_ModifyMonitoredItemsResponse_init(&modifyMonitoredItemsResponse);
 
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &modifyMonitoredItemsRequest,
+    callAsSession(session, Service_ModifyMonitoredItems, &modifyMonitoredItemsRequest,
                                  &modifyMonitoredItemsResponse);
     unlockServer(server);
     ck_assert_uint_eq(modifyMonitoredItemsResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -745,7 +797,7 @@ START_TEST(Server_overflow) {
     UA_ModifyMonitoredItemsResponse_init(&modifyMonitoredItemsResponse);
 
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &modifyMonitoredItemsRequest,
+    callAsSession(session, Service_ModifyMonitoredItems, &modifyMonitoredItemsRequest,
                                  &modifyMonitoredItemsResponse);
     unlockServer(server);
     ck_assert_uint_eq(modifyMonitoredItemsResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -774,7 +826,7 @@ START_TEST(Server_overflow) {
     UA_DeleteSubscriptionsResponse_init(&deleteSubscriptionsResponse);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session, &deleteSubscriptionsRequest,
+    callAsSession(session, Service_DeleteSubscriptions, &deleteSubscriptionsRequest,
                                 &deleteSubscriptionsResponse);
     unlockServer(server);
     ck_assert_uint_eq(deleteSubscriptionsResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -801,7 +853,7 @@ START_TEST(Server_setMonitoringMode) {
     UA_SetMonitoringModeResponse_init(&response);
 
     lockServer(server);
-    Service_SetMonitoringMode(server, session, &request, &response);
+    callAsSession(session, Service_SetMonitoringMode, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -825,7 +877,7 @@ START_TEST(Server_deleteMonitoredItems) {
     UA_DeleteMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_DeleteMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_DeleteMonitoredItems, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -846,7 +898,7 @@ START_TEST(Server_lifeTimeCount) {
     request.requestedMaxKeepAliveCount = 1;
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.revisedMaxKeepAliveCount, 1);
@@ -860,7 +912,7 @@ START_TEST(Server_lifeTimeCount) {
     request.requestedMaxKeepAliveCount = 2;
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.revisedMaxKeepAliveCount, 2);
@@ -895,7 +947,7 @@ START_TEST(Server_lifeTimeCount) {
     UA_CreateMonitoredItemsResponse mresponse;
     UA_CreateMonitoredItemsResponse_init(&mresponse);
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &mrequest, &mresponse);
+    callAsSession(session, Service_CreateMonitoredItems, &mrequest, &mresponse);
     unlockServer(server);
     ck_assert_uint_eq(mresponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(mresponse.resultsSize, 1);
@@ -1011,7 +1063,7 @@ START_TEST(Server_invalidPublishingInterval) {
     request.requestedPublishingInterval = -5.0; // Must be positive
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert(response.revisedPublishingInterval ==
@@ -1051,7 +1103,7 @@ START_TEST(Server_negativeSamplingInterval) {
     UA_CreateMonitoredItemsResponse response;
     UA_CreateMonitoredItemsResponse_init(&response);
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_CreateMonitoredItems, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -1085,7 +1137,7 @@ START_TEST(Server_nanModifiedSamplingInterval) {
     UA_CreateMonitoredItemsResponse createResponse;
     UA_CreateMonitoredItemsResponse_init(&createResponse);
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &createRequest, &createResponse);
+    callAsSession(session, Service_CreateMonitoredItems, &createRequest, &createResponse);
     unlockServer(server);
     ck_assert_uint_eq(createResponse.resultsSize, 1);
     ck_assert_uint_eq(createResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
@@ -1108,7 +1160,7 @@ START_TEST(Server_nanModifiedSamplingInterval) {
     UA_ModifyMonitoredItemsResponse modifyResponse;
     UA_ModifyMonitoredItemsResponse_init(&modifyResponse);
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &modifyRequest, &modifyResponse);
+    callAsSession(session, Service_ModifyMonitoredItems, &modifyRequest, &modifyResponse);
     unlockServer(server);
     ck_assert_uint_eq(modifyResponse.resultsSize, 1);
     ck_assert_uint_eq(modifyResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
@@ -1158,7 +1210,7 @@ START_TEST(Server_transferSubscriptionDiagnostics) {
     UA_TransferSubscriptionsResponse_init(&transferResponse);
 
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
     
     ck_assert_uint_eq(transferResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1191,7 +1243,7 @@ START_TEST(Server_transferSubscriptionDiagnostics) {
     UA_DeleteSubscriptionsResponse_init(&delResponse);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session2, &delRequest, &delResponse);
+    callAsSession(session2, Service_DeleteSubscriptions, &delRequest, &delResponse);
     unlockServer(server);
     
     ck_assert_uint_eq(delResponse.resultsSize, 1);
@@ -1268,8 +1320,7 @@ START_TEST(Server_rollBackSubscriptionDiagnostics) {
 } END_TEST
 
 static UA_StatusCode
-setBrowseName(UA_Server *server, UA_Session *adminSession,
-              UA_Node *node, void *data) {
+setBrowseName(UA_Node *node, void *data) {
     UA_QualifiedName_clear(&node->head.browseName);
     return UA_QualifiedName_copy((UA_QualifiedName*)data,
                                  &node->head.browseName);
@@ -1319,10 +1370,10 @@ START_TEST(Server_diagnosticsRejectLongBrowseNames) {
     longName.name.length = sizeof(longNameData);
     longName.name.data = (UA_Byte*)(uintptr_t)longNameData;
     lockServer(server);
-    res = editNode(server, &server->adminSession, &diagnosticNode,
+    res = editNode(server, &diagnosticNode,
                    UA_NODEATTRIBUTESMASK_BROWSENAME, UA_REFERENCETYPESET_NONE,
                    UA_BROWSEDIRECTION_BOTH, setBrowseName, &longName);
-    res |= editNode(server, &server->adminSession, &sessionDiagnosticNode,
+    res |= editNode(server, &sessionDiagnosticNode,
                     UA_NODEATTRIBUTESMASK_BROWSENAME, UA_REFERENCETYPESET_NONE,
                     UA_BROWSEDIRECTION_BOTH, setBrowseName, &longName);
     unlockServer(server);
@@ -1339,8 +1390,9 @@ START_TEST(Server_diagnosticsRejectLongBrowseNames) {
     rvi.nodeId = sessionDiagnosticNode;
     rvi.attributeId = UA_ATTRIBUTEID_VALUE;
     lockServer(server);
-    UA_DataValue dv = readWithSession(server, session, &rvi,
-                                      UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert_uint_eq(pushSession(server, session), UA_STATUSCODE_GOOD);
+    UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    popSession(server);
     unlockServer(server);
     ck_assert(dv.hasStatus);
     ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADNOTIMPLEMENTED);
@@ -1359,15 +1411,8 @@ START_TEST(Server_transferSubscription_anonymous) {
     createMonitoredItem();
     
     /* Create second anonymous session */
-    UA_Session *session2 = NULL;
-    UA_CreateSessionRequest request;
-    UA_CreateSessionRequest_init(&request);
-    request.requestedSessionTimeout = UA_UINT32_MAX;
-    lockServer(server);
-    UA_StatusCode retval = UA_Session_create(server, NULL, &request, &session2);
-    unlockServer(server);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    
+    UA_Session *session2 = createSecondSession();
+
     /* Attempt to transfer subscription from session to session2 */
     UA_TransferSubscriptionsRequest transferRequest;
     UA_TransferSubscriptionsRequest_init(&transferRequest);
@@ -1379,7 +1424,7 @@ START_TEST(Server_transferSubscription_anonymous) {
     UA_TransferSubscriptionsResponse_init(&transferResponse);
     
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
     
     /* Verify transfer was rejected with Bad_UserAccessDenied */
@@ -1413,7 +1458,7 @@ START_TEST(Server_setTriggering_nothingToDo) {
     UA_SetTriggeringResponse_init(&response);
 
     lockServer(server);
-    Service_SetTriggering(server, session, &request, &response);
+    callAsSession(session, Service_SetTriggering, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -1434,7 +1479,7 @@ START_TEST(Server_setTriggering_invalidSubscription) {
     UA_SetTriggeringResponse_init(&response);
 
     lockServer(server);
-    Service_SetTriggering(server, session, &request, &response);
+    callAsSession(session, Service_SetTriggering, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -1457,7 +1502,7 @@ START_TEST(Server_setTriggering_invalidMonitoredItem) {
     UA_SetTriggeringResponse_init(&response);
 
     lockServer(server);
-    Service_SetTriggering(server, session, &request, &response);
+    callAsSession(session, Service_SetTriggering, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -1490,7 +1535,7 @@ START_TEST(Server_setTriggering_addAndRemoveLinks) {
     UA_CreateMonitoredItemsResponse mres;
     UA_CreateMonitoredItemsResponse_init(&mres);
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &mreq, &mres);
+    callAsSession(session, Service_CreateMonitoredItems, &mreq, &mres);
     unlockServer(server);
     ck_assert_uint_eq(mres.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 secondMonId = mres.results[0].monitoredItemId;
@@ -1507,7 +1552,7 @@ START_TEST(Server_setTriggering_addAndRemoveLinks) {
     UA_SetTriggeringResponse tres;
     UA_SetTriggeringResponse_init(&tres);
     lockServer(server);
-    Service_SetTriggering(server, session, &treq, &tres);
+    callAsSession(session, Service_SetTriggering, &treq, &tres);
     unlockServer(server);
 
     ck_assert_uint_eq(tres.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1526,7 +1571,7 @@ START_TEST(Server_setTriggering_addAndRemoveLinks) {
     UA_SetTriggeringResponse tres2;
     UA_SetTriggeringResponse_init(&tres2);
     lockServer(server);
-    Service_SetTriggering(server, session, &treq2, &tres2);
+    callAsSession(session, Service_SetTriggering, &treq2, &tres2);
     unlockServer(server);
 
     ck_assert_uint_eq(tres2.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1558,7 +1603,7 @@ START_TEST(Server_setTriggering_maxMonitoredItemsPerCall) {
     UA_SetTriggeringResponse_init(&resp);
 
     lockServer(server);
-    Service_SetTriggering(server, session, &req, &resp);
+    callAsSession(session, Service_SetTriggering, &req, &resp);
     unlockServer(server);
 
     ck_assert_uint_eq(resp.responseHeader.serviceResult,
@@ -1582,7 +1627,7 @@ addTriggeringLink(UA_UInt32 triggeringItemId, UA_UInt32 linkId) {
     UA_SetTriggeringResponse resp;
     UA_SetTriggeringResponse_init(&resp);
     lockServer(server);
-    Service_SetTriggering(server, session, &req, &resp);
+    callAsSession(session, Service_SetTriggering, &req, &resp);
     unlockServer(server);
     ck_assert_uint_eq(resp.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(resp.addResultsSize, 1);
@@ -1611,7 +1656,7 @@ START_TEST(Server_setTriggering_pruneDeletedLinks) {
     UA_DeleteMonitoredItemsResponse dres;
     UA_DeleteMonitoredItemsResponse_init(&dres);
     lockServer(server);
-    Service_DeleteMonitoredItems(server, session, &dreq, &dres);
+    callAsSession(session, Service_DeleteMonitoredItems, &dreq, &dres);
     unlockServer(server);
     ck_assert_uint_eq(dres.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_DeleteMonitoredItemsResponse_clear(&dres);
@@ -1645,7 +1690,7 @@ START_TEST(Server_modifySubscription_invalid) {
     UA_ModifySubscriptionResponse_init(&response);
 
     lockServer(server);
-    Service_ModifySubscription(server, session, &request, &response);
+    callAsSession(session, Service_ModifySubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult,
                       UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
@@ -1665,7 +1710,7 @@ START_TEST(Server_deleteSubscription_invalid) {
     UA_DeleteSubscriptionsResponse_init(&response);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session, &request, &response);
+    callAsSession(session, Service_DeleteSubscriptions, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1698,7 +1743,7 @@ START_TEST(Server_createMonitoredItems_invalidSubscription) {
     UA_CreateMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_CreateMonitoredItems, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -1723,7 +1768,7 @@ START_TEST(Server_setMonitoringMode_invalid) {
     UA_SetMonitoringModeResponse_init(&response);
 
     lockServer(server);
-    Service_SetMonitoringMode(server, session, &request, &response);
+    callAsSession(session, Service_SetMonitoringMode, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1750,7 +1795,7 @@ START_TEST(Server_modifyMonitoredItems_invalidSubscription) {
     UA_ModifyMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_ModifyMonitoredItems, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -1771,7 +1816,7 @@ START_TEST(Server_deleteMonitoredItems_invalidSubscription) {
     UA_DeleteMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_DeleteMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_DeleteMonitoredItems, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -1804,7 +1849,7 @@ START_TEST(Server_transferSubscription_sendInitialValues) {
     UA_TransferSubscriptionsResponse_init(&transferResponse);
 
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
 
     ck_assert_uint_eq(transferResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1835,7 +1880,7 @@ START_TEST(Server_createSubscription_notificationCallback) {
     UA_CreateSubscriptionResponse_init(&response);
 
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -1906,6 +1951,7 @@ allowTransferSubscription_recoverOverride(UA_Server *server, UA_AccessControl *a
                                          void *oldSessionContext,
                                          const UA_NodeId *newSessionId,
                                          void *newSessionContext) {
+    ck_assert(UA_NodeId_equal(newSessionId, &currentSession(server)->sessionId));
     /* Detached subscription: oldSessionId is null/zero after session timeout. */
     if(oldSessionId && oldSessionId->identifierType != UA_NODEIDTYPE_NUMERIC)
         return false;
@@ -1950,7 +1996,7 @@ START_TEST(Server_transferSubscription_statusChangeWithNextPublish) {
     UA_TransferSubscriptionsResponse transferResponse;
     UA_TransferSubscriptionsResponse_init(&transferResponse);
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
     ck_assert_uint_eq(transferResponse.resultsSize, 1);
     ck_assert_uint_eq(transferResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
@@ -1988,7 +2034,7 @@ START_TEST(Server_firstPublishingCycleNotBatched) {
     UA_CreateSubscriptionResponse response;
     UA_CreateSubscriptionResponse_init(&response);
     lockServer(server);
-    Service_CreateSubscription(server, session, &request, &response);
+    callAsSession(session, Service_CreateSubscription, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert(response.revisedPublishingInterval == 1000.0);
@@ -2059,7 +2105,7 @@ START_TEST(Server_subscriptionSurvivesSessionTimeoutTransferableToSameUser) {
     UA_TransferSubscriptionsResponse transferResponse;
     UA_TransferSubscriptionsResponse_init(&transferResponse);
     lockServer(server);
-    Service_TransferSubscriptions(server, session3, &transferRequest, &transferResponse);
+    callAsSession(session3, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
     ck_assert_uint_eq(transferResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(transferResponse.resultsSize, 1);
@@ -2077,7 +2123,7 @@ START_TEST(Server_subscriptionSurvivesSessionTimeoutTransferableToSameUser) {
     UA_Session *session2 = createAuthenticatedSession("testuser");
     UA_TransferSubscriptionsResponse_init(&transferResponse);
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
     ck_assert_uint_eq(transferResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(transferResponse.resultsSize, 1);
@@ -2128,7 +2174,7 @@ START_TEST(Server_detachedSubscription_anonymousInsecureNotTransferable) {
     UA_TransferSubscriptionsResponse transferResponse;
     UA_TransferSubscriptionsResponse_init(&transferResponse);
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
     ck_assert_uint_eq(transferResponse.resultsSize, 1);
     ck_assert_uint_eq(transferResponse.results[0].statusCode,
@@ -2194,7 +2240,7 @@ START_TEST(Server_subscriptionRecoverableWithOverride) {
     UA_TransferSubscriptionsResponse_init(&transferResponse);
 
     lockServer(server);
-    Service_TransferSubscriptions(server, session2, &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     unlockServer(server);
 
     ck_assert_uint_eq(transferResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
@@ -2223,7 +2269,7 @@ START_TEST(Server_subscriptionRecoverableWithOverride) {
     UA_DeleteSubscriptionsResponse_init(&delResponse);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session2, &delRequest, &delResponse);
+    callAsSession(session2, Service_DeleteSubscriptions, &delRequest, &delResponse);
     unlockServer(server);
     ck_assert_uint_eq(delResponse.resultsSize, 1);
     ck_assert_uint_eq(delResponse.results[0], UA_STATUSCODE_GOOD);
@@ -2235,6 +2281,78 @@ START_TEST(Server_subscriptionRecoverableWithOverride) {
 
     createSession();
 }END_TEST
+
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+/* An event for the MonitoredItem of a detached Subscription (no session) is
+ * not evaluated. The Notification must not be leaked. */
+START_TEST(Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak) {
+    createSubscription();
+
+    /* Create a MonitoredItem for events on the Server object */
+    UA_SimpleAttributeOperand selectClause;
+    UA_SimpleAttributeOperand_init(&selectClause);
+    selectClause.typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
+    UA_QualifiedName browsePath = UA_QUALIFIEDNAME(0, "Message");
+    selectClause.browsePath = &browsePath;
+    selectClause.browsePathSize = 1;
+    selectClause.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClauses = &selectClause;
+    filter.selectClausesSize = 1;
+
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter, &filter,
+                                        &UA_TYPES[UA_TYPES_EVENTFILTER]);
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subscriptionId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_SERVER;
+    request.itemsToCreateSize = 1;
+    request.itemsToCreate = &item;
+
+    UA_CreateMonitoredItemsResponse response;
+    UA_CreateMonitoredItemsResponse_init(&response);
+    lockServer(server);
+    callAsSession(session, Service_CreateMonitoredItems, &request, &response);
+    unlockServer(server);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+
+    /* Detach the Subscription by timing out the Session */
+    lockServer(server);
+    session->validTill = UA_DateTime_nowMonotonic() - UA_DATETIME_SEC;
+    cleanupSessions(server, UA_DateTime_nowMonotonic());
+    UA_Subscription *sub = getSubscriptionById(server, subscriptionId);
+    unlockServer(server);
+    session = NULL;
+    ck_assert_ptr_ne(sub, NULL);
+    ck_assert_ptr_eq(sub->session, NULL);
+    UA_MonitoredItem *mon = ZIP_ROOT(&sub->monitoredItemsById);
+    ck_assert_ptr_ne(mon, NULL);
+
+    /* Deliver an event to the MonitoredItem and count the allocations */
+    ck_assert_uint_eq(mon->queueSize, 0);
+    startCountingAllocations();
+    UA_StatusCode res =
+        UA_Server_createEvent(server, UA_NS0ID(SERVER), UA_NS0ID(BASEEVENTTYPE), 100,
+                              UA_LOCALIZEDTEXT("en-US", "Detached"), NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mon->queueSize, 0);
+    ck_assert_int_eq(liveAllocations, 0);
+}
+END_TEST
+#endif
 
 /* DataSource nodes with SamplingInterval=0 must use PUBLISH (periodic) sampling,
  * not EVENT (backpointer) sampling, because they are never written via the Write
@@ -2250,7 +2368,7 @@ START_TEST(Server_dataSourceSamplingIntervalZero) {
     UA_CreateSubscriptionResponse_init(&subResponse);
 
     lockServer(server);
-    Service_CreateSubscription(server, session, &subRequest, &subResponse);
+    callAsSession(session, Service_CreateSubscription, &subRequest, &subResponse);
     unlockServer(server);
     ck_assert_uint_eq(subResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_UInt32 localSubId = subResponse.subscriptionId;
@@ -2285,7 +2403,7 @@ START_TEST(Server_dataSourceSamplingIntervalZero) {
     UA_CreateMonitoredItemsResponse_init(&mresponse);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &mrequest, &mresponse);
+    callAsSession(session, Service_CreateMonitoredItems, &mrequest, &mresponse);
     unlockServer(server);
     ck_assert_uint_eq(mresponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(mresponse.resultsSize, 1);
@@ -2359,7 +2477,7 @@ START_TEST(Server_dataSourceSamplingIntervalZero) {
     UA_DeleteSubscriptionsResponse_init(&delResponse);
 
     lockServer(server);
-    Service_DeleteSubscriptions(server, session, &delRequest, &delResponse);
+    callAsSession(session, Service_DeleteSubscriptions, &delRequest, &delResponse);
     unlockServer(server);
     ck_assert_uint_eq(delResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_DeleteSubscriptionsResponse_clear(&delResponse);
@@ -2389,7 +2507,7 @@ START_TEST(Server_republish_unknownSequenceNumber) {
     UA_RepublishResponse_init(&response);
 
     lockServer(server);
-    Service_Republish(server, session, &request, &response);
+    callAsSession(session, Service_Republish, &request, &response);
     unlockServer(server);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -2420,7 +2538,7 @@ START_TEST(Server_createSubscription_maxSubscriptionsPerSession) {
     UA_CreateSubscriptionResponse_init(&resp);
 
     lockServer(server);
-    UA_Boolean ok = Service_CreateSubscription(server, session, &req, &resp);
+    UA_Boolean ok = callAsSession(session, Service_CreateSubscription, &req, &resp);
     unlockServer(server);
 
     ck_assert(ok);
@@ -2530,7 +2648,7 @@ START_TEST(Server_createMonitoredItems_maxPerSubscription) {
     UA_CreateMonitoredItemsResponse_init(&resp);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &req, &resp);
+    callAsSession(session, Service_CreateMonitoredItems, &req, &resp);
     unlockServer(server);
 
     cfg->logging = origLogger;
@@ -2574,7 +2692,7 @@ START_TEST(Server_createMonitoredItems_maxPerServer) {
     UA_CreateMonitoredItemsResponse_init(&resp);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &req, &resp);
+    callAsSession(session, Service_CreateMonitoredItems, &req, &resp);
     unlockServer(server);
 
     cfg->logging = origLogger;
@@ -2621,7 +2739,7 @@ START_TEST(Server_createMonitoredItems_maxMonitoredItemsPerCall) {
     UA_CreateMonitoredItemsResponse_init(&resp);
 
     lockServer(server);
-    Service_CreateMonitoredItems(server, session, &req, &resp);
+    callAsSession(session, Service_CreateMonitoredItems, &req, &resp);
     unlockServer(server);
 
     ck_assert_uint_eq(resp.responseHeader.serviceResult,
@@ -2660,7 +2778,7 @@ START_TEST(Server_ModifyMonitoredItems_invalidTimestampsToReturn) {
     UA_ModifyMonitoredItemsResponse_init(&resp);
 
     lockServer(server);
-    Service_ModifyMonitoredItems(server, session, &req, &resp);
+    callAsSession(session, Service_ModifyMonitoredItems, &req, &resp);
     unlockServer(server);
 
     ck_assert_uint_eq(resp.responseHeader.serviceResult,
@@ -2701,7 +2819,7 @@ START_TEST(Server_SetMonitoringMode_maxMonitoredItemsPerCall) {
     UA_SetMonitoringModeResponse_init(&resp);
 
     lockServer(server);
-    Service_SetMonitoringMode(server, session, &req, &resp);
+    callAsSession(session, Service_SetMonitoringMode, &req, &resp);
     unlockServer(server);
 
     ck_assert_uint_eq(resp.responseHeader.serviceResult,
@@ -2747,8 +2865,7 @@ START_TEST(Server_transferSubscription_keepsMonitoredItemsTree) {
     UA_TransferSubscriptionsResponse_init(&transferResponse);
 
     lockServer(server);
-    Service_TransferSubscriptions(server, session2,
-                                  &transferRequest, &transferResponse);
+    callAsSession(session2, Service_TransferSubscriptions, &transferRequest, &transferResponse);
     ck_assert_uint_eq(transferResponse.responseHeader.serviceResult,
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(transferResponse.resultsSize, 1);
@@ -2787,7 +2904,7 @@ START_TEST(Server_transferSubscription_keepsMonitoredItemsTree) {
     UA_DeleteMonitoredItemsResponse_init(&deleteResponse);
 
     lockServer(server);
-    Service_DeleteMonitoredItems(server, session2, &deleteRequest, &deleteResponse);
+    callAsSession(session2, Service_DeleteMonitoredItems, &deleteRequest, &deleteResponse);
     unlockServer(server);
 
     ck_assert_uint_eq(deleteResponse.responseHeader.serviceResult,
@@ -2845,7 +2962,7 @@ START_TEST(Server_deleteMonitoredItems_partial_keepsTreeConsistent) {
     UA_DeleteMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_DeleteMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_DeleteMonitoredItems, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 1);
@@ -2874,7 +2991,7 @@ START_TEST(Server_deleteMonitoredItems_partial_keepsTreeConsistent) {
     UA_DeleteMonitoredItemsResponse_init(&response);
 
     lockServer(server);
-    Service_DeleteMonitoredItems(server, session, &request, &response);
+    callAsSession(session, Service_DeleteMonitoredItems, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(response.resultsSize, 2);
@@ -2964,6 +3081,93 @@ START_TEST(Server_monitoredItems_sameNode_list) {
     ck_assert_uint_eq(UA_Server_deleteMonitoredItem(server, ids[3]), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(nodeMonitoredItemCount(nodeId), 0);
 } END_TEST
+
+#ifdef UA_ENABLE_RBAC
+/* A write samples the zero-interval MonitoredItems of the node with the rights
+ * of the subscriber, not with those of the writer */
+static const struct {
+    UA_UInt32 subscriber;
+    UA_UInt32 writer;
+    UA_Boolean readable;
+} zeroIntervalCases[] = {
+    {UA_NS0ID_WELLKNOWNROLE_ANONYMOUS, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN, false},
+    {UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER, UA_NS0ID_WELLKNOWNROLE_OPERATOR, true}
+};
+
+START_TEST(Server_zeroIntervalItem_usesSubscriberRights) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Int32 val = 1;
+    UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    UA_NodeId nodeId = UA_NODEID_STRING(1, "zeroInterval.var");
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, nodeId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "zeroInterval"), UA_NODEID_NULL, attr, NULL, NULL),
+        UA_STATUSCODE_GOOD);
+    const UA_PermissionType rw = UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ |
+        UA_PERMISSIONTYPE_WRITE;
+    UA_RolePermission rp[4] = {
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_ANONYMOUS), UA_PERMISSIONTYPE_BROWSE},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER),
+         UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_OPERATOR), rw},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN), rw}};
+    ck_assert_uint_eq(UA_Server_setNodeRolePermissions(server, nodeId, 4, rp,
+                                                       false, NULL), UA_STATUSCODE_GOOD);
+    UA_NodeId role = UA_NODEID_NUMERIC(0, zeroIntervalCases[_i].subscriber);
+    rbacSetRoles(server, &session->sessionId, 1, &role);
+    UA_Session *writer =
+        rbacSession(server, NULL, UA_NODEID_NUMERIC(0, zeroIntervalCases[_i].writer));
+
+    UA_StatusCode res;
+    UA_MonitoredItem *mon = rbacMonitor(server, session, nodeId, UA_ATTRIBUTEID_VALUE,
+                                        NULL, &res);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mon->samplingType, UA_MONITOREDITEMSAMPLINGTYPE_EVENT);
+
+    /* The initial sample, the write of the writer and of the local admin */
+    for(UA_Int32 i = 1; i <= 3; i++) {
+        UA_Variant v;
+        UA_Variant_setScalar(&v, &i, &UA_TYPES[UA_TYPES_INT32]);
+        if(i == 2) {
+            UA_WriteValue wv;
+            UA_WriteValue_init(&wv);
+            wv.nodeId = nodeId;
+            wv.attributeId = UA_ATTRIBUTEID_VALUE;
+            wv.value.hasValue = true;
+            wv.value.value = v;
+            res = UA_STATUSCODE_BADINTERNALERROR;
+            lockServer(server);
+            ck_assert_uint_eq(pushSession(server, writer), UA_STATUSCODE_GOOD);
+            Operation_Write(server, &wv, &res, UA_WRITE_SERVICE);
+            popSession(server);
+            unlockServer(server);
+            ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        } else if(i == 3) {
+            ck_assert_uint_eq(UA_Server_writeValue(server, nodeId, v), UA_STATUSCODE_GOOD);
+        }
+        UA_DataValue dv;
+        lockServer(server);
+        UA_DataValue_copy(&TAILQ_LAST(&mon->queue, NotificationQueue)->data.dataChange.value,
+                          &dv);
+        unlockServer(server);
+        if(zeroIntervalCases[_i].readable) {
+            ck_assert(dv.hasValue);
+            ck_assert_int_eq(*(UA_Int32*)dv.value.data, i);
+        } else {
+            ck_assert(!dv.hasValue);
+            ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADUSERACCESSDENIED);
+        }
+        UA_DataValue_clear(&dv);
+    }
+
+    lockServer(server);
+    UA_Server_closeSession(server, &writer->sessionId);
+    unlockServer(server);
+} END_TEST
+#endif /* UA_ENABLE_RBAC */
+
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Server Subscription");
     TCase *tc_server = tcase_create("Server Subscription Basic");
@@ -2996,6 +3200,7 @@ static Suite* testSuite_Client(void) {
                    Server_deleteSubscription_closeSessionFromMonitoredItemCallback);
     tcase_add_test(tc_server, Server_deleteSubscription_callbackSeesConsistentIndex);
     tcase_add_test(tc_server, Server_publishCallback);
+    tcase_add_test(tc_server, Server_publishTimerNotifiesAsAdmin);
     tcase_add_test(tc_server, Server_lifeTimeCount);
     tcase_add_test(tc_server, Server_invalidPublishingInterval);
     tcase_add_test(tc_server, Server_transferSubscriptionDiagnostics);
@@ -3027,6 +3232,13 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_server, Server_firstPublishingCycleNotBatched);
     tcase_add_test(tc_server, Server_dataSourceSamplingIntervalZero);
     tcase_add_test(tc_server, Server_monitoredItems_sameNode_list);
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+    tcase_add_test(tc_server, Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak);
+#endif
+#ifdef UA_ENABLE_RBAC
+    tcase_add_loop_test(tc_server, Server_zeroIntervalItem_usesSubscriberRights, 0,
+                        sizeof(zeroIntervalCases) / sizeof(zeroIntervalCases[0]));
+#endif
     suite_add_tcase(s, tc_server);
 
     return s;

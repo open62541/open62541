@@ -6,6 +6,7 @@
 #include <open62541/types_generated.h>
 #include <open62541/util.h>
 #include "ua_types_encoding.h"
+#include "server/ua_services.h"
 
 #include <stdlib.h>
 #include <check.h>
@@ -586,12 +587,23 @@ START_TEST(binary_calcsize) {
 
     UA_String str = UA_STRING("hello");
     size = UA_calcSizeBinary(&str, &UA_TYPES[UA_TYPES_STRING], NULL);
-    ck_assert(size > 5); /* 4 bytes length + 5 bytes data */
+    ck_assert_uint_eq(size, 9); /* 4 bytes length + 5 bytes data */
 
     UA_Variant v;
     UA_Variant_init(&v);
     size = UA_calcSizeBinary(&v, &UA_TYPES[UA_TYPES_VARIANT], NULL);
     ck_assert(size >= 1);
+} END_TEST
+
+START_TEST(binary_calcsize_overflow) {
+    Ctx ctx = {0};
+    ctx.encodedSize = SIZE_MAX - 1;
+    UA_Byte value = 0;
+    encodeBinarySignature encode = encodeBinaryJumpTable[UA_DATATYPEKIND_BYTE];
+    ck_assert_uint_eq(encode(&ctx, &value, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(ctx.encodedSize, SIZE_MAX);
+    ck_assert_uint_eq(encode(&ctx, &value, NULL), UA_STATUSCODE_BADENCODINGERROR);
+    ck_assert_uint_eq(ctx.encodedSize, SIZE_MAX);
 } END_TEST
 
 /* ========== UA_encodeBinary / calcSizeBinary NULL arg error paths ========== */
@@ -622,10 +634,6 @@ START_TEST(binary_encode_nullType_rejected) {
 } END_TEST
 
 START_TEST(binary_calcSize_null_returnsZero) {
-    /* src/ua_types_encoding_binary.c:1945-1946:
-     *   if(res != UA_STATUSCODE_GOOD) return 0;
-     * UA_calcSizeBinary calls UA_encodeBinaryInternal which returns
-     * BADENCODINGERROR for NULL src or type, so calcSize returns 0. */
     UA_Int32 val = 42;
     size_t size = UA_calcSizeBinary(NULL, &UA_TYPES[UA_TYPES_INT32], NULL);
     ck_assert_uint_eq(size, 0);
@@ -674,7 +682,7 @@ START_TEST(binary_encode_preAllocBufferTooSmall_clearsBuffer) {
     /* Pre-allocated buffer (length > 0) bypasses the alloc path, so
      * encode must not free the buffer on error. */
     res = UA_encodeBinary(&val, &UA_TYPES[UA_TYPES_INT32], &outBuf, NULL);
-    ck_assert(res != UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADENCODINGERROR);
     /* The caller still owns the buffer; the library did not free it */
     ck_assert_ptr_nonnull(outBuf.data);
     UA_ByteString_clear(&outBuf);
@@ -758,6 +766,52 @@ START_TEST(binary_decode_customAllocator) {
     for(size_t i = 0; i < allocator.allocationsSize; i++)
         UA_free(allocator.allocations[i]);
     UA_ByteString_clear(&encoded);
+} END_TEST
+
+/* A caller without a server can retain the complete binary request in its arena. */
+START_TEST(binary_serviceRequest_customAllocator) {
+    UA_ReadRequest source;
+    UA_ReadRequest_init(&source);
+    UA_ExtensionObject *header = &source.requestHeader.additionalHeader;
+    header->encoding = UA_EXTENSIONOBJECT_ENCODED_BYTESTRING;
+    header->content.encoded.typeId = (_i == 1) ?
+        UA_NODEID_BYTESTRING(2, "type") : UA_NODEID_STRING(2, "type");
+    header->content.encoded.body = UA_BYTESTRING("opaque");
+
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_READREQUEST];
+    UA_Byte wire[128] = {0};
+    UA_Byte *pos = wire;
+    const UA_Byte *end = wire + sizeof(wire);
+    ck_assert_uint_eq(UA_encodeBinaryInternal(&type->binaryEncodingId, &UA_TYPES[UA_TYPES_NODEID],
+                                              &pos, &end, NULL, NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_encodeBinaryInternal(&source, type, &pos, &end, NULL, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ByteString message = {(size_t)(pos - wire), wire};
+    if(_i == 2)
+        message.length++; /* Trailing input after two successful arena allocations. */
+
+    BinaryTestAllocator allocator = {0};
+    allocator.failAfter = 8;
+    UA_DecodeBinaryOptions options = {0};
+    options.calloc = binaryTestCalloc;
+    options.callocContext = &allocator;
+    UA_ServiceDescription *sd;
+    UA_Request request;
+    UA_StatusCode res = decodeBinaryServiceRequest(&message, &sd, &request, NULL, NULL, &options);
+    ck_assert_ptr_eq(sd->requestType, type);
+    ck_assert_uint_eq(allocator.allocationsSize, 2);
+    UA_ExtensionObject *decoded = &request.requestHeader.additionalHeader;
+    if(_i == 2) {
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+        ck_assert_ptr_null(decoded->content.encoded.body.data);
+    } else {
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_ExtensionObject_equal(decoded, header));
+        ck_assert_ptr_eq(decoded->content.encoded.typeId.identifier.string.data, allocator.allocations[0]);
+        ck_assert_ptr_eq(decoded->content.encoded.body.data, allocator.allocations[1]);
+    }
+    for(size_t i = 0; i < allocator.allocationsSize; i++)
+        UA_free(allocator.allocations[i]);
 } END_TEST
 
 START_TEST(binary_expandednodeid_namespaceMapping) {
@@ -1052,6 +1106,20 @@ START_TEST(binary_decode_truncated) {
     ck_assert(res != UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(binary_decode_empty_structure_from_null_buffer) {
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_DataType empty = {0};
+    empty.memSize = sizeof(UA_Byte);
+    empty.typeKind = UA_DATATYPEKIND_STRUCTURE;
+    UA_Byte dst = 42;
+    UA_DecodeBinaryOptions options = {0};
+    options.decodedLength = 1;
+    ck_assert_uint_eq(UA_decodeBinary(&buf, &dst, &empty, &options),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(options.decodedLength, 0);
+    ck_assert_uint_eq(dst, 0);
+} END_TEST
+
 START_TEST(binary_decode_empty) {
     UA_ByteString buf;
     UA_ByteString_init(&buf);
@@ -1318,6 +1386,7 @@ int main(void) {
     suite_add_tcase(s, tc_complex);
 
     TCase *tc_structs = tcase_create("Structs");
+    tcase_add_loop_test(tc_structs, binary_serviceRequest_customAllocator, 0, 3);
     tcase_add_test(tc_structs, binary_readrequest);
     tcase_add_test(tc_structs, binary_browseresult);
     tcase_add_test(tc_structs, binary_applicationdescription);
@@ -1331,8 +1400,10 @@ int main(void) {
 
     TCase *tc_misc = tcase_create("Misc");
     tcase_add_test(tc_misc, binary_calcsize);
+    tcase_add_test(tc_misc, binary_calcsize_overflow);
     tcase_add_test(tc_misc, binary_find_datatype_by_binary);
     tcase_add_test(tc_misc, binary_decode_truncated);
+    tcase_add_test(tc_misc, binary_decode_empty_structure_from_null_buffer);
     tcase_add_test(tc_misc, binary_decode_empty);
     tcase_add_test(tc_misc, binary_array_strings);
     tcase_add_test(tc_misc, binary_encode_nullSource_rejected);

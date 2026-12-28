@@ -455,7 +455,7 @@ START_TEST(Async_multiRead_closingSessionCancelsPendingOperation) {
      * Join the server thread before inspecting its application-owned state. */
     UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
-    for(size_t i = 0; i < 20 && !canceledCallRequest; i++)
+    while(!canceledCallRequest)
         UA_Server_run_iterate(server, false);
     ck_assert_ptr_nonnull(canceledCallRequest);
     ck_assert_uint_eq(completeCanceledReadResult, UA_STATUSCODE_GOOD);
@@ -491,17 +491,14 @@ START_TEST(Async_serviceNotificationCloseCancelsPersistedResponse) {
         clientReadCallback, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    /* Wait for network delivery as well as iterating the event loop. A fixed
-     * number of non-blocking polls can finish before lwIP delivers the request. */
-    for(size_t i = 0;
-        i < 20 && closeAtServiceAsyncResult == UA_STATUSCODE_BADUNEXPECTEDERROR;
-        i++) {
+    /* Wait for network delivery as well as iterating the event loop. */
+    while(closeAtServiceAsyncResult == UA_STATUSCODE_BADUNEXPECTEDERROR) {
         UA_Server_run_iterate(server, true);
         UA_Client_run_iterate(client, 0);
     }
     ck_assert_uint_eq(closeAtServiceAsyncResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(closeServiceAsyncCount, 1);
-    for(size_t i = 0; i < 20 && !canceledCallRequest; i++)
+    while(!canceledCallRequest)
         UA_Server_run_iterate(server, false);
     ck_assert_ptr_nonnull(canceledCallRequest);
     ck_assert_uint_eq(completeCanceledReadResult, UA_STATUSCODE_GOOD);
@@ -564,15 +561,16 @@ START_TEST(Async_abandonedResponseStillNotifiesServiceEnd) {
     ck_assert_uint_eq(UA_Client_readValueAttribute_async(
         client, UA_NODEID_STRING(1, "asyncVar"), clientReadCallback, NULL, NULL),
         UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 20 && abandonedServiceStage < 2; i++) {
-        UA_Server_run_iterate(server, false);
+    /* Give lwIP time to deliver the request before checking SERVICE_ASYNC. */
+    while(abandonedServiceStage < 2) {
+        UA_Server_run_iterate(server, true);
         UA_Client_run_iterate(client, 0);
     }
     ck_assert_uint_eq(abandonedServiceStage, 2);
     ck_assert_ptr_nonnull(activeReads[0]);
     UA_Server_removeCallback(server, lastTimedCallback);
     asyncRead(server, activeReads[0]);
-    for(size_t i = 0; i < 20; i++) {
+    while(abandonedServiceStage < 3) {
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 0);
     }
@@ -619,7 +617,7 @@ START_TEST(Async_write) {
 
     /* Delivery can require another socket poll, especially with lwIP. */
     UA_fakeSleep(1000);
-    for(size_t attempt = 0; attempt < 100 && clientCounter == 1; attempt++) {
+    while(clientCounter == 1) {
         UA_Server_run_iterate(server, true);
         UA_Client_run_iterate(client, 10);
     }
@@ -804,7 +802,7 @@ START_TEST(Async_request_handles_are_per_response) {
         request.requestHeader.requestHandle = handle;
         UA_ReadResponse response;
         UA_ReadResponse_init(&response);
-        ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+        ck_assert(!Service_Read(server, &request, &response));
         UA_ReadResponse_clear(&response);
     }
     UA_AsyncResponse *first = TAILQ_FIRST(&server->asyncManager.responses);
@@ -812,11 +810,11 @@ START_TEST(Async_request_handles_are_per_response) {
     ck_assert_ptr_nonnull(second);
     ck_assert_uint_eq(first->response.readResponse.responseHeader.requestHandle, 0);
     ck_assert_uint_eq(second->response.readResponse.responseHeader.requestHandle, 1);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 0), 1);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 0), 1);
     ck_assert_uint_eq(first->pendingResults, 0);
     ck_assert_uint_eq(second->pendingResults, 1);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 0), 0);
-    ck_assert_uint_eq(UA_AsyncManager_cancel(server, &server->adminSession, 1), 1);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 0), 0);
+    ck_assert_uint_eq(UA_AsyncManager_cancel(server, 1), 1);
     unlockServer(server);
 
     UA_fakeSleep(2000);
@@ -1136,7 +1134,7 @@ START_TEST(Async_service_read_allocation_size_overflow) {
     UA_ServerConfig *config = UA_Server_getConfig(server);
     UA_UInt32 oldMaxNodesPerRead = config->maxNodesPerRead;
     config->maxNodesPerRead = 0;
-    UA_Boolean done = Service_Read(server, &server->adminSession,
+    UA_Boolean done = Service_Read(server,
                                    &request, &response);
     config->maxNodesPerRead = oldMaxNodesPerRead;
     unlockServer(server);
@@ -1813,7 +1811,7 @@ START_TEST(Async_result_callback_acknowledges_timed_out_worker) {
         UA_Server_removeCallback(server, lastTimedCallback);
     }
     UA_fakeSleep(1500);
-    for(size_t i = 0; i < 3 && callbacks < 2; i++)
+    while(callbacks < 2)
         UA_Server_run_iterate(server, false);
     ck_assert_uint_eq(callbacks, 2);
     ck_assert_uint_eq(server->asyncManager.trackedOpsCount, 0);
@@ -1940,8 +1938,7 @@ START_TEST(Async_shutdown_delivers_already_ready_results) {
     ck_assert_uint_eq(localResultCount, 0);
     server->config.externalEventLoop = true;
     UA_Server_run_shutdown_async(server);
-    for(size_t i = 0; i < 100 && UA_Server_run_shutdown_async(server) !=
-        UA_LIFECYCLESTATE_STOPPED; i++)
+    while(UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED)
         UA_Server_run_iterate(server, false);
     ck_assert_uint_eq(localResultCount, 1);
     ck_assert_uint_eq(localResultStatus, UA_STATUSCODE_GOOD);
@@ -1963,7 +1960,7 @@ START_TEST(Async_local_timeout_without_global_timeout) {
                       UA_STATUSCODE_GOOD);
     UA_Server_removeCallback(server, lastTimedCallback);
     UA_fakeSleep(1500);
-    for(size_t i = 0; i < 3 && localResultCount == 0; i++)
+    while(localResultCount == 0)
         UA_Server_run_iterate(server, false);
     ck_assert_uint_eq(localResultCount, 1);
     ck_assert_uint_eq(localResultStatus, UA_STATUSCODE_BADTIMEOUT);
@@ -2006,7 +2003,7 @@ START_TEST(Async_result_callback_queues_another_result) {
     asyncRead(server, activeReads[15]);
     UA_Server_run_iterate(server, false);
     ck_assert_uint_eq(scanCallbacks[15], 1);
-    for(size_t i = 0; i < 3 && scanCallbacks[0] == 0; i++)
+    while(scanCallbacks[0] == 0)
         UA_Server_run_iterate(server, false);
     ck_assert_uint_eq(scanCallbacks[0], 1);
     ck_assert_uint_eq(server->asyncManager.trackedOpsCount, 14);
@@ -2039,7 +2036,7 @@ acknowledgeAllReads(UA_Server *serverArg, const void *out) {
         ck_assert_uint_eq(localResultCount, 1);
         ck_assert_uint_eq(response->pendingResults, 0);
         ck_assert_ptr_eq(TAILQ_FIRST(&serverArg->asyncManager.responses), response);
-        UA_AsyncManager_cancel(serverArg, &serverArg->adminSession, 0);
+        UA_AsyncManager_cancel(serverArg, 0);
     }
 }
 
@@ -2077,7 +2074,7 @@ START_TEST(Async_cancel_callback_acknowledges_entire_request) {
     if(_i % 2 == 1)
         server->config.maxAsyncOperationQueueSize = driveDuringBatchCancel ? 2 : 1;
     lockServer(server);
-    UA_Boolean done = Service_Read(server, &server->adminSession, &request, &response);
+    UA_Boolean done = Service_Read(server, &request, &response);
     ck_assert(!done);
     ck_assert_uint_eq(batchCancelNotifications, 0);
     if(_i % 2 == 0) {
@@ -2085,9 +2082,9 @@ START_TEST(Async_cancel_callback_acknowledges_entire_request) {
          * Each response stays alive until its notification pass ends. */
         if(_i == 4) {
             for(size_t i = 0; i < 2; i++)
-                ck_assert(!Service_Read(server, &server->adminSession, &request, &response));
+                ck_assert(!Service_Read(server, &request, &response));
         }
-        UA_AsyncManager_cancel(server, &server->adminSession, 0);
+        UA_AsyncManager_cancel(server, 0);
     } else {
         UA_AsyncResponse *ar = TAILQ_FIRST(&server->asyncManager.responses);
         ck_assert_ptr_nonnull(ar);
@@ -2243,13 +2240,12 @@ START_TEST(Async_internal_read_trampolines_and_shutdown) {
     lockServer(server);
     const UA_Node *node = UA_NODESTORE_GET(server, &rvi.nodeId);
     ck_assert_ptr_nonnull(node);
-    readNoAsync(server, &server->adminSession, node,
+    readNoAsyncWithNode(server, node,
                 UA_TIMESTAMPSTORETURN_NEITHER, &rvi, &value);
     ck_assert_uint_eq(value.status, UA_STATUSCODE_BADWAITINGFORRESPONSE);
     UA_DataValue *first = (UA_DataValue*)(uintptr_t)canceledCallRequest;
     UA_DataValue_clear(&value);
-    ck_assert_uint_eq(readValueAttribute(server, &server->adminSession,
-                                         (const UA_VariableNode*)node, &value),
+    ck_assert_uint_eq(readValueAttribute(server, (const UA_VariableNode*)node, &value),
                       UA_STATUSCODE_BADWAITINGFORRESPONSE);
     UA_DataValue *second = (UA_DataValue*)(uintptr_t)canceledCallRequest;
     ck_assert_ptr_ne(first, second);
@@ -2263,8 +2259,7 @@ START_TEST(Async_internal_read_trampolines_and_shutdown) {
     ck_assert_uint_eq(UA_Server_setAsyncReadResult(server, first), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPING);
     ck_assert_uint_eq(UA_Server_setAsyncReadResult(server, second), UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 100 && UA_Server_run_shutdown_async(server) !=
-        UA_LIFECYCLESTATE_STOPPED; i++)
+    while(UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED)
         UA_Server_run_iterate(server, false);
     ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPED);
     server->config.externalEventLoop = false;

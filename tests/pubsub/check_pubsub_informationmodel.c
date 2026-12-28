@@ -155,6 +155,136 @@ static void setupBasicPubSubConfiguration(void){
     addDataSetReader(readerGroup1, UA_STRING("DataSetReader 1"), &dataSetReader1);
 }
 
+START_TEST(removeConnectionWithSharedGroup) {
+    UA_NodeId connection, other, group;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    addPubSubConnection(UA_STRING("Other"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &other);
+    addWriterGroup(connection, UA_STRING("WriterGroup"), 10, &group);
+    ck_assert_uint_eq(UA_Server_addReference(server, other, UA_NS0ID(ORGANIZES),
+                                             UA_EXPANDEDNODEID_NODEID(group), true),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, group, UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connection),
+                      UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_ptr_nonnull(UA_WriterGroup_find(getPSM(server), group));
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, group, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connection), UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, group, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, other, &cls), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&group);
+    UA_NodeId_clear(&other);
+    UA_NodeId_clear(&connection);
+} END_TEST
+
+START_TEST(removeWriterGroupReleasesSettings) {
+    UA_NodeId connection, group;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    addWriterGroup(connection, UA_STRING("WriterGroup"), 10, &group);
+    UA_NodeId ids[3];
+    ids[0] = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "MessageSettings"),
+                                 UA_NS0ID(HASCOMPONENT), group);
+    size_t count = 1;
+#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+    /* The reduced UadpWriterGroupMessageType has no Property declarations. */
+    ids[count++] = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "NetworkMessageContentMask"),
+                                       UA_NS0ID(HASPROPERTY), ids[0]);
+    ids[count++] = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "GroupVersion"),
+                                       UA_NS0ID(HASPROPERTY), ids[0]);
+#endif
+    for(size_t i = 0; i < count; i++) {
+        ck_assert(!UA_NodeId_isNull(&ids[i]));
+        ck_assert_uint_eq(UA_Server_addReference(server, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                                 UA_EXPANDEDNODEID_NODEID(ids[i]), true),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, group), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < count; i++) {
+        UA_NodeClass cls;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server, ids[i], &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_NodeId_clear(&ids[i]);
+    }
+    UA_NodeId_clear(&group);
+    UA_NodeId_clear(&connection);
+} END_TEST
+
+START_TEST(replacePubSubPropertySourceBeforeRemoval) {
+    UA_NodeId connection;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_NodeId id = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublisherId"),
+                                       UA_NS0ID(HASPROPERTY), connection);
+    UA_NodeLockMask mask;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, id, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server->pubSubDriver), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, id, 0), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, id, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, id, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, connection), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&id);
+    UA_NodeId_clear(&connection);
+} END_TEST
+
+START_TEST(freePubSubManagerRemovesOwnedNodes) {
+    UA_NodeId connection, app;
+    addPubSubConnection(UA_STRING("Connection"), UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840),
+                        &connection);
+    UA_NodeId publisher = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublisherId"),
+                                               UA_NS0ID(HASPROPERTY), connection);
+    ck_assert_uint_eq(UA_Server_addReference(server, UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+        UA_EXPANDEDNODEID_NODEID(publisher), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, connection, UA_NS0ID(HASCOMPONENT),
+        UA_QUALIFIEDNAME(1, "Application child"), UA_NS0ID(FOLDERTYPE), UA_ObjectAttributes_default,
+        NULL, &app), UA_STATUSCODE_GOOD);
+    UA_NodeId method = UA_NS0ID(PUBLISHSUBSCRIBE_ADDCONNECTION);
+    UA_NodeLockMask locks;
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, method, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, method, locks | UA_NODELOCK_CONTEXT),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    UA_Driver *drv = server->pubSubDriver;
+    const void *owner;
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, publisher, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, drv);
+    ck_assert_uint_eq(UA_Server_getNodeOwner(server, method, &owner), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(owner, server);
+    lockServer(server);
+    drv->stop(drv);
+    unlockServer(server);
+    ck_assert_uint_eq(UA_Server_removeDriver(server, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, publisher, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, publisher, locks | UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(drv->free(drv), UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, drv), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, publisher, locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(drv->free(drv), UA_STATUSCODE_GOOD);
+    UA_NodeClass cls;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, publisher, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, connection, &cls), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, app, &cls), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, method, &locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(locks, UA_NODELOCK_CONTEXT);
+    UA_NodeId_clear(&publisher);
+    UA_NodeId_clear(&connection);
+    UA_NodeId_clear(&app);
+} END_TEST
+
 START_TEST(AddSignlePubSubConnectionAndCheckInformationModelRepresentation){
     UA_String connectionName = UA_STRING("Connection 1");
     addPubSubConnection(connectionName, UA_STRING(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840), &connection1);
@@ -512,6 +642,10 @@ START_TEST(ReadDataSetWriterIdWGAndCompareWithInternalValue){
 int main(void) {
     TCase *tc_add_pubsub_informationmodel = tcase_create("PubSub add single elements and check information model representation");
     tcase_add_checked_fixture(tc_add_pubsub_informationmodel, setup, teardown);
+    tcase_add_test(tc_add_pubsub_informationmodel, removeConnectionWithSharedGroup);
+    tcase_add_test(tc_add_pubsub_informationmodel, removeWriterGroupReleasesSettings);
+    tcase_add_test(tc_add_pubsub_informationmodel, replacePubSubPropertySourceBeforeRemoval);
+    tcase_add_test(tc_add_pubsub_informationmodel, freePubSubManagerRemovesOwnedNodes);
     tcase_add_test(tc_add_pubsub_informationmodel, AddSignlePubSubConnectionAndCheckInformationModelRepresentation);
     tcase_add_test(tc_add_pubsub_informationmodel, AddRemoveAddSignlePubSubConnectionAndCheckInformationModelRepresentation);
     tcase_add_test(tc_add_pubsub_informationmodel, AddSinglePublishedDataSetAndCheckInformationModelRepresentation);

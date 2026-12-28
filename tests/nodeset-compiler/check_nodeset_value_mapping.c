@@ -37,10 +37,10 @@ START_TEST(loadValues) {
     /* This descriptor lives in the internal registry, not config.customDataTypes. */
     ck_assert_ptr_eq(UA_Server_getConfig(server)->customDataTypes, NULL);
     ck_assert_uint_eq(namespace_tests_value_mapping_generated(server, true), UA_STATUSCODE_GOOD);
-    size_t bIndex = 0;
+    UA_UInt16 bIndex = 0;
     ck_assert_uint_eq(UA_Server_getNamespaceByName(server,
         UA_STRING("urn:open62541:test:map-b"), &bIndex), UA_STATUSCODE_GOOD);
-    UA_UInt16 b = (UA_UInt16)bIndex;
+    UA_UInt16 b = bIndex;
     for(size_t model = 0; model < 2; model++) {
         UA_UInt16 ns = model ? b : a;
         UA_UInt32 base = model ? 2000 : 1000;

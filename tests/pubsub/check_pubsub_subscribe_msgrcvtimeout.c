@@ -229,7 +229,7 @@ AddDataSetReader(UA_NodeId *pReaderGroupId, char *pName, UA_UInt32 PublisherId,
     pTargetVariables->attributeId  = UA_ATTRIBUTEID_VALUE;
     pTargetVariables->targetNodeId = *opSubscriberVarId;
 
-    ck_assert(UA_Server_DataSetReader_createTargetVariables(server, *opDataSetReaderId,
+    ck_assert(UA_Server_setDataSetReaderTargetVariables(server, *opDataSetReaderId,
         readerConfig.dataSetMetaData.fieldsSize, pTargetVariables) == UA_STATUSCODE_GOOD);
 
     UA_free(pTargetVariables);
@@ -364,19 +364,19 @@ START_TEST(Test_basic) {
     ValidatePublishSubscribe(VarId_Conn1_WG1, VarId_Conn2_RG1_DSR1, 44, 100, 3);
 
     UA_PubSubState state;
-    ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getReaderGroupState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
     /* now we disable the publisher WriterGroup and check if a MessageReceiveTimeout occurs at Subscriber */
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writergroup");
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_disableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
-    ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_PAUSED);
 
     ServerDoProcess("1", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
@@ -384,33 +384,33 @@ START_TEST(Test_basic) {
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "check state of datasetreader");
 
     /* state of ReaderGroup should still be ok */
-    ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getReaderGroupState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-     /* but DataSetReader state shall be error */
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+    /* but the DataSetReader waits for a new key frame */
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
     /* now we disable the reader */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable readergroup. writergroup is still working");
 
-    ck_assert(UA_Server_setReaderGroupDisabled(server, RGId_Conn2_RG1) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_disableReaderGroup(server, RGId_Conn2_RG1) == UA_STATUSCODE_GOOD);
 
-    ck_assert(UA_Server_ReaderGroup_getState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getReaderGroupState(server, RGId_Conn2_RG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(state == UA_PUBSUBSTATE_PAUSED);
 
     ServerDoProcess("4", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
 
     /* then we disable the writer -> no timeout shall occur, because the reader is disabled */
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writergroup");
 
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_disableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     /* check that callback has been called for writer group and dataset */
-    ck_assert(UA_Server_WriterGroup_getState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getWriterGroupState(server, WGId_Conn1_WG1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_DISABLED);
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_PAUSED);
 
     ServerDoProcess("5", (UA_UInt32) (PublishingInterval_Conn1WG1), 4);
@@ -502,14 +502,26 @@ START_TEST(Test_different_timeouts) {
 
     ServerDoProcess("1", (UA_UInt32) (PublishingInterval_Conn1_WG1+1), 2);
 
-    /* check that all dataset writers- and readers are operational */
+    /* The connections receive the same message on different sockets. The second
+     * socket can become readable only after the EventLoop iteration in which the
+     * first one was processed. */
     UA_PubSubState state = UA_PUBSUBSTATE_DISABLED;
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 20; i++) {
+        ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        if(state == UA_PUBSUBSTATE_OPERATIONAL)
+            ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        if(state == UA_PUBSUBSTATE_OPERATIONAL)
+            break;
+        ServerDoProcess("wait for both readers", (UA_UInt32) PublishingInterval_Conn1_WG1, 1);
+    }
+
+    /* check that all dataset writers- and readers are operational */
+    ck_assert(UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn2_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
     /* check that publish/subscribe works (for all readers) -> set some test values */
@@ -521,7 +533,7 @@ START_TEST(Test_different_timeouts) {
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writergroup");
 
-    ck_assert(UA_STATUSCODE_GOOD == UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1));
+    ck_assert(UA_STATUSCODE_GOOD == UA_Server_disableWriterGroup(server, WGId_Conn1_WG1));
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION,
                 "check order and number of different message receive timeouts");
@@ -587,21 +599,28 @@ START_TEST(Test_wrong_timeout) {
     UA_Server_enableAllPubSubComponents(server);
 
     UA_PubSubState state = UA_PUBSUBSTATE_DISABLED;
-    ck_assert(UA_Server_DataSetWriter_getState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetWriterState(server, DsWId_Conn1_WG1_DS1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
     ServerDoProcess("1", PublishingInterval_Conn1_WG1, 1);
 
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
     ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
-    ServerDoProcess("1", PublishingInterval_Conn1_WG1, 5);
+    /* The timeout is shorter than the publishing interval. The reader times
+     * out after each message and resumes with the next one. */
+    for(size_t i = 0; i < 3; i++) {
+        ServerDoProcess("2", 300, 1);
+        ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+        ServerDoProcess("3", 200, 1);
+        ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+        ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
+    }
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_wrong_timeout\n\n");
 } END_TEST
@@ -658,31 +677,29 @@ START_TEST(Test_update_config) {
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writer group");
 
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_disableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     ServerDoProcess("2", SleepTime, NoOfRunIterateCycles);
 
-    /* The Reader is disabled now, since the timer has run out */
+    /* The Reader waits for a new key frame, since the timer has run out */
     UA_PubSubState state;
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_ERROR);
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(state == UA_PUBSUBSTATE_PREOPERATIONAL);
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "enable writer group");
     ck_assert(UA_Server_enableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
-    /* re-enable the readergroup */
-    ck_assert(UA_Server_enableDataSetReader(server, DSRId_Conn1_RG1_DSR1) == UA_STATUSCODE_GOOD);
-
-    ck_assert(UA_Server_DataSetReader_getState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
-    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
-
+    /* The reader resumes without being enabled again */
     ServerDoProcess("4", SleepTime, NoOfRunIterateCycles);
+
+    ck_assert(UA_Server_getDataSetReaderState(server, DSRId_Conn1_RG1_DSR1, &state) == UA_STATUSCODE_GOOD);
+    ck_assert(state == UA_PUBSUBSTATE_OPERATIONAL);
 
     ValidatePublishSubscribe(VarId_Conn1_WG1, VarId_Conn1_RG1_DSR1, 50, SleepTime, NoOfRunIterateCycles);
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "disable writer group");
 
-    ck_assert(UA_Server_setWriterGroupDisabled(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
+    ck_assert(UA_Server_disableWriterGroup(server, WGId_Conn1_WG1) == UA_STATUSCODE_GOOD);
 
     ServerDoProcess("5", SleepTime, NoOfRunIterateCycles);
 
@@ -714,6 +731,297 @@ START_TEST(Test_add_remove) {
     ck_assert(UA_STATUSCODE_GOOD == UA_Server_removeDataSetReader(server, DSRId_Conn1_RG1_DSR1));
 
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_APPLICATION, "END: Test_add_remove\n\n");
+} END_TEST
+
+static void
+runReceiveTimers(UA_UInt32 delay) {
+    unlockServer(server);
+    UA_fakeSleep(delay);
+    UA_Server_run_iterate(server, false);
+    lockServer(server);
+}
+
+static const UA_OverrideValueHandling fallbackModes[] = {
+    UA_OVERRIDEVALUEHANDLING_DISABLED,
+    UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE,
+    UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE
+};
+
+static void
+assertTargetArray(UA_NodeId target, const UA_Int32 *expected, UA_StatusCode status) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = target;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue value = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(value.hasValue);
+    ck_assert_uint_eq(value.hasStatus ? value.status : UA_STATUSCODE_GOOD, status);
+    ck_assert_ptr_eq(value.value.type, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(value.value.arrayLength, 4);
+    ck_assert_mem_eq(value.value.data, expected, 4 * sizeof(UA_Int32));
+    UA_DataValue_clear(&value);
+}
+
+static UA_StatusCode
+writeRangeTarget(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext,
+                  const UA_NumericRange *range, const UA_DataValue *value) {
+    size_t *writes = (size_t*)nodeContext;
+    ck_assert_ptr_ne(range, NULL);
+    ck_assert_uint_eq(range->dimensionsSize, 1);
+    ck_assert_uint_eq(range->dimensions[0].min, 1);
+    ck_assert_uint_eq(range->dimensions[0].max, 2);
+    ck_assert(value->hasValue);
+    ck_assert_uint_eq(value->value.arrayLength, 2);
+    (*writes)++;
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(Test_timeout_range_recovery) {
+    UA_NodeId connection, group, readerId, unusedTarget, target;
+    AddConnection("RangeRecovery", 1, &connection);
+    AddReaderGroup(&connection, "RangeRecovery", &group);
+    AddDataSetReader(&group, "RangeRecovery", 1, 1, 1, 200,
+                     &unusedTarget, &readerId);
+
+    UA_Int32 initial[] = {10, 20, 30, 40};
+    UA_UInt32 dimensions = 4;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    attr.arrayDimensionsSize = 1;
+    attr.arrayDimensions = &dimensions;
+    UA_Variant_setArray(&attr.value, initial, 4, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "Array"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &target), UA_STATUSCODE_GOOD);
+
+    UA_Int32 override[] = {90, 91};
+    UA_FieldTargetDataType tv;
+    UA_FieldTargetDataType_init(&tv);
+    tv.targetNodeId = target;
+    tv.attributeId = UA_ATTRIBUTEID_VALUE;
+    tv.receiverIndexRange = UA_STRING("1:2");
+    tv.writeIndexRange = UA_STRING("1:2");
+    tv.overrideValueHandling = fallbackModes[_i];
+    UA_Variant_setArray(&tv.overrideValue, override, 2, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 1, &tv),
+                      UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_DataSetReader *reader = UA_DataSetReader_find(psm, readerId);
+    ck_assert_ptr_ne(reader, NULL);
+    UA_Int32 input[] = {500, 60, 70, 800};
+    UA_DataValue field;
+    UA_DataValue_init(&field);
+    field.hasValue = true;
+    UA_Variant_setArray(&field.value, input, 4, &UA_TYPES[UA_TYPES_INT32]);
+    UA_DataSetMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    msg.fieldCount = 1;
+    msg.data.keyFrameFields = &field;
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.groupHeaderEnabled = true;
+    nm.groupHeader.writerGroupIdEnabled = true;
+    nm.groupHeader.writerGroupId = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 1;
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &msg;
+
+    lockServer(server);
+    reader->config.dataSetMetaData.fields[0].valueRank = UA_VALUERANK_ONE_DIMENSION;
+    reader->linkedReaderGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader,
+        UA_PUBSUBSTATE_OPERATIONAL, UA_STATUSCODE_GOOD), UA_STATUSCODE_GOOD);
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    UA_Int32 expected[] = {10, 60, 70, 40};
+    assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
+
+    runReceiveTimers(201);
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_PREOPERATIONAL);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    UA_StatusCode status = UA_STATUSCODE_BADNOCOMMUNICATION;
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE)
+        status = UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE;
+    else if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE) {
+        status = UA_STATUSCODE_GOODLOCALOVERRIDE;
+        expected[1] = 90;
+        expected[2] = 91;
+    }
+    assertTargetArray(target, expected, status);
+
+    UA_FieldTargetDataType *storedTarget =
+        &reader->config.subscribedDataSet.target.targetVariables[0];
+    UA_String savedRange = storedTarget->writeIndexRange;
+    storedTarget->writeIndexRange = UA_STRING("10:11");
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    assertTargetArray(target, expected, status);
+    storedTarget->writeIndexRange = savedRange;
+
+    input[1] = 110;
+    input[2] = 120;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert(reader->msgRcvTimeoutTimerId != 0);
+    expected[1] = 110;
+    expected[2] = 120;
+    assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
+
+    /* A received Bad status uses the same fallback without a state change */
+    input[1] = 999;
+    field.hasStatus = true;
+    field.status = UA_STATUSCODE_BADTIMEOUT;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE) {
+        expected[1] = 90;
+        expected[2] = 91;
+    }
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_DISABLED)
+        status = UA_STATUSCODE_BADTIMEOUT;
+    assertTargetArray(target, expected, status);
+
+    field.hasStatus = false;
+    input[1] = 130;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    expected[1] = 130;
+    expected[2] = 120;
+    assertTargetArray(target, expected, UA_STATUSCODE_GOOD);
+
+    /* Successful ranged writes must not require a readable callback backend. */
+    size_t writes = 0;
+    UA_CallbackValueSource callbacks = {NULL, writeRangeTarget};
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, target, &writes),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setVariableNode_callbackValueSource(server, target,
+        callbacks), UA_STATUSCODE_GOOD);
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    ck_assert_uint_eq(writes, 1);
+    UA_DataValue restored;
+    UA_DataValue_init(&restored);
+    restored.hasValue = true;
+    UA_Variant_setArray(&restored.value, expected, 4, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, target,
+        &restored, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, target, NULL), UA_STATUSCODE_GOOD);
+    unlockServer(server);
+} END_TEST
+
+static UA_StatusCode
+customReaderWithFallback(UA_Server *s, UA_NodeId id, void *context,
+                          UA_PubSubState *state, UA_PubSubState targetState) {
+    *state = targetState;
+    return UA_Server_updateDataSetReaderTargetValues(s, id, *(UA_StatusCode*)context);
+}
+
+START_TEST(Test_custom_target_fallback) {
+    UA_NodeId connection, group, readerId, target;
+    AddConnection("CustomFallback", 1, &connection);
+    AddReaderGroup(&connection, "CustomFallback", &group);
+    AddDataSetReader(&group, "CustomFallback", 1, 1, 1, 0, &target, &readerId);
+
+    UA_Int32 override = 99;
+    UA_FieldTargetDataType tv;
+    UA_FieldTargetDataType_init(&tv);
+    tv.targetNodeId = target;
+    tv.attributeId = UA_ATTRIBUTEID_VALUE;
+    tv.overrideValueHandling = fallbackModes[_i];
+    UA_Variant_setScalar(&tv.overrideValue, &override, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 1, &tv),
+                      UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_DataSetReader *reader = UA_DataSetReader_find(psm, readerId);
+    ck_assert_ptr_ne(reader, NULL);
+    UA_Int32 input = 42;
+    UA_DataValue field;
+    UA_DataValue_init(&field);
+    field.hasValue = true;
+    UA_Variant_setScalar(&field.value, &input, &UA_TYPES[UA_TYPES_INT32]);
+    UA_DataSetMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    msg.fieldCount = 1;
+    msg.data.keyFrameFields = &field;
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.groupHeaderEnabled = true;
+    nm.groupHeader.writerGroupIdEnabled = true;
+    nm.groupHeader.writerGroupId = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 1;
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &msg;
+
+    lockServer(server);
+    reader->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    ck_assert(UA_DataSetReader_process(psm, reader, &nm, 0));
+    UA_StatusCode reason = UA_STATUSCODE_BADTIMEOUT;
+    reader->config.customStateMachine = customReaderWithFallback;
+    reader->config.context = &reason;
+    ck_assert_uint_eq(UA_DataSetReader_setPubSubState(psm, reader,
+        UA_PUBSUBSTATE_ERROR, reason), UA_STATUSCODE_GOOD);
+    ck_assert(!UA_DataSetReader_process(psm, reader, &nm, 0));
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    reader->config.customStateMachine = NULL;
+    reader->config.context = NULL;
+    unlockServer(server);
+
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = target;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataValue value = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    if(fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_DISABLED)
+        ck_assert(UA_Variant_isEmpty(&value.value));
+    else
+        ck_assert_int_eq(*(UA_Int32*)value.value.data,
+            fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE ? 99 : 42);
+    UA_StatusCode expectedStatus =
+        fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_DISABLED ? UA_STATUSCODE_BADTIMEOUT :
+        (fallbackModes[_i] == UA_OVERRIDEVALUEHANDLING_LASTUSABLEVALUE ?
+         UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE : UA_STATUSCODE_GOODLOCALOVERRIDE);
+    ck_assert_uint_eq(value.status, expectedStatus);
+    UA_DataValue_clear(&value);
+
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderTargetValues(NULL, readerId, reason),
+                      UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderTargetValues(server,
+        UA_NODEID_NUMERIC(1, 999999), reason), UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderTargetValues(server,
+        readerId, UA_STATUSCODE_GOOD), UA_STATUSCODE_BADINVALIDARGUMENT);
+
+    UA_FieldTargetDataType targets[2];
+    UA_FieldTargetDataType_init(&targets[0]);
+    UA_FieldTargetDataType_init(&targets[1]);
+    targets[0].targetNodeId = UA_NODEID_NUMERIC(1, 999999);
+    targets[1].targetNodeId = target;
+    targets[0].attributeId = targets[1].attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_setDataSetReaderTargetVariables(server, readerId, 2, targets),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderTargetValues(server, readerId, reason),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_int_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(reader->msgRcvTimeoutTimerId, 0);
+    value = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(UA_Variant_isEmpty(&value.value));
+    ck_assert_uint_eq(value.status, UA_STATUSCODE_BADTIMEOUT);
+    UA_DataValue_clear(&value);
+
+    ck_assert_uint_eq(UA_Server_updateDataSetReaderTargetValues(server, readerId,
+        UA_STATUSCODE_BADNOCOMMUNICATION), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    value = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(UA_Variant_isEmpty(&value.value));
+    ck_assert_uint_eq(value.status, UA_STATUSCODE_BADNOCOMMUNICATION);
+    UA_DataValue_clear(&value);
 } END_TEST
 
 int main(void) {
@@ -751,6 +1059,8 @@ int main(void) {
         - add and remove a reader without any operation -> check for memory leaks
     */
     tcase_add_test(tc_basic, Test_add_remove);
+    tcase_add_loop_test(tc_basic, Test_timeout_range_recovery, 0, 3);
+    tcase_add_loop_test(tc_basic, Test_custom_target_fallback, 0, 3);
 
     Suite *s = suite_create("PubSub timeout test suite: message receive timeout");
     suite_add_tcase(s, tc_basic);

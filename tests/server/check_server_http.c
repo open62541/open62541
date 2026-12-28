@@ -314,8 +314,8 @@ sendHttpPost(UA_ConnectionManager *http, UA_EventLoop *eventLoop,
              size_t headersSize, UA_ByteString *body,
              UA_Boolean expectResponseBody) {
     startHttpPost(http, path, headers, headersSize, body);
-    for(size_t i = 0; i < 300 && !responseComplete; i++)
-        eventLoop->run(eventLoop, 20);
+    while(!responseComplete)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     ck_assert(responseComplete);
     if(expectResponseBody && responseStatus == 200)
         ck_assert_uint_gt(responseBody.length, 0);
@@ -926,8 +926,11 @@ START_TEST(binaryServiceOverHttps) {
     unlockServer(server);
     ck_assert_uint_eq(http->closeConnection(http, clientConnectionId),
                       UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 20; i++)
-        config->eventLoop->run(config->eventLoop, 20);
+    UA_DateTime settleDeadline =
+        UA_DateTime_nowMonotonic() + 400 * UA_DATETIME_MSEC;
+    while(UA_DateTime_nowMonotonic() < settleDeadline)
+        ck_assert_uint_eq(config->eventLoop->run(config->eventLoop, 20),
+                          UA_STATUSCODE_GOOD);
     openRawHttpClient(http, port, true);
     lockServer(server);
     UA_Session *sessionAfterReconnect =
@@ -1190,7 +1193,7 @@ START_TEST(binaryServiceOverHttps) {
     UA_PublishRequest_clear(&pendingPublishRequest);
 
     UA_Boolean publishQueued = false;
-    for(size_t i = 0; i < 100 && !publishQueued; i++) {
+    while(!publishQueued) {
         config->eventLoop->run(config->eventLoop, 1);
         lockServer(server);
         secondSession = getSessionByToken(server, &secondAuthenticationToken);
@@ -1204,15 +1207,14 @@ START_TEST(binaryServiceOverHttps) {
      * Session or leaving a stale Publish entry behind. */
     ck_assert_uint_eq(http->closeConnection(http, clientConnectionId),
                       UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 300; i++) {
-        config->eventLoop->run(config->eventLoop, 10);
+    UA_Boolean drained = false;
+    while(!drained) {
+        ck_assert_uint_eq(config->eventLoop->run(config->eventLoop, 10),
+                          UA_STATUSCODE_GOOD);
         lockServer(server);
         secondSession = getSessionByToken(server, &secondAuthenticationToken);
-        UA_Boolean drained =
-            secondSession && secondSession->responseQueueSize == 0;
+        drained = secondSession && secondSession->responseQueueSize == 0;
         unlockServer(server);
-        if(drained)
-            break;
     }
     lockServer(server);
     secondSession = getSessionByToken(server, &secondAuthenticationToken);
@@ -1233,7 +1235,7 @@ START_TEST(binaryServiceOverHttps) {
                               &UA_TYPES[UA_TYPES_PUBLISHREQUEST]);
     UA_PublishRequest_clear(&pendingPublishRequest);
     publishQueued = false;
-    for(size_t i = 0; i < 100 && !publishQueued; i++) {
+    while(!publishQueued) {
         config->eventLoop->run(config->eventLoop, 1);
         lockServer(server);
         secondSession = getSessionByToken(server, &secondAuthenticationToken);
@@ -1251,8 +1253,9 @@ START_TEST(binaryServiceOverHttps) {
                           UA_SHUTDOWNREASON_CLOSE),
                       UA_STATUSCODE_GOOD);
 #ifdef UA_ENABLE_SUBSCRIPTIONS
-    for(size_t i = 0; i < 300 && !responseComplete; i++)
-        config->eventLoop->run(config->eventLoop, 20);
+    while(!responseComplete)
+        ck_assert_uint_eq(config->eventLoop->run(config->eventLoop, 20),
+                          UA_STATUSCODE_GOOD);
     ck_assert(responseComplete);
     ck_assert_uint_eq(responseStatus, 200);
     offset = 0;
@@ -1617,9 +1620,9 @@ START_TEST(securePolicyServiceOverHttps) {
                           server, applicationGroup, NULL, 0, NULL, 0,
                           true, false),
                       UA_STATUSCODE_GOOD);
-    for(size_t i = 0;
-        i < 20 && countAuthenticatedHttpSecureChannels(server) != 0; i++)
-        config->eventLoop->run(config->eventLoop, 1);
+    while(countAuthenticatedHttpSecureChannels(server) != 0)
+        ck_assert_uint_eq(config->eventLoop->run(config->eventLoop, 1),
+                          UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(countAuthenticatedHttpSecureChannels(server), 0);
 
     UA_Client_delete(publicClient);
@@ -2418,7 +2421,7 @@ runPythonHttpServer(const char *portString, const char *completionMarker) {
     config->serverUrls[0] = UA_STRING_ALLOC(url);
     UA_StatusCode res = UA_Server_run_startup(server);
     if(res == UA_STATUSCODE_GOOD) {
-        for(size_t i = 0; i < 5000; i++) {
+        for(;;) {
             config->eventLoop->run(config->eventLoop, 10);
             FILE *marker = fopen(completionMarker, "rb");
             if(marker) {

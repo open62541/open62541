@@ -656,7 +656,7 @@ hasAsyncResponseType(UA_Client *client, const UA_DataType *responseType) {
  * server's event loop. */
 static UA_Client *
 driveToPendingRegisterResponse(void) {
-    for(size_t i = 0; i < 1000; i++) {
+    for(;;) {
         UA_Server_run_iterate(server_register, true);
         UA_Client *client = UA_DiscoveryManager_getPendingRegistration(
             server_register, NULL);
@@ -666,17 +666,15 @@ driveToPendingRegisterResponse(void) {
         if(Client_find_registered())
             return client;
     }
-    return NULL;
 }
 
 static UA_Boolean
 drainRegisterRequestsStopped(void) {
-    for(size_t i = 0; i < 2000; i++) {
+    for(;;) {
         if(!UA_DiscoveryManager_getPendingRegistration(server_register, NULL))
             return true;
         UA_Server_run_iterate(server_register, true);
     }
-    return false;
 }
 
 START_TEST(Server_registerInFlightTimeoutCleanup) {
@@ -877,16 +875,14 @@ START_TEST(Server_registerLimit) {
     UA_RegisterServerResponse_init(&response);
     request.server.serverUri = UA_STRING("urn:open62541.test.first");
     lockServer(server_lds);
-    Service_RegisterServer(server_lds, &server_lds->adminSession,
-                           &request, &response);
+    Service_RegisterServer(server_lds, &request, &response);
     unlockServer(server_lds);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
 
     UA_RegisterServerResponse_clear(&response);
     request.server.serverUri = UA_STRING("urn:open62541.test.second");
     lockServer(server_lds);
-    Service_RegisterServer(server_lds, &server_lds->adminSession,
-                           &request, &response);
+    Service_RegisterServer(server_lds, &request, &response);
     unlockServer(server_lds);
     ck_assert_uint_eq(response.responseHeader.serviceResult,
                       UA_STATUSCODE_BADTOOMANYOPERATIONS);
@@ -894,14 +890,14 @@ START_TEST(Server_registerLimit) {
 
     request.server.serverUri = UA_STRING("urn:open62541.test.first");
     lockServer(server_lds);
-    Service_RegisterServer(server_lds, &server_lds->adminSession, &request, &response);
+    Service_RegisterServer(server_lds, &request, &response);
     unlockServer(server_lds);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_RegisterServerResponse_clear(&response);
 
     request.server.isOnline = false;
     lockServer(server_lds);
-    Service_RegisterServer(server_lds, &server_lds->adminSession, &request, &response);
+    Service_RegisterServer(server_lds, &request, &response);
     unlockServer(server_lds);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_RegisterServerResponse_clear(&response);
@@ -909,7 +905,7 @@ START_TEST(Server_registerLimit) {
     request.server.isOnline = true;
     request.server.serverUri = UA_STRING("urn:open62541.test.second");
     lockServer(server_lds);
-    Service_RegisterServer(server_lds, &server_lds->adminSession, &request, &response);
+    Service_RegisterServer(server_lds, &request, &response);
     unlockServer(server_lds);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     UA_RegisterServerResponse_clear(&response);

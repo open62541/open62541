@@ -44,7 +44,7 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo apt-get update
+          bash tools/ci/linux/update_package_index.sh
           sudo apt-get install -y -qq build-essential cmake libssl-dev \
             libwebsockets-dev pkg-config netcat-openbsd zlib1g-dev
 
@@ -84,10 +84,9 @@ jobs:
           git clone --branch 1.5.378.134 --single-branch \
             https://github.com/OPCFoundation/UA-.NETStandard.git \
             ${{ github.workspace }}/UA-.NETStandard
-          # Override the vulnerable transitive WebUtilities dependency while
-          # retaining the classic HTTPS binding (GHSA-6527-9fp8-r4x6).
+          # Keep WebUtilities and System.Text.Json patched on the classic HTTPS release.
           git -C "${{ github.workspace }}/UA-.NETStandard" apply \
-            "${{ github.workspace }}/tools/ci/cross-sdk/dotnet-webutilities.patch"
+            "${{ github.workspace }}/tools/ci/cross-sdk/dotnet-reference-dependencies.patch"
 
       - name: Generate interop certificates
         run: |
@@ -116,7 +115,8 @@ jobs:
         run: |
           # Its parallel versioning tasks append to GITHUB_ENV without a shared
           # lock. We need the binaries, not the reference project's CI variables.
-          env -u GITHUB_ACTIONS dotnet build ${{ github.workspace }}/UA-.NETStandard/Applications/ConsoleReferenceServer/ConsoleReferenceServer.csproj --configuration Release
+          env -u GITHUB_ACTIONS dotnet build UA-.NETStandard/Applications/ConsoleReferenceServer/ConsoleReferenceServer.csproj \
+            --configuration Release --framework net9.0
 
       - name: Run interop tests
         env:

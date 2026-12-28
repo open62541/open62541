@@ -254,6 +254,13 @@ handleVariableNode(NodeSet *nodeset, const NL_VariableNode *node, UA_NodeId pare
                        "decoding is disabled",
                        node->id);
 #endif
+    } else if(node->insertionParent && node->insertionParent->nodeClass == UA_NODECLASS_METHOD &&
+              attr.valueRank == UA_VALUERANK_ONE_DIMENSION &&
+              UA_NodeId_equal(&attr.dataType, &UA_TYPES[UA_TYPES_ARGUMENT].typeId) &&
+              UA_Server_getConfig(server)->allowEmptyVariables == UA_RULEHANDLING_DEFAULT) {
+        /* Methods finish before their properties. Supply the same empty
+         * Argument array that Variable finish would otherwise create. */
+        UA_Variant_setArray(&attr.value, NULL, 0, &UA_TYPES[UA_TYPES_ARGUMENT]);
     }
 
     /* Accept a one-dimensional value that exceeds the declared maximum. */
@@ -376,7 +383,7 @@ finishNode(NodeSet *nodeset, NL_Node *node) {
     if(res == UA_STATUSCODE_GOOD) {
         node->addState = NL_NODE_FINISHED;
     } else {
-        node->addState = NL_NODE_REJECTED;
+        discardBegunNode(nodeset, node);
         UA_LOG_WARNING(nodeset->logger, UA_LOGCATEGORY_SERVER,
                        "NodeSetLoader: Could not finish node %N (%s)", node->id,
                        UA_StatusCode_name(res));

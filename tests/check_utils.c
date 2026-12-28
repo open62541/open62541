@@ -343,6 +343,45 @@ START_TEST(stringCompare) {
 }
 END_TEST
 
+START_TEST(stringCompareIgnorecaseDistinctBytes) {
+    /* Only ASCII letters have a case. Bytes below 'A' must not be folded:
+     * 0x10..0x19 are not the digits '0'..'9', 0x0f is not '/' and
+     * '@' is not '`'. */
+    UA_Byte foldedDigitsData[5] = {0x16, 0x11, 0x18, 0x15, 0x10};
+    UA_String foldedDigits = {5, foldedDigitsData};
+    UA_String capability = UA_STRING_STATIC("61850");
+    ck_assert(!UA_String_equal_ignorecase(&foldedDigits, &capability));
+
+    UA_Byte foldedSlashData[16] =
+        {'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', 0x0f,
+         'j', 's', 'o', 'n'};
+    UA_String foldedSlash = {16, foldedSlashData};
+    UA_String mediaType = UA_STRING_STATIC("application/json");
+    ck_assert(!UA_String_equal_ignorecase(&foldedSlash, &mediaType));
+
+    UA_String at = UA_STRING_STATIC("a@b");
+    UA_String backtick = UA_STRING_STATIC("a`b");
+    ck_assert(!UA_String_equal_ignorecase(&at, &backtick));
+
+    /* A zero byte is a value in a length-defined string, not a terminator */
+    UA_Byte embeddedZeroData[7] = {'a', 'b', 'c', 0x00, 'X', 'Y', 'Z'};
+    UA_String embeddedZero = {7, embeddedZeroData};
+    UA_String withSpace = UA_STRING_STATIC("abc QRS");
+    ck_assert(!UA_String_equal_ignorecase(&embeddedZero, &withSpace));
+
+    UA_Byte tailAData[5] = {'a', 'b', 0x00, 'c', 'd'};
+    UA_Byte tailBData[5] = {'a', 'b', 0x00, 'e', 'f'};
+    UA_String tailA = {5, tailAData};
+    UA_String tailB = {5, tailBData};
+    ck_assert(!UA_String_equal_ignorecase(&tailA, &tailB));
+
+    /* ASCII letters are still compared without case */
+    UA_String upper = UA_STRING_STATIC("GZIP");
+    UA_String lower = UA_STRING_STATIC("gzip");
+    ck_assert(UA_String_equal_ignorecase(&upper, &lower));
+}
+END_TEST
+
 START_TEST(readNumberWithBase) {
     UA_UInt32 result;
     ck_assert_uint_eq(UA_readNumberWithBase((UA_Byte*)"g", 1, &result, 16), 0);
@@ -1513,6 +1552,39 @@ START_TEST(parseEndpointUrl_emptyPathAfterTrailingSlash) {
     ck_assert_ptr_null(path.data);
 } END_TEST
 
+START_TEST(parseEndpointUrl_controlCharacters_rejected) {
+    UA_String hostname = UA_STRING_NULL;
+    UA_String path = UA_STRING_NULL;
+    UA_UInt16 port = 0;
+
+    /* A CR/LF in the path splits the request line that the HTTP and WebSocket
+     * ConnectionManagers build from the parsed url. */
+    UA_String url = UA_STRING("opc.https://host:443/p\r\nGET /x HTTP/1.1");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+
+    /* The hostname is written into the Host header. */
+    url = UA_STRING("opc.wss://ho\rst:443/p");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+
+    /* The remaining C0 controls and DEL are rejected the same way. */
+    url = UA_STRING("opc.tcp://host:4840/\t" "path");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+    url = UA_STRING("opc.tcp://host:4840/\x7f" "path");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_BADTCPENDPOINTURLINVALID);
+
+    /* Bytes above the ASCII range belong to a utf8 path and remain valid. */
+    url = UA_STRING("opc.tcp://host:4840/\xc2\x80" "path");
+    UA_String expectedPath = UA_STRING("\xc2\x80" "path");
+    ck_assert_uint_eq(UA_parseEndpointUrl(&url, &hostname, &port, &path),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(port, 4840);
+    ck_assert(UA_String_equal(&path, &expectedPath));
+} END_TEST
+
 START_TEST(parseEndpointUrlEthernet_invalidSuffix) {
     UA_String url = (_i == 0) ? UA_STRING("opc.eth://target:100,7") :
         UA_STRING("opc.eth://target:100.7x");
@@ -1542,6 +1614,7 @@ static Suite* testSuite_Utils(void) {
     tcase_add_test(tc_utils, doubleToString);
     tcase_add_test(tc_utils, StatusCode_msg);
     tcase_add_test(tc_utils, stringCompare);
+    tcase_add_test(tc_utils, stringCompareIgnorecaseDistinctBytes);
     tcase_add_loop_test(tc_utils, logInvalidCategory, 0, 2);
     suite_add_tcase(s,tc_utils);
 
@@ -1622,6 +1695,7 @@ static Suite* testSuite_Utils(void) {
     tcase_add_test(tc10, parseEndpointUrl_unknownScheme_rejected);
     tcase_add_loop_test(tc10, parseEndpointUrl_nullInput, 0, 2);
     tcase_add_test(tc10, parseEndpointUrl_emptyPathAfterTrailingSlash);
+    tcase_add_test(tc10, parseEndpointUrl_controlCharacters_rejected);
     tcase_add_loop_test(tc10, parseEndpointUrlEthernet_invalidSuffix, 0, 2);
     suite_add_tcase(s, tc10);
 

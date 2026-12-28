@@ -93,17 +93,22 @@ notifySubscription(UA_Server *server, UA_Subscription *sub,
 }
 
 UA_Boolean
-Service_CreateSubscription(UA_Server *server, UA_Session *session,
+Service_CreateSubscription(UA_Server *server,
                            const void *request_, void *response_) {
     const UA_CreateSubscriptionRequest *request = (const UA_CreateSubscriptionRequest*)request_;
     UA_CreateSubscriptionResponse *response = (UA_CreateSubscriptionResponse*)response_;
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
 
     /* Check with AccessControl if the creation is allowed */
-    if(server->config.accessControl.allowCreateSubscription &&
-       !server->config.accessControl.
-           allowCreateSubscription(server, &server->config.accessControl,
-                                   &session->sessionId, session->context)) {
+    UA_Boolean allowed = true;
+    if(server->config.accessControl.allowCreateSubscription)
+        UA_SESSION_CALLBACK(server,
+            allowed = server->config.accessControl.
+               allowCreateSubscription(server, &server->config.accessControl,
+                                       &session->sessionId, session->context));
+    if(!allowed) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADUSERACCESSDENIED;
         return true;
     }
@@ -146,7 +151,7 @@ Service_CreateSubscription(UA_Server *server, UA_Session *session,
 
     /* Create representation in the Session object */
 #ifdef UA_ENABLE_DIAGNOSTICS
-    createSubscriptionObject(server, session, sub);
+    UA_WITH_NODEOWNER(server, UA_NODEOWNER_SERVER, createSubscriptionObject(server, sub));
 #endif
 
     /* Set the subscription state. This also registers the callback.
@@ -203,13 +208,15 @@ updateSamplingIntervalVisitor(void *context, UA_MonitoredItem *mon) {
 }
 
 UA_Boolean
-Service_ModifySubscription(UA_Server *server, UA_Session *session,
+Service_ModifySubscription(UA_Server *server,
                            const void *request_, void *response_) {
     const UA_ModifySubscriptionRequest *request = (const UA_ModifySubscriptionRequest*)request_;
     UA_ModifySubscriptionResponse *response = (UA_ModifySubscriptionResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing ModifySubscriptionRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, request->subscriptionId);
     if(!sub) {
@@ -273,14 +280,14 @@ Service_ModifySubscription(UA_Server *server, UA_Session *session,
 }
 
 static void
-Operation_SetPublishingMode(UA_Server *server, UA_Session *session,
+Operation_SetPublishingMode(UA_Server *server,
                             const void *context /* UA_Boolean */,
                             const void *request /* UA_UInt32 */,
                             void *response /* UA_StatusCode */) {
     const UA_Boolean *publishingEnabled = (const UA_Boolean*)context;
     const UA_UInt32 *subscriptionId = (const UA_UInt32*)request;
     UA_StatusCode *result = (UA_StatusCode*)response;
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, *subscriptionId);
     if(!sub) {
         *result = UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
@@ -301,35 +308,38 @@ Operation_SetPublishingMode(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_SetPublishingMode(UA_Server *server, UA_Session *session,
+Service_SetPublishingMode(UA_Server *server,
                           const void *request_, void *response_) {
     const UA_SetPublishingModeRequest *request = (const UA_SetPublishingModeRequest*)request_;
     UA_SetPublishingModeResponse *response = (UA_SetPublishingModeResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing SetPublishingModeRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_Boolean publishingEnabled = request->publishingEnabled; /* request is const */
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_SetPublishingMode,
-                                      &publishingEnabled, &request->subscriptionIdsSize,
-                                      &UA_TYPES[UA_TYPES_UINT32], &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, Operation_SetPublishingMode,
+                                 &publishingEnabled, &request->subscriptionIdsSize,
+                                 &UA_TYPES[UA_TYPES_UINT32], &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
 
     return true;
 }
 
 UA_Boolean
-Service_Publish(UA_Server *server, UA_Session *session,
+Service_Publish(UA_Server *server,
                 const void *request_, void *response_) {
     const UA_PublishRequest *request = (const UA_PublishRequest*)request_;
     UA_PublishResponse *response = (UA_PublishResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing PublishRequest with response token %"
                          PRIu64,
-                         server->asyncManager.currentResponseToken);
-    UA_LOCK_ASSERT(&server->serviceMutex);
+                         server->currentRequest.responseToken);
 
     /* Return an error if the session has no subscription */
     if(TAILQ_EMPTY(&session->subscriptions)) {
@@ -369,7 +379,7 @@ Service_Publish(UA_Server *server, UA_Session *session,
 
     /* <--- Async response from here on ---> */
 
-    entry->responseToken = server->asyncManager.currentResponseToken;
+    entry->responseToken = server->currentRequest.responseToken;
     entry_response->responseHeader.requestHandle = request->requestHeader.requestHandle;
 
     /* Delete Acknowledged Subscription Messages */
@@ -442,12 +452,13 @@ Service_Publish(UA_Server *server, UA_Session *session,
 }
 
 static void
-Operation_DeleteSubscription(UA_Server *server, UA_Session *session,
+Operation_DeleteSubscription(UA_Server *server,
                              const void *context /* unused */,
                              const void *request /* UA_UInt32 */,
                              void *response /* UA_StatusCode */) {
     const UA_UInt32 *subscriptionId = (const UA_UInt32*)request;
     UA_StatusCode *result = (UA_StatusCode*)response;
+    UA_Session *session = currentSession(server);
     (void)context;
     /* Find the Subscription */
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, *subscriptionId);
@@ -466,31 +477,34 @@ Operation_DeleteSubscription(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_DeleteSubscriptions(UA_Server *server, UA_Session *session,
+Service_DeleteSubscriptions(UA_Server *server,
                             const void *request_, void *response_) {
     const UA_DeleteSubscriptionsRequest *request = (const UA_DeleteSubscriptionsRequest*)request_;
     UA_DeleteSubscriptionsResponse *response = (UA_DeleteSubscriptionsResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing DeleteSubscriptionsRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_DeleteSubscription,
-                                      NULL, &request->subscriptionIdsSize,
-                                      &UA_TYPES[UA_TYPES_UINT32], &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_STATUSCODE]);
+        processServiceOperations(server, Operation_DeleteSubscription,
+                                 NULL, &request->subscriptionIdsSize,
+                                 &UA_TYPES[UA_TYPES_UINT32], &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_STATUSCODE]);
     return true;
 }
 
 UA_Boolean
-Service_Republish(UA_Server *server, UA_Session *session,
+Service_Republish(UA_Server *server,
                   const void *request_, void *response_) {
     const UA_RepublishRequest *request = (const UA_RepublishRequest*)request_;
     UA_RepublishResponse *response = (UA_RepublishResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing RepublishRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     /* Get the subscription */
     UA_Subscription *sub = UA_Session_getSubscriptionById(session, request->subscriptionId);
@@ -576,14 +590,14 @@ isDetachedSubscriptionOwner(const UA_Subscription *sub, const UA_Session *sessio
 }
 
 static void
-Operation_TransferSubscription(UA_Server *server, UA_Session *session,
+Operation_TransferSubscription(UA_Server *server,
                                const void *context /* UA_Boolean */,
                                const void *request /* UA_UInt32 */,
                                void *response /* UA_TransferResult */) {
     const UA_Boolean *sendInitialValues = (const UA_Boolean*)context;
     const UA_UInt32 *subscriptionId = (const UA_UInt32*)request;
     UA_TransferResult *result = (UA_TransferResult*)response;
-    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_Session *session = currentSession(server);
 
     /* Get the subscription. This requires a server-wide lookup instead of the
      * usual session-wide lookup. */
@@ -617,11 +631,14 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 
     /* Check with AccessControl if the transfer is allowed */
     if(server->config.accessControl.allowTransferSubscription) {
-        if(!server->config.accessControl.
-           allowTransferSubscription(server, &server->config.accessControl,
-                                     oldSession ? &oldSession->sessionId : NULL,
-                                     oldSession ? oldSession->context : NULL,
-                                     &session->sessionId, session->context)) {
+        UA_Boolean allowed;
+        UA_SESSION_CALLBACK(server,
+            allowed = server->config.accessControl.
+               allowTransferSubscription(server, &server->config.accessControl,
+                                         oldSession ? &oldSession->sessionId : NULL,
+                                         oldSession ? oldSession->context : NULL,
+                                         &session->sessionId, session->context));
+        if(!allowed) {
             result->statusCode = UA_STATUSCODE_BADUSERACCESSDENIED;
             return;
         }
@@ -775,23 +792,24 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 }
 
 UA_Boolean
-Service_TransferSubscriptions(UA_Server *server, UA_Session *session,
+Service_TransferSubscriptions(UA_Server *server,
                               const void *request_, void *response_) {
     const UA_TransferSubscriptionsRequest *request =
         (const UA_TransferSubscriptionsRequest*)request_;
     UA_TransferSubscriptionsResponse *response = (UA_TransferSubscriptionsResponse*)response_;
+    UA_Session *session = getServiceSession(server, &response->responseHeader.serviceResult);
+    if(!session)
+        return true;
     UA_LOG_DEBUG_SESSION(server->config.logging, session,
                          "Processing TransferSubscriptionsRequest");
-    UA_LOCK_ASSERT(&server->serviceMutex);
 
     response->responseHeader.serviceResult =
-        allocProcessServiceOperations(server, session,
-                                      Operation_TransferSubscription,
-                                      &request->sendInitialValues,
-                                      &request->subscriptionIdsSize,
-                                      &UA_TYPES[UA_TYPES_UINT32],
-                                      &response->resultsSize,
-                                      &UA_TYPES[UA_TYPES_TRANSFERRESULT]);
+        processServiceOperations(server, Operation_TransferSubscription,
+                                 &request->sendInitialValues,
+                                 &request->subscriptionIdsSize,
+                                 &UA_TYPES[UA_TYPES_UINT32],
+                                 &response->resultsSize,
+                                 &UA_TYPES[UA_TYPES_TRANSFERRESULT]);
     return true;
 }
 

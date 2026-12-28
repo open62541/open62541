@@ -35,9 +35,9 @@
 static UA_NodeId connectionIdent, publishedDataSetIdent, writerGroupIdent,
     dataSetWriterIdent;
 
-static void
+static UA_StatusCode
 addPubSubConnection(UA_Server *server, UA_String *transportProfile,
-                    UA_NetworkAddressUrlDataType *networkAddressUrl){
+                    UA_NetworkAddressUrlDataType *networkAddressUrl) {
     /* Details about the connection configuration and handling are located
      * in the pubsub connection tutorial */
     UA_PubSubConnectionConfig connectionConfig;
@@ -50,7 +50,7 @@ addPubSubConnection(UA_Server *server, UA_String *transportProfile,
      * the publisher on Subscriber side */
     connectionConfig.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
     connectionConfig.publisherId.id.uint16 = 2234;
-    UA_Server_addPubSubConnection(server, &connectionConfig, &connectionIdent);
+    return UA_Server_addPubSubConnection(server, &connectionConfig, &connectionIdent);
 }
 
 /**
@@ -60,7 +60,7 @@ addPubSubConnection(UA_Server *server, UA_String *transportProfile,
  * can exist alone. The PDS contains the collection of the published fields. All
  * other PubSub elements are directly or indirectly linked with the PDS or
  * connection. */
-static void
+static UA_StatusCode
 addPublishedDataSet(UA_Server *server) {
     /* The PublishedDataSetConfig contains all necessary public
     * information for the creation of a new PublishedDataSet */
@@ -68,7 +68,8 @@ addPublishedDataSet(UA_Server *server) {
     memset(&publishedDataSetConfig, 0, sizeof(UA_PublishedDataSetConfig));
     publishedDataSetConfig.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
     publishedDataSetConfig.name = UA_STRING("Demo PDS");
-    UA_Server_addPublishedDataSet(server, &publishedDataSetConfig, &publishedDataSetIdent);
+    return UA_Server_addPublishedDataSet(server, &publishedDataSetConfig,
+                                         &publishedDataSetIdent).addResult;
 }
 
 /**
@@ -76,10 +77,9 @@ addPublishedDataSet(UA_Server *server) {
  *
  * The DataSetField (DSF) is part of the PDS and describes exactly one published
  * field. */
-static void
+static UA_StatusCode
 addDataSetField(UA_Server *server) {
     /* Add a field to the previous created PublishedDataSet */
-    UA_NodeId dataSetFieldIdent;
     UA_DataSetFieldConfig dataSetFieldConfig;
     memset(&dataSetFieldConfig, 0, sizeof(UA_DataSetFieldConfig));
     dataSetFieldConfig.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
@@ -88,8 +88,8 @@ addDataSetField(UA_Server *server) {
     dataSetFieldConfig.field.variable.publishParameters.publishedVariable =
         UA_NS0ID(SERVER_SERVERSTATUS_CURRENTTIME);
     dataSetFieldConfig.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
-    UA_Server_addDataSetField(server, publishedDataSetIdent,
-                              &dataSetFieldConfig, &dataSetFieldIdent);
+    return UA_Server_addDataSetField(server, publishedDataSetIdent,
+                                      &dataSetFieldConfig, NULL).result;
 }
 
 /**
@@ -97,13 +97,14 @@ addDataSetField(UA_Server *server) {
  *
  * The WriterGroup (WG) is part of the connection and contains the primary
  * configuration parameters for the message creation. */
-static void
-addWriterGroup(UA_Server *server) {
+static UA_StatusCode
+addWriterGroup(UA_Server *server, UA_NodeId sessionId) {
     /* Now we create a new WriterGroupConfig and add the group to the existing
      * PubSubConnection. */
     UA_WriterGroupConfig writerGroupConfig;
     memset(&writerGroupConfig, 0, sizeof(UA_WriterGroupConfig));
     writerGroupConfig.name = UA_STRING("Demo WriterGroup");
+    writerGroupConfig.sessionId = sessionId;
     writerGroupConfig.publishingInterval = 100;
     writerGroupConfig.writerGroupId = 100;
     writerGroupConfig.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
@@ -126,7 +127,8 @@ addWriterGroup(UA_Server *server) {
     UA_ExtensionObject_setValue(&writerGroupConfig.messageSettings, &writerGroupMessage,
                                 &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE]);
 
-    UA_Server_addWriterGroup(server, connectionIdent, &writerGroupConfig, &writerGroupIdent);
+    return UA_Server_addWriterGroup(server, connectionIdent, &writerGroupConfig,
+                                    &writerGroupIdent);
 }
 
 /**
@@ -135,57 +137,79 @@ addWriterGroup(UA_Server *server) {
  * A DataSetWriter (DSW) is the glue between the WG and the PDS. The DSW is
  * linked to exactly one PDS and contains additional information for the
  * message generation. */
-static void
-addDataSetWriter(UA_Server *server) {
-    /* We need now a DataSetWriter within the WriterGroup. This means we must
-     * create a new DataSetWriterConfig and add call the addWriterGroup function. */
+static UA_StatusCode
+addDataSetWriter(UA_Server *server, UA_NodeId sessionId) {
     UA_DataSetWriterConfig dataSetWriterConfig;
     memset(&dataSetWriterConfig, 0, sizeof(UA_DataSetWriterConfig));
     dataSetWriterConfig.name = UA_STRING("Demo DataSetWriter");
     dataSetWriterConfig.dataSetWriterId = 62541;
+    dataSetWriterConfig.sessionId = sessionId;
     dataSetWriterConfig.keyFrameCount = 10;
-    UA_Server_addDataSetWriter(server, writerGroupIdent, publishedDataSetIdent,
-                               &dataSetWriterConfig, &dataSetWriterIdent);
+    return UA_Server_addDataSetWriter(server, writerGroupIdent, publishedDataSetIdent,
+                                      &dataSetWriterConfig, &dataSetWriterIdent);
 }
 
 /**
- * That's it! You're now publishing the selected fields. Open a packet
- * inspection tool of trust e.g. wireshark and take a look on the outgoing
- * packages. The following graphic figures out the packages created by this
- * tutorial.
+ * **Choosing the execution session**
  *
- * .. figure:: ua-wireshark-pubsub.png
- *     :figwidth: 100 %
- *     :alt: OPC UA PubSub communication in wireshark
+ * The writer below inherits the WriterGroup's local session because the
+ * writer and its PublishedDataSet both leave ``sessionId`` null. To override
+ * the group for this writer alone, replace the writer creation step
+ * as follows::
  *
- * The open62541 subscriber API will be released later. If you want to process
- * the datagrams, take a look on the ``ua_pubsub_networkmessage_binary.c``
- * which already contains the decoding code for UADP messages.
+ *     if(retval == UA_STATUSCODE_GOOD) {
+ *         UA_NodeId writerSession;
+ *         retval = UA_Server_createSession(server, NULL, NULL, &writerSession);
+ *         if(retval == UA_STATUSCODE_GOOD)
+ *             retval = addDataSetWriter(server, writerSession);
+ *     }
  *
- * It follows the main server code, making use of the above definitions. */
+ * PubSub copies the id. Keep the session alive while the writer needs its
+ * permissions. Here server shutdown closes it after stopping PubSub. To
+ * retire it earlier, disable or reassign the components first, then call
+ * ``UA_Server_closeSession(server, &groupSession)``. Closing a session alone
+ * lets the components inherit another session on their next operation. */
 
 static int
 run(UA_String *transportProfile, UA_NetworkAddressUrlDataType *networkAddressUrl) {
     /* Create a server */
     UA_Server *server = UA_Server_new();
+    if(!server)
+        return EXIT_FAILURE;
 
-    /* Add the PubSub components. They are initially disabled */
-    addPubSubConnection(server, transportProfile, networkAddressUrl);
-    addPublishedDataSet(server);
-    addDataSetField(server);
-    addWriterGroup(server);
-    addDataSetWriter(server);
+    UA_NodeId groupSession;
+    UA_StatusCode retval = UA_Server_createSession(server, NULL, NULL, &groupSession);
 
-    /* Enable the PubSubComponents */
-    UA_Server_enableAllPubSubComponents(server);
+    /* Add the initially disabled components in dependency order. */
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addPubSubConnection(server, transportProfile, networkAddressUrl);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addPublishedDataSet(server);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addDataSetField(server);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addWriterGroup(server, groupSession);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = addDataSetWriter(server, UA_NODEID_NULL);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = UA_Server_enableAllPubSubComponents(server);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = UA_Server_runUntilInterrupt(server);
 
-    /* Run the server */
-    UA_StatusCode retval = UA_Server_runUntilInterrupt(server);
-
-    /* Delete the server */
+    if(retval != UA_STATUSCODE_GOOD)
+        fprintf(stderr, "Publisher failed: %s\n", UA_StatusCode_name(retval));
     UA_Server_delete(server);
     return retval == UA_STATUSCODE_GOOD ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+
+/**
+ * Inspect the outgoing UADP messages in Wireshark. The execution session
+ * controls local data access. Its id is never sent on the wire.
+ *
+ * .. figure:: ua-wireshark-pubsub.png
+ *     :figwidth: 100 %
+ *     :alt: OPC UA PubSub communication in Wireshark
+ */
 
 static void
 usage(char *progname) {

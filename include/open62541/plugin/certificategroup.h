@@ -81,6 +81,24 @@ UA_EXPORT UA_StatusCode
 UA_CertificateUtils_verifyApplicationUri(const UA_ByteString *certificate,
                                          const UA_String *applicationUri);
 
+/**
+ * Returns the ApplicationUri of the certificate, the URI in its
+ * subjectAltName extension. The certificate is DER or PEM encoded.
+ *
+ * Returns ``UA_STATUSCODE_BADCERTIFICATEURIINVALID`` unless the
+ * subjectAltName has exactly one URI and the URI is not empty (Part 6
+ * §6.2.2), ``UA_STATUSCODE_BADCERTIFICATEINVALID`` if the certificate cannot
+ * be decoded, ``UA_STATUSCODE_BADINVALIDARGUMENT`` for a NULL argument or an
+ * empty certificate, ``UA_STATUSCODE_BADOUTOFMEMORY`` if an allocation fails
+ * and ``UA_STATUSCODE_BADNOTSUPPORTED`` without encryption support.
+ *
+ * On success, the caller owns the newly allocated ApplicationUri and clears
+ * it. On error, the ApplicationUri is a null string. The function keeps no
+ * state and is thread-safe. */
+UA_EXPORT UA_StatusCode
+UA_CertificateUtils_getApplicationUri(const UA_ByteString *certificate,
+                                      UA_String *applicationUri);
+
 /* Get the expire date from certificate */
 UA_EXPORT UA_StatusCode
 UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
@@ -89,6 +107,28 @@ UA_CertificateUtils_getExpirationDate(UA_ByteString *certificate,
 UA_EXPORT UA_StatusCode
 UA_CertificateUtils_getSubjectName(UA_ByteString *certificate,
                                    UA_String *subjectName);
+
+/**
+ * Returns the attributes of the Subject, or of the Issuer if ``issuer`` is
+ * true, in the order of the certificate. The certificate is DER or PEM
+ * encoded.
+ *
+ * The key of an attribute is its OID in dotted form, for example ``2.5.4.3``
+ * for the CommonName. The value is a String in UTF-8. It is an empty Variant if
+ * the attribute is not a string or not valid in its string type.
+ *
+ * Returns ``UA_STATUSCODE_BADCERTIFICATEINVALID`` if the certificate cannot
+ * be decoded, ``UA_STATUSCODE_BADINVALIDARGUMENT`` for a NULL argument or an
+ * empty certificate, ``UA_STATUSCODE_BADOUTOFMEMORY`` if an allocation fails
+ * and ``UA_STATUSCODE_BADNOTSUPPORTED`` without encryption support.
+ *
+ * On success, the caller frees the attributes with ``UA_Array_delete``. On
+ * error, there are no attributes. */
+UA_EXPORT UA_StatusCode
+UA_CertificateUtils_getNameAttributes(const UA_ByteString *certificate,
+                                      UA_Boolean issuer,
+                                      size_t *attributesSize,
+                                      UA_KeyValuePair **attributes);
 
 UA_EXPORT UA_StatusCode
 UA_CertificateUtils_getThumbprint(UA_ByteString *certificate,
@@ -149,6 +189,22 @@ UA_CertificateUtils_checkKeyPair(const UA_ByteString *certificate,
  *         components do not form a key pair. */
 UA_EXPORT UA_StatusCode
 UA_CertificateUtils_checkPrivateKey(const UA_ByteString *privateKey);
+
+/* Check the public key of the certificate against an ApplicationCertificateType
+ * (OPC UA Part 12, 7.8.4). RsaMinApplicationCertificateType and
+ * RsaSha256ApplicationCertificateType require an RSA key. The key size and the
+ * signature algorithm are not checked. The Ecc...ApplicationCertificateTypes
+ * require a key on the named curve (nistP256, nistP384, brainpoolP256r1,
+ * brainpoolP384r1, curve25519 or curve448).
+ *
+ * @return UA_STATUSCODE_GOOD if the key fits the certificate type,
+ *         UA_STATUSCODE_BADCERTIFICATEINVALID if the certificate cannot be
+ *         decoded or has a different key,
+ *         UA_STATUSCODE_BADNOTSUPPORTED for abstract or unknown certificate
+ *         types and for types the crypto backend does not support. */
+UA_EXPORT UA_StatusCode
+UA_CertificateUtils_checkCertificateType(const UA_ByteString *certificate,
+                                         const UA_NodeId *certificateTypeId);
 
 UA_EXPORT UA_StatusCode
 UA_CertificateUtils_checkCA(const UA_ByteString *certificate);

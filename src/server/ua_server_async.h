@@ -66,6 +66,7 @@ typedef struct UA_AsyncOperation {
         /* The operation was called directly */
         struct {
             UA_DelayedCallback dc;
+            UA_NodeId sessionId; /* Resolve when the delayed result is delivered */
             UA_StatusCode cancellationStatus; /* Local result while the application owns output */
             UA_DateTime timeout;
             void *context;
@@ -125,11 +126,6 @@ typedef struct {
      * and callbacks; STOPPED means completely drained. */
     UA_Driver driver;
 
-    /* Forward the transport response token here as the "UA_Service" method
-     * signature does not contain it. */
-    UA_UInt64 currentResponseToken;
-    UA_UInt32 currentUacpRequestId;
-
     /* Responses remain listed through dispatch and delivery. */
     TAILQ_HEAD(, UA_AsyncResponse) responses;
 
@@ -157,10 +153,9 @@ void UA_AsyncManager_init(UA_AsyncManager *am, UA_Server *server);
 void
 UA_AsyncManager_cancelSession(UA_Server *server, struct UA_Session *session);
 
-/* Cancel all outstanding operations for matching session+requestHandle.
- * Then sends out the responses with a StatusCode. */
+/* Cancel outstanding requests with this handle in the current Session. */
 UA_UInt32
-UA_AsyncManager_cancel(UA_Server *server, struct UA_Session *session, UA_UInt32 requestHandle);
+UA_AsyncManager_cancel(UA_Server *server, UA_UInt32 requestHandle);
 
 /* Abandon an asynchronous response whose transport carrier has closed. */
 void
@@ -169,7 +164,7 @@ UA_AsyncManager_abandon(UA_Server *server, struct UA_SecureChannel *channel,
 
 /* Internal async API */
 UA_StatusCode
-read_async(UA_Server *server, struct UA_Session *session, const UA_ReadValueId *operation,
+read_async(UA_Server *server, const UA_ReadValueId *operation,
            UA_TimestampsToReturn ttr, UA_ServerAsyncReadResultCallback callback,
            void *context, UA_UInt32 timeout);
 

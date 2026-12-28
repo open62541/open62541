@@ -385,7 +385,7 @@ openMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                    void *methodContext, const UA_NodeId *objectId,
                    void *objectContext, size_t inputSize, const UA_Variant *input,
                    size_t outputSize, UA_Variant *output) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
 
@@ -421,7 +421,7 @@ closeMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                     void *methodContext, const UA_NodeId *objectId,
                     void *objectContext, size_t inputSize, const UA_Variant *input,
                     size_t outputSize, UA_Variant *output) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     FileTransferDriver *ftd = node->driver;
@@ -441,7 +441,7 @@ readMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                    void *methodContext, const UA_NodeId *objectId,
                    void *objectContext, size_t inputSize, const UA_Variant *input,
                    size_t outputSize, UA_Variant *output) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     FileTransferDriver *ftd = node->driver;
@@ -495,7 +495,7 @@ writeMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                     void *methodContext, const UA_NodeId *objectId,
                     void *objectContext, size_t inputSize, const UA_Variant *input,
                     size_t outputSize, UA_Variant *output) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     FileTransferDriver *ftd = node->driver;
@@ -550,7 +550,7 @@ getPositionMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                           void *methodContext, const UA_NodeId *objectId,
                           void *objectContext, size_t inputSize, const UA_Variant *input,
                           size_t outputSize, UA_Variant *output) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     FileTransferDriver *ftd = node->driver;
@@ -577,7 +577,7 @@ setPositionMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
                           void *methodContext, const UA_NodeId *objectId,
                           void *objectContext, size_t inputSize, const UA_Variant *input,
                           size_t outputSize, UA_Variant *output) {
-    FTEntry *node = resolveFTEntry(server, objectId, objectContext);
+    FTEntry *node = resolveFTEntry(server, objectId);
     if(!node)
         return UA_STATUSCODE_BADNOTSUPPORTED;
     FileTransferDriver *ftd = node->driver;

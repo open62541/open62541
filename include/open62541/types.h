@@ -260,8 +260,14 @@ UA_EXPORT UA_StatusCode
 UA_String_vformat(UA_String *str, const char *format, va_list args);
 
 /* Old API */
-#define UA_String_printf(str, format, ...)   \
-    UA_String_format(str, format, __VA_ARGS__)
+static UA_INLINE UA_StatusCode
+UA_String_printf(UA_String *str, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    UA_StatusCode res = UA_String_vformat(str, format, args);
+    va_end(args);
+    return res;
+}
 #define UA_String_vprintf(str, format, args) \
     UA_String_vformat(str, format, args)
 

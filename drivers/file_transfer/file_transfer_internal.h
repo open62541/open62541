@@ -10,6 +10,7 @@
 
 #include <open62541/driver/file_transfer.h>
 
+#include "../driver_util.h"
 #include "ziptree.h"
 
 _UA_BEGIN_DECLS
@@ -74,7 +75,7 @@ ZIP_HEAD(FTHandlesBySession, FTHandle);
 
 /* One entry per driver-managed Object: the FileType and FileDirectoryType
  * Objects of the storage, a TemporaryFileTransferType root and its transfer
- * files. The Object context points to the owning driver. */
+ * files. The Object context remains available to the application. */
 struct FTEntry {
     ZIP_ENTRY(FTEntry) idTreeEntry;
     ZIP_ENTRY(FTEntry) nameTreeEntry;
@@ -86,16 +87,14 @@ struct FTEntry {
     UA_String path; /* Relative to the mount root */
     UA_Byte kind; /* FTEntryKind */
     UA_Boolean isDirectory;
-    UA_Boolean created;         /* Object was created by this driver */
-    UA_Boolean contextBound;
-    void *savedObjectContext;  /* Restore before releasing or deleting the Object */
     UA_Boolean zombie; /* Retained until the last open handle is closed */
+    UA_Boolean cleanupPending; /* Retry interrupted Property cleanup */
     UA_Boolean methodsBound; /* Also set when all Methods use standard declarations */
     UA_NodeId *methods; /* Nonstandard Method ids; standard slots remain null */
     UA_UInt32 subtreeHandleCount; /* OpenCount for files; sum below directories */
     UA_Boolean openForWrite; /* Files only */
     UA_Boolean scanSeen; /* Temporary mark during directory reconciliation */
-    struct FTFileBinding *binding; /* Property bindings; owned by the model layer */
+    struct FTProperty *properties; /* Managed Properties, in descriptor order */
     FTTransfer *transfer; /* Transfer files only */
 };
 
@@ -119,9 +118,11 @@ struct FileTransferDriver {
     UA_FileTransferBackend backend;
     FTConfig config;
     FTEntry *root;
+    UA_AddNodesItem *pendingRoot; /* Creation attributes until the first start */
     UA_UInt64 refreshCallbackId;
     UA_UInt64 sweepCallbackId;   /* Closes idle handles */
     UA_StatusCode refreshResult; /* Of the last periodic refresh */
+    UA_Boolean sharedMethods;    /* Release shared callbacks on stop or retry at free */
     UA_Boolean scanReported;     /* lastScan is set; reset on start */
     FTScanSummary lastScan;      /* Of the last refresh of the root */
     struct FTEntriesById entriesByNodeId;
@@ -166,18 +167,11 @@ FTEntry *newFTEntry(FileTransferDriver *ftd, FTEntry *parent,
                     const UA_NodeId nodeId, const UA_String path,
                     UA_Boolean isDirectory);
 UA_Boolean isBelow(const FTEntry *node, const FTEntry *root);
-/* Release bindings and remove driver-created Objects, including the root.
- * Reused Objects survive; callers must close all subtree handles first. */
-void removeSubtree(UA_Server *server, FTEntry *subtreeRoot);
-/* A client deleted or moved the storage entries. Their Objects are deleted,
- * also reused ones (Part 20, 4.3.5). */
-void deleteSubtree(UA_Server *server, FTEntry *subtreeRoot);
+UA_StatusCode checkRemoveSubtree(FTEntry *root);
+UA_StatusCode removeSubtree(UA_Server *server, FTEntry *root);
 
-/* Validate an untrusted context against registered, started drivers before
- * resolving the Object. NodeId-only lookup is for cross-driver destinations. */
-FTEntry *resolveFTEntry(UA_Server *server, const UA_NodeId *objectId,
-                        void *objectContext);
-FTEntry *resolveFTEntryById(UA_Server *server, const UA_NodeId *objectId);
+/* Resolve a managed Object without using the application's node context. */
+FTEntry *resolveFTEntry(UA_Server *server, const UA_NodeId *objectId);
 
 /* The type (definition) has to be base or one of its subtypes */
 UA_StatusCode checkFileTransferType(UA_Server *server,
@@ -188,22 +182,17 @@ UA_StatusCode checkFileTransferObject(UA_Server *server, const UA_NodeId nodeId,
 UA_StatusCode mirrorObject(UA_Server *server, FTEntry *directory,
                            const UA_String name,
                            const UA_FileTransferFileInfo *info, FTEntry **outNode);
-UA_StatusCode bindObjectContext(UA_Server *server, FTEntry *node);
+UA_StatusCode captureFileObject(UA_Server *server, FTEntry *node);
 /* Bind the Properties of the entry kind. info sets the MimeType of files. */
 UA_StatusCode setupFileNode(UA_Server *server, FTEntry *node,
                             const UA_FileTransferFileInfo *info);
-/* Idempotent rollback/release: Property callbacks must not outlive the entry. */
-void releaseFileNode(UA_Server *server, FTEntry *node);
 
 /* Shared type Methods and copied/subtype Methods have separate bindings. The
  * TemporaryFileTransferType Methods are registered by temporary drivers only,
  * so other drivers work without these Namespace Zero nodes. */
-UA_StatusCode registerFileTransferMethodCallbacks(UA_Server *server);
-void unregisterFileTransferMethodCallbacks(UA_Server *server);
-UA_StatusCode registerTemporaryMethodCallbacks(UA_Server *server);
-void unregisterTemporaryMethodCallbacks(UA_Server *server);
+UA_StatusCode setFileTransferMethods(FileTransferDriver *ftd, UA_Boolean install);
 UA_StatusCode bindObjectMethods(UA_Server *server, FTEntry *node);
-void unbindObjectMethods(UA_Server *server, FTEntry *node);
+UA_StatusCode unbindObjectMethods(UA_Server *server, FTEntry *node);
 
 /* Callbacks are private to file.c / directory.c; only descriptions are shared. */
 typedef struct {

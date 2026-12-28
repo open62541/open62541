@@ -238,15 +238,16 @@ configureDriver(FileTransferDriver *ftd) {
 static void *
 prepareEntry(void *context, FTEntry *node) {
     UA_Server *server = node->driver->driver.server;
-    UA_StatusCode res = bindObjectContext(server, node);
-    if(res == UA_STATUSCODE_GOOD && node->kind == FT_ENTRY_TEMPORARY) {
-        res = setupFileNode(server, node, NULL);
-    } else if(res == UA_STATUSCODE_GOOD && !node->isDirectory && !node->binding) {
-        UA_FileTransferFileInfo info;
+    if(node->isDirectory || (node->properties && !node->cleanupPending))
+        return NULL;
+    UA_FileTransferFileInfo info;
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_Boolean temporary = (node->kind == FT_ENTRY_TEMPORARY);
+    if(!temporary)
         res = backendGetInfo(&node->driver->backend.file, node->path, &info);
-        if(res == UA_STATUSCODE_GOOD)
-            res = setupFileNode(server, node, &info);
-    }
+    if(res == UA_STATUSCODE_GOOD)
+        UA_DRIVER_WITH_OWNER(server, &node->driver->driver, res,
+            setupFileNode(server, node, temporary ? NULL : &info));
     *(UA_StatusCode*)context = res;
     return res == UA_STATUSCODE_GOOD ? NULL : context;
 }
@@ -265,16 +266,49 @@ unbindEntryMethods(void *context, FTEntry *node) {
 }
 
 static UA_StatusCode
+prepareRoot(FileTransferDriver *ftd) {
+    UA_Driver *drv = &ftd->driver;
+    UA_StatusCode res;
+    UA_AddNodesItem *item = ftd->pendingRoot;
+    if(item) {
+        const UA_ObjectAttributes *attr =
+            (const UA_ObjectAttributes*)item->nodeAttributes.content.decoded.data;
+        res = UA_Server_addObjectNode(drv->server, ftd->root->nodeId, item->parentNodeId.nodeId,
+                                      item->referenceTypeId, item->browseName,
+                                      item->typeDefinition.nodeId, *attr, NULL, NULL);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+        UA_AddNodesItem_delete(item);
+        ftd->pendingRoot = NULL;
+    } else {
+        FTRootKind kind = ftd->root->isDirectory ? FT_ROOT_DIRECTORY :
+            (ftd->root->kind == FT_ENTRY_TEMPORARY ? FT_ROOT_TEMPORARY : FT_ROOT_FILE);
+        res = checkFileTransferObject(drv->server, ftd->root->nodeId, rootBaseType(kind));
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+
+    return captureFileObject(drv->server, ftd->root);
+}
+
+static UA_StatusCode
 startDriver(UA_Driver *drv) {
     FileTransferDriver *ftd = (FileTransferDriver*)drv;
-    /* Constructors can run before registration. Check again now, so two
-     * unregistered drivers cannot later claim the same existing Object. */
+    UA_Boolean registered = false;
     for(UA_Driver *other = UA_Server_getDrivers(drv->server); other; other = other->next) {
-        if(other != drv && isFileTransferDriver(other) &&
-           findFTEntry((FileTransferDriver*)other, &ftd->root->nodeId))
+        if(other == drv)
+            registered = true;
+        else if(isFileTransferDriver(other) &&
+                findFTEntry((FileTransferDriver*)other, &ftd->root->nodeId))
             return UA_STATUSCODE_BADNODEIDEXISTS;
     }
+    if(!registered)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     UA_StatusCode res = configureDriver(ftd);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    UA_DRIVER_WITH_OWNER(drv->server, drv, res, prepareRoot(ftd));
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -291,13 +325,11 @@ startDriver(UA_Driver *drv) {
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    res = registerFileTransferMethodCallbacks(drv->server);
+    res = setFileTransferMethods(ftd, true);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     drv->state = UA_LIFECYCLESTATE_STARTED;
     ZIP_ITER(FTEntriesById, &ftd->entriesByNodeId, bindEntryMethods, &res);
-    if(res == UA_STATUSCODE_GOOD && ftd->root->kind == FT_ENTRY_TEMPORARY)
-        res = registerTemporaryMethodCallbacks(drv->server);
     if(res == UA_STATUSCODE_GOOD && ftd->root->isDirectory &&
        ftd->config.refreshInterval > 0)
         res = UA_Server_addRepeatedCallback(drv->server, refreshCallback, ftd,
@@ -329,12 +361,6 @@ static void
 FileTransferDriver_stop(UA_Driver *drv) {
     FileTransferDriver *ftd = (FileTransferDriver*)drv;
 
-    /* Only a driver that actually started owns the Method nodes. A driver
-     * whose start failed -- without the full Namespace Zero, for instance --
-     * is still STOPPED, and releasing the callbacks here would strip them from
-     * the owner of the Method nodes. */
-    UA_Boolean wasStarted = (drv->state == UA_LIFECYCLESTATE_STARTED);
-
     if(ftd->refreshCallbackId) {
         UA_Server_removeCallback(drv->server, ftd->refreshCallbackId);
         ftd->refreshCallbackId = 0;
@@ -343,32 +369,16 @@ FileTransferDriver_stop(UA_Driver *drv) {
         UA_Server_removeCallback(drv->server, ftd->sweepCallbackId);
         ftd->sweepCallbackId = 0;
     }
-    if(wasStarted)
+    if(drv->state == UA_LIFECYCLESTATE_STARTED)
         ZIP_ITER(FTEntriesById, &ftd->entriesByNodeId, unbindEntryMethods, NULL);
 
     /* Close this instance's handles; retain its root and nodes for restart. */
     closeDriverHandles(drv->server, ftd);
 
-    /* Release the shared Namespace Zero Method nodes again. A stopped driver
-     * must not keep answering calls on FileType/FileDirectoryType Objects that
-     * belong to the application or to another driver. */
-    if(wasStarted) {
-        UA_Boolean otherStarted = false;
-        UA_Boolean otherTemporary = false;
-        for(UA_Driver *other = UA_Server_getDrivers(drv->server); other; other = other->next) {
-            if(other == drv || !isFileTransferDriver(other) ||
-               other->state != UA_LIFECYCLESTATE_STARTED)
-                continue;
-            otherStarted = true;
-            if(((FileTransferDriver*)other)->root->kind == FT_ENTRY_TEMPORARY)
-                otherTemporary = true;
-        }
-        if(!otherStarted)
-            unregisterFileTransferMethodCallbacks(drv->server);
-        if(ftd->root->kind == FT_ENTRY_TEMPORARY && !otherTemporary)
-            unregisterTemporaryMethodCallbacks(drv->server);
-    }
-
+    UA_StatusCode res = setFileTransferMethods(ftd, false);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Server_getConfig(drv->server)->logging, UA_LOGCATEGORY_SERVER,
+                       "FileTransfer Method cleanup deferred: %s", UA_StatusCode_name(res));
     drv->state = UA_LIFECYCLESTATE_STOPPED;
 }
 
@@ -382,6 +392,12 @@ FileTransferDriver_free(UA_Driver *drv) {
     UA_EventLoop *el = UA_Server_getConfig(drv->server)->eventLoop;
     el->lock(el);
 
+    UA_StatusCode res = setFileTransferMethods(ftd, false);
+    if(res != UA_STATUSCODE_GOOD) {
+        el->unlock(el);
+        return res;
+    }
+
     /* All handles are closed during stop */
     UA_assert(!ZIP_ROOT(&ftd->handlesById));
     UA_assert(!ZIP_ROOT(&ftd->handlesBySession));
@@ -391,14 +407,23 @@ FileTransferDriver_free(UA_Driver *drv) {
      * the nodes live after free would leave the callbacks pointing at freed
      * memory (use-after-free on a later Read when the driver is removed from a
      * running server). */
-    FTEntry *rootNode = ftd->root;
-    if(rootNode)
-        removeSubtree(drv->server, rootNode);
+    FTEntry *root = ftd->root ? ftd->root : ZIP_ROOT(&ftd->entriesByNodeId);
+    while(root) {
+        res = removeSubtree(drv->server, root);
+        if(res != UA_STATUSCODE_GOOD) {
+            el->unlock(el);
+            return res;
+        }
+        /* Temporary files have their own roots. */
+        root = ZIP_ROOT(&ftd->entriesByNodeId);
+    }
     if(ftd->backend.file.clear)
         ftd->backend.file.clear(&ftd->backend.file);
     UA_assert(!ZIP_ROOT(&ftd->entriesByNodeId));
     UA_assert(ftd->entryCount == 0);
 
+    if(ftd->pendingRoot)
+        UA_AddNodesItem_delete(ftd->pendingRoot);
     UA_KeyValueMap_clear(&drv->params);
     el->unlock(el);
     UA_free(ftd);
@@ -495,7 +520,6 @@ newDriver(UA_Server *server, const UA_FileTransferBackend *backend,
     base->stop = FileTransferDriver_stop;
     base->free = FileTransferDriver_free;
 
-    UA_NodeId rootId = UA_NODEID_NULL;
     if(created) {
         if(desc.browseName.name.length == 0) {
             if(standaloneFile) {
@@ -516,42 +540,40 @@ newDriver(UA_Server *server, const UA_FileTransferBackend *backend,
         }
         if(desc.attributes.displayName.text.length == 0)
             desc.attributes.displayName.text = desc.browseName.name;
-        res = UA_Server_addObjectNode(server, desc.nodeId, desc.parentNodeId,
-                                      desc.referenceTypeId, desc.browseName, desc.typeDefinition,
-                                      desc.attributes, NULL, &rootId);
-    } else {
-        res = UA_NodeId_copy(&desc.nodeId, &rootId);
+        if(desc.nodeId.identifierType == UA_NODEIDTYPE_NUMERIC && desc.nodeId.identifier.numeric == 0)
+            desc.nodeId = UA_NODEID_GUID(desc.nodeId.namespaceIndex, UA_Guid_random());
+        UA_AddNodesItem item;
+        UA_AddNodesItem_init(&item);
+        item.parentNodeId.nodeId = desc.parentNodeId;
+        item.referenceTypeId = desc.referenceTypeId;
+        item.browseName = desc.browseName;
+        item.typeDefinition.nodeId = desc.typeDefinition;
+        UA_ExtensionObject_setValueNoDelete(&item.nodeAttributes, &desc.attributes,
+                                            &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES]);
+        ftd->pendingRoot = UA_AddNodesItem_new();
+        res = ftd->pendingRoot ? UA_AddNodesItem_copy(&item, ftd->pendingRoot) :
+            UA_STATUSCODE_BADOUTOFMEMORY;
     }
-    FTEntry *root = NULL;
-    if(res == UA_STATUSCODE_GOOD) {
-        root = newFTEntry(ftd, NULL, rootId, path, rootKind == FT_ROOT_DIRECTORY);
-        if(!root) {
-            res = UA_STATUSCODE_BADOUTOFMEMORY;
-        } else {
-            root->created = created;
-            if(rootKind == FT_ROOT_TEMPORARY)
-                root->kind = FT_ENTRY_TEMPORARY;
-            if(created)
-                res = bindObjectContext(server, root);
-            if(res == UA_STATUSCODE_GOOD && created && rootKind != FT_ROOT_DIRECTORY)
-                res = setupFileNode(server, root, standaloneFile ? &info : NULL);
-        }
-        if(res == UA_STATUSCODE_GOOD)
-            ftd->root = root;
-        if(res != UA_STATUSCODE_GOOD) {
-            if(root)
-                removeSubtree(server, root);
-            else if(created)
-                UA_Server_deleteNode(server, rootId, true);
-        }
-    }
+
+    UA_NodeId output = UA_NODEID_NULL;
     if(res == UA_STATUSCODE_GOOD && outNodeId)
-        *outNodeId = rootId;
-    else
-        UA_NodeId_clear(&rootId);
+        res = UA_NodeId_copy(&desc.nodeId, &output);
+    if(res == UA_STATUSCODE_GOOD) {
+        ftd->root = newFTEntry(ftd, NULL, desc.nodeId, path, rootKind == FT_ROOT_DIRECTORY);
+        if(!ftd->root) {
+            UA_NodeId_clear(&output);
+            res = UA_STATUSCODE_BADOUTOFMEMORY;
+        } else if(rootKind == FT_ROOT_TEMPORARY) {
+            ftd->root->kind = FT_ENTRY_TEMPORARY;
+        }
+    }
     if(res != UA_STATUSCODE_GOOD) {
+        if(ftd->pendingRoot)
+            UA_AddNodesItem_delete(ftd->pendingRoot);
         UA_free(ftd); /* Backend ownership stays with the caller. */
     } else {
+        if(outNodeId)
+            *outNodeId = output;
         *outDriver = &ftd->driver;
     }
     el->unlock(el);

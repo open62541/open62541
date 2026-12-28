@@ -428,6 +428,13 @@ void UA_Node_clear(UA_Node *node) {
     case UA_NODECLASS_OBJECT:
         break;
     case UA_NODECLASS_METHOD:
+        UA_free(node->methodNode.inputArgumentTypes);
+        UA_Array_delete(node->methodNode.inputArguments,
+                        node->methodNode.inputArgumentsSize,
+                        &UA_TYPES[UA_TYPES_ARGUMENT]);
+        UA_Array_delete(node->methodNode.outputArguments,
+                        node->methodNode.outputArgumentsSize,
+                        &UA_TYPES[UA_TYPES_ARGUMENT]);
         break;
     case UA_NODECLASS_OBJECTTYPE:
         break;
@@ -487,6 +494,7 @@ UA_CommonVariableNode_copy(const UA_VariableNode *src, UA_VariableNode *dst) {
 static UA_StatusCode
 UA_VariableNode_copy(const UA_VariableNode *src, UA_VariableNode *dst) {
     dst->accessLevel = src->accessLevel;
+    dst->accessLevelExFlags = src->accessLevelExFlags;
     dst->minimumSamplingInterval = src->minimumSamplingInterval;
     dst->historizing = src->historizing;
     dst->isDynamic = src->isDynamic;
@@ -505,7 +513,27 @@ static UA_StatusCode
 UA_MethodNode_copy(const UA_MethodNode *src, UA_MethodNode *dst) {
     dst->executable = src->executable;
     dst->method = src->method;
-    return UA_STATUSCODE_GOOD;
+    dst->requiredInputArgumentsSize = src->requiredInputArgumentsSize;
+    UA_StatusCode res = UA_Array_copy(src->inputArguments, src->inputArgumentsSize,
+                                      (void**)&dst->inputArguments,
+                                      &UA_TYPES[UA_TYPES_ARGUMENT]);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    dst->inputArgumentsSize = src->inputArgumentsSize;
+    if(src->inputArgumentsSize) {
+        dst->inputArgumentTypes = (const UA_DataType**)UA_malloc(
+            src->inputArgumentsSize * sizeof(UA_DataType*));
+        if(!dst->inputArgumentTypes)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        memcpy(dst->inputArgumentTypes, src->inputArgumentTypes,
+               src->inputArgumentsSize * sizeof(UA_DataType*));
+    }
+    res = UA_Array_copy(src->outputArguments, src->outputArgumentsSize,
+                        (void**)&dst->outputArguments,
+                        &UA_TYPES[UA_TYPES_ARGUMENT]);
+    if(res == UA_STATUSCODE_GOOD)
+        dst->outputArgumentsSize = src->outputArgumentsSize;
+    return res;
 }
 
 static UA_StatusCode
@@ -590,7 +618,9 @@ UA_Node_copy(const UA_Node *src, UA_Node *dst) {
 
     dsthead->writeMask = srchead->writeMask;
     dsthead->context = srchead->context;
+    dsthead->ownerIndex = srchead->ownerIndex;
     dsthead->constructed = srchead->constructed;
+    dsthead->lockMask = srchead->lockMask;
 #ifdef UA_ENABLE_RBAC
     dsthead->permissionIndex = srchead->permissionIndex;
 #endif

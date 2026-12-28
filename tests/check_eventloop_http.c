@@ -12,7 +12,6 @@
 #include "open62541/util.h"
 #include "eventloop_posix_http_compression.h"
 
-#include "testing_clock.h"
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
@@ -26,11 +25,9 @@
 # include <unistd.h>
 #endif
 
-#include "testing-plugins/testing_clock.h"
-
 #define COUNT 2
 
-unsigned int messageCount = 0;
+static size_t messageCount;
 static UA_UInt16 httpPort = 8000;
 
 static void
@@ -63,15 +60,21 @@ loadFile(const char *path) {
 }
 
 static void
+runUntilCount(UA_EventLoop *eventLoop, const size_t *value,
+              size_t expected) {
+    while(*value < expected)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ge(*value, expected);
+}
+
+static void
 stopEventLoop(UA_EventLoop *eventLoop) {
     eventLoop->stop(eventLoop);
-    for(size_t i = 0; i < 200 &&
-        eventLoop->state != UA_EVENTLOOPSTATE_STOPPED; i++)
-        eventLoop->run(eventLoop, 20);
+    while(eventLoop->state != UA_EVENTLOOPSTATE_STOPPED)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(eventLoop->state, UA_EVENTLOOPSTATE_STOPPED);
     eventLoop->free(eventLoop);
 }
-
 
 static void
 connectionCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
@@ -156,9 +159,7 @@ START_TEST(sendGetRequest) {
         ck_assert(res == UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(messageCount, 0);
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
+    runUntilCount(el, &messageCount, COUNT);
     ck_assert_uint_eq(messageCount, COUNT);
 
     for(int i = 0; i < COUNT; i++) {
@@ -166,22 +167,7 @@ START_TEST(sendGetRequest) {
         ck_assert(res == UA_STATUSCODE_GOOD);
     }
 
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
-
-    /* Stop the EventLoop */
-    int max_stop_iteration_count = 20;
-    int iteration = 0;
-    el->stop(el);
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED && iteration < max_stop_iteration_count) {
-        UA_DateTime next = el->run(el, 1);
-        UA_fakeSleep((UA_UInt32)((next - UA_DateTime_now()) / UA_DATETIME_MSEC));
-        iteration++;
-    }
-    ck_assert(el->state == UA_EVENTLOOPSTATE_STOPPED);
-    el->free(el);
-    el = NULL;
+    stopEventLoop(el);
 } END_TEST
 
 START_TEST(sendPostRequest) {
@@ -232,30 +218,13 @@ START_TEST(sendPostRequest) {
         ck_assert(res == UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(messageCount, 0);
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
+    runUntilCount(el, &messageCount, COUNT);
     ck_assert_uint_eq(messageCount, COUNT);
 
     res = cm->closeConnection(cm, connectionId);
     ck_assert(res == UA_STATUSCODE_GOOD);
 
-    for(int i = 0; i < 20; i++) {
-        el->run(el,100);
-    }
-
-    /* Stop the EventLoop */
-    int max_stop_iteration_count = 20;
-    int iteration = 0;
-    el->stop(el);
-    while(el->state != UA_EVENTLOOPSTATE_STOPPED && iteration < max_stop_iteration_count) {
-        UA_DateTime next = el->run(el, 1);
-        UA_fakeSleep((UA_UInt32)((next - UA_DateTime_now()) / UA_DATETIME_MSEC));
-        iteration++;
-    }
-    ck_assert(el->state == UA_EVENTLOOPSTATE_STOPPED);
-    el->free(el);
-    el = NULL;
+    stopEventLoop(el);
 } END_TEST
 
 typedef struct {
@@ -442,8 +411,8 @@ START_TEST(serverBinaryRoundtrip) {
     ck_assert_uint_eq(cm->sendWithConnection(cm, ctx.clientId, &sendMap, &request),
                       UA_STATUSCODE_GOOD);
 
-    for(size_t i = 0; i < 200 && !ctx.responseReceived; i++)
-        eventLoop->run(eventLoop, 20);
+    while(!ctx.responseReceived)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     ck_assert(ctx.requestReceived);
     ck_assert(ctx.responseReceived);
     ck_assert_uint_eq(ctx.responseStatus, 201);
@@ -453,12 +422,7 @@ START_TEST(serverBinaryRoundtrip) {
     ck_assert(closeStatus == UA_STATUSCODE_GOOD ||
               closeStatus == UA_STATUSCODE_BADNOTFOUND);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId), UA_STATUSCODE_GOOD);
-    eventLoop->stop(eventLoop);
-    for(size_t i = 0; i < 100 &&
-        eventLoop->state != UA_EVENTLOOPSTATE_STOPPED; i++)
-        eventLoop->run(eventLoop, 20);
-    ck_assert_uint_eq(eventLoop->state, UA_EVENTLOOPSTATE_STOPPED);
-    eventLoop->free(eventLoop);
+    stopEventLoop(eventLoop);
 } END_TEST
 
 typedef enum {
@@ -712,15 +676,15 @@ advancedHTTPCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     ctx->clientBodyBytes += msg.length;
 }
 
+#ifndef _WIN32
 static void
-runUntilCount(UA_EventLoop *eventLoop, const size_t *value,
-              size_t expected, size_t iterations) {
-    for(size_t i = 0; i < iterations && *value < expected; i++)
-        eventLoop->run(eventLoop, 20);
-    ck_assert_uint_ge(*value, expected);
+runFor(UA_EventLoop *eventLoop, UA_UInt32 durationMs) {
+    UA_DateTime deadline =
+        UA_DateTime_nowMonotonic() + durationMs * UA_DATETIME_MSEC;
+    while(UA_DateTime_nowMonotonic() < deadline)
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
 }
 
-#ifndef _WIN32
 static int
 connectHttpRaw(UA_UInt16 port) {
     struct sockaddr_in address = {0};
@@ -735,22 +699,21 @@ connectHttpRaw(UA_UInt16 port) {
 }
 
 static void
-runUntilSocketReadable(UA_EventLoop *eventLoop, int fd, size_t iterations) {
-    for(size_t i = 0; i < iterations; i++) {
+runUntilSocketReadable(UA_EventLoop *eventLoop, int fd) {
+    for(;;) {
         char byte;
         ssize_t received = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
         if(received >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
             return;
-        eventLoop->run(eventLoop, 20);
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     }
-    ck_abort_msg("HTTP socket did not become readable");
 }
 
 static ssize_t
 readSocketUntilClosed(UA_EventLoop *eventLoop, int fd, UA_Byte *buffer,
-                      size_t capacity, size_t iterations) {
+                      size_t capacity) {
     size_t total = 0;
-    for(size_t i = 0; i < iterations && total < capacity; i++) {
+    while(total < capacity) {
         ssize_t received = recv(fd, &buffer[total], capacity - total,
                                 MSG_DONTWAIT);
         if(received > 0) {
@@ -761,7 +724,7 @@ readSocketUntilClosed(UA_EventLoop *eventLoop, int fd, UA_Byte *buffer,
             return (ssize_t)total;
         if(errno != EAGAIN && errno != EWOULDBLOCK)
             return total > 0 ? (ssize_t)total : -1;
-        eventLoop->run(eventLoop, 20);
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 20), UA_STATUSCODE_GOOD);
     }
     return (ssize_t)total;
 }
@@ -962,7 +925,7 @@ START_TEST(serverLargeAndEmptyBodies) {
 
     const size_t largeSize = 128 * 1024 + 17;
     sendPatternRequest(cm, &ctx, largeSize);
-    runUntilCount(eventLoop, &ctx.clientBodyBytes, largeSize, 500);
+    runUntilCount(eventLoop, &ctx.clientBodyBytes, largeSize);
     ck_assert_uint_eq(ctx.serverBodyBytes, largeSize);
     ck_assert_uint_eq(ctx.responseStatus, 202);
     ck_assert(ctx.responseHeaderReceived);
@@ -970,7 +933,7 @@ START_TEST(serverLargeAndEmptyBodies) {
 
     ctx.mode = HTTP_TEST_EMPTY_RESPONSE;
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.responseCount, 2);
     ck_assert_uint_eq(ctx.requestCount, 2);
 
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
@@ -1024,7 +987,7 @@ START_TEST(clientRequestHandles) {
     arrayHandle[0] = 100;
     arrayHandle[1] = 101;
 
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2, 300);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2);
     ck_assert_uint_eq(ctx.requestCount, 2);
     ck_assert_uint_eq(ctx.clientBodyBytes, 4);
     ck_assert_uint_ge(ctx.scalarHandleCallbacks, 3);
@@ -1056,14 +1019,14 @@ START_TEST(serverRequestLifecycle) {
     openHTTPListener(cm, &ctx, 30, 0, 0, false, false);
     openHTTPClient(cm, &ctx, 0, 0, false);
     sendPatternRequest(cm, &ctx, 4);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.firstSendStatus, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(ctx.secondSendStatus, UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(ctx.acceptedClosingCount, 0);
 
     ctx.mode = HTTP_TEST_CLOSE_CONNECTION;
     sendPatternRequest(cm, &ctx, 4);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
     ck_assert(ctx.sendAfterCloseStatus == UA_STATUSCODE_BADINVALIDSTATE ||
               ctx.sendAfterCloseStatus == UA_STATUSCODE_BADNOTFOUND);
     ck_assert_uint_eq(ctx.acceptedClosingCount, 1);
@@ -1087,21 +1050,21 @@ START_TEST(serverBrokenCarrierIsolation) {
 
     /* Leave one request outstanding, then break only its client-side carrier. */
     sendPatternRequest(cm, &first, 0);
-    runUntilCount(eventLoop, &first.requestCount, 1, 100);
+    runUntilCount(eventLoop, &first.requestCount, 1);
 
     HTTPTestContext sibling = {0};
     sibling.port = first.port;
     openHTTPClient(cm, &sibling, 0, 0, false);
     ck_assert_uint_eq(cm->closeConnection(cm, first.clientId),
                       UA_STATUSCODE_GOOD);
-    runUntilCount(eventLoop, &first.acceptedClosingCount, 1, 100);
-    runUntilCount(eventLoop, &first.clientClosingCount, 1, 100);
+    runUntilCount(eventLoop, &first.acceptedClosingCount, 1);
+    runUntilCount(eventLoop, &first.clientClosingCount, 1);
 
     /* The sibling uses the same listener and must remain fully usable. */
     first.mode = HTTP_TEST_FIXED_RESPONSE;
     first.fixedResponseSize = 2;
     sendPatternRequest(cm, &sibling, 0);
-    runUntilCount(eventLoop, &sibling.responseCompleteCount, 1, 100);
+    runUntilCount(eventLoop, &sibling.responseCompleteCount, 1);
     ck_assert_uint_eq(first.requestCount, 2);
     ck_assert_uint_eq(sibling.clientBodyBytes, 2);
     ck_assert_uint_eq(first.acceptedClosingCount, 1);
@@ -1109,7 +1072,7 @@ START_TEST(serverBrokenCarrierIsolation) {
     closeHTTPConnectionIfPresent(cm, sibling.clientId);
     ck_assert_uint_eq(cm->closeConnection(cm, first.listenerId),
                       UA_STATUSCODE_GOOD);
-    runUntilCount(eventLoop, &first.acceptedClosingCount, 2, 100);
+    runUntilCount(eventLoop, &first.acceptedClosingCount, 2);
     stopEventLoop(eventLoop);
 } END_TEST
 
@@ -1128,7 +1091,7 @@ START_TEST(clientRequestFailureIsolation) {
 
     sendHandledRequest(cm, &ctx, "/fail");
     sendHandledRequest(cm, &ctx, "/ok");
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2);
     ck_assert_uint_eq(ctx.goodRequestCompletions, 1);
     ck_assert_uint_eq(ctx.badRequestCompletions, 1);
     ck_assert_uint_eq(ctx.clientBodyBytes, 2);
@@ -1155,7 +1118,9 @@ START_TEST(clientSynchronousConnectionFailure) {
     UA_String address = UA_STRING("open62541.invalid");
     openHTTPClientAt(cm, &ctx, &address, 80);
     sendHandledRequest(cm, &ctx, "/dns-failure");
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 100);
+    /* The asynchronous resolver of libwebsockets 5.x retries five times, one
+     * second apart, when the DNS server itself fails. */
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.badRequestCompletions, 1);
 
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
@@ -1179,7 +1144,7 @@ START_TEST(clientRequestTimeoutIsolation) {
      * normally and the shared client binding must remain usable. */
     sendHandledRequestWithTimeout(cm, &ctx, "/slow", 1);
     sendHandledRequest(cm, &ctx, "/ok");
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2);
     ck_assert_uint_eq(ctx.goodRequestCompletions, 1);
     ck_assert_uint_eq(ctx.badRequestCompletions, 1);
     ck_assert_uint_eq(ctx.clientClosingCount, 0);
@@ -1199,12 +1164,11 @@ START_TEST(clientRequestTimeoutIsolation) {
     ck_assert(lateStatus == UA_STATUSCODE_GOOD ||
               lateStatus == UA_STATUSCODE_BADNOTFOUND);
     ck_assert_ptr_null(late.data);
-    for(size_t i = 0; i < 20; i++)
-        eventLoop->run(eventLoop, 10);
+    runFor(eventLoop, 200);
     ck_assert_uint_eq(ctx.responseCompleteCount, 2);
 
     sendHandledRequest(cm, &ctx, "/ok");
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 3, 100);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 3);
     ck_assert_uint_eq(ctx.goodRequestCompletions, 2);
     ck_assert_uint_eq(ctx.badRequestCompletions, 1);
     ck_assert_uint_eq(ctx.clientClosingCount, 0);
@@ -1242,18 +1206,18 @@ START_TEST(serverResponseFailureIsolation) {
         "Content-Length: 0\r\nConnection: keep-alive\r\n\r\n";
     ck_assert_int_eq(send(fd, request, sizeof(request) - 1, 0),
                      (ssize_t)(sizeof(request) - 1));
-    runUntilCount(eventLoop, &ctx.requestCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.requestCount, 1);
     struct linger reset = {1, 0};
     ck_assert_int_eq(setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset,
                                sizeof(reset)), 0);
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
 
     /* A failed response carrier does not affect a new sibling carrier. */
     ctx.fixedResponseSize = 2;
     openHTTPClient(cm, &ctx, 0, 0, false);
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 2);
     ck_assert_uint_eq(ctx.clientBodyBytes, 2);
 
@@ -1285,14 +1249,12 @@ START_TEST(serverListenerCloseWithIdleCarrier) {
     ck_assert_int_ge(fd, 0);
     ck_assert_int_eq(connect(fd, (struct sockaddr*)&serverAddress,
                              sizeof(serverAddress)), 0);
-    for(size_t i = 0; i < 10; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 200);
 
     /* Shutdown must retain the listener until this idle carrier is detached. */
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId),
                       UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 10; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 200);
     close(fd);
     stopEventLoop(eventLoop);
 #endif
@@ -1316,8 +1278,8 @@ START_TEST(serverListenerCloseFromRequestCallback) {
      * request callback. Destruction is deferred until the callback has fully
      * returned, then the accepted carrier and client request complete once. */
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 100);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 1);
     ck_assert_uint_eq(ctx.acceptedClosingCount, 1);
     ck_assert_uint_eq(ctx.responseCompleteCount, 1);
@@ -1412,14 +1374,14 @@ START_TEST(serverContentEncodingAndExpansionLimit) {
     ck_assert_int_eq(send(fd, header, (size_t)headerLength, 0), headerLength);
     ck_assert_int_eq(send(fd, compressed.data, compressed.length, 0),
                      (ssize_t)compressed.length);
-    runUntilCount(eventLoop, &ctx.requestCount, 1, 200);
-    runUntilSocketReadable(eventLoop, fd, 100);
+    runUntilCount(eventLoop, &ctx.requestCount, 1);
+    runUntilSocketReadable(eventLoop, fd);
     UA_Byte response[16384];
     ssize_t received = readSocketUntilClosed(
-        eventLoop, fd, response, sizeof(response) - 1, 100);
+        eventLoop, fd, response, sizeof(response) - 1);
     ck_assert_int_gt(received, 0);
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
     response[received] = 0;
     ck_assert_ptr_nonnull(strstr((char*)response, "HTTP/1.1 202"));
     ck_assert_ptr_nonnull(strstr((char*)response, "Content-Encoding: gzip"));
@@ -1455,12 +1417,12 @@ START_TEST(serverContentEncodingAndExpansionLimit) {
     ck_assert_int_eq(send(fd, header, (size_t)headerLength, 0), headerLength);
     ck_assert_int_eq(send(fd, compressed.data, compressed.length, 0),
                      (ssize_t)compressed.length);
-    runUntilSocketReadable(eventLoop, fd, 100);
+    runUntilSocketReadable(eventLoop, fd);
     received = readSocketUntilClosed(
-        eventLoop, fd, response, sizeof(response) - 1, 100);
+        eventLoop, fd, response, sizeof(response) - 1);
     ck_assert_int_gt(received, 0);
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2);
     response[received] = 0;
     ck_assert_ptr_nonnull(strstr((char*)response, "HTTP/1.1 413"));
     ck_assert_uint_eq(ctx.requestCount, 1);
@@ -1509,7 +1471,7 @@ START_TEST(clientCompressedResponse) {
                       UA_STATUSCODE_GOOD);
 
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.clientBodyBytes, ctx.fixedResponseSize);
     ck_assert(!ctx.bodyMismatch);
     ck_assert_uint_eq(ctx.responseStatus, 202);
@@ -1534,7 +1496,7 @@ START_TEST(clientRejectsDuplicateContentEncoding) {
     openHTTPClientWithTimeout(cm, &ctx, 1);
 
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.responseCompleteCount, 1);
     ck_assert_uint_ne(ctx.lastRequestStatus, UA_STATUSCODE_GOOD);
 
@@ -1555,17 +1517,17 @@ START_TEST(serverTimeoutAndListenerClose) {
     openHTTPListener(cm, &ctx, 1, 0, 0, false, false);
     openHTTPClient(cm, &ctx, 0, 0, false);
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 150);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
     ck_assert_uint_eq(ctx.acceptedClosingCount, 1);
 
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_ne(ctx.lastRequestStatus, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(ctx.clientClosingCount, 0);
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.requestCount, 2, 100);
+    runUntilCount(eventLoop, &ctx.requestCount, 2);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId),
                       UA_STATUSCODE_GOOD);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2, 100);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2);
     ck_assert_uint_eq(ctx.acceptedClosingCount, 2);
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
     stopEventLoop(eventLoop);
@@ -1599,15 +1561,14 @@ START_TEST(serverReceiveAndKeepAliveTimeouts) {
     const char partialHeader[] = "POST /slow HTTP/1.1\r\nHost:";
     ck_assert_int_eq(send(fd, partialHeader, sizeof(partialHeader) - 1, 0),
                      (ssize_t)(sizeof(partialHeader) - 1));
-    for(size_t i = 0; i < 75; i++)
-        eventLoop->run(eventLoop, 20);
+    runUntilSocketReadable(eventLoop, fd);
     char byte;
     ssize_t received = recv(fd, &byte, 1, MSG_DONTWAIT);
     ck_assert(received == 0 ||
               (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK));
     ck_assert_uint_eq(ctx.requestCount, 0);
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
 
     /* An incomplete request body times out the accepted connection without
      * delivering a request to the application. */
@@ -1622,7 +1583,7 @@ START_TEST(serverReceiveAndKeepAliveTimeouts) {
         "x";
     ck_assert_int_eq(send(fd, partialBody, sizeof(partialBody) - 1, 0),
                      (ssize_t)(sizeof(partialBody) - 1));
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2, 100);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2);
     ck_assert_uint_eq(ctx.requestCount, 0);
     close(fd);
 
@@ -1641,30 +1602,29 @@ START_TEST(serverReceiveAndKeepAliveTimeouts) {
                      (ssize_t)(sizeof(progressHeader) - 1));
     for(UA_Byte value = 0; value < 3; value++) {
         ck_assert_int_eq(send(fd, &value, 1, 0), 1);
-        if(value < 2) {
-            for(size_t i = 0; i < 15; i++)
-                eventLoop->run(eventLoop, 20);
-        }
+        if(value < 2)
+            runFor(eventLoop, 300);
     }
-    runUntilCount(eventLoop, &ctx.requestCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.requestCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 1);
     char response[1024];
-    runUntilSocketReadable(eventLoop, fd, 100);
+    runUntilSocketReadable(eventLoop, fd);
     received = recv(fd, response, sizeof(response), 0);
     ck_assert_int_gt(received, 0);
     /* LWS can write the header and body in separate callbacks. Drain both
      * before checking that the later keep-alive timeout closed the socket. */
-    for(size_t i = 0; i < 10; i++) {
-        eventLoop->run(eventLoop, 10);
+    UA_DateTime drainDeadline =
+        UA_DateTime_nowMonotonic() + 100 * UA_DATETIME_MSEC;
+    while(UA_DateTime_nowMonotonic() < drainDeadline) {
+        ck_assert_uint_eq(eventLoop->run(eventLoop, 10), UA_STATUSCODE_GOOD);
         while(recv(fd, response, sizeof(response), MSG_DONTWAIT) > 0) {}
     }
-    for(size_t i = 0; i < 75; i++)
-        eventLoop->run(eventLoop, 20);
+    runUntilSocketReadable(eventLoop, fd);
     received = recv(fd, &byte, 1, MSG_DONTWAIT);
     ck_assert(received == 0 ||
               (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK));
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 3, 100);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 3);
 
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId), UA_STATUSCODE_GOOD);
     stopEventLoop(eventLoop);
@@ -1702,10 +1662,9 @@ START_TEST(serverConnectionCapAndRequestDeadline) {
                       UA_STATUSCODE_GOOD);
 
     int first = connectHttpRaw(ctx.port);
-    runUntilCount(eventLoop, &ctx.acceptedConnectionCount, 1, 30);
+    runUntilCount(eventLoop, &ctx.acceptedConnectionCount, 1);
     int second = connectHttpRaw(ctx.port);
-    for(size_t i = 0; i < 10; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 200);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 1);
 
     /* Each fragment arrives before the inactivity timeout. The incomplete
@@ -1713,22 +1672,20 @@ START_TEST(serverConnectionCapAndRequestDeadline) {
     const char fragment[] = "GET /";
     ck_assert_int_eq(send(first, fragment, sizeof(fragment) - 1, 0),
                      (ssize_t)(sizeof(fragment) - 1));
-    for(size_t i = 0; i < 20; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 400);
     ck_assert_int_eq(send(first, "slow", 4, 0), 4);
-    for(size_t i = 0; i < 20; i++)
-        eventLoop->run(eventLoop, 20);
+    runFor(eventLoop, 400);
     const char finalFragment[] = " HTTP/1.1\r\nHost:";
     ck_assert_int_eq(send(first, finalFragment,
                           sizeof(finalFragment) - 1, 0),
                      (ssize_t)(sizeof(finalFragment) - 1));
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 25);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 0);
     close(first);
     close(second);
 
     int third = connectHttpRaw(ctx.port);
-    runUntilCount(eventLoop, &ctx.acceptedConnectionCount, 2, 30);
+    runUntilCount(eventLoop, &ctx.acceptedConnectionCount, 2);
     close(third);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId), UA_STATUSCODE_GOOD);
     stopEventLoop(eventLoop);
@@ -1756,13 +1713,13 @@ START_TEST(clientServerMutualTls) {
     openHTTPClient(clientCM, &ctx, 0, 0, true);
 
     sendPatternRequest(clientCM, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCount, 1, 300);
+    runUntilCount(eventLoop, &ctx.responseCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 1);
     ck_assert_uint_eq(ctx.responseStatus, 202);
     ck_assert(ctx.responseHeaderReceived);
 
     closeHTTPConnectionIfPresent(clientCM, ctx.clientId);
-    runUntilCount(eventLoop, &ctx.clientClosingCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.clientClosingCount, 1);
 
     /* The listener's client-auth policy requires a certificate. */
     config = testTlsConfig(NULL, NULL, &certificate);
@@ -1771,11 +1728,11 @@ START_TEST(clientServerMutualTls) {
     ck_assert_uint_eq(eventLoop->registerEventSource(eventLoop, &clientCM->eventSource), UA_STATUSCODE_GOOD);
     openHTTPClient(clientCM, &ctx, 0, 0, true);
     sendPatternRequest(clientCM, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 2);
     ck_assert_uint_ne(ctx.lastRequestStatus, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(ctx.requestCount, 1);
     closeHTTPConnectionIfPresent(clientCM, ctx.clientId);
-    runUntilCount(eventLoop, &ctx.clientClosingCount, 2, 100);
+    runUntilCount(eventLoop, &ctx.clientClosingCount, 2);
 
     UA_ByteString_clear(&certificate);
     UA_ByteString_clear(&privateKey);
@@ -1805,7 +1762,7 @@ START_TEST(clientHttpToHttpsRedirect) {
     UA_KeyValueMap map = {1, &parameter};
     ck_assert_uint_eq(cm->sendWithConnection(cm, ctx.clientId, &map, NULL),
                       UA_STATUSCODE_GOOD);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 300);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     if(_i == 0) {
         ck_assert_uint_eq(ctx.goodRequestCompletions, 1);
         ck_assert_uint_eq(ctx.responseStatus, 200);
@@ -1838,13 +1795,13 @@ START_TEST(messageSizeLimits) {
 
     /* Listener receive limit on a client without a send limit. */
     sendPatternRequest(cm, &ctx, 4);
-    runUntilCount(eventLoop, &ctx.responseCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.responseCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 1);
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
-    runUntilCount(eventLoop, &ctx.clientClosingCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.clientClosingCount, 1);
     openHTTPClient(cm, &ctx, 0, 0, false);
     sendPatternRequest(cm, &ctx, 5);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2);
     ck_assert_uint_eq(ctx.requestCount, 1);
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId), UA_STATUSCODE_GOOD);
@@ -1863,11 +1820,11 @@ START_TEST(messageSizeLimits) {
     openHTTPListener(cm, &ctx, 30, 0, 4, false, false);
     openHTTPClient(cm, &ctx, 4, 0, false);
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.requestCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.requestCount, 1);
     ck_assert_uint_eq(ctx.firstSendStatus, UA_STATUSCODE_BADRESPONSETOOLARGE);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.acceptedConnectionId),
                       UA_STATUSCODE_GOOD);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 100);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
     closeHTTPConnectionIfPresent(cm, ctx.clientId);
     ck_assert_uint_eq(cm->closeConnection(cm, ctx.listenerId), UA_STATUSCODE_GOOD);
     stopEventLoop(eventLoop);
@@ -1884,7 +1841,7 @@ START_TEST(messageSizeLimits) {
     openHTTPListener(cm, &ctx, 30, 0, 0, false, false);
     openHTTPClient(cm, &ctx, 4, 0, false);
     sendPatternRequest(cm, &ctx, 0);
-    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.responseCompleteCount, 1);
     ck_assert_uint_eq(ctx.lastRequestStatus,
                       UA_STATUSCODE_BADRESPONSETOOLARGE);
     ck_assert_uint_eq(ctx.clientBodyBytes, 0);
@@ -2066,29 +2023,29 @@ START_TEST(chunkedRequestAndKeepAlive) {
                      (ssize_t)sizeof(firstChunk2));
     ck_assert_int_eq(send(fd, secondChunk, sizeof(secondChunk), 0),
                      (ssize_t)sizeof(secondChunk));
-    runUntilCount(eventLoop, &ctx.requestCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.requestCount, 1);
     ck_assert_uint_eq(ctx.requestCount, 1);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 2);
     ck_assert_uint_eq(ctx.serverBodyBytes, 5);
     ck_assert(!ctx.bodyMismatch);
     char response[2048];
-    runUntilSocketReadable(eventLoop, fd, 100);
+    runUntilSocketReadable(eventLoop, fd);
     ssize_t received = recv(fd, response, sizeof(response), 0);
     ck_assert_int_gt(received, 0);
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 1);
 
     ck_assert_int_eq(send(fd2, secondChunk2, sizeof(secondChunk2), 0),
                      (ssize_t)sizeof(secondChunk2));
-    runUntilCount(eventLoop, &ctx.requestCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.requestCount, 2);
     ck_assert_uint_eq(ctx.requestCount, 2);
     ck_assert_uint_eq(ctx.serverBodyBytes, 10);
     ck_assert(!ctx.bodyMismatch);
-    runUntilSocketReadable(eventLoop, fd2, 100);
+    runUntilSocketReadable(eventLoop, fd2);
     received = recv(fd2, response, sizeof(response), 0);
     ck_assert_int_gt(received, 0);
     close(fd2);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 2);
 
     /* Two requests over one HTTP/1.1 connection exercise keep-alive reuse. */
     fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -2101,11 +2058,11 @@ START_TEST(chunkedRequestAndKeepAlive) {
         "Connection: keep-alive\r\n\r\n";
     ck_assert_int_eq(send(fd, firstRequest, sizeof(firstRequest) - 1, 0),
                      (ssize_t)(sizeof(firstRequest) - 1));
-    runUntilCount(eventLoop, &ctx.requestCount, 3, 200);
+    runUntilCount(eventLoop, &ctx.requestCount, 3);
     ck_assert_uint_eq(ctx.requestCount, 3);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 3);
     uintptr_t keepAliveConnectionId = ctx.acceptedConnectionId;
-    runUntilSocketReadable(eventLoop, fd, 100);
+    runUntilSocketReadable(eventLoop, fd);
     received = recv(fd, response, sizeof(response), 0);
     ck_assert_int_gt(received, 0);
 
@@ -2115,15 +2072,15 @@ START_TEST(chunkedRequestAndKeepAlive) {
         "Connection: close\r\n\r\n";
     ck_assert_int_eq(send(fd, secondRequest, sizeof(secondRequest) - 1, 0),
                      (ssize_t)(sizeof(secondRequest) - 1));
-    runUntilCount(eventLoop, &ctx.requestCount, 4, 200);
+    runUntilCount(eventLoop, &ctx.requestCount, 4);
     ck_assert_uint_eq(ctx.requestCount, 4);
     ck_assert_uint_eq(ctx.acceptedConnectionId, keepAliveConnectionId);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 3);
-    runUntilSocketReadable(eventLoop, fd, 100);
+    runUntilSocketReadable(eventLoop, fd);
     received = recv(fd, response, sizeof(response), 0);
     ck_assert_int_gt(received, 0);
     close(fd);
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 3, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 3);
 
     /* Ambiguous framing is rejected before delivery. */
     fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -2137,7 +2094,7 @@ START_TEST(chunkedRequestAndKeepAlive) {
         "Transfer-Encoding: chunked\r\n\r\n";
     ck_assert_int_eq(send(fd, ambiguousRequest, sizeof(ambiguousRequest) - 1, 0),
                      (ssize_t)(sizeof(ambiguousRequest) - 1));
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 4, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 4);
     ck_assert_uint_eq(ctx.requestCount, 4);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 4);
     close(fd);
@@ -2154,7 +2111,7 @@ START_TEST(chunkedRequestAndKeepAlive) {
         "z\r\n";
     ck_assert_int_eq(send(fd, malformedChunk, sizeof(malformedChunk) - 1, 0),
                      (ssize_t)(sizeof(malformedChunk) - 1));
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 5, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 5);
     ck_assert_uint_eq(ctx.requestCount, 4);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 5);
     close(fd);
@@ -2168,11 +2125,11 @@ START_TEST(chunkedRequestAndKeepAlive) {
                              sizeof(serverAddress)), 0);
     ck_assert_int_eq(send(fd, firstRequest, sizeof(firstRequest) - 1, 0),
                      (ssize_t)(sizeof(firstRequest) - 1));
-    runUntilCount(eventLoop, &ctx.requestCount, 5, 200);
+    runUntilCount(eventLoop, &ctx.requestCount, 5);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 6);
     ck_assert_int_eq(send(fd, secondRequest, sizeof(secondRequest) - 1, 0),
                      (ssize_t)(sizeof(secondRequest) - 1));
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 6, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 6);
     ck_assert_uint_eq(ctx.requestCount, 5);
     close(fd);
 
@@ -2193,7 +2150,7 @@ START_TEST(chunkedRequestAndKeepAlive) {
     ck_assert_int_eq(send(fd, pipelinedRequests,
                           sizeof(pipelinedRequests) - 1, 0),
                      (ssize_t)(sizeof(pipelinedRequests) - 1));
-    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 7, 200);
+    runUntilCount(eventLoop, &ctx.acceptedClosingCount, 7);
     ck_assert_uint_eq(ctx.requestCount, 6);
     ck_assert_uint_eq(ctx.acceptedConnectionCount, 7);
     close(fd);

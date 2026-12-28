@@ -70,15 +70,15 @@ jobs:
         if: matrix.cc_shortname == 'mingw' || matrix.cc_shortname == 'clang-mingw'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-check
-            mingw-w64-x86_64-clang
-            mingw-w64-x86_64-mbedtls
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-check
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-mbedtls
 
       - name: MinGW build
         if: matrix.cc_shortname == 'mingw' || matrix.cc_shortname == 'clang-mingw'

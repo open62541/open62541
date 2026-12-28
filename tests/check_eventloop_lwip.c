@@ -22,7 +22,7 @@ newLoop(UA_EventLoopConfiguration *config) {
 static void
 stopAndFree(UA_EventLoop *el) {
     el->stop(el);
-    for(unsigned i = 0; i < 100 && el->state == UA_EVENTLOOPSTATE_STOPPING; i++)
+    while(el->state == UA_EVENTLOOPSTATE_STOPPING)
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);

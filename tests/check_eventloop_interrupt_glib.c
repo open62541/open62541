@@ -74,13 +74,13 @@ START_TEST(catchInterrupt) {
     /* Send signal to self. GLib forwards it asynchronously (see file header
      * comment), so poll with blocking iterations until it arrives. */
     raise(TESTSIG);
-    for(size_t i = 0; i < 20 && counter < 1; i++)
-        el->run(el, 50);
+    while(counter < 1)
+        ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(counter, 1);
 
     raise(TESTSIG);
-    for(size_t i = 0; i < 20 && counter < 2; i++)
-        el->run(el, 50);
+    while(counter < 2)
+        ck_assert_uint_eq(el->run(el, 50), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(counter, 2);
 
     /* Stop the EventLoop */
@@ -154,9 +154,9 @@ START_TEST(multipleInterruptManagers) {
     raise(TESTSIG);
     raise(TESTSIG2);
 
-    for(size_t i = 0; i < 20 && counter < 2; i++) {
-        el1->run(el1, 50);
-        el2->run(el2, 50);
+    while(counter < 2) {
+        ck_assert_uint_eq(el1->run(el1, 50), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(el2->run(el2, 50), UA_STATUSCODE_GOOD);
     }
     ck_assert_uint_eq(counter, 2);
 

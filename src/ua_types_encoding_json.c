@@ -1338,7 +1338,7 @@ UA_calcSizeJson(const void *src, const UA_DataType *type,
 /* If ctx->index points to the beginning of an object, move the index to the
  * next token after this object. Attention! The index can be moved after the
  * last parsed token. So the array length has to be checked afterwards. */
-static void
+void
 skipObject(ParseCtx *ctx) {
     unsigned int end = ctx->tokens[ctx->index].end;
     do {
@@ -2412,10 +2412,8 @@ DECODE_JSON(ExtensionObject) {
         return decodeType(&decodeCtx, dst->content.decoded.data, type);
     }
 
-    /* Only JSON structures without an explicit encoding can be in-situ. */
-    if(encoding != 0)
-        return UA_STATUSCODE_BADDECODINGERROR;
-
+    /* Only JSON structures without an explicit encoding can be in-situ. Other
+     * encodings were handled above. */
     decodeCtx.index = beginIndex;
     if(type->typeKind == UA_DATATYPEKIND_STRUCTURE ||
        type->typeKind == UA_DATATYPEKIND_OPTSTRUCT)
@@ -2425,7 +2423,7 @@ DECODE_JSON(ExtensionObject) {
         return decodeJsonUnionExtensionObject(
             &decodeCtx, dst->content.decoded.data, type);
     return decodeType(&decodeCtx, dst->content.decoded.data, type);
-}
+} 
 
 static status
 Variant_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void *p,

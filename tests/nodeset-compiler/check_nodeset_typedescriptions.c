@@ -23,7 +23,7 @@ teardown(void) {
 }
 
 static const UA_DataType *
-findType(size_t namespaceIndex, UA_UInt32 identifier) {
+findType(UA_UInt16 namespaceIndex, UA_UInt32 identifier) {
     UA_NodeId id = UA_NODEID_NUMERIC((UA_UInt16)namespaceIndex, identifier);
     return UA_Server_findDataType(server, &id);
 }
@@ -36,7 +36,7 @@ START_TEST(Server_loadTypeDefinitionsFromNodeset) {
     UA_StatusCode retval = namespace_typedescriptions_generated(server, copyTypes);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
-    size_t namespaceIndex = 0;
+    UA_UInt16 namespaceIndex = 0;
     retval = UA_Server_getNamespaceByName(
         server, UA_STRING("http://model.o6-automation.com"), &namespaceIndex);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);

@@ -755,13 +755,25 @@ UDP_registerListenSocket(UA_LWIPConnectionManager *pcm, UA_UInt16 port,
     /* Bind socket to the address */
     int ret = UA_bind(listenSocket, info->ai_addr, info->ai_addrlen);
 
-    /* Get the port being used if dynamic porting was used */
-    if(port == 0) {
-        struct sockaddr_in sin;
-        memset(&sin, 0, sizeof(sin));
-        socklen_t len = sizeof(sin);
-        UA_getsockname(listenSocket, (struct sockaddr *)&sin, &len);
-        port = ntohs(sin.sin_port);
+    /* Query the assigned port only after a successful bind. */
+    if(port == 0 && ret == 0) {
+        struct sockaddr_storage local;
+        memset(&local, 0, sizeof(local));
+        socklen_t len = sizeof(local);
+        if(UA_getsockname(listenSocket, (struct sockaddr*)&local, &len) != 0) {
+            UA_LOG_SOCKET_ERRNO_WRAP(
+                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                               "UDP %u\t| getsockname failed (%s)",
+                               (unsigned)listenSocket, errno_str));
+            UA_close(listenSocket);
+            return UA_STATUSCODE_BADCONNECTIONREJECTED;
+        }
+#if UA_IPV6
+        if(local.ss_family == AF_INET6)
+            port = ntohs(((struct sockaddr_in6*)&local)->sin6_port);
+        else
+#endif
+            port = ntohs(((struct sockaddr_in*)&local)->sin_port);
     }
 
     UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
@@ -872,18 +884,25 @@ UDP_registerListenSockets(UA_LWIPConnectionManager *pcm, const char *hostname,
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
-    /* Add listen sockets */
+    /* Add a listen socket for every returned address. Report success if at
+     * least one bound; otherwise report the first failure so the caller sees
+     * the real status code instead of a stale last-iteration value. */
     struct addrinfo *ai = res;
-    UA_StatusCode rv = UA_STATUSCODE_GOOD;
+    UA_Boolean anyListenSocket = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     while(ai) {
-        rv = UDP_registerListenSocket(pcm, port, ai, params, application,
-                                      context, connectionCallback, validate);
-        if(rv != UA_STATUSCODE_GOOD)
-            break;
+        UA_StatusCode rv = UDP_registerListenSocket(pcm, port, ai, params, application,
+                                                    context, connectionCallback, validate);
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListenSocket = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
         ai = ai->ai_next;
     }
     UA_freeaddrinfo(res);
-    return rv;
+    if(anyListenSocket)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
 #else
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
@@ -1249,7 +1268,13 @@ UDP_openReceiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *p
                                          context, connectionCallback, validate);
     }
 
-    /* Iterate over the configured hostnames */
+    /* Iterate over the configured hostnames. Report success if a listen socket
+     * was established for at least one of them; otherwise report the first
+     * failure so the caller sees the real status code instead of a generic
+     * BadInternalError. A run where every hostname is skipped (e.g. all too
+     * long) is no longer reported as success with no listen socket open. */
+    UA_Boolean anyListener = false;
+    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_String *hostStrings = (UA_String*)addrs->data;
     for(size_t i = 0; i < addrsSize; i++) {
         char hn[UA_MAXHOSTNAME_LENGTH];
@@ -1260,11 +1285,14 @@ UDP_openReceiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *p
         UA_StatusCode rv =
             UDP_registerListenSockets(pcm, hn, *port, params, application,
                                       context, connectionCallback, validate);
-        if(rv != UA_STATUSCODE_GOOD)
-            return rv;
+        if(rv == UA_STATUSCODE_GOOD)
+            anyListener = true;
+        else if(firstError == UA_STATUSCODE_GOOD)
+            firstError = rv;
     }
-
-    return UA_STATUSCODE_GOOD;
+    if(anyListener)
+        return UA_STATUSCODE_GOOD;
+    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
 }
 
 static UA_StatusCode

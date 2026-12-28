@@ -1153,17 +1153,21 @@ UA_Client_MonitoredItems_delete_async(UA_Client *client,
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
-    UA_DeleteMonitoredItemsRequest_copy(&request, req_copy);
+    UA_StatusCode res = UA_DeleteMonitoredItemsRequest_copy(&request, req_copy);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_DeleteMonitoredItemsRequest_delete(req_copy);
+        UA_free(cc);
+        return res;
+    }
     cc->clientData = req_copy;
     cc->callback.deleteMonitoredItems = callback;
     cc->userData = userdata;
 
-    UA_StatusCode res =
-        __UA_Client_AsyncService(client, &request,
-                                 &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSREQUEST],
-                                 MonitoredItems_delete_handler,
-                                 &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSRESPONSE],
-                                 cc, requestId);
+    res = __UA_Client_AsyncService(client, &request,
+                                   &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSREQUEST],
+                                   MonitoredItems_delete_handler,
+                                   &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSRESPONSE],
+                                   cc, requestId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_DeleteMonitoredItemsRequest_delete(req_copy);
         UA_free(cc);

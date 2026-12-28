@@ -222,8 +222,6 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     UA_StatusCode res =
         UA_Session_create(fuzzServer.server, channel, &createRequest, &session);
     if(res == UA_STATUSCODE_GOOD) {
-        UA_NodeId_clear(&session->authenticationToken);
-        session->authenticationToken = UA_NODEID_NUMERIC(1, 1);
         session->state = UA_SESSIONSTATE_ACTIVATED;
         fuzzServer.server->activeSessionCount++;
         UA_NodeId_copy(&session->authenticationToken,

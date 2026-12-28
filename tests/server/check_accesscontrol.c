@@ -37,20 +37,21 @@ THREAD_CALLBACK(serverloop) {
     return 0;
 }
 
-static void setup(void) {
+static void setupAccessControl(void) {
     UA_atomic_store(&running, true);
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
 
-    UA_ServerConfig *sc = UA_Server_getConfig(server);
-    sc->allowNonePolicyPassword = true;
-
-    /* Instantiate a new AccessControl plugin that knows username/pw */
     UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->allowNonePolicyPassword = true;
     UA_SecurityPolicy *sp = &config->securityPolicies[config->securityPoliciesSize-1];
-    UA_AccessControl_default(config, true, &sp->policyUri,
-                             usernamePasswordsSize, usernamePasswords);
+    ck_assert_uint_eq(UA_AccessControl_default(config, true, &sp->policyUri,
+                                               usernamePasswordsSize, usernamePasswords),
+                      UA_STATUSCODE_GOOD);
+}
 
+static void setup(void) {
+    setupAccessControl();
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
 }
@@ -60,6 +61,35 @@ static void teardown(void) {
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
+}
+
+/* UserTokenPolicies configured manually on the endpoint are served to the
+ * client as they are, without the SecurityMode/SecurityPolicy postfix that
+ * the server otherwise appends. ActivateSession must still match them. */
+static void setupManualTokenPolicies(void) {
+    setupAccessControl();
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    for(size_t i = 0; i < config->endpointsSize; i++) {
+        UA_EndpointDescription *ed = &config->endpoints[i];
+        UA_StatusCode res =
+            UA_Array_copy(config->accessControl.userTokenPolicies,
+                          config->accessControl.userTokenPoliciesSize,
+                          (void**)&ed->userIdentityTokens,
+                          &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ed->userIdentityTokensSize = config->accessControl.userTokenPoliciesSize;
+        for(size_t j = 0; j < ed->userIdentityTokensSize; j++) {
+            UA_UserTokenPolicy *pol = &ed->userIdentityTokens[j];
+            if(pol->tokenType == UA_USERTOKENTYPE_ANONYMOUS) {
+                UA_String_clear(&pol->securityPolicyUri); /* Use the channel policy */
+                UA_String_clear(&pol->policyId);
+                pol->policyId = UA_STRING_ALLOC("manual#anonymous");
+            }
+        }
+    }
+
+    UA_Server_run_startup(server);
+    THREAD_CREATE(server_thread, serverloop);
 }
 
 START_TEST(Client_anonymous) {
@@ -275,8 +305,7 @@ START_TEST(Server_denyCreateSubscription) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server, &server->adminSession,
-                               &request, &response);
+    Service_CreateSubscription(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -307,8 +336,7 @@ START_TEST(Server_nullCreateSubscriptionCallback) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server, &server->adminSession,
-                               &request, &response);
+    Service_CreateSubscription(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -337,8 +365,7 @@ START_TEST(Server_allowCreateSubscription) {
     UA_CreateSubscriptionResponse_init(&response);
 
     UA_LOCK(&server->serviceMutex);
-    Service_CreateSubscription(server, &server->adminSession,
-                               &request, &response);
+    Service_CreateSubscription(server, &request, &response);
     UA_UNLOCK(&server->serviceMutex);
 
     ck_assert_uint_eq(response.responseHeader.serviceResult,
@@ -386,12 +413,34 @@ START_TEST(Client_commonAttributes_requireBrowse) {
                       UA_STATUSCODE_GOOD);
     UA_Variant_clear(&readValue);
 
+    /* Browsing the parent does not list the node */
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    UA_BrowseRequest request;
+    UA_BrowseRequest_init(&request);
+    request.nodesToBrowseSize = 1;
+    request.nodesToBrowse = &bd;
+    UA_BrowseResponse response = UA_Client_Service_browse(client, request);
+    size_t referencesSize = 0;
+    UA_Boolean listed = false;
+    if(response.resultsSize == 1) {
+        referencesSize = response.results[0].referencesSize;
+        for(size_t i = 0; i < referencesSize; i++)
+            listed |= UA_NodeId_equal(&response.results[0].references[i].nodeId.nodeId,
+                                      &nodeId);
+    }
+    UA_BrowseResponse_clear(&response);
+
     UA_Client_disconnect(client);
     UA_Client_delete(client);
     UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
+    ck_assert_uint_gt(referencesSize, 0);
+    ck_assert(!listed);
 } END_TEST
 
 /* Write status codes: Bad_NotWritable if the WriteMask (AccessLevel for the
@@ -592,6 +641,12 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client_user, Client_user_fail);
     tcase_add_test(tc_client_user, Client_pass_fail);
     suite_add_tcase(s,tc_client_user);
+
+    TCase *tc_manual = tcase_create("Client User/Password, manual UserTokenPolicies");
+    tcase_add_checked_fixture(tc_manual, setupManualTokenPolicies, teardown);
+    tcase_add_test(tc_manual, Client_anonymous);
+    tcase_add_test(tc_manual, Client_user_pass_ok);
+    suite_add_tcase(s,tc_manual);
 
     TCase *tc_server = tcase_create("Server-Side Access Control");
     tcase_add_checked_fixture(tc_server, NULL, cleanupServerTest);

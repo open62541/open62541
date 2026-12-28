@@ -216,8 +216,7 @@ START_TEST(Session_maxSessions_limit_rejectsWhenAllActivated) {
 } END_TEST
 
 /* Get/Set/Delete attribute on a non-existent session id must fail
- * cleanly with BADSESSIONIDINVALID. This exercises the lookup miss path
- * in getBoundSession. */
+ * cleanly with BADSESSIONIDINVALID. */
 START_TEST(Session_attribute_unknownSession) {
     UA_QualifiedName key = UA_QUALIFIEDNAME(1, "k");
     UA_Variant var;
@@ -233,19 +232,20 @@ START_TEST(Session_attribute_unknownSession) {
     ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &badSession, key),
                      UA_STATUSCODE_BADSESSIONIDINVALID);
 
-    /* NULL sessionId must be rejected with BADINVALIDARGUMENT.
-     * This verifies the NULL guards added to the public API. */
-    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, NULL, key, &var),
-                     UA_STATUSCODE_BADINVALIDARGUMENT);
-    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, NULL, key, &var),
-                     UA_STATUSCODE_BADINVALIDARGUMENT);
-    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, NULL, key),
-                     UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &UA_NODEID_NULL, key, &var),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(UA_Server_getSessionAttributeCopy(server, &UA_NODEID_NULL, key, &var),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
+    ck_assert_uint_eq(UA_Server_deleteSessionAttribute(server, &UA_NODEID_NULL, key),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
 
     /* Set/get/delete with a key in the protected-attribute namespace
      * (e.g. "sessionName") must return BADNOTWRITABLE, exercising the
      * protected-attribute guard. */
     UA_QualifiedName protectedKey = UA_QUALIFIEDNAME(0, "sessionName");
+    ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &UA_NODEID_NULL,
+                                                    protectedKey, &var),
+                      UA_STATUSCODE_BADSESSIONIDINVALID);
     ck_assert_uint_eq(UA_Server_setSessionAttribute(server, &badSession,
                                                     protectedKey, &var),
                      UA_STATUSCODE_BADNOTWRITABLE);

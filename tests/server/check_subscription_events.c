@@ -187,7 +187,7 @@ removeSubscription(void) {
     UA_DeleteSubscriptionsResponse deleteSubscriptionsResponse;
     UA_DeleteSubscriptionsResponse_init(&deleteSubscriptionsResponse);
     lockServer(server);
-    Service_DeleteSubscriptions(server, &server->adminSession, &deleteSubscriptionsRequest,
+    Service_DeleteSubscriptions(server, &deleteSubscriptionsRequest,
                                 &deleteSubscriptionsResponse);
     unlockServer(server);
     UA_DeleteSubscriptionsResponse_clear(&deleteSubscriptionsResponse);
@@ -632,7 +632,6 @@ START_TEST(evaluateFilterWhereClause) {
     UA_FilterEvalContext ctx;
     UA_FilterEvalContext_init(&ctx);
     ctx.server = server;
-    ctx.session = &server->adminSession;
 
     ctx.ed.sourceNode = UA_NS0ID(SERVER);
     ctx.ed.eventType = eventType;
@@ -735,7 +734,6 @@ START_TEST(cacheEventId_randomIdBranch) {
     UA_FilterEvalContext ctx;
     UA_FilterEvalContext_init(&ctx);
     ctx.server = server;
-    ctx.session = &server->adminSession;
     /* ed.eventFields = NULL (zero-init), ed.eventInstance = NULL */
     /* No cache hit -- forced to take the random branch */
 
@@ -793,7 +791,6 @@ setupFilterCtx(UA_FilterEvalContext *ctx, UA_ContentFilterElement *cfe,
                size_t nElements) {
     UA_FilterEvalContext_init(ctx);
     ctx->server = server;
-    ctx->session = &server->adminSession;
     ctx->ed.sourceNode = UA_NS0ID(SERVER);
     ctx->ed.eventType = eventType;
     ctx->ed.severity = 100;

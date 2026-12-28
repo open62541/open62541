@@ -122,13 +122,27 @@ START_TEST(addDriverPropagatesStartFailure) {
     ck_assert_ptr_eq(UA_Server_getDrivers(server), previous);
 } END_TEST
 
+START_TEST(driverWithoutOwnerSlot) {
+    /* Simulate a driver list entry missing from the owner table. */
+    UA_Driver driver;
+    memset(&driver, 0, sizeof(driver));
+    driver.next = server->drivers;
+    server->drivers = &driver;
+    ck_assert_uint_eq(UA_Server_removeDriver(server, &driver), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(server->drivers, &driver);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(server->drivers, &driver);
+    ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPED);
+    server->drivers = driver.next;
+} END_TEST
+
 START_TEST(checkGetNamespaceByName) {
-    size_t notFoundIndex = 62541;
+    UA_UInt16 notFoundIndex = 62541;
     UA_StatusCode notFound = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/invalid"), &notFoundIndex);
     ck_assert_uint_eq(notFoundIndex, 62541); // not changed
     ck_assert_uint_eq(notFound, UA_STATUSCODE_BADNOTFOUND);
 
-    size_t foundIndex = 62541;
+    UA_UInt16 foundIndex = 62541;
     UA_StatusCode found = UA_Server_getNamespaceByName(server, UA_STRING("http://opcfoundation.org/UA/"), &foundIndex);
     ck_assert_uint_eq(foundIndex, 0); // this namespace always has index 0 (defined by the standard)
     ck_assert_uint_eq(found, UA_STATUSCODE_GOOD);
@@ -311,7 +325,7 @@ stopExternalEventLoop(void) {
     UA_EventLoop *el = config->eventLoop;
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STARTED);
     el->stop(el);
-    for(unsigned i = 0; i < 32 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     /* Return ownership for the normal config cleanup, including the logger. */
@@ -375,7 +389,7 @@ START_TEST(checkShutdownWaitsForSessionCleanup) {
                      UA_LIFECYCLESTATE_STOPPING);
 
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    for(unsigned i = 0; i < 32 && server->sessionCleanupPending > 0; i++)
+    while(server->sessionCleanupPending > 0)
         ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(server->sessionCleanupPending, 0);
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
@@ -405,8 +419,7 @@ START_TEST(checkShutdownTcp) {
     if(async) {
         ck_assert_int_eq(UA_Server_run_shutdown_async(server), UA_LIFECYCLESTATE_STOPPING);
         ck_assert_int_eq(UA_Server_run_shutdown_async(server), UA_LIFECYCLESTATE_STOPPING);
-        for(unsigned i = 0; i < 32 &&
-            UA_Server_getLifecycleState(server) != UA_LIFECYCLESTATE_STOPPED; i++) {
+        while(UA_Server_getLifecycleState(server) != UA_LIFECYCLESTATE_STOPPED) {
             iterateShutdownServer(_i >= 4);
             ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPING);
             UA_LifecycleState state = UA_Server_run_shutdown_async(server);
@@ -499,8 +512,7 @@ START_TEST(checkShutdownDelayedDriver) {
         ck_assert_int_eq(test.driver.state, UA_LIFECYCLESTATE_STOPPED);
         /* Iterating alone must not complete the server lifecycle. */
         ck_assert_int_eq(UA_Server_getLifecycleState(server), UA_LIFECYCLESTATE_STOPPING);
-        for(unsigned i = 0; i < 32 &&
-            UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED; i++)
+        while(UA_Server_run_shutdown_async(server) != UA_LIFECYCLESTATE_STOPPED)
             iterateShutdownServer(_i >= 4);
     } else {
         ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
@@ -571,7 +583,7 @@ countNoneEndpointTokens(UA_UserTokenType tokenType) {
     UA_GetEndpointsResponse response;
     UA_GetEndpointsResponse_init(&response);
     lockServer(server);
-    Service_GetEndpoints(server, &server->adminSession, &request, &response);
+    Service_GetEndpoints(server, &request, &response);
     unlockServer(server);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
 
@@ -619,15 +631,20 @@ START_TEST(checkNoneEndpointUserTokens) {
 } END_TEST
 
 static void
-setLoopbackUrl(UA_ServerConfig *config, UA_UInt16 port) {
-    char url[64];
-    snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
+setServerUrl(UA_ServerConfig *config, const char *url) {
     UA_Array_delete(config->serverUrls, config->serverUrlsSize,
                     &UA_TYPES[UA_TYPES_STRING]);
     config->serverUrls = UA_String_new();
     ck_assert_ptr_ne(config->serverUrls, NULL);
     config->serverUrlsSize = 1;
     config->serverUrls[0] = UA_STRING_ALLOC(url);
+}
+
+static void
+setLoopbackUrl(UA_ServerConfig *config, UA_UInt16 port) {
+    char url[64];
+    snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
+    setServerUrl(config, url);
     config->tcpReuseAddr = false;
 }
 
@@ -677,6 +694,49 @@ START_TEST(checkStartupFailsWithoutServerSocket) {
                      _i ? UA_EVENTLOOPSTATE_STARTED : UA_EVENTLOOPSTATE_STOPPED);
     UA_Server_getConfig(second)->externalEventLoop = false;
     ck_assert_uint_eq(UA_Server_delete(second), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* A server URL with port 0 lets the OS choose the port. The server must publish
+ * exactly one opc.tcp discovery URL, with the port that was chosen: not one per
+ * listen socket, and not the configured URL with port 0. */
+static void
+checkDynamicPortDiscoveryUrl(const char *serverUrl) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    setServerUrl(config, serverUrl);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+
+    const UA_String tcpPrefix = UA_STRING_STATIC("opc.tcp://");
+    size_t tcpUrls = 0;
+    UA_ApplicationDescription *ad = &config->applicationDescription;
+    for(size_t i = 0; i < ad->discoveryUrlsSize; i++) {
+        const UA_String *url = &ad->discoveryUrls[i];
+        if(url->length < tcpPrefix.length ||
+           memcmp(url->data, tcpPrefix.data, tcpPrefix.length) != 0)
+            continue;
+        UA_String hostname = UA_STRING_NULL;
+        UA_UInt16 port = 0;
+        ck_assert_uint_eq(UA_parseEndpointUrl(url, &hostname, &port, NULL),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_msg(port != 0, "Discovery URL with port 0: %.*s",
+                      (int)url->length, (const char*)url->data);
+        tcpUrls++;
+    }
+    ck_assert_uint_eq(tcpUrls, 1);
+
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+}
+
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+/* All listen sockets (IPv4 and IPv6) get the same port, so the server announces
+ * the same URL for each of them */
+START_TEST(checkDynamicPortAllInterfacesOneDiscoveryUrl) {
+    checkDynamicPortDiscoveryUrl("opc.tcp://:0");
+} END_TEST
+#endif
+
+/* The configured URL with port 0 is not a discovery URL */
+START_TEST(checkDynamicPortHostnameNoPortZeroDiscoveryUrl) {
+    checkDynamicPortDiscoveryUrl("opc.tcp://127.0.0.1:0");
 } END_TEST
 
 /* ---- Additional coverage tests ---- */
@@ -766,7 +826,7 @@ START_TEST(checkServerAddRemoveNamespace) {
     ck_assert_uint_gt(nsIdx, 0);
 
     /* Find it */
-    size_t foundIdx = 0;
+    UA_UInt16 foundIdx = 0;
     UA_StatusCode retval = UA_Server_getNamespaceByName(server,
         UA_STRING("http://test.example.com"), &foundIdx);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -1038,7 +1098,7 @@ START_TEST(checkMultipleNamespaces) {
     ck_assert_uint_gt(ns3, ns2);
 
     /* Verify they can be found */
-    size_t foundIdx;
+    UA_UInt16 foundIdx;
     UA_StatusCode ret = UA_Server_getNamespaceByName(server,
         UA_STRING("http://ns2.example.com"), &foundIdx);
     ck_assert_uint_eq(ret, UA_STATUSCODE_GOOD);
@@ -1396,9 +1456,11 @@ START_TEST(listenerStateUpdates) {
     UA_KeyValueMap map = {2, params};
 
     void *listener = NULL;
+    bpm->openingUrl = UA_STRING("opc.tcp://:0/plant");
     if(_i & 1) {
         serverNetworkCallback(cm, 1, bpm, &listener, UA_CONNECTIONSTATE_OPENING,
                               &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
+        bpm->openingUrl = UA_STRING_NULL; /* openConnection has returned */
         ck_assert_ptr_eq(listener, &bpm->serverConnections[0]);
         ck_assert_uint_eq(bpm->serverConnectionsSize, 1);
         ck_assert_uint_eq(bpm->serverConnections[0].state, UA_CONNECTIONSTATE_OPENING);
@@ -1418,8 +1480,8 @@ START_TEST(listenerStateUpdates) {
         ck_assert_uint_eq(server->secureChannelStatistics.currentChannelCount, 0);
         ck_assert(TAILQ_EMPTY(&bpm->channels));
         ck_assert_uint_eq(description->discoveryUrlsSize, 1);
-        UA_String expected = UA_STRING((_i & 2) ? "opc.tcp://localhost:4841" :
-                                                "opc.tcp://127.0.0.1:4841");
+        UA_String expected = UA_STRING((_i & 2) ? "opc.tcp://localhost:4841/plant" :
+                                                "opc.tcp://127.0.0.1:4841/plant");
         ck_assert(UA_String_equal(&description->discoveryUrls[0], &expected));
     }
 
@@ -1496,6 +1558,7 @@ int main(void) {
     tcase_add_test(tc_call, checkGetConfig);
     tcase_add_test(tc_call, checkTcpDisabled);
     tcase_add_test(tc_call, addDriverPropagatesStartFailure);
+    tcase_add_test(tc_call, driverWithoutOwnerSlot);
     tcase_add_test(tc_call, checkGetNamespaceByName);
     tcase_add_test(tc_call, checkGetNamespaceById);
     tcase_add_test(tc_call, checkServer_run);
@@ -1514,6 +1577,10 @@ int main(void) {
     tcase_add_test(tc_call, helloTrailingData);
     tcase_add_test(tc_call, checkNoneEndpointUserTokens);
     tcase_add_loop_test(tc_call, checkStartupFailsWithoutServerSocket, 0, 2);
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+    tcase_add_test(tc_call, checkDynamicPortAllInterfacesOneDiscoveryUrl);
+#endif
+    tcase_add_test(tc_call, checkDynamicPortHostnameNoPortZeroDiscoveryUrl);
     suite_add_tcase(s, tc_call);
 
     TCase *tc_listener = tcase_create("server - listener");

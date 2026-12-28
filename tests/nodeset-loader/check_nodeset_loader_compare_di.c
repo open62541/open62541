@@ -89,7 +89,7 @@ START_TEST(Server_loadWithConstTypes) {
         ck_assert_ptr_eq(UA_Server_findDataType(server, &type->typeId), type);
     }
 
-    size_t nsIndex = 0;
+    UA_UInt16 nsIndex = 0;
     retVal = UA_Server_getNamespaceByName(server,
         UA_STRING("http://open62541.org/test/datatype-edge-cases/"), &nsIndex);
     ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);

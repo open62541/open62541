@@ -8,7 +8,9 @@
  */
 
 #include <open62541/driver/alarms_conditions.h>
+#include <open62541/plugin/nodestore.h>
 
+#include "driver_util.h"
 #include "open62541_queue.h"
 
 #if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_GENERATED_NAMESPACE_ZERO_FULL)
@@ -60,6 +62,7 @@ typedef struct UA_Condition {
     UA_ActiveState lastActiveState;
     UA_ActiveState activeState;
     UA_Boolean isLimitAlarm;
+    UA_Boolean deleting;
 } UA_Condition;
 
 /* A ConditionSource can have multiple Conditions. */
@@ -78,9 +81,24 @@ typedef struct UA_ACMonitoredItemTarget {
     UA_UInt32 attributeId;
 } UA_ACMonitoredItemTarget;
 
+typedef struct ACReference {
+    SLIST_ENTRY(ACReference) entry;
+    UA_NodeId source, type, target;
+} ACReference;
+
+typedef struct {
+    size_t size;
+    UA_NodeId *ids;
+} ConditionRoots;
+
 typedef struct AlarmsConditionsDriver {
     UA_AlarmConditionsDriver driver;
     UA_Logger *logging;
+    ConditionRoots extraRoots; /* Unfinished Conditions and independently owned fields */
+    SLIST_HEAD(, ACReference) references;
+    UA_SavedMethod previousMethods[7];
+    size_t installedMethods;
+
     LIST_HEAD(, UA_ConditionSource) conditionSources;
     LIST_HEAD(, UA_ACMonitoredItemTarget) monitoredItemTargets;
 
@@ -461,18 +479,22 @@ deleteConditionState(UA_Condition *cond) {
     UA_free(cond);
 }
 
-static void
+static UA_StatusCode
 deleteConditionSources(AlarmsConditionsDriver *acd) {
     UA_ConditionSource *source, *tmp_source;
     LIST_FOREACH_SAFE(source, &acd->conditionSources, listEntry, tmp_source) {
         UA_Condition *condition, *tmp_condition;
         LIST_FOREACH_SAFE(condition, &source->conditions, listEntry, tmp_condition) {
+            UA_StatusCode res = driverDeleteNode(&acd->driver.drv, condition->conditionId);
+            if(res != UA_STATUSCODE_GOOD)
+                return res;
             deleteConditionState(condition);
         }
         UA_NodeId_clear(&source->conditionSourceId);
         LIST_REMOVE(source, listEntry);
         UA_free(source);
     }
+    return UA_STATUSCODE_GOOD;
 }
 
 static void
@@ -487,62 +509,42 @@ deleteMonitoredItemTargets(AlarmsConditionsDriver *acd) {
 }
 
 static UA_StatusCode
-setConditionInConditionList(UA_Server *server, const UA_NodeId *conditionNodeId,
-                            UA_ConditionSource *conditionSourceEntry) {
-    UA_Condition *conditionListEntry = (UA_Condition*)UA_malloc(sizeof(UA_Condition));
-    if(!conditionListEntry)
+appendConditionEntry(AlarmsConditionsDriver *acd, const UA_NodeId *conditionId,
+                     const UA_NodeId *sourceId) {
+    UA_ConditionSource *source = getConditionSource(acd, sourceId);
+    UA_Condition *cond = (UA_Condition*)UA_calloc(1, sizeof(UA_Condition));
+    if(!cond)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    memset(conditionListEntry, 0, sizeof(UA_Condition));
+    UA_ConditionBranch *branch = (UA_ConditionBranch*)UA_calloc(1, sizeof(UA_ConditionBranch));
+    UA_StatusCode res = UA_STATUSCODE_BADOUTOFMEMORY;
+    if(!branch)
+        goto cleanup;
+    res = UA_NodeId_copy(conditionId, &cond->conditionId);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
-    /* Set ConditionId with given ConditionNodeId */
-    UA_StatusCode res = UA_NodeId_copy(conditionNodeId, &conditionListEntry->conditionId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_free(conditionListEntry);
-        return res;
+    if(!source) {
+        source = (UA_ConditionSource*)UA_calloc(1, sizeof(UA_ConditionSource));
+        if(!source) {
+            res = UA_STATUSCODE_BADOUTOFMEMORY;
+            goto cleanup;
+        }
+        res = UA_NodeId_copy(sourceId, &source->conditionSourceId);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_free(source);
+            goto cleanup;
+        }
+        LIST_INSERT_HEAD(&acd->conditionSources, source, listEntry);
     }
-
-    UA_ConditionBranch *conditionBranchListEntry = (UA_ConditionBranch*)
-        UA_malloc(sizeof(UA_ConditionBranch));
-    if(!conditionBranchListEntry) {
-        UA_free(conditionListEntry);
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
-    memset(conditionBranchListEntry, 0, sizeof(UA_ConditionBranch));
-    LIST_INSERT_HEAD(&conditionSourceEntry->conditions, conditionListEntry, listEntry);
-    LIST_INSERT_HEAD(&conditionListEntry->conditionBranches, conditionBranchListEntry, listEntry);
+    LIST_INSERT_HEAD(&source->conditions, cond, listEntry);
+    LIST_INSERT_HEAD(&cond->conditionBranches, branch, listEntry);
     return UA_STATUSCODE_GOOD;
-}
 
-static UA_StatusCode
-appendConditionEntry(AlarmsConditionsDriver *acd, const UA_NodeId *conditionNodeId,
-                     const UA_NodeId *sourceNodeId) {
-    if(!acd)
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    UA_Server *server = acd->driver.drv.server;
-
-    /* See if the ConditionSource Entry already exists*/
-    UA_ConditionSource *source = getConditionSource(acd, sourceNodeId);
-    if(source)
-        return setConditionInConditionList(server, conditionNodeId, source);
-
-    /* ConditionSource not found in list, so we create a new ConditionSource Entry */
-    UA_ConditionSource *sourceListEntry;
-    sourceListEntry = (UA_ConditionSource*)UA_malloc(sizeof(UA_ConditionSource));
-    if(!sourceListEntry)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    memset(sourceListEntry, 0, sizeof(UA_ConditionSource));
-
-    /* Set ConditionSourceId with given ConditionSourceNodeId */
-    UA_StatusCode res =
-        UA_NodeId_copy(sourceNodeId, &sourceListEntry->conditionSourceId);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_free(sourceListEntry);
-        return res;
-    }
-
-    LIST_INSERT_HEAD(&acd->conditionSources, sourceListEntry, listEntry);
-    return setConditionInConditionList(server, conditionNodeId, sourceListEntry);
+ cleanup:
+    UA_NodeId_clear(&cond->conditionId);
+    UA_free(branch);
+    UA_free(cond);
+    return res;
 }
 
 /**************************************
@@ -2163,6 +2165,55 @@ doesHasEventSourceReferenceExist(UA_Server *server, const UA_NodeId nodeToCheck)
 }
 
 static UA_StatusCode
+rememberDriverRoot(ConditionRoots *roots, const UA_NodeId *id) {
+    return UA_Array_appendCopy((void**)&roots->ids, &roots->size, id, &UA_TYPES[UA_TYPES_NODEID]);
+}
+
+/* A same-owner parent already covers the new node. */
+static UA_StatusCode
+rememberDriverChild(UA_Driver *driver, ConditionRoots *roots,
+                    UA_NodeId parent, UA_NodeId id) {
+    const void *owner;
+    UA_StatusCode res = UA_Server_getNodeOwner(driver->server, parent, &owner);
+    if(res == UA_STATUSCODE_GOOD && owner != driver)
+        res = rememberDriverRoot(roots, &id);
+    if(res != UA_STATUSCODE_GOOD)
+        driverDeleteNode(driver, id);
+    return res;
+}
+
+static void
+forgetDriverRoot(ConditionRoots *roots, const UA_NodeId *id) {
+    for(size_t i = 0; i < roots->size; i++) {
+        if(UA_NodeId_equal(&roots->ids[i], id)) {
+            UA_NodeId_clear(&roots->ids[i]);
+            roots->ids[i] = roots->ids[--roots->size];
+            return;
+        }
+    }
+}
+
+static UA_StatusCode
+deleteDriverRoots(UA_Driver *driver, ConditionRoots *roots) {
+    while(roots->size) {
+        /* A destructor can reenter the driver and change the root array. */
+        UA_NodeId id;
+        UA_StatusCode res = UA_NodeId_copy(&roots->ids[roots->size - 1], &id);
+        if(res == UA_STATUSCODE_GOOD) {
+            res = driverDeleteNode(driver, id);
+            if(res == UA_STATUSCODE_GOOD)
+                forgetDriverRoot(roots, &id);
+            UA_NodeId_clear(&id);
+        }
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
+    UA_free(roots->ids);
+    roots->ids = NULL;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
 addOptionalVariableField(UA_Server *server, const UA_NodeId *originCondition,
                          const UA_QualifiedName *fieldName,
                          const UA_NodeId *optionalVariableFieldNodeId,
@@ -2206,8 +2257,8 @@ addOptionalVariableField(UA_Server *server, const UA_NodeId *originCondition,
 
     /* Set a random unused NodeId with specified Namespace Index*/
     UA_NodeId optionalVariable = {originCondition->namespaceIndex, UA_NODEIDTYPE_NUMERIC, {0}};
-    res = UA_Server_addVariableNode(server, optionalVariable, *originCondition, referenceToParent,
-                                    *fieldName, typeDefinitionId, vAttr, NULL, outOptionalVariable);
+    res = UA_Server_addVariableNode(server, optionalVariable, *originCondition,
+        referenceToParent, *fieldName, typeDefinitionId, vAttr, NULL, outOptionalVariable);
     UA_NodeId_clear(&typeDefinitionId);
     UA_NodeId_clear(&vAttr.dataType);
     UA_LocalizedText_clear(&vAttr.displayName);
@@ -2245,8 +2296,8 @@ addOptionalObjectField(UA_Server *server, const UA_NodeId *originCondition,
         referenceToParent = UA_NS0ID(HASCOMPONENT);
 
     UA_NodeId optionalObject = {originCondition->namespaceIndex, UA_NODEIDTYPE_NUMERIC, {0}};
-    res = UA_Server_addObjectNode(server, optionalObject, *originCondition, referenceToParent,
-                                  *fieldName, typeDefinitionId, oAttr, NULL, outOptionalObject);
+    res = UA_Server_addObjectNode(server, optionalObject, *originCondition,
+        referenceToParent, *fieldName, typeDefinitionId, oAttr, NULL, outOptionalObject);
     UA_NodeId_clear(&typeDefinitionId);
     UA_LocalizedText_clear(&oAttr.displayName);
     return res;
@@ -2280,36 +2331,25 @@ addConditionOptionalField(UA_AlarmConditionsDriver *driver,
         return res;
     }
 
-    switch(optionalFieldNodeClass) {
-    case UA_NODECLASS_VARIABLE:
-        res = addOptionalVariableField(server, &condition, &fieldName,
-                                       &optionalFieldNodeId, outOptionalNode);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
-                         "Adding Condition Optional Variable Field failed. StatusCode %s",
-                         UA_StatusCode_name(res));
-        }
-        UA_BrowsePathResult_clear(&bpr);
-        return res;
-    case UA_NODECLASS_OBJECT:
-        res = addOptionalObjectField(server, &condition, &fieldName,
-                                     &optionalFieldNodeId, outOptionalNode);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
-                         "Adding Condition Optional Object Field failed. StatusCode %s",
-                         UA_StatusCode_name(res));
-        }
-        UA_BrowsePathResult_clear(&bpr);
-        return res;
-    case UA_NODECLASS_METHOD:
-        /* TODO method: Check first logic of creating methods at all (should
-         * we create a new method or just reference it from the ConditionType?) */
-        UA_BrowsePathResult_clear(&bpr);
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    default:
-        UA_BrowsePathResult_clear(&bpr);
-        return UA_STATUSCODE_BADNOTSUPPORTED;
+    UA_NodeId id = UA_NODEID_NULL;
+    res = UA_Server_pushNodeOwner(server, &driver->drv);
+    if(res == UA_STATUSCODE_GOOD) {
+        if(optionalFieldNodeClass == UA_NODECLASS_VARIABLE)
+            res = addOptionalVariableField(server, &condition, &fieldName, &optionalFieldNodeId, &id);
+        else if(optionalFieldNodeClass == UA_NODECLASS_OBJECT)
+            res = addOptionalObjectField(server, &condition, &fieldName, &optionalFieldNodeId, &id);
+        else
+            res = UA_STATUSCODE_BADNOTSUPPORTED;
+        if(res == UA_STATUSCODE_GOOD)
+            res = rememberDriverChild(&driver->drv, &acd->extraRoots, condition, id);
+        UA_Server_popNodeOwner(server);
     }
+    UA_BrowsePathResult_clear(&bpr);
+    if(res == UA_STATUSCODE_GOOD && outOptionalNode)
+        *outOptionalNode = id;
+    else
+        UA_NodeId_clear(&id);
+    return res;
 }
 
 static UA_StatusCode
@@ -2482,11 +2522,77 @@ setStandardConditionFields(AlarmsConditionsDriver *acd, const UA_NodeId* conditi
     return res;
 }
 
+static void
+clearConditionReference(ACReference *ref) {
+    UA_NodeId_clear(&ref->source);
+    UA_NodeId_clear(&ref->type);
+    UA_NodeId_clear(&ref->target);
+    UA_free(ref);
+}
+
+/* Only remember references between surviving nodes. Deleting a Condition
+ * already removes every reference to and from it. */
+static UA_StatusCode
+addConditionReference(AlarmsConditionsDriver *acd, UA_NodeId source, UA_NodeId type, UA_NodeId target) {
+    UA_Server *server = acd->driver.drv.server;
+    ACReference *ref = (ACReference*)UA_calloc(1, sizeof(*ref));
+    if(!ref)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode res = UA_NodeId_copy(&source, &ref->source);
+    res |= UA_NodeId_copy(&type, &ref->type);
+    res |= UA_NodeId_copy(&target, &ref->target);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_addReference(server, source, type, UA_EXPANDEDNODEID_NODEID(target), true);
+    if(res == UA_STATUSCODE_GOOD) {
+        SLIST_INSERT_HEAD(&acd->references, ref, entry);
+    } else {
+        clearConditionReference(ref);
+    }
+    return res;
+}
+
+static UA_StatusCode
+captureConditionRoot(AlarmsConditionsDriver *acd, UA_NodeId id) {
+    UA_Driver *drv = &acd->driver.drv;
+    const void *owner;
+    UA_StatusCode res = UA_Server_getNodeOwner(drv->server, id, &owner);
+    if(res != UA_STATUSCODE_GOOD || owner == drv)
+        return res;
+    if(owner)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    res = rememberDriverRoot(&acd->extraRoots, &id);
+    if(res == UA_STATUSCODE_GOOD) {
+        res = UA_Server_transferNodeOwnership(drv->server, id, NULL);
+        if(res != UA_STATUSCODE_GOOD)
+            forgetDriverRoot(&acd->extraRoots, &id);
+    }
+    return res;
+}
+
+static UA_StatusCode
+setConditionNotifications(AlarmsConditionsDriver *acd, UA_NodeId id,
+                          const UA_ValueSourceNotifications *notifications) {
+    UA_Driver *driver = &acd->driver.drv;
+    UA_NodeLockMask locks;
+    UA_StatusCode res = UA_Server_getNodeLocks(driver->server, id, &locks);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(locks & UA_NODELOCK_CALLBACKS)
+        return UA_STATUSCODE_BADNOTWRITABLE;
+    res = captureConditionRoot(acd, id);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setVariableNode_internalValueSource(driver->server, id, NULL, notifications);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_setNodeLocks(driver->server, id, locks | UA_NODELOCK_CALLBACKS);
+    return res;
+}
+
 /* Set callbacks for TwoStateVariable Fields of a condition */
 static UA_StatusCode
-setTwoStateVariableCallbacks(UA_Server *server, const UA_NodeId* condition,
+setTwoStateVariableCallbacks(AlarmsConditionsDriver *acd, const UA_NodeId* condition,
                              const UA_NodeId* conditionType) {
 
+    UA_Server *server = acd->driver.drv.server;
     /* Set EnabledState Callback */
     UA_NodeId twoStateVariableIdNodeId = UA_NODEID_NULL;
     UA_StatusCode res = getConditionFieldPropertyNodeId(server, condition, &fieldEnabledStateQN,
@@ -2496,8 +2602,7 @@ setTwoStateVariableCallbacks(UA_Server *server, const UA_NodeId* condition,
     UA_ValueSourceNotifications callback;
     callback.onRead = NULL;
     callback.onWrite = afterWriteCallbackEnabledStateChange;
-    res = UA_Server_setVariableNode_internalValueSource(server, twoStateVariableIdNodeId,
-                                                        NULL, &callback);
+    res = setConditionNotifications(acd, twoStateVariableIdNodeId, &callback);
     CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res, "Set EnabledState Callback failed",
                                           UA_NodeId_clear(&twoStateVariableIdNodeId););
 
@@ -2511,8 +2616,7 @@ setTwoStateVariableCallbacks(UA_Server *server, const UA_NodeId* condition,
         CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res, "Id Property of TwoStateVariable not found",);
 
         callback.onWrite = afterWriteCallbackAckedStateChange;
-        res = UA_Server_setVariableNode_internalValueSource(server, twoStateVariableIdNodeId,
-                                                     NULL, &callback);
+        res = setConditionNotifications(acd, twoStateVariableIdNodeId, &callback);
         CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res, "Set AckedState Callback failed",
                                               UA_NodeId_clear(&twoStateVariableIdNodeId););
 
@@ -2527,13 +2631,12 @@ setTwoStateVariableCallbacks(UA_Server *server, const UA_NodeId* condition,
         UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
         UA_NodeId confirm = UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM);
         res = UA_Server_addReference(server, *condition, hasComponent,
-                                        UA_EXPANDEDNODEID_NODEID(confirm), true);
+                                     UA_EXPANDEDNODEID_NODEID(confirm), true);
         CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res,
                                               "Adding HasComponent Reference to Confirm Method failed",
                                               UA_NodeId_clear(&twoStateVariableIdNodeId););
 
-        res = UA_Server_setVariableNode_internalValueSource(server, twoStateVariableIdNodeId,
-                                                     NULL, &callback);
+        res = setConditionNotifications(acd, twoStateVariableIdNodeId, &callback);
         CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res, "Adding ConfirmedState/Id callback failed",
                                               UA_NodeId_clear(&twoStateVariableIdNodeId););
 
@@ -2547,8 +2650,7 @@ setTwoStateVariableCallbacks(UA_Server *server, const UA_NodeId* condition,
             CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res, "Id Property of TwoStateVariable not found",);
 
             callback.onWrite = afterWriteCallbackActiveStateChange;
-            res = UA_Server_setVariableNode_internalValueSource(server, twoStateVariableIdNodeId,
-                                                                NULL, &callback);
+            res = setConditionNotifications(acd, twoStateVariableIdNodeId, &callback);
             CONDITION_ASSERT_RETURN_RETVAL_SERVER(server, res, "Set ActiveState Callback failed",
                                                   UA_NodeId_clear(&twoStateVariableIdNodeId););
         }
@@ -2560,10 +2662,11 @@ setTwoStateVariableCallbacks(UA_Server *server, const UA_NodeId* condition,
 
 /* Set callbacks for ConditionVariable Fields of a condition */
 static UA_StatusCode
-setConditionVariableCallbacks(UA_Server *server, const UA_NodeId *condition,
+setConditionVariableCallbacks(AlarmsConditionsDriver *acd, const UA_NodeId *condition,
                               const UA_NodeId *conditionType) {
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_Server *server = acd->driver.drv.server;
     UA_QualifiedName conditionVariableName[2] = {
         fieldQualityQN,
         fieldSeverityQN
@@ -2576,8 +2679,7 @@ setConditionVariableCallbacks(UA_Server *server, const UA_NodeId *condition,
     UA_ValueSourceNotifications callback ;
     callback.onRead = NULL;
     callback.onWrite = afterWriteCallbackQualityChange;
-    res = UA_Server_setVariableNode_internalValueSource(server, bpr.targets[0].targetId.nodeId,
-                                                        NULL, &callback);
+    res = setConditionNotifications(acd, bpr.targets[0].targetId.nodeId, &callback);
     UA_BrowsePathResult_clear(&bpr);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -2586,38 +2688,30 @@ setConditionVariableCallbacks(UA_Server *server, const UA_NodeId *condition,
     if(bpr.statusCode != UA_STATUSCODE_GOOD)
         return bpr.statusCode;
     callback.onWrite = afterWriteCallbackSeverityChange;
-    res = UA_Server_setVariableNode_internalValueSource(server, bpr.targets[0].targetId.nodeId,
-                                                        NULL, &callback);
+    res = setConditionNotifications(acd, bpr.targets[0].targetId.nodeId, &callback);
     UA_BrowsePathResult_clear(&bpr);
     return res;
 }
 
-/* Set callbacks for Method Fields of a condition. The current implementation
- * references methods without copying them when creating objects. So the
- * callbacks will be attached to the methods of the conditionType. */
+/* The standard Methods are shared with the ConditionType. */
+static const UA_DriverMethod conditionMethods[] = {
+    {UA_NS0ID_CONDITIONTYPE_DISABLE, disableMethodCallback},
+    {UA_NS0ID_CONDITIONTYPE_ENABLE, enableMethodCallback},
+    {UA_NS0ID_CONDITIONTYPE_ADDCOMMENT, addCommentMethodCallback},
+    {UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH, refreshMethodCallback},
+    {UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2, refresh2MethodCallback},
+    {UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE, acknowledgeMethodCallback},
+    {UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM, confirmMethodCallback}
+};
+
+UA_STATIC_ASSERT(sizeof(((AlarmsConditionsDriver*)0)->previousMethods) / sizeof(UA_SavedMethod)
+                 == sizeof(conditionMethods) / sizeof(conditionMethods[0]), method_count);
+
 static UA_StatusCode
-setConditionMethodCallbacks(UA_Server *server, const UA_NodeId* condition,
-                            const UA_NodeId* conditionType) {
-    UA_NodeId methodId[7] = {
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_CONDITIONTYPE_DISABLE}},
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_CONDITIONTYPE_ENABLE}},
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_CONDITIONTYPE_ADDCOMMENT}},
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH}},
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2}},
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE}},
-        {0, UA_NODEIDTYPE_NUMERIC, {UA_NS0ID_ACKNOWLEDGEABLECONDITIONTYPE_CONFIRM}}
-    };
-
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    res |= UA_Server_setMethodNodeCallback(server, methodId[0], disableMethodCallback);
-    res |= UA_Server_setMethodNodeCallback(server, methodId[1], enableMethodCallback);
-    res |= UA_Server_setMethodNodeCallback(server, methodId[2], addCommentMethodCallback);
-    res |= UA_Server_setMethodNodeCallback(server, methodId[3], refreshMethodCallback);
-    res |= UA_Server_setMethodNodeCallback(server, methodId[4], refresh2MethodCallback);
-    res |= UA_Server_setMethodNodeCallback(server, methodId[5], acknowledgeMethodCallback);
-    res |= UA_Server_setMethodNodeCallback(server, methodId[6], confirmMethodCallback);
-
-    return res;
+setConditionMethodCallbacks(AlarmsConditionsDriver *acd, UA_Boolean install) {
+    size_t count = install ? sizeof(conditionMethods) / sizeof(conditionMethods[0]) : 0;
+    return driverSetMethods(acd->driver.drv.server, conditionMethods, count, NULL,
+                            acd->previousMethods, &acd->installedMethods);
 }
 
 static UA_StatusCode
@@ -2625,21 +2719,14 @@ setStandardConditionCallbacks(AlarmsConditionsDriver *acd, const UA_NodeId* cond
                               const UA_NodeId* conditionType) {
     if(!acd)
         return UA_STATUSCODE_BADNOTSUPPORTED;
-    UA_Server *server = acd->driver.drv.server;
-
-    UA_StatusCode res = setTwoStateVariableCallbacks(server, condition, conditionType);
+    UA_StatusCode res = setTwoStateVariableCallbacks(acd, condition, conditionType);
     CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Set TwoStateVariable Callback failed",);
 
-    res = setConditionVariableCallbacks(server, condition, conditionType);
+    res = setConditionVariableCallbacks(acd, condition, conditionType);
     CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Set ConditionVariable Callback failed",);
 
-    /* Set callbacks for Method Components (needs to be set only once!) */
-    if(LIST_EMPTY(&acd->conditionSources)) {
-        res = setConditionMethodCallbacks(server, condition, conditionType);
-        CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Set Method Callback failed",);
-    }
-
-    return res;
+    /* Already installed Methods are a no-op, including after a restart. */
+    return setConditionMethodCallbacks(acd, true);
 }
 
 /**************************************
@@ -2676,13 +2763,19 @@ addConditionBegin(UA_AlarmConditionsDriver *driver,
     UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
     oAttr.displayName.locale = UA_STRING("en");
     oAttr.displayName.text = conditionName.name;
-    UA_StatusCode res =
+    UA_StatusCode res;
+    UA_DRIVER_WITH_OWNER(server, &driver->drv, res,
         UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT, conditionId,
                                 UA_NODEID_NULL, UA_NODEID_NULL, conditionName,
                                 conditionType, &oAttr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
-                                NULL, outNodeId);
+                                NULL, outNodeId));
     CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Adding Condition failed", );
-    return UA_STATUSCODE_GOOD;
+    res = rememberDriverRoot(&acd->extraRoots, outNodeId);
+    if(res != UA_STATUSCODE_GOOD) {
+        driverDeleteNode(&driver->drv, *outNodeId);
+        UA_NodeId_clear(outNodeId);
+    }
+    return res;
 }
 
 static UA_StatusCode
@@ -2708,25 +2801,29 @@ addConditionFinish(UA_AlarmConditionsDriver *driver,
         return res;
     }
 
-    res = UA_Server_addNode_finish(server, conditionId);
+    res = UA_Server_pushNodeOwner(server, &driver->drv);
+    if(res != UA_STATUSCODE_GOOD)
+        goto cleanup;
+    res = captureConditionRoot(acd, conditionId);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_addNode_finish(server, conditionId);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                      "Finish node failed. StatusCode %s", UA_StatusCode_name(res));
-        goto cleanup;
+        goto pop;
     }
 
     /* Make sure the ConditionSource has HasEventSource or one of its SubTypes ReferenceType */
     UA_NodeId serverObject = UA_NS0ID(SERVER);
     if(!doesHasEventSourceReferenceExist(server, conditionSource) &&
        !UA_NodeId_equal(&serverObject, &conditionSource)) {
-         UA_NodeId hasHasEventSourceId = UA_NS0ID(HASEVENTSOURCE);
-         res = UA_Server_addReference(server, serverObject, hasHasEventSourceId,
-                                      UA_EXPANDEDNODEID_NODEID(conditionSource), true);
+         res = addConditionReference(acd, serverObject, UA_NS0ID(HASEVENTSOURCE),
+                                     conditionSource);
          if(res != UA_STATUSCODE_GOOD) {
              UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                           "Creating HasHasEventSource Reference to the Server Object "
                           "failed. StatusCode %s", UA_StatusCode_name(res));
-             goto cleanup;
+             goto pop;
          }
     }
 
@@ -2737,32 +2834,30 @@ addConditionFinish(UA_AlarmConditionsDriver *driver,
     if(!UA_NodeId_isNull(&hierarchialReferenceType)) {
         /* Create hierarchical Reference to ConditionSource to expose the
          * ConditionNode in Address Space */
-        res = UA_Server_addReference(server, conditionSource, hierarchialReferenceType,
-                                     UA_EXPANDEDNODEID_NODEID(conditionId), true);
+        UA_ExpandedNodeId target = UA_EXPANDEDNODEID_NODEID(conditionId);
+        res = UA_Server_addReference(server, conditionSource, hierarchialReferenceType, target, true);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                          "Creating hierarchical Reference to ConditionSource failed. "
                          "StatusCode %s", UA_StatusCode_name(res));
-            goto cleanup;
+            goto pop;
         }
 
-        res = UA_Server_addReference(server, conditionSource, hasCondition,
-                                     UA_EXPANDEDNODEID_NODEID(conditionId), true);
+        res = UA_Server_addReference(server, conditionSource, hasCondition, target, true);
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                          "Creating HasCondition Reference failed. StatusCode %s",
                          UA_StatusCode_name(res));
-            goto cleanup;
+            goto pop;
         }
     } else {
-        res = UA_Server_addReference(server, conditionSource, hasCondition,
-                                     UA_EXPANDEDNODEID_NODEID(conditionType), true);
+        res = addConditionReference(acd, conditionSource, hasCondition, conditionType);
         if(res != UA_STATUSCODE_GOOD &&
            res != UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED) {
             UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                          "Creating HasCondition Reference failed. StatusCode %s",
                          UA_StatusCode_name(res));
-            goto cleanup;
+            goto pop;
         }
     }
 
@@ -2773,38 +2868,26 @@ addConditionFinish(UA_AlarmConditionsDriver *driver,
         UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                      "Set standard Condition Fields failed. StatusCode %s",
                      UA_StatusCode_name(res));
-        goto cleanup;
+        goto pop;
     }
 
-    /* Set Method Callbacks */
+    /* Publish the callbacks and their locks together. */
     res = setStandardConditionCallbacks(acd, &conditionId, &conditionType);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(acd->logging, UA_LOGCATEGORY_SERVER,
                      "Set Condition callbacks failed. StatusCode %s",
                      UA_StatusCode_name(res));
-        goto cleanup;
+        goto pop;
     }
 
-    /* change Refresh Events IsAbstract = false
-     * so abstract Events : RefreshStart and RefreshEnd could be created */
-    UA_NodeId refreshStartEventTypeNodeId = UA_NS0ID(REFRESHSTARTEVENTTYPE);
-    UA_NodeId refreshEndEventTypeNodeId = UA_NS0ID(REFRESHENDEVENTTYPE);
-
-    UA_Boolean startAbstract = false;
-    UA_Boolean endAbstract = false;
-    UA_Server_readIsAbstract(server, refreshStartEventTypeNodeId, &startAbstract);
-    UA_Server_readIsAbstract(server, refreshEndEventTypeNodeId, &endAbstract);
-
-    UA_Boolean inner = (startAbstract == false && endAbstract == false);
-    if(inner) {
-        UA_Server_writeIsAbstract(server, refreshStartEventTypeNodeId, false);
-        UA_Server_writeIsAbstract(server, refreshEndEventTypeNodeId, false);
-    }
-
-    /* append Condition to list */
+    /* The Condition entry now serves as the cleanup root. */
     res = appendConditionEntry(acd, &conditionId, &conditionSource);
+    if(res == UA_STATUSCODE_GOOD)
+        forgetDriverRoot(&acd->extraRoots, &conditionId);
 
-cleanup:
+ pop:
+    UA_Server_popNodeOwner(server);
+ cleanup:
     UA_NodeId_clear(&conditionType);
     UA_QualifiedName_clear(&browseName);
     return res;
@@ -2821,7 +2904,11 @@ createCondition(UA_AlarmConditionsDriver *driver,
     UA_StatusCode res = addConditionBegin(driver, conditionId, conditionType, conditionName, outNodeId);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    return addConditionFinish(driver, *outNodeId, conditionSource, hierarchialReferenceType);
+    res = addConditionFinish(driver, *outNodeId, conditionSource, hierarchialReferenceType);
+    if(res != UA_STATUSCODE_GOOD &&
+       driverDeleteNode(&driver->drv, *outNodeId) == UA_STATUSCODE_GOOD)
+        forgetDriverRoot(&acd->extraRoots, outNodeId);
+    return res;
 }
 
 static UA_StatusCode
@@ -2865,38 +2952,33 @@ deleteCondition(UA_AlarmConditionsDriver *driver, const UA_NodeId condition,
     AlarmsConditionsDriver *acd = getStartedDriver(driver);
     if(!acd)
         return UA_STATUSCODE_BADINTERNALERROR;
-    UA_Server *server = acd->driver.drv.server;
 
-    /* Get ConditionSource Entry */
-    UA_Boolean found = false; /* Delete from internal list */
-    UA_ConditionSource *source, *tmp_source;
-    LIST_FOREACH_SAFE(source, &acd->conditionSources, listEntry, tmp_source) {
-        if(!UA_NodeId_equal(&source->conditionSourceId, &conditionSource))
-            continue;
+    UA_Condition *entry = getCondition(acd, &conditionSource, &condition);
+    if(!entry)
+        return UA_STATUSCODE_BADNOTFOUND;
+    if(entry->deleting)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    entry->deleting = true;
+    UA_StatusCode res = driverDeleteNode(&driver->drv, condition);
 
-        /* Get Condition Entry */
-        UA_Condition *cond, *tmp_cond;
-        LIST_FOREACH_SAFE(cond, &source->conditions, listEntry, tmp_cond) {
-            if(!UA_NodeId_equal(&cond->conditionId, &condition))
-                continue;
-            deleteConditionState(cond);
-            found = true;
-            break;
-        }
-
-        if(LIST_EMPTY(&source->conditions)){
+    /* Destructors may reenter the driver. Look up the state again and keep
+     * it available for retry until address-space cleanup has succeeded. */
+    entry = getCondition(acd, &conditionSource, &condition);
+    if(res != UA_STATUSCODE_GOOD) {
+        if(entry && entry->deleting)
+            entry->deleting = false;
+        return res;
+    }
+    if(entry && entry->deleting) {
+        UA_ConditionSource *source = getConditionSource(acd, &conditionSource);
+        deleteConditionState(entry);
+        if(LIST_EMPTY(&source->conditions)) {
             UA_NodeId_clear(&source->conditionSourceId);
             LIST_REMOVE(source, listEntry);
             UA_free(source);
         }
-        break;
     }
-
-    if(!found)
-        return UA_STATUSCODE_BADNOTFOUND;
-
-    /* Delete from address space */
-    return UA_Server_deleteNode(server, condition, true);
+    return res;
 }
 
 typedef struct {
@@ -2919,8 +3001,12 @@ getLimit(UA_Server *server, UA_NodeId conditionId,
     UA_Variant_init(&value);
     UA_StatusCode res =
         UA_Server_readObjectProperty(server, conditionId, *limitName, &value);
-    if(res == UA_STATUSCODE_GOOD)
-        *limit = *(UA_Double*)value.data;
+    if(res == UA_STATUSCODE_GOOD) {
+        if(UA_Variant_hasScalarType(&value, &UA_TYPES[UA_TYPES_DOUBLE]))
+            *limit = *(UA_Double*)value.data;
+        else
+            res = UA_STATUSCODE_BADTYPEMISMATCH;
+    }
     UA_Variant_clear(&value);
     return res;
 }
@@ -3043,12 +3129,22 @@ AlarmsConditionsDriver_start(UA_Driver *drv) {
         return UA_STATUSCODE_BADALREADYEXISTS;
     }
 
+    if(!LIST_EMPTY(&acd->conditionSources)) {
+        UA_StatusCode res = setConditionMethodCallbacks(acd, true);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
     drv->state = UA_LIFECYCLESTATE_STARTED;
     return UA_STATUSCODE_GOOD;
 }
 
 static void
 AlarmsConditionsDriver_stop(UA_Driver *drv) {
+    AlarmsConditionsDriver *acd = (AlarmsConditionsDriver*)drv;
+    UA_StatusCode res = setConditionMethodCallbacks(acd, false);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(acd->logging, UA_LOGCATEGORY_SERVER,
+                       "Condition Method cleanup deferred: %s", UA_StatusCode_name(res));
     drv->state = UA_LIFECYCLESTATE_STOPPED;
 }
 
@@ -3058,7 +3154,20 @@ AlarmsConditionsDriver_free(UA_Driver *drv) {
         return UA_STATUSCODE_BADINTERNALERROR;
 
     AlarmsConditionsDriver *acd = (AlarmsConditionsDriver*)drv;
-    deleteConditionSources(acd);
+    UA_StatusCode res = setConditionMethodCallbacks(acd, false);
+    if(res == UA_STATUSCODE_GOOD)
+        res = deleteDriverRoots(drv, &acd->extraRoots);
+    if(res == UA_STATUSCODE_GOOD)
+        res = deleteConditionSources(acd);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    while(!SLIST_EMPTY(&acd->references)) {
+        ACReference *ref = SLIST_FIRST(&acd->references);
+        SLIST_REMOVE_HEAD(&acd->references, entry);
+        UA_Server_deleteReference(drv->server, ref->source, ref->type, true,
+                                  UA_EXPANDEDNODEID_NODEID(ref->target), true);
+        clearConditionReference(ref);
+    }
     deleteMonitoredItemTargets(acd);
     UA_KeyValueMap_clear(&drv->params);
     UA_free(acd);
@@ -3075,6 +3184,7 @@ UA_AlarmsConditionsDriver(const UA_KeyValueMap params) {
     UA_AlarmConditionsDriver *driver = &acd->driver;
     UA_Driver *base = &driver->drv;
 
+    SLIST_INIT(&acd->references);
     LIST_INIT(&acd->conditionSources);
     LIST_INIT(&acd->monitoredItemTargets);
 

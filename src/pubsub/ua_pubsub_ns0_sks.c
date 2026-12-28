@@ -15,25 +15,23 @@
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 
-static UA_Boolean
-isValidParentNode(UA_Server *server, UA_NodeId parentId) {
+static UA_StatusCode
+checkParentNode(UA_Server *server, UA_NodeId parentId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_Boolean retval = true;
-    const UA_Node *parentNodeType;
-    const UA_NodeId parentNodeTypeId = UA_NS0ID(SECURITYGROUPFOLDERTYPE);
-    const UA_Node *parentNode = UA_NODESTORE_GET(server, &parentId);
-
-    if(parentNode) {
-        parentNodeType =
-            getNodeType(server, &parentNode->head, ~(UA_UInt32)0,
-                        UA_REFERENCETYPESET_ALL, UA_BROWSEDIRECTION_BOTH);
-        if(parentNodeType) {
-            retval = UA_NodeId_equal(&parentNodeType->head.nodeId, &parentNodeTypeId);
-            UA_NODESTORE_RELEASE(server, parentNodeType);
-        }
-        UA_NODESTORE_RELEASE(server, parentNode);
+    const UA_Node *parent = UA_NODESTORE_GET(server, &parentId);
+    if(!parent)
+        return UA_STATUSCODE_GOOD;
+    const UA_Node *type;
+    UA_StatusCode res = getNodeType(server, &parent->head, UA_NODEATTRIBUTESMASK_NODEID,
+                                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID, &type);
+    UA_NODESTORE_RELEASE(server, parent);
+    if(type) {
+        const UA_NodeId folderType = UA_NS0ID(SECURITYGROUPFOLDERTYPE);
+        if(!UA_NodeId_equal(&type->head.nodeId, &folderType))
+            res = UA_STATUSCODE_BADPARENTNODEIDINVALID;
+        UA_NODESTORE_RELEASE(server, type);
     }
-    return retval;
+    return res;
 }
 
 static UA_StatusCode
@@ -46,46 +44,42 @@ updateSecurityGroupProperties(UA_Server *server, UA_NodeId *securityGroupNodeId,
     UA_Variant_init(&value);
     UA_Variant_setScalar(&value, &config->securityGroupName, &UA_TYPES[UA_TYPES_STRING]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "SecurityGroupId"), value);
+                                  UA_QUALIFIEDNAME(0, "SecurityGroupId"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     /* Publish the security policy, key lifetime and retained key counts. */
     UA_Variant_setScalar(&value, &config->securityPolicyUri, &UA_TYPES[UA_TYPES_STRING]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "SecurityPolicyUri"), value);
+                                  UA_QUALIFIEDNAME(0, "SecurityPolicyUri"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_Variant_setScalar(&value, &config->keyLifeTime, &UA_TYPES[UA_TYPES_DURATION]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "KeyLifetime"), value);
+                                  UA_QUALIFIEDNAME(0, "KeyLifetime"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_Variant_setScalar(&value, &config->maxFutureKeyCount, &UA_TYPES[UA_TYPES_UINT32]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "MaxFutureKeyCount"), value);
+                                  UA_QUALIFIEDNAME(0, "MaxFutureKeyCount"), &value, UA_WRITE_SERVER_PROPERTY);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
     UA_Variant_setScalar(&value, &config->maxPastKeyCount, &UA_TYPES[UA_TYPES_UINT32]);
     retval = writeObjectProperty(server, *securityGroupNodeId,
-                                 UA_QUALIFIEDNAME(0, "MaxPastKeyCount"), value);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
+                                  UA_QUALIFIEDNAME(0, "MaxPastKeyCount"), &value, UA_WRITE_SERVER_PROPERTY);
     return retval;
 }
 
 UA_StatusCode
 addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGroup) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_StatusCode retval = UA_STATUSCODE_BAD;
-
     UA_SecurityGroupConfig *securityGroupConfig = &securityGroup->config;
-    if(!isValidParentNode(server, securityGroup->securityGroupFolderId))
-        return UA_STATUSCODE_BADPARENTNODEIDINVALID;
+    UA_StatusCode retval = checkParentNode(server, securityGroup->securityGroupFolderId);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     if(securityGroupConfig->securityGroupName.length <= 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
@@ -113,14 +107,13 @@ addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGrou
 
     /* Populate the group properties and remove the node if initialization
      * fails. */
-    retval = updateSecurityGroupProperties(server,
-                                           &securityGroup->securityGroupNodeId,
+    retval = updateSecurityGroupProperties(server, &securityGroup->securityGroupNodeId,
                                            securityGroupConfig);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                      "Add SecurityGroup failed with error: %s.",
                      UA_StatusCode_name(retval));
-        deleteNode(server, securityGroup->securityGroupNodeId, true);
+        deletePubSubNode(getPSM(server), securityGroup->securityGroupNodeId);
     }
 
     /* Expose key invalidation and rotation methods when information-model
@@ -157,7 +150,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
 
     /* Check whether the channel is encrypted according to specification */
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = currentSessionIfLive(server);
     if(!session || !session->channel)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     if(session->channel->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
@@ -200,6 +193,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return retval;
     ks->keyLifeTime = msKeyLifeTime;
 
+    ks->referenceCount++; /* The activation enters the application */
     retval = UA_PubSubKeyStorage_activateKeyToChannelContext(psm, UA_NODEID_NULL,
                                                              ks->securityGroupID);
     if(retval != UA_STATUSCODE_GOOD) {
@@ -207,6 +201,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
             server->config.logging, UA_LOGCATEGORY_SERVER,
             "Failed to import Symmetric Keys into PubSub Channel Context with %s \n",
             UA_StatusCode_name(retval));
+        UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
         return retval;
     }
 
@@ -215,9 +210,11 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         callbackTime = msTimeToNextKey;
 
     /* Move to setSecurityKeysAction */
-    return UA_PubSubKeyStorage_addKeyRolloverCallback(
+    retval = UA_PubSubKeyStorage_addKeyRolloverCallback(
         psm, ks, UA_PubSubKeyStorage_keyRolloverCallback,
         callbackTime, &ks->callBackId);
+    UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
+    return retval;
 }
 
 static UA_StatusCode
@@ -236,7 +233,7 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return UA_STATUSCODE_BADTOOMANYARGUMENTS;
 
     /* Check whether the channel is encrypted according to specification */
-    UA_Session *session = getSessionById(server, sessionId);
+    UA_Session *session = currentSessionIfLive(server);
     if(!session || !session->channel)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     if(session->channel->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
@@ -267,7 +264,9 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
     if(!sg || sg->keyStorage != ks)
         return UA_STATUSCODE_BADNOTFOUND;
     void *sgNodeCtx;
-    getNodeContext(server, sg->securityGroupNodeId, (void **)&sgNodeCtx);
+    retval = getNodeContext(server, sg->securityGroupNodeId, &sgNodeCtx);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
     /* Access to a SecurityGroup is granted per ClientUserId. A Session that was
      * activated with the Anonymous UserIdentityToken has no ClientUserId, so
      * the check below has no identity to match the SecurityGroup against and
@@ -276,9 +275,10 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
     if(session->clientUserIdOfSession.length == 0)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
 
-    executable = server->config.accessControl.getUserExecutableOnObject(
-        server, &server->config.accessControl, sessionId, sessionContext, methodId,
-        methodContext, &sg->securityGroupNodeId, sgNodeCtx);
+    UA_SESSION_CALLBACK(server,
+        executable = server->config.accessControl.getUserExecutableOnObject(
+            server, &server->config.accessControl, sessionId, sessionContext, methodId,
+            methodContext, &sg->securityGroupNodeId, sgNodeCtx));
 
     if(!executable)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
@@ -400,12 +400,10 @@ getSecurityGroupAction(UA_Server *server, const UA_NodeId *sessionId,
 /* Local administrative calls have no SecureChannel. Remote calls require
  * signing, as specified for the SecurityGroup key-management methods. */
 static UA_StatusCode
-checkSecurityGroupMethodChannel(UA_Server *server, const UA_NodeId *sessionId) {
-    if(!sessionId)
-        return UA_STATUSCODE_BADSESSIONIDINVALID;
-    if(UA_NodeId_equal(sessionId, &server->adminSession.sessionId))
+checkSecurityGroupMethodChannel(UA_Server *server) {
+    UA_Session *session = currentSessionIfLive(server);
+    if(session == &server->adminSession)
         return UA_STATUSCODE_GOOD;
-    UA_Session *session = getSessionById(server, sessionId);
     if(!session || !session->channel)
         return UA_STATUSCODE_BADSESSIONIDINVALID;
     UA_MessageSecurityMode mode = session->channel->securityMode;
@@ -426,7 +424,7 @@ invalidateKeysAction(UA_Server *server, const UA_NodeId *sessionId,
     (void)objectContext; (void)input; (void)output;
     if(inputSize != 0 || outputSize != 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_StatusCode res = checkSecurityGroupMethodChannel(server, sessionId);
+    UA_StatusCode res = checkSecurityGroupMethodChannel(server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_SecurityGroup *sg = UA_SecurityGroup_find(getPSM(server), *objectId);
@@ -446,7 +444,7 @@ forceKeyRotationAction(UA_Server *server, const UA_NodeId *sessionId,
     (void)objectContext; (void)input; (void)output;
     if(inputSize != 0 || outputSize != 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_StatusCode res = checkSecurityGroupMethodChannel(server, sessionId);
+    UA_StatusCode res = checkSecurityGroupMethodChannel(server);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_SecurityGroup *sg = UA_SecurityGroup_find(getPSM(server), *objectId);
@@ -467,22 +465,21 @@ forceKeyRotationAction(UA_Server *server, const UA_NodeId *sessionId,
 }
 
 UA_StatusCode
-initPubSubNS0_SKS(UA_Server *server) {
+configurePubSubSKSMethods(UA_Server *server, UA_Boolean install) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
     UA_StatusCode retVal = UA_STATUSCODE_GOOD;
     
-    if(server->config.pubSubConfig.enableInformationModelMethods) {
-        /* Set SKS method callbacks */
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_SETSECURITYKEYS), setSecurityKeysAction);
-        retVal |= setMethodNode_callback(server, UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYKEYS), getSecurityKeysAction);
-        retVal |= setMethodNode_callback(server,
-            UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYGROUP), getSecurityGroupAction);
-        retVal |= setMethodNode_callback(server,
-            UA_NS0ID(SECURITYGROUPTYPE_INVALIDATEKEYS), invalidateKeysAction);
-        retVal |= setMethodNode_callback(server,
-            UA_NS0ID(SECURITYGROUPTYPE_FORCEKEYROTATION), forceKeyRotationAction);
-    }
+    retVal |= configurePubSubMethod(server, UA_NS0ID(PUBLISHSUBSCRIBE_SETSECURITYKEYS),
+                                    setSecurityKeysAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYKEYS),
+                                    getSecurityKeysAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(PUBLISHSUBSCRIBE_GETSECURITYGROUP),
+                                    getSecurityGroupAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(SECURITYGROUPTYPE_INVALIDATEKEYS),
+                                    invalidateKeysAction, install);
+    retVal |= configurePubSubMethod(server, UA_NS0ID(SECURITYGROUPTYPE_FORCEKEYROTATION),
+                                    forceKeyRotationAction, install);
 
     return retVal;
 }

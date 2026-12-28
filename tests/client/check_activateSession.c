@@ -198,21 +198,24 @@ activateSessionDirect(UA_Client *client, UA_ExtensionObject *identityToken) {
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    UA_ActivateSessionRequest request;
-    UA_ActivateSessionRequest_init(&request);
+    UA_Request request;
+    UA_ActivateSessionRequest_init(&request.activateSessionRequest);
     request.requestHeader.authenticationToken = authenticationToken;
-    request.userIdentityToken = *identityToken;
-    UA_ActivateSessionResponse response;
-    UA_ActivateSessionResponse_init(&response);
+    request.activateSessionRequest.userIdentityToken = *identityToken;
+    UA_Response response;
 
     lockServer(server);
     UA_Session *session = getSessionByToken(server, &authenticationToken);
     ck_assert(session != NULL);
-    Service_ActivateSession(server, session->channel, &request, &response);
+    UA_EventLoop *el = server->config.eventLoop;
+    request.requestHeader.timestamp = el->dateTime_now(el);
+    UA_ServiceDescription *sd =
+        getServiceDescription(UA_NS0ID_ACTIVATESESSIONREQUEST_ENCODING_DEFAULTBINARY);
+    processDecodedServiceRequest(server, session->channel, 0, sd, &request, &response);
     unlockServer(server);
 
     res = response.responseHeader.serviceResult;
-    UA_ActivateSessionResponse_clear(&response);
+    UA_ActivateSessionResponse_clear(&response.activateSessionResponse);
     UA_NodeId_clear(&authenticationToken);
     UA_ByteString_clear(&serverNonce);
     return res;

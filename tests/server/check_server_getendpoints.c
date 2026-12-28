@@ -217,7 +217,7 @@ countCertificateTokens(UA_Server *s, const UA_String *securityPolicyUri) {
     UA_GetEndpointsResponse response;
     UA_GetEndpointsResponse_init(&response);
     lockServer(s);
-    Service_GetEndpoints(s, &s->adminSession, &request, &response);
+    Service_GetEndpoints(s, &request, &response);
     unlockServer(s);
     ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
 

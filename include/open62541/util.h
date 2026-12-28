@@ -65,11 +65,12 @@ UA_EventFilter_parse(UA_EventFilter *filter, UA_ByteString content,
 /**
  * Random Number Generator
  * -----------------------
- * If UA_MULTITHREADING is defined, then the seed is stored in thread
- * local storage. The seed is initialized for every thread in the
- * server/client. */
+ * With multithreading and thread-local storage, each thread has its own
+ * generator. Otherwise the generator is shared. The first draw initializes
+ * an unseeded generator automatically. */
 
-/* Initialize the RNG with the seed number and UA_DateTime_now() */
+/* Initialize the RNG with the seed number and UA_DateTime_now(). Each call
+ * selects a new process-local PCG stream until the 63-bit stream ID wraps. */
 void UA_EXPORT
 UA_random_seed(UA_UInt64 seed);
 
@@ -289,7 +290,8 @@ UA_EXPORT extern const UA_ViewAttributes UA_ViewAttributes_default;
  *        NULL. Then not path is returned. Starting or trailing '/' are NOT
  *        included in the path. The string points into the original endpointUrl,
  *        so no memory is allocated.
- * @return Returns UA_STATUSCODE_BADTCPENDPOINTURLINVALID if parsing failed. */
+ * @return Returns UA_STATUSCODE_BADTCPENDPOINTURLINVALID if parsing failed. An
+ *         url containing control characters is rejected. */
 UA_StatusCode UA_EXPORT
 UA_parseEndpointUrl(const UA_String *endpointUrl, UA_String *outHostname,
                     UA_UInt16 *outPort, UA_String *outPath);

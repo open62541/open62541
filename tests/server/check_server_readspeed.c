@@ -82,7 +82,7 @@ START_TEST(readSpeed) {
         rvi.nodeId = readNodeIds[i % READNODES];
 
         lockServer(server);
-        Service_Read(server, &server->adminSession, &request, &res);
+        Service_Read(server, &request, &res);
         unlockServer(server);
 
         UA_ReadResponse_clear(&res);
@@ -164,7 +164,7 @@ START_TEST(readSpeedWithEncoding) {
         ck_assert(retval == UA_STATUSCODE_GOOD);
 
         lockServer(server);
-        Service_Read(server, &server->adminSession, &req, &res);
+        Service_Read(server, &req, &res);
         unlockServer(server);
 
         retval = UA_encodeBinary(&res, &UA_TYPES[UA_TYPES_READRESPONSE], &response_msg, NULL);

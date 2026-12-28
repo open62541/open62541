@@ -20,20 +20,9 @@
 #include "ua_pubsub_keystorage.h"
 #endif
 
-UA_ReaderGroup *
-UA_ReaderGroup_find(UA_PubSubManager *psm, const UA_NodeId id) {
-    if(!psm)
-        return NULL;
-    UA_PubSubConnection *psc;
-    TAILQ_FOREACH(psc, &psm->connections, listEntry) {
-        UA_ReaderGroup *rg;
-        LIST_FOREACH(rg, &psc->readerGroups, listEntry) {
-            if(UA_NodeId_equal(&id, &rg->head.identifier))
-                return rg;
-        }
-    }
-    return NULL;
-}
+static UA_StatusCode
+UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_Boolean validate);
+
 
 /* ReaderGroup Config Handling */
 
@@ -50,6 +39,7 @@ UA_ReaderGroupConfig_copy(const UA_ReaderGroupConfig *src,
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_String_copy(&src->name, &dst->name);
+    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     res |= UA_KeyValueMap_copy(&src->groupProperties, &dst->groupProperties);
     res |= UA_String_copy(&src->securityGroupId, &dst->securityGroupId);
     res |= UA_ExtensionObject_copy(&src->transportSettings, &dst->transportSettings);
@@ -68,6 +58,7 @@ UA_ReaderGroupConfig_copy(const UA_ReaderGroupConfig *src,
 void
 UA_ReaderGroupConfig_clear(UA_ReaderGroupConfig *readerGroupConfig) {
     UA_String_clear(&readerGroupConfig->name);
+    UA_NodeId_clear(&readerGroupConfig->sessionId);
     UA_KeyValueMap_clear(&readerGroupConfig->groupProperties);
     UA_String_clear(&readerGroupConfig->securityGroupId);
     UA_ExtensionObject_clear(&readerGroupConfig->transportSettings);
@@ -103,6 +94,8 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connectionId);
     if(!c)
         return UA_STATUSCODE_BADNOTFOUND;
+    if(UA_PubSubComponent_checkUsable(psm, &c->head) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADINVALIDSTATE;
 
     UA_StatusCode retval =
         UA_PubSubSecurityPolicy_validate(rgc->securityPolicy, rgc->securityMode);
@@ -139,8 +132,7 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_PUBSUB(psm->logging, newGroup,
                             "Could not validate the connection parameters");
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
+        UA_PubSubComponent_remove(psm, &newGroup->head);
         return retval;
     }
 
@@ -152,8 +144,7 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
         if(retval != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR_PUBSUB(psm->logging, newGroup,
                                 "Attaching the SKS KeyStorage failed");
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
+            UA_PubSubComponent_remove(psm, &newGroup->head);
             return retval;
         }
     }
@@ -161,31 +152,19 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
 
     /* Create information model representation */
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-    retval |= addReaderGroupRepresentation(psm->drv.server, newGroup);
+    UA_WITH_PUBSUB_OWNER(psm->drv.server, retval,
+        addReaderGroupRepresentation(psm->drv.server, newGroup));
     if(retval != UA_STATUSCODE_GOOD) {
-        UA_PubSubComponent_freeWithoutLifecycleCallback(
-            psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
+        UA_PubSubComponent_remove(psm, &newGroup->head);
         return retval;
     }
 #else
     UA_PubSubManager_generateUniqueNodeId(psm, &newGroup->head.identifier);
 #endif
 
-    /* Notify the application that a new ReaderGroup was created.
-     * This may internally adjust the config */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        retval = server->config.pubSubConfig.
-            componentLifecycleCallback(server, newGroup->head.identifier,
-                                       UA_PUBSUBCOMPONENT_READERGROUP, false);
-        if(retval != UA_STATUSCODE_GOOD) {
-            /* The app refused the component; free without re-asking the
-             * lifecycle callback (it would re-reject and leak the group). */
-            UA_PubSubComponent_freeWithoutLifecycleCallback(
-                psm, newGroup, UA_PUBSUBCOMPONENT_READERGROUP);
-            return retval;
-        }
-    }
+    retval = UA_PubSubComponent_finishCreate(psm, &newGroup->head);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     UA_LOG_INFO_PUBSUB(psm->logging, newGroup, "ReaderGroup created (State: %s)",
                    UA_PubSubState_name(newGroup->head.state));
@@ -206,213 +185,42 @@ UA_ReaderGroup_create(UA_PubSubManager *psm, UA_NodeId connectionId,
     return UA_STATUSCODE_GOOD;
 }
 
-UA_StatusCode
-UA_ReaderGroup_remove(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
+static void
+clearReplayHistoryEntry(UA_PubSubReplayHistoryEntry *entry) {
+    if(entry->inUse && entry->publisherIdEnabled &&
+       entry->publisherId.idType == UA_PUBLISHERIDTYPE_STRING)
+        UA_String_clear(&entry->publisherId.id.string);
+    memset(entry, 0, sizeof(*entry));
+}
 
-    UA_PubSubConnection *connection = rg->linkedConnection;
-    UA_assert(connection);
+static void
+clearReplayHistory(UA_ReaderGroup *rg) {
+    for(size_t i = 0; i < UA_PUBSUB_REPLAY_HISTORY_SIZE; i++)
+        clearReplayHistoryEntry(&rg->replayHistory[i]);
+}
 
-    /* A channel-close callback re-enters removal to complete the deferred
-     * free. Do not notify the lifecycle callback or tear down children and
-     * key storage a second time on that completion pass. */
-    if(rg->deleteFlag) {
-        if(rg->recvChannelsSize != 0)
-            return UA_STATUSCODE_GOOD;
-        goto finalize;
-    }
-
-    /* Check with the application if we can remove */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.componentLifecycleCallback) {
-        UA_StatusCode res = server->config.pubSubConfig.
-            componentLifecycleCallback(server, rg->head.identifier,
-                                       UA_PUBSUBCOMPONENT_READERGROUP, true);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
-    /* Disable (and disconnect) and set the deleteFlag. This prevents a
-     * reconnect and triggers the deletion when the last open socket is
-     * closed. */
-    rg->deleteFlag = true;
-    UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED);
-
-    UA_DataSetReader *dsr, *tmp_dsr;
-    LIST_FOREACH_SAFE(dsr, &rg->readers, listEntry, tmp_dsr) {
-        UA_DataSetReader_remove(psm, dsr);
-    }
-
-    if(rg->config.securityPolicy && rg->securityPolicyContext) {
-        UA_PubSubSecurityPolicy *sp = rg->config.securityPolicy;
-        sp->deleteGroupContext(sp, rg->securityPolicyContext);
-        rg->securityPolicyContext = NULL;
-    }
-
-#ifdef UA_ENABLE_PUBSUB_SKS
-    if(rg->keyStorage) {
-        UA_PubSubKeyStorage_detachKeyStorage(psm, rg->keyStorage);
-        rg->keyStorage = NULL;
-    }
-#endif
-
-    if(rg->recvChannelsSize == 0) {
-finalize:
-        /* Unlink from the connection */
-        LIST_REMOVE(rg, listEntry);
-        connection->readerGroupsSize--;
-        rg->linkedConnection = NULL;
-
-        /* Actually remove the ReaderGroup */
-#ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
-        deleteNode(psm->drv.server, rg->head.identifier, true);
-#endif
-
-        UA_LOG_INFO_PUBSUB(psm->logging, rg, "ReaderGroup deleted");
-
-        for(size_t i = 0; i < UA_PUBSUB_REPLAY_HISTORY_SIZE; i++) {
-            UA_PubSubReplayHistoryEntry *entry = &rg->replayHistory[i];
-            if(entry->inUse && entry->publisherIdEnabled &&
-               entry->publisherId.idType == UA_PUBLISHERIDTYPE_STRING)
-                UA_String_clear(&entry->publisherId.id.string);
-        }
-        UA_ReaderGroupConfig_clear(&rg->config);
-        UA_PubSubComponentHead_clear(&rg->head);
-        UA_free(rg);
-    }
-
-    /* Update the connection state */
-    UA_PubSubConnection_setPubSubState(psm, connection, connection->head.state);
-
-    return UA_STATUSCODE_GOOD;
+void
+UA_ReaderGroup_clear(UA_ReaderGroup *rg) {
+    clearReplayHistory(rg);
+    UA_ReaderGroupConfig_clear(&rg->config);
 }
 
 UA_StatusCode
-UA_ReaderGroup_setPubSubState(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                              UA_PubSubState targetState) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    if(rg->deleteFlag && targetState != UA_PUBSUBSTATE_DISABLED) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, rg,
-                              "The ReaderGroup is being deleted. Can only be disabled.");
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* Callback to modify the WriterGroup config and change the targetState
-     * before the state machine executes */
-    UA_Server *server = psm->drv.server;
-    if(server->config.pubSubConfig.beforeStateChangeCallback) {
-        server->config.pubSubConfig.
-            beforeStateChangeCallback(server, rg->head.identifier, &targetState);
-    }
-
-    UA_StatusCode ret = UA_STATUSCODE_GOOD;
-    UA_PubSubState oldState = rg->head.state;
-    UA_PubSubConnection *connection = rg->linkedConnection;
-
-    /* Are we doing a top-level state update or recursively? */
-    UA_Boolean isTransient = rg->head.transientState;
-    rg->head.transientState = true;
-
-    /* Custom state machine */
-    if(rg->config.customStateMachine) {
-        ret = rg->config.customStateMachine(server, rg->head.identifier, rg->config.context,
-                                            &rg->head.state, targetState);
-        goto finalize_state_machine;
-    }
-
-    /* Internal state machine */
-    switch(targetState) {
-        /* Disabled or Error */
-    case UA_PUBSUBSTATE_DISABLED:
-    case UA_PUBSUBSTATE_ERROR:
-        rg->head.state = targetState;
+UA_ReaderGroup_start(UA_PubSubManager *psm, UA_ReaderGroup *rg) {
+    if(!UA_PubSubConnection_isReady(psm, rg->linkedConnection)) {
+        rg->head.state = UA_PUBSUBSTATE_PAUSED;
         UA_ReaderGroup_disconnect(rg);
-        rg->hasReceived = false;
-        break;
-
-        /* Enabled */
-    case UA_PUBSUBSTATE_PAUSED:
-    case UA_PUBSUBSTATE_PREOPERATIONAL:
-    case UA_PUBSUBSTATE_OPERATIONAL:
-        if(psm->drv.state != UA_LIFECYCLESTATE_STARTED) {
-            /* Avoid repeat warnings */
-            if(oldState != UA_PUBSUBSTATE_PAUSED) {
-                UA_LOG_WARNING_PUBSUB(psm->logging, rg,
-                                      "Cannot enable the ReaderGroup while the "
-                                      "server is not running -> Paused State");
-            }
-            rg->head.state = UA_PUBSUBSTATE_PAUSED;
-            UA_ReaderGroup_disconnect(rg);
-            break;
-        }
-
-        /* Connection is not operational -> ReaderGroup paused */
-        if(connection->head.state != UA_PUBSUBSTATE_OPERATIONAL) {
-            UA_ReaderGroup_disconnect(rg);
-            rg->head.state = UA_PUBSUBSTATE_PAUSED;
-            break;
-        }
-
-        /* Connect RG-specific connections. For example for MQTT. */
-        if(UA_ReaderGroup_canConnect(rg))
-            ret = UA_ReaderGroup_connect(psm, rg, false);
-
-        /* Preoperational until a message was received */
-        rg->head.state = (rg->hasReceived) ?
-            UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_PREOPERATIONAL;
-        break;
-
-        /* Unknown case */
-    default:
-        ret = UA_STATUSCODE_BADINTERNALERROR;
-        break;
+        return UA_STATUSCODE_GOOD;
     }
 
-    /* Failure */
-    if(ret != UA_STATUSCODE_GOOD) {
-        rg->head.state = UA_PUBSUBSTATE_ERROR;
-        UA_ReaderGroup_disconnect(rg);
-        rg->hasReceived = false;
-    }
+    /* A secured group waits for its first key. Installing the key runs the
+     * state machine again. */
+    rg->head.state = (rg->config.securityMode > UA_MESSAGESECURITYMODE_NONE &&
+                      !rg->securityPolicyContext) ?
+        UA_PUBSUBSTATE_PREOPERATIONAL : UA_PUBSUBSTATE_OPERATIONAL;
 
- finalize_state_machine:
-
-    /* Only the top-level state update (if recursive calls are happening)
-     * notifies the application and updates Reader and WriterGroups */
-    rg->head.transientState = isTransient;
-    if(rg->head.transientState)
-        return ret;
-
-    /* No state change has happened */
-    if(rg->head.state == oldState)
-        return ret;
-
-    UA_LOG_INFO_PUBSUB(psm->logging, rg, "%s -> %s",
-                       UA_PubSubState_name(oldState),
-                       UA_PubSubState_name(rg->head.state));
-
-    /* Inform application about state change */
-    if(server->config.pubSubConfig.stateChangeCallback)
-        server->config.pubSubConfig.
-            stateChangeCallback(server, rg->head.identifier, rg->head.state, ret);
-
-    /* Children evaluate their state machine after the state change of the parent.
-     * Keep the current child state as the target state for the child. */
-    UA_DataSetReader *dsr;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        if(psm->pubSubInitialSetupMode && dsr->config.enabled) {
-            UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_PREOPERATIONAL, UA_STATUSCODE_GOOD);
-        } else {
-            UA_DataSetReader_setPubSubState(psm, dsr, dsr->head.state, UA_STATUSCODE_GOOD);
-        }
-    }
-
-    /* Update the PubSubManager state. It will go from STOPPING to STOPPED when
-     * the last socket has closed. */
-    UA_PubSubManager_setState(psm, psm->drv.state);
-
-    return ret;
+    /* Connect RG-specific connections. For example for MQTT. */
+    return UA_ReaderGroup_connect(psm, rg, false);
 }
 
 UA_StatusCode
@@ -440,106 +248,118 @@ UA_ReaderGroup_setEncryptionKeys(UA_PubSubManager *psm, UA_ReaderGroup *rg,
         rg->nonceSequenceNumber = 1;
     }
 
-    /* Create a new context */
-    if(!rg->securityPolicyContext) {
-        return sp->newGroupContext(sp, &signingKey, &encryptingKey, &keyNonce,
-                                   &rg->securityPolicyContext);
-    }
-
     /* Update the context */
-    return sp->setSecurityKeys(sp, rg->securityPolicyContext, &signingKey,
-                               &encryptingKey, &keyNonce);
+    if(rg->securityPolicyContext)
+        return sp->setSecurityKeys(sp, rg->securityPolicyContext, &signingKey,
+                                   &encryptingKey, &keyNonce);
+
+    /* Create a new context. A group waiting for its first key can start. */
+    UA_StatusCode res = sp->newGroupContext(sp, &signingKey, &encryptingKey, &keyNonce,
+                                            &rg->securityPolicyContext);
+    if(res == UA_STATUSCODE_GOOD && rg->head.state == UA_PUBSUBSTATE_PREOPERATIONAL)
+        res = UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+    return res;
 }
 
 UA_Boolean
 UA_ReaderGroup_process(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                        UA_NetworkMessage *nm) {
-    /* Check if the ReaderGroup is enabled */
-    if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-       rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
+    if(rg->head.state != UA_PUBSUBSTATE_OPERATIONAL)
         return false;
 
-    /* Safe iteration. The current Reader might be deleted in the ReaderGroup
-     * _setPubSubState callback. */
+    /* Headerless UADP uses the same order as the decode metadata. Even
+     * disabled readers occupy a slot. Dispatch prevents removal here. */
+    size_t position = 0;
     UA_Boolean processed = false;
-    UA_DataSetReader *reader, *reader_tmp;
-    LIST_FOREACH_SAFE(reader, &rg->readers, listEntry, reader_tmp) {
-        /* Check if the reader is enabled */
-        if(reader->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-           reader->head.state != UA_PUBSUBSTATE_PREOPERATIONAL)
-            continue;
-
-        /* Apply the reader's header filters before checking sequence history.
-         */
-        UA_StatusCode res = UA_DataSetReader_checkIdentifier(psm, reader, nm);
-        if(res != UA_STATUSCODE_GOOD)
-            continue;
-
-        /* Reject repeated or out-of-order NetworkMessages without advancing
-         * the accepted counter until a contained DataSetMessage is processed.
-         */
-        UA_Boolean gap;
-        if(nm->groupHeaderEnabled && nm->groupHeader.sequenceNumberEnabled &&
-           !UA_DataSetReader_checkSequence(psm, reader, nm, 0, false,
-                                           nm->groupHeader.sequenceNumber, 16, false, &gap))
-            continue;
-
-        /* Select the DataSetMessages for this reader. Headerless messages use
-         * the reader's configured writer id as their stream identity. */
-        UA_Boolean readerProcessed = false;
-        for(size_t i = 0; i < nm->messageCount; i++) {
-            UA_UInt16 writerId = nm->payloadHeaderEnabled ? nm->dataSetWriterIds[i] :
-                reader->config.dataSetWriterId;
-            if(nm->payloadHeaderEnabled && reader->config.dataSetWriterId != 0 &&
-               reader->config.dataSetWriterId != writerId)
-                continue;
-            UA_DataSetMessage *dsm = &nm->payload.dataSetMessages[i];
-            if(!dsm->header.dataSetMessageValid)
-                continue;
-
-            /* Check the writer's counter using the width of the message
-             * encoding. */
-            if(dsm->header.dataSetMessageSequenceNrEnabled) {
-                UA_Byte bits = rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON ? 32 : 16;
-                if(!UA_DataSetReader_checkSequence(psm, reader, nm, writerId, true,
-                        dsm->header.dataSetMessageSequenceNr, bits, false, &gap))
-                    continue;
-                /* A missing delta may have changed a field absent from this
-                 * delta. Recover only once a complete key frame arrives. */
-                if(gap && dsm->header.dataSetMessageType == UA_DATASETMESSAGE_DATADELTAFRAME)
-                    reader->receivedKeyFrame = false;
-            }
-
-            /* Promote the group when a matching message arrives, then let the
-             * reader validate the payload and update its targets. */
-            if(!rg->hasReceived) {
-                rg->hasReceived = true;
-                UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
-            }
-            if(UA_DataSetReader_process(psm, reader, dsm)) {
-                readerProcessed = true;
-
-                /* Commit the writer's sequence number only for an accepted
-                 * payload. */
-                if(dsm->header.dataSetMessageSequenceNrEnabled) {
-                    UA_Byte bits = rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON ? 32 : 16;
-                    UA_DataSetReader_checkSequence(psm, reader, nm, writerId, true,
-                        dsm->header.dataSetMessageSequenceNr, bits, true, &gap);
-                }
-            }
-        }
-
-        /* Commit the group counter once, after at least one payload was
-         * accepted. */
-        if(readerProcessed) {
+    UA_DataSetReader *reader;
+    LIST_FOREACH(reader, &rg->readers, listEntry) {
+        if(UA_DataSetReader_process(psm, reader, nm, position++))
             processed = true;
-            if(nm->groupHeaderEnabled && nm->groupHeader.sequenceNumberEnabled)
-                UA_DataSetReader_checkSequence(psm, reader, nm, 0, false,
-                    nm->groupHeader.sequenceNumber, 16, true, &gap);
-        }
     }
-
     return processed;
+}
+
+UA_StatusCode
+UA_ReaderGroup_receive(UA_PubSubManager *psm, UA_ReaderGroup *rg,
+                       UA_ByteString buffer) {
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    UA_StatusCode res = UA_STATUSCODE_BADNOTSUPPORTED;
+    if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP)
+        res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, buffer, &nm);
+#ifdef UA_ENABLE_JSON_ENCODING
+    else if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON)
+        res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, buffer, &nm);
+#endif
+    if(res == UA_STATUSCODE_GOOD && !UA_ReaderGroup_process(psm, rg, &nm))
+        res = UA_STATUSCODE_GOODNODATA;
+    UA_NetworkMessage_clear(&nm);
+    return res;
+}
+
+static UA_UInt16
+readerOffset(const UA_DataSetReader *reader) {
+    const UA_ExtensionObject *settings = &reader->config.messageSettings;
+    if(!UA_ExtensionObject_hasDecodedType(settings,
+           &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]))
+        return 0;
+    return ((const UA_UadpDataSetReaderMessageDataType*)
+            settings->content.decoded.data)->dataSetOffset;
+}
+
+/* Both decoders borrow field metadata in reader creation order. Keep
+ * disabled readers in place for headerless UADP slots. Return GoodNoData if
+ * no reader wants the message. This is not a decoding failure. */
+static UA_StatusCode
+readerMetaData(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_NetworkMessage *nm,
+               UA_Boolean json, UA_NetworkMessage_EncodingOptions *eo,
+               UA_DataSetMessage_EncodingMetaData *stack) {
+    eo->metaData = stack;
+    /* UADP already has the writer ids. JSON carries them in the individual
+     * message objects, so first filter by the envelope alone. Headerless
+     * UADP always retains every slot, even those ignored on delivery. */
+    UA_Boolean interested = false;
+    UA_DataSetReader *reader;
+    LIST_FOREACH(reader, &rg->readers, listEntry) {
+        UA_Boolean wanted = UA_PubSubState_canReceive(reader->head.state) &&
+            (json ? UA_DataSetReader_matchesNetworkMessage(psm, reader, nm) :
+             UA_DataSetReader_checkIdentifier(psm, reader, nm) == UA_STATUSCODE_GOOD);
+        if(wanted)
+            interested = true;
+        else if(nm->payloadHeaderEnabled)
+            continue;
+        /* Size the common path by matching readers. If they outgrow the
+         * stack, the group's reader count bounds the rest of this pass. */
+        if(eo->metaDataSize == UA_PUBSUB_METADATA_STACK_CAPACITY) {
+            size_t count = rg->readersCount;
+            if(count > SIZE_MAX / sizeof(*stack))
+                return UA_STATUSCODE_BADOUTOFMEMORY;
+            eo->metaData = (UA_DataSetMessage_EncodingMetaData*)UA_malloc(count * sizeof(*stack));
+            if(!eo->metaData)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
+            memcpy(eo->metaData, stack, eo->metaDataSize * sizeof(*stack));
+        }
+        UA_DataSetMessage_EncodingMetaData *m = &eo->metaData[eo->metaDataSize++];
+        m->dataSetWriterId = reader->config.dataSetWriterId;
+        m->fields = reader->config.dataSetMetaData.fields;
+        m->fieldsSize = reader->config.dataSetMetaData.fieldsSize;
+        m->configuredSize = 0; /* Not part of the reader configuration */
+        m->dataSetOffset = wanted ? readerOffset(reader) : 0;
+    }
+    return interested ? UA_STATUSCODE_GOOD : UA_STATUSCODE_GOODNODATA;
+}
+
+/* The other messages of the packet are still delivered. */
+static void
+warnDropped(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_StatusCode dropped) {
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    UA_DateTime now = el->dateTime_nowMonotonic(el);
+    if(dropped == UA_STATUSCODE_GOOD || now < rg->silenceWarningUntil)
+        return;
+    rg->silenceWarningUntil = now + 10 * UA_DATETIME_SEC;
+    UA_LOG_WARNING_PUBSUB(psm->logging, rg, "DataSetMessage discarded: "
+                          "Decoding failed with StatusCode %s",
+                          UA_StatusCode_name(dropped));
 }
 
 UA_StatusCode
@@ -568,36 +388,11 @@ UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
         return rv;
     }
 
-    /* Find a matching reader. Otherwise skip for this ReaderGroup */
-    UA_DataSetReader *dsr;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        rv = UA_DataSetReader_checkIdentifier(psm, dsr, nm);
-        if(rv == UA_STATUSCODE_GOOD)
-            break;
-    }
-    if(!dsr) {
-        UA_NetworkMessage_clear(nm);
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
-    /* Prepare the metadata with information from the readers to decode the
-     * DataSetMessages */
-    size_t i = 0;
+    ctx.skipUnmatched = nm->payloadHeaderEnabled;
     UA_DataSetMessage_EncodingMetaData stackMetaData[UA_PUBSUB_METADATA_STACK_CAPACITY];
-    UA_DataSetMessage_EncodingMetaData *emd =
-        allocEncodingMetaData(rg->readersCount, stackMetaData);
-    if(!emd) {
-        UA_NetworkMessage_clear(nm);
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-    ctx.eo.metaData = emd;
-    ctx.eo.metaDataSize = rg->readersCount;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        emd[i].dataSetWriterId = dsr->config.dataSetWriterId;
-        emd[i].fields = dsr->config.dataSetMetaData.fields;
-        emd[i].fieldsSize = dsr->config.dataSetMetaData.fieldsSize;
-        i++;
-    }
+    rv = readerMetaData(psm, rg, nm, false, &ctx.eo, stackMetaData);
+    if(rv != UA_STATUSCODE_GOOD)
+        goto cleanup;
 
     /* Handle missing payload header and "inject" metadata */
     if(!nm->payloadHeaderEnabled) {
@@ -616,10 +411,12 @@ UA_ReaderGroup_decodeNetworkMessage(UA_PubSubManager *psm,
     if(rv != UA_STATUSCODE_GOOD)
         goto cleanup;
 
+    warnDropped(psm, rg, ctx.dropped);
+
     rv = UA_NetworkMessage_decodeFooters(&ctx, nm);
 
  cleanup:
-    freeEncodingMetaData(emd, stackMetaData);
+    freeEncodingMetaData(ctx.eo.metaData, stackMetaData);
     if(rv != UA_STATUSCODE_GOOD)
         UA_NetworkMessage_clear(nm);
     return rv;
@@ -635,34 +432,22 @@ UA_ReaderGroup_decodeNetworkMessageJSON(UA_PubSubManager *psm,
        buffer.length > rg->config.maxNetworkMessageSize)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    /* Set up the decoding options */
-    UA_DecodeJsonOptions jo;
-    memset(&jo, 0, sizeof(jo));
-    jo.customTypes = psm->drv.server->config.customDataTypes;
-
-    /* Prepare the metadata with information from the readers to decode the
-     * DataSetMessages */
-    UA_NetworkMessage_EncodingOptions eo;
-    size_t i = 0;
+    PubSubDecodeJsonCtx ctx = {0};
+    ctx.skipUnmatched = true;
+    /* Do not guess the recipient because another reader is disabled. */
+    ctx.requireWriterId = rg->readersCount != 1;
+    ctx.ctx.customTypes = psm->drv.server->config.customDataTypes;
     UA_DataSetMessage_EncodingMetaData stackMetaData[UA_PUBSUB_METADATA_STACK_CAPACITY];
-    UA_DataSetMessage_EncodingMetaData *emd =
-        allocEncodingMetaData(rg->readersCount, stackMetaData);
-    if(!emd)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    eo.metaData = emd;
-    eo.metaDataSize = rg->readersCount;
-
-    UA_DataSetReader *dsr;
-    LIST_FOREACH(dsr, &rg->readers, listEntry) {
-        emd[i].dataSetWriterId = dsr->config.dataSetWriterId;
-        emd[i].fields = dsr->config.dataSetMetaData.fields;
-        emd[i].fieldsSize = dsr->config.dataSetMetaData.fieldsSize;
-        i++;
-    }
-
-    /* Decode */
-    UA_StatusCode res = UA_NetworkMessage_decodeJson(&buffer, nm, &eo, &jo);
-    freeEncodingMetaData(emd, stackMetaData);
+    UA_StatusCode res = UA_NetworkMessage_decodeJsonHeaders(&ctx, &buffer, nm);
+    if(res == UA_STATUSCODE_GOOD)
+        res = readerMetaData(psm, rg, nm, true, &ctx.eo, stackMetaData);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NetworkMessage_decodeJsonPayload(&ctx, nm);
+    warnDropped(psm, rg, ctx.dropped);
+    freeEncodingMetaData(ctx.eo.metaData, stackMetaData);
+    PubSubDecodeJsonCtx_clear(&ctx);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_NetworkMessage_clear(nm);
     return res;
 }
 #endif
@@ -676,34 +461,8 @@ publisherIdEqual(const UA_PubSubReplayHistoryEntry *entry,
                  const UA_NetworkMessage *nm) {
     if(entry->publisherIdEnabled != nm->publisherIdEnabled)
         return false;
-    if(!nm->publisherIdEnabled)
-        return true;
-    if(entry->publisherId.idType != nm->publisherId.idType)
-        return false;
-
-    switch(nm->publisherId.idType) {
-    case UA_PUBLISHERIDTYPE_BYTE:
-        return entry->publisherId.id.byte == nm->publisherId.id.byte;
-    case UA_PUBLISHERIDTYPE_UINT16:
-        return entry->publisherId.id.uint16 == nm->publisherId.id.uint16;
-    case UA_PUBLISHERIDTYPE_UINT32:
-        return entry->publisherId.id.uint32 == nm->publisherId.id.uint32;
-    case UA_PUBLISHERIDTYPE_UINT64:
-        return entry->publisherId.id.uint64 == nm->publisherId.id.uint64;
-    case UA_PUBLISHERIDTYPE_STRING:
-        return UA_String_equal(&entry->publisherId.id.string,
-                               &nm->publisherId.id.string);
-    default:
-        return false;
-    }
-}
-
-static void
-clearReplayHistoryEntry(UA_PubSubReplayHistoryEntry *entry) {
-    if(entry->inUse && entry->publisherIdEnabled &&
-       entry->publisherId.idType == UA_PUBLISHERIDTYPE_STRING)
-        UA_String_clear(&entry->publisherId.id.string);
-    memset(entry, 0, sizeof(*entry));
+    return !nm->publisherIdEnabled ||
+        UA_PublisherId_equal(&entry->publisherId, &nm->publisherId);
 }
 
 /* Keep a bounded sequence history per token and PublisherId in each
@@ -997,46 +756,11 @@ static ReaderGroupProfileMapping readerGroupProfiles[UA_PUBSUB_PROFILES_SIZE] = 
 };
 
 static void
-UA_ReaderGroup_detachConnection(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                                UA_ConnectionManager *cm, uintptr_t connectionId) {
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] != connectionId)
-            continue;
-        UA_LOG_INFO_PUBSUB(psm->logging, rg, "Detach receive-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        rg->recvChannels[i] = 0;
-        rg->recvChannelsSize--;
-        return;
-    }
-}
-
-static UA_StatusCode
-UA_ReaderGroup_attachRecvConnection(UA_PubSubManager *psm, UA_ReaderGroup *rg,
-                                    UA_ConnectionManager *cm, uintptr_t connectionId) {
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] == connectionId)
-            return UA_STATUSCODE_GOOD;
-    }
-    if(rg->recvChannelsSize >= UA_PUBSUB_MAXCHANNELS)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] != 0)
-            continue;
-        UA_LOG_INFO_PUBSUB(psm->logging, rg, "Attach receive-connection %S %u",
-                           cm->protocol, (unsigned)connectionId);
-        rg->recvChannels[i] = connectionId;
-        rg->recvChannelsSize++;
-        break;
-    }
-    return UA_STATUSCODE_GOOD;
-}
-
-static void
 ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                           void *application, void **connectionContext,
                           UA_ConnectionState state, const UA_KeyValueMap *params,
                           UA_ByteString msg) {
-    if(!connectionContext)
+    if(!connectionContext || !*connectionContext)
         return;
 
     /* Get the context pointers */
@@ -1046,46 +770,50 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     lockServer(server);
 
-    /* The connection is closing in the EventLoop. This is the last callback
-     * from that connection. Clean up the SecureChannel in the client. */
     if(state == UA_CONNECTIONSTATE_CLOSING) {
-        /* Reset the connection identifiers */
-        UA_ReaderGroup_detachConnection(psm, rg, cm, connectionId);
+        if(UA_PubSubRecvChannels_detach(&rg->recvChannels, connectionId))
+            UA_LOG_INFO_PUBSUB(psm->logging, rg, "Detach receive-connection %S %u",
+                               cm->protocol, (unsigned)connectionId);
 
-        /* PSC marked for deletion and the last EventLoop connection has closed */
-        if(rg->deleteFlag && rg->recvChannelsSize == 0) {
-            UA_ReaderGroup_remove(psm, rg);
-            /* The last channel may have closed while deletion was pending. */
-            UA_PubSubManager_setState(psm, psm->drv.state);
-            unlockServer(server);
-            return;
-        }
+        if(rg->head.deleteFlag)
+            UA_PubSubManager_scheduleDelete(psm);
+        else if(!rg->head.stateChangeDepth &&
+                UA_PubSubState_isEnabled(rg->head.state))
+            UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
 
-        /* Reconnect if still operational */
-        UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+        UA_PubSubManager_checkStopped(psm);
 
-        /* Switch the psm state from stopping to stopped once the last
-         * connection has closed */
-        UA_PubSubManager_setState(psm, psm->drv.state);
+        unlockServer(server);
+        return;
+    }
 
+    /* The transport can deliver a final packet before confirming close. */
+    if(rg->head.deleteFlag) {
         unlockServer(server);
         return;
     }
 
     /* Store the connectionId (if a new connection) */
-    UA_StatusCode res = UA_ReaderGroup_attachRecvConnection(psm, rg, cm, connectionId);
+    UA_Boolean added = false;
+    UA_StatusCode res = UA_PubSubRecvChannels_attach(&rg->recvChannels, connectionId, &added);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING_PUBSUB(psm->logging, rg,
                               "No more space for an additional EventLoop connection");
-        UA_PubSubConnection *c = rg->linkedConnection;
-        if(c && c->cm)
-            c->cm->closeConnection(c->cm, connectionId);
+        UA_PubSubChannel_reject(cm, connectionId, connectionContext);
         unlockServer(server);
         return;
     }
 
-    /* The connection has opened - set the ReaderGroup to operational */
-    UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
+    if(added)
+        UA_LOG_INFO_PUBSUB(psm->logging, rg, "Attach receive-connection %S %u",
+                           cm->protocol, (unsigned)connectionId);
+
+    /* A synchronous open is part of the current transition. A packet on an
+     * established receive channel needs delivery only. Keep explicit transport
+     * notifications, even when the channel id has not changed. */
+    if(!rg->head.stateChangeDepth && (added || !msg.length ||
+       state != UA_CONNECTIONSTATE_ESTABLISHED))
+        UA_ReaderGroup_setPubSubState(psm, rg, rg->head.state);
 
     /* No message received */
     if(msg.length == 0) {
@@ -1093,36 +821,14 @@ ReaderGroupChannelCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
-    if (rg->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
-        rg->head.state != UA_PUBSUBSTATE_PREOPERATIONAL) {
+    if(!UA_PubSubState_canReceive(rg->head.state)) {
         UA_LOG_WARNING_PUBSUB(psm->logging, rg,
             "Received a message for a disabled ReaderGroup");
         unlockServer(server);
         return;
     }
 
-    /* Decode message */
-    UA_NetworkMessage nm;
-    memset(&nm, 0, sizeof(UA_NetworkMessage));
-    if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP) {
-        res = UA_ReaderGroup_decodeNetworkMessage(psm, rg, msg, &nm);
-    } else { /* if(writerGroup->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON) */
-#ifdef UA_ENABLE_JSON_ENCODING
-        res = UA_ReaderGroup_decodeNetworkMessageJSON(psm, rg, msg, &nm);
-#else
-        res = UA_STATUSCODE_BADNOTSUPPORTED;
-#endif
-    }
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, rg,
-                              "Verify, decrypt and decode network message failed");
-        unlockServer(server);
-        return;
-    }
-
-    /* Process the decoded message */
-    UA_ReaderGroup_process(psm, rg, &nm);
-    UA_NetworkMessage_clear(&nm);
+    UA_PubSubConnection_process(psm, rg->linkedConnection, rg, msg);
     unlockServer(server);
 }
 
@@ -1199,24 +905,19 @@ UA_ReaderGroup_disconnect(UA_ReaderGroup *rg) {
     if(!c)
         return;
     for(size_t i = 0; i < UA_PUBSUB_MAXCHANNELS; i++) {
-        if(rg->recvChannels[i] != 0)
-            c->cm->closeConnection(c->cm, rg->recvChannels[i]);
+        if(rg->recvChannels.ids[i] != 0)
+            c->cm->closeConnection(c->cm, rg->recvChannels.ids[i]);
     }
 }
 
-UA_Boolean
-UA_ReaderGroup_canConnect(UA_ReaderGroup *rg) {
-    return rg->recvChannelsSize == 0;
-}
-
-UA_StatusCode
+static UA_StatusCode
 UA_ReaderGroup_connect(UA_PubSubManager *psm, UA_ReaderGroup *rg, UA_Boolean validate) {
     UA_Server *server = psm->drv.server;
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Is this a ReaderGroup with custom TransportSettings beyond the
-     * PubSubConnection? */
-    if(rg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
+    /* Shared transports are managed by the connection. */
+    if(rg->config.transportSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY ||
+       (!validate && rg->recvChannels.size))
         return UA_STATUSCODE_GOOD;
 
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
@@ -1284,7 +985,7 @@ UA_Server_removeReaderGroup(UA_Server *server, const UA_NodeId groupIdentifier) 
     UA_PubSubManager *psm = getPSM(server);
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupIdentifier);
     if(rg)
-        UA_ReaderGroup_remove(psm, rg);
+        res = UA_PubSubComponent_requestRemove(psm, &rg->head);
     else
         res = UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
@@ -1342,34 +1043,6 @@ UA_Server_setReaderGroupActivateKey(UA_Server *server,
 #endif
 
 UA_StatusCode
-UA_Server_enableReaderGroup(UA_Server *server, const UA_NodeId readerGroupId){
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
-    UA_StatusCode ret = (rg) ?
-        UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
-}
-
-UA_StatusCode
-UA_Server_disableReaderGroup(UA_Server *server, const UA_NodeId readerGroupId){
-    if(!server)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
-    UA_StatusCode ret = (rg) ?
-        UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED) :
-        UA_STATUSCODE_BADNOTFOUND;
-    unlockServer(server);
-    return ret;
-}
-
-UA_StatusCode
 UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
                                        const UA_NodeId readerGroup,
                                        UA_UInt32 securityTokenId,
@@ -1401,6 +1074,11 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     if(!rg) {
         unlockServer(server);
         return UA_STATUSCODE_BADNOTFOUND;
+    }
+
+    if(rg->head.deleteFlag) {
+        unlockServer(server);
+        return UA_STATUSCODE_BADINVALIDSTATE;
     }
 
     if(UA_PubSubState_isEnabled(rg->head.state)) {
@@ -1451,7 +1129,14 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
     }
 #endif
 
-    /* Clean up and return */
+    /* The keys belong to the previous policy. The group needs new ones. */
+    if(rg->config.securityPolicy != oldConfig.securityPolicy) {
+        UA_PubSubSecurityPolicy_releaseContext(oldConfig.securityPolicy,
+                                               &rg->securityPolicyContext);
+        rg->securityTokenId = 0;
+        clearReplayHistory(rg);
+    }
+
     UA_ReaderGroupConfig_clear(&oldConfig);
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
