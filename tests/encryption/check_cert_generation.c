@@ -324,8 +324,13 @@ START_TEST(certificate_generation_ecc_curves) {
         format == UA_CERTIFICATEFORMAT_PEM ? terminated.length : cert.length), 0);
     UA_ByteString_clear(&terminated);
     ck_assert_uint_eq(mbedtls_pk_get_bitlen(&parsed.pk), bits);
+    /* Only the bits Part 6, 6.2.2 requires for self-signed ECC certificates */
     ck_assert_int_eq(mbedtls_x509_crt_check_key_usage(
-        &parsed, MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_AGREEMENT), 0);
+        &parsed, MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_CERT_SIGN), 0);
+    ck_assert_int_ne(mbedtls_x509_crt_check_key_usage(
+        &parsed, MBEDTLS_X509_KU_NON_REPUDIATION), 0);
+    ck_assert_int_ne(mbedtls_x509_crt_check_key_usage(
+        &parsed, MBEDTLS_X509_KU_KEY_AGREEMENT), 0);
     if(bits == 384)
         ck_assert_int_eq(MBEDTLS_OID_CMP(MBEDTLS_OID_ECDSA_SHA384, &parsed.sig_oid), 0);
     else
@@ -372,6 +377,8 @@ START_TEST(certificate_generation_ecc_curves) {
     ck_assert_int_eq(X509_get_signature_nid(parsed), bits == 384 ?
                      NID_ecdsa_with_SHA384 : NID_ecdsa_with_SHA256);
     ck_assert_int_eq(X509_verify(parsed, publicKey), 1);
+    /* Only the bits Part 6, 6.2.2 requires for self-signed ECC certificates */
+    ck_assert_uint_eq(X509_get_key_usage(parsed), KU_DIGITAL_SIGNATURE | KU_KEY_CERT_SIGN);
     EVP_PKEY_free(publicKey);
     X509_free(parsed);
 #endif
@@ -431,6 +438,8 @@ START_TEST(certificate_generation_eddsa) {
     ck_assert_int_eq(EVP_PKEY_base_id(publicKey), expectedType);
     ck_assert_int_eq(X509_get_signature_nid(parsed), expectedType);
     ck_assert_int_eq(X509_verify(parsed, publicKey), 1);
+    /* Only the bits Part 6, 6.2.2 requires for self-signed ECC certificates */
+    ck_assert_uint_eq(X509_get_key_usage(parsed), KU_DIGITAL_SIGNATURE | KU_KEY_CERT_SIGN);
     EVP_PKEY_free(publicKey);
     X509_free(parsed);
 #endif

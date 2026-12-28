@@ -15,25 +15,23 @@
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 
-static UA_Boolean
-isValidParentNode(UA_Server *server, UA_NodeId parentId) {
+static UA_StatusCode
+checkParentNode(UA_Server *server, UA_NodeId parentId) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_Boolean retval = true;
-    const UA_Node *parentNodeType;
-    const UA_NodeId parentNodeTypeId = UA_NS0ID(SECURITYGROUPFOLDERTYPE);
-    const UA_Node *parentNode = UA_NODESTORE_GET(server, &parentId);
-
-    if(parentNode) {
-        parentNodeType =
-            getNodeType(server, &parentNode->head, ~(UA_UInt32)0,
-                        UA_REFERENCETYPESET_ALL, UA_BROWSEDIRECTION_BOTH);
-        if(parentNodeType) {
-            retval = UA_NodeId_equal(&parentNodeType->head.nodeId, &parentNodeTypeId);
-            UA_NODESTORE_RELEASE(server, parentNodeType);
-        }
-        UA_NODESTORE_RELEASE(server, parentNode);
+    const UA_Node *parent = UA_NODESTORE_GET(server, &parentId);
+    if(!parent)
+        return UA_STATUSCODE_GOOD;
+    const UA_Node *type;
+    UA_StatusCode res = getNodeType(server, &parent->head, UA_NODEATTRIBUTESMASK_NODEID,
+                                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID, &type);
+    UA_NODESTORE_RELEASE(server, parent);
+    if(type) {
+        const UA_NodeId folderType = UA_NS0ID(SECURITYGROUPFOLDERTYPE);
+        if(!UA_NodeId_equal(&type->head.nodeId, &folderType))
+            res = UA_STATUSCODE_BADPARENTNODEIDINVALID;
+        UA_NODESTORE_RELEASE(server, type);
     }
-    return retval;
+    return res;
 }
 
 static UA_StatusCode
@@ -78,11 +76,10 @@ updateSecurityGroupProperties(UA_Server *server, UA_NodeId *securityGroupNodeId,
 UA_StatusCode
 addSecurityGroupRepresentation(UA_Server *server, UA_SecurityGroup *securityGroup) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-    UA_StatusCode retval = UA_STATUSCODE_BAD;
-
     UA_SecurityGroupConfig *securityGroupConfig = &securityGroup->config;
-    if(!isValidParentNode(server, securityGroup->securityGroupFolderId))
-        return UA_STATUSCODE_BADPARENTNODEIDINVALID;
+    UA_StatusCode retval = checkParentNode(server, securityGroup->securityGroupFolderId);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     if(securityGroupConfig->securityGroupName.length <= 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
@@ -196,6 +193,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return retval;
     ks->keyLifeTime = msKeyLifeTime;
 
+    ks->referenceCount++; /* The activation enters the application */
     retval = UA_PubSubKeyStorage_activateKeyToChannelContext(psm, UA_NODEID_NULL,
                                                              ks->securityGroupID);
     if(retval != UA_STATUSCODE_GOOD) {
@@ -203,6 +201,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
             server->config.logging, UA_LOGCATEGORY_SERVER,
             "Failed to import Symmetric Keys into PubSub Channel Context with %s \n",
             UA_StatusCode_name(retval));
+        UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
         return retval;
     }
 
@@ -211,9 +210,11 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         callbackTime = msTimeToNextKey;
 
     /* Move to setSecurityKeysAction */
-    return UA_PubSubKeyStorage_addKeyRolloverCallback(
+    retval = UA_PubSubKeyStorage_addKeyRolloverCallback(
         psm, ks, UA_PubSubKeyStorage_keyRolloverCallback,
         callbackTime, &ks->callBackId);
+    UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
+    return retval;
 }
 
 static UA_StatusCode
@@ -263,7 +264,9 @@ getSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
     if(!sg || sg->keyStorage != ks)
         return UA_STATUSCODE_BADNOTFOUND;
     void *sgNodeCtx;
-    getNodeContext(server, sg->securityGroupNodeId, (void **)&sgNodeCtx);
+    retval = getNodeContext(server, sg->securityGroupNodeId, &sgNodeCtx);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
     /* Access to a SecurityGroup is granted per ClientUserId. A Session that was
      * activated with the Anonymous UserIdentityToken has no ClientUserId, so
      * the check below has no identity to match the SecurityGroup against and

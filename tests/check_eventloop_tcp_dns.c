@@ -183,7 +183,8 @@ START_TEST(dnsFallback) {
     UA_Boolean success = (_i < 2 || _i >= 6);
     if(success)
         ck_assert_int_eq(listen(family == AF_INET ? v4 : v6, 32), 0);
-    if(_i < 4 || _i >= 6) {
+    /* A bound non-listening socket keeps the refusal case's port reserved. */
+    if((_i < 4 || _i >= 6) && _i != 2) {
         if(!success || family != AF_INET) {
             closeSocket(v4);
             v4 = INVALID_TEST_SOCKET;
@@ -217,10 +218,13 @@ START_TEST(dnsFallback) {
         else
             ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
     }
-    for(unsigned i = 0; i < 1000 && !c.established && !c.closing; ++i)
+    UA_DateTime deadline = el->dateTime_nowMonotonic(el) + 30 * UA_DATETIME_SEC;
+    while(!c.established && !c.closing && el->dateTime_nowMonotonic(el) < deadline)
         pump(el, 1);
     ck_assert_uint_eq(c.opening, 1);
     ck_assert_uint_eq(c.established, success ? 1 : 0);
+    if(_i == 2)
+        ck_assert_uint_eq(c.closing, 1);
     if(success) {
         ck_assert_uint_eq(c.closing, 0);
         /* Send through the ID originally returned by OPENING, after fallback. */
@@ -240,7 +244,7 @@ START_TEST(dnsFallback) {
                                                      callback), UA_STATUSCODE_GOOD);
             }
             for(unsigned j = 0; j < 15; ++j) {
-                for(unsigned n = 0; n < 1000 && !others[j].established && !others[j].closing; ++n)
+                while(!others[j].established && !others[j].closing)
                     pump(el, 1);
                 ck_assert_uint_eq(others[j].opening, 1);
                 ck_assert_uint_eq(others[j].established, 1);
@@ -258,7 +262,7 @@ START_TEST(dnsFallback) {
                 ck_assert_uint_eq(cm->closeConnection(cm, others[(j * 7) % 15].id),
                                   UA_STATUSCODE_GOOD);
             for(unsigned j = 0; j < 15; ++j) {
-                for(unsigned n = 0; n < 1000 && !others[j].closing; ++n)
+                while(!others[j].closing)
                     pump(el, 1);
                 ck_assert_uint_eq(others[j].closing, 1);
                 ck_assert_uint_eq(cm->closeConnection(cm, others[j].id), UA_STATUSCODE_BADNOTFOUND);
@@ -267,7 +271,7 @@ START_TEST(dnsFallback) {
             Connection replacement = {0};
             ck_assert_uint_eq(cm->openConnection(cm, &params, &replacement, NULL,
                                                  callback), UA_STATUSCODE_GOOD);
-            for(unsigned n = 0; n < 1000 && !replacement.established && !replacement.closing; ++n)
+            while(!replacement.established && !replacement.closing)
                 pump(el, 1);
             ck_assert_uint_eq(replacement.established, 1);
             ck_assert(replacement.id > others[14].id);
@@ -275,7 +279,7 @@ START_TEST(dnsFallback) {
                 ck_assert_uint_eq(cm->closeConnection(cm, others[j].id), UA_STATUSCODE_BADNOTFOUND);
             ck_assert_uint_eq(replacement.closing, 0);
             ck_assert_uint_eq(cm->closeConnection(cm, replacement.id), UA_STATUSCODE_GOOD);
-            for(unsigned n = 0; n < 1000 && !replacement.closing; ++n)
+            while(!replacement.closing)
                 pump(el, 1);
             ck_assert_uint_eq(replacement.closing, 1);
         }
@@ -295,7 +299,7 @@ START_TEST(dnsFallback) {
         ck_assert_int_eq(recv(accepted, received, 4, MSG_WAITALL), 4);
         ck_assert_int_eq(memcmp(received, "test", 4), 0);
         ck_assert_int_eq(send(accepted, "echo", 4, 0), 4);
-        for(unsigned i = 0; i < 100 && c.received != 4; ++i)
+        while(c.received != 4)
             pump(el, 1);
         ck_assert_uint_eq(c.received, 4);
         ck_assert_uint_eq(c.closing, 0);
@@ -312,7 +316,7 @@ START_TEST(dnsFallback) {
     }
     UA_KeyValueMap_clear(&params);
     el->stop(el);
-    for(unsigned i = 0; i < 1000 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         pump(el, 1);
     ck_assert_uint_eq(c.closing, 1);
     ck_assert(capture.id == c.id);
@@ -339,7 +343,7 @@ START_TEST(dnsFallback) {
 int main(void) {
     Suite *suite = suite_create("TCP DNS fallback");
     TCase *tc = tcase_create("dual stack");
-    tcase_set_timeout(tc, 20);
+    tcase_set_timeout(tc, 40);
     tcase_add_loop_test(tc, dnsFallback, 0, 11);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);

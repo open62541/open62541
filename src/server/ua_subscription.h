@@ -407,10 +407,6 @@ void
 notifySubscription(UA_Server *server, UA_Subscription *sub,
                    UA_ApplicationNotificationType type);
 
-/* Forward declaration for A&C used in ua_server_internal.h" */
-struct UA_ConditionSource;
-typedef struct UA_ConditionSource UA_ConditionSource;
-
 /* Event Handling */
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
 

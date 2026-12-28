@@ -90,9 +90,9 @@ dataChangeHandler(UA_Client *client, UA_UInt32 subId, void *subContext,
 }
 
 static void
-iterateUntilNotification(UA_Client *client, UA_UInt32 maxIterations) {
+iterateUntilNotification(UA_Client *client) {
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
-    for(UA_UInt32 i = 0; i < maxIterations && !notificationReceived; ++i) {
+    while(!notificationReceived) {
         UA_Server_run_iterate(server, false);
         /* Wait 1ms per iteration. A zero timeout makes this a busy-poll that
          * can return before the PublishResponse is readable on the socket. */
@@ -377,16 +377,15 @@ START_TEST(Client_monitoreditem_create_callback_clears_subscriptions) {
         response = UA_Client_MonitoredItems_createDataChanges(
             client, request, contexts, callbacks, deleteCallbacks);
     } else {
-        /* Drive both peers on this thread. A fast client-only loop can exhaust
-         * its iterations before the server is scheduled under Valgrind. */
+        /* Drive both peers on this thread until the response arrives. */
         pauseServer();
         response.responseHeader.serviceResult = UA_STATUSCODE_BADWAITINGFORINITIALDATA;
         UA_StatusCode res = UA_Client_MonitoredItems_createDataChanges_async(
             client, request, contexts, callbacks, deleteCallbacks,
             createDataChangesCallback, &response, NULL);
         ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-        for(size_t i = 0; i < 1000 && response.responseHeader.serviceResult ==
-                UA_STATUSCODE_BADWAITINGFORINITIALDATA; i++) {
+        while(response.responseHeader.serviceResult ==
+              UA_STATUSCODE_BADWAITINGFORINITIALDATA) {
             UA_Server_run_iterate(server, false);
             res = UA_Client_run_iterate(client, 10);
             ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
@@ -709,6 +708,69 @@ START_TEST(Client_subscription_delete_async_noCallback) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static void *(*countingCalloc)(size_t, size_t);
+
+static void *
+failAsyncServiceCall(size_t count, size_t size) {
+    if(count == 1 && size == sizeof(AsyncServiceCall))
+        return NULL;
+    return countingCalloc(count, size);
+}
+
+/* Fail after allocating the callback context but before registering the
+ * response handler that normally frees it. */
+START_TEST(Client_subscription_modify_async_sendFails) {
+    UA_Client *client = newConnectedClient();
+    UA_ModifySubscriptionRequest request;
+    UA_ModifySubscriptionRequest_init(&request);
+    request.subscriptionId = createTestSubscription(client, NULL);
+
+    startCountingAllocations();
+    countingCalloc = UA_callocSingleton;
+    UA_callocSingleton = failAsyncServiceCall;
+    UA_StatusCode res =
+        UA_Client_Subscriptions_modify_async(client, request, NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_int_eq(liveAllocations, 0);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+static void *
+failMonitoredItemIdsCopy(size_t count, size_t size) {
+    if(count == 2 && size == sizeof(UA_UInt32))
+        return NULL;
+    return countingCalloc(count, size);
+}
+
+START_TEST(Client_monitoredItems_delete_async_copyFails) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_ptr_ne(client, NULL);
+    UA_UInt32 ids[] = {1, 2};
+    UA_DeleteMonitoredItemsRequest request;
+    UA_DeleteMonitoredItemsRequest_init(&request);
+    request.subscriptionId = 1;
+    request.monitoredItemIdsSize = 2;
+    request.monitoredItemIds = ids;
+
+    /* Fail the copy for the response handler before the request is sent. */
+    startCountingAllocations();
+    countingCalloc = UA_callocSingleton;
+    UA_callocSingleton = failMonitoredItemIdsCopy;
+    UA_StatusCode res =
+        UA_Client_MonitoredItems_delete_async(client, request, NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_int_eq(liveAllocations, 0);
+    UA_Client_delete(client);
+}
+END_TEST
+#endif
+
 START_TEST(Client_subscription_createDataChanges) {
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
@@ -904,7 +966,7 @@ START_TEST(Client_subscription_modifyMonitoredItem) {
     UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    iterateUntilNotification(client, 100);
+    iterateUntilNotification(client);
     ck_assert_uint_eq(notificationReceived, true);
     ck_assert_uint_eq(countNotificationReceived, 1);
 
@@ -1124,7 +1186,7 @@ START_TEST(Client_subscription_modifyMonitoredItem_doubleBuffer) {
     ck_assert(mon->parameters.samplingInterval == 2000.0);
 
     runServer();
-    for(size_t i = 0; i < 1000 && asyncResponse.resultsSize == 0; i++)
+    while(asyncResponse.resultsSize == 0)
         UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(asyncResponse.responseHeader.serviceResult,
                       UA_STATUSCODE_GOOD);
@@ -1568,9 +1630,8 @@ START_TEST(Client_subscription_createDataChanges_async) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     pauseServer();
-    for(size_t i = 0; i < 1000 &&
-        deleteResponse.responseHeader.serviceResult == UA_STATUSCODE_GOOD &&
-        deleteResponse.resultsSize == 0; ++i) {
+    while(deleteResponse.responseHeader.serviceResult == UA_STATUSCODE_GOOD &&
+          deleteResponse.resultsSize == 0) {
         UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 0);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -1654,7 +1715,7 @@ queueRetransmissionPublish(UA_Client *client, UA_Subscription *sub,
     ck_assert_uint_eq(__UA_Client_AsyncService(client, request,
         &UA_TYPES[UA_TYPES_PUBLISHREQUEST], retransmissionResponseCallback,
         &UA_TYPES[UA_TYPES_PUBLISHRESPONSE], received, NULL), UA_STATUSCODE_GOOD);
-    for(unsigned i = 0; i < 1000 && sub->session->responseQueueSize == 0; i++) {
+    while(sub->session->responseQueueSize == 0) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }
@@ -1668,7 +1729,7 @@ receiveRetransmissionPublish(UA_Client *client, UA_Subscription *sub,
     lockServer(server);
     UA_Subscription_publish(server, sub);
     unlockServer(server);
-    for(unsigned i = 0; i < 1000 && !received->received; i++) {
+    while(!received->received) {
         UA_Server_run_iterate(server, false);
         ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
     }
@@ -2495,8 +2556,7 @@ START_TEST(Client_subscription_publishCounterAfterSessionClosed) {
     pauseServer();
     retval = UA_Server_closeSession(server, &client->sessionId);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 100 &&
-            client->sessionState == UA_SESSIONSTATE_ACTIVATED; i++) {
+    while(client->sessionState == UA_SESSIONSTATE_ACTIVATED) {
         UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
     }
@@ -3756,9 +3816,8 @@ START_TEST(Client_methodcall) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
     UA_Variant_clear(&input);
 
-    /* The method callback must not trust its mutable OutputArguments metadata.
-     * Removing the concrete property makes the Call service allocate a result
-     * array with the inherited metadata size. */
+    /* A finished Method keeps its output signature when a client deletes
+     * the OutputArguments property. */
     retval = UA_Client_deleteNode(
         client,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS_OUTPUTARGUMENTS),
@@ -3773,7 +3832,8 @@ START_TEST(Client_methodcall) {
     retval = UA_Client_call(client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER),
                             UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS),
                             1, &input, &outputSize, &output);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_BADARGUMENTSMISSING);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(outputSize, 2);
     UA_Array_delete(output, outputSize, &UA_TYPES[UA_TYPES_VARIANT]);
     UA_Variant_clear(&input);
 #endif
@@ -4462,6 +4522,10 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client,
                    Client_subscription_admission_before_state_lookup);
     tcase_add_test(tc_client, Client_subscription_delete_async_noCallback);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_client, Client_subscription_modify_async_sendFails);
+    tcase_add_test(tc_client, Client_monitoredItems_delete_async_copyFails);
+#endif
     tcase_add_test(tc_client, Client_subscription_statusChange);
     tcase_add_test(tc_client, Client_subscription_statusChangeRemoves);
     tcase_add_test(tc_client, Client_subscription_statusChangeDeleteInCallback);

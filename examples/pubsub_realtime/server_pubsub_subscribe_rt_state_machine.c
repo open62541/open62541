@@ -49,7 +49,7 @@ static UA_NodeId readerIdentifier;
 
 static UA_Server *server;
 static pthread_t listenThread;
-static int listenSocket;
+static int listenSocket = -1;
 
 static UA_DataSetReaderConfig readerConfig;
 
@@ -66,7 +66,12 @@ listenUDP(void *_) {
     /* Extract the hostname */
     UA_UInt16 port = 0;
     UA_String hostname = UA_STRING_NULL;
-    UA_parseEndpointUrl(&networkAddressUrl.url, &hostname, &port, NULL);
+    UA_StatusCode retval =
+        UA_parseEndpointUrl(&networkAddressUrl.url, &hostname, &port, NULL);
+    if(retval != UA_STATUSCODE_GOOD || hostname.length >= 256) {
+        printf("XXX Cannot parse the endpoint URL\n");
+        return NULL;
+    }
 
     /* Get all the interface and IPv4/6 combinations for the configured hostname */
     struct addrinfo hints, *info;
@@ -89,27 +94,32 @@ listenUDP(void *_) {
     }
 
     /* Open the socket */
-    listenSocket = socket(info->ai_family, info->ai_socktype, info->ai_protocol);
-    if(listenSocket <= 0) {
+    int fd = socket(info->ai_family, info->ai_socktype, info->ai_protocol);
+    if(fd < 0) {
         printf("XXX Cannot create the socket\n");
+        freeaddrinfo(info);
         return NULL;
     }
 
     /* Set socket options */
-    int opts = fcntl(listenSocket, F_GETFL);
-    result |= fcntl(listenSocket, F_SETFL, opts | O_NONBLOCK);
+    int opts = fcntl(fd, F_GETFL);
+    result |= fcntl(fd, F_SETFL, opts | O_NONBLOCK);
     int optval = 1;
-    result |= setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR,
+    result |= setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
                          (const char*)&optval, sizeof(optval));
     if(result < 0) {
         printf("XXX Cannot set the socket options\n");
+        close(fd);
+        freeaddrinfo(info);
         return NULL;
     }
 
     /* Bind the socket */
-    result = bind(listenSocket, info->ai_addr, info->ai_addrlen);
+    result = bind(fd, info->ai_addr, info->ai_addrlen);
     if(result < 0) {
         printf("XXX Cannot bind the socket\n");
+        close(fd);
+        freeaddrinfo(info);
         return NULL;
     }
 
@@ -120,23 +130,26 @@ listenUDP(void *_) {
         ipv4.imr_multiaddr = sin->sin_addr;
         ipv4.imr_address.s_addr = htonl(INADDR_ANY); /* default ANY */
         ipv4.imr_ifindex = 0;
-        result = setsockopt(listenSocket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &ipv4, sizeof(ipv4));
+        result = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &ipv4, sizeof(ipv4));
     } else if(info->ai_family == AF_INET6) {
         struct ipv6_mreq ipv6;
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)info->ai_addr;
         ipv6.ipv6mr_multiaddr = sin6->sin6_addr;
         ipv6.ipv6mr_interface = 0; /* default ANY interface */
-        result = setsockopt(listenSocket, IPPROTO_IPV6, IPV6_JOIN_GROUP, &ipv6, sizeof(ipv6));
+        result = setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &ipv6, sizeof(ipv6));
     }
     if(result < 0) {
         printf("XXX Cannot join the multicast group\n");
+        close(fd);
+        freeaddrinfo(info);
         return NULL;
     }
 
     freeaddrinfo(info);
 
     /* The connection is open, change the state to OPERATIONAL.
-     * The state machine checks whether listenSocket != 0. */
+     * The state machine checks whether listenSocket >= 0. */
+    listenSocket = fd;
     printf("XXX Listening on UDP multicast (%s, port %u)\n",
            hostnamebuf, (unsigned)port);
     UA_Server_enablePubSubConnection(server, connectionIdentifier);
@@ -166,7 +179,7 @@ listenUDP(void *_) {
 
     /* Clean up and notify the state machine */
     close(listenSocket);
-    listenSocket = 0;
+    listenSocket = -1;
     UA_Server_disablePubSubConnection(server, connectionIdentifier);
     return NULL;
 }
@@ -184,7 +197,7 @@ connectionStateMachine(UA_Server *server, const UA_NodeId componentId,
         case UA_PUBSUBSTATE_DISABLED:
         case UA_PUBSUBSTATE_PAUSED:
             printf("XXX Closing the UDP multicast connection\n");
-            if(listenSocket != 0)
+            if(listenSocket >= 0)
                 shutdown(listenSocket, SHUT_RDWR);
             *state = targetState;
             break;
@@ -192,7 +205,7 @@ connectionStateMachine(UA_Server *server, const UA_NodeId componentId,
         /* Operational */
         case UA_PUBSUBSTATE_PREOPERATIONAL:
         case UA_PUBSUBSTATE_OPERATIONAL:
-            if(listenSocket != 0) {
+            if(listenSocket >= 0) {
                 *state = UA_PUBSUBSTATE_OPERATIONAL;
                 break;
             }

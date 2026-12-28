@@ -35,10 +35,21 @@ UA_Server_newForUnitTestWithSecurityPolicies_Filestore(UA_UInt16 portNumber,
 
 UA_Client * UA_Client_newForUnitTest(void);
 
+/* Share the server's EventLoop so synchronous client calls also drive the
+ * server. Delete the client before the server. */
+UA_Client *
+UA_Client_newForUnitTestWithServer(UA_Server *server);
+
 UA_StatusCode
 UA_ClientConfig_newForUnitTestWithEncryption(UA_ClientConfig *config,
                                               const UA_ByteString certificate,
                                               const UA_ByteString privateKey);
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+/* Track the net number of allocations on this thread until the matching stop. */
+void startCountingAllocations(void);
+long stopCountingAllocations(void);
+#endif
 
 _UA_END_DECLS
 

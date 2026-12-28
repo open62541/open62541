@@ -45,12 +45,12 @@ notifyService(UA_Server *server, UA_ApplicationNotificationType type,
 /* Returns NULL if none found */
 UA_ServiceDescription * getServiceDescription(UA_UInt32 requestTypeId);
 
-/* Decode a complete Binary service request including its type identifier. */
+/* Decode a complete Binary service request including its type identifier.
+ * With a custom calloc, the caller owns the allocations even on failure. */
 UA_StatusCode
-decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
-                           UA_ServiceDescription **description,
+decodeBinaryServiceRequest(const UA_ByteString *message, UA_ServiceDescription **description,
                            UA_Request *request, size_t *requestOffset,
-                           UA_UInt32 *requestTypeId);
+                           UA_UInt32 *requestTypeId, UA_DecodeBinaryOptions *options);
 
 /** Discovery Service Set **/
 UA_Boolean
@@ -192,6 +192,8 @@ Service_HistoryUpdate(UA_Server *server,
 #endif
 
 /** Method Service Set **/
+#define UA_MAX_METHOD_ARGUMENTS 64
+
 UA_Boolean
 Service_Call(UA_Server *server,
              const void *request /* UA_CallRequest */, void *response /* UA_CallResponse */);

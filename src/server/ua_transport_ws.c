@@ -27,7 +27,9 @@ isSecureWebSocketUrl(const UA_String *url) {
 
 static void
 addWebSocketDiscoveryUrls(UA_BinaryProtocolManager *bpm,
+                          const UA_ServerConnection *sc,
                           const UA_KeyValueMap *params) {
+    (void)sc;
     const UA_UInt16 *listenPort = (const UA_UInt16*)
         UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "listen-port"),
                                  &UA_TYPES[UA_TYPES_UINT16]);

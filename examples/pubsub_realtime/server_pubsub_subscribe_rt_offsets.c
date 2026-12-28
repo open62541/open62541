@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #define PUBSUB_CONFIG_FIELD_COUNT 10
 
@@ -182,8 +183,6 @@ int main(int argc, char **argv) {
     if(argc > 2)
         networkAddressUrl.networkInterface = UA_STRING(argv[2]);
 
-    /* Return value initialized to Status Good */
-    UA_StatusCode retval = UA_STATUSCODE_GOOD;
     server = UA_Server_new();
 
     addPubSubConnection(server);
@@ -191,8 +190,12 @@ int main(int argc, char **argv) {
     addDataSetReader(server);
 
     /* Print the Offset Table */
-    UA_PubSubOffsetTable ot;
-    UA_Server_computeDataSetReaderOffsetTable(server, readerIdentifier, &ot);
+    UA_PubSubOffsetTable ot = {0};
+    UA_StatusCode retval =
+        UA_Server_computeDataSetReaderOffsetTable(server, readerIdentifier, &ot);
+    if(retval != UA_STATUSCODE_GOOD)
+        printf("Error: Could not compute the offset table: %s\n",
+               UA_StatusCode_name(retval));
     for(size_t i = 0; i < ot.offsetsSize; i++) {
         UA_String out = UA_STRING_NULL;
         UA_NodeId_print(&ot.offsets[i].component, &out);

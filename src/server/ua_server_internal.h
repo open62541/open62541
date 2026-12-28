@@ -525,12 +525,36 @@ editNode(UA_Server *server, const UA_NodeId *nodeId,
          UA_BrowseDirection referenceDirections,
          UA_EditNodeCallback callback, void *data);
 
-/* Search for a child with a given browseNamee. Returns the first match. Does
+/* Visit stored and then nodestore-provided references. A non-NULL callback
+ * result stops iteration. Targets are borrowed only during the callback.
+ * A name hash selects candidates, callers still verify the QualifiedName.
+ * Access checks are the responsibility of the calling service. */
+UA_StatusCode
+iterateReferences(UA_Server *server, const UA_NodeHead *head,
+                  const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                  const UA_UInt32 *nameHash,
+                  UA_NodeReferenceKind_iterateCallback callback, void *context);
+
+/* Visit borrowed chunks of one type and direction. Return true to stop. */
+typedef UA_Boolean (*ReferenceChunkCallback)(void *context, UA_NodeReferenceKind *kind);
+
+UA_StatusCode
+iterateAdditionalReferences(UA_Nodestore *ns, const UA_NodeId *id,
+                            const UA_ReferenceTypeSet *types, UA_BrowseDirection direction,
+                            ReferenceChunkCallback callback, void *context);
+
+/* Search a borrowed parent. If the matching child is already held, return
+ * it unchanged. Release any other result with UA_NODESTORE_RELEASE. */
+UA_StatusCode
+resolveKnownChild(UA_Server *server, const UA_Node *parent, const UA_Node *child,
+                  UA_Byte refType, const UA_Node **result);
+
+/* Search for a child with a given BrowseName. Returns the first match. Does
  * not touch outChildNodeId if no child is found. */
 UA_StatusCode
 findChildByBrowsename(UA_Server *server, const UA_NodeId parentId,
                       UA_NodeClass nodeClassMask,
-                      const UA_Byte refType, const UA_NodeId refTypeId,
+                      UA_Byte refType,
                       const UA_QualifiedName *browseName,
                       UA_NodeId *outChildNodeId);
 
@@ -602,8 +626,8 @@ void
 auditMethodUpdateEvent(UA_Server *server, UA_SecureChannel *channel, UA_Session *session,
                        UA_Boolean status, const UA_NodeId *sourceNode,
                        const UA_NodeId *methodNode, UA_StatusCode statusCodeId,
-                       size_t inputsSize, UA_Variant *inputs,
-                       size_t outputsSize, UA_Variant *outputs);
+                       size_t inputsSize, const UA_Variant *inputs,
+                       size_t outputsSize, const UA_Variant *outputs);
 #endif
 
 void setServerLifecycleState(UA_Server *server, UA_LifecycleState state);
@@ -615,8 +639,15 @@ notifyApplication(UA_Server *server, UA_ApplicationNotificationType type,
 void setupNs1Uri(UA_Server *server);
 UA_UInt16 addNamespace(UA_Server *server, const UA_String name);
 
-UA_Boolean
-UA_Node_hasSubTypeOrInstances(const UA_NodeHead *head);
+UA_StatusCode
+getNodeTypeId(UA_Server *server, const UA_NodeHead *head, UA_NodeId *outTypeId);
+
+UA_StatusCode
+hasSubTypeOrInstances(UA_Server *server, const UA_NodeHead *head, UA_Boolean *found);
+
+UA_StatusCode
+hasReferenceOfKind(UA_Server *server, const UA_NodeHead *head, UA_Byte index,
+                   UA_BrowseDirection direction, UA_Boolean *found);
 
 /* Return the NodeVersion Property of the node. HasProperty subtypes are
  * included. The returned NodeId is a deep copy and has to be cleared by the
@@ -721,11 +752,12 @@ getAllInterfaces(UA_Server *server, const UA_NodeId *objectNode,
 /* Returns the first "HasTypeDefinition" or "HasSubtype" reference to the
  * (parent) type. Some types have very many instances. If the type is created
  * ad-hoc by the Nodestore, the attributeMask and reference characterization can
- * be used to return only relevant attributes/references. */
-const UA_Node *
+ * be used to return only relevant attributes/references. A missing type is
+ * GOOD with *type == NULL. Release a returned type via the nodestore. */
+UA_StatusCode
 getNodeType(UA_Server *server, const UA_NodeHead *nodeHead,
             UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
-            UA_BrowseDirection referenceDirections);
+            UA_BrowseDirection referenceDirections, const UA_Node **type);
 
 /* Returns whether the response is done (async call or not) */
 UA_Boolean
@@ -828,6 +860,13 @@ leaveSessionCallback(UA_Server *server, UA_CallbackContext saved) {
     server->sessionPopLimit = saved.sessionLimit;
 }
 
+/* An application callback or an operation in a pushed session is on the call
+ * stack. The code below it can continue to use its data. */
+static UA_INLINE UA_Boolean
+insideCallback(const UA_Server *server) {
+    return server->sessionPopLimit != 0;
+}
+
 #define UA_SESSION_CALLBACK(server, call) do {                       \
     UA_CallbackContext savedContext = enterSessionCallback(server);  \
     (void)(call);                                                    \
@@ -844,6 +883,12 @@ UA_Session *getServiceSession(UA_Server *server, UA_StatusCode *status);
 UA_StatusCode
 checkDeleteNode(UA_Server *server, UA_NodeId nodeId, UA_Boolean deleteReferences,
                 const UA_Driver *driver);
+
+/* Ask the AccessControl if the current session can add or delete a reference.
+ * This changes nothing. */
+UA_StatusCode
+checkReferenceChange(UA_Server *server, UA_NodeId sourceId, UA_NodeId referenceTypeId,
+                     UA_NodeId targetId, UA_Boolean add);
 
 UA_StatusCode
 deleteNodeWithCurrentSession(UA_Server *server, UA_NodeId nodeId,
@@ -903,7 +948,7 @@ UA_StatusCode
 setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
                          UA_MethodCallback methodCallback, UA_Boolean lock);
 
-/* OutputArguments metadata is resolved dynamically and may have changed. */
+/* Verify that the Method signature matches the installed callback. */
 static UA_INLINE UA_StatusCode
 checkMethodOutputArguments(size_t outputSize, size_t expectedOutputSize) {
     if(outputSize < expectedOutputSize)
@@ -1082,6 +1127,7 @@ typedef struct {
     UA_ConnectionState state;
     uintptr_t connectionId;
     UA_ConnectionManager *connectionManager;
+    UA_String serverUrl; /* Points into the server config */
 } UA_ServerConnection;
 
 typedef struct UA_BinaryProtocolManager UA_BinaryProtocolManager;
@@ -1091,6 +1137,7 @@ typedef UA_StatusCode
 
 typedef void
 (*UA_BinaryProtocolManagerAddDiscoveryUrl)(UA_BinaryProtocolManager *bpm,
+                                           const UA_ServerConnection *sc,
                                            const UA_KeyValueMap *params);
 
 struct UA_BinaryProtocolManager {
@@ -1102,6 +1149,11 @@ struct UA_BinaryProtocolManager {
 
     UA_ServerConnection serverConnections[UA_MAXSERVERCONNECTIONS];
     size_t serverConnectionsSize;
+    UA_String openingUrl; /* For the server sockets currently being opened */
+
+    /* Discovery urls to be removed when the server sockets are closed */
+    UA_String *discoveryUrls;
+    size_t discoveryUrlsSize;
 
     /* SecureChannels */
     TAILQ_HEAD(, UA_SecureChannel) channels;
@@ -1237,47 +1289,54 @@ browseRecursiveRefTree(UA_Server *server, RefTree *rt,
 UA_StatusCode
 readValueAttribute(UA_Server *server, const UA_VariableNode *vn, UA_DataValue *v);
 
-/* Test whether the value matches a variable definition given by
- * - datatype
- * - valuerank
- * - array dimensions.
- * Sometimes it can be necessary to transform the content of the value, e.g.
- * byte array to bytestring or uint32 to some enum. If editableValue is non-NULL,
- * we try to create a matching variant that points to the original data.
+/* Borrow the Variable's constraints for typeCheckValue. Do not clear the
+ * returned Argument or use it after releasing the node. */
+static UA_INLINE UA_Argument
+variableValueDefinition(const UA_VariableNode *node, const UA_Variant *value) {
+    UA_Argument def = {0};
+    def.dataType = node->dataType;
+    def.valueRank = node->valueRank;
+    def.arrayDimensionsSize = node->arrayDimensionsSize;
+    def.arrayDimensions = node->arrayDimensions;
+
+    /* Variables permit a null array or an empty ExtensionObject array in
+     * place of a scalar. Keep this exception local to Variable constraints. */
+    if(def.valueRank == UA_VALUERANK_SCALAR &&
+       (!value->data || (value->type == &UA_TYPES[UA_TYPES_EXTENSIONOBJECT] &&
+                         value->data == UA_EMPTY_ARRAY_SENTINEL)))
+        def.valueRank = UA_VALUERANK_ANY;
+    return def;
+}
+
+/* A scalar definition requires a scalar after conversion. The caller supplies
+ * the resolved descriptor for definition->dataType, or NULL if unresolved.
  *
- * The reason is set whenever the return value is false */
-UA_Boolean
-compatibleValue(UA_Server *server, const UA_NodeId *targetDataTypeId,
-                UA_Int32 targetValueRank, size_t targetArrayDimensionsSize,
-                const UA_UInt32 *targetArrayDimensions, const UA_Variant *value,
-                const UA_NumericRange *range, const char **reason);
+ * The caller chooses whether and where to allow a conversion:
+ * - adjusted == NULL: validate only.
+ * - adjusted == value: adjust a writable, shallow copy of the Variant header
+ *   in place. Keep the original owning Variant for cleanup.
+ * - Otherwise, pass a spare Variant header with no owned contents. The input
+ *   stays unchanged. The spare header need not be initialized.
+ *
+ * Return value if no conversion was needed, or adjusted for a converted view.
+ * On failure return NULL and set *reason if requested. Only a successful
+ * conversion writes to adjusted. The view borrows its data and dimensions.
+ * Copy it to retain it and clear only the original owning Variant. */
+const UA_Variant *
+typeCheckValue(UA_Server *server, const UA_Argument *definition,
+               const UA_DataType *type, const UA_Variant *value,
+               UA_Variant *adjusted, const char **reason);
 
 /* Is the DataType compatible */
 UA_Boolean
 compatibleDataTypes(UA_Server *server, const UA_NodeId *dataType,
                     const UA_NodeId *constraintDataType);
 
-/* Set to the target type if compatible */
-void
-adjustValueType(UA_Server *server, UA_Variant *value,
-                const UA_NodeId *targetDataTypeId);
-
-/* Is the Value compatible with the DataType? Can perform additional checks
- * compared to compatibleDataTypes. */
-UA_Boolean
-compatibleValueDataType(UA_Server *server, const UA_DataType *dataType,
-                        const UA_NodeId *constraintDataType);
-
-
 UA_Boolean
 compatibleArrayDimensions(size_t constraintArrayDimensionsSize,
                           const UA_UInt32 *constraintArrayDimensions,
                           size_t testArrayDimensionsSize,
                           const UA_UInt32 *testArrayDimensions);
-
-UA_Boolean
-compatibleValueArrayDimensions(const UA_Variant *value, size_t targetArrayDimensionsSize,
-                               const UA_UInt32 *targetArrayDimensions);
 
 UA_Boolean
 compatibleValueRankArrayDimensions(UA_Server *server,
@@ -1321,6 +1380,43 @@ addNode(UA_Server *server, const UA_NodeClass nodeClass,
         const UA_QualifiedName browseName, const UA_NodeId typeDefinition,
         const void *attr, const UA_DataType *attributeType,
         void *nodeContext, UA_NodeId *outNewNodeId);
+
+typedef UA_StatusCode
+(*UA_InstantiateChild)(UA_Server *server, const UA_NodeId *parent,
+                       const UA_ReferenceDescription *child);
+
+UA_StatusCode
+copyChildren(UA_Server *server, const UA_NodeId *source, const UA_NodeId *destination,
+             UA_InstantiateChild instantiate);
+
+UA_StatusCode
+instantiateNewChild(UA_Server *server, const UA_NodeId *parent,
+                    const UA_ReferenceDescription *child,
+                    const UA_CallbackValueSource *valueSource);
+
+UA_StatusCode
+instantiateDeclaredChild(UA_Server *server,
+                         const UA_NodeId *destinationNodeId,
+                         const UA_ReferenceDescription *rd);
+
+UA_StatusCode
+getNodeForCallbackEdit(UA_Server *server, const UA_NodeId *id, UA_UInt32 classes,
+                       UA_NodeLockMask fields, UA_Boolean lock, UA_Node **out);
+
+void
+installCallbackValueSource(UA_VariableNode *vn, UA_CallbackValueSource source);
+
+UA_StatusCode
+recursiveCallConstructors(UA_Server *server, const UA_NodeId *nodeId,
+                          const UA_Node *type);
+
+/* Undo registration internally. With a driver, preserve transferred roots. */
+UA_StatusCode
+rollbackNode(UA_Server *server, UA_NodeId nodeId, const UA_Driver *driver);
+
+UA_StatusCode
+finishMethodNode(UA_Server *server, const UA_MethodNode *method,
+                 const UA_NodeId *declarationId);
 
 UA_StatusCode
 addMethodNode(UA_Server *server, UA_Boolean lock,

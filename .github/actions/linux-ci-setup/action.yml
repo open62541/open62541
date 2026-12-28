@@ -5,6 +5,9 @@ description: >
   already, because this is a local action.
 
 inputs:
+  enable-i386:
+    description: "Enable i386 packages before fetching the package indexes."
+    default: "false"
   extra-deps:
     description: >
       Shell snippet installing the additional packages a specific job needs.
@@ -29,13 +32,14 @@ runs:
         echo "New IPv6 status on eth0: $IPV6"
         [ "$IPV6" = "0" ] || { echo "Failed to enable IPv6 on eth0"; exit 1; }
 
+    - name: Enable i386 packages
+      if: inputs.enable-i386 == 'true'
+      shell: bash
+      run: sudo dpkg --add-architecture i386
+
     - name: Install Dependencies
       shell: bash
       run: |
-        # A mirror can briefly serve a package index from a different publication.
-        update_index() {
-          sudo apt-get -o Acquire::http::No-Cache=true update
-        }
-        update_index || { sleep 30; update_index; } || { sleep 90; update_index; }
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake curl libcap2-bin pkg-config libssl-dev python3-sphinx check libxml2-dev libpcap-dev libreadline-dev
+        bash tools/ci/linux/update_package_index.sh
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake curl libcap2-bin pkg-config libssl-dev python3-sphinx check libxml2-dev libpcap-dev libreadline-dev libcrypt-dev
         ${{ inputs.extra-deps }}

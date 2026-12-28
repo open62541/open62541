@@ -467,7 +467,9 @@ signCreateSessionResponse(UA_Server *server, UA_SecureChannel *channel,
      * ignore the value. */
     if(!sp->secureChannelEnhancements)
         retval = UA_String_copy(&signAlg->uri, &signatureData->algorithm);
-    retval |= UA_ByteString_allocBuffer(&signatureData->signature, signatureSize);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = UA_ByteString_allocBuffer(&signatureData->signature,
+                                           signatureSize);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
@@ -613,9 +615,10 @@ addEphemeralKeyAdditionalHeader(UA_Server *server, UA_Session *session,
     }
 
     /* Generate the ephemeral key and signature */
-    res |= sp->generateEphemeralKey(sp, spContext, &ephKey.publicKey);
-    res |= sp->asymSignatureAlgorithm.sign(sp, spContext, &ephKey.publicKey,
-                                           &ephKey.signature);
+    res = sp->generateEphemeralKey(sp, spContext, &ephKey.publicKey);
+    if(res == UA_STATUSCODE_GOOD)
+        res = sp->asymSignatureAlgorithm.sign(sp, spContext, &ephKey.publicKey,
+                                              &ephKey.signature);
 
     /* Add the EphemeralKey to the map (deep copy) */
     if(res == UA_STATUSCODE_GOOD)
@@ -647,17 +650,8 @@ purgeOldestUnactivatedSession(UA_Server *server) {
     return true;
 }
 
-/* A network request supplies its timeout and gets an authentication token.
- * A local session is activated here and can only be looked up by session id. */
 static UA_StatusCode
-createSession(UA_Server *server, UA_SecureChannel *channel,
-              const UA_CreateSessionRequest *request, void *context, UA_Session **session) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    if(server->state == UA_LIFECYCLESTATE_STOPPING ||
-       (request && server->state == UA_LIFECYCLESTATE_STOPPED))
-        return UA_STATUSCODE_BADSHUTDOWN;
-
+ensureSessionCapacity(UA_Server *server, UA_SecureChannel *channel) {
     if(server->config.maxSessions != 0 &&
        server->sessionCount >= server->config.maxSessions &&
        !purgeOldestUnactivatedSession(server)) {
@@ -678,6 +672,27 @@ createSession(UA_Server *server, UA_SecureChannel *channel,
         }
         return UA_STATUSCODE_BADTOOMANYSESSIONS;
     }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* A network request supplies its timeout and gets an authentication token.
+ * A local session is activated here and can only be looked up by session id. */
+static UA_StatusCode
+createSession(UA_Server *server, UA_SecureChannel *channel,
+              const UA_CreateSessionRequest *request, void *context,
+              const UA_KeyValueMap *attributes, UA_Session **session) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    if(server->state == UA_LIFECYCLESTATE_STOPPING ||
+       (request && server->state == UA_LIFECYCLESTATE_STOPPED))
+        return UA_STATUSCODE_BADSHUTDOWN;
+
+    /* Reject excess network requests before allocating a session. */
+    if(request) {
+        UA_StatusCode res = ensureSessionCapacity(server, channel);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
+    }
 
     session_list_entry *newentry = (session_list_entry*)
         UA_calloc(1, sizeof(session_list_entry));
@@ -687,10 +702,26 @@ createSession(UA_Server *server, UA_SecureChannel *channel,
     /* Initialize the Session */
     UA_Session *created = &newentry->session;
     UA_Session_init(created);
+    created->context = context;
+
+    /* Only reclaim a pending client's slot once the local session is ready.
+     * Invalid attributes must leave existing sessions untouched. */
+    if(!request) {
+        UA_StatusCode res = UA_STATUSCODE_GOOD;
+        if(attributes)
+            res = UA_Session_initAttributes(server, created, attributes);
+        if(res == UA_STATUSCODE_GOOD)
+            res = ensureSessionCapacity(server, NULL);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_Session_clear(created, server);
+            UA_free(newentry);
+            return res;
+        }
+    }
+
     do {
         created->sessionId = UA_NODEID_GUID(1, UA_Guid_random());
     } while(ZIP_FIND(UA_SessionIdTree, &server->sessionsById, &created->sessionId));
-    created->context = context;
     if(request) {
         do {
             created->authenticationToken = UA_NODEID_GUID(1, UA_Guid_secureRandom());
@@ -737,16 +768,17 @@ UA_StatusCode
 UA_Session_create(UA_Server *server, UA_SecureChannel *channel,
                   const UA_CreateSessionRequest *request, UA_Session **session) {
     UA_assert(request);
-    return createSession(server, channel, request, NULL, session);
+    return createSession(server, channel, request, NULL, NULL, session);
 }
 
 UA_StatusCode
-UA_Server_createSession(UA_Server *server, void *sessionContext, UA_NodeId *outSessionId) {
-    if(!server || !outSessionId)
+UA_Server_createSession(UA_Server *server, void *sessionContext,
+                        const UA_KeyValueMap *attributes, UA_NodeId *outSessionId) {
+    if(!server || !outSessionId || (attributes && attributes->mapSize && !attributes->map))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_Session *session;
-    UA_StatusCode res = createSession(server, NULL, NULL, sessionContext, &session);
+    UA_StatusCode res = createSession(server, NULL, NULL, sessionContext, attributes, &session);
     if(res == UA_STATUSCODE_GOOD)
         *outSessionId = session->sessionId; /* Guid NodeId */
     unlockServer(server);
@@ -1068,17 +1100,17 @@ checkCertificateSignature(const UA_Server *server, const UA_SecurityPolicy *toke
         return UA_STATUSCODE_BADAPPLICATIONSIGNATUREINVALID;
     }
 
-    /* Data to verify is calculated by appending the serverNonce to the local
-     * certificate */
-    const UA_ByteString *localCertificate = &tokenSp->localCertificate;
+    /* The client signs the leaf certificate followed by the server nonce. */
+    UA_ByteString localCertificate = getLeafCertificate(tokenSp->localCertificate);
     UA_ByteString dataToVerify;
-    size_t dataToVerifySize = localCertificate->length + serverNonce->length;
+    size_t dataToVerifySize = localCertificate.length + serverNonce->length;
     UA_StatusCode res = UA_ByteString_allocBuffer(&dataToVerify, dataToVerifySize);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    memcpy(dataToVerify.data, localCertificate->data, localCertificate->length);
-    memcpy(dataToVerify.data + localCertificate->length, serverNonce->data, serverNonce->length);
+    if(localCertificate.length > 0)
+        memcpy(dataToVerify.data, localCertificate.data, localCertificate.length);
+    memcpy(dataToVerify.data + localCertificate.length, serverNonce->data, serverNonce->length);
 
  check_certificate:
     res = tokenSp->asymSignatureAlgorithm.
@@ -1097,8 +1129,8 @@ checkCertificateSignature(const UA_Server *server, const UA_SecurityPolicy *toke
      * ApplicationInstanceCertificate of the server (maybe it was in the
      * EndpointDescription) or not. If the MessageSecurityMode is #None, then
      * retry with an empty server certificate. */
-    if(res != UA_STATUSCODE_GOOD && localCertificate->length > 0 && allowEmptyLocalCert) {
-        localCertificate = &UA_BYTESTRING_NULL;
+    if(res != UA_STATUSCODE_GOOD && localCertificate.length > 0 && allowEmptyLocalCert) {
+        localCertificate = UA_BYTESTRING_NULL;
         dataToVerify = *serverNonce;
         goto check_certificate;
     }
@@ -1165,20 +1197,26 @@ selectTokenPolicy(UA_Server *server, UA_SecureChannel *channel,
         UA_AnonymousIdentityToken *token = (UA_AnonymousIdentityToken*)
             identityToken->content.decoded.data;
 
-        /* In setCurrentEndpointsArray we prepend the PolicyId with the
-         * SecurityMode of the endpoint and the postfix of the
-         * SecurityPolicyUri to make it unique. Check the PolicyId. */
-        if(pol->policyId.length > token->policyId.length)
-            continue;
-        UA_String policyPrefix = token->policyId;
-        policyPrefix.length = pol->policyId.length;
-        if(!UA_String_equal(&policyPrefix, &pol->policyId))
-            continue;
-
-        /* Get the SecurityPolicy for the endpoint from the postfix */
-        UA_String utPolPostfix = securityPolicyUriPostfix(token->policyId);
-        UA_SecurityPolicy *candidateSp =
-            getSecurityPolicyByPostfix(server, utPolPostfix);
+        UA_SecurityPolicy *candidateSp;
+        if(ed->userIdentityTokensSize > 0) {
+            /* Manually configured IDs are opaque and advertised verbatim,
+             * even when they contain a '#'. */
+            if(!UA_String_equal(&token->policyId, &pol->policyId))
+                continue;
+            candidateSp = pol->securityPolicyUri.length > 0 ?
+                getSecurityPolicyByUri(server, &pol->securityPolicyUri) :
+                channel->securityPolicy;
+        } else {
+            /* GetEndpoints appends the mode and policy to generated IDs. */
+            if(pol->policyId.length > token->policyId.length)
+                continue;
+            UA_String policyPrefix = token->policyId;
+            policyPrefix.length = pol->policyId.length;
+            if(!UA_String_equal(&policyPrefix, &pol->policyId))
+                continue;
+            UA_String postfix = securityPolicyUriPostfix(token->policyId);
+            candidateSp = getSecurityPolicyByPostfix(server, postfix);
+        }
         if(!candidateSp) {
             UA_LOG_WARNING_SESSION(server->config.logging, session,
                                    "ActivateSession: The UserTokenPolicy of "
@@ -1654,8 +1692,9 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
 
     /* Generate a new session nonce for the next time ActivateSession is called */
     rh->serviceResult = UA_Session_generateNonce(session);
-    rh->serviceResult |= UA_ByteString_copy(&session->serverNonce,
-                                            &resp->serverNonce);
+    if(rh->serviceResult == UA_STATUSCODE_GOOD)
+        rh->serviceResult = UA_ByteString_copy(&session->serverNonce,
+                                               &resp->serverNonce);
     if(rh->serviceResult != UA_STATUSCODE_GOOD) {
         UA_Session_detachFromSecureChannel(server, session);
         UA_LOG_ERROR_SESSION(server->config.logging, session,
@@ -1670,7 +1709,7 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
          * Session. If it is not specified the Server shall keep using the
          * current localeIds for the Session. */
         UA_String *tmpLocaleIds;
-        rh->serviceResult |=
+        rh->serviceResult =
             UA_Array_copy(req->localeIds, req->localeIdsSize,
                           (void**)&tmpLocaleIds, &UA_TYPES[UA_TYPES_STRING]);
         if(rh->serviceResult != UA_STATUSCODE_GOOD) {

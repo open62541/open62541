@@ -2500,7 +2500,10 @@ START_TEST(AddConnectionRejectsRemotelyReplacedInputArguments) {
     request.inputArgumentsSize = 1;
     request.inputArguments = &input;
     UA_CallMethodResult result = UA_Server_call(server, &request);
-    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADTYPEMISMATCH);
+    /* Call validates against the frozen signature before invoking AddConnection. */
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDARGUMENT);
+    ck_assert_uint_eq(result.inputArgumentResultsSize, 1);
+    ck_assert_uint_eq(result.inputArgumentResults[0], UA_STATUSCODE_BADTYPEMISMATCH);
     UA_CallMethodResult_clear(&result);
 }
 END_TEST

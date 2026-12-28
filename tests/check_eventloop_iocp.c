@@ -29,8 +29,7 @@ static size_t clientClosing;
 static void
 stopAndFreeEventLoop(void) {
     el->stop(el);
-    for(size_t i = 0;
-        i < 2000 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
@@ -180,7 +179,7 @@ START_TEST(tcpRefusedConnectCompletion) {
 
     serverPort = reserveTcpPort();
     (void)openTcpClient(tcpScaleCallback);
-    for(size_t i = 0; i < 500 && clientClosing == 0; i++)
+    while(clientClosing == 0)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(clientEstablished, 0);
     ck_assert_uint_eq(clientClosing, 1);
@@ -288,8 +287,7 @@ START_TEST(tcpImmediateSendFailure) {
     ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(openTcpListener(tcpScaleCallback), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(openTcpClient(tcpScaleCallback), UA_STATUSCODE_GOOD);
-    for(size_t i = 0;
-        i < 500 && (clientEstablished < 1 || serverAccepted < 1); i++)
+    while(clientEstablished < 1 || serverAccepted < 1)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(clientEstablished, 1);
     ck_assert_uint_eq(serverAccepted, 1);
@@ -306,7 +304,7 @@ START_TEST(tcpImmediateSendFailure) {
     ck_assert_uint_ne(result, UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(message.data, NULL);
 
-    for(size_t i = 0; i < 500 && clientClosing == 0; i++)
+    while(clientClosing == 0)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(clientClosing, 1);
     stopAndFreeEventLoop();
@@ -358,8 +356,7 @@ START_TEST(tcpHardBackpressure) {
     ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(openTcpListener(tcpScaleCallback), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(openTcpClient(tcpScaleCallback), UA_STATUSCODE_GOOD);
-    for(size_t i = 0;
-        i < 1000 && (clientEstablished < 1 || serverAccepted < 1); i++)
+    while(clientEstablished < 1 || serverAccepted < 1)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(clientEstablished, 1);
     ck_assert_uint_eq(serverAccepted, 1);
@@ -499,8 +496,7 @@ START_TEST(udpOverlappedBurst) {
         ck_assert_ptr_eq(message.data, NULL);
     }
 
-    for(size_t i = 0;
-        i < 2000 && udpMessagesReceived < UDP_BURST_MESSAGES; i++)
+    while(udpMessagesReceived < UDP_BURST_MESSAGES)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(udpMessagesReceived, UDP_BURST_MESSAGES);
     stopAndFreeEventLoop();
@@ -536,7 +532,7 @@ START_TEST(udpImmediateSendFailure) {
     ck_assert_uint_ne(result, UA_STATUSCODE_GOOD);
     ck_assert_ptr_eq(message.data, NULL);
 
-    for(size_t i = 0; i < 100 && clientClosing == 0; i++)
+    while(clientClosing == 0)
         ck_assert_uint_eq(el->run(el, 10), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(clientClosing, 1);
     stopAndFreeEventLoop();

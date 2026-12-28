@@ -127,8 +127,8 @@ typedef struct {
 static void
 drive(UA_Client *client, DriveState *s, UA_UInt32 maxIter,
       volatile UA_UInt32 *until, UA_UInt32 target) {
-    for(UA_UInt32 i = 0; i < maxIter; i++) {
-        if(until && *until >= target)
+    for(UA_UInt32 i = 0; !until || *until < target; i++) {
+        if(!until && i >= maxIter)
             break;
 
         if(server && !serverFrozen)
@@ -228,7 +228,7 @@ START_TEST(Client_reconnect_full) {
     /* Graceful shutdown: pump the disconnect so UA_Client_delete does not block
      * (the close handshake needs the server to be iterated). */
     UA_Client_disconnectAsync(client);
-    for(int k = 0; k < 200; k++) {
+    while(true) {
         UA_SecureChannelState ch = UA_SECURECHANNELSTATE_CLOSED;
         UA_Client_getState(client, &ch, NULL, NULL);
         if(ch == UA_SECURECHANNELSTATE_CLOSED)
@@ -245,7 +245,6 @@ END_TEST
 int main(void) {
     Suite *s = suite_create("Client Reconnect");
     TCase *tc = tcase_create("Reconnect");
-    tcase_set_timeout(tc, 30);
     tcase_add_test(tc, Client_reconnect_full);
     suite_add_tcase(s, tc);
 

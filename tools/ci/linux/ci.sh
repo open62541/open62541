@@ -245,6 +245,10 @@ function unit_tests {
         if [ $tcc_recent = 1 ]; then
             MULTITHREADING=100
         fi
+        if [ "${TCC_REQUIRE_MULTITHREADING:-0}" = "1" ] && [ "$MULTITHREADING" -ne 100 ]; then
+            echo "This TCC job requires UA_MULTITHREADING=100" >&2
+            return 1
+        fi
     else
         MULTITHREADING=100
     fi
@@ -623,6 +627,7 @@ function unit_tests_encryption {
     cmake -DCMAKE_BUILD_TYPE=Debug \
           -DUA_BUILD_EXAMPLES=ON \
           -DUA_ENABLE_DRIVER_GDS_RECEIVER=ON \
+          -DUA_ENABLE_MALLOC_SINGLETON=ON \
           -DUA_BUILD_UNIT_TESTS=ON \
           -DUA_ENABLE_COVERAGE=ON \
           -DUA_ENABLE_ENCRYPTION=$1 \

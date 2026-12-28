@@ -8,6 +8,9 @@
 #include "server/ua_server_internal.h"
 #include "server/ua_services.h"
 #include "server/ua_subscription.h"
+#ifdef UA_ENABLE_RBAC
+#include "test_helpers_rbac.h"
+#endif
 
 #include <check.h>
 #include <math.h>
@@ -2279,6 +2282,78 @@ START_TEST(Server_subscriptionRecoverableWithOverride) {
     createSession();
 }END_TEST
 
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+/* An event for the MonitoredItem of a detached Subscription (no session) is
+ * not evaluated. The Notification must not be leaked. */
+START_TEST(Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak) {
+    createSubscription();
+
+    /* Create a MonitoredItem for events on the Server object */
+    UA_SimpleAttributeOperand selectClause;
+    UA_SimpleAttributeOperand_init(&selectClause);
+    selectClause.typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
+    UA_QualifiedName browsePath = UA_QUALIFIEDNAME(0, "Message");
+    selectClause.browsePath = &browsePath;
+    selectClause.browsePathSize = 1;
+    selectClause.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_EventFilter filter;
+    UA_EventFilter_init(&filter);
+    filter.selectClauses = &selectClause;
+    filter.selectClausesSize = 1;
+
+    UA_MonitoredItemCreateRequest item;
+    UA_MonitoredItemCreateRequest_init(&item);
+    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
+    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
+    UA_ExtensionObject_setValueNoDelete(&item.requestedParameters.filter, &filter,
+                                        &UA_TYPES[UA_TYPES_EVENTFILTER]);
+
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subscriptionId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_SERVER;
+    request.itemsToCreateSize = 1;
+    request.itemsToCreate = &item;
+
+    UA_CreateMonitoredItemsResponse response;
+    UA_CreateMonitoredItemsResponse_init(&response);
+    lockServer(server);
+    callAsSession(session, Service_CreateMonitoredItems, &request, &response);
+    unlockServer(server);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(response.resultsSize, 1);
+    ck_assert_uint_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+
+    /* Detach the Subscription by timing out the Session */
+    lockServer(server);
+    session->validTill = UA_DateTime_nowMonotonic() - UA_DATETIME_SEC;
+    cleanupSessions(server, UA_DateTime_nowMonotonic());
+    UA_Subscription *sub = getSubscriptionById(server, subscriptionId);
+    unlockServer(server);
+    session = NULL;
+    ck_assert_ptr_ne(sub, NULL);
+    ck_assert_ptr_eq(sub->session, NULL);
+    UA_MonitoredItem *mon = ZIP_ROOT(&sub->monitoredItemsById);
+    ck_assert_ptr_ne(mon, NULL);
+
+    /* Deliver an event to the MonitoredItem and count the allocations */
+    ck_assert_uint_eq(mon->queueSize, 0);
+    startCountingAllocations();
+    UA_StatusCode res =
+        UA_Server_createEvent(server, UA_NS0ID(SERVER), UA_NS0ID(BASEEVENTTYPE), 100,
+                              UA_LOCALIZEDTEXT("en-US", "Detached"), NULL, NULL, NULL);
+    long liveAllocations = stopCountingAllocations();
+
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mon->queueSize, 0);
+    ck_assert_int_eq(liveAllocations, 0);
+}
+END_TEST
+#endif
+
 /* DataSource nodes with SamplingInterval=0 must use PUBLISH (periodic) sampling,
  * not EVENT (backpointer) sampling, because they are never written via the Write
  * service; tested with Server/ServerStatus/CurrentTime (i=2258). */
@@ -3006,6 +3081,93 @@ START_TEST(Server_monitoredItems_sameNode_list) {
     ck_assert_uint_eq(UA_Server_deleteMonitoredItem(server, ids[3]), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(nodeMonitoredItemCount(nodeId), 0);
 } END_TEST
+
+#ifdef UA_ENABLE_RBAC
+/* A write samples the zero-interval MonitoredItems of the node with the rights
+ * of the subscriber, not with those of the writer */
+static const struct {
+    UA_UInt32 subscriber;
+    UA_UInt32 writer;
+    UA_Boolean readable;
+} zeroIntervalCases[] = {
+    {UA_NS0ID_WELLKNOWNROLE_ANONYMOUS, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN, false},
+    {UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER, UA_NS0ID_WELLKNOWNROLE_OPERATOR, true}
+};
+
+START_TEST(Server_zeroIntervalItem_usesSubscriberRights) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Int32 val = 1;
+    UA_Variant_setScalar(&attr.value, &val, &UA_TYPES[UA_TYPES_INT32]);
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    UA_NodeId nodeId = UA_NODEID_STRING(1, "zeroInterval.var");
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, nodeId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "zeroInterval"), UA_NODEID_NULL, attr, NULL, NULL),
+        UA_STATUSCODE_GOOD);
+    const UA_PermissionType rw = UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ |
+        UA_PERMISSIONTYPE_WRITE;
+    UA_RolePermission rp[4] = {
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_ANONYMOUS), UA_PERMISSIONTYPE_BROWSE},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_AUTHENTICATEDUSER),
+         UA_PERMISSIONTYPE_BROWSE | UA_PERMISSIONTYPE_READ},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_OPERATOR), rw},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN), rw}};
+    ck_assert_uint_eq(UA_Server_setNodeRolePermissions(server, nodeId, 4, rp,
+                                                       false, NULL), UA_STATUSCODE_GOOD);
+    UA_NodeId role = UA_NODEID_NUMERIC(0, zeroIntervalCases[_i].subscriber);
+    rbacSetRoles(server, &session->sessionId, 1, &role);
+    UA_Session *writer =
+        rbacSession(server, NULL, UA_NODEID_NUMERIC(0, zeroIntervalCases[_i].writer));
+
+    UA_StatusCode res;
+    UA_MonitoredItem *mon = rbacMonitor(server, session, nodeId, UA_ATTRIBUTEID_VALUE,
+                                        NULL, &res);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mon->samplingType, UA_MONITOREDITEMSAMPLINGTYPE_EVENT);
+
+    /* The initial sample, the write of the writer and of the local admin */
+    for(UA_Int32 i = 1; i <= 3; i++) {
+        UA_Variant v;
+        UA_Variant_setScalar(&v, &i, &UA_TYPES[UA_TYPES_INT32]);
+        if(i == 2) {
+            UA_WriteValue wv;
+            UA_WriteValue_init(&wv);
+            wv.nodeId = nodeId;
+            wv.attributeId = UA_ATTRIBUTEID_VALUE;
+            wv.value.hasValue = true;
+            wv.value.value = v;
+            res = UA_STATUSCODE_BADINTERNALERROR;
+            lockServer(server);
+            ck_assert_uint_eq(pushSession(server, writer), UA_STATUSCODE_GOOD);
+            Operation_Write(server, &wv, &res, UA_WRITE_SERVICE);
+            popSession(server);
+            unlockServer(server);
+            ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        } else if(i == 3) {
+            ck_assert_uint_eq(UA_Server_writeValue(server, nodeId, v), UA_STATUSCODE_GOOD);
+        }
+        UA_DataValue dv;
+        lockServer(server);
+        UA_DataValue_copy(&TAILQ_LAST(&mon->queue, NotificationQueue)->data.dataChange.value,
+                          &dv);
+        unlockServer(server);
+        if(zeroIntervalCases[_i].readable) {
+            ck_assert(dv.hasValue);
+            ck_assert_int_eq(*(UA_Int32*)dv.value.data, i);
+        } else {
+            ck_assert(!dv.hasValue);
+            ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADUSERACCESSDENIED);
+        }
+        UA_DataValue_clear(&dv);
+    }
+
+    lockServer(server);
+    UA_Server_closeSession(server, &writer->sessionId);
+    unlockServer(server);
+} END_TEST
+#endif /* UA_ENABLE_RBAC */
+
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Server Subscription");
     TCase *tc_server = tcase_create("Server Subscription Basic");
@@ -3070,6 +3232,13 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_server, Server_firstPublishingCycleNotBatched);
     tcase_add_test(tc_server, Server_dataSourceSamplingIntervalZero);
     tcase_add_test(tc_server, Server_monitoredItems_sameNode_list);
+#if defined(UA_ENABLE_SUBSCRIPTIONS_EVENTS) && defined(UA_ENABLE_MALLOC_SINGLETON)
+    tcase_add_test(tc_server, Server_eventMonitoredItemOfDetachedSubscriptionDoesNotLeak);
+#endif
+#ifdef UA_ENABLE_RBAC
+    tcase_add_loop_test(tc_server, Server_zeroIntervalItem_usesSubscriberRights, 0,
+                        sizeof(zeroIntervalCases) / sizeof(zeroIntervalCases[0]));
+#endif
     suite_add_tcase(s, tc_server);
 
     return s;

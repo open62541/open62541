@@ -45,7 +45,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # overwritten with more detailed information if git is available.
 set(OPEN62541_VER_MAJOR 1)
 set(OPEN62541_VER_MINOR 5)
-set(OPEN62541_VER_PATCH 10)
+set(OPEN62541_VER_PATCH 11)
 set(OPEN62541_VER_LABEL "") # like "-rc1" or "-g4538abcd" or "-g4538abcd-dirty"
 set(OPEN62541_VER_COMMIT "unknown-commit")
 
@@ -661,6 +661,16 @@ endif()
 #####################
 # Compiler Settings #
 #####################
+
+# The C++ example (examples/server.cpp) checks that the public headers can be
+# used from C++.
+if(UA_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING AND NOT UA_FORCE_32BIT)
+    include(CheckLanguage)
+    check_language(CXX)
+    if(CMAKE_CXX_COMPILER)
+        enable_language(CXX)
+    endif()
+endif()
 
 # Check if a C compiler flag is supported and add it (if supported)
 # Taken from https://stackoverflow.com/a/33266748

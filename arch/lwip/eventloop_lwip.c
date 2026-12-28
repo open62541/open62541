@@ -1059,18 +1059,33 @@ int UA_EventLoopLWIP_pipe(UA_FD fds[2]) {
     inaddr.sin_port = 0;
 
     UA_FD lst = UA_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    UA_bind(lst, (struct sockaddr *)&inaddr, sizeof(inaddr));
-    UA_listen(lst, 1);
+    if(lst == UA_INVALID_FD)
+        return -1;
 
     struct sockaddr_storage addr;
     memset(&addr, 0, sizeof(addr));
     socklen_t len = sizeof(addr);
-    UA_getsockname(lst, (struct sockaddr*)&addr, &len);
+    if(UA_bind(lst, (struct sockaddr*)&inaddr, sizeof(inaddr)) != 0 ||
+       UA_listen(lst, 1) != 0 ||
+       UA_getsockname(lst, (struct sockaddr*)&addr, &len) != 0) {
+        UA_close(lst);
+        return -1;
+    }
 
     fds[0] = UA_socket(AF_INET, SOCK_STREAM, 0);
-    int err = UA_connect(fds[0], (struct sockaddr*)&addr, len);
+    if(fds[0] == UA_INVALID_FD ||
+       UA_connect(fds[0], (struct sockaddr*)&addr, len) != 0) {
+        if(fds[0] != UA_INVALID_FD)
+            UA_close(fds[0]);
+        UA_close(lst);
+        return -1;
+    }
     fds[1] = UA_accept(lst, 0, 0);
     UA_close(lst);
+    if(fds[1] == UA_INVALID_FD) {
+        UA_close(fds[0]);
+        return -1;
+    }
 
     UA_EventLoopLWIP_setNoSigPipe(fds[0]);
     UA_EventLoopLWIP_setReusable(fds[0]);
@@ -1078,7 +1093,7 @@ int UA_EventLoopLWIP_pipe(UA_FD fds[2]) {
     UA_EventLoopLWIP_setNoSigPipe(fds[1]);
     UA_EventLoopLWIP_setReusable(fds[1]);
     UA_EventLoopLWIP_setNonBlocking(fds[1]);
-    return err;
+    return 0;
 }
 
 void

@@ -82,7 +82,7 @@ sendEthernetPacket(UA_String address) {
     ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
     retVal = UA_Server_enablePubSubConnection(server, connectionId);
     ck_assert_uint_eq(retVal, UA_STATUSCODE_GOOD);
-    for(size_t i = 0; i < 100 && connection->sendChannel == 0; ++i)
+    while(connection->sendChannel == 0)
         UA_Server_run_iterate(server, false);
     ck_assert(connection->sendChannel != 0);
 

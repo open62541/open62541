@@ -63,7 +63,7 @@ typedef enum {
     UA_TIMERPOLICY_CURRENTTIME = 1, /* Repeated timer. Upon cycle miss, execute
                                      * "now" and wait exactly for the interval
                                      * until the next execution (new basetime). */
-    UA_TIMERPOLICY_BASETIME = 2,    /* Repeated timer. Upon cycle miss, execute
+    UA_TIMERPOLICY_BASETIME = 2     /* Repeated timer. Upon cycle miss, execute
                                      * "now" and fall back into the regular
                                      * cycle from the original basetime (the
                                      * next execution might come after less
@@ -589,9 +589,16 @@ UA_EventLoop_new_GLib(const UA_Logger *logger, void *glibMainContext);
  * The `openConnection` callback is used to create both client and server
  * sockets. A server socket listens and accepts incoming connections (creates an
  * active connection). This is distinguished by the key-value parameters passed
- * to `openConnection`. Note that a single call to `openConnection` for a server
- * connection may actually create multiple connections (one per hostname /
- * device).
+ * to `openConnection`. A single call can create multiple server sockets.
+ *
+ * For each configured hostname, the POSIX connection manager attempts to
+ * listen on all resolved IPv4 and IPv6 addresses using the same port. With
+ * port 0, the operating system selects a port independently for each hostname.
+ * If the selected port is already in use on another address, up to five
+ * candidate ports are tried. Partial success is allowed. The connection
+ * manager keeps all listeners successfully established on the final port
+ * and reports success if at least one listener was opened across all
+ * configured hostnames.
  *
  * The `connectionCallback` of the server socket and `context` of the server
  * socket is reused for each new connection. But the key-value parameters for
@@ -672,6 +679,15 @@ UA_ConnectionManager_new_WIN32_TCP(const UA_String eventSourceName);
  * ~~~~~~~~~~~~~~~~~~~~~~
  * Manages UDP connections. This should be available for all architectures. The
  * configuration parameters have to set before calling _start to take effect.
+ *
+ * For each configured hostname, the POSIX connection manager attempts to
+ * listen on all resolved IPv4 and IPv6 addresses using the same port. With
+ * port 0, the operating system selects a port independently for each hostname.
+ * If the selected port is already in use on another address, up to five
+ * candidate ports are tried. Partial success is allowed. The connection
+ * manager keeps all listeners successfully established on the final port
+ * and reports success if at least one listener was opened across all
+ * configured hostnames.
  *
  * **Configuration parameters for the ConnectionManager (set before start)**
  *
@@ -1046,10 +1062,13 @@ UA_ConnectionManager_new_HTTP(const UA_String eventSourceName,
  * 0:send-max-message-size [uint32]
  *    Maximum size of one outgoing WebSocket message. Zero or omission means
  *    unlimited. For ``opcua+uacp`` this is the negotiated send buffer size.
+ *    ``allocNetworkBuffer`` returns BadOutOfRange for larger requests.
  *
  * 0:send-max-queue-size [uint32]
  *    Maximum total payload size queued for sending on one connection. Zero or
- *    omission means unlimited.
+ *    omission means unlimited. ``sendWithConnection`` returns BadOutOfRange
+ *    if the message alone exceeds the limit and BadWouldBlock if queued
+ *    messages leave too little space. Both errors consume the buffer.
  *
  * 0:validate [boolean]
  *    Validate parameters without opening a connection.

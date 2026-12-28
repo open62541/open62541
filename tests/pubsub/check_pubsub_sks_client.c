@@ -448,9 +448,9 @@ addSubscriber(UA_Server *server) {
     targetVars->attributeId = UA_ATTRIBUTEID_VALUE;
     targetVars->targetNodeId = newNode;
 
-    retval = UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                           readerConfig.dataSetMetaData.fieldsSize,
-                                                           targetVars);
+    retval = UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                       readerConfig.dataSetMetaData.fieldsSize,
+                                                       targetVars);
 
     UA_free(targetVars);
     UA_free(readerConfig.dataSetMetaData.fields);

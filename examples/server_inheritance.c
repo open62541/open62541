@@ -196,13 +196,20 @@ createCustomInheritance(UA_Server *server) {
     oAttr = UA_ObjectAttributes_default;
     oAttr.description = UA_LOCALIZEDTEXT("en-US", "A red lamp");
     oAttr.displayName = UA_LOCALIZEDTEXT("en-US", "LampRed");
-    UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT,
-                            UA_NODEID_NUMERIC(1, 30100),
-                            UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
-                            UA_QUALIFIEDNAME(1, "LampRed"),
-                            UA_NODEID_NUMERIC(1, 30000),
-                            (const UA_NodeAttributes*)&oAttr,
-                            &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
+    UA_StatusCode res =
+        UA_Server_addNode_begin(server, UA_NODECLASS_OBJECT,
+                                UA_NODEID_NUMERIC(1, 30100),
+                                UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
+                                UA_QUALIFIEDNAME(1, "LampRed"),
+                                UA_NODEID_NUMERIC(1, 30000),
+                                (const UA_NodeAttributes*)&oAttr,
+                                &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                       "Could not begin adding the LampRed node: %s",
+                       UA_StatusCode_name(res));
+        return;
+    }
 
     /* Now we can add the IsOn with our own node ID */
     vAttr = UA_VariableAttributes_default;
@@ -219,7 +226,11 @@ createCustomInheritance(UA_Server *server) {
      * remaining children and does some further initialization. It will not add
      * the IsNode child, since a child with the same browse name already
      * exists */
-    UA_Server_addNode_finish(server, UA_NODEID_NUMERIC(1, 30100));
+    res = UA_Server_addNode_finish(server, UA_NODEID_NUMERIC(1, 30100));
+    if(res != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                       "Could not finish adding the LampRed node: %s",
+                       UA_StatusCode_name(res));
 }
 
 int main(void) {

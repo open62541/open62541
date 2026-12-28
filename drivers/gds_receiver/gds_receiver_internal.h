@@ -51,13 +51,15 @@ typedef struct ChannelMetadata {
     UA_ByteString certificate;
 } ChannelMetadata;
 
-/* The CSR of the last CreateSigningRequest for a certificate type. The
+/* The last CSR for a certificate type, if it generated a new key. The
  * SecurityPolicies keep the private key of the CSR until a certificate for it
  * is applied. The CSR is independent of the transactions. */
 typedef struct UA_GDSPendingCsr {
     LIST_ENTRY(UA_GDSPendingCsr) pointers;
     UA_NodeId certificateTypeId;
     UA_ByteString csr;
+    size_t policyUrisSize;
+    UA_String *policyUris; /* Policies that received the generated key */
 } UA_GDSPendingCsr;
 
 /* An open TrustList: the encoded snapshot of a read or the staged bytes of a
@@ -88,6 +90,9 @@ typedef struct {
 #define UA_GDSRECEIVER_TRUSTLISTS 2
 #define UA_GDSRECEIVER_METHODS 12
 
+/* PrivateKey formats that UpdateCertificate can accept: PEM and PKCS8 */
+#define UA_GDSRECEIVER_PRIVATEKEYFORMATS 2
+
 struct UA_GDSReceiverContext {
     UA_Driver drv;
     UA_Boolean initialized;
@@ -99,11 +104,18 @@ struct UA_GDSReceiverContext {
     LIST_HEAD(, ChannelMetadata) secureChannels;
     LIST_HEAD(, UA_GDSPendingCsr) pendingCsrs;
     size_t pendingDelayedCallbacks;
+    /* The PrivateKey formats that UpdateCertificate accepts. Bit i stands for
+     * the i-th known format. Set from the private-key-formats parameter. */
+    UA_Byte privateKeyFormats;
 };
 
 UA_StatusCode
 UA_GDSTransaction_init(UA_GDSTransaction *transaction, UA_Server *server,
                        const UA_NodeId sessionId);
+
+UA_CertificateGroup *
+UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
+                                      const UA_CertificateGroup *certGroup);
 
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
@@ -137,6 +149,13 @@ initNS0PushManagement(UA_GDSReceiverContext *ctx);
  * initNS0PushManagement wrote */
 UA_StatusCode
 clearNS0PushManagement(UA_GDSReceiverContext *ctx);
+
+/* Writes the PrivateKey formats that UpdateCertificate accepts to `formats`
+ * (UA_GDSRECEIVER_PRIVATEKEYFORMATS entries) and returns their number. The
+ * strings are static and must not be cleared. */
+size_t
+UA_GDSReceiver_getPrivateKeyFormats(const UA_GDSReceiverContext *ctx,
+                                    UA_String *formats);
 
 #ifdef UA_ENABLE_RBAC
 /* Restrict the GDS PushManagement methods to the SecurityAdmin role

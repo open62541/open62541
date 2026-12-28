@@ -755,13 +755,25 @@ UDP_registerListenSocket(UA_LWIPConnectionManager *pcm, UA_UInt16 port,
     /* Bind socket to the address */
     int ret = UA_bind(listenSocket, info->ai_addr, info->ai_addrlen);
 
-    /* Get the port being used if dynamic porting was used */
-    if(port == 0) {
-        struct sockaddr_in sin;
-        memset(&sin, 0, sizeof(sin));
-        socklen_t len = sizeof(sin);
-        UA_getsockname(listenSocket, (struct sockaddr *)&sin, &len);
-        port = ntohs(sin.sin_port);
+    /* Query the assigned port only after a successful bind. */
+    if(port == 0 && ret == 0) {
+        struct sockaddr_storage local;
+        memset(&local, 0, sizeof(local));
+        socklen_t len = sizeof(local);
+        if(UA_getsockname(listenSocket, (struct sockaddr*)&local, &len) != 0) {
+            UA_LOG_SOCKET_ERRNO_WRAP(
+                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                               "UDP %u\t| getsockname failed (%s)",
+                               (unsigned)listenSocket, errno_str));
+            UA_close(listenSocket);
+            return UA_STATUSCODE_BADCONNECTIONREJECTED;
+        }
+#if UA_IPV6
+        if(local.ss_family == AF_INET6)
+            port = ntohs(((struct sockaddr_in6*)&local)->sin6_port);
+        else
+#endif
+            port = ntohs(((struct sockaddr_in*)&local)->sin_port);
     }
 
     UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,

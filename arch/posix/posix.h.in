@@ -153,6 +153,7 @@ UA_UNLOCK(UA_Lock *lock) {
 static UA_INLINE void
 UA_LOCK_ASSERT(UA_Lock *lock) {
     UA_assert(lock->count > 0);
+    (void)lock;
 }
 
 #elif defined(UA_ARCHITECTURE_POSIX)
@@ -195,6 +196,7 @@ UA_UNLOCK(UA_Lock *lock) {
 static UA_INLINE void
 UA_LOCK_ASSERT(UA_Lock *lock) {
     UA_assert(lock->count > 0);
+    (void)lock;
 }
 
 #endif
