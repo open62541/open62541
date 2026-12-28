@@ -102,9 +102,7 @@ UA_GDSTransaction_findCertificateGroup(UA_GDSTransaction *transaction,
     return NULL;
 }
 
-/* Returns the staged CertificateGroup from the transaction. If absent,
- * it is created with a copy of the current TrustList. */
-static UA_CertificateGroup*
+UA_CertificateGroup *
 UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
                                       UA_Server *server,
                                       const UA_NodeId *certificateGroupId,

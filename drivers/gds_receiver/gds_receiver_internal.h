@@ -220,6 +220,14 @@ UA_GDSTransaction_init(UA_GDSTransaction *transaction,
                        const UA_NodeId sessionId,
                        const UA_NodeId *configurationId);
 
+/* Returns the staged CertificateGroup from the transaction. If absent,
+ * it is created with a copy of the current TrustList. */
+UA_CertificateGroup *
+UA_GDSTransaction_getCertificateGroup(UA_GDSTransaction *transaction,
+                                      UA_Server *server,
+                                      const UA_NodeId *certificateGroupId,
+                                      const UA_GDSCertificateGroupInfo *info);
+
 void
 UA_GDSTransaction_clear(UA_GDSTransaction *transaction);
 
