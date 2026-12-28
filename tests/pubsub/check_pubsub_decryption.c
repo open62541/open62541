@@ -231,6 +231,10 @@ newReaderGroupWithSecurity(UA_MessageSecurityMode mode) {
                                          &readerIdentifier);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 
+    /* Exercise decoding directly, without opening a transport. */
+    UA_DataSetReader *reader = UA_DataSetReader_find(getPSM(server), readerIdentifier);
+    ck_assert_ptr_nonnull(reader);
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
     return pMetaData->fields;
 }
 

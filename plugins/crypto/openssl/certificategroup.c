@@ -11,6 +11,7 @@
 #include <open62541/plugin/certificategroup_default.h>
 
 #if defined(UA_ENABLE_ENCRYPTION_OPENSSL) || defined(UA_ENABLE_ENCRYPTION_LIBRESSL)
+#include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
@@ -1237,6 +1238,9 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
     X509 *cert2 = NULL;
     X509_REQ *csr1 = NULL;
     X509_REQ *csr2 = NULL;
+    /* Probing the encoding and object type can report errors even on a
+     * successful match. Keep them out of the caller's error queue. */
+    ERR_set_mark();
     /* Try to read the certificate as PEM first */
     cert1 = PEM_read_bio_X509(dataBio1, NULL, 0, NULL);
     if(!cert1) {
@@ -1253,12 +1257,14 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
             csr1 = d2i_X509_REQ_bio(dataBio1, NULL);
         }
     }
+    ERR_pop_to_mark();
     if(!cert1 && !csr1) {
         BIO_free(dataBio1);
         BIO_free(dataBio2);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
+    ERR_set_mark();
     cert2 = PEM_read_bio_X509(dataBio2, NULL, 0, NULL);
     if(!cert2) {
         /* If PEM read fails, reset BIO and try reading as DER */
@@ -1274,6 +1280,7 @@ UA_CertificateUtils_comparePublicKeys(const UA_ByteString *certificate1,
             csr2 = d2i_X509_REQ_bio(dataBio2, NULL);
         }
     }
+    ERR_pop_to_mark();
     if(!cert2 && !csr2) {
         X509_free(cert1);
         X509_REQ_free(csr1);
@@ -1400,6 +1407,71 @@ UA_CertificateUtils_checkPrivateKey(const UA_ByteString *privateKey) {
         UA_STATUSCODE_GOOD : UA_STATUSCODE_BADSECURITYCHECKSFAILED;
     EVP_PKEY_free(pkey);
     return retval;
+}
+
+/* The public key required by an ApplicationCertificateType (Part 12, 7.8.4) */
+static UA_Boolean
+certificateTypeKey(const UA_NodeId *certificateTypeId,
+                   int *keyType, int *curveNid) {
+    if(certificateTypeId->namespaceIndex != 0 ||
+       certificateTypeId->identifierType != UA_NODEIDTYPE_NUMERIC)
+        return false;
+    *curveNid = NID_undef;
+    switch(certificateTypeId->identifier.numeric) {
+    case UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE:
+    case UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_RSA;
+        return true;
+    case UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_X9_62_prime256v1;
+        return true;
+    case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_secp384r1;
+        return true;
+    case UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_brainpoolP256r1;
+        return true;
+    case UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_EC;
+        *curveNid = NID_brainpoolP384r1;
+        return true;
+#ifdef EVP_PKEY_ED25519
+    case UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_ED25519;
+        return true;
+#endif
+#ifdef EVP_PKEY_ED448
+    case UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE:
+        *keyType = EVP_PKEY_ED448;
+        return true;
+#endif
+    default:
+        return false;
+    }
+}
+
+UA_StatusCode
+UA_CertificateUtils_checkCertificateType(const UA_ByteString *certificate,
+                                         const UA_NodeId *certificateTypeId) {
+    if(!certificate || !certificateTypeId)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    int keyType = EVP_PKEY_NONE;
+    int curveNid = NID_undef;
+    if(!certificateTypeKey(certificateTypeId, &keyType, &curveNid))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+
+    X509 *cert = UA_OpenSSL_LoadCertificate(certificate, EVP_PKEY_NONE);
+    if(!cert)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    EVP_PKEY *pkey = X509_get_pubkey(cert);
+    UA_Boolean matches = UA_OpenSSL_publicKeyMatches(pkey, keyType, curveNid);
+    EVP_PKEY_free(pkey);
+    X509_free(cert);
+    return matches ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCERTIFICATEINVALID;
 }
 
 UA_StatusCode

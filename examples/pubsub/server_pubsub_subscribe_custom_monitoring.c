@@ -145,8 +145,8 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId) {
         targetVars[i].targetNodeId = newNode;
     }
 
-    UA_Server_DataSetReader_createTargetVariables(server, dataSetReaderId,
-                                                  readerConfig.dataSetMetaData.fieldsSize, targetVars);
+    UA_Server_setDataSetReaderTargetVariables(server, dataSetReaderId,
+                                              readerConfig.dataSetMetaData.fieldsSize, targetVars);
     for(size_t i = 0; i < readerConfig.dataSetMetaData.fieldsSize; i++)
         UA_FieldTargetDataType_clear(&targetVars[i]);
 

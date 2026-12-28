@@ -70,8 +70,8 @@ newManager(UA_EventLoop *el, UA_Boolean http, UA_TlsConfig *config) {
 static void
 stopLoop(UA_EventLoop *el) {
     el->stop(el);
-    for(unsigned i = 0; i < 1000 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
-        el->run(el, 1);
+    while(el->state != UA_EVENTLOOPSTATE_STOPPED)
+        ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
     ck_assert_int_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
 }
 
@@ -147,8 +147,8 @@ openPeer(UA_ConnectionManager *cm, Peer *peer, const char *host) {
 }
 static void
 waitPeer(UA_EventLoop *el, Peer *peer) {
-    for(unsigned i = 0; i < 1000 && !peer->completed; i++)
-        el->run(el, 5);
+    while(!peer->completed)
+        ck_assert_uint_eq(el->run(el, 5), UA_STATUSCODE_GOOD);
     ck_assert(peer->completed);
 }
 

@@ -245,6 +245,10 @@ function unit_tests {
         if [ $tcc_recent = 1 ]; then
             MULTITHREADING=100
         fi
+        if [ "${TCC_REQUIRE_MULTITHREADING:-0}" = "1" ] && [ "$MULTITHREADING" -ne 100 ]; then
+            echo "This TCC job requires UA_MULTITHREADING=100" >&2
+            return 1
+        fi
     else
         MULTITHREADING=100
     fi

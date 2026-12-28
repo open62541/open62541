@@ -448,6 +448,56 @@ UA_EventLoopPOSIX_setNoSigPipe(UA_FD sockfd);
 UA_StatusCode
 UA_EventLoopPOSIX_setReusable(UA_FD sockfd);
 
+/* Set the port of an IPv4 or IPv6 address */
+static UA_INLINE void
+UA_EventLoopPOSIX_setPort(struct sockaddr *addr, UA_UInt16 port) {
+    if(addr->sa_family == AF_INET)
+        ((struct sockaddr_in*)addr)->sin_port = htons(port);
+    else if(addr->sa_family == AF_INET6)
+        ((struct sockaddr_in6*)addr)->sin6_port = htons(port);
+}
+
+/* Get the local port of a bound IPv4 or IPv6 socket. The port is only set if
+ * successful. Otherwise errno contains the reason. */
+UA_StatusCode
+UA_EventLoopPOSIX_getPort(UA_FD sockfd, UA_UInt16 *port);
+
+/* Bind a socket. bound is the number of sockets already bound in this attempt.
+ * For port 0, return the port chosen by the OS in port. Set addrInUse if
+ * the port is already in use for the address. */
+typedef UA_StatusCode
+(*UA_BindListenSocketCallback)(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
+                               UA_UInt16 *port, size_t bound, const void *listenArgs,
+                               UA_FD *outSocket, UA_Boolean *addrInUse);
+
+/* Optional for protocols that need to listen after binding. The caller
+ * retains ownership of the socket, including on failure. */
+typedef UA_StatusCode
+(*UA_ListenSocketCallback)(UA_POSIXConnectionManager *pcm, UA_FD fd,
+                           UA_Boolean *addrInUse);
+
+/* Register a bound socket and announce it in the application. Takes ownership
+ * of the socket, also if this fails. */
+typedef UA_StatusCode
+(*UA_RegisterListenSocketCallback)(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
+                                   UA_UInt16 port, const void *listenArgs,
+                                   UA_FD listenSocket);
+
+/* Open a listen socket for every address in the list. For a dynamic port (port
+ * 0), the port chosen by the OS is shared by all addresses (IPv4 and IPv6). The
+ * protocol-specific listenArgs are forwarded to the callbacks.
+ *
+ * Reports success if at least one listen socket was established. Otherwise
+ * reports the first failure, so the caller sees the real status code (e.g. a
+ * bind failure on an occupied port). */
+UA_StatusCode
+UA_EventLoopPOSIX_openListenSockets(UA_POSIXConnectionManager *pcm,
+                                    struct addrinfo *addresses, UA_UInt16 port,
+                                    UA_BindListenSocketCallback bindSocket,
+                                    UA_ListenSocketCallback startListening,
+                                    UA_RegisterListenSocketCallback registerSocket,
+                                    const void *listenArgs);
+
 /* Use a socketpair (AF_UNIX) for uniform socket semantics. */
 int UA_EventLoopPOSIX_pipe(UA_FD fds[2]);
 

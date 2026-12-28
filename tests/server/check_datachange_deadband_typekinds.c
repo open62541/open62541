@@ -4,16 +4,8 @@
  *
  *    Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  *
- * Coverage tests for the per-typeKind branches in
- * detectScalarDeadBand (src/server/ua_subscription_datachange.c).
- *
- * The existing 11-test check_monitoreditem_filter.c suite uses a
- * Double variable, so the Double branch is hit but every other
- * numerical typeKind (SByte, Byte, Int16, UInt16, Int32, UInt32,
- * Int64, UInt64, Float) is uncovered. These tests add a single
- * variable of a different typeKind and verify the absolute
- * deadband filter is correctly applied to the typeKind's diff
- * computation.
+ * Exercise absolute deadband filtering for signed, unsigned and
+ * floating-point monitored items through subscription notifications.
  *
  * Each test creates exactly one variable of the target typeKind and
  * a monitored item with an absolute deadband. The value is
@@ -284,7 +276,7 @@ START_TEST(Deadband_float) {
 static Suite *
 testSuite(void) {
     Suite *s = suite_create("Subscription DataChange deadband per typeKind");
-    TCase *tc = tcase_create("detectScalarDeadBand branches");
+    TCase *tc = tcase_create("Absolute deadband by type");
     tcase_set_timeout(tc, 30);
     tcase_add_checked_fixture(tc, setup, teardown);
     tcase_add_test(tc, Deadband_sbyte);

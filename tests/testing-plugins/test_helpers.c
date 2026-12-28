@@ -89,17 +89,27 @@ testClientNotificationCallback(UA_Client *client,
 
 UA_Client *
 UA_Client_newForUnitTest(void) {
+    return UA_Client_newForUnitTestWithServer(NULL);
+}
+
+UA_Client *
+UA_Client_newForUnitTestWithServer(UA_Server *server) {
     UA_ClientConfig cc;
     memset(&cc, 0, sizeof(UA_ClientConfig));
+    if(server) {
+        cc.eventLoop = UA_Server_getConfig(server)->eventLoop;
+        cc.externalEventLoop = true;
+    }
     cc.logging = UA_Log_Stdout_new(TESTING_LOGLEVEL);
     UA_ClientConfig_setDefault(&cc);
     UA_Client *client = UA_Client_newWithConfig(&cc);
     if(!client)
         return NULL;
     UA_ClientConfig *config = UA_Client_getConfig(client);
-    /* Manually set the eventloop clock to the fake clock */
-    config->eventLoop->dateTime_now = UA_DateTime_now_fake;
-    config->eventLoop->dateTime_nowMonotonic = UA_DateTime_now_fake;
+    if(!server) {
+        config->eventLoop->dateTime_now = UA_DateTime_now_fake;
+        config->eventLoop->dateTime_nowMonotonic = UA_DateTime_now_fake;
+    }
     config->tcpReuseAddr = true;
 
     /* Allow username/pw w/o encryption */

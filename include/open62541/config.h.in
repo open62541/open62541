@@ -195,8 +195,10 @@
 # define UA_atomic_cmpxchg(addr, expected, newval)                      \
     do { if(*addr == *expected) { *addr = newval; }                     \
          else                   { *expected = *addr; } } while(0)
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
-     !defined(__STDC_NO_ATOMICS__) /* C11 Atomics */
+/* TinyCC 0.9.28 provides <stdatomic.h> but still defines __STDC_NO_ATOMICS__. */
+#elif (defined(__TINYC__) && __TINYC__ >= 928) || \
+      (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+       !defined(__STDC_NO_ATOMICS__)) /* C11 Atomics */
 # ifdef __cplusplus
 #  include <atomic>
 #  define UA_atomic(T) std::atomic<T>

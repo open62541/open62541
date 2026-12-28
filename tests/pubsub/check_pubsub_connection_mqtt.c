@@ -240,28 +240,30 @@ START_TEST(RemovalBeforeShutdownCompletesManagerStop) {
     ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, groupId);
     ck_assert_ptr_ne(rg, NULL);
-    ck_assert_uint_gt(rg->recvChannelsSize, 0);
+    ck_assert_uint_gt(rg->recvChannels.size, 0);
 
     UA_StatusCode res = (_i == 0) ? UA_Server_removePubSubConnection(server, connectionId) :
         UA_Server_removeReaderGroup(server, groupId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    ck_assert_ptr_ne(UA_ReaderGroup_find(psm, groupId), NULL);
+    ck_assert_ptr_null(UA_ReaderGroup_find(psm, groupId));
+    ck_assert_ptr_nonnull(psm->deleteList);
+    ck_assert_uint_eq(psm->connectionsSize, _i == 0 ? 0 : 1);
 
-    /* Exercise shutdown's driver stop with a bounded event-loop drain. */
+    /* Exercise shutdown's driver stop until the connection is removed. */
     lockServer(server);
     psm->drv.stop(&psm->drv);
     unlockServer(server);
     ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
-    for(unsigned i = 0; i < 1000; i++) {
+    for(;;) {
         ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
-        if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED &&
-           !UA_ReaderGroup_find(psm, groupId) &&
-           (_i != 0 || !UA_PubSubConnection_find(psm, connectionId)))
+        if(psm->drv.state == UA_LIFECYCLESTATE_STOPPED)
             break;
     }
     ck_assert_ptr_null(UA_ReaderGroup_find(psm, groupId));
     ck_assert_uint_eq(psm->connectionsSize, _i == 0 ? 0 : 1);
+    ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(psm->deleteList);
     ck_assert_int_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
 } END_TEST
 
@@ -293,7 +295,7 @@ int main(void) {
                    GetMaximalConnectionConfigurationAndCompareValues);
 
     Suite *s = suite_create("PubSub Mqtt connection creation");
-    TCase *tc_shutdown = tcase_create("PubSub deferred removal shutdown");
+    TCase *tc_shutdown = tcase_create("PubSub shutdown with detached channels");
     tcase_add_checked_fixture(tc_shutdown, setup, teardown);
     tcase_add_loop_test(tc_shutdown, RemovalBeforeShutdownCompletesManagerStop, 0, 2);
     suite_add_tcase(s, tc_shutdown);

@@ -1379,6 +1379,119 @@ START_TEST(WriteSingleAttributeValueEnum) {
     UA_DataValue_clear(&resp);
 } END_TEST
 
+START_TEST(typeCheckValueScalar) {
+    const UA_DataType *byte = &UA_TYPES[UA_TYPES_BYTE];
+    UA_Argument def;
+    UA_Argument_init(&def);
+    def.dataType = byte->typeId;
+    def.valueRank = UA_VALUERANK_SCALAR;
+    UA_Byte data = 42;
+    UA_Variant v, tmp;
+    const char *reason = NULL;
+
+    lockServer(server);
+    UA_Variant_setScalar(&v, &data, byte);
+    ck_assert(typeCheckValue(server, &def, byte, &v, &tmp, &reason) == &v);
+    UA_Variant_setArray(&v, &data, 1, byte);
+    ck_assert(!typeCheckValue(server, &def, byte, &v, &tmp, &reason));
+    UA_Variant_setArray(&v, NULL, 0, byte);
+    ck_assert(!typeCheckValue(server, &def, byte, &v, &tmp, &reason));
+    UA_Variant_setArray(&v, UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert(!typeCheckValue(server, &def, byte, &v, &tmp, &reason));
+
+    /* A scalar ByteString becomes an array during adjustment. */
+    UA_ByteString bytes = UA_BYTESTRING_NULL;
+    UA_Variant_setScalar(&v, &bytes, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    ck_assert(!typeCheckValue(server, &def, byte, &v, &v, &reason));
+    ck_assert_ptr_eq(v.data, &bytes);
+
+    /* Even BaseDataType requires a value for a scalar argument. */
+    def.dataType = UA_TYPES[UA_TYPES_VARIANT].typeId;
+    UA_Variant_init(&v);
+    ck_assert(!typeCheckValue(server, &def, NULL, &v, &tmp, &reason));
+    unlockServer(server);
+} END_TEST
+
+START_TEST(typeCheckEmptyExtensionObjectArray) {
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_EXTENSIONOBJECT];
+    UA_Argument def;
+    UA_Argument_init(&def);
+    def.dataType = type->typeId;
+    UA_Variant v;
+    UA_Variant_setArray(&v, UA_EMPTY_ARRAY_SENTINEL, 0, type);
+
+    /* A cached descriptor must not change the result. */
+    lockServer(server);
+    def.valueRank = UA_VALUERANK_ONE_DIMENSION;
+    ck_assert(typeCheckValue(server, &def, type, &v, NULL, NULL) == &v);
+    ck_assert(typeCheckValue(server, &def, NULL, &v, NULL, NULL) == &v);
+    def.valueRank = 2;
+    ck_assert(!typeCheckValue(server, &def, type, &v, NULL, NULL));
+    ck_assert(!typeCheckValue(server, &def, NULL, &v, NULL, NULL));
+    unlockServer(server);
+} END_TEST
+
+START_TEST(WriteScalarVariableArrayExceptions) {
+    UA_NodeId id = UA_NODEID_STRING(1, "the.enum.answer");
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_MESSAGESECURITYMODE];
+    UA_Variant v;
+    UA_Variant_setArray(&v, NULL, 0, type);
+    ck_assert_uint_eq(UA_Server_writeValue(server, id, v), UA_STATUSCODE_GOOD);
+    UA_Variant_setArray(&v, UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, id, v), UA_STATUSCODE_GOOD);
+    UA_Variant_setArray(&v, UA_EMPTY_ARRAY_SENTINEL, 0, type);
+    ck_assert_uint_eq(UA_Server_writeValue(server, id, v), UA_STATUSCODE_BADTYPEMISMATCH);
+} END_TEST
+
+START_TEST(typeCheckValueAdjustment) {
+    const UA_DataType *byte = &UA_TYPES[UA_TYPES_BYTE];
+    const UA_DataType *byteString = &UA_TYPES[UA_TYPES_BYTESTRING];
+    UA_Argument def;
+    UA_Argument_init(&def);
+    def.dataType = byte->typeId;
+    def.valueRank = UA_VALUERANK_ONE_DIMENSION;
+
+    UA_ByteString bytes = UA_BYTESTRING("abc");
+    UA_Variant input, scratch;
+    UA_Variant_setScalar(&input, &bytes, byteString);
+    const char *reason = NULL;
+
+    lockServer(server);
+    /* Without an output header a conversion cannot satisfy the definition. */
+    ck_assert(!typeCheckValue(server, &def, byte, &input, NULL, &reason));
+    ck_assert_ptr_nonnull(reason);
+
+    /* A converted view borrows the payload and leaves the input intact. */
+    ck_assert(typeCheckValue(server, &def, byte, &input, &scratch, &reason) == &scratch);
+    ck_assert(UA_Variant_hasScalarType(&input, byteString));
+    ck_assert_ptr_eq(input.data, &bytes);
+    ck_assert(UA_Variant_hasArrayType(&scratch, byte));
+    ck_assert_ptr_eq(scratch.data, bytes.data);
+    ck_assert_uint_eq(scratch.arrayLength, bytes.length);
+    ck_assert_uint_eq(scratch.storageType, UA_VARIANT_DATA_NODELETE);
+
+    /* No conversion is needed. Return the input without writing the spare. */
+    UA_Variant copy = input;
+    ck_assert(typeCheckValue(server, &def, byte, &scratch, &copy, &reason) == &scratch);
+    ck_assert(UA_Variant_hasScalarType(&copy, byteString));
+    ck_assert(typeCheckValue(server, &def, byte, &scratch, NULL, &reason) == &scratch);
+
+    /* Do not publish a conversion that fails the subsequent bounds check. */
+    UA_UInt32 bound = 2;
+    def.arrayDimensionsSize = 1;
+    def.arrayDimensions = &bound;
+    ck_assert(!typeCheckValue(server, &def, byte, &copy, &copy, &reason));
+    ck_assert(UA_Variant_hasScalarType(&copy, byteString));
+    ck_assert_ptr_eq(copy.data, &bytes);
+
+    bound = 3;
+    ck_assert(typeCheckValue(server, &def, byte, &copy, &copy, &reason) == &copy);
+    ck_assert(UA_Variant_hasArrayType(&copy, byte));
+    ck_assert_ptr_eq(copy.data, bytes.data);
+    ck_assert_uint_eq(copy.arrayLength, bytes.length);
+    unlockServer(server);
+} END_TEST
+
 /* Writing a ByteString into a byte array */
 START_TEST(WriteSingleAttributeStringToByteArray) {
     UA_WriteValue wValue;
@@ -1424,11 +1537,27 @@ START_TEST(WriteSingleAttributeStringToByteArray) {
     ck_assert(resp.hasValue);
     ck_assert(UA_Variant_hasArrayType(&resp.value, &UA_TYPES[UA_TYPES_BYTE]));
 
-    UA_Byte *arr = (UA_Byte*)resp.value.data;
-    arr[0] = 'o';
-    arr[1] = 'p';
-
+    ck_assert_uint_eq(resp.value.arrayLength, testString.length);
+    ck_assert_int_eq(memcmp(resp.value.data, testString.data, testString.length), 0);
     UA_DataValue_clear(&resp);
+
+    /* Apply the same bound to implicit, explicit and converted arrays. */
+    UA_Variant *v = &wValue.value.value;
+    ck_assert(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_BYTESTRING]));
+    testString = UA_STRING("large");
+    ck_assert_uint_eq(UA_Server_write(server, &wValue), UA_STATUSCODE_BADTYPEMISMATCH);
+
+    UA_Variant_setArray(v, testArray, 1, &UA_TYPES[UA_TYPES_BYTE]);
+    ck_assert_uint_eq(UA_Server_write(server, &wValue), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(v->arrayDimensions, NULL);
+    UA_UInt32 dims[] = {1, 1};
+    v->arrayDimensions = dims;
+    v->arrayDimensionsSize = 1;
+    ck_assert_uint_eq(UA_Server_write(server, &wValue), UA_STATUSCODE_GOOD);
+    v->arrayDimensionsSize = 2;
+    ck_assert_uint_eq(UA_Server_write(server, &wValue), UA_STATUSCODE_BADTYPEMISMATCH);
+    UA_Variant_setScalar(v, testArray, &UA_TYPES[UA_TYPES_BYTE]);
+    ck_assert_uint_eq(UA_Server_write(server, &wValue), UA_STATUSCODE_BADTYPEMISMATCH);
 } END_TEST
 
 START_TEST(WriteSingleAttributeValueRangeFromScalar) {
@@ -2582,6 +2711,10 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValue);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueWithServerTimestamp);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueEnum);
+    tcase_add_test(tc_writeSingleAttributes, typeCheckValueScalar);
+    tcase_add_test(tc_writeSingleAttributes, typeCheckEmptyExtensionObjectArray);
+    tcase_add_test(tc_writeSingleAttributes, WriteScalarVariableArrayExceptions);
+    tcase_add_test(tc_writeSingleAttributes, typeCheckValueAdjustment);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeStringToByteArray);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeDataType);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRangeFromScalar);

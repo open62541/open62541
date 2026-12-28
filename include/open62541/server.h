@@ -373,17 +373,23 @@ UA_Server_deleteSecureChannelAttribute(UA_Server *server, UA_UInt32 channelId,
  * timeout if the client makes no requests. Applications can also create a
  * local session with the C API. Both kinds of session have a GUID NodeId. */
 
-/* Create an active local session and return its id. The optional context is
- * available to callbacks from creation onwards. Push the id to run local
- * services under this session's access rights. Local sessions count towards
- * maxSessions and live until explicit close or server shutdown. They have no
- * network authentication token. The application owns the context.
+/* Create an active local session and return its id in *outSessionId.
+ * Both server and outSessionId are required. The optional sessionContext
+ * and attributes arguments may each be NULL. The application owns the
+ * context. Callbacks can access it from creation onwards.
  *
- * With RBAC enabled, assign registered role NodeIds to the session using
- * UA_Server_setSessionAttribute with the qualified name "0:roles". */
+ * Pass NULL or an empty map for no initial attributes. Otherwise, map must
+ * point to mapSize entries. The server copies and validates the entries
+ * using the rules of UA_Server_setSessionAttribute. An invalid entry aborts
+ * creation before the SESSION_CREATED and SESSION_ACTIVATED notifications.
+ * With RBAC enabled, set "0:roles" to an array of registered role NodeIds.
+ *
+ * Use UA_Server_pushSession to run local services with the session's rights.
+ * Local sessions count towards maxSessions, have no network authentication
+ * token and remain active until explicitly closed or the server shuts down. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_createSession(UA_Server *server, void *sessionContext,
-                        UA_NodeId *outSessionId);
+                        const UA_KeyValueMap *attributes, UA_NodeId *outSessionId);
 
 /* Close a local or network session and reject new requests immediately.
  * Closing the admin session returns BadInvalidState. While the server is
@@ -1726,9 +1732,20 @@ UA_Server_getNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask *out
  *
  * If _finish fails, the caller can delete the node created by _begin.
  *
- * The special UA_Server_addMethodNode_finish method needs to be used for method
- * nodes, since there you need to explicitly specify the input and output
- * arguments which are added in the finish step (if not yet already there) */
+ * Use UA_Server_addMethodNode_finish to set the Method callback and create
+ * missing InputArguments and OutputArguments properties. Both finish functions
+ * require browse access to the Method and its existing argument properties.
+ * They move the argument arrays from the properties into the MethodNode.
+ * If a property already exposes another Method's signature, the new Method
+ * takes a copy and leaves the shared property unchanged.
+ * If finishing the parent already ran the Method's constructors, finishing
+ * the Method still captures its signature without running them again.
+ * The properties use locked, read-only callbacks to expose the signature.
+ * If the constructor fails, finish restores the original argument properties
+ * and Method callback. The caller can then retry finish.
+ * Later changes to properties or references do not change the signature
+ * used by Call. Attach optional input descriptions before finish. To change
+ * a signature, remove and recreate the Method. */
 
 /* The ``attr`` argument must have a type according to the NodeClass.
  * ``VariableAttributes`` for variables, ``ObjectAttributes`` for objects, and

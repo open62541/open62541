@@ -1759,9 +1759,26 @@ START_TEST(UA_PubSub_Decode_InvalidDsmSizeStaysWithinBuffer) {
     ctx.ctx.pos = rawWithPayload;
     ctx.ctx.end = rawWithPayload + sizeof(rawWithPayload);
     memset(&dsm, 0, sizeof(dsm));
+    /* The content is not processed. Continue after the declared size. */
+    res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 1);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(ctx.ctx.pos, rawWithPayload + 1);
+    ck_assert_ptr_eq(ctx.ctx.end, rawWithPayload + sizeof(rawWithPayload));
+    UA_DataSetMessage_clear(&dsm);
+
+    /* The next message cannot be found without a size */
+    ctx.ctx.pos = rawWithPayload;
+    res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 0);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    UA_DataSetMessage_clear(&dsm);
+
+    /* The header (with a second flags byte) exceeds the declared size */
+    UA_Byte longHeader[] = {0x80, 0x00, 0x00};
+    ctx.ctx.pos = longHeader;
+    ctx.ctx.end = longHeader + sizeof(longHeader);
     res = UA_DataSetMessage_decodeBinary(&ctx, NULL, &dsm, 1);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
-    ck_assert((uintptr_t)ctx.ctx.pos >= (uintptr_t)rawWithPayload);
+    ck_assert((uintptr_t)ctx.ctx.pos <= (uintptr_t)longHeader + 1);
     UA_DataSetMessage_clear(&dsm);
 } END_TEST
 
@@ -1929,6 +1946,52 @@ START_TEST(UA_PubSub_EnDecode_SecurityHeaderAndFooter) {
     clearKeyFrame(&dmkf);
 } END_TEST
 
+/* The footer is found behind messages without a reader */
+START_TEST(FixedOffsetSecurityFooter) {
+    UA_DataSetMessage dsm[2];
+    fillKeyFrame(&dsm[0], 33);
+    fillKeyFrame(&dsm[1], 34);
+    UA_Byte footer[4] = {0x10, 0x20, 0x30, 0x40};
+    UA_NetworkMessage m;
+    memset(&m, 0, sizeof(UA_NetworkMessage));
+    m.version = 1;
+    m.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    m.securityEnabled = true;
+    m.securityHeader.networkMessageSigned = true;
+    m.securityHeader.securityFooterEnabled = true;
+    m.securityHeader.securityFooterSize = 4;
+    m.securityFooter.length = 4;
+    m.securityFooter.data = footer;
+    m.payload.dataSetMessages = dsm;
+    m.messageCount = 2;
+    m.dataSetWriterIds[0] = 1;
+    m.dataSetWriterIds[1] = 2;
+    UA_DataSetMessage_EncodingMetaData metadata[2] = {{1, 0, NULL, 0, 20}, {2, 0, NULL, 0, 40}};
+    UA_NetworkMessage_EncodingOptions options = {2, metadata};
+    UA_ByteString buffer = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeBinary(&m, &buffer, &options), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(buffer.length, 40 + 8 + 4);
+
+    /* Only the first message. */
+    options.metaDataSize = 1;
+    UA_NetworkMessage m2;
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&buffer, &m2, &options, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(m2.messageCount, 1);
+    ck_assert(m2.payload.dataSetMessages[0].header.dataSetMessageValid);
+    ck_assert_uint_eq(m2.securityFooter.length, 4);
+    ck_assert_int_eq(memcmp(m2.securityFooter.data, footer, 4), 0);
+    UA_NetworkMessage_clear(&m2);
+
+    /* The remaining bytes are too short for the footer */
+    UA_ByteString truncated = {12, buffer.data}; /* 10 bytes of headers */
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&truncated, &m2, &options, NULL),
+                      UA_STATUSCODE_BADDECODINGERROR);
+    UA_ByteString_clear(&buffer);
+    clearKeyFrame(&dsm[0]);
+    clearKeyFrame(&dsm[1]);
+} END_TEST
+
 static void
 assertSecurityHeaderRejected(UA_Byte securityFlags, UA_Byte nonceLength) {
     UA_Byte raw[10 + UA_NETWORKMESSAGE_MAX_NONCE_LENGTH] = {
@@ -1982,6 +2045,35 @@ START_TEST(UA_PubSub_Encode_RejectsInconsistentSecurityFooter) {
     clearKeyFrame(&dataSetMessage);
 } END_TEST
 
+/* Sizing and encoding must agree on what cannot be sent */
+START_TEST(UA_PubSub_Encode_RejectsDeltaFrameWithoutFieldEncoding) {
+    UA_DataSetMessage_DeltaFrameField field;
+    memset(&field, 0, sizeof(field));
+    UA_UInt32 number = 1;
+    UA_Variant_setScalar(&field.value.value, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    field.value.hasValue = true;
+
+    UA_DataSetMessage dsm;
+    memset(&dsm, 0, sizeof(dsm));
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+    dsm.header.fieldEncoding = (UA_FieldEncoding)3; /* Not defined */
+    dsm.fieldCount = 1;
+    dsm.data.deltaFrameFields = &field;
+
+    UA_NetworkMessage message;
+    memset(&message, 0, sizeof(message));
+    message.version = 1;
+    message.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    message.payload.dataSetMessages = &dsm;
+    message.messageCount = 1;
+
+    ck_assert_uint_eq(UA_NetworkMessage_calcSizeBinary(&message, NULL), 0);
+    UA_Byte data[64];
+    UA_ByteString buffer = {sizeof(data), data};
+    ck_assert_uint_ne(UA_NetworkMessage_encodeBinary(&message, &buffer, NULL), UA_STATUSCODE_GOOD);
+} END_TEST
+
 START_TEST(UA_PubSub_Encode_RejectsMissingRawFieldMetadata) {
     UA_NetworkMessage message;
     memset(&message, 0, sizeof(message));
@@ -2011,7 +2103,7 @@ START_TEST(UA_PubSub_Encode_RejectsMissingRawFieldMetadata) {
     field.builtInType = UA_NS0ID_UINT32;
     field.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
     field.valueRank = UA_VALUERANK_SCALAR;
-    UA_DataSetMessage_EncodingMetaData metadata = {0, 1, &field, 0};
+    UA_DataSetMessage_EncodingMetaData metadata = {0, 1, &field, 0, 0};
     UA_NetworkMessage_EncodingOptions options = {1, &metadata};
 
     UA_ByteString buffer = UA_BYTESTRING_NULL;
@@ -2495,9 +2587,12 @@ int main(void) {
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_PicosecondsRoundtrip);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_GroupHeaderSequenceNumber);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_SecurityHeaderAndFooter);
+    tcase_add_test(tc_nm_optional, FixedOffsetSecurityFooter);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DataSetClassIdRoundtrip);
     tcase_add_test(tc_nm_optional, UA_PubSub_EnDecode_DiscoveryRequestType);
     tcase_add_test(tc_nm_optional, UA_PubSub_Encode_RejectsInconsistentSecurityFooter);
+    tcase_add_test(tc_nm_optional,
+                   UA_PubSub_Encode_RejectsDeltaFrameWithoutFieldEncoding);
     tcase_add_test(tc_nm_optional,
                    UA_PubSub_Encode_RejectsMissingRawFieldMetadata);
 

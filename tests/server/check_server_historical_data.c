@@ -24,14 +24,11 @@
 
 #include "test_helpers.h"
 #include "testing_clock.h"
-#include "thread_wrapper.h"
 #include "historical_read_test_data.h"
 #include "randomindextest_backend.h"
 
 static UA_Server *server;
 static UA_HistoryDataGathering *gathering;
-static UA_atomic(uintptr_t) running;
-static THREAD_HANDLE server_thread;
 
 static UA_Client *client;
 static UA_NodeId parentNodeId;
@@ -75,16 +72,7 @@ historyReadTestBackend(UA_Server *server, void *hdbContext,
 }
 #endif
 
-THREAD_CALLBACK(serverloop) {
-    while(UA_atomic_load(&running)) {
-        UA_Server_run_iterate(server, false);
-    }
-    return 0;
-}
-
 static void setup(void) {
-    UA_atomic_store(&running, true);
-
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     UA_ServerConfig *config = UA_Server_getConfig(server);
@@ -101,7 +89,6 @@ static void setup(void) {
         exit(1);
     }
 
-    THREAD_CREATE(server_thread, serverloop);
     /* Define the attribute of the uint32 variable node */
     UA_VariableAttributes attr = UA_VariableAttributes_default;
     UA_UInt32 myUint32 = 40;
@@ -130,7 +117,7 @@ static void setup(void) {
         exit(1);
     }
 
-    client = UA_Client_newForUnitTest();
+    client = UA_Client_newForUnitTestWithServer(server);
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     if (retval != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "Client can not connect to opc.tcp://localhost:4840. %s\n",
@@ -146,13 +133,11 @@ teardown(void) {
     /* cleanup */
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
     UA_NodeId_clear(&parentNodeId);
     UA_NodeId_clear(&parentReferenceNodeId);
     UA_NodeId_clear(&outNodeId);
-    UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
     UA_free(gathering);
 }
 
@@ -994,6 +979,12 @@ START_TEST(Server_HistorizingReadIndexRange) {
 }
 END_TEST
 
+static void
+pollCycle(UA_UInt32 interval) {
+    UA_fakeSleep(interval);
+    UA_Server_run_iterate(server, false);
+}
+
 START_TEST(Server_HistorizingStrategyPoll) {
     UA_EventLoop *el = UA_Client_getConfig(client)->eventLoop;
     UA_DateTime start = el->dateTime_now(el);
@@ -1012,23 +1003,14 @@ START_TEST(Server_HistorizingStrategyPoll) {
     ck_assert_str_eq(UA_StatusCode_name(retval), UA_StatusCode_name(UA_STATUSCODE_GOOD));
 
     // fill the data
-    UA_atomic_store(&running, false);
-    THREAD_JOIN(server_thread);
     retval = gathering->startPoll(server, gathering->context, &outNodeId);
-    UA_atomic_store(&running, true);
-    THREAD_CREATE(server_thread, serverloop);
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
     for(size_t k = 0; k < 10; ++k) {
-        UA_atomic_store(&running, false);
-        THREAD_JOIN(server_thread);
-        UA_fakeSleep(setting.pollingInterval);
-        UA_Server_run_iterate(server, false);
+        pollCycle(setting.pollingInterval);
         if(k == 5) {
             gathering->stopPoll(server, gathering->context, &outNodeId);
         }
-        UA_atomic_store(&running, true);
-        THREAD_CREATE(server_thread, serverloop);
         setUInt32(client, outNodeId, (unsigned int)k);
     }
 
@@ -1090,32 +1072,22 @@ START_TEST(Server_HistorizingPauseResumePoll) {
     retval = gathering->startPoll(server, gathering->context, &outNodeId);
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 
-#define PAUSE_POLL_CYCLE() do {                      \
-        UA_atomic_store(&running, false);            \
-        THREAD_JOIN(server_thread);                  \
-        UA_fakeSleep(setting.pollingInterval);       \
-        UA_Server_run_iterate(server, false);        \
-        UA_atomic_store(&running, true);             \
-        THREAD_CREATE(server_thread, serverloop);    \
-    } while(0)
-
     // record the initial value (10) while recording is active
-    PAUSE_POLL_CYCLE();
+    pollCycle(setting.pollingInterval);
 
     // pause recording, then change the value: the paused value (20) must not be stored
     gathering_default_pauseRecording(gathering, &outNodeId, true);
     setUInt32(client, outNodeId, 20);
-    PAUSE_POLL_CYCLE();
-    PAUSE_POLL_CYCLE();
+    pollCycle(setting.pollingInterval);
+    pollCycle(setting.pollingInterval);
 
     // resume recording, then change the value again: it must be stored (30)
     gathering_default_pauseRecording(gathering, &outNodeId, false);
     setUInt32(client, outNodeId, 30);
-    PAUSE_POLL_CYCLE();
-    PAUSE_POLL_CYCLE();
+    pollCycle(setting.pollingInterval);
+    pollCycle(setting.pollingInterval);
 
     gathering->stopPoll(server, gathering->context, &outNodeId);
-#undef PAUSE_POLL_CYCLE
 
     UA_DateTime end = el->dateTime_now(el);
 

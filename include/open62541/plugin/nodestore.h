@@ -389,7 +389,22 @@ typedef struct {
  * ----------
  * The callback receives the inputs supplied in the Call request. When a Method
  * declares optional inputs, check inputSize before accessing them and apply
- * the Method's defaults for omitted trailing inputs. */
+ * the Method's defaults for omitted trailing inputs.
+ *
+ * Custom nodestores that supply Methods directly can leave all signature
+ * fields zeroed. With inputArguments == NULL, Call reads InputArguments and
+ * OutputArguments as needed on each invocation. Property reads must return
+ * UA_Argument values synchronously. Call does not require head.constructed.
+ * With copyMethodsOnInstances, each copy freezes the signature read from
+ * the declaration at instantiation.
+ *
+ * For a frozen signature, preserve the arrays and counts when returning a
+ * Method, even for selective reads. Use UA_EMPTY_ARRAY_SENTINEL for zero
+ * inputs, including Methods with outputs only. For nonempty inputs, provide
+ * inputArgumentsSize entries in inputArgumentTypes. Individual entries may
+ * be NULL. Set requiredInputArgumentsSize to inputArgumentsSize unless
+ * trailing inputs are optional. Use UA_Node_copy and UA_Node_clear to
+ * manage the arrays. */
 
 typedef struct {
     UA_NodeHead head;
@@ -397,6 +412,14 @@ typedef struct {
 
     /* Members specific to open62541 */
     UA_MethodCallback method;
+
+    /* The Method owns all three arrays. The UA_DataType pointers are borrowed. */
+    size_t inputArgumentsSize;
+    UA_Argument *inputArguments;
+    const UA_DataType **inputArgumentTypes; /* One entry per input, NULL if unresolved */
+    size_t outputArgumentsSize;
+    UA_Argument *outputArguments;
+    size_t requiredInputArgumentsSize; /* Number of required leading inputs */
 } UA_MethodNode;
 
 /**
@@ -617,8 +640,11 @@ struct UA_Nodestore {
     void (*iterate)(UA_Nodestore *ns, UA_NodestoreVisitor visitor,
                     void *visitorCtx);
 
-    /* Optional additional references for Browse and BrowseNext. Stored references
-     * are returned first. Supply only additional targets. Return one array-backed
+    /* Additional references for Browse, BrowseNext, path translation and
+     * internal lookups (including method resolution and recursive browsing).
+     * Stored references are visited first. A single-target lookup can stop
+     * early, even before the first call. Nested lookups use independent tokens.
+     * Supply only additional targets. Return one array-backed
      * chunk per call, matching the resolved referenceTypes and direction. A
      * kind may span chunks. Set targetNameHash as for stored references. The server
      * resolves local targets for filtering and description fields. For remote

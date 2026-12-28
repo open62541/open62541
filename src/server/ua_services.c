@@ -165,10 +165,9 @@ getServiceDescription(UA_UInt32 requestTypeId) {
 }
 
 UA_StatusCode
-decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
-                           UA_ServiceDescription **description,
+decodeBinaryServiceRequest(const UA_ByteString *message, UA_ServiceDescription **description,
                            UA_Request *request, size_t *requestOffset,
-                           UA_UInt32 *requestTypeId) {
+                           UA_UInt32 *requestTypeId, UA_DecodeBinaryOptions *options) {
     *description = NULL;
     size_t offset = 0;
     UA_NodeId typeId;
@@ -193,16 +192,17 @@ decodeBinaryServiceRequest(UA_Server *server, const UA_ByteString *message,
         return UA_STATUSCODE_BADSERVICEUNSUPPORTED;
 
     memset(request, 0, sizeof(*request));
-    UA_DecodeBinaryOptions options;
-    memset(&options, 0, sizeof(options));
-    options.customTypes = serverCustomTypes(server);
-    res = UA_decodeBinaryInternal(message, &offset, request,
-                                  (*description)->requestType, &options);
-    if(res == UA_STATUSCODE_GOOD && offset != message->length)
-        res = UA_STATUSCODE_BADDECODINGERROR;
-    if(res != UA_STATUSCODE_GOOD)
-        UA_clear(request, (*description)->requestType);
-    return res;
+    const UA_DataType *type = (*description)->requestType;
+    res = UA_decodeBinaryInternal(message, &offset, request, type, options);
+    if(res != UA_STATUSCODE_GOOD || offset == message->length)
+        return res;
+
+    /* The body decoded successfully but did not consume the entire message. */
+    if(options && options->calloc)
+        UA_init(request, type);
+    else
+        UA_clear(request, type);
+    return UA_STATUSCODE_BADDECODINGERROR;
 }
 
 /* Allocates the results array and iterates over it to execute the operations

@@ -264,8 +264,8 @@ setupSubscribing(UA_Server *server, UA_NodeId connectionId,
     UA_FieldTargetDataType_init(&targetVar);
     targetVar.attributeId  = UA_ATTRIBUTEID_VALUE;
     targetVar.targetNodeId = targetNodeId;
-    retVal = UA_Server_DataSetReader_createTargetVariables(server, readerIdentifier,
-                                                           1, &targetVar);
+    retVal = UA_Server_setDataSetReaderTargetVariables(server, readerIdentifier,
+                                                       1, &targetVar);
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
     UA_free(pMetaData->fields);
 }

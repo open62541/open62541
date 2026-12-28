@@ -200,8 +200,8 @@ addSubscribedVariables (UA_Server *server, UA_NodeId dataSetReaderId) {
         targetVars[i].targetNodeId = newNode;
     }
 
-    retval = UA_Server_DataSetReader_createTargetVariables(server, dataSetReaderId,
-                                                           readerConfig.dataSetMetaData.fieldsSize, targetVars);
+    retval = UA_Server_setDataSetReaderTargetVariables(server, dataSetReaderId,
+                                                       readerConfig.dataSetMetaData.fieldsSize, targetVars);
 
     UA_free(targetVars);
     UA_free(readerConfig.dataSetMetaData.fields);

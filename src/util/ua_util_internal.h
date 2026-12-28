@@ -38,6 +38,12 @@ _UA_BEGIN_DECLS
     (type *)((uintptr_t)ptr - offsetof(type,member))
 #endif
 
+/* Absolute difference of two scalars of the same type. Returns false
+ * for non-numeric types. The caller decides how to handle NaN. */
+UA_Boolean
+UA_numericDifference(const void *a, const void *b, const UA_DataType *type,
+                     UA_Double *difference);
+
 /* Try if the type of the value can be adjusted "in situ" to the target type.
  * That can be done, for example, to map between int32 and an enum.
  *

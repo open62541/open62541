@@ -681,12 +681,21 @@ UDP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
                         &kvm, response);
 }
 
+typedef struct {
+    const UA_KeyValueMap *params;
+    void *application;
+    void *context;
+    UA_ConnectionManager_connectionCallback connectionCallback;
+    UA_Boolean validate;
+} UDP_ListenArgs;
+
+/* See UA_BindListenSocketCallback */
 static UA_StatusCode
-UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
-                         struct addrinfo *info, const UA_KeyValueMap *params,
-                         void *application, void *context,
-                         UA_ConnectionManager_connectionCallback connectionCallback,
-                         UA_Boolean validate) {
+UDP_bindListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *info,
+                     UA_UInt16 *port, size_t bound, const void *listenArgs,
+                     UA_FD *outSocket, UA_Boolean *addrInUse) {
+    (void)bound;
+    const UDP_ListenArgs *args = (const UDP_ListenArgs*)listenArgs;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
@@ -701,7 +710,7 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                           "UDP\t| Could not resolve the hostname (Error: %s)", errno_str));
-        if(validate)
+        if(args->validate)
             return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
@@ -713,27 +722,26 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                           "UDP\t| Error opening the listen socket for "
                           "\"%s\" on port %u (Error: %s)",
-                          (unsigned)listenSocket, hoststr, port, errno_str));
+                          hoststr, *port, errno_str));
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
     /* Set the socket configuration per the parameters */
     UA_StatusCode res =
-        setConnectionConfig(listenSocket, params,
+        setConnectionConfig(listenSocket, args->params,
                             info->ai_family, el->eventLoop.logger);
     if(res != UA_STATUSCODE_GOOD) {
         UA_close(listenSocket);
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
-    /* Are we going to prepare a socket for multicast? */
-    MultiCastType mc = multiCastType(info);
+    UA_EventLoopPOSIX_setPort(info->ai_addr, *port);
 
     /* A validation-only socket must not reserve or compete for the live
      * destination port (a publisher may target an existing local receiver). */
     struct sockaddr_storage validationAddress;
     struct sockaddr *bindAddress = info->ai_addr;
-    if(validate) {
+    if(args->validate) {
         memset(&validationAddress, 0, sizeof(validationAddress));
         memcpy(&validationAddress, info->ai_addr, info->ai_addrlen);
         bindAddress = (struct sockaddr *)&validationAddress;
@@ -744,46 +752,57 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     }
     /* Bind socket to the address */
     UA_RESET_ERRNO;
-    int ret = UA_bind(listenSocket, bindAddress, (socklen_t)info->ai_addrlen);
-
-    /* Query the assigned port only after a successful bind. */
-    if(port == 0 && ret == 0) {
-        struct sockaddr_storage local;
-        memset(&local, 0, sizeof(local));
-        socklen_t len = sizeof(local);
-        UA_RESET_ERRNO;
-        if(UA_getsockname(listenSocket, (struct sockaddr*)&local, &len) != 0) {
-            UA_LOG_SOCKET_ERRNO_WRAP(
-                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                               "UDP %u\t| getsockname failed (%s)",
-                               (unsigned)listenSocket, errno_str));
-            UA_close(listenSocket);
-            return UA_STATUSCODE_BADCONNECTIONREJECTED;
-        }
-#if UA_IPV6
-        if(local.ss_family == AF_INET6)
-            port = ntohs(((struct sockaddr_in6*)&local)->sin6_port);
-        else
-#endif
-            port = ntohs(((struct sockaddr_in*)&local)->sin_port);
-    }
-
-    if(ret < 0) {
+    if(UA_bind(listenSocket, bindAddress, (socklen_t)info->ai_addrlen) < 0) {
+        *addrInUse = (UA_ERRNO == EADDRINUSE); /* Before logging resets errno */
         UA_LOG_SOCKET_ERRNO_WRAP(
             UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                            "UDP\t| Failed to bind listen socket for \"%s\" on port %u "
-                           "(Error: %s)", hoststr, port, errno_str));
+                           "(Error: %s)", hoststr, *port, errno_str));
         UA_close(listenSocket);
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
+    /* Get the port being used if dynamic porting was used */
+    UA_RESET_ERRNO;
+    if(*port == 0 &&
+       UA_EventLoopPOSIX_getPort(listenSocket, port) != UA_STATUSCODE_GOOD) {
+        UA_LOG_SOCKET_ERRNO_WRAP(
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "UDP\t| Could not get the dynamic port of the listen "
+                           "socket for \"%s\" (%s)", hoststr, errno_str));
+        UA_close(listenSocket);
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    }
+
+    *outSocket = listenSocket;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Set up multicast on the bound socket. See UA_RegisterListenSocketCallback. */
+static UA_StatusCode
+UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *info,
+                         UA_UInt16 port, const void *listenArgs, UA_FD listenSocket) {
+    const UDP_ListenArgs *args = (const UDP_ListenArgs*)listenArgs;
+    UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)pcm->cm.eventSource.eventLoop;
+    UA_LOCK_ASSERT(&el->elMutex);
+
+    /* Get logging information */
+    char hoststr[UA_MAXHOSTNAME_LENGTH];
+    if(UA_getnameinfo(info->ai_addr, info->ai_addrlen, hoststr, sizeof(hoststr),
+                      NULL, 0, NI_NUMERICHOST) != 0)
+        hoststr[0] = 0;
+
+    /* Are we going to prepare a socket for multicast? */
+    MultiCastType mc = multiCastType(info);
+
     /* Enable multicast if this is a multicast address */
+    UA_StatusCode res;
     if(mc != MULTICASTTYPE_NONE) {
         UA_RESET_ERRNO;
-        res = setupListenMultiCast(listenSocket, info, params, mc,
-                                   (validate) ? NULL : el->eventLoop.logger);
+        res = setupListenMultiCast(listenSocket, info, args->params, mc,
+                                   (args->validate) ? NULL : el->eventLoop.logger);
         if(res != UA_STATUSCODE_GOOD) {
-            if(!validate) {
+            if(!args->validate) {
                 UA_LOG_SOCKET_ERRNO_GAI_WRAP(
                    UA_LOG_WARNING(pcm->cm.eventSource.eventLoop->logger,
                                   UA_LOGCATEGORY_NETWORK,
@@ -801,7 +820,7 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     }
 
     /* Validation is complete - close and return */
-    if(validate) {
+    if(args->validate) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                     "UDP\t| Listen socket for \"%s\" on port %u validated", hoststr, port);
         UA_close(listenSocket);
@@ -826,9 +845,9 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     newudpfd->rfd.es = &pcm->cm.eventSource;
     newudpfd->rfd.listenEvents = UA_FDEVENT_IN;
     newudpfd->rfd.eventSourceCB = UDP_connectionSocketCallback;
-    newudpfd->applicationCB = connectionCallback;
-    newudpfd->application = application;
-    newudpfd->context = context;
+    newudpfd->applicationCB = args->connectionCallback;
+    newudpfd->application = args->application;
+    newudpfd->context = args->context;
 
     /* Register in the EventLoop */
     res = UA_EventLoopPOSIX_registerFD(el, &newudpfd->rfd);
@@ -847,13 +866,15 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     pcm->fdsSize++;
 
     /* Register the listen socket in the application */
-    connectionCallback(&pcm->cm, (uintptr_t)newudpfd->rfd.fd,
-                       application, &newudpfd->context,
-                       UA_CONNECTIONSTATE_ESTABLISHED,
-                       &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
+    args->connectionCallback(&pcm->cm, (uintptr_t)newudpfd->rfd.fd,
+                             args->application, &newudpfd->context,
+                             UA_CONNECTIONSTATE_ESTABLISHED,
+                             &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
     return UA_STATUSCODE_GOOD;
 }
 
+/* Listen on all addresses of the hostname. For a dynamic port (port 0), the port
+ * chosen by the OS is shared by all addresses (IPv4 and IPv6) of the hostname. */
 static UA_StatusCode
 UDP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
                           UA_UInt16 port, const UA_KeyValueMap *params,
@@ -887,25 +908,12 @@ UDP_registerListenSockets(UA_POSIXConnectionManager *pcm, const char *hostname,
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
 
-    /* Add a listen socket for every returned address. Report success if at
-     * least one bound; otherwise report the first failure so the caller sees
-     * the real status code instead of a stale last-iteration value. */
-    struct addrinfo *ai = res;
-    UA_Boolean anyListenSocket = false;
-    UA_StatusCode firstError = UA_STATUSCODE_GOOD;
-    while(ai) {
-        UA_StatusCode rv = UDP_registerListenSocket(pcm, port, ai, params, application,
-                                                    context, connectionCallback, validate);
-        if(rv == UA_STATUSCODE_GOOD)
-            anyListenSocket = true;
-        else if(firstError == UA_STATUSCODE_GOOD)
-            firstError = rv;
-        ai = ai->ai_next;
-    }
+    UDP_ListenArgs args = {params, application, context, connectionCallback, validate};
+    UA_StatusCode rv =
+        UA_EventLoopPOSIX_openListenSockets(pcm, res, port, UDP_bindListenSocket, NULL,
+                                            UDP_registerListenSocket, &args);
     UA_freeaddrinfo(res);
-    if(anyListenSocket)
-        return UA_STATUSCODE_GOOD;
-    return (firstError != UA_STATUSCODE_GOOD) ? firstError : UA_STATUSCODE_BADINTERNALERROR;
+    return rv;
 }
 
 /* Close the connection via a delayed callback */
@@ -1218,7 +1226,8 @@ UDP_openReceiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *
      * was established for at least one of them; otherwise report the first
      * failure so the caller sees the real status code instead of a generic
      * BadInternalError. A run where every hostname is skipped (e.g. all too
-     * long) is no longer reported as success with no listen socket open. */
+     * long) is no longer reported as success with no listen socket open. With
+     * a dynamic port, every hostname gets its own port. */
     UA_Boolean anyListener = false;
     UA_StatusCode firstError = UA_STATUSCODE_GOOD;
     UA_String *hostStrings = (UA_String*)addrs->data;
