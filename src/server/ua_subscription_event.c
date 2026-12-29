@@ -1537,6 +1537,9 @@ evaluateSelectClause(UA_FilterEvalContext *ctx, UA_EventFieldList *efl) {
  * mons notification queue */
 static UA_StatusCode
 UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
+    UA_Server *server = ctx->server;
+    UA_Session *session = currentSession(server);
+
 #ifdef UA_ENABLE_RBAC
     /* OPC UA Part 3 v1.05 §8.55, bit 11 (ReceiveEvents):
      * "A Client only receives an Event if this bit is set on the
@@ -1547,8 +1550,6 @@ UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
      * either EventType or SourceNode. AdminSession is exempt.
      * UA_PERMISSIONTYPE_ALL means no RBAC entries for that node
      * and is treated as permissive for compatibility. */
-    UA_Server *server = ctx->server;
-    UA_Session *session = currentSession(server);
     if(session != &server->adminSession) {
         if(!(getEffectivePermissions(server, &ctx->ed.eventType) & UA_PERMISSIONTYPE_RECEIVEEVENTS) ||
            !(getEffectivePermissions(server, &ctx->ed.sourceNode) & UA_PERMISSIONTYPE_RECEIVEEVENTS)) {
@@ -1556,6 +1557,18 @@ UA_MonitoredItem_addEvent(UA_MonitoredItem *mon, UA_FilterEvalContext *ctx) {
         }
     }
 #endif
+
+    /* Ask the AccessControl plugin. AdminSession is exempt. */
+    UA_AccessControl *ac = &server->config.accessControl;
+    if(ac->allowReceiveEvents && session != &server->adminSession) {
+        UA_Boolean allowed;
+        UA_SESSION_CALLBACK(server,
+            allowed = ac->allowReceiveEvents(server, ac, &session->sessionId,
+                                             session->context, &ctx->ed.sourceNode,
+                                             &ctx->ed.eventType));
+        if(!allowed)
+            return UA_STATUSCODE_GOOD;
+    }
 
     if(UA_MonitoredItem_isDeleting(mon))
         return UA_STATUSCODE_GOOD;
@@ -1803,9 +1816,10 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             if(mon->itemToMonitor.attributeId != UA_ATTRIBUTEID_EVENTNOTIFIER)
                 continue;
 
-            /* Only attached subscriptions can receive events. */
+            /* Only attached subscriptions can receive events. The subscription is
+             * NULL if a callback for an earlier item has deleted this item. */
             UA_Subscription *sub = mon->subscription;
-            if(!sub->session || (ed->sessionId &&
+            if(!sub || !sub->session || (ed->sessionId &&
                !UA_NodeId_equal(ed->sessionId, &sub->session->sessionId)))
                 continue;
 

@@ -44,6 +44,7 @@ typedef struct UA_Condition {
     LIST_ENTRY(UA_Condition) listEntry;
     LIST_HEAD(, UA_ConditionBranch) conditionBranches;
     UA_NodeId conditionId;
+    UA_NodeId conditionType;
     UA_UInt16 lastSeverity;
     UA_DateTime lastSeveritySourceTimeStamp;
 
@@ -475,6 +476,7 @@ static void
 deleteConditionState(UA_Condition *cond) {
     deleteAllBranchesFromCondition(cond);
     UA_NodeId_clear(&cond->conditionId);
+    UA_NodeId_clear(&cond->conditionType);
     LIST_REMOVE(cond, listEntry);
     UA_free(cond);
 }
@@ -510,7 +512,7 @@ deleteMonitoredItemTargets(AlarmsConditionsDriver *acd) {
 
 static UA_StatusCode
 appendConditionEntry(AlarmsConditionsDriver *acd, const UA_NodeId *conditionId,
-                     const UA_NodeId *sourceId) {
+                     const UA_NodeId *conditionType, const UA_NodeId *sourceId) {
     UA_ConditionSource *source = getConditionSource(acd, sourceId);
     UA_Condition *cond = (UA_Condition*)UA_calloc(1, sizeof(UA_Condition));
     if(!cond)
@@ -520,6 +522,7 @@ appendConditionEntry(AlarmsConditionsDriver *acd, const UA_NodeId *conditionId,
     if(!branch)
         goto cleanup;
     res = UA_NodeId_copy(conditionId, &cond->conditionId);
+    res |= UA_NodeId_copy(conditionType, &cond->conditionType);
     if(res != UA_STATUSCODE_GOOD)
         goto cleanup;
 
@@ -542,6 +545,7 @@ appendConditionEntry(AlarmsConditionsDriver *acd, const UA_NodeId *conditionId,
 
  cleanup:
     UA_NodeId_clear(&cond->conditionId);
+    UA_NodeId_clear(&cond->conditionType);
     UA_free(branch);
     UA_free(cond);
     return res;
@@ -966,6 +970,7 @@ triggerConditionEvent(UA_AlarmConditionsDriver *driver,
 
     UA_EventDescription ed = {0};
     ed.sourceNode = conditionSource;
+    ed.eventType = cond->conditionType;
     ed.eventInstance = &condition;
 
     /* Trigger the event for Condition*/
@@ -1029,6 +1034,7 @@ enteringDisabledState(AlarmsConditionsDriver *acd, const UA_NodeId *conditionId,
         /* Condition Nodes should not be deleted after triggering the event */
         UA_EventDescription ed = {0};
         ed.eventInstance = &triggeredNode;
+        ed.eventType = cond->conditionType;
         ed.sourceNode = *conditionSource;
         res = UA_Server_createEventEx(server, &ed, &lastEventId);
         CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Triggering condition event failed",);
@@ -2032,7 +2038,7 @@ refreshLogic(UA_Server *server, AlarmsConditionsDriver *acd,
                 /* Add the event */
                 ed.eventInstance = &triggeredNode;
                 ed.sourceNode = conditionSource;
-                ed.eventType = UA_NODEID_NULL; /* overwritten by the EventInstance */
+                ed.eventType = cond->conditionType;
                 ed.eventFields = &eventFields;
                 res = UA_Server_createEventEx(server, &ed, NULL);
                 ed.eventFields = NULL;
@@ -2881,7 +2887,7 @@ addConditionFinish(UA_AlarmConditionsDriver *driver,
     }
 
     /* The Condition entry now serves as the cleanup root. */
-    res = appendConditionEntry(acd, &conditionId, &conditionSource);
+    res = appendConditionEntry(acd, &conditionId, &conditionType, &conditionSource);
     if(res == UA_STATUSCODE_GOOD)
         forgetDriverRoot(&acd->extraRoots, &conditionId);
 

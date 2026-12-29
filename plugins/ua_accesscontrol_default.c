@@ -597,6 +597,10 @@ setDefaultAccessControl(UA_ServerConfig *config,
     ac->allowAddReference = allowAddReference_default;
     ac->allowBrowseNode = allowBrowseNode_default;
 
+#ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+    ac->allowReceiveEvents = NULL; /* Allow all without a callback per Event */
+#endif
+
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     ac->allowCreateSubscription = allowCreateSubscription_default;
     ac->allowTransferSubscription = allowTransferSubscription_default;
