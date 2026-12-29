@@ -1648,21 +1648,9 @@ addReserveIdsAction(UA_Server *server,
         return retVal;
     }
 
-    /* Check the transportProfileUri */
-    UA_String profile_1 = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-uadp");
-    UA_String profile_2 = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-json");
-
-    if(UA_String_equal(&transportProfileUri, &profile_1) ||
-       UA_String_equal(&transportProfileUri, &profile_2)) {
-        UA_LOG_INFO(server->config.logging, UA_LOGCATEGORY_SERVER, "ApplicationUri: %S",
-                    server->config.applicationDescription.applicationUri);
-        retVal |= UA_Variant_setScalarCopy(&output[0],
-                                           &server->config.applicationDescription.applicationUri,
-                                           &UA_TYPES[UA_TYPES_STRING]);
-    } else {
-        retVal |= UA_Variant_setScalarCopy(&output[0], &psm->defaultPublisherId,
-                                           &UA_TYPES[UA_TYPES_UINT64]);
-    }
+    UA_Variant publisherId;
+    UA_PubSubManager_defaultPublisherId(psm, transportProfileUri, &publisherId);
+    retVal |= UA_Variant_copy(&publisherId, &output[0]);
 
     UA_Variant_setArray(&output[1], writerGroupIds,
                         numRegWriterGroupIds, &UA_TYPES[UA_TYPES_UINT16]);

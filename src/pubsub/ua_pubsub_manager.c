@@ -661,9 +661,9 @@ UA_ReserveId_isFree(UA_PubSubManager *psm, UA_UInt16 id, UA_String transportProf
     return true;
 }
 
-static UA_UInt16
-UA_ReserveId_createId(UA_PubSubManager *psm,  UA_NodeId sessionId,
-                      UA_String transportProfileUri, UA_ReserveIdType reserveIdType) {
+UA_UInt16
+UA_PubSubManager_findFreeId(UA_PubSubManager *psm, UA_String transportProfileUri,
+                            UA_ReserveIdType reserveIdType) {
     /* Total number of possible Ids */
     UA_UInt16 numberOfIds = 0x8000;
     /* Contains next possible free Id */
@@ -695,6 +695,16 @@ UA_ReserveId_createId(UA_PubSubManager *psm,  UA_NodeId sessionId,
         next_id_writerGroup = (UA_UInt16)(next_id + 1);
     else
         next_id_writer = (UA_UInt16)(next_id + 1);
+    return next_id;
+}
+
+static UA_UInt16
+UA_ReserveId_createId(UA_PubSubManager *psm,  UA_NodeId sessionId,
+                      UA_String transportProfileUri, UA_ReserveIdType reserveIdType) {
+    UA_UInt16 next_id =
+        UA_PubSubManager_findFreeId(psm, transportProfileUri, reserveIdType);
+    if(next_id == 0)
+        return 0;
 
     UA_ReserveId *reserveId =
         UA_ReserveId_new(next_id, transportProfileUri, reserveIdType, sessionId);
@@ -773,6 +783,20 @@ UA_PubSubManager_reserveIds(UA_PubSubManager *psm, UA_NodeId sessionId, UA_UInt1
             UA_ReserveId_createId(psm, sessionId, transportProfileUri, UA_DATA_SET_WRITER);
     }
     return UA_STATUSCODE_GOOD;
+}
+
+void
+UA_PubSubManager_defaultPublisherId(UA_PubSubManager *psm, UA_String transportProfileUri,
+                                    UA_Variant *publisherId) {
+    UA_String mqttUadp = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-uadp");
+    UA_String mqttJson = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-json");
+    if(UA_String_equal(&transportProfileUri, &mqttUadp) ||
+       UA_String_equal(&transportProfileUri, &mqttJson))
+        UA_Variant_setScalar(publisherId,
+                             &psm->drv.server->config.applicationDescription.applicationUri,
+                             &UA_TYPES[UA_TYPES_STRING]);
+    else
+        UA_Variant_setScalar(publisherId, &psm->defaultPublisherId, &UA_TYPES[UA_TYPES_UINT64]);
 }
 
 static UA_StatusCode

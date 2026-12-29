@@ -1084,6 +1084,17 @@ UA_PubSubManager_reserveIds(UA_PubSubManager *psm, UA_NodeId sessionId,
 void
 UA_PubSubManager_freeIds(UA_PubSubManager *psm);
 
+/* An id that is neither used nor reserved for the transport profile. Zero if
+ * there is none. */
+UA_UInt16
+UA_PubSubManager_findFreeId(UA_PubSubManager *psm, UA_String transportProfileUri,
+                            UA_ReserveIdType type);
+
+/* The default for the transport profile. The variant borrows from the server. */
+void
+UA_PubSubManager_defaultPublisherId(UA_PubSubManager *psm, UA_String transportProfileUri,
+                                    UA_Variant *publisherId);
+
 #ifndef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 void
 UA_PubSubManager_generateUniqueNodeId(UA_PubSubManager *psm, UA_NodeId *nodeId);
