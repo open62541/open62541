@@ -412,7 +412,7 @@ notifySubscription(UA_Server *server, UA_Subscription *sub,
 
 #define UA_EVENTFILTER_MAXELEMENTS 64 /* Max operator elements */
 #define UA_EVENTFILTER_MAXOPERANDS 64 /* Max operands per operator */
-#define UA_EVENTFILTER_MAXSELECT   64 /* Max select clauses */
+#define UA_EVENTFILTER_MAXSELECT   128 /* Max select clauses */
 
 /* Validate a complete event filter. filterResult may be NULL. */
 UA_StatusCode
