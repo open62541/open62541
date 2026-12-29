@@ -102,6 +102,37 @@ START_TEST(Session_close_before_activate) {
     UA_Client_delete(client);
 } END_TEST
 
+static UA_StatusCode
+rejectApplicationURI(const UA_CertificateVerification *cv,
+                     const UA_ByteString *certificate,
+                     const UA_String *applicationURI) {
+    return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+}
+
+/* The client certificate is ignored for SecurityPolicy None */
+START_TEST(Session_ignoreCertificate_policyNone) {
+    UA_Server_getConfig(server)->sessionPKI.verifyApplicationURI = rejectApplicationURI;
+
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig_setDefault(UA_Client_getConfig(client));
+    UA_StatusCode retval = UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CreateSessionRequest createReq;
+    UA_CreateSessionResponse createRes;
+    UA_CreateSessionRequest_init(&createReq);
+    createReq.clientCertificate = UA_BYTESTRING("certificate");
+    createReq.clientDescription.applicationUri = UA_STRING("urn:wrong:uri");
+    __UA_Client_Service(client, &createReq, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST],
+                        &createRes, &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE]);
+    ck_assert_uint_eq(createRes.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+
+    UA_CreateSessionResponse_clear(&createRes);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 START_TEST(Session_init_ShallWork) {
     UA_Session session;
     UA_Session_init(&session);
@@ -331,6 +362,7 @@ static Suite* testSuite_Session(void) {
     TCase *tc_session = tcase_create("Core");
     tcase_add_checked_fixture(tc_session, setup, teardown);
     tcase_add_test(tc_session, Session_close_before_activate);
+    tcase_add_test(tc_session, Session_ignoreCertificate_policyNone);
     tcase_add_test(tc_session, Session_init_ShallWork);
     tcase_add_test(tc_session, Session_updateLifetime_ShallWork);
     suite_add_tcase(s,tc_session);

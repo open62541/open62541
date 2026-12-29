@@ -317,14 +317,21 @@ Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
 
     UA_assert(channel->securityToken.channelId != 0);
 
-    if(!UA_ByteString_equal(&channel->securityPolicy->policyUri,
-                            &UA_SECURITY_POLICY_NONE_URI) &&
-       request->clientNonce.length < 32) {
+    UA_Boolean policyNone = UA_ByteString_equal(&channel->securityPolicy->policyUri,
+                                                &UA_SECURITY_POLICY_NONE_URI);
+    if(!policyNone && request->clientNonce.length < 32) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADNONCEINVALID;
         return;
     }
 
-    if(request->clientCertificate.length > 0) {
+    /* The server shall ignore the client certificate for SecurityPolicy None
+     * (Part 4, 5.6.2.2) */
+    if(policyNone) {
+        if(request->clientCertificate.length > 0)
+            UA_LOG_WARNING_CHANNEL(server->config.logging, channel,
+                                   "CreateSession: Ignoring the client certificate "
+                                   "on SecurityPolicy None");
+    } else if(request->clientCertificate.length > 0) {
         UA_CertificateVerification *cv = &server->config.sessionPKI;
         response->responseHeader.serviceResult =
             cv->verifyApplicationURI(cv, &request->clientCertificate,
