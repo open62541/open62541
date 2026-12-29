@@ -1922,7 +1922,11 @@ browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
      * callers of the simplified form use the target as a local NodeId, which
      * can address an unrelated local Node with the same identifier. A stored
      * reference to a remote target has the BrowseName hash zero, so it is
-     * reached from any path element whose BrowseName hashes to zero. */
+     * reached from any path element whose BrowseName hashes to zero.
+     *
+     * Keep the order of the remaining targets and move an entry only after a
+     * remote target has been dropped before it. A result without remote
+     * targets is left untouched. */
     if(bpr.targets) {
         size_t resolved = 0;
         for(size_t j = 0; j < bpr.targetsSize; j++) {
@@ -1930,7 +1934,9 @@ browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                 UA_BrowsePathTarget_clear(&bpr.targets[j]);
                 continue;
             }
-            bpr.targets[resolved++] = bpr.targets[j];
+            if(resolved != j)
+                bpr.targets[resolved] = bpr.targets[j];
+            resolved++;
         }
         bpr.targetsSize = resolved;
     }
