@@ -145,7 +145,7 @@ validateWriterConfig(UA_PubSubManager *psm, UA_WriterGroup *wg,
     /* Nonzero ids must be unique within the group */
     UA_DataSetWriter *other;
     LIST_FOREACH(other, &wg->writers, listEntry) {
-        if(other == current)
+        if(other == current || other->head.removalPrepared)
             continue;
         if(dswConfig->dataSetWriterId != 0 &&
            other->config.dataSetWriterId == dswConfig->dataSetWriterId)

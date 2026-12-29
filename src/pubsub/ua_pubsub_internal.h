@@ -196,6 +196,8 @@ typedef struct UA_PubSubComponentHead {
     UA_Boolean registered; /* Accepted by the enclosing add or file load */
     UA_Boolean activationPending; /* The enabled flag was not applied yet */
     UA_Boolean deleteFlag; /* Being removed, or removed and in the delete list */
+    UA_Boolean removalPrepared; /* Approved and disabled, but still in its list */
+    UA_Boolean suspended; /* Disabled until the end of the configuration update */
     UA_Byte stateChangeDepth; /* Bounded by the session stack */
     struct UA_PubSubComponentHead *nextDeleted;
 } UA_PubSubComponentHead;
@@ -244,6 +246,18 @@ UA_PubSubComponent_checkUsable(UA_PubSubManager *psm, const UA_PubSubComponentHe
  * not ask the application. Used directly to roll back a creation. */
 UA_StatusCode
 UA_PubSubComponent_remove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+/* A configuration update has to be able to go back until the last change
+ * succeeded. So everything that can reject the removal comes first: the checks,
+ * the approval and disabling the component with its children. Afterwards, new
+ * components can take over the names, ids and the SubscribedDataSet. Complete
+ * the removal with _remove, which can no longer fail. _cancelRemove keeps the
+ * components, but suspended. */
+UA_StatusCode
+UA_PubSubComponent_prepareRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+void
+UA_PubSubComponent_cancelRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
 
 #define UA_LOG_PUBSUB_INTERNAL(LOGGER, LEVEL, COMPONENT, MSG, ...)      \
     if(UA_LOGLEVEL <= UA_LOGLEVEL_##LEVEL) {                            \
@@ -1042,6 +1056,11 @@ UA_PubSubConfig_createComponents(UA_PubSubManager *psm,
 UA_StatusCode
 UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
                                       const UA_PubSubConfigurationDataType *config);
+
+/* Register the components that were added by a configuration update. Then
+ * activate them and the suspended components, parents before children. */
+void
+UA_PubSubManager_completeUpdate(UA_PubSubManager *psm);
 #endif
 
 /* Both groups pause until the server and their connection are ready. */

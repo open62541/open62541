@@ -445,6 +445,35 @@ startIfReady(UA_PubSubManager *psm) {
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
 static UA_StatusCode
+registerAdded(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(head->registered)
+        return UA_STATUSCODE_GOOD;
+    refreshConnection(psm, componentParent(head));
+    return setRegistered(psm, head);
+}
+
+static UA_StatusCode
+resumeSuspended(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_Boolean resume = head->suspended && !head->deleteFlag;
+    head->suspended = false;
+    if(resume)
+        UA_PubSubComponent_setEnabled(psm, head, true);
+    return activatePending(psm, head);
+}
+
+void
+UA_PubSubManager_completeUpdate(UA_PubSubManager *psm) {
+    UA_PublishedDataSet *pds;
+    TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry)
+        pds->head.registered = true;
+    UA_PubSubConnection *c;
+    TAILQ_FOREACH(c, &psm->connections, listEntry)
+        visitSubtree(psm, &c->head, registerAdded, NULL);
+    TAILQ_FOREACH(c, &psm->connections, listEntry)
+        visitSubtree(psm, &c->head, resumeSuspended, NULL);
+}
+
+static UA_StatusCode
 registerDisabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     head->registered = true;
     return UA_STATUSCODE_GOOD;
@@ -1000,6 +1029,10 @@ UA_PubSubManager_addDeletedField(UA_PubSubManager *psm, UA_DataSetField *field) 
  * pass changes state, disabling children before releasing parent resources. */
 static UA_StatusCode
 checkAvailable(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    /* A writer can be prepared for removal on its own, with its group and with
+     * its DataSet */
+    if(head->removalPrepared)
+        return UA_STATUSCODE_GOOD;
     /* Finish the creation, an ongoing removal and the state machine first */
     UA_StatusCode res = UA_PubSubComponent_checkUsable(psm, head);
     if(res != UA_STATUSCODE_GOOD || (head->registered && !head->stateChangeDepth))
@@ -1029,7 +1062,33 @@ setDeleteFlag(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
 
 static UA_StatusCode
 clearDeleteFlag(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->deleteFlag = head->removalPrepared;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+suspendEnabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(UA_PubSubState_isEnabled(head->state))
+        head->suspended = true;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+setRemovalPrepared(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->removalPrepared = true;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+clearRemovalPrepared(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    head->removalPrepared = false;
     head->deleteFlag = false;
+    /* A new reader could take over the SubscribedDataSet in the meantime */
+    if(head->componentType == UA_PUBSUBCOMPONENT_DATASETREADER) {
+        UA_DataSetReader *dsr = (UA_DataSetReader*)head;
+        if(dsr->connectedDataSet)
+            dsr->connectedDataSet->connectedReader = dsr;
+    }
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1042,6 +1101,8 @@ removingFailed(UA_PubSubManager *psm, const UA_PubSubComponentHead *head, UA_Sta
 
 static UA_StatusCode
 approveRemoval(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    if(head->removalPrepared)
+        return UA_STATUSCODE_GOOD;
     UA_StatusCode res = checkPubSubNodeRemoval(psm, head->identifier);
     if(res == UA_STATUSCODE_GOOD && componentConfig(head)) /* Not for DataSets */
         res = UA_PubSubComponent_notifyLifecycle(psm->drv.server, head, true);
@@ -1117,7 +1178,15 @@ UA_PubSubSecurityPolicy_releaseContext(UA_PubSubSecurityPolicy *policy, void **c
 static UA_StatusCode
 removeComponent(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     UA_StatusCode res = deletePubSubComponentNode(psm, head);
-    UA_CHECK_STATUS(res, return res);
+    if(res != UA_STATUSCODE_GOOD) {
+        /* Other changes can rely on a prepared removal. So it has to succeed.
+         * Without a component, the remaining nodes have no function. */
+        if(!head->removalPrepared)
+            return res;
+        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                     "%SThe nodes of the removed component could not be deleted (%s)",
+                     head->logIdString, UA_StatusCode_name(res));
+    }
 
 #ifdef UA_ENABLE_PUBSUB_SKS
     UA_PubSubKeyStorage **keyStorage = NULL;
@@ -1160,7 +1229,7 @@ removeComponent(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
         UA_assert(!dsr->msgRcvTimeoutTimerId);
         LIST_REMOVE(dsr, listEntry);
         dsr->linkedReaderGroup->readersCount--;
-        if(dsr->connectedDataSet)
+        if(dsr->connectedDataSet && dsr->connectedDataSet->connectedReader == dsr)
             dsr->connectedDataSet->connectedReader = NULL;
         break;
     }
@@ -1203,8 +1272,8 @@ UA_PubSubComponent_remove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     return res;
 }
 
-UA_StatusCode
-UA_PubSubComponent_requestRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+static UA_StatusCode
+checkAndApproveRemoval(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
     /* Removing a group or connection shuts down its children. The group of an
@@ -1218,10 +1287,32 @@ UA_PubSubComponent_requestRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *
     UA_CHECK_STATUS(res, return res);
     visitRemoval(psm, head, setDeleteFlag, NULL);
     res = visitRemoval(psm, head, approveRemoval, NULL);
-    if(res == UA_STATUSCODE_GOOD)
-        return UA_PubSubComponent_remove(psm, head);
-    visitRemoval(psm, head, clearDeleteFlag, NULL);
+    if(res != UA_STATUSCODE_GOOD)
+        visitRemoval(psm, head, clearDeleteFlag, NULL);
     return res;
+}
+
+UA_StatusCode
+UA_PubSubComponent_requestRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_StatusCode res = checkAndApproveRemoval(psm, head);
+    UA_CHECK_STATUS(res, return res);
+    return UA_PubSubComponent_remove(psm, head);
+}
+
+UA_StatusCode
+UA_PubSubComponent_prepareRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    UA_StatusCode res = checkAndApproveRemoval(psm, head);
+    UA_CHECK_STATUS(res, return res);
+    visitRemoval(psm, head, suspendEnabled, NULL);
+    res = visitRemoval(psm, head, NULL, disableForRemoval);
+    visitRemoval(psm, head, res == UA_STATUSCODE_GOOD ?
+                 setRemovalPrepared : clearDeleteFlag, NULL);
+    return res;
+}
+
+void
+UA_PubSubComponent_cancelRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    visitRemoval(psm, head, clearRemovalPrepared, NULL);
 }
 
 /* Native enable and disable are idempotent. Information-model methods

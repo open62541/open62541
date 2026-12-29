@@ -81,7 +81,7 @@ UA_PublishedDataSet_findByName(UA_PubSubManager *psm, const UA_String name) {
         return NULL;
     UA_PublishedDataSet *tmpPDS = NULL;
     TAILQ_FOREACH(tmpPDS, &psm->publishedDataSets, listEntry) {
-        if(UA_String_equal(&name, &tmpPDS->config.name))
+        if(!tmpPDS->head.removalPrepared && UA_String_equal(&name, &tmpPDS->config.name))
             break;
     }
     return tmpPDS;
@@ -731,7 +731,7 @@ UA_SubscribedDataSet_findByName(UA_PubSubManager *psm, const UA_String name) {
         return NULL;
     UA_SubscribedDataSet *sds;
     TAILQ_FOREACH(sds, &psm->subscribedDataSets, listEntry) {
-        if(UA_String_equal(&name, &sds->config.name))
+        if(!sds->head.removalPrepared && UA_String_equal(&name, &sds->config.name))
             return sds;
     }
     return NULL;
@@ -1212,6 +1212,8 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
     UA_SubscribedDataSet *dataset = UA_SubscribedDataSet_find(psm, id);
     if(!dataset) { res = UA_STATUSCODE_BADNOTFOUND; goto done; }
     UA_DataSetReader *reader = dataset->connectedReader;
+    if(reader && reader->head.removalPrepared)
+        reader = NULL; /* Does not use the new mapping anymore */
     if(dataset->head.deleteFlag) {
         res = UA_STATUSCODE_BADINVALIDSTATE;
         goto done;

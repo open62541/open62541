@@ -407,13 +407,19 @@ resetReaderHistory(UA_DataSetReader *reader) {
     reader->hasReceived = false;
 }
 
+/* The DataSet is free once the removal of its reader is certain */
+static UA_Boolean
+isConnected(const UA_SubscribedDataSet *sds) {
+    return sds->connectedReader && !sds->connectedReader->head.removalPrepared;
+}
+
 UA_StatusCode
 UA_DataSetReader_checkRelink(UA_PubSubManager *psm, const UA_DataSetReader *dsr,
                              const UA_SubscribedDataSet *previous,
                              const UA_SubscribedDataSet *next) {
     if(!dsr->head.deleteFlag && !UA_PubSubState_isEnabled(dsr->head.state) &&
        dsr->connectedDataSet == previous &&
-       (!next || (!next->head.deleteFlag && !next->connectedReader)))
+       (!next || (!next->head.deleteFlag && !isConnected(next))))
         return UA_STATUSCODE_GOOD;
     UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB, "A callback changed the "
                  "DataSetReader or its SubscribedDataSet during the update");
@@ -438,7 +444,7 @@ selectReaderMapping(UA_PubSubManager *psm, UA_DataSetReader *dsr,
     UA_SubscribedDataSet *sds = UA_SubscribedDataSet_findByName(psm, name);
     if(!sds)
         return UA_STATUSCODE_BADNOTFOUND;
-    if(sds->connectedReader) {
+    if(isConnected(sds)) {
         UA_LOG_ERROR_PUBSUB(psm->logging, dsr,
                             "StandaloneSubscribedDataSet already connected to a reader");
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -477,7 +483,7 @@ prepareReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 void
 UA_DataSetReader_commitConfig(UA_DataSetReader *dsr, UA_SubscribedDataSet *linked,
                               UA_DataSetReaderConfig *config) {
-    if(dsr->connectedDataSet)
+    if(dsr->connectedDataSet && dsr->connectedDataSet->connectedReader == dsr)
         dsr->connectedDataSet->connectedReader = NULL;
     dsr->connectedDataSet = linked;
     if(linked)

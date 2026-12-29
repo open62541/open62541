@@ -1088,7 +1088,8 @@ UA_Server_updateReaderGroupConfig(UA_Server *server, const UA_NodeId rgId,
         UA_DataSetReader *reader;
         LIST_FOREACH(reader, &rg->readers, listEntry) {
             UA_PubSubEncodingType encoding;
-            if(UA_DataSetReader_getEncoding(&reader->config.messageSettings, &encoding) &&
+            if(!reader->head.removalPrepared &&
+               UA_DataSetReader_getEncoding(&reader->config.messageSettings, &encoding) &&
                encoding != config->encodingMimeType) {
                 UA_LOG_WARNING_PUBSUB(psm->logging, reader,
                                       "The message settings do not match the "
