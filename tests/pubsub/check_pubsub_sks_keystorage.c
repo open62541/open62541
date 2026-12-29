@@ -474,6 +474,40 @@ START_TEST(TestPubSubKeyStorage_MovetoNextKeyCallback){
     ck_assert_uint_eq(rg->securityTokenId, nextCurrentKey->keyID);
 } END_TEST
 
+static UA_Boolean groupsRemoved;
+
+static void
+removeGroupsDuringActivation(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    if(groupsRemoved)
+        return;
+    groupsRemoved = true;
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(s, writerGroup), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(s, readerGroup), UA_STATUSCODE_GOOD);
+}
+
+/* The rollover sets the state of the groups again. Removing them in the
+ * callback releases the last references to the KeyStorage in use. */
+START_TEST(TestRemoveGroupsDuringRollover) {
+    futureKeySize = 2;
+    UA_PubSubKeyStorage *ks =
+        createKeyStoragewithkeys(1, futureKeySize, 2000, 0, UA_STRING("TestSecurityGroup"));
+    ck_assert_ptr_nonnull(ks);
+    groupsRemoved = false;
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->pubSubConfig.beforeStateChangeCallback = removeGroupsDuringActivation;
+    UA_fakeSleep(2000);
+    UA_Server_run_iterate(server, false);
+    config->pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert(groupsRemoved);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_ptr_null(UA_WriterGroup_find(psm, writerGroup));
+    ck_assert_ptr_null(UA_ReaderGroup_find(psm, readerGroup));
+    lockServer(server);
+    ck_assert_ptr_null(UA_PubSubKeyStorage_find(psm, SecurityGroupId));
+    unlockServer(server);
+    UA_Server_run_iterate(server, false);
+} END_TEST
+
 START_TEST(TestPubSubKeystorage_ImportedKey){
 
     UA_StatusCode retval = UA_STATUSCODE_BAD;
@@ -812,6 +846,7 @@ main(void) {
     tcase_add_test(tc_pubsub_keystorage,
                    TestReaderGroupUpdatePreservesOldKeyStorageOnAttachFailure);
     tcase_add_test(tc_pubsub_keystorage, TestRemoveAPubSubGroupWithKeyStorage);
+    tcase_add_test(tc_pubsub_keystorage, TestRemoveGroupsDuringRollover);
     tcase_add_test(tc_pubsub_keystorage, TestRemoveKeyStorageWithArmedRolloverTimer);
     tcase_add_test(tc_pubsub_keystorage, TestRemoveKeyStorageWithArmedRefetchTimer);
     tcase_add_test(tc_pubsub_keystorage,

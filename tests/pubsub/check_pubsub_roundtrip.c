@@ -4,6 +4,70 @@
 
 #include "pubsub_publisher_fixture.h"
 
+/* Pass the encoded publication through the receiver. Neither an inspection
+ * nor a silent interval may introduce a hole in the received data. */
+static void
+receivePublication(UA_WriterGroup *wg, UA_DataSetMessageType type, UA_UInt32 number) {
+    PublishCapture capture = capturePublications(wg, 1, true, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(capture.count, 1);
+    UA_NetworkMessage nm = {0};
+    UA_StatusCode res;
+#ifdef UA_ENABLE_JSON_ENCODING
+    if(wg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON)
+        res = UA_NetworkMessage_decodeJson(&capture.messages[0], &nm, NULL, NULL);
+    else
+#endif
+        res = UA_NetworkMessage_decodeBinary(&capture.messages[0], &nm, NULL, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    const UA_DataSetMessageHeader *header = &nm.payload.dataSetMessages->header;
+    ck_assert_uint_eq(header->dataSetMessageType, type);
+    ck_assert(header->dataSetMessageSequenceNrEnabled);
+    ck_assert_uint_eq(header->dataSetMessageSequenceNr, number);
+    lockServer(server);
+    ck_assert(UA_ReaderGroup_process(getPSM(server), readerGroup, &nm));
+    unlockServer(server);
+    UA_NetworkMessage_clear(&nm);
+    clearCapture(&capture);
+}
+
+static void
+inspectLayout(UA_WriterGroup *wg, UA_UInt16 number, UA_Int32 promoted) {
+    UA_PubSubOffsetTable ot;
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &ot),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(ot.offsetsSize, 0);
+    UA_NetworkMessage nm = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&ot.networkMessage, &nm, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(nm.messageCount, 1);
+    const UA_DataSetMessage *dsm = nm.payload.dataSetMessages;
+    ck_assert_uint_eq(dsm->header.dataSetMessageType, UA_DATASETMESSAGE_DATAKEYFRAME);
+    ck_assert_uint_eq(dsm->header.dataSetMessageSequenceNr, number);
+    ck_assert_uint_eq(dsm->fieldCount, 2);
+    ck_assert_uint_eq(nm.promotedFieldsSize, 1);
+    ck_assert(UA_Variant_equal(&nm.promotedFields[0], &dsm->data.keyFrameFields[1].value));
+    ck_assert_int_eq(*(UA_Int32*)nm.promotedFields[0].data, promoted);
+    UA_NetworkMessage_clear(&nm);
+    UA_PubSubOffsetTable_clear(&ot);
+}
+
+static void
+connectTargets(UA_DataSetWriter *dsw, UA_NodeId first, UA_NodeId second) {
+    reader->config.keyFrameCount = dsw->config.keyFrameCount;
+    UA_FieldTargetDataType tv[2] = {0};
+    tv[0].targetNodeId = first;
+    tv[1].targetNodeId = second;
+    tv[0].attributeId = tv[1].attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_TargetVariablesDataType targets = {2, tv};
+    reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    UA_DataSetMetaDataType_clear(&reader->config.dataSetMetaData);
+    ck_assert_uint_eq(UA_DataSetMetaDataType_copy(&dsw->connectedDataSet->dataSetMetaData,
+        &reader->config.dataSetMetaData), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_DataSetReader_copyTargetVariables(getPSM(server), reader, &targets), UA_STATUSCODE_GOOD);
+    reader->head.state = UA_PUBSUBSTATE_PREOPERATIONAL;
+}
+
 static UA_NodeId
 addTargetReader(UA_DataSetReaderConfig *rc) {
     readerGroup->head.state = UA_PUBSUBSTATE_DISABLED;
@@ -93,6 +157,49 @@ START_TEST(JsonPublisherMetadata) {
     assertNode(destination, true, 63, UA_STATUSCODE_GOOD);
 } END_TEST
 #endif
+
+static size_t
+signatureSize(const UA_PubSubSecurityPolicy *policy, const void *context) {
+    return 32;
+}
+
+/* An exact fit is allowed. One byte less must reject both inspection
+ * and publication, even when only the signature exceeds the limit. */
+START_TEST(OffsetPacketLimit) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_PubSubSecurityPolicy policy = {0};
+    if(_i == 2) {
+        policy.messageNonceLength = 8;
+        policy.getSignatureSize = signatureSize;
+        wg->config.securityPolicy = &policy;
+        wg->config.securityMode = UA_MESSAGESECURITYMODE_SIGN;
+    }
+    UA_UInt32 nonce = wg->nonceSequenceNumber;
+    UA_PubSubOffsetTable ot = {0};
+    UA_NodeId id = wg->head.identifier;
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, id, &ot), UA_STATUSCODE_GOOD);
+    size_t bytes = ot.networkMessage.length;
+    UA_PubSubOffsetTable_clear(&ot);
+    wg->config.maxNetworkMessageSize = (UA_UInt32)(bytes + (_i == 2 ? 32 : 0));
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, id, &ot), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(ot.networkMessage.length, bytes);
+    UA_PubSubOffsetTable_clear(&ot);
+    if(_i) {
+        wg->config.maxNetworkMessageSize--;
+        ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, id, &ot),
+                          UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+        ck_assert_ptr_null(ot.offsets);
+        ck_assert_ptr_null(ot.networkMessage.data);
+    }
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, _i ? 0 : 1);
+    if(!_i)
+        ck_assert_uint_eq(c.messages[0].length, bytes);
+    ck_assert_uint_eq(wg->nonceSequenceNumber, nonce);
+    ck_assert_uint_eq(wg->head.state, _i ? UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_OPERATIONAL);
+    wg->config.securityPolicy = NULL;
+    clearCapture(&c);
+} END_TEST
 
 START_TEST(RawArraysReachSubscriberTargets) {
     UA_UInt32 dims[2] = {_i == 0 ? 1000 : 2, 3};
@@ -186,6 +293,319 @@ START_TEST(RawArraysReachSubscriberTargets) {
     UA_NetworkMessage_clear(&decoded);
     clearCapture(&capture);
 } END_TEST
+
+static UA_DateTime publishTime;
+
+static UA_DateTime
+publicationClock(UA_EventLoop *el) {
+    return publishTime;
+}
+
+/* A monotonic clock can start at zero. Keep-alives depend only on elapsed
+ * time since the preceding handoff, even for the first key frame. */
+START_TEST(KeepAliveClockOrigin) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    addSecondField(writer, false);
+    writer->config.keyFrameCount = 4;
+    /* A fractional tick is due at the first whole tick after the deadline. */
+    wg->config.keepAliveTime = _i == 2 ? 100.00005 : 100;
+    UA_UadpDataSetWriterMessageDataType *settings =
+        (UA_UadpDataSetWriterMessageDataType*)writer->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+
+    UA_EventLoop *el = server->config.eventLoop;
+    UA_DateTime (*original)(UA_EventLoop*) = el->dateTime_nowMonotonic;
+    el->dateTime_nowMonotonic = publicationClock;
+    UA_DateTime due = 100 * UA_DATETIME_MSEC + (_i == 2);
+    UA_DateTime early = _i == 2 ? due - 1 : 99 * UA_DATETIME_MSEC;
+    const UA_DateTime elapsed[] = {0, early, due, 2 * due, 3 * due};
+    for(size_t i = 0; i < 5; i++) {
+        publishTime = _i + elapsed[i];
+        PublishCapture c = capturePublications(wg, 1, true, UA_STATUSCODE_GOOD);
+        if(i == 1) {
+            ck_assert_uint_eq(c.count, 0);
+            continue;
+        }
+        ck_assert_uint_eq(c.count, 1);
+        UA_NetworkMessage nm = {0};
+        ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                          UA_STATUSCODE_GOOD);
+        const UA_DataSetMessageHeader *header = &nm.payload.dataSetMessages[0].header;
+        ck_assert_uint_eq(header->dataSetMessageType, i == 0 || i == 4 ?
+                          UA_DATASETMESSAGE_DATAKEYFRAME : UA_DATASETMESSAGE_KEEPALIVE);
+        ck_assert(header->dataSetMessageSequenceNrEnabled);
+        ck_assert_uint_eq(header->dataSetMessageSequenceNr, i == 0 ? 0 : 1);
+        UA_NetworkMessage_clear(&nm);
+        clearCapture(&c);
+    }
+    el->dateTime_nowMonotonic = original;
+} END_TEST
+
+/* A transport error leaves delivery uncertain. If the receiver got the
+ * packet, it must not reject the next one as a duplicate. If it missed
+ * the packet, it must be able to resume without the lost baseline. */
+START_TEST(TransportErrorRecovery) {
+    UA_Boolean delivered = _i == 0;
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    UA_NodeId source = addSecondField(writer, false);
+    writer->config.keyFrameCount = delivered ? 1 : 4;
+    wg->config.publishingInterval = 100;
+    uadpSettings(wg)->networkMessageContentMask |= UA_UADPNETWORKMESSAGECONTENTMASK_SEQUENCENUMBER;
+    UA_UadpDataSetWriterMessageDataType *settings =
+        (UA_UadpDataSetWriterMessageDataType*)writer->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+
+    /* Model a remote subscriber independently of the sender's disconnect. */
+    readerGroup->head.state = reader->head.state = UA_PUBSUBSTATE_DISABLED;
+    getPSM(server)->drv.state = UA_LIFECYCLESTATE_STARTED;
+    wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    PublishCapture c = capturePublications(wg, 1, false, UA_STATUSCODE_BADCOMMUNICATIONERROR);
+    ck_assert_uint_eq(c.count, 1);
+    ck_assert_uint_eq(wg->head.state, UA_PUBSUBSTATE_ERROR);
+
+    wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, wg->head.identifier), UA_STATUSCODE_GOOD);
+    UA_NodeId destination = addInteger("destination", 0);
+    readerGroup->head.state = UA_PUBSUBSTATE_OPERATIONAL;
+    connectTargets(writer, targetId, destination);
+    if(delivered) {
+        injectPacket(c.messages[0]);
+        assertNode(destination, true, 42, UA_STATUSCODE_GOOD);
+    }
+    clearCapture(&c);
+
+    UA_Int32 value = 77;
+    UA_Variant update;
+    UA_Variant_setScalar(&update, &value, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, source, update), UA_STATUSCODE_GOOD);
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, 1);
+    assertNode(destination, true, value, UA_STATUSCODE_GOOD);
+    UA_PubSubManager_asyncStop(getPSM(server));
+} END_TEST
+
+START_TEST(PublicationRoundTrip) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_NodeId source = addPromotedField(dsw);
+    enablePromotedFields(wg);
+    UA_UadpDataSetWriterMessageDataType *settings =
+        (UA_UadpDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    dsw->nextSequenceNumber = UA_UINT16_MAX;
+    wg->config.publishingInterval = 100;
+    wg->config.keepAliveTime = _i == 1 ? 100 : 0;
+    dsw->config.keyFrameCount = 4;
+
+    UA_NodeId destination = addInteger("destination", 0);
+    connectTargets(dsw, targetId, destination);
+
+    inspectLayout(wg, UA_UINT16_MAX, 42);
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, UA_UINT16_MAX);
+    UA_DateTime published = dsw->lastDataSetMessageTime;
+    for(size_t i = 0; i < 2; i++) {
+        UA_fakeSleep(101);
+        inspectLayout(wg, 0, 42);
+        ck_assert_int_eq(dsw->lastDataSetMessageTime, published);
+        if(_i == 1) {
+            receivePublication(wg, UA_DATASETMESSAGE_KEEPALIVE, 0);
+            published = dsw->lastDataSetMessageTime;
+        } else {
+            PublishCapture quiet = capturePublications(wg, 1, true, UA_STATUSCODE_GOOD);
+            ck_assert_uint_eq(quiet.count, 0);
+        }
+    }
+
+    UA_fakeSleep(101);
+    UA_Int32 value = _i == 2 ? 42 : 77;
+    UA_Variant update;
+    UA_Variant_setScalar(&update, &value, &UA_TYPES[UA_TYPES_INT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server, source, update), UA_STATUSCODE_GOOD);
+    inspectLayout(wg, 0, value);
+    if(_i == 2) {
+        PublishCapture quiet = capturePublishes(wg, 1);
+        ck_assert_uint_eq(quiet.count, 0);
+    } else {
+        receivePublication(wg, UA_DATASETMESSAGE_DATADELTAFRAME, 0);
+    }
+    UA_Variant result;
+    ck_assert_uint_eq(UA_Server_readValue(server, destination, &result), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_equal(&result, &update));
+    UA_Variant_clear(&result);
+
+    /* A scheduled key frame is due even for a completely quiet period. */
+    UA_fakeSleep(101);
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, _i == 2 ? 0 : 1);
+
+    /* A restart establishes a baseline without resetting the wire number. */
+    ck_assert_uint_eq(UA_Server_disableDataSetWriter(server, dsw->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableDataSetWriter(server, dsw->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, _i == 2 ? 1 : 2);
+} END_TEST
+
+START_TEST(QualityDeltaRoundTrip) {
+    server->config.pubSubConfig.enableDeltaFrames = true;
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_NodeId other = addPromotedField(dsw);
+    UA_NodeId mirror = addInteger("mirror", 0);
+    ck_assert_uint_eq(UA_Server_writeAccessLevel(server, mirror, UA_ACCESSLEVELMASK_READ |
+        UA_ACCESSLEVELMASK_WRITE | UA_ACCESSLEVELMASK_STATUSWRITE |
+        UA_ACCESSLEVELMASK_TIMESTAMPWRITE), UA_STATUSCODE_GOOD);
+    dsw->config.keyFrameCount = 10;
+    dsw->config.dataSetFieldContentMask = _i == 2 ?
+        UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP : UA_DATASETFIELDCONTENTMASK_STATUSCODE;
+    UA_DataSetField *field = TAILQ_FIRST(&dsw->connectedDataSet->fields);
+    UA_PublishedVariableDataType *params = &field->config.field.variable.publishParameters;
+    if(_i == 1) {
+        params->deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+        params->deadbandValue = 5;
+    }
+    connectTargets(dsw, mirror, other);
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    injectPacket(c.messages[0]);
+    clearCapture(&c);
+    assertNode(mirror, true, 123, UA_STATUSCODE_GOOD);
+
+    /* A quality change crosses a numeric deadband, but a masked status
+     * and changing server timestamps alone must leave the wire quiet. */
+    UA_Int32 value = _i == 1 ? 124 : 123;
+    UA_DataValue change = {0};
+    change.hasValue = change.hasStatus = true;
+    UA_Variant_setScalar(&change.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    for(unsigned i = 0; i < 2; i++) {
+        UA_fakeSleep(1);
+        change.status = i ? UA_STATUSCODE_GOOD : UA_STATUSCODE_UNCERTAIN;
+        ck_assert_uint_eq(UA_Server_writeDataValue(server, targetId, change), UA_STATUSCODE_GOOD);
+        c = capturePublishes(wg, 1);
+        ck_assert_uint_eq(c.count, _i == 2 ? 0 : 1);
+        if(c.count) {
+            UA_NetworkMessage nm = {0};
+            ck_assert_uint_eq(UA_NetworkMessage_decodeBinary(&c.messages[0], &nm, NULL, NULL),
+                              UA_STATUSCODE_GOOD);
+            const UA_DataSetMessage *dsm = nm.payload.dataSetMessages;
+            ck_assert_uint_eq(dsm->header.dataSetMessageType, UA_DATASETMESSAGE_DATADELTAFRAME);
+            ck_assert_uint_eq(dsm->fieldCount, 1);
+            ck_assert_uint_eq(dsm->data.deltaFrameFields[0].index, 0);
+            UA_NetworkMessage_clear(&nm);
+            injectPacket(c.messages[0]);
+        }
+        clearCapture(&c);
+        assertNode(mirror, true, value, _i == 2 ? UA_STATUSCODE_GOOD : change.status);
+        c = capturePublishes(wg, 1);
+        ck_assert_uint_eq(c.count, 0);
+        clearCapture(&c);
+    }
+} END_TEST
+
+static void
+assertWireOffsets(const UA_PubSubOffsetTable *out, const UA_PubSubOffsetTable *in,
+                  const UA_ByteString *packet) {
+    ck_assert_uint_eq(packet->length, out->networkMessage.length);
+    size_t i = 0;
+    while(i < out->offsetsSize && out->offsets[i].offsetType != UA_PUBSUBOFFSETTYPE_DATASETMESSAGE)
+        i++;
+    ck_assert_uint_lt(i, out->offsetsSize);
+    size_t begin = out->offsets[i++].offset;
+    ck_assert_uint_eq(in->networkMessage.length, packet->length - begin);
+    ck_assert_uint_eq(in->offsetsSize, out->offsetsSize - i);
+    ck_assert_uint_gt(in->offsetsSize, 0);
+    for(size_t j = 0; j < in->offsetsSize; j++, i++) {
+        ck_assert_uint_eq(in->offsets[j].offsetType, out->offsets[i].offsetType);
+        ck_assert_uint_eq(in->offsets[j].offset + begin, out->offsets[i].offset);
+    }
+    ck_assert_uint_eq(in->networkMessage.data[0], packet->data[begin]);
+}
+
+/* Compare the reader's relative offsets with the writer's packet and
+ * the bytes actually sent. An explicitly empty mask adds no headers. */
+START_TEST(MatchingWireOffsets) {
+    const UA_DataSetFieldContentMask fields[] = {
+        UA_DATASETFIELDCONTENTMASK_NONE, UA_DATASETFIELDCONTENTMASK_NONE,
+        UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP,
+        UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP,
+        UA_DATASETFIELDCONTENTMASK_SERVERTIMESTAMP | UA_DATASETFIELDCONTENTMASK_SOURCETIMESTAMP,
+        UA_DATASETFIELDCONTENTMASK_RAWDATA
+    };
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    UA_UadpDataSetWriterMessageDataType *wm = (UA_UadpDataSetWriterMessageDataType*)
+        writer->config.messageSettings.content.decoded.data;
+    UA_UadpDataSetReaderMessageDataType rm = {0};
+    if(_i)
+        rm.dataSetMessageContentMask = UA_UADPDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    wm->dataSetMessageContentMask = rm.dataSetMessageContentMask;
+    reader->config.dataSetFieldContentMask = writer->config.dataSetFieldContentMask = fields[_i];
+    ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&reader->config.messageSettings, &rm,
+        &UA_TYPES[UA_TYPES_UADPDATASETREADERMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
+
+    UA_PubSubOffsetTable out = {0}, in = {0};
+    ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, wg->head.identifier, &out),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_computeDataSetReaderOffsetTable(server, reader->head.identifier, &in),
+                      UA_STATUSCODE_GOOD);
+    PublishCapture c = capturePublishes(wg, 1);
+    ck_assert_uint_eq(c.count, 1);
+    assertWireOffsets(&out, &in, &c.messages[0]);
+    clearCapture(&c);
+    UA_PubSubOffsetTable_clear(&in);
+    UA_PubSubOffsetTable_clear(&out);
+} END_TEST
+
+#ifdef UA_ENABLE_JSON_ENCODING
+START_TEST(JsonSequenceRoundTrip) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    configureJsonPublisher(wg, jsonHeaders);
+    readerGroup->config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    UA_DataSetWriter *dsw = LIST_FIRST(&wg->writers);
+    UA_JsonDataSetWriterMessageDataType *settings =
+        (UA_JsonDataSetWriterMessageDataType*)dsw->config.messageSettings.content.decoded.data;
+    settings->dataSetMessageContentMask |= UA_JSONDATASETMESSAGECONTENTMASK_SEQUENCENUMBER;
+    UA_UInt32 start = _i ? UA_UINT32_MAX : UA_UINT16_MAX;
+    dsw->nextSequenceNumber = start;
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, start);
+
+    /* JSON keep-alives omit Payload and announce the next data number. */
+    UA_NetworkMessage nm = {0};
+    UA_DataSetMessage msg = {0};
+    nm.messageCount = 1;
+    nm.payloadHeaderEnabled = true;
+    nm.dataSetWriterIds[0] = 17;
+    nm.payload.dataSetMessages = &msg;
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_KEEPALIVE;
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageSequenceNrEnabled = true;
+    msg.header.dataSetMessageSequenceNr = start + 1;
+    UA_DataSetMessage_EncodingMetaData emd = {0};
+    emd.dataSetWriterId = 17;
+    UA_NetworkMessage_EncodingOptions eo = {0};
+    eo.metaData = &emd;
+    eo.metaDataSize = 1;
+    UA_ByteString encoded = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_NetworkMessage_encodeJson(&nm, &encoded, &eo, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_NetworkMessage decoded = {0};
+    ck_assert_uint_eq(UA_NetworkMessage_decodeJson(&encoded, &decoded, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(decoded.messageCount, 1);
+    ck_assert_uint_eq(decoded.payload.dataSetMessages->header.dataSetMessageType,
+                      UA_DATASETMESSAGE_KEEPALIVE);
+    lockServer(server);
+    ck_assert(UA_ReaderGroup_process(getPSM(server), readerGroup, &decoded));
+    ck_assert(UA_ReaderGroup_process(getPSM(server), readerGroup, &decoded));
+    unlockServer(server);
+    UA_NetworkMessage_clear(&decoded);
+    UA_ByteString_clear(&encoded);
+    receivePublication(wg, UA_DATASETMESSAGE_DATAKEYFRAME, start + 1);
+} END_TEST
+#endif
 
 #ifdef UA_ENABLE_JSON_ENCODING
 /* Reversible values identify their own type. Wildcard readers that
@@ -617,8 +1037,15 @@ int main(void) {
 #ifdef UA_ENABLE_JSON_ENCODING
     tcase_add_loop_test(tc, JsonPublisherMetadata, 0, 2);
 #endif
+    tcase_add_loop_test(tc, OffsetPacketLimit, 0, 3);
     tcase_add_loop_test(tc, RawArraysReachSubscriberTargets, 0, 2);
+    tcase_add_loop_test(tc, KeepAliveClockOrigin, 0, 3);
+    tcase_add_loop_test(tc, TransportErrorRecovery, 0, 2);
+    tcase_add_loop_test(tc, PublicationRoundTrip, 0, 3);
+    tcase_add_loop_test(tc, QualityDeltaRoundTrip, 0, 3);
+    tcase_add_loop_test(tc, MatchingWireOffsets, 0, 6);
 #ifdef UA_ENABLE_JSON_ENCODING
+    tcase_add_loop_test(tc, JsonSequenceRoundTrip, 0, 2);
     tcase_add_loop_test(tc, WildcardReversibleJson, 0, 2);
     tcase_add_loop_test(tc, WildcardWireDelivery, 0, 2);
 #else

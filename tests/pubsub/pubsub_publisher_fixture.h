@@ -17,12 +17,16 @@ static void connectionCallback(UA_ConnectionManager *cm, uintptr_t id,
     void *app, void **context, UA_ConnectionState state,
     const UA_KeyValueMap *params, UA_ByteString msg) { }
 
+static void (*afterFirstSend)(void);
+
 static UA_StatusCode captureMessage(UA_ConnectionManager *cm, uintptr_t id,
     const UA_KeyValueMap *params, UA_ByteString *msg) {
     PublishCapture *capture = (PublishCapture*)TestConnectionManager_getContext(cm);
     ck_assert_uint_lt(capture->count, 16);
     UA_StatusCode res = UA_ByteString_copy(msg, &capture->messages[capture->count++]);
     cm->freeNetworkBuffer(cm, id, msg);
+    if(capture->count == 1 && afterFirstSend)
+        afterFirstSend();
     return res == UA_STATUSCODE_GOOD ? capture->sendResult : res;
 }
 
@@ -131,14 +135,15 @@ static void configureJsonPublisher(UA_WriterGroup *wg, UA_UInt32 mask) {
     ms.networkMessageContentMask = (UA_JsonNetworkMessageContentMask)mask;
     ck_assert_uint_eq(UA_ExtensionObject_setValueCopy(&wc.messageSettings, &ms,
         &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE]), UA_STATUSCODE_GOOD);
+    UA_DataSetWriter *dsw;
+    LIST_FOREACH(dsw, &wg->writers, listEntry)
+        UA_ExtensionObject_clear(&dsw->config.messageSettings);
     wc.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
     wc.maxEncapsulatedDataSetMessageCount = 10;
     ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, wg->head.identifier, &wc),
                       UA_STATUSCODE_GOOD);
     UA_WriterGroupConfig_clear(&wc);
-    UA_DataSetWriter *dsw;
     LIST_FOREACH(dsw, &wg->writers, listEntry) {
-        UA_ExtensionObject_clear(&dsw->config.messageSettings);
         UA_JsonDataSetWriterMessageDataType ds;
         UA_JsonDataSetWriterMessageDataType_init(&ds);
         ds.dataSetMessageContentMask = UA_JSONDATASETMESSAGECONTENTMASK_DATASETWRITERID |

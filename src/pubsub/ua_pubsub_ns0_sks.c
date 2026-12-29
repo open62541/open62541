@@ -193,6 +193,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         return retval;
     ks->keyLifeTime = msKeyLifeTime;
 
+    ks->referenceCount++; /* The activation enters the application */
     retval = UA_PubSubKeyStorage_activateKeyToChannelContext(psm, UA_NODEID_NULL,
                                                              ks->securityGroupID);
     if(retval != UA_STATUSCODE_GOOD) {
@@ -200,6 +201,7 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
             server->config.logging, UA_LOGCATEGORY_SERVER,
             "Failed to import Symmetric Keys into PubSub Channel Context with %s \n",
             UA_StatusCode_name(retval));
+        UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
         return retval;
     }
 
@@ -208,9 +210,11 @@ setSecurityKeysAction(UA_Server *server, const UA_NodeId *sessionId, void *sessi
         callbackTime = msTimeToNextKey;
 
     /* Move to setSecurityKeysAction */
-    return UA_PubSubKeyStorage_addKeyRolloverCallback(
+    retval = UA_PubSubKeyStorage_addKeyRolloverCallback(
         psm, ks, UA_PubSubKeyStorage_keyRolloverCallback,
         callbackTime, &ks->callBackId);
+    UA_PubSubKeyStorage_detachKeyStorage(psm, ks);
+    return retval;
 }
 
 static UA_StatusCode

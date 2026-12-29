@@ -30,7 +30,7 @@ static UA_INLINE void setup(void) {
 
 static UA_INLINE void teardown(void) {
     UA_Server_run_shutdown(server);
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 /* Configuration validation only needs the EventLoop, without listening for
@@ -45,7 +45,8 @@ setupFileValidation(void) {
 
 static void
 teardownFileValidation(void) {
-    UA_Server_delete(server);
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_delete(server), UA_STATUSCODE_GOOD);
 }
 
 static UA_StatusCode
@@ -169,10 +170,29 @@ loadReader(UA_FieldTargetDataType *target, UA_Boolean enabled, UA_Boolean fail) 
     config.enabled = true;
     config.connectionsSize = 1;
     config.connections = &connection;
-    server->config.pubSubConfig.componentLifecycleCallback = fail ? failReaderActivation : NULL;
+    if(!fail)
+        return loadFileConfig(&config);
+    server->config.pubSubConfig.componentLifecycleCallback = failReaderActivation;
     UA_StatusCode res = loadFileConfig(&config);
     server->config.pubSubConfig.componentLifecycleCallback = NULL;
     return res;
+}
+
+static UA_INLINE UA_FieldTargetDataType
+addInt32Target(char *name, UA_Int32 initial) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
+        UA_ACCESSLEVELMASK_STATUSWRITE;
+    UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
+    UA_FieldTargetDataType target = {0};
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, name), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &target.targetNodeId), UA_STATUSCODE_GOOD);
+    target.attributeId = UA_ATTRIBUTEID_VALUE;
+    return target;
 }
 
 /* Record the close request. The test delivers the final callback later. */

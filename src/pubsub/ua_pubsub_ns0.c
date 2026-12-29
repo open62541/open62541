@@ -42,22 +42,36 @@ static const struct {
 static UA_StatusCode configurePubSubCallbacks(UA_Server *server, UA_Boolean install);
 
 UA_StatusCode
+checkPubSubNodeRemoval(UA_PubSubManager *psm, UA_NodeId id) {
+    return checkDeleteNode(psm->drv.server, id, true, &psm->drv);
+}
+
+UA_StatusCode
+deletePubSubNode(UA_PubSubManager *psm, UA_NodeId id) {
+    return deleteNodeWithCurrentSession(psm->drv.server, id, true, &psm->drv);
+}
+
+UA_StatusCode
+deletePubSubComponentNode(UA_PubSubManager *psm, const UA_PubSubComponentHead *head) {
+    if(head->registered)
+        return deletePubSubNode(psm, head->identifier);
+    if(UA_NodeId_isNull(&head->identifier))
+        return UA_STATUSCODE_GOOD;
+    return rollbackNode(psm->drv.server, head->identifier, &psm->drv);
+}
+
+UA_StatusCode
 clearPubSubNodes(UA_PubSubManager *psm) {
     UA_Server *server = psm->drv.server;
-    if(psm->drv.state != UA_LIFECYCLESTATE_STOPPED)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode res = UA_PubSubManager_clear(psm);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
     /* DataSetFolders have no runtime component. The type identifies its
      * instances even when a client has moved a folder. */
     UA_NodeId type = UA_NS0ID(DATASETFOLDERTYPE);
     UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
     UA_ExpandedNodeId *folders = NULL;
     size_t foldersSize = 0;
-    res = browseRecursive(server, 1, &type, UA_BROWSEDIRECTION_INVERSE, &refs,
-                          UA_NODECLASS_OBJECT, false, &foldersSize, &folders);
+    UA_StatusCode res =
+        browseRecursive(server, 1, &type, UA_BROWSEDIRECTION_INVERSE, &refs,
+                        UA_NODECLASS_OBJECT, false, &foldersSize, &folders);
     for(size_t i = 0; i < foldersSize && res == UA_STATUSCODE_GOOD; i++) {
         if(UA_ExpandedNodeId_isLocal(&folders[i]))
             res = deletePubSubNode(psm, folders[i].nodeId);
@@ -175,9 +189,9 @@ findPubSubComponentFromStatus(UA_Server *server, const UA_NodeId *id,
         UA_NodeId type = UA_NODEID_NUMERIC(0, types[i]);
         if(!UA_NodeId_equal(&ref->typeDefinition.nodeId, &type))
             continue;
-        *component = UA_PubSubComponent_find(psm, &ref->nodeId.nodeId);
-        res = (*component && (*component)->componentType == i) ?
-            UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
+        *component = UA_PubSubComponent_findByType(psm, ref->nodeId.nodeId,
+                                                   (UA_PubSubComponentType)i);
+        res = *component ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
         break;
     }
     UA_BrowseResult_clear(&br);
@@ -206,26 +220,6 @@ pubSubStateVariableDataSourceRead(UA_Server *server, const UA_NodeId *sessionId,
 }
 
 static UA_StatusCode
-setPubSubComponentState(UA_PubSubManager *psm, UA_PubSubComponentHead *head,
-                        UA_PubSubState target) {
-    switch(head->componentType) {
-    case UA_PUBSUBCOMPONENT_CONNECTION:
-        return UA_PubSubConnection_setPubSubState(psm, (UA_PubSubConnection*)head, target);
-    case UA_PUBSUBCOMPONENT_WRITERGROUP:
-        return UA_WriterGroup_setPubSubState(psm, (UA_WriterGroup*)head, target);
-    case UA_PUBSUBCOMPONENT_READERGROUP:
-        return UA_ReaderGroup_setPubSubState(psm, (UA_ReaderGroup*)head, target);
-    case UA_PUBSUBCOMPONENT_DATASETREADER:
-        return UA_DataSetReader_setPubSubState(psm, (UA_DataSetReader*)head, target,
-                                               UA_STATUSCODE_GOOD);
-    case UA_PUBSUBCOMPONENT_DATASETWRITER:
-        return UA_DataSetWriter_setPubSubState(psm, (UA_DataSetWriter*)head, target);
-    default:
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-    }
-}
-
-static UA_StatusCode
 setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
                        UA_Boolean enabled) {
     UA_LOCK_ASSERT(&server->serviceMutex);
@@ -239,17 +233,13 @@ setPubSubObjectEnabled(UA_Server *server, const UA_NodeId *objectId,
     if(!head) {
         if(enabled != (psm->drv.state == UA_LIFECYCLESTATE_STOPPED))
             return UA_STATUSCODE_BADINVALIDSTATE;
-        if(enabled)
-            return psm->drv.start(&psm->drv);
-        psm->drv.stop(&psm->drv);
-        return UA_STATUSCODE_GOOD;
+        return UA_PubSubManager_setEnabled(psm, enabled);
     }
 
     /* The information-model method is intentionally not idempotent. */
     if(enabled != (head->state == UA_PUBSUBSTATE_DISABLED))
         return UA_STATUSCODE_BADINVALIDSTATE;
-    return setPubSubComponentState(psm, head, enabled ? UA_PUBSUBSTATE_OPERATIONAL :
-                                                       UA_PUBSUBSTATE_DISABLED);
+    return UA_PubSubComponent_setEnabled(psm, head, enabled);
 }
 
 static UA_StatusCode
@@ -286,6 +276,7 @@ componentForField(PropertyLookup *lookup, UA_NodeId id) {
     case UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID:
         type = UA_PUBSUBCOMPONENT_CONNECTION;
         break;
+    case UA_NS0ID_DATASETREADERTYPE_DATASETMETADATA:
     case UA_NS0ID_DATASETREADERTYPE_PUBLISHERID:
         type = UA_PUBSUBCOMPONENT_DATASETREADER;
         break;
@@ -308,8 +299,7 @@ componentForField(PropertyLookup *lookup, UA_NodeId id) {
     default:
         return NULL;
     }
-    UA_PubSubComponentHead *head = UA_PubSubComponent_find(lookup->psm, &id);
-    return (head && head->componentType == type) ? head : NULL;
+    return UA_PubSubComponent_findByType(lookup->psm, id, type);
 }
 
 static void
@@ -387,13 +377,19 @@ ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
     switch(fieldId) {
     case UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID:
     case UA_NS0ID_DATASETREADERTYPE_PUBLISHERID: {
-        const UA_PublisherId *id = fieldId == UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID ?
-            &((UA_PubSubConnection*)component)->config.publisherId :
-            &((UA_DataSetReader*)component)->config.publisherId;
-        UA_Variant tmp;
-        UA_PublisherId_toVariant(id, &tmp);
+        UA_Variant tmp = {0};
+        if(fieldId == UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID) {
+            UA_PublisherId_toVariant(&((UA_PubSubConnection*)component)->config.publisherId, &tmp);
+        } else {
+            const UA_DataSetReaderConfig *config = &((UA_DataSetReader*)component)->config;
+            if(UA_DataSetReader_hasPublisherIdFilter(config))
+                UA_PublisherId_toVariant(&config->publisherId, &tmp);
+        }
         return UA_Variant_copy(&tmp, &value->value);
     }
+    case UA_NS0ID_DATASETREADERTYPE_DATASETMETADATA:
+        return UA_Variant_setScalarCopy(&value->value, &((UA_DataSetReader*)component)->config.dataSetMetaData,
+                                        &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]);
     case UA_NS0ID_WRITERGROUPTYPE_PUBLISHINGINTERVAL:
         return UA_Variant_setScalarCopy(&value->value, &((UA_WriterGroup*)component)->config.publishingInterval,
                                         &UA_TYPES[UA_TYPES_DURATION]);
@@ -463,6 +459,8 @@ WriteCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
     if(!writerGroup)
         return UA_STATUSCODE_BADNOTFOUND;
     UA_PubSubManager *psm = getPSM(server);
+    if(writerGroup->head.deleteFlag)
+        return UA_STATUSCODE_BADINVALIDSTATE;
     if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DURATION]) &&
        !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_DOUBLE]))
         return UA_STATUSCODE_BADTYPEMISMATCH;
@@ -487,209 +485,13 @@ setPubSubPropertySource(UA_Server *server, UA_NodeId node, UA_UInt32 field, UA_B
                                                  (void*)(uintptr_t)field, true);
 }
 
-static UA_StatusCode
-addPubSubConnectionConfig(UA_Server *server, UA_PubSubConnectionDataType *pubsubConnection,
-                          UA_NodeId *connectionId) {
+/* Bind existing targets or create the missing variables under the reader. */
+UA_StatusCode
+UA_DataSetReader_addSubscribedVariables(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                                        const UA_TargetVariablesDataType *targetVars) {
+    UA_Server *server = psm->drv.server;
     UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
-    UA_NetworkAddressUrlDataType networkAddressUrl;
-    memset(&networkAddressUrl, 0, sizeof(networkAddressUrl));
-    UA_ExtensionObject *eo = &pubsubConnection->address;
-    if((eo->encoding == UA_EXTENSIONOBJECT_DECODED ||
-        eo->encoding == UA_EXTENSIONOBJECT_DECODED_NODELETE) &&
-       eo->content.decoded.type == &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]) {
-        void *data = eo->content.decoded.data;
-        retVal =
-            UA_NetworkAddressUrlDataType_copy((UA_NetworkAddressUrlDataType *)data,
-                                              &networkAddressUrl);
-        if(retVal != UA_STATUSCODE_GOOD)
-            return retVal;
-    }
-
-    UA_PubSubConnectionConfig connectionConfig;
-    memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
-    connectionConfig.transportProfileUri = pubsubConnection->transportProfileUri;
-    connectionConfig.name = pubsubConnection->name;
-    UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
-                         &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
-
-    retVal = UA_PublisherId_fromVariant(&connectionConfig.publisherId,
-                                        &pubsubConnection->publisherId);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_NetworkAddressUrlDataType_clear(&networkAddressUrl);
-        return retVal;
-    }
-
-    retVal = UA_PubSubConnection_create(psm, &connectionConfig, connectionId);
-    UA_PublisherId_clear(&connectionConfig.publisherId);
-    UA_NetworkAddressUrlDataType_clear(&networkAddressUrl);
-    return retVal;
-}
-
-/**
- * **WriterGroup handling**
- *
- * The WriterGroup (WG) is part of the connection and contains the primary
- * configuration parameters for the message creation. */
-static UA_StatusCode
-addWriterGroupConfig(UA_Server *server, UA_NodeId connectionId,
-                     UA_WriterGroupDataType *writerGroup, UA_NodeId *writerGroupId){
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    /* The native create operation owns a deep copy of this borrowed
-     * configuration. Passing the complete ExtensionObjects preserves newer
-     * transport types and their nested address/QoS settings. */
-    UA_WriterGroupConfig config;
-    memset(&config, 0, sizeof(config));
-    config.name = writerGroup->name;
-    config.publishingInterval = writerGroup->publishingInterval;
-    config.writerGroupId = writerGroup->writerGroupId;
-    config.priority = writerGroup->priority;
-    config.securityMode = writerGroup->securityMode;
-    config.securityGroupId = writerGroup->securityGroupId;
-    config.groupProperties.map = writerGroup->groupProperties;
-    config.groupProperties.mapSize = writerGroup->groupPropertiesSize;
-    config.messageSettings = writerGroup->messageSettings;
-    config.transportSettings = writerGroup->transportSettings;
-
-    if(UA_ExtensionObject_hasDecodedType(
-           &config.messageSettings,
-           &UA_TYPES[UA_TYPES_JSONWRITERGROUPMESSAGEDATATYPE])) {
-        config.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
-        if(!UA_ExtensionObject_hasDecodedType(
-               &config.transportSettings,
-               &UA_TYPES[UA_TYPES_BROKERWRITERGROUPTRANSPORTDATATYPE]))
-            return UA_STATUSCODE_BADCONFIGURATIONERROR;
-    } else if(config.messageSettings.encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY ||
-              UA_ExtensionObject_hasDecodedType(
-                  &config.messageSettings,
-                  &UA_TYPES[UA_TYPES_UADPWRITERGROUPMESSAGEDATATYPE])) {
-        config.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
-    } else {
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-    }
-
-    return UA_WriterGroup_create(psm, connectionId, &config, writerGroupId);
-}
-
-/**
- * **DataSetWriter handling**
- *
- * A DataSetWriter (DSW) is the glue between the WG and the PDS. The DSW is
- * linked to exactly one PDS and contains additional informations for the
- * message generation. */
-static UA_StatusCode
-addDataSetWriterConfig(UA_Server *server, const UA_NodeId *writerGroupId,
-                       UA_DataSetWriterDataType *dataSetWriter,
-                       UA_NodeId *dataSetWriterId) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_NodeId publishedDataSetId = UA_NODEID_NULL;
-    if(dataSetWriter->dataSetName.length > 0) {
-        UA_PublishedDataSet *tmpPDS;
-        TAILQ_FOREACH(tmpPDS, &psm->publishedDataSets, listEntry) {
-            if(UA_String_equal(&dataSetWriter->dataSetName, &tmpPDS->config.name)) {
-                publishedDataSetId = tmpPDS->head.identifier;
-                break;
-            }
-        }
-        if(UA_NodeId_isNull(&publishedDataSetId))
-            return UA_STATUSCODE_BADPARENTNODEIDINVALID;
-    }
-
-    /* We need now a DataSetWriter within the WriterGroup. This means we must
-     * create a new DataSetWriterConfig and add call the addWriterGroup function. */
-    UA_DataSetWriterConfig dataSetWriterConfig;
-    memset(&dataSetWriterConfig, 0, sizeof(UA_DataSetWriterConfig));
-    dataSetWriterConfig.name = dataSetWriter->name;
-    dataSetWriterConfig.dataSetWriterId = dataSetWriter->dataSetWriterId;
-    dataSetWriterConfig.keyFrameCount = dataSetWriter->keyFrameCount;
-    dataSetWriterConfig.dataSetFieldContentMask =  dataSetWriter->dataSetFieldContentMask;
-    return UA_DataSetWriter_create(psm, *writerGroupId, publishedDataSetId,
-                                   &dataSetWriterConfig, dataSetWriterId);
-}
-
-/**
- * **ReaderGroup**
- *
- * ReaderGroup is used to group a list of DataSetReaders. All ReaderGroups are
- * created within a PubSubConnection and automatically deleted if the connection
- * is removed. All network message related filters are only available in the DataSetReader. */
-/* Add ReaderGroup to the created connection */
-static UA_StatusCode
-addReaderGroupConfig(UA_Server *server, UA_NodeId connectionId,
-                     UA_ReaderGroupDataType *readerGroup,
-                     UA_NodeId *readerGroupId) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_ReaderGroupConfig readerGroupConfig;
-    memset(&readerGroupConfig, 0, sizeof(UA_ReaderGroupConfig));
-    UA_StatusCode retVal = UA_String_copy(&readerGroup->name,
-                                          &readerGroupConfig.name);
-    retVal |= UA_String_copy(&readerGroup->securityGroupId,
-                             &readerGroupConfig.securityGroupId);
-    retVal |= UA_ExtensionObject_copy(&readerGroup->transportSettings,
-                                      &readerGroupConfig.transportSettings);
-    readerGroupConfig.securityMode = readerGroup->securityMode;
-    readerGroupConfig.groupProperties.map = readerGroup->groupProperties;
-    readerGroupConfig.groupProperties.mapSize = readerGroup->groupPropertiesSize;
-    if(readerGroup->dataSetReadersSize > 0) {
-        UA_ExtensionObject *settings =
-            &readerGroup->dataSetReaders[0].messageSettings;
-        if(settings->encoding == UA_EXTENSIONOBJECT_DECODED &&
-           settings->content.decoded.type ==
-               &UA_TYPES[UA_TYPES_JSONDATASETREADERMESSAGEDATATYPE])
-            readerGroupConfig.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
-    }
-    if(retVal == UA_STATUSCODE_GOOD)
-        retVal = UA_ReaderGroup_create(psm, connectionId,
-                                       &readerGroupConfig, readerGroupId);
-    readerGroupConfig.groupProperties = UA_KEYVALUEMAP_NULL;
-    UA_ReaderGroupConfig_clear(&readerGroupConfig);
-    return retVal;
-}
-
-/**
- * **SubscribedDataSet**
- *
- * Set SubscribedDataSet type to TargetVariables data type.
- * Add subscribedvariables to the DataSetReader */
-static UA_StatusCode
-addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
-                       UA_DataSetReaderDataType *dataSetReader,
-                       UA_DataSetMetaDataType *pMetaData) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_ExtensionObject *eoTargetVar = &dataSetReader->subscribedDataSet;
-    if(eoTargetVar->encoding == UA_EXTENSIONOBJECT_ENCODED_NOBODY)
-        return UA_STATUSCODE_GOOD;
-    if(!UA_ExtensionObject_hasDecodedType(
-           eoTargetVar, &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]))
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    const UA_TargetVariablesDataType *targetVars =
-        (UA_TargetVariablesDataType*)eoTargetVar->content.decoded.data;
+    const UA_DataSetMetaDataType *pMetaData = &dsr->config.dataSetMetaData;
 
     /* Validate the mapping before creating the folder. Otherwise an invalid
      * request leaves an orphan object in the AddressSpace. */
@@ -702,12 +504,21 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
-    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dataSetReaderId);
-    if(!dsr)
-        return UA_STATUSCODE_BADINTERNALERROR;
+    /* Generated NodeIds belong to the reader. Stage the mappings in owned
+     * storage so creating a target never overwrites the method input. The node
+     * constructors can also change the metadata of the reader. */
+    UA_TargetVariablesDataType targets;
+    UA_DataSetMetaDataType metaData;
+    UA_StatusCode res = UA_TargetVariablesDataType_copy(targetVars, &targets);
+    UA_CHECK_STATUS(res, return res);
+    res = UA_DataSetMetaDataType_copy(&dsr->config.dataSetMetaData, &metaData);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_TargetVariablesDataType_clear(&targets);
+        return res;
+    }
 
-    UA_NodeId folderId;
-    UA_String folderName = pMetaData->name;
+    UA_NodeId folderId = UA_NODEID_NULL;
+    UA_String folderName = metaData.name;
     UA_ObjectAttributes oAttr = UA_ObjectAttributes_default;
     UA_QualifiedName folderBrowseName;
     if(folderName.length > 0) {
@@ -720,31 +531,19 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
         folderBrowseName = UA_QUALIFIEDNAME(1, "Subscribed Variables");
     }
 
-    UA_StatusCode res = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL,
-                                UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
-                                folderBrowseName, UA_NS0ID(BASEOBJECTTYPE),
-                                &oAttr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
-                                NULL, &folderId);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
+    res = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL,
+                  UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                  folderBrowseName, UA_NS0ID(BASEOBJECTTYPE),
+                  &oAttr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                  NULL, &folderId);
+    if(res == UA_STATUSCODE_GOOD)
+        res = addRef(server, dsr->head.identifier, UA_NS0ID(HASCOMPONENT), folderId, true);
 
-    res = addRef(server, dsr->head.identifier, UA_NS0ID(HASCOMPONENT), folderId, true);
-    if(res != UA_STATUSCODE_GOOD) {
-        deletePubSubNode(psm, folderId);
-        return res;
-    }
-
-    /* The SubscribedDataSet option TargetVariables defines a list of Variable
-     * mappings between received DataSet fields and target Variables in the
-     * Subscriber AddressSpace. The values subscribed from the Publisher are
-     * updated in the value field of these variables */
-
-    /* Add variable for the fields. */
-    for(size_t i = 0; i < targetVars->targetVariablesSize; i++) {
+    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < targets.targetVariablesSize; i++) {
         /* Existing FE inputs are mappings, not requests to create new nodes.
          * Re-adding them overwrites the target NodeId output on failure. */
         const UA_Node *existing = UA_NODESTORE_GET(
-            server, &targetVars->targetVariables[i].targetNodeId);
+            server, &targets.targetVariables[i].targetNodeId);
         if(existing) {
             UA_Boolean isVariable = existing->head.nodeClass == UA_NODECLASS_VARIABLE;
             UA_NODESTORE_RELEASE(server, existing);
@@ -752,120 +551,39 @@ addSubscribedVariables(UA_Server *server, UA_NodeId dataSetReaderId,
                 res = UA_STATUSCODE_BADNODECLASSINVALID;
                 break;
             }
-            UA_TargetVariablesDataType mapping = {1, &targetVars->targetVariables[i]};
+            UA_TargetVariablesDataType mapping = {1, &targets.targetVariables[i]};
             res = checkTargetVariables(server, &mapping);
             if(res != UA_STATUSCODE_GOOD)
                 break;
             continue;
         }
         UA_VariableAttributes vAttr = UA_VariableAttributes_default;
-        vAttr.description = pMetaData->fields[i].description;
+        vAttr.description = metaData.fields[i].description;
         vAttr.displayName.locale = UA_STRING("");
-        vAttr.displayName.text = pMetaData->fields[i].name;
-        vAttr.dataType = pMetaData->fields[i].dataType;
-        vAttr.valueRank = pMetaData->fields[i].valueRank;
-        vAttr.arrayDimensionsSize = pMetaData->fields[i].arrayDimensionsSize;
-        vAttr.arrayDimensions = pMetaData->fields[i].arrayDimensions;
-        UA_QualifiedName varname = {1, pMetaData->fields[i].name};
-        res = addNode(server, UA_NODECLASS_VARIABLE,
-                      targetVars->targetVariables[i].targetNodeId, folderId,
+        vAttr.displayName.text = metaData.fields[i].name;
+        vAttr.dataType = metaData.fields[i].dataType;
+        vAttr.valueRank = metaData.fields[i].valueRank;
+        vAttr.arrayDimensionsSize = metaData.fields[i].arrayDimensionsSize;
+        vAttr.arrayDimensions = metaData.fields[i].arrayDimensions;
+        UA_QualifiedName varname = {1, metaData.fields[i].name};
+        UA_NodeId requested = targets.targetVariables[i].targetNodeId;
+        res = addNode(server, UA_NODECLASS_VARIABLE, requested, folderId,
                       UA_NS0ID(HASCOMPONENT), varname,
                       UA_NS0ID(BASEDATAVARIABLETYPE), &vAttr,
                       &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL,
-                      &targetVars->targetVariables[i].targetNodeId);
+                      &targets.targetVariables[i].targetNodeId);
+        UA_NodeId_clear(&requested);
         if(res != UA_STATUSCODE_GOOD)
             break;
     }
 
-    /* Set the TargetVariables in the DSR config */
     if(res == UA_STATUSCODE_GOOD)
-        res = UA_DataSetReader_copyTargetVariables(dsr, targetVars);
-    if(res != UA_STATUSCODE_GOOD)
-        deletePubSubNode(psm, folderId);
+        res = UA_DataSetReader_takeTargetVariables(psm, dsr, &targets);
+    if(res != UA_STATUSCODE_GOOD && !UA_NodeId_isNull(&folderId))
+        rollbackNode(server, folderId, &psm->drv);
+    UA_TargetVariablesDataType_clear(&targets); /* Empty after success */
+    UA_DataSetMetaDataType_clear(&metaData);
     return res;
-}
-
-/**
- * **DataSetReader**
- *
- * DataSetReader can receive NetworkMessages with the DataSetMessage
- * of interest sent by the Publisher. DataSetReader provides
- * the configuration necessary to receive and process DataSetMessages
- * on the Subscriber side. DataSetReader must be linked with a
- * SubscribedDataSet and be contained within a ReaderGroup. */
-static UA_StatusCode
-addDataSetReaderConfig(UA_Server *server, UA_NodeId readerGroupId,
-                       UA_DataSetReaderDataType *dataSetReader,
-                       UA_NodeId *dataSetReaderId) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_PubSubManager *psm = getPSM(server);
-    if(!psm)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    UA_DataSetReaderConfig readerConfig;
-    memset(&readerConfig, 0, sizeof(UA_DataSetReaderConfig));
-
-    UA_StatusCode retVal = UA_String_copy(&dataSetReader->name,
-                                          &readerConfig.name);
-    retVal |= UA_PublisherId_fromVariant(&readerConfig.publisherId,
-                                         &dataSetReader->publisherId);
-    readerConfig.writerGroupId = dataSetReader->writerGroupId;
-    readerConfig.dataSetWriterId = dataSetReader->dataSetWriterId;
-    readerConfig.dataSetFieldContentMask =
-        dataSetReader->dataSetFieldContentMask;
-    readerConfig.messageReceiveTimeout =
-        dataSetReader->messageReceiveTimeout;
-    retVal |= UA_ExtensionObject_copy(&dataSetReader->messageSettings,
-                                      &readerConfig.messageSettings);
-    retVal |= UA_ExtensionObject_copy(&dataSetReader->transportSettings,
-                                      &readerConfig.transportSettings);
-
-    /* Copy the complete metadata, including configuration versions, array
-     * dimensions and string bounds. */
-    retVal |= UA_DataSetMetaDataType_copy(&dataSetReader->dataSetMetaData,
-                                          &readerConfig.dataSetMetaData);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_DataSetReaderConfig_clear(&readerConfig);
-        return retVal;
-    }
-
-    UA_ExtensionObject *subscribed = &dataSetReader->subscribedDataSet;
-    UA_Boolean standalone =
-        (subscribed->encoding == UA_EXTENSIONOBJECT_DECODED ||
-         subscribed->encoding == UA_EXTENSIONOBJECT_DECODED_NODELETE) &&
-        subscribed->content.decoded.type ==
-            &UA_TYPES[UA_TYPES_STANDALONESUBSCRIBEDDATASETREFDATATYPE];
-    if(standalone) {
-        UA_StandaloneSubscribedDataSetRefDataType *ref =
-            (UA_StandaloneSubscribedDataSetRefDataType*)subscribed->content.decoded.data;
-        retVal = UA_String_copy(&ref->dataSetName,
-                                &readerConfig.linkedStandaloneSubscribedDataSetName);
-        if(retVal != UA_STATUSCODE_GOOD || UA_String_isEmpty(&ref->dataSetName)) {
-            UA_DataSetReaderConfig_clear(&readerConfig);
-            return retVal != UA_STATUSCODE_GOOD ? retVal : UA_STATUSCODE_BADINVALIDARGUMENT;
-        }
-    }
-
-    retVal |= UA_DataSetReader_create(psm, readerGroupId,
-                                      &readerConfig, dataSetReaderId);
-    UA_DataSetMetaDataType *pMetaData = &readerConfig.dataSetMetaData;
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_DataSetReaderConfig_clear(&readerConfig);
-        return retVal;
-    }
-
-    if(!standalone) {
-        UA_WITH_PUBSUB_OWNER(server, retVal,
-            addSubscribedVariables(server, *dataSetReaderId, dataSetReader, pMetaData));
-        if(retVal != UA_STATUSCODE_GOOD) {
-            UA_DataSetReader *dsr = UA_DataSetReader_find(psm, *dataSetReaderId);
-            if(dsr)
-                UA_PubSubComponent_freeWithoutLifecycleCallback(psm, &dsr->head);
-        }
-    }
-    UA_DataSetReaderConfig_clear(&readerConfig);
-    return retVal;
 }
 
 /*************************************************/
@@ -896,18 +614,15 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
         return retVal;
 
     attr.displayName = UA_LOCALIZEDTEXT("", "Address");
-    retVal |= addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
-                      connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                      UA_QUALIFIEDNAME(0, "Address"), UA_NS0ID(NETWORKADDRESSURLTYPE),
-                      &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
+    retVal = addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NUMERIC(1, 0),
+                     connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                     UA_QUALIFIEDNAME(0, "Address"), UA_NS0ID(NETWORKADDRESSURLTYPE),
+                     &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES], NULL, NULL);
 
     if(retVal == UA_STATUSCODE_GOOD)
         retVal = addNode_finish(server, &connection->head.identifier);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        deleteNode(server, connection->head.identifier, true);
-        UA_NodeId_clear(&connection->head.identifier);
+    if(retVal != UA_STATUSCODE_GOOD)
         return retVal;
-    }
 
     /* Locate the instantiated address and configuration properties before
      * populating them from the runtime connection. */
@@ -941,10 +656,11 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
     }
 
     /* Populate the static connection properties and transport address. */
-    retVal |= writePubSubNs0VariableArray(server, connectionPropertyNode,
-                                          connection->config.connectionProperties.map,
-                                          connection->config.connectionProperties.mapSize,
-                                          &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    retVal = writePubSubNs0VariableArray(server, connectionPropertyNode,
+                                         connection->config.connectionProperties.map,
+                                         connection->config.connectionProperties.mapSize,
+                                         &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     UA_NetworkAddressUrlDataType *networkAddressUrl=
         ((UA_NetworkAddressUrlDataType*)connection->config.address.data);
@@ -952,18 +668,22 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
     UA_Variant_init(&value);
 
     UA_Variant_setScalar(&value, &networkAddressUrl->url, &UA_TYPES[UA_TYPES_STRING]);
-    writeServerProperty(server, urlNode, &value);
+    retVal = writeServerProperty(server, urlNode, &value);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     UA_Variant_setScalar(&value, &networkAddressUrl->networkInterface, &UA_TYPES[UA_TYPES_STRING]);
-    writeServerProperty(server, interfaceNode, &value);
+    retVal = writeServerProperty(server, interfaceNode, &value);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     UA_Variant_setScalar(&value, &connection->config.transportProfileUri, &UA_TYPES[UA_TYPES_STRING]);
-    writeServerProperty(server, transportProfileUri, &value);
+    retVal = writeServerProperty(server, transportProfileUri, &value);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     /* Bind PublisherId and State to runtime reads so clients see current
      * values. */
-    retVal |= setPubSubPropertySource(server, publisherIdNode,
-                                      UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID, false);
+    retVal = setPubSubPropertySource(server, publisherIdNode,
+                                     UA_NS0ID_PUBSUBCONNECTIONTYPE_PUBLISHERID, false);
+    UA_CHECK_STATUS(retVal, return retVal);
 
     if(!UA_NodeId_isNull(&statusIdNode)) {
         UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
@@ -972,158 +692,101 @@ addPubSubConnectionRepresentation(UA_Server *server, UA_PubSubConnection *connec
             UA_DataSource stateDataSource;
             stateDataSource.read = pubSubStateVariableDataSourceRead;
             stateDataSource.write = NULL;
-            retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
+            retVal = setVariableNode_callbackValueSourceEx(server, stateNodeId,
+                                                           stateDataSource, NULL, true);
+            UA_CHECK_STATUS(retVal, return retVal);
         }
     }
 
     /* Expose connection configuration and state methods when enabled. */
     if(server->config.pubSubConfig.enableInformationModelMethods) {
-        retVal |= addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                         UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDWRITERGROUP), true);
-        retVal |= addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                         UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDREADERGROUP), true);
-        retVal |= addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
-                         UA_NS0ID(PUBSUBCONNECTIONTYPE_REMOVEGROUP), true);
-        
+        retVal = addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                        UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDWRITERGROUP), true);
+        UA_CHECK_STATUS(retVal, return retVal);
+        retVal = addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                        UA_NS0ID(PUBSUBCONNECTIONTYPE_ADDREADERGROUP), true);
+        UA_CHECK_STATUS(retVal, return retVal);
+        retVal = addRef(server, connection->head.identifier, UA_NS0ID(HASCOMPONENT),
+                        UA_NS0ID(PUBSUBCONNECTIONTYPE_REMOVEGROUP), true);
+        UA_CHECK_STATUS(retVal, return retVal);
+
         if(!UA_NodeId_isNull(&statusIdNode)) {
-            retVal |= addRef(server, statusIdNode,
-                            UA_NS0ID(HASCOMPONENT),
-                            UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), true);
-            retVal |= addRef(server, statusIdNode,
-                            UA_NS0ID(HASCOMPONENT),
-                            UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
+            retVal = addRef(server, statusIdNode,
+                           UA_NS0ID(HASCOMPONENT),
+                           UA_NS0ID(PUBSUBSTATUSTYPE_ENABLE), true);
+            UA_CHECK_STATUS(retVal, return retVal);
+            retVal = addRef(server, statusIdNode,
+                           UA_NS0ID(HASCOMPONENT),
+                           UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
+            UA_CHECK_STATUS(retVal, return retVal);
         }
     }
     return retVal;
 }
 
+/* Reserve the result before registering a component. Once creation succeeds,
+ * handing the owned NodeId to the output Variant cannot fail. */
 static UA_StatusCode
-addPubSubConnectionAction(UA_Server *server,
-                          const UA_NodeId *sessionId, void *sessionContext,
-                          const UA_NodeId *methodId, void *methodContext,
-                          const UA_NodeId *objectId, void *objectContext,
-                          size_t inputSize, const UA_Variant *input,
-                          size_t outputSize, UA_Variant *output) {
+addComponentAction(UA_Server *server,
+                   const UA_NodeId *sessionId, void *sessionContext,
+                   const UA_NodeId *methodId, void *methodContext,
+                   const UA_NodeId *objectId, void *objectContext,
+                   size_t inputSize, const UA_Variant *input,
+                   size_t outputSize, UA_Variant *output) {
     UA_LOCK_ASSERT(&server->serviceMutex);
-
     UA_StatusCode res = checkMethodArgumentCounts(inputSize, 1, outputSize, 1);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    if(!input || !UA_Variant_hasScalarType(
-           &input[0], &UA_TYPES[UA_TYPES_PUBSUBCONNECTIONDATATYPE]))
+    UA_CHECK_STATUS(res, return res);
+    if(!input || !UA_Variant_isScalar(input))
         return UA_STATUSCODE_BADTYPEMISMATCH;
-
     UA_PubSubManager *psm = getPSM(server);
     if(!psm)
         return UA_STATUSCODE_BADINTERNALERROR;
+    UA_NodeId *id = UA_NodeId_new();
+    if(!id)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
 
-    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
-    UA_StatusCode rollbackRetVal;
-    UA_PubSubConnectionDataType *pubSubConnection =
-        (UA_PubSubConnectionDataType *) input[0].data;
-
-    /* Create the connection through the configuration API. */
-    UA_NodeId connectionId;
-    retVal = addPubSubConnectionConfig(server, pubSubConnection, &connectionId);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "addPubSubConnection failed");
-        return retVal;
+    res = UA_STATUSCODE_BADTYPEMISMATCH;
+    switch(methodId->identifier.numeric) {
+    case UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION:
+        if(input->type == &UA_TYPES[UA_TYPES_PUBSUBCONNECTIONDATATYPE])
+            res = UA_PubSubConfig_createConnection(psm,
+                (const UA_PubSubConnectionDataType*)input->data, UA_PUBSUB_CONFIG_METHOD, id);
+        break;
+    case UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP:
+        if(input->type == &UA_TYPES[UA_TYPES_WRITERGROUPDATATYPE])
+            res = UA_PubSubConfig_createWriterGroup(psm, *objectId,
+                (const UA_WriterGroupDataType*)input->data, UA_PUBSUB_CONFIG_METHOD, id);
+        break;
+    case UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP:
+        if(input->type == &UA_TYPES[UA_TYPES_READERGROUPDATATYPE])
+            res = UA_PubSubConfig_createReaderGroup(psm, *objectId,
+                (const UA_ReaderGroupDataType*)input->data, UA_PUBSUB_CONFIG_METHOD, id);
+        break;
+    case UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER:
+        if(input->type == &UA_TYPES[UA_TYPES_DATASETWRITERDATATYPE])
+            res = UA_PubSubConfig_createDataSetWriter(psm, *objectId,
+                (const UA_DataSetWriterDataType*)input->data, UA_PUBSUB_CONFIG_METHOD, id);
+        break;
+    case UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER:
+        if(input->type == &UA_TYPES[UA_TYPES_DATASETREADERDATATYPE])
+            res = UA_PubSubConfig_createDataSetReader(psm, *objectId,
+                (const UA_DataSetReaderDataType*)input->data, UA_PUBSUB_CONFIG_METHOD, id);
+        break;
     }
 
-    for(size_t i = 0; i < pubSubConnection->writerGroupsSize; i++) {
-        UA_NodeId writerGroupId;
-        UA_WriterGroupDataType *writerGroup = &pubSubConnection->writerGroups[i];
-        retVal = addWriterGroupConfig(server, connectionId, writerGroup, &writerGroupId);
-        if(retVal != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                         "addWriterGroup failed");
-            goto rollback;
-        }
+    UA_PubSubComponentHead *head = UA_NodeId_isNull(id) ? NULL :
+        UA_PubSubComponent_find(psm, id);
+    if(res == UA_STATUSCODE_GOOD)
+        res = head ? UA_PubSubComponent_completeAdd(psm, head, NULL) :
+            UA_STATUSCODE_BADINTERNALERROR;
+    else if(head) /* A nested component failed during construction. */
+        UA_PubSubComponent_remove(psm, head);
 
-        for(size_t j = 0; j < writerGroup->dataSetWritersSize; j++) {
-            UA_DataSetWriterDataType *dataSetWriter = &writerGroup->dataSetWriters[j];
-            retVal = addDataSetWriterConfig(server, &writerGroupId, dataSetWriter, NULL);
-            if(retVal != UA_STATUSCODE_GOOD) {
-                UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                             "addDataSetWriter failed");
-                goto rollback;
-            }
-        }
-
-        /* TODO: Need to handle the UA_Server_enableWriterGroup based on
-         * the status variable in information model */
-        UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroupId);
-        if(!wg)
-            continue;
-        if(pubSubConnection->enabled) {
-            UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_OPERATIONAL);
-        } else {
-            UA_WriterGroup_setPubSubState(psm, wg, UA_PUBSUBSTATE_DISABLED);
-        }
-    }
-
-    for(size_t i = 0; i < pubSubConnection->readerGroupsSize; i++){
-        UA_NodeId readerGroupId;
-        UA_ReaderGroupDataType *readerGroup = &pubSubConnection->readerGroups[i];
-        retVal = addReaderGroupConfig(server, connectionId, readerGroup, &readerGroupId);
-        if(retVal != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                         "addReaderGroup failed");
-            goto rollback;
-        }
-
-        for(size_t j = 0; j < readerGroup->dataSetReadersSize; j++) {
-            UA_NodeId dataSetReaderId;
-            UA_DataSetReaderDataType *dataSetReader = &readerGroup->dataSetReaders[j];
-            retVal = addDataSetReaderConfig(server, readerGroupId,
-                                            dataSetReader, &dataSetReaderId);
-            if(retVal != UA_STATUSCODE_GOOD) {
-                UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                             "addDataSetReader failed");
-                goto rollback;
-            }
-
-        }
-
-        /* TODO: Need to handle the UA_Server_enableReaderGroup based on
-         * the status variable in information model */
-        UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, readerGroupId);
-        if(!rg)
-            continue;
-        if(pubSubConnection->enabled) {
-            UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_OPERATIONAL);
-        } else {
-            UA_ReaderGroup_setPubSubState(psm, rg, UA_PUBSUBSTATE_DISABLED);
-        }
-    }
-
-    UA_PubSubConnection *connection =
-        UA_PubSubConnection_find(psm, connectionId);
-    if(!connection) {
-        retVal = UA_STATUSCODE_BADINTERNALERROR;
-        goto rollback;
-    }
-    retVal = UA_PubSubConnection_setPubSubState(
-        psm, connection, pubSubConnection->enabled ?
-        UA_PUBSUBSTATE_OPERATIONAL : UA_PUBSUBSTATE_DISABLED);
-    if(retVal != UA_STATUSCODE_GOOD)
-        goto rollback;
-
-    /* Set output value */
-    retVal = UA_Variant_setScalarCopy(output, &connectionId,
-                                      &UA_TYPES[UA_TYPES_NODEID]);
-    if(retVal == UA_STATUSCODE_GOOD)
-        return retVal;
-
-rollback:
-    rollbackRetVal = removePubSubConnection(server, connectionId);
-    if(rollbackRetVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "Could not roll back PubSubConnection: %s",
-                     UA_StatusCode_name(rollbackRetVal));
-    }
-    return retVal;
+    if(res == UA_STATUSCODE_GOOD)
+        UA_Variant_setScalar(output, id, &UA_TYPES[UA_TYPES_NODEID]);
+    else
+        UA_NodeId_delete(id);
+    return res;
 }
 
 static UA_StatusCode
@@ -1202,17 +865,17 @@ addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReade
        UA_NodeId_isNull(&stateIdNode))
         return UA_STATUSCODE_BADNOTFOUND;
 
+    UA_NodeId metadata = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
+                                              UA_NS0ID(HASPROPERTY), dataSetReader->head.identifier);
+    retVal |= setPubSubPropertySource(server, metadata, UA_NS0ID_DATASETREADERTYPE_DATASETMETADATA,
+                                      false);
+    UA_NodeId_clear(&metadata);
     retVal |= setPubSubPropertySource(server, publisherIdNode,
                                       UA_NS0ID_DATASETREADERTYPE_PUBLISHERID, false);
 
-    UA_NodeId stateNodeId = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "State"),
-                                               UA_NS0ID(HASCOMPONENT), statusIdNode);
-    if(!UA_NodeId_isNull(&stateNodeId)) {
-        UA_DataSource stateDataSource;
-        stateDataSource.read = pubSubStateVariableDataSourceRead;
-        stateDataSource.write = NULL; 
-        retVal |= setVariableNode_callbackValueSourceEx(server, stateNodeId, stateDataSource, NULL, true);
-    }
+    UA_DataSource stateDataSource = {pubSubStateVariableDataSourceRead, NULL};
+    retVal |= setVariableNode_callbackValueSourceEx(server, stateIdNode,
+                                                   stateDataSource, NULL, true);
 
     /* Update childNode with values from Publisher */
     UA_Variant value;
@@ -1231,36 +894,6 @@ addDataSetReaderRepresentation(UA_Server *server, UA_DataSetReader *dataSetReade
                         UA_NS0ID(PUBSUBSTATUSTYPE_DISABLE), true);
     }
     
-    return retVal;
-}
-
-static UA_StatusCode
-addDataSetReaderAction(UA_Server *server,
-                       const UA_NodeId *sessionId, void *sessionContext,
-                       const UA_NodeId *methodId, void *methodContext,
-                       const UA_NodeId *objectId, void *objectContext,
-                       size_t inputSize, const UA_Variant *input,
-                       size_t outputSize, UA_Variant *output) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_StatusCode res = checkMethodArgumentCounts(inputSize, 1, outputSize, 1);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    if(!UA_Variant_hasScalarType(
-           &input[0], &UA_TYPES[UA_TYPES_DATASETREADERDATATYPE]))
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    UA_NodeId dataSetReaderId;
-    UA_DataSetReaderDataType *dataSetReader= (UA_DataSetReaderDataType *) input[0].data;
-    UA_StatusCode retVal =
-        addDataSetReaderConfig(server, *objectId, dataSetReader, &dataSetReaderId);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "AddDataSetReader failed");
-        return retVal;
-    }
-
-    UA_Variant_setScalarCopy(output, &dataSetReaderId, &UA_TYPES[UA_TYPES_NODEID]);
     return retVal;
 }
 
@@ -1284,7 +917,7 @@ removeDataSetReaderAction(UA_Server *server,
     if(!dsr || !dsr->linkedReaderGroup ||
        !UA_NodeId_equal(&dsr->linkedReaderGroup->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_DataSetReader_remove(psm, dsr);
+    return UA_PubSubComponent_requestRemove(psm, &dsr->head);
 }
 
 /*************************************************/
@@ -1358,7 +991,7 @@ disablePubSubComponent(UA_PubSubManager *psm, const UA_NodeId nodeId) {
     UA_PubSubComponentHead *head = UA_PubSubComponent_find(psm, &nodeId);
     if(!head)
         return UA_STATUSCODE_GOOD;
-    return setPubSubComponentState(psm, head, UA_PUBSUBSTATE_DISABLED);
+    return UA_PubSubComponent_setEnabled(psm, head, false);
 }
 
 static UA_StatusCode
@@ -1512,7 +1145,7 @@ addPublishedDataItemsAction(UA_Server *server,
     UA_NodeId dataSetItemsNodeId;
     UA_PubSubManager *psm = getPSM(server);
     UA_AddPublishedDataSetResult pdsResult =
-        UA_PublishedDataSet_create(psm, &publishedDataSetConfig,
+        UA_Server_addPublishedDataSet(server, &publishedDataSetConfig,
                                       &dataSetItemsNodeId);
     retVal = pdsResult.addResult;
     if(retVal != UA_STATUSCODE_GOOD) {
@@ -2011,37 +1644,6 @@ addWriterGroupRepresentation(UA_Server *server, UA_WriterGroup *writerGroup) {
 }
 
 static UA_StatusCode
-addWriterGroupAction(UA_Server *server,
-                     const UA_NodeId *sessionId, void *sessionContext,
-                     const UA_NodeId *methodId, void *methodContext,
-                     const UA_NodeId *objectId, void *objectContext,
-                     size_t inputSize, const UA_Variant *input,
-                     size_t outputSize, UA_Variant *output) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_StatusCode res = checkMethodArgumentCounts(inputSize, 1, outputSize, 1);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    if(!UA_Variant_hasScalarType(
-           &input[0], &UA_TYPES[UA_TYPES_WRITERGROUPDATATYPE]))
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    UA_NodeId writerGroupId;
-    UA_WriterGroupDataType *writerGroup = (UA_WriterGroupDataType *)input->data;
-    UA_StatusCode retVal = addWriterGroupConfig(server, *objectId, writerGroup, &writerGroupId);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "addWriterGroup failed");
-        return retVal;
-    }
-
-    /* TODO: Need to handle the UA_Server_enableWriterGroup based on
-     * the status variable in information model */
-
-    UA_Variant_setScalarCopy(output, &writerGroupId, &UA_TYPES[UA_TYPES_NODEID]);
-    return retVal;
-}
-
-static UA_StatusCode
 removeGroupAction(UA_Server *server,
                   const UA_NodeId *sessionId, void *sessionContext,
                   const UA_NodeId *methodId, void *methodContext,
@@ -2066,13 +1668,13 @@ removeGroupAction(UA_Server *server,
         if(!wg->linkedConnection ||
            !UA_NodeId_equal(&wg->linkedConnection->head.identifier, objectId))
             return UA_STATUSCODE_BADNODEIDUNKNOWN;
-        return UA_WriterGroup_remove(psm, wg);
+        return UA_PubSubComponent_requestRemove(psm, &wg->head);
     }
     UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, nodeToRemove);
     if(!rg || !rg->linkedConnection ||
        !UA_NodeId_equal(&rg->linkedConnection->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_ReaderGroup_remove(psm, rg);
+    return UA_PubSubComponent_requestRemove(psm, &rg->head);
 }
 
 /**********************************************/
@@ -2195,38 +1797,6 @@ addReaderGroupRepresentation(UA_Server *server, UA_ReaderGroup *readerGroup) {
     return retVal;
 }
 
-static UA_StatusCode
-addReaderGroupAction(UA_Server *server,
-                     const UA_NodeId *sessionId, void *sessionContext,
-                     const UA_NodeId *methodId, void *methodContext,
-                     const UA_NodeId *objectId, void *objectContext,
-                     size_t inputSize, const UA_Variant *input,
-                     size_t outputSize, UA_Variant *output) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_StatusCode res = checkMethodArgumentCounts(inputSize, 1, outputSize, 1);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    if(!UA_Variant_hasScalarType(
-           &input[0], &UA_TYPES[UA_TYPES_READERGROUPDATATYPE]))
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    UA_StatusCode retVal = UA_STATUSCODE_GOOD;
-    UA_ReaderGroupDataType *readerGroup = ((UA_ReaderGroupDataType *) input->data);
-    UA_NodeId readerGroupId;
-    retVal |= addReaderGroupConfig(server, *objectId, readerGroup, &readerGroupId);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "addReaderGroup failed");
-        return retVal;
-    }
-
-    /* TODO: Need to handle the UA_Server_enableReaderGroup based on
-     * the status variable in information model */
-
-    UA_Variant_setScalarCopy(output, &readerGroupId, &UA_TYPES[UA_TYPES_NODEID]);
-    return retVal;
-}
-
 /**********************************************/
 /*               DataSetWriter                */
 /**********************************************/
@@ -2328,36 +1898,6 @@ addDataSetWriterRepresentation(UA_Server *server, UA_DataSetWriter *dataSetWrite
 }
 
 static UA_StatusCode
-addDataSetWriterAction(UA_Server *server,
-                       const UA_NodeId *sessionId, void *sessionContext,
-                       const UA_NodeId *methodId, void *methodContext,
-                       const UA_NodeId *objectId, void *objectContext,
-                       size_t inputSize, const UA_Variant *input,
-                       size_t outputSize, UA_Variant *output) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    UA_StatusCode res = checkMethodArgumentCounts(inputSize, 1, outputSize, 1);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    if(!UA_Variant_hasScalarType(
-           &input[0], &UA_TYPES[UA_TYPES_DATASETWRITERDATATYPE]))
-        return UA_STATUSCODE_BADTYPEMISMATCH;
-
-    UA_NodeId dataSetWriterId;
-    UA_DataSetWriterDataType *dataSetWriterData = (UA_DataSetWriterDataType *)input->data;
-    UA_StatusCode retVal =
-        addDataSetWriterConfig(server, objectId, dataSetWriterData, &dataSetWriterId);
-    if(retVal != UA_STATUSCODE_GOOD) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "addDataSetWriter failed");
-        return retVal;
-    }
-
-    UA_Variant_setScalarCopy(output, &dataSetWriterId, &UA_TYPES[UA_TYPES_NODEID]);
-    return UA_STATUSCODE_GOOD;
-}
-
-static UA_StatusCode
 removeDataSetWriterAction(UA_Server *server,
                           const UA_NodeId *sessionId, void *sessionContext,
                           const UA_NodeId *methodId, void *methodContext,
@@ -2377,7 +1917,7 @@ removeDataSetWriterAction(UA_Server *server,
     if(!dsw || !dsw->linkedWriterGroup ||
        !UA_NodeId_equal(&dsw->linkedWriterGroup->head.identifier, objectId))
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
-    return UA_DataSetWriter_remove(psm, dsw);
+    return UA_PubSubComponent_requestRemove(psm, &dsw->head);
 }
 
 /*************************************/
@@ -2505,7 +2045,7 @@ configurePubSubCallbacks(UA_Server *server, UA_Boolean install) {
         UA_UInt32 id;
         UA_MethodCallback callback;
     } methods[] = {
-        {UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION, addPubSubConnectionAction},
+        {UA_NS0ID_PUBLISHSUBSCRIBE_ADDCONNECTION, addComponentAction},
         {UA_NS0ID_PUBLISHSUBSCRIBE_REMOVECONNECTION, removeConnectionAction},
         {UA_NS0ID_DATASETFOLDERTYPE_ADDDATASETFOLDER, addDataSetFolderAction},
         {UA_NS0ID_DATASETFOLDERTYPE_REMOVEDATASETFOLDER, removeDataSetFolderAction},
@@ -2513,12 +2053,12 @@ configurePubSubCallbacks(UA_Server *server, UA_Boolean install) {
         {UA_NS0ID_DATASETFOLDERTYPE_REMOVEPUBLISHEDDATASET, removePublishedDataSetAction},
         {UA_NS0ID_PUBLISHEDDATAITEMSTYPE_ADDVARIABLES, addVariablesAction},
         {UA_NS0ID_PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES, removeVariablesAction},
-        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP, addWriterGroupAction},
-        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP, addReaderGroupAction},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDWRITERGROUP, addComponentAction},
+        {UA_NS0ID_PUBSUBCONNECTIONTYPE_ADDREADERGROUP, addComponentAction},
         {UA_NS0ID_PUBSUBCONNECTIONTYPE_REMOVEGROUP, removeGroupAction},
-        {UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER, addDataSetWriterAction},
+        {UA_NS0ID_WRITERGROUPTYPE_ADDDATASETWRITER, addComponentAction},
         {UA_NS0ID_WRITERGROUPTYPE_REMOVEDATASETWRITER, removeDataSetWriterAction},
-        {UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER, addDataSetReaderAction},
+        {UA_NS0ID_READERGROUPTYPE_ADDDATASETREADER, addComponentAction},
         {UA_NS0ID_READERGROUPTYPE_REMOVEDATASETREADER, removeDataSetReaderAction},
         {UA_NS0ID_PUBLISHSUBSCRIBE_PUBSUBCONFIGURATION_RESERVEIDS, addReserveIdsAction},
         {UA_NS0ID_PUBSUBSTATUSTYPE_ENABLE, enablePubSubObjectAction},
@@ -2627,68 +2167,184 @@ initPubSubNS0(UA_Server *server) {
     return retVal;
 }
 
-/* Remove the Metadata nodes of the DSR and reference the Metadata nodes of the
- * SDS instead */
-UA_StatusCode
-connectDataSetReaderToDataSet(UA_Server *server, UA_NodeId dsrId, UA_NodeId sdsId) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
+/* The two mandatory child nodes that describe the DataSet of a reader:
+ *
+ *   DataSetReader --HasProperty---> DataSetMetaData    (metadata)
+ *                 --HasComponent--> SubscribedDataSet  (object)
+ *
+ * They exist in one of two forms:
+ * - Local: The reader has its own nodes. They are deleted when it is linked to a
+ *   standalone DataSet and created again when it is unlinked.
+ * - Shared: The reader is linked to a standalone DataSet and references the
+ *   nodes of that DataSet. Only the references are added and removed.
+ *
+ * While the link changes, the old and the new nodes can both be children of the
+ * reader. Then the browse path is ambiguous. So look up the NodeIds before the
+ * change and use only them from there. */
+typedef struct {
+    UA_NodeId metadata;
+    UA_NodeId object;
+} DataSetNodes;
 
-    UA_NodeId dataSetMetaDataOnSdsId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                            UA_NS0ID(HASPROPERTY), sdsId);
-    UA_NodeId subscribedDataSetOnSdsId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
-                            UA_NS0ID(HASCOMPONENT), sdsId);
-
-    if(UA_NodeId_isNull(&dataSetMetaDataOnSdsId) ||
-       UA_NodeId_isNull(&subscribedDataSetOnSdsId))
-        return UA_STATUSCODE_BADNOTFOUND;
-
-    UA_NodeId dataSetMetaDataOnDsrId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                            UA_NS0ID(HASPROPERTY), dsrId);
-    UA_NodeId subscribedDataSetOnDsrId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
-                            UA_NS0ID(HASCOMPONENT), dsrId);
-
-    UA_PubSubManager *psm = getPSM(server);
-    UA_StatusCode retVal = checkPubSubNodeRemoval(psm, subscribedDataSetOnDsrId);
-    if(retVal == UA_STATUSCODE_GOOD)
-        retVal = deletePubSubNode(psm, dataSetMetaDataOnDsrId);
-    if(retVal == UA_STATUSCODE_GOOD)
-        retVal = deletePubSubNode(psm, subscribedDataSetOnDsrId);
-    if(retVal != UA_STATUSCODE_GOOD)
-        return retVal;
-
-    UA_NodeId property = UA_NS0ID(HASPROPERTY);
-    UA_NodeId component = UA_NS0ID(HASCOMPONENT);
-    retVal = addRefWithSession(server, currentSession(server), &dsrId,
-                               &property, &dataSetMetaDataOnSdsId, true);
-    if(retVal != UA_STATUSCODE_GOOD)
-        return retVal;
-    /* Use HasComponent (not HasProperty) to reference the SDS Object.
-     * HasProperty targets Variables, not Objects. */
-    return addRefWithSession(server, currentSession(server), &dsrId,
-                             &component, &subscribedDataSetOnSdsId, true);
+static void
+clearDataSetNodes(DataSetNodes *nodes) {
+    UA_NodeId_clear(&nodes->metadata);
+    UA_NodeId_clear(&nodes->object);
 }
 
-/* Remove the references to the SDS */
-void
-disconnectDataSetReaderToDataSet(UA_Server *server, UA_NodeId dsrId) {
+static UA_StatusCode
+findDataSetNodes(UA_Server *server, UA_NodeId parent, DataSetNodes *nodes) {
+    nodes->metadata = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
+                                          UA_NS0ID(HASPROPERTY), parent);
+    nodes->object = findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
+                                        UA_NS0ID(HASCOMPONENT), parent);
+    if(UA_NodeId_isNull(&nodes->metadata) || UA_NodeId_isNull(&nodes->object))
+        return UA_STATUSCODE_BADNOTFOUND;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+addLocalMetadata(UA_Server *server, UA_NodeId readerId, UA_NodeId *id) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", "DataSetMetaData");
+    attr.dataType = UA_TYPES[UA_TYPES_DATASETMETADATATYPE].typeId;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    UA_StatusCode res = addNode(server, UA_NODECLASS_VARIABLE, UA_NODEID_NULL,
+                                readerId, UA_NS0ID(HASPROPERTY),
+                                UA_QUALIFIEDNAME(0, "DataSetMetaData"), UA_NS0ID(PROPERTYTYPE),
+                                &attr, &UA_TYPES[UA_TYPES_VARIABLEATTRIBUTES], NULL, id);
+    if(res == UA_STATUSCODE_GOOD)
+        res = setPubSubPropertySource(server, *id, UA_NS0ID_DATASETREADERTYPE_DATASETMETADATA,
+                                     false);
+    return res;
+}
+
+static UA_StatusCode
+addLocalNodes(UA_Server *server, UA_NodeId readerId, DataSetNodes *nodes) {
+    UA_StatusCode res = addLocalMetadata(server, readerId, &nodes->metadata);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    attr.displayName = UA_LOCALIZEDTEXT("", "SubscribedDataSet");
+    return addNode(server, UA_NODECLASS_OBJECT, UA_NODEID_NULL, readerId,
+                   UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
+                   UA_NS0ID(SUBSCRIBEDDATASETTYPE), &attr, &UA_TYPES[UA_TYPES_OBJECTATTRIBUTES],
+                   NULL, &nodes->object);
+}
+
+static UA_StatusCode
+checkSharedRefs(UA_Server *server, UA_NodeId readerId, const DataSetNodes *nodes,
+                UA_Boolean add) {
+    UA_StatusCode res = checkReferenceChange(server, readerId, UA_NS0ID(HASPROPERTY),
+                                             nodes->metadata, add);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    return checkReferenceChange(server, readerId, UA_NS0ID(HASCOMPONENT), nodes->object, add);
+}
+
+static UA_StatusCode
+removeSharedRefs(UA_Server *server, UA_NodeId readerId, const DataSetNodes *nodes) {
+    UA_StatusCode res = deleteReference(server, readerId, UA_NS0ID(HASPROPERTY), true,
+                                        UA_NODEID2EXPANDEDNODEID(nodes->metadata), true);
+    recordFirstFailure(&res, deleteReference(server, readerId, UA_NS0ID(HASCOMPONENT), true,
+                                             UA_NODEID2EXPANDEDNODEID(nodes->object), true));
+    return res;
+}
+
+static UA_StatusCode
+addSharedRefs(UA_Server *server, UA_NodeId readerId, const DataSetNodes *nodes) {
+    UA_StatusCode res = addRef(server, readerId, UA_NS0ID(HASPROPERTY), nodes->metadata, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = addRef(server, readerId, UA_NS0ID(HASCOMPONENT), nodes->object, true);
+    if(res != UA_STATUSCODE_GOOD)
+        deleteReference(server, readerId, UA_NS0ID(HASPROPERTY), true,
+                        UA_NODEID2EXPANDEDNODEID(nodes->metadata), true);
+    return res;
+}
+
+static UA_StatusCode
+deleteLocalNodes(UA_Server *server, const DataSetNodes *nodes) {
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    if(!UA_NodeId_isNull(&nodes->metadata))
+        res = deletePubSubNode(getPSM(server), nodes->metadata);
+    if(!UA_NodeId_isNull(&nodes->object))
+        recordFirstFailure(&res, deletePubSubNode(getPSM(server), nodes->object));
+    return res;
+}
+
+/* Everything the application can reject comes first. Then check the state, as
+ * the callbacks can change the configuration. No callback runs from there until
+ * the new configuration is committed. The destructors of the old nodes come
+ * last. */
+UA_StatusCode
+relinkReader(UA_PubSubManager *psm, UA_DataSetReader *reader,
+             UA_SubscribedDataSet *next, UA_DataSetReaderConfig *config) {
+    UA_Server *server = psm->drv.server;
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    UA_NodeId dataSetMetaDataOnDsrId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "DataSetMetaData"),
-                            UA_NS0ID(HASPROPERTY), dsrId);
-    UA_NodeId subscribedDataSetOnDsrId =
-        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "SubscribedDataSet"),
-                            UA_NS0ID(HASCOMPONENT), dsrId);
+    /* The change below needs a slot in the session stack. The callbacks leave
+     * the stack as it is, so checking once is enough. */
+    UA_StatusCode res = pushSession(server, &server->adminSession);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    popSession(server);
 
-    deleteReference(server, dsrId, UA_NS0ID(HASPROPERTY), true,
-                    UA_NODEID2EXPANDEDNODEID(dataSetMetaDataOnDsrId), true);
+    UA_SubscribedDataSet *previous = reader->connectedDataSet;
+    const UA_NodeId id = reader->head.identifier;
+    DataSetNodes oldNodes = {0}, newNodes = {0};
+    res = findDataSetNodes(server, id, &oldNodes);
+    if(res == UA_STATUSCODE_GOOD && next)
+        res = findDataSetNodes(server, next->head.identifier, &newNodes);
+    if(res != UA_STATUSCODE_GOOD)
+        goto done;
 
-    deleteReference(server, dsrId, UA_NS0ID(HASCOMPONENT), true,
-                    UA_NODEID2EXPANDEDNODEID(subscribedDataSetOnDsrId), true);
+    /* Check the permissions of the caller. Creating the local nodes includes
+     * the check and runs their constructors. */
+    if(previous) {
+        res = checkSharedRefs(server, id, &oldNodes, false);
+    } else {
+        res = checkPubSubNodeRemoval(psm, oldNodes.metadata);
+        if(res == UA_STATUSCODE_GOOD)
+            res = checkPubSubNodeRemoval(psm, oldNodes.object);
+    }
+    if(res != UA_STATUSCODE_GOOD)
+        goto done;
+    if(next)
+        res = checkSharedRefs(server, id, &newNodes, true);
+    else
+        UA_WITH_PUBSUB_OWNER(server, res, addLocalNodes(server, id, &newNodes));
+
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_DataSetReader_checkRelink(psm, reader, previous, next);
+
+    /* The caller has the permission. The admin session skips the callbacks of
+     * the AccessControl. */
+    pushSession(server, &server->adminSession);
+    beginModelChange(server);
+    if(res == UA_STATUSCODE_GOOD && next)
+        res = addSharedRefs(server, id, &newNodes);
+
+    UA_StatusCode cleanup = UA_STATUSCODE_GOOD;
+    if(res == UA_STATUSCODE_GOOD) {
+        if(previous)
+            cleanup = removeSharedRefs(server, id, &oldNodes);
+        UA_DataSetReader_commitConfig(reader, next, config);
+        if(!previous)
+            cleanup = deleteLocalNodes(server, &oldNodes);
+    } else if(!next) {
+        cleanup = deleteLocalNodes(server, &newNodes);
+    }
+    endModelChange(server);
+    popSession(server);
+    if(cleanup != UA_STATUSCODE_GOOD)
+        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                     "Could not remove all unused nodes of the DataSetReader (%s)",
+                     UA_StatusCode_name(cleanup));
+ done:
+    clearDataSetNodes(&oldNodes);
+    clearDataSetNodes(&newNodes);
+    return res;
 }
 
 #endif /* UA_ENABLE_PUBSUB_INFORMATIONMODEL */

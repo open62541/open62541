@@ -50,6 +50,12 @@ TestConnectionManager_createConnection(UA_ConnectionManager *cm,
                                        UA_ConnectionManager_connectionCallback connectionCallback,
                                        uintptr_t *outConnectionId);
 
+/* Simulate another channel from the same open request. Like createConnection,
+ * this leaves delivery of the initial event to the test. */
+UA_StatusCode
+TestConnectionManager_createSibling(UA_ConnectionManager *cm, uintptr_t connectionId,
+                                    uintptr_t *outConnectionId);
+
 /* Remove a tracked connection by id without emitting any callback. */
 UA_StatusCode
 TestConnectionManager_removeConnection(UA_ConnectionManager *cm,

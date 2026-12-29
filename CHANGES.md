@@ -12,6 +12,106 @@ Rebuild custom AccessControl plugins, as the struct layout has changed.
 With RBAC, the `ReceiveEvents` permission is now also checked on the
 ConditionType of alarm events.
 
+### Enabling PubSub components
+
+`UA_Server_enableAllPubSubComponents` now returns the first failure,
+including failures propagated to child components, while continuing to
+enable the remaining components. Combining status codes with
+bitwise OR could previously report an unrelated error. The `Enable` method of
+the PublishSubscribe object also returns the first failed connection.
+
+ReaderGroups now come before WriterGroups when all components are enabled and
+in the result of `UA_Server_getPubSubComponentChildren`.
+
+When PubSub is disabled as a whole or the server shuts down, the state change
+callback receives BadShutdown as the reason for all components. Previously
+only DataSetReaders reported it.
+
+Native add calls return Good and an identifier, if requested, when
+registration succeeds. The server applies the enabled flags from parents
+to children. If activation fails, the component stays registered. Check
+its state or use the state change callback. To get the activation status
+directly, add the component disabled and enable it explicitly.
+
+Information-model add methods and configuration files follow the same
+activation rules, including the individual enabled flags of nested
+readers and writers. Enabled children wait for disabled parents and
+resume when the parent is enabled.
+
+Loading a file removes the old configuration before registering the new
+one. If registration fails, the server discards the incomplete replacement
+without restoring the old configuration.
+
+Loading a file now requests Operational for enabled readers, as the add
+functions do. Previously it requested PreOperational. Only custom state
+machines and the callback before a state change see the difference.
+
+An operational connection opens any required shared channel when a
+group is added, even if the group starts disabled. You can then enable
+the group without re-enabling the connection. If opening the channel
+fails, the connection enters Error and the group stays registered.
+Re-enable the connection to retry.
+
+Method-created components preserve timing, layout and size settings.
+An absent or zero reader PublisherId accepts every publisher.
+Adding a writer for a PublishedDataSet that does not exist returns BadNotFound.
+Files can contain heartbeat writers without a DataSet name. Previously loading
+them failed.
+
+### Reentrant PubSub callbacks
+
+Callbacks can use the entire PubSub API. This includes the value sources of
+sampled and written variables. They can change the state of all components and
+add, remove and reconfigure them, including the current one and its parents.
+Only a custom state machine cannot remove its own component or the parents.
+
+A registration callback can configure the new component and add children.
+Set the enabled flag to request activation. Enabling, disabling or removing
+a component that is still being registered returns BadInvalidState.
+
+Computing the offsets of a WriterGroup returns BadInvalidState if a callback
+changes the configuration of the publishers or removes a component.
+
+### Removing PubSub components
+
+Removal asks for the approval of all affected components before disabling them.
+After a veto or a failed disable, all of them remain registered and the removal
+has to be requested again. Components that were already disabled stay disabled.
+
+Removed components can no longer be found once the call returns, even if their
+transport channels are still closing. Shutdown waits for these channels.
+
+Removing a DataSetWriter or DataSetReader while its group is enabled now returns
+BadInvalidState instead of BadInternalError.
+
+### Changing the SecurityPolicy of a group
+
+Updating a WriterGroup or ReaderGroup with another SecurityPolicy discards the
+current keys. Set new keys afterwards.
+
+### PubSubConnection creation
+
+`UA_Server_addPubSubConnection` now returns an error and removes the connection
+again if its nodes in the information model cannot be created completely.
+Previously it returned Good and left an incomplete connection.
+
+### Standalone SubscribedDataSets
+
+Standalone SubscribedDataSets now require a non-empty, unique name so
+readers can link to them unambiguously. Duplicate names return
+`UA_STATUSCODE_BADBROWSENAMEDUPLICATED`. Creation and update both require
+`UA_PUBSUB_SDS_TARGET` with one target variable per metadata field.
+Native DataSetReaders also reject unsupported mirror mappings, but can
+still be created before their targets are assigned.
+
+### PubSub group configuration
+
+Explicit DataSetReader and DataSetWriter message settings must match the
+group encoding on creation and update. Settings of any other type are
+refused. Previously they were ignored. Empty settings inherit the group
+encoding. To switch encodings, disable the group and clear any conflicting
+settings first. Builds without JSON support reject JSON groups.
+
 ### Local session attributes
 
 `UA_Server_createSession` now takes an initial attribute map before the
@@ -32,10 +132,41 @@ after loading a serialized configuration.
 `UA_Server_enableDataSetReader` and `UA_Server_disableDataSetReader` return
 the transition result, including errors from callbacks and target writes.
 
+### PubSub publication
+
+Quiet intervals count toward the next key frame. Previously a DataSetWriter with
+delta frames sent no further key frame while its values did not change.
+Computing a WriterGroup offset table samples a key frame without advancing the
+publication schedule.
+Keep-alives announce the next data sequence number without consuming it.
+
+The offset table of a WriterGroup describes the packet that is sent, including
+promoted fields and without disabled DataSetWriters. The computation returns
+BadConfigurationError if the DataSetMessages require several packets. For
+several DataSetWriters, increase `maxEncapsulatedDataSetMessageCount` from its
+default of one. It returns BadEncodingLimitsExceeded if the packet is larger
+than `maxNetworkMessageSize`.
+
+A WriterGroup samples all writers before sending. Messages without a
+`networkMessageNumber` or `dataSetOffset` are ordered by the writer id.
+Promoted fields still have their own packet. The message of a writer is
+only sent if the writer is still Operational then.
+
+`UA_Server_triggerWriterGroupPublish` returns BadInvalidState if it is called
+from a callback while the same WriterGroup is publishing.
+
+A packet rejected before transport handoff leaves the publication timestamp
+and sequence numbers unchanged. A transport error after handoff leaves
+them advanced. In either case the next publication starts with a key frame.
+
 ### PubSub receive behavior
 
 Each DataSetReader becomes Operational with its own first compatible key
 frame. Other messages no longer start a waiting reader.
+The JSON codec accepts and emits keep-alives without a Payload field.
+
+The offset table of a DataSetReader follows an empty `dataSetMessageContentMask`.
+Previously the timestamp and the configuration version were assumed.
 
 Without a UADP payload header, each DataSetReader receives the message at its
 own position in the batch, in the order in which the readers were created.
@@ -78,9 +209,6 @@ following messages.
 Receiving a packet on an established channel no longer triggers
 `beforeStateChangeCallback` or the channel owner's custom state machine.
 
-While a connection dispatches a packet, removing it or adding or removing
-its ReaderGroups and DataSetReaders returns BadInvalidState.
-
 A ReaderGroup becomes Operational as soon as it is ready to receive, without
 waiting for a message. Use the state of its DataSetReaders to see whether data
 arrives. A group with message security waits in PreOperational for its first
@@ -99,6 +227,16 @@ timeout without a new message. A publisher that restarts with lower
 sequence numbers is then accepted again, also while other publishers keep the
 reader Operational. Enabling a reader after an error discards all sequence
 numbers.
+
+Replacing the target variables of a DataSetReader discards its sequence numbers
+and last values, like a full configuration update. The reader then waits for a
+new key frame. A rejected update leaves the reader as it was.
+
+If the AccessControl enables, relinks or removes a DataSetReader or its
+standalone SubscribedDataSet during `UA_Server_updateDataSetReaderConfig`, the
+update returns BadInvalidState. A reader that is unlinked from its standalone
+SubscribedDataSet gets its own `DataSetMetaData` and `SubscribedDataSet` nodes
+again.
 
 A DataSetReader with a custom state machine receives data only once that
 state machine sets Operational. It also has to monitor receive timeouts. Use
@@ -202,6 +340,15 @@ or transfer its nodes before being freed. In particular, FileTransfer can
 take ownership of existing application nodes at first start and delete them
 when the driver is freed. Use `UA_Server_getNodeOwner` to identify the driver
 of a captured Object. Its context remains available to the application.
+
+### Browse returns stored references to remote targets
+
+Browse and BrowseNext return references to targets on other servers that were
+added with `UA_Server_addReference` or the AddReferences service. Only the
+ExpandedNodeId, reference type and direction are set. The NodeClass of a remote
+target is unknown, so it is returned regardless of the `nodeClassMask`. Check
+`UA_ExpandedNodeId_isLocal` before using the target as a local NodeId.
+Adding such a reference again returns `Bad_DuplicateReferenceNotAllowed`.
 
 ### Optional Nodestore callbacks for editing and browsing references
 

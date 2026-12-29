@@ -73,8 +73,11 @@ START_TEST(FileConfigurationActivation) {
 
     UA_PubSubConfigurationDataType config = {0};
     config.enabled = (_i != 0);
-    config.publishedDataSetsSize = 1;
-    config.publishedDataSets = &published;
+    /* Resolve the writer by name even when its DataSet is not first. */
+    UA_PublishedDataSetDataType datasets[] = {published, published};
+    datasets[0].name = UA_STRING("Unrelated");
+    config.publishedDataSetsSize = 2;
+    config.publishedDataSets = datasets;
     config.connectionsSize = 1;
     config.connections = &connection;
     stateChanges = 0;
@@ -111,8 +114,13 @@ START_TEST(FileConfigurationActivation) {
     UA_DataSetWriter *dsw = LIST_FIRST(&w->writers);
     UA_DataSetReader *dsr = LIST_FIRST(&r->readers);
     ck_assert_ptr_nonnull(dsw);
+    ck_assert_ptr_nonnull(dsw->connectedDataSet);
+    ck_assert(UA_String_equal(&dsw->connectedDataSet->config.name, &published.name));
     ck_assert_ptr_nonnull(dsr);
 
+    ck_assert(c->head.registered && r->head.registered &&
+              w->head.registered && dsw->head.registered &&
+              dsr->head.registered);
     if(!config.enabled) {
         ck_assert_uint_eq(openRequests, 0);
         ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
@@ -174,12 +182,13 @@ START_TEST(FileConfigurationActivation) {
         ck_assert_uint_eq(dsr->head.state, UA_PUBSUBSTATE_DISABLED);
         ck_assert_uint_eq(dsw->head.state, UA_PUBSUBSTATE_DISABLED);
 
-        /* Explicit enable-all changes the two leaves only, and only once. */
+        /* Explicit enable-all changes the two leaves only, and only once.
+         * Readers come first, as in the propagation from the connection. */
         stateChanges = 0;
         ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(stateChanges, 2);
-        ck_assert_uint_eq(changedTypes[0], UA_PUBSUBCOMPONENT_DATASETWRITER);
-        ck_assert_uint_eq(changedTypes[1], UA_PUBSUBCOMPONENT_DATASETREADER);
+        ck_assert_uint_eq(changedTypes[0], UA_PUBSUBCOMPONENT_DATASETREADER);
+        ck_assert_uint_eq(changedTypes[1], UA_PUBSUBCOMPONENT_DATASETWRITER);
         stateChanges = 0;
         ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(stateChanges, 0);
@@ -199,21 +208,48 @@ countTargetWrites(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext
     targetWrites++;
 }
 
+static UA_FieldTargetDataType savedTarget, replacementTarget;
+static UA_NodeId registeredReader;
+
+static UA_StatusCode
+replaceFileTarget(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                  UA_Boolean removing) {
+    if(removing || type != UA_PUBSUBCOMPONENT_DATASETREADER)
+        return UA_STATUSCODE_GOOD;
+    UA_DataSetReaderConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(s, id, &config), UA_STATUSCODE_GOOD);
+    UA_TargetVariablesDataType *mapping = &config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    ck_assert(UA_FieldTargetDataType_equal(&mapping->targetVariables[0], &savedTarget));
+    mapping->targetVariables[0].targetNodeId = replacementTarget.targetNodeId;
+    UA_StatusCode res = UA_Server_updateDataSetReaderConfig(s, id, &config);
+    UA_DataSetReaderConfig_clear(&config);
+    registeredReader = id;
+    return res;
+}
+
+START_TEST(FileReaderLifecycleMapping) {
+    countUdpOpenRequests();
+    savedTarget = addInt32Target("Original", 1);
+    replacementTarget = addInt32Target("Replacement", 2);
+    registeredReader = UA_NODEID_NULL;
+    server->config.pubSubConfig.componentLifecycleCallback = replaceFileTarget;
+    UA_StatusCode res = loadReader(&savedTarget, false, false);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig config;
+    ck_assert_uint_eq(UA_Server_getDataSetReaderConfig(server, registeredReader, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_TargetVariablesDataType *mapping = &config.subscribedDataSet.target;
+    ck_assert_uint_eq(mapping->targetVariablesSize, 1);
+    ck_assert(UA_FieldTargetDataType_equal(&mapping->targetVariables[0], &replacementTarget));
+    UA_DataSetReaderConfig_clear(&config);
+} END_TEST
+
 START_TEST(ReaderActivationPreservesTarget) {
     countUdpOpenRequests();
-    UA_VariableAttributes attr = UA_VariableAttributes_default;
-    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
-    attr.valueRank = UA_VALUERANK_SCALAR;
-    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE |
-        UA_ACCESSLEVELMASK_STATUSWRITE;
     UA_Int32 initial = 123;
-    UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
-    UA_FieldTargetDataType target = {0};
-    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
-        UA_QUALIFIEDNAME(1, "Target"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
-        attr, NULL, &target.targetNodeId), UA_STATUSCODE_GOOD);
-    target.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_FieldTargetDataType target = addInt32Target("Target", initial);
     UA_Int32 fallback = 99;
     if(_i == 1) {
         target.overrideValueHandling = UA_OVERRIDEVALUEHANDLING_OVERRIDEVALUE;
@@ -265,18 +301,35 @@ START_TEST(ReaderActivationPreservesTarget) {
     UA_DataValue_clear(&dv);
 } END_TEST
 
+static UA_StatusCode readerError;
+
+static void
+observeReaderError(UA_Server *s, UA_NodeId id, UA_PubSubState state, UA_StatusCode reason) {
+    if(state == UA_PUBSUBSTATE_ERROR && UA_DataSetReader_find(getPSM(s), id))
+        readerError = reason;
+}
+
+/* The state machine of the reader fails. Loading succeeds, and both
+ * automatic activation and explicit retries report the same diagnostic. */
 START_TEST(ReaderActivationReportsFailure) {
     countUdpOpenRequests();
-    if(_i == 0) {
-        ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_BADNOTSUPPORTED);
-        ck_assert_uint_eq(getPSM(server)->drv.state, UA_LIFECYCLESTATE_STOPPED);
-        assertEmptyFileConfig();
-    } else {
-        ck_assert_uint_eq(loadReader(NULL, false, true), UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server),
-                          UA_STATUSCODE_BADNOTSUPPORTED);
-        UA_Server_disableAllPubSubComponents(server);
-    }
+    UA_Server_disableAllPubSubComponents(server);
+    readerError = UA_STATUSCODE_GOOD;
+    server->config.pubSubConfig.stateChangeCallback = observeReaderError;
+    ck_assert_uint_eq(loadReader(NULL, _i == 0, true), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
+    UA_DataSetReader *reader = LIST_FIRST(&rg->readers);
+    ck_assert_uint_eq(reader->head.state, _i == 0 ?
+                      UA_PUBSUBSTATE_ERROR : UA_PUBSUBSTATE_DISABLED);
+    ck_assert_uint_eq(readerError, _i == 0 ? UA_STATUSCODE_BADNOTSUPPORTED : UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(readerError, UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_ERROR);
+    server->config.pubSubConfig.stateChangeCallback = NULL;
+    UA_Server_disableAllPubSubComponents(server);
 } END_TEST
 
 static UA_NodeId observedConnection, expectedConnectionSession;
@@ -465,34 +518,360 @@ START_TEST(UnexpectedChannelClose) {
         ck_assert_uint_eq(wg->sendChannel, 0);
 } END_TEST
 
+/* Direct removal can close the transport before the state machine returns.
+ * The outer call still owns the children, representation and final unlink. */
+static size_t groupRemovals, writerRemovals;
+
+static UA_StatusCode
+vetoFirstWriter(UA_Server *s, UA_NodeId id, UA_PubSubComponentType type,
+                UA_Boolean removing) {
+    if(removing && type == UA_PUBSUBCOMPONENT_WRITERGROUP)
+        groupRemovals++;
+    if(removing && type == UA_PUBSUBCOMPONENT_DATASETWRITER && ++writerRemovals == 1)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_NodeId keepOperational;
+
+static void
+redirectDisable(UA_Server *s, UA_NodeId id, UA_PubSubState *target) {
+    if(*target == UA_PUBSUBSTATE_DISABLED && UA_NodeId_equal(&id, &keepOperational))
+        *target = UA_PUBSUBSTATE_OPERATIONAL;
+}
+
+/* A redirected disable never requested a close. Keep the whole subtree
+ * available for a retry instead of waiting for a callback that cannot come. */
+START_TEST(RemoveLiveConnectionRedirected) {
+    testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    keepOperational = c->head.identifier;
+    server->config.pubSubConfig.beforeStateChangeCallback = redirectDisable;
+    UA_StatusCode res = UA_Server_removePubSubConnection(server, keepOperational);
+    server->config.pubSubConfig.beforeStateChangeCallback = NULL;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_ptr_eq(UA_PubSubConnection_find(psm, keepOperational), c);
+    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+    ck_assert_uint_eq(c->readerGroupsSize, 1);
+    ck_assert_uint_eq(LIST_FIRST(&c->readerGroups)->readersCount, 1);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, keepOperational),
+                      UA_STATUSCODE_GOOD);
+    assertEmptyFileConfig();
+} END_TEST
+
+/* Removed components that wait for the transport to close */
+static size_t
+openRemoved(const UA_PubSubManager *psm) {
+    size_t count = 0;
+    for(UA_PubSubComponentHead *h = psm->deleteList; h; h = h->nextDeleted) {
+        if(h->componentType == UA_PUBSUBCOMPONENT_CONNECTION)
+            count += ((UA_PubSubConnection*)h)->sendChannel != 0 ||
+                ((UA_PubSubConnection*)h)->recvChannels.size > 0;
+        else if(h->componentType == UA_PUBSUBCOMPONENT_WRITERGROUP)
+            count += ((UA_WriterGroup*)h)->sendChannel != 0;
+        else if(h->componentType == UA_PUBSUBCOMPONENT_READERGROUP)
+            count += ((UA_ReaderGroup*)h)->recvChannels.size > 0;
+    }
+    return count;
+}
+
+START_TEST(RemoveLiveConnection) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("udp", _i ? &pending : NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_NodeId id = c->head.identifier;
+    ck_assert_uint_eq(c->recvChannels.size, 1);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, id), UA_STATUSCODE_GOOD);
+    if(_i == 1) {
+        ck_assert_ptr_null(UA_PubSubConnection_find(psm, id));
+        ck_assert_uint_eq(openRemoved(psm), 1);
+        ck_assert_uint_ne(pending, 0);
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                       NULL, NULL), UA_STATUSCODE_GOOD);
+    }
+    assertEmptyFileConfig();
+    UA_EventLoop *el = server->config.eventLoop;
+    ck_assert_uint_eq(el->run(el, 0), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static UA_StatusCode
+countClose(UA_ConnectionManager *cm, uintptr_t channel) {
+    unsigned *count = (unsigned*)TestConnectionManager_getContext(cm);
+    (*count)++;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The detached group and connection may finish in either order. Neither
+ * callback may consult the other component, even to determine stop readiness. */
+START_TEST(DetachedChannelsCloseIndependently) {
+    UA_ConnectionManager *cm = testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_WriterGroup *wg = addUnicastGroup(c);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, wg->head.identifier), UA_STATUSCODE_GOOD);
+    uintptr_t sharedSend = c->sendChannel;
+    uintptr_t channels[] = {c->recvChannels.ids[0], wg->sendChannel};
+    ck_assert_uint_ne(sharedSend, 0);
+    ck_assert_uint_ne(channels[0], 0);
+    ck_assert_uint_ne(channels[1], 0);
+    unsigned closes = 0;
+    TestConnectionManager_setContext(cm, &closes);
+    cm->closeConnection = countClose;
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, c->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->connectionsSize, 0);
+    ck_assert_uint_eq(closes, 3);
+    UA_Server_disableAllPubSubComponents(server);
+    /* Both shared channels belong to one context. */
+    ck_assert_uint_eq(openRemoved(psm), 2);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, sharedSend, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(openRemoved(psm), 2);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, channels[_i], UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(openRemoved(psm), 1);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, channels[1 - _i], UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(openRemoved(psm), 0);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
+    TestConnectionManager_setContext(cm, NULL);
+} END_TEST
+
+START_TEST(RemoveLiveWriterGroup) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_WriterGroup *wg = addUnicastGroup(c);
+    UA_NodeId id = wg->head.identifier;
+    UA_DataSetWriterConfig writer = {0};
+    writer.name = UA_STRING("Heartbeat");
+    writer.keyFrameCount = 1;
+    UA_NodeId child;
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &writer, &child),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(wg->sendChannel, 0);
+    /* Defer just the group's close, not validation or shared channels. */
+    UA_StatusCode (*closeChannel)(UA_ConnectionManager*, uintptr_t) = cm->closeConnection;
+    if(_i != 0) {
+        TestConnectionManager_setContext(cm, &pending);
+        cm->closeConnection = deferClose;
+    }
+    UA_NodeId caller;
+    if(_i == 2) {
+        ck_assert_uint_eq(UA_Server_createSession(server, &id, NULL, &caller), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_pushSession(server, &caller), UA_STATUSCODE_GOOD);
+    }
+    groupRemovals = writerRemovals = 0;
+    server->config.pubSubConfig.componentLifecycleCallback = vetoFirstWriter;
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, id), UA_STATUSCODE_BADUSERACCESSDENIED);
+    if(_i == 2) {
+        ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_closeSession(server, &caller), UA_STATUSCODE_GOOD);
+    }
+    /* A veto precedes shutdown for every caller. Only a fresh request
+     * may retry it, even when the channel closes on a later iteration. */
+    ck_assert_uint_eq(pending, 0);
+    ck_assert_uint_ne(wg->sendChannel, 0);
+    ck_assert_uint_eq(writerRemovals, 1);
+    ck_assert_ptr_nonnull(UA_DataSetWriter_find(psm, child));
+    if(_i == 2) {
+        ck_assert_uint_eq(UA_Server_disableWriterGroup(server, id), UA_STATUSCODE_GOOD);
+        ck_assert_uint_ne(pending, 0);
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                       NULL, NULL), UA_STATUSCODE_GOOD);
+        pending = 0;
+        ck_assert_uint_eq(writerRemovals, 1);
+        writer.name = UA_STRING("Second");
+        writer.dataSetWriterId = 2;
+        ck_assert_uint_eq(UA_Server_addDataSetWriter(server, id, UA_NODEID_NULL, &writer, NULL),
+                          UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(UA_Server_removeWriterGroup(server, id), UA_STATUSCODE_GOOD);
+    cm->closeConnection = closeChannel;
+    ck_assert_ptr_null(UA_WriterGroup_find(psm, id));
+    ck_assert_ptr_null(UA_DataSetWriter_find(psm, child));
+    if(_i == 1) {
+        ck_assert_uint_ne(pending, 0);
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                       NULL, NULL), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(groupRemovals, 2);
+    ck_assert_uint_eq(writerRemovals, _i == 2 ? 3 : 2);
+    ck_assert_uint_eq(openRemoved(psm), 0);
+    server->config.pubSubConfig.componentLifecycleCallback = NULL;
+    UA_Server_disableAllPubSubComponents(server);
+} END_TEST
+
+static void
+addMqttReader(UA_NodeId *parent, UA_NodeId *id, UA_NodeId *child) {
+    UA_NetworkAddressUrlDataType address = {
+        UA_STRING_NULL, UA_STRING("opc.mqtt://localhost:1883")};
+    UA_PubSubConnectionConfig connection = {0};
+    connection.name = UA_STRING("Broker");
+    connection.transportProfileUri = UA_STRING(
+        "http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-uadp");
+    UA_Variant_setScalar(&connection.address, &address, &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addPubSubConnection(server, &connection, parent),
+                      UA_STATUSCODE_GOOD);
+    UA_ReaderGroupConfig group = {0};
+    group.name = UA_STRING("Topic");
+    UA_BrokerDataSetReaderTransportDataType topic = {0};
+    topic.queueName = UA_STRING("samples");
+    UA_ExtensionObject_setValueNoDelete(&group.transportSettings, &topic,
+        &UA_TYPES[UA_TYPES_BROKERDATASETREADERTRANSPORTDATATYPE]);
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, *parent, &group, id), UA_STATUSCODE_GOOD);
+    UA_DataSetReaderConfig reader = {0};
+    reader.name = UA_STRING("Heartbeat");
+    ck_assert_uint_eq(UA_Server_addDataSetReader(server, *id, &reader, child), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+}
+
+START_TEST(RemoveLiveReaderGroup) {
+    uintptr_t pending = 0;
+    UA_ConnectionManager *cm = testTransport("mqtt", _i ? &pending : NULL);
+    UA_NodeId parent, id, child;
+    addMqttReader(&parent, &id, &child);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, id);
+    ck_assert_uint_eq(rg->recvChannels.size, 1);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_null(UA_DataSetReader_find(psm, child));
+    if(_i == 1) {
+        ck_assert_ptr_null(UA_ReaderGroup_find(psm, id));
+        ck_assert_uint_eq(UA_PubSubConnection_find(psm, parent)->readerGroupsSize, 0);
+        UA_ByteString packet = UA_BYTESTRING("late");
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_ESTABLISHED,
+                                                       NULL, &packet), UA_STATUSCODE_GOOD);
+        ck_assert_uint_ne(pending, 0);
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                       NULL, NULL), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_ptr_null(UA_ReaderGroup_find(psm, id));
+    ck_assert_uint_eq(UA_PubSubConnection_find(psm, parent)->readerGroupsSize, 0);
+} END_TEST
+
+/* One open request can yield several channels. Fill all available slots,
+ * then deliver one more. Only this last close may be deferred. */
+static uintptr_t
+exceedChannelLimit(UA_ConnectionManager *cm, uintptr_t first, size_t limit,
+                   UA_Boolean deferred) {
+    ck_assert_uint_ne(first, 0);
+    UA_StatusCode (*closeChannel)(UA_ConnectionManager*, uintptr_t) = cm->closeConnection;
+    uintptr_t pending = 0;
+    for(size_t i = 1; i <= limit; i++) {
+        uintptr_t id;
+        ck_assert_uint_eq(TestConnectionManager_createSibling(cm, first, &id), UA_STATUSCODE_GOOD);
+        if(i == limit && deferred) {
+            TestConnectionManager_setContext(cm, &pending);
+            cm->closeConnection = deferClose;
+        }
+        ck_assert_uint_eq(TestConnectionManager_inject(cm, id, UA_CONNECTIONSTATE_ESTABLISHED,
+                                                       NULL, NULL), UA_STATUSCODE_GOOD);
+        if(i == limit && deferred)
+            ck_assert_uint_eq(pending, id);
+        else
+            ck_assert_uint_eq(TestConnectionManager_getCounters(cm, id, NULL, NULL),
+                              i == limit ? UA_STATUSCODE_BADNOTFOUND : UA_STATUSCODE_GOOD);
+    }
+    cm->closeConnection = closeChannel;
+    TestConnectionManager_setContext(cm, NULL);
+    return pending;
+}
+
+/* Once the accepted channels have closed, the rejected ones must have
+ * no access to the former component, even for their final notification. */
+static void
+finishRejectedChannel(UA_ConnectionManager *cm, uintptr_t pending) {
+    if(!pending)
+        return;
+    UA_ByteString packet = UA_BYTESTRING("late");
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_ESTABLISHED,
+                                                   NULL, &packet), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
+                                                   NULL, NULL), UA_STATUSCODE_GOOD);
+}
+
+START_TEST(RejectExcessUdpChannels) {
+    UA_ConnectionManager *cm = testTransport("udp", NULL);
+    ck_assert_uint_eq(loadReader(NULL, true, 0), UA_STATUSCODE_GOOD);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
+    UA_WriterGroup *wg = addUnicastGroup(c);
+    ck_assert_uint_eq(UA_Server_enableWriterGroup(server, wg->head.identifier), UA_STATUSCODE_GOOD);
+    uintptr_t sharedSend = c->sendChannel, groupSend = wg->sendChannel;
+    uintptr_t recv = exceedChannelLimit(cm, c->recvChannels.ids[0], UA_PUBSUB_MAXCHANNELS, _i != 0);
+    uintptr_t send = exceedChannelLimit(cm, sharedSend, 1, _i != 0);
+    uintptr_t group = exceedChannelLimit(cm, groupSend, 1, _i != 0);
+    ck_assert_uint_eq(c->recvChannels.size, UA_PUBSUB_MAXCHANNELS);
+    ck_assert_uint_eq(c->sendChannel, sharedSend);
+    ck_assert_uint_eq(wg->sendChannel, groupSend);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, c->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(openRemoved(psm), 0);
+    ck_assert_uint_eq(psm->connectionsSize, 0);
+    finishRejectedChannel(cm, recv);
+    finishRejectedChannel(cm, send);
+    finishRejectedChannel(cm, group);
+} END_TEST
+
+START_TEST(RejectExcessReaderGroupChannels) {
+    UA_ConnectionManager *cm = testTransport("mqtt", NULL);
+    UA_NodeId parent, id, child;
+    addMqttReader(&parent, &id, &child);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_ReaderGroup *rg = UA_ReaderGroup_find(psm, id);
+    uintptr_t pending = exceedChannelLimit(cm, rg->recvChannels.ids[0],
+                                            UA_PUBSUB_MAXCHANNELS, _i != 0);
+    ck_assert_uint_eq(rg->recvChannels.size, UA_PUBSUB_MAXCHANNELS);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(openRemoved(psm), 0);
+    ck_assert_ptr_null(UA_ReaderGroup_find(psm, id));
+    finishRejectedChannel(cm, pending);
+} END_TEST
+
 START_TEST(ReaderActivationWaitsForTransportClose) {
     uintptr_t pending = 0;
     UA_ConnectionManager *cm = testTransport("udp", &pending);
-    /* The receive channel opens before the reader fails. */
+    /* A failed reader leaves the connection running until explicit removal. */
     UA_PubSubManager *psm = getPSM(server);
-    ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_BADNOTSUPPORTED);
+    ck_assert_uint_eq(loadReader(NULL, true, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
+    ck_assert_uint_eq(pending, 0);
+    UA_PubSubConnection *original = TAILQ_FIRST(&psm->connections);
+    ck_assert_uint_eq(original->recvChannels.size, 1);
+    UA_ReaderGroup *group = LIST_FIRST(&original->readerGroups);
+    ck_assert_uint_eq(LIST_FIRST(&group->readers)->head.state, UA_PUBSUBSTATE_ERROR);
+    ck_assert_uint_eq(UA_Server_removePubSubConnection(server, original->head.identifier),
+                      UA_STATUSCODE_GOOD);
+    UA_Server_disableAllPubSubComponents(server);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
     ck_assert_uint_ne(pending, 0);
-    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
-    ck_assert_ptr_nonnull(c);
-    ck_assert_uint_eq(c->head.state, UA_PUBSUBSTATE_DISABLED);
-    ck_assert_uint_eq(c->recvChannels.size, 1);
-    ck_assert_uint_eq(c->recvChannels.ids[0], pending);
-
-    /* Keep the callback context alive until the transport confirms closure. */
+    assertEmptyFileConfig();
+    ck_assert_uint_eq(openRemoved(psm), 1);
     ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_BADINVALIDSTATE);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPING);
-    ck_assert_ptr_eq(TAILQ_FIRST(&psm->connections), c);
     ck_assert_uint_eq(TestConnectionManager_inject(cm, pending, UA_CONNECTIONSTATE_CLOSING,
                                                    NULL, NULL), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STOPPED);
 
-    /* The same valid file now replaces the failed configuration. */
+    assertEmptyFileConfig();
+
+    /* Loading is possible again once the channel has closed. */
     pending = 0;
     ck_assert_uint_eq(loadReader(NULL, true, false), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(psm->drv.state, UA_LIFECYCLESTATE_STARTED);
     ck_assert_uint_eq(psm->connectionsSize, 1);
-    c = TAILQ_FIRST(&psm->connections);
+    UA_PubSubConnection *c = TAILQ_FIRST(&psm->connections);
     ck_assert_ptr_nonnull(c);
     ck_assert_uint_eq(c->recvChannels.size, 1);
     UA_ReaderGroup *rg = LIST_FIRST(&c->readerGroups);
@@ -587,10 +966,18 @@ int main(void) {
     TCase *tc_validation = tcase_create("Activation and transport");
     tcase_add_checked_fixture(tc_validation, setupFileValidation, teardownFileValidation);
     tcase_add_loop_test(tc_validation, FileConfigurationActivation, 0, 5);
+    tcase_add_test(tc_validation, FileReaderLifecycleMapping);
     tcase_add_loop_test(tc_validation, ReaderActivationPreservesTarget, 0, 2);
     tcase_add_loop_test(tc_validation, ReaderActivationReportsFailure, 0, 2);
     tcase_add_loop_test(tc_validation, SynchronousTransportTransition, 0, 4);
     tcase_add_loop_test(tc_validation, UnexpectedChannelClose, 0, 4);
+    tcase_add_test(tc_validation, RemoveLiveConnectionRedirected);
+    tcase_add_loop_test(tc_validation, RemoveLiveConnection, 0, 2);
+    tcase_add_loop_test(tc_validation, RemoveLiveReaderGroup, 0, 2);
+    tcase_add_loop_test(tc_validation, RejectExcessUdpChannels, 0, 2);
+    tcase_add_loop_test(tc_validation, RejectExcessReaderGroupChannels, 0, 2);
+    tcase_add_loop_test(tc_validation, DetachedChannelsCloseIndependently, 0, 2);
+    tcase_add_loop_test(tc_validation, RemoveLiveWriterGroup, 0, 3);
     tcase_add_test(tc_validation, ReaderActivationWaitsForTransportClose);
     tcase_add_loop_test(tc_validation, ShutdownWithComponentSession, 0, 3);
     suite_add_tcase(s, tc_validation);

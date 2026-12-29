@@ -474,7 +474,7 @@ START_TEST(SinglePublishDataSetField) {
     ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
 } END_TEST
 
-START_TEST(SecurityPolicyContractIsValidatedAtGroupCreation) {
+START_TEST(SecurityPolicyContractIsValidatedAtGroupCreationAndUpdate) {
     UA_PubSubSecurityPolicy policy = makeStubPolicy(0);
     ck_assert_uint_eq(policy.keyMaterialLength, 4);
     ck_assert_uint_eq(policy.messageNonceLength, 0);
@@ -506,8 +506,242 @@ START_TEST(SecurityPolicyContractIsValidatedAtGroupCreation) {
                       UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_addReaderGroup(server, connection1, &rgc, &rgId),
                       UA_STATUSCODE_GOOD);
+
+    /* Rejected updates must leave both disabled groups usable with the
+     * policy originally accepted at creation. */
+    UA_PubSubSecurityPolicy invalid = makeStubPolicy(0);
+    wgc.securityPolicy = &invalid;
+    rgc.securityPolicy = &invalid;
+    ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, wgId, &wgc),
+                      UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, rgId, &rgc),
+                      UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    UA_PubSubManager *psm = getPSM(server);
+    ck_assert_ptr_eq(UA_WriterGroup_find(psm, wgId)->config.securityPolicy, &policy);
+    ck_assert_ptr_eq(UA_ReaderGroup_find(psm, rgId)->config.securityPolicy, &policy);
+
     ck_assert_uint_eq(UA_Server_removeWriterGroup(server, wgId), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_removeReaderGroup(server, rgId), UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* The application owns the SecurityPolicy. It can clear the policy as soon as
+ * the group is removed, also within a callback. */
+static UA_PubSubSecurityPolicy *ownedPolicy;
+static UA_NodeId ownedGroup;
+
+static UA_StatusCode
+removeGroupOnRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                  const UA_NodeId *nodeId, void *nodeContext, UA_Boolean includeTimestamp,
+                  const UA_NumericRange *range, UA_DataValue *value) {
+    /* Adding the variable already reads the value */
+    if(!UA_NodeId_isNull(&ownedGroup)) {
+        ck_assert_uint_eq(UA_Server_removeWriterGroup(s, ownedGroup), UA_STATUSCODE_GOOD);
+        memset(ownedPolicy, 0, sizeof(*ownedPolicy));
+    }
+    UA_Int32 v = 1;
+    value->hasValue = true;
+    return UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+}
+
+START_TEST(SecurityPolicyIsUnusedAfterRemoval) {
+    UA_PubSubSecurityPolicy policy = makeStubPolicy(8);
+    ownedPolicy = &policy;
+    ownedGroup = UA_NODEID_NULL;
+    UA_ByteString empty = UA_BYTESTRING_NULL;
+
+    UA_ReaderGroupConfig rgc;
+    memset(&rgc, 0, sizeof(rgc));
+    rgc.name = UA_STRING("owned-policy-reader");
+    rgc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    rgc.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    rgc.securityPolicy = &policy;
+    UA_NodeId rgId;
+    ck_assert_uint_eq(UA_Server_addReaderGroup(server, connection1, &rgc, &rgId),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setReaderGroupEncryptionKeys(server, rgId, 1,
+                                                             empty, empty, empty),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_removeReaderGroup(server, rgId), UA_STATUSCODE_GOOD);
+    memset(&policy, 0, sizeof(policy));
+    policy = makeStubPolicy(8);
+
+    UA_DataSource source = {removeGroupOnRead, NULL};
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_NodeId varId = UA_NODEID_STRING(1, "owned-policy-variable");
+    ck_assert_uint_eq(UA_Server_addDataSourceVariableNode(server, varId,
+                          UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(HASCOMPONENT),
+                          UA_QUALIFIEDNAME(1, "owned-policy-variable"),
+                          UA_NS0ID(BASEDATAVARIABLETYPE), attr, source, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+
+    UA_PublishedDataSetConfig pdc;
+    memset(&pdc, 0, sizeof(pdc));
+    pdc.name = UA_STRING("owned-policy-data");
+    UA_NodeId pdsId;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &pdc, &pdsId).addResult,
+                      UA_STATUSCODE_GOOD);
+    /* Adding the field reads the value */
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
+    field.field.variable.fieldNameAlias = UA_STRING("value");
+    field.field.variable.publishParameters.publishedVariable =
+        UA_NS0ID(SERVER_SERVERSTATUS_STATE);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_NodeId fieldId;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, pdsId, &field, &fieldId).result,
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), pdsId);
+    ck_assert_ptr_ne(pds, NULL);
+    UA_PublishedVariableDataType *pv =
+        &TAILQ_FIRST(&pds->fields)->config.field.variable.publishParameters;
+    pv->publishedVariable = varId; /* Static string, not freed */
+    unlockServer(server);
+
+    UA_WriterGroupConfig wgc;
+    memset(&wgc, 0, sizeof(wgc));
+    wgc.name = UA_STRING("owned-policy-writer");
+    wgc.publishingInterval = 10000;
+    wgc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+    wgc.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    wgc.securityPolicy = &policy;
+    ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection1, &wgc, &ownedGroup),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetWriterConfig dswc;
+    memset(&dswc, 0, sizeof(dswc));
+    dswc.name = UA_STRING("owned-policy-dsw");
+    ck_assert_uint_eq(UA_Server_addDataSetWriter(server, ownedGroup, pdsId, &dswc, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setWriterGroupEncryptionKeys(server, ownedGroup, 1,
+                                                             empty, empty, empty),
+                      UA_STATUSCODE_GOOD);
+    if(_i == 0) {
+        UA_PubSubOffsetTable ot;
+        ck_assert_uint_eq(UA_Server_computeWriterGroupOffsetTable(server, ownedGroup, &ot),
+                          UA_STATUSCODE_BADNOTFOUND);
+    } else {
+        ck_assert_uint_eq(UA_Server_enableAllPubSubComponents(server), UA_STATUSCODE_GOOD);
+        UA_Server_triggerWriterGroupPublish(server, ownedGroup);
+    }
+    UA_PubSubState state;
+    ck_assert_uint_eq(UA_Server_getWriterGroupState(server, ownedGroup, &state),
+                      UA_STATUSCODE_BADNOTFOUND);
+
+    lockServer(server);
+    UA_NodeId_init(&pv->publishedVariable);
+    unlockServer(server);
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, pdsId), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static size_t liveContexts;
+
+/* Remember the policy that created the context */
+static UA_StatusCode
+ownedNewContext(UA_PubSubSecurityPolicy *policy, const UA_ByteString *signingKey,
+                const UA_ByteString *encryptingKey, const UA_ByteString *keyNonce,
+                void **context) {
+    UA_PubSubSecurityPolicy **owner = (UA_PubSubSecurityPolicy**)UA_malloc(sizeof(*owner));
+    ck_assert_ptr_ne(owner, NULL);
+    *owner = policy;
+    *context = owner;
+    liveContexts++;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+ownedDeleteContext(UA_PubSubSecurityPolicy *policy, void *context) {
+    ck_assert_ptr_eq(*(UA_PubSubSecurityPolicy**)context, policy);
+    UA_free(context);
+    liveContexts--;
+}
+
+static UA_StatusCode
+ownedSetKeys(UA_PubSubSecurityPolicy *policy, void *context,
+             const UA_ByteString *signingKey, const UA_ByteString *encryptingKey,
+             const UA_ByteString *keyNonce) {
+    ck_assert_ptr_eq(*(UA_PubSubSecurityPolicy**)context, policy);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The keys and their context end with the policy that created them */
+START_TEST(ChangeSecurityPolicyOfGroup) {
+    UA_Boolean writer = _i < 2;
+    UA_Boolean replace = _i % 2 == 0; /* Or remove the policy */
+    UA_PubSubSecurityPolicy policies[2];
+    for(size_t i = 0; i < 2; i++) {
+        policies[i] = makeStubPolicy(8);
+        policies[i].newGroupContext = ownedNewContext;
+        policies[i].deleteGroupContext = ownedDeleteContext;
+        policies[i].setSecurityKeys = ownedSetKeys;
+    }
+    UA_MessageSecurityMode mode = replace ?
+        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT : UA_MESSAGESECURITYMODE_NONE;
+    UA_PubSubSecurityPolicy *next = replace ? &policies[1] : NULL;
+    UA_ByteString empty = UA_BYTESTRING_NULL;
+    liveContexts = 0;
+
+    UA_NodeId id;
+    if(writer) {
+        UA_WriterGroupConfig wgc;
+        memset(&wgc, 0, sizeof(wgc));
+        wgc.name = UA_STRING("changed-policy");
+        wgc.publishingInterval = 10000;
+        wgc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+        wgc.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+        wgc.securityPolicy = &policies[0];
+        ck_assert_uint_eq(UA_Server_addWriterGroup(server, connection1, &wgc, &id),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setWriterGroupEncryptionKeys(server, id, 1,
+                              empty, empty, empty), UA_STATUSCODE_GOOD);
+        wgc.securityMode = mode;
+        wgc.securityPolicy = next;
+        ck_assert_uint_eq(liveContexts, 1);
+        ck_assert_uint_eq(UA_Server_updateWriterGroupConfig(server, id, &wgc),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(liveContexts, 0);
+        lockServer(server);
+        UA_WriterGroup *wg = UA_WriterGroup_find(getPSM(server), id);
+        ck_assert_ptr_eq(wg->securityPolicyContext, NULL);
+        ck_assert_uint_eq(wg->securityTokenId, 0);
+        unlockServer(server);
+        if(replace)
+            ck_assert_uint_eq(UA_Server_setWriterGroupEncryptionKeys(server, id, 1,
+                                  empty, empty, empty), UA_STATUSCODE_GOOD);
+    } else {
+        UA_ReaderGroupConfig rgc;
+        memset(&rgc, 0, sizeof(rgc));
+        rgc.name = UA_STRING("changed-policy");
+        rgc.encodingMimeType = UA_PUBSUB_ENCODING_UADP;
+        rgc.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+        rgc.securityPolicy = &policies[0];
+        ck_assert_uint_eq(UA_Server_addReaderGroup(server, connection1, &rgc, &id),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_setReaderGroupEncryptionKeys(server, id, 1,
+                              empty, empty, empty), UA_STATUSCODE_GOOD);
+        lockServer(server);
+        UA_ReaderGroup *rg = UA_ReaderGroup_find(getPSM(server), id);
+        rg->replayHistory[0].inUse = true;
+        unlockServer(server);
+        rgc.securityMode = mode;
+        rgc.securityPolicy = next;
+        ck_assert_uint_eq(liveContexts, 1);
+        ck_assert_uint_eq(UA_Server_updateReaderGroupConfig(server, id, &rgc),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(liveContexts, 0);
+        lockServer(server);
+        ck_assert_ptr_eq(rg->securityPolicyContext, NULL);
+        ck_assert_uint_eq(rg->securityTokenId, 0);
+        ck_assert(!rg->replayHistory[0].inUse);
+        unlockServer(server);
+        if(replace)
+            ck_assert_uint_eq(UA_Server_setReaderGroupEncryptionKeys(server, id, 1,
+                                  empty, empty, empty), UA_STATUSCODE_GOOD);
+    }
+    ck_assert_uint_eq(liveContexts, replace ? 1 : 0);
+    ck_assert_uint_eq(writer ? UA_Server_removeWriterGroup(server, id) :
+                      UA_Server_removeReaderGroup(server, id), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(liveContexts, 0);
 } END_TEST
 
 START_TEST(CustomMessageNonceLengthIsUsed) {
@@ -569,7 +803,9 @@ int main(void) {
     TCase *tc_pubsub_publish = tcase_create("PubSub publish DataSetFields");
     tcase_add_checked_fixture(tc_pubsub_publish, setup, teardown);
     tcase_add_test(tc_pubsub_publish, SinglePublishDataSetField);
-    tcase_add_test(tc_pubsub_publish, SecurityPolicyContractIsValidatedAtGroupCreation);
+    tcase_add_test(tc_pubsub_publish, SecurityPolicyContractIsValidatedAtGroupCreationAndUpdate);
+    tcase_add_loop_test(tc_pubsub_publish, SecurityPolicyIsUnusedAfterRemoval, 0, 2);
+    tcase_add_loop_test(tc_pubsub_publish, ChangeSecurityPolicyOfGroup, 0, 4);
     tcase_add_test(tc_pubsub_publish, CustomMessageNonceLengthIsUsed);
     tcase_add_test(tc_pubsub_publish, SecurityTokenIdMustMatchActiveKey);
 #ifdef UA_ENABLE_PUBSUB_SKS
