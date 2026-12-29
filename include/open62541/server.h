@@ -881,7 +881,11 @@ UA_Server_translateBrowsePathToNodeIds(UA_Server *server,
  * RelativePath structure. The list of BrowseNames is equivalent to a
  * RelativePath that specifies forward references which are subtypes of the
  * HierarchicalReferences ReferenceType. All Nodes followed by the browsePath
- * shall be of the NodeClass Object or Variable. */
+ * shall be of the NodeClass Object or Variable.
+ *
+ * Only fully resolved targets on this server are returned. A reference to a
+ * target on another server does not resolve the remaining path and its NodeId
+ * must not be used locally. */
 UA_BrowsePathResult UA_EXPORT UA_THREADSAFE
 UA_Server_browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                                      size_t browsePathSize,

@@ -340,6 +340,8 @@ ExpandedNodeId, reference type and direction are set. The NodeClass of a remote
 target is unknown, so it is returned regardless of the `nodeClassMask`. Check
 `UA_ExpandedNodeId_isLocal` before using the target as a local NodeId.
 Adding such a reference again returns `Bad_DuplicateReferenceNotAllowed`.
+`UA_Server_browseSimplifiedBrowsePath` keeps returning only targets on this
+server, as its callers use the target as a local NodeId.
 
 ### Optional Nodestore callbacks for editing and browsing references
 
