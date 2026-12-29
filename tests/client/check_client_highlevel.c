@@ -526,6 +526,41 @@ START_TEST(Node_AddReadWriteNodes) {
 }
 END_TEST
 
+static UA_StatusCode
+countNodes(UA_NodeId childId, UA_Boolean isInverse,
+           UA_NodeId referenceTypeId, void *handle) {
+    (*(size_t*)handle)++;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The server splits the browse result */
+START_TEST(Node_ForEachChildNode_Split) {
+    UA_NodeId parent = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    size_t all = 0;
+    UA_StatusCode retval = UA_Client_forEachChildNodeCall(client, parent, countNodes, &all);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(all, 1);
+
+    for(size_t max = 1; max <= all; max++) {
+        UA_Server_getConfig(server)->maxReferencesPerNode = (UA_UInt32)max;
+        size_t split = 0;
+        retval = UA_Client_forEachChildNodeCall(client, parent, countNodes, &split);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(split, all);
+    }
+}
+END_TEST
+
+START_TEST(Node_ForEachChildNode_Unknown) {
+    size_t count = 0;
+    UA_StatusCode retval =
+        UA_Client_forEachChildNodeCall(client, UA_NODEID_STRING(1, "unknown"),
+                                       countNodes, &count);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADNODEIDUNKNOWN);
+    ck_assert_uint_eq(count, 0);
+}
+END_TEST
+
 START_TEST(Node_ReadWrite_Id) {
     UA_NodeId newNodeId;
 
@@ -1049,6 +1084,8 @@ static Suite *testSuite_Client(void) {
     tcase_add_test(tc_nodes, Node_Add);
 #endif
     tcase_add_test(tc_nodes, Node_Browse);
+    tcase_add_test(tc_nodes, Node_ForEachChildNode_Split);
+    tcase_add_test(tc_nodes, Node_ForEachChildNode_Unknown);
     tcase_add_test(tc_nodes, Node_Register);
     suite_add_tcase(s, tc_nodes);
 
