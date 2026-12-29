@@ -200,6 +200,8 @@ THREAD_CALLBACK(serverloop) {
     return 0;
 }
 
+/* Builds without multithreading have no locks. Stop the server thread before
+ * calling the server API from the test. */
 static void joinServer(void) {
     UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
@@ -290,11 +292,10 @@ START_TEST(generateEvents) {
     monitoredItemId = createResult.monitoredItemId;
 
     // Create an event
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // let the client fetch the event and check if the correct values were received
     notificationReceived = false;
@@ -329,11 +330,11 @@ START_TEST(generateEvents) {
 START_TEST(generateEventWithoutCallback) {
     UA_MonitoredItemCreateResult result = addMonitoredItem(NULL, true, true);
     ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100,
                               message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    joinServer();
     for(size_t i = 0; i < 4; i++) {
         UA_fakeSleep((UA_UInt32)publishingInterval + 100);
         UA_Server_run_iterate(server, false);
@@ -411,11 +412,10 @@ START_TEST(uppropagation) {
     monitoredItemId = createResult.monitoredItemId;
 
     // create the event on a child of server
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER_VENDORSERVERINFO), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // let the client fetch the event and check if the correct values were received
     notificationReceived = false;
@@ -475,13 +475,12 @@ START_TEST(eventOverflow) {
     monitoredItemId = createResult.monitoredItemId;
 
     // create events
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -570,10 +569,12 @@ START_TEST(discardNewestOverflow) {
 
     // create a large amount of events, ensure the server doesn't crash because of it
     UA_StatusCode retval;
+    joinServer();
     for(size_t j = 0; j < 100; j++) {
         retval = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     }
+    forkServer();
     retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
@@ -603,10 +604,12 @@ START_TEST(eventStressing) {
     // create a large amount of events, ensure the server doesn't crash because of it
     UA_StatusCode retval;
     for(size_t i = 0; i < 20; i++) {
+        joinServer();
         for(size_t j = 0; j < 30; j++) {
             retval = UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message, NULL, NULL, NULL);
             ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
         }
+        forkServer();
         retval = UA_Client_run_iterate(client, 0);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     }
@@ -1906,14 +1909,13 @@ START_TEST(eventFieldsMap_withEventId) {
     UA_Variant_setScalar(&vals[0].value, &myEventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
 
     UA_ByteString outEventId = UA_BYTESTRING_NULL;
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, &outEventId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     ck_assert(outEventId.length > 0);
     /* The returned eventId should match the custom one */
     ck_assert(UA_ByteString_equal(&outEventId, &myEventId));
     UA_ByteString_clear(&outEventId);
-
-    joinServer();
 
     notificationReceived = false;
     while(!notificationReceived) {
@@ -1930,9 +1932,11 @@ START_TEST(eventFieldsMap_withEventId) {
 /* Test createEvent with outEventId (creates and returns an EventId) */
 START_TEST(createEvent_withOutEventId) {
     UA_ByteString outEventId = UA_BYTESTRING_NULL;
+    joinServer();
     UA_StatusCode retval =
         UA_Server_createEvent(server, UA_NS0ID(SERVER), eventType, 100, message,
                               NULL, NULL, &outEventId);
+    forkServer();
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert(outEventId.length > 0); /* Random EventId should be 16 bytes */
     ck_assert_uint_eq(outEventId.length, 16);
@@ -2092,6 +2096,7 @@ START_TEST(createEventEx_withFilters) {
     UA_UInt32 monId = 1;
     ed.monitoredItemId = &monId;
     ed.subscriptionId = NULL;
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_BADINTERNALERROR);
 
@@ -2101,6 +2106,7 @@ START_TEST(createEventEx_withFilters) {
     ed.subscriptionId = &subId;
     ed.sessionId = NULL;
     res = UA_Server_createEventEx(server, &ed, NULL);
+    forkServer();
     ck_assert_uint_eq(res, UA_STATUSCODE_BADINTERNALERROR);
 } END_TEST
 
@@ -2671,7 +2677,9 @@ START_TEST(createAuditEvent) {
 
     // TODO: Add all mandatory fields of the AuditEventType
 
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
+    forkServer();
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 } END_TEST
 
@@ -2704,10 +2712,9 @@ START_TEST(eventFieldsMap) {
     vals[2].key = UA_QUALIFIEDNAME(0, "/EventType");
     UA_Variant_setScalar(&vals[2].value, &eventType, &UA_TYPES[UA_TYPES_NODEID]);
 
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -2757,10 +2764,9 @@ START_TEST(nonNormalFormEventFieldsMap) {
     vals[3].key = UA_QUALIFIEDNAME(0, "/1:the.answer");
     UA_Variant_setScalar(&vals[3].value, &answer, &UA_TYPES[UA_TYPES_INT32]);
 
+    joinServer();
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
@@ -2779,10 +2785,9 @@ START_TEST(nonNormalFormEventFieldsMap) {
     compareAnswer = 44;
     vals[3].key = UA_QUALIFIEDNAME(1, "/the.answer");
 
+    joinServer();
     res = UA_Server_createEventEx(server, &ed, NULL);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-
-    joinServer();
 
     // fetch the events, ensure both the overflow and the original event are received
     notificationReceived = false;
