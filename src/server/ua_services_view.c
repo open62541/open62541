@@ -1923,16 +1923,18 @@ browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
      * can address an unrelated local Node with the same identifier. A stored
      * reference to a remote target has the BrowseName hash zero, so it is
      * reached from any path element whose BrowseName hashes to zero. */
-    size_t resolved = 0;
-    for(size_t j = 0; j < bpr.targetsSize; j++) {
-        if(!UA_ExpandedNodeId_isLocal(&bpr.targets[j].targetId)) {
-            UA_BrowsePathTarget_clear(&bpr.targets[j]);
-            continue;
+    if(bpr.targets) {
+        size_t resolved = 0;
+        for(size_t j = 0; j < bpr.targetsSize; j++) {
+            if(!UA_ExpandedNodeId_isLocal(&bpr.targets[j].targetId)) {
+                UA_BrowsePathTarget_clear(&bpr.targets[j]);
+                continue;
+            }
+            bpr.targets[resolved++] = bpr.targets[j];
         }
-        bpr.targets[resolved++] = bpr.targets[j];
+        bpr.targetsSize = resolved;
     }
-    bpr.targetsSize = resolved;
-    if(resolved == 0 && bpr.statusCode == UA_STATUSCODE_GOOD)
+    if(bpr.targetsSize == 0 && bpr.statusCode == UA_STATUSCODE_GOOD)
         bpr.statusCode = UA_STATUSCODE_BADNOMATCH;
     return bpr;
 }
