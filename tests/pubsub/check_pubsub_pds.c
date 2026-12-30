@@ -111,6 +111,8 @@ START_TEST(TemplateFieldsShareContractWithUniqueHandles) {
     config.config.itemsTemplate.variablesToAdd = variables;
     config.config.itemsTemplate.metaData.fieldsSize = 2;
     config.config.itemsTemplate.metaData.fields = fields;
+    config.config.itemsTemplate.metaData.configurationVersion.majorVersion = 1;
+    config.config.itemsTemplate.metaData.configurationVersion.minorVersion = 1;
     UA_NodeId handles[4];
     for(size_t i = 0; i < 2; i++) {
         config.name = UA_STRING(i ? "Second" : "First");
@@ -263,12 +265,192 @@ START_TEST(TemplateArrayContract) {
     UA_DataSetMetaDataType actual;
     ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &actual),
                       UA_STATUSCODE_GOOD);
-    if(expected == UA_STATUSCODE_GOOD)
+    if(expected == UA_STATUSCODE_GOOD) {
+        ck_assert_uint_gt(actual.configurationVersion.majorVersion, 0);
+        ck_assert_uint_eq(actual.configurationVersion.minorVersion,
+                          actual.configurationVersion.majorVersion);
+        t->metaData.configurationVersion = actual.configurationVersion;
         ck_assert(UA_DataSetMetaDataType_equal(&actual, &t->metaData));
-    else
+    } else
         ck_assert_int_eq(actual.fields[0].valueRank, UA_VALUERANK_SCALAR);
     UA_DataSetMetaDataType_clear(&actual);
     UA_PublishedDataSetConfig_clear(&config);
+} END_TEST
+
+static UA_Byte
+denySourceRead(UA_Server *s, UA_AccessControl *ac, const UA_NodeId *sessionId,
+               void *context, const UA_NodeId *nodeId, void *nodeContext) {
+    return 0;
+}
+
+START_TEST(TemplateSettingsPreserveHandles) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.publishParameters = variable;
+    field.field.variable.fieldNameAlias = UA_STRING("Extra");
+    UA_NodeId handle;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, id, &field, &handle).result,
+                      UA_STATUSCODE_GOOD);
+
+    UA_PublishedDataSetConfig config;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&config.sessionId);
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
+    config.sessionId = session;
+    config.context = &field;
+    UA_Server_getConfig(server)->accessControl.getUserAccessLevel = denySourceRead;
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_StatusCode denied = UA_Server_updatePublishedDataSetConfig(server, id, &config);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(denied, UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    ck_assert_ptr_eq(pds->config.context, &variable);
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_ConfigurationVersionDataType version = config.config.itemsTemplate.metaData.configurationVersion;
+    ck_assert(UA_ConfigurationVersionDataType_equal(&pds->dataSetMetaData.configurationVersion,
+                                                   &version));
+    ck_assert_ptr_eq(pds->config.context, &field);
+    ck_assert(UA_NodeId_equal(&pds->config.sessionId, &session));
+    UA_DataSetFieldConfig restored;
+    ck_assert_uint_eq(UA_Server_getDataSetFieldConfig(server, handle, &restored),
+                      UA_STATUSCODE_GOOD);
+    UA_DataSetFieldConfig_clear(&restored);
+
+    /* A source change with identical metadata is still a replacement. */
+    config.config.itemsTemplate.variablesToAdd[1].samplingIntervalHint = 42;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(pds->dataSetMetaData.configurationVersion.majorVersion,
+                      version.minorVersion);
+    ck_assert_uint_eq(UA_Server_getDataSetFieldConfig(server, handle, &restored),
+                      UA_STATUSCODE_BADNOTFOUND);
+    UA_PublishedDataSetConfig_clear(&config);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+} END_TEST
+
+static UA_DateTime
+versionTestNow(UA_EventLoop *el) {
+    /* 2000-01-01 00:00:01.999 UTC */
+    return UA_DateTime_fromUnixTime(946684801) + 999 * UA_DATETIME_MSEC;
+}
+
+START_TEST(ConfigurationVersionInSeconds) {
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
+    UA_DateTime (*saved)(UA_EventLoop*) = el->dateTime_now;
+    el->dateTime_now = versionTestNow;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Epoch");
+    UA_AddPublishedDataSetResult r = UA_Server_addPublishedDataSet(server, &config, NULL);
+    el->dateTime_now = saved;
+    ck_assert_uint_eq(r.addResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(r.configurationVersion.majorVersion, 1);
+    ck_assert_uint_eq(r.configurationVersion.minorVersion, 1);
+} END_TEST
+
+/* Templates without a version start with the current time. An unchanged layout
+ * accepts a newer version only if it is consistent. */
+START_TEST(TemplateConfigurationVersion) {
+    static const UA_UInt32 supplied[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, 2}};
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSetConfig config;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_ConfigurationVersionDataType *v =
+        &config.config.itemsTemplate.metaData.configurationVersion;
+    UA_ConfigurationVersionDataType expected = *v;
+    ck_assert_uint_gt(v->majorVersion, 0);
+    ck_assert_uint_eq(v->minorVersion, v->majorVersion);
+
+    v->majorVersion += supplied[_i][0];
+    v->minorVersion += supplied[_i][1];
+    if(_i != 1)
+        expected = *v;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_PublishedDataSetConfig_clear(&config);
+    UA_DataSetMetaDataType md;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &md), UA_STATUSCODE_GOOD);
+    ck_assert(UA_ConfigurationVersionDataType_equal(&md.configurationVersion, &expected));
+    UA_DataSetMetaDataType_clear(&md);
+} END_TEST
+
+START_TEST(ImportedConfigurationVersion) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSetConfig config;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_ConfigurationVersionDataType *v =
+        &config.config.itemsTemplate.metaData.configurationVersion;
+    v->majorVersion = 100;
+    v->minorVersion = UA_UINT32_MAX - 1;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_PublishedDataSetConfig_clear(&config);
+
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.publishParameters = variable;
+    UA_NodeId handle;
+    UA_DataSetFieldResult r = UA_Server_addDataSetField(server, id, &field, &handle);
+    ck_assert_uint_eq(r.result, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(r.configurationVersion.majorVersion, 100);
+    ck_assert_uint_eq(r.configurationVersion.minorVersion, UA_UINT32_MAX);
+
+    /* No newer VersionTime is representable. Neither edit may wrap to zero. */
+    ck_assert_uint_eq(UA_Server_removeDataSetField(server, handle).result,
+                      UA_STATUSCODE_BADOUTOFRANGE);
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, id, &field, NULL).result,
+                      UA_STATUSCODE_BADOUTOFRANGE);
+    /* Replacing a live layout also needs a representable newer version. */
+    UA_PublishedDataSetConfig plain = {0};
+    plain.name = UA_STRING("Template");
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &plain),
+                      UA_STATUSCODE_BADOUTOFRANGE);
+    UA_DataSetMetaDataType md;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &md), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(md.fieldsSize, 2);
+    ck_assert(UA_ConfigurationVersionDataType_equal(&md.configurationVersion,
+                                                   &r.configurationVersion));
+    UA_DataSetMetaDataType_clear(&md);
+} END_TEST
+
+START_TEST(FieldEditsWithinOneClockTick) {
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Version");
+    UA_NodeId id;
+    UA_AddPublishedDataSetResult created = UA_Server_addPublishedDataSet(server, &config, &id);
+    ck_assert_uint_eq(created.addResult, UA_STATUSCODE_GOOD);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.publishParameters.publishedVariable =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_NodeId handle;
+    UA_DataSetFieldResult added = UA_Server_addDataSetField(server, id, &field, &handle);
+    ck_assert_uint_eq(added.result, UA_STATUSCODE_GOOD);
+    UA_DataSetFieldResult removed = UA_Server_removeDataSetField(server, handle);
+    ck_assert_uint_eq(removed.result, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(added.configurationVersion.majorVersion,
+                      created.configurationVersion.majorVersion);
+    ck_assert_uint_gt(added.configurationVersion.minorVersion,
+                      created.configurationVersion.minorVersion);
+    ck_assert_uint_gt(removed.configurationVersion.majorVersion,
+                      added.configurationVersion.minorVersion);
+    ck_assert_uint_eq(removed.configurationVersion.minorVersion,
+                      removed.configurationVersion.majorVersion);
+    UA_DataSetMetaDataType metadata;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &metadata),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_ConfigurationVersionDataType_equal(&metadata.configurationVersion,
+                                                   &removed.configurationVersion));
+    UA_DataSetMetaDataType_clear(&metadata);
 } END_TEST
 
 START_TEST(TemplateToPlainPreservesIdentity) {
@@ -797,6 +979,28 @@ addTestWriter(UA_NodeId wgId, UA_NodeId pdsId, const char *name, UA_UInt16 id) {
     return dswId;
 }
 
+typedef struct {
+    UA_NodeId dataSetId;
+    UA_DataSetFieldResult inner;
+    UA_NodeId writer;
+} NestedFieldEdit;
+
+static void
+appendOnRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+             const UA_NodeId *nodeId, void *nodeContext,
+             const UA_NumericRange *range, const UA_DataValue *value) {
+    NestedFieldEdit *edit = (NestedFieldEdit*)nodeContext;
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.fieldNameAlias = UA_STRING("Inner");
+    field.field.variable.publishParameters.publishedVariable =
+        UA_NS0ID(SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    edit->inner = UA_Server_addDataSetField(s, edit->dataSetId, &field, NULL);
+    if(!UA_NodeId_isNull(&edit->writer))
+        ck_assert_uint_eq(UA_Server_enableDataSetWriter(s, edit->writer), UA_STATUSCODE_GOOD);
+}
+
 static UA_NodeId
 addReadSource(void *context, UA_ValueSourceNotifications n) {
     UA_VariableAttributes attr = UA_VariableAttributes_default;
@@ -898,6 +1102,78 @@ START_TEST(RemoveDataSetDuringFieldAppend) {
     ck_assert_uint_eq(res, _i ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND);
     ck_assert(UA_NodeId_isNull(&out));
     ck_assert_ptr_null(UA_PublishedDataSet_find(getPSM(server), id));
+} END_TEST
+
+START_TEST(ReentrantFieldAppend) {
+    NestedFieldEdit edit = {0};
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Nested");
+    UA_AddPublishedDataSetResult r = UA_Server_addPublishedDataSet(server, &config, &edit.dataSetId);
+    ck_assert_uint_eq(r.addResult, UA_STATUSCODE_GOOD);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), edit.dataSetId);
+    if(_i == 1)
+        pds->dataSetMetaData.configurationVersion.minorVersion = UA_UINT32_MAX - 1;
+
+    if(_i == 2) {
+        UA_NodeId group = addTestWriterGroup(addTestConnection(), "Nested WG", 1);
+        edit.writer = addTestWriter(group, edit.dataSetId, "Nested writer", 1);
+    }
+
+    UA_ValueSourceNotifications n = {appendOnRead, NULL};
+    UA_NodeId source = addReadSource(&edit, n);
+
+    /* A non-admin source check calls onRead before the outer field is installed. */
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.fieldNameAlias = UA_STRING("Outer");
+    field.field.variable.publishParameters.publishedVariable = source;
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_DataSetFieldResult outer = {0};
+    if(_i == 3) {
+        /* A staged replacement cannot discard a nested field addition. */
+        UA_FieldMetaData schema = {0};
+        schema.dataType = UA_NS0ID(INT32);
+        schema.builtInType = UA_NS0ID_INT32;
+        schema.valueRank = UA_VALUERANK_SCALAR;
+        config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+        UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+        t->variablesToAddSize = 1;
+        t->variablesToAdd = &field.field.variable.publishParameters;
+        t->metaData.fieldsSize = 1;
+        t->metaData.fields = &schema;
+        outer.result = UA_Server_updatePublishedDataSetConfig(server, edit.dataSetId, &config);
+    } else {
+        outer = UA_Server_addDataSetField(server, edit.dataSetId, &field, NULL);
+    }
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(edit.inner.result, UA_STATUSCODE_GOOD);
+    UA_DataSetMetaDataType *md = &pds->dataSetMetaData;
+    UA_String inner = UA_STRING("Inner");
+    ck_assert_uint_eq(md->fieldsSize, _i ? 1 : 2);
+    ck_assert(UA_String_equal(&md->fields[0].name, &inner));
+    if(_i) {
+        UA_StatusCode expected = (_i == 1) ? UA_STATUSCODE_BADOUTOFRANGE :
+            (_i == 2) ? UA_STATUSCODE_BADCONFIGURATIONERROR : UA_STATUSCODE_BADINVALIDSTATE;
+        ck_assert_uint_eq(outer.result, expected);
+        ck_assert(UA_ConfigurationVersionDataType_equal(&md->configurationVersion,
+                                                       &edit.inner.configurationVersion));
+        if(_i == 1)
+            ck_assert_uint_eq(md->configurationVersion.minorVersion, UA_UINT32_MAX);
+        ck_assert_ptr_null(TAILQ_NEXT(TAILQ_FIRST(&pds->fields), listEntry));
+    } else {
+        ck_assert_uint_eq(outer.result, UA_STATUSCODE_GOOD);
+        ck_assert_uint_gt(outer.configurationVersion.minorVersion,
+                          edit.inner.configurationVersion.minorVersion);
+        ck_assert_uint_eq(outer.configurationVersion.majorVersion, r.configurationVersion.majorVersion);
+        ck_assert(UA_ConfigurationVersionDataType_equal(&md->configurationVersion,
+                                                       &outer.configurationVersion));
+        ck_assert(UA_String_equal(&md->fields[1].name, &field.field.variable.fieldNameAlias));
+    }
 } END_TEST
 
 /* A disabled writer in an enabled WriterGroup does not freeze the PDS, but it
@@ -1468,7 +1744,13 @@ int main(void) {
     tcase_add_test(tc_add_pubsub_pds_handling_utils, GetPDSConfigurationAndCompareValues);
     tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateReflectsFieldEdits);
     tcase_add_loop_test(tc_add_pubsub_pds_handling_utils, TemplateArrayContract, 0, 5);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateSettingsPreserveHandles);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, FieldEditsWithinOneClockTick);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, ConfigurationVersionInSeconds);
+    tcase_add_loop_test(tc_add_pubsub_pds_handling_utils, TemplateConfigurationVersion, 0, 4);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, ImportedConfigurationVersion);
     tcase_add_test(tc_add_pubsub_pds_handling_utils, ReentrantTemplateCreation);
+    tcase_add_loop_test(tc_add_pubsub_pds_handling_utils, ReentrantFieldAppend, 0, 4);
     tcase_add_loop_test(tc_add_pubsub_pds_handling_utils, RemoveDataSetDuringFieldAppend, 0, 2);
     tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateToPlainPreservesIdentity);
     tcase_add_test(tc_add_pubsub_pds_handling_utils, PublishedDataSetFieldLimit);

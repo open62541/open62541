@@ -1085,9 +1085,6 @@ UA_PubSubManager_generateUniqueNodeId(UA_PubSubManager *psm, UA_NodeId *nodeId);
 UA_Guid
 UA_PubSubManager_generateUniqueGuid(UA_PubSubManager *psm);
 
-UA_UInt32
-UA_PubSubConfigurationVersionTimeDifference(UA_DateTime now);
-
 /* Check that the encoding is available and the SecurityPolicy is complete. For
  * ReaderGroups and WriterGroups. Logs the reason with the prefix of logHead. */
 UA_StatusCode
