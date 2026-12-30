@@ -240,49 +240,65 @@ START_TEST(read_maxBrowseContinuationPoints) {
 } END_TEST
 
 /* === Operation Limits === */
-START_TEST(read_operationLimits) {
+static void
+checkUInt32NodeValue(UA_NodeId nodeId, UA_UInt32 expected) {
     UA_Variant out;
     UA_Variant_init(&out);
-    /* MaxNodesPerRead */
-    UA_StatusCode res = readNodeValue(
-        UA_NODEID_NUMERIC(0, 11705), &out);
+    UA_StatusCode res = readNodeValue(nodeId, &out);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&out, &UA_TYPES[UA_TYPES_UINT32]));
+    ck_assert_uint_eq(*(const UA_UInt32*)out.data, expected);
     UA_Variant_clear(&out);
+}
 
-    /* MaxNodesPerWrite */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11707), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
+START_TEST(read_operationLimits) {
+    /* The OperationLimits nodes must report the values from the server
+     * configuration. */
+    UA_ServerConfig *cfg = UA_Server_getConfig(server);
+    UA_UInt32 origRead = cfg->maxNodesPerRead;
+    UA_UInt32 origWrite = cfg->maxNodesPerWrite;
+    UA_UInt32 origMethodCall = cfg->maxNodesPerMethodCall;
+    UA_UInt32 origBrowse = cfg->maxNodesPerBrowse;
+    UA_UInt32 origRegister = cfg->maxNodesPerRegisterNodes;
+    UA_UInt32 origTranslate = cfg->maxNodesPerTranslateBrowsePathsToNodeIds;
+    UA_UInt32 origManagement = cfg->maxNodesPerNodeManagement;
+    UA_UInt32 origMonitored = cfg->maxMonitoredItemsPerCall;
 
-    /* MaxNodesPerMethodCall */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11709), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
+    cfg->maxNodesPerRead = 101;
+    cfg->maxNodesPerWrite = 102;
+    cfg->maxNodesPerMethodCall = 103;
+    cfg->maxNodesPerBrowse = 104;
+    cfg->maxNodesPerRegisterNodes = 105;
+    cfg->maxNodesPerTranslateBrowsePathsToNodeIds = 106;
+    cfg->maxNodesPerNodeManagement = 107;
+    cfg->maxMonitoredItemsPerCall = 108;
 
-    /* MaxNodesPerBrowse */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11710), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREAD), 101);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERWRITE), 102);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERMETHODCALL), 103);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERBROWSE), 104);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERREGISTERNODES), 105);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERTRANSLATEBROWSEPATHSTONODEIDS), 106);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXNODESPERNODEMANAGEMENT), 107);
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_OPERATIONLIMITS_MAXMONITOREDITEMSPERCALL), 108);
 
-    /* MaxNodesPerRegisterNodes */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11711), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+    UA_UInt32 origQueueMax = cfg->queueSizeLimits.max;
+    cfg->queueSizeLimits.max = 109;
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE), 109);
+    cfg->queueSizeLimits.max = origQueueMax;
+#else
+    checkUInt32NodeValue(UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE), 0);
+#endif
 
-    /* MaxNodesPerTranslateBrowsePathsToNodeIds */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11712), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
-
-    /* MaxNodesPerNodeManagement */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11713), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
-
-    /* MaxMonitoredItemsPerCall */
-    res = readNodeValue(UA_NODEID_NUMERIC(0, 11714), &out);
-    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
-    UA_Variant_clear(&out);
+    cfg->maxNodesPerRead = origRead;
+    cfg->maxNodesPerWrite = origWrite;
+    cfg->maxNodesPerMethodCall = origMethodCall;
+    cfg->maxNodesPerBrowse = origBrowse;
+    cfg->maxNodesPerRegisterNodes = origRegister;
+    cfg->maxNodesPerTranslateBrowsePathsToNodeIds = origTranslate;
+    cfg->maxNodesPerNodeManagement = origManagement;
+    cfg->maxMonitoredItemsPerCall = origMonitored;
 } END_TEST
 
 START_TEST(read_operationLimits_history) {
