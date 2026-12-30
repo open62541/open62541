@@ -20,7 +20,6 @@
 #include "ua_pubsub_keystorage.h"
 #endif
 
-#define UA_DATETIMESTAMP_2000 125911584000000000
 #define UA_RESERVEID_FIRST_ID 0x8000
 
 static const char *pubSubStateNames[6] = {
@@ -734,14 +733,6 @@ UA_PubSubManager_reserveIds(UA_PubSubManager *psm, UA_NodeId sessionId, UA_UInt1
             UA_ReserveId_createId(psm, sessionId, transportProfileUri, UA_DATA_SET_WRITER);
     }
     return UA_STATUSCODE_GOOD;
-}
-
-/* Calculate the time difference between current time and UTC (00:00) on January
- * 1, 2000. */
-UA_UInt32
-UA_PubSubConfigurationVersionTimeDifference(UA_DateTime now) {
-    UA_UInt32 timeDiffSince2000 = (UA_UInt32)(now - UA_DATETIMESTAMP_2000);
-    return timeDiffSince2000;
 }
 
 static UA_StatusCode

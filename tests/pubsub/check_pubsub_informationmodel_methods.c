@@ -1195,6 +1195,12 @@ START_TEST(AddAndRemoveVariablesMethods) {
     ck_assert_uint_eq(*(UA_StatusCode*)result.outputArguments[1].data,
                       UA_STATUSCODE_GOOD);
     UA_CallMethodResult_clear(&result);
+
+    /* The clock has not advanced. Replaying the old version must still fail
+     * before the server considers the field index. */
+    result = UA_Server_call(server, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDSTATE);
+    UA_CallMethodResult_clear(&result);
     UA_NodeId_clear(&pdsId);
 } END_TEST
 
@@ -3124,6 +3130,79 @@ START_TEST(FailedConnectionCreationRemovesEarlierGroups) {
     UA_NodeId_clear(&connectionId);
 } END_TEST
 
+START_TEST(TemplateReorderRejectsStaleRemoval) {
+    UA_FieldMetaData fields[2];
+    UA_PublishedVariableDataType vars[2];
+    memset(fields, 0, sizeof(fields));
+    memset(vars, 0, sizeof(vars));
+    for(size_t i = 0; i < 2; i++) {
+        fields[i].dataType = UA_NS0ID(UINT32);
+        fields[i].builtInType = UA_NS0ID_UINT32;
+        fields[i].valueRank = UA_VALUERANK_SCALAR;
+        fields[i].dataSetFieldId = UA_Guid_random();
+        vars[i].publishedVariable = UA_NS0ID(SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+        vars[i].attributeId = UA_ATTRIBUTEID_VALUE;
+    }
+    fields[0].name = UA_STRING("A");
+    fields[1].name = UA_STRING("B");
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Order");
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 2;
+    t->variablesToAdd = vars;
+    t->metaData.fieldsSize = 2;
+    t->metaData.fields = fields;
+    t->metaData.configurationVersion.majorVersion = 10;
+    t->metaData.configurationVersion.minorVersion = 12;
+    UA_NodeId id;
+    UA_AddPublishedDataSetResult r = UA_Server_addPublishedDataSet(server, &config, &id);
+    ck_assert_uint_eq(r.addResult, UA_STATUSCODE_GOOD);
+    ck_assert(UA_ConfigurationVersionDataType_equal(&r.configurationVersion,
+                                                   &t->metaData.configurationVersion));
+
+    UA_FieldMetaData tmp = fields[0];
+    fields[0] = fields[1];
+    fields[1] = tmp;
+    if(_i == 1)
+        t->metaData.configurationVersion.minorVersion = 15; /* Insufficient for a reorder */
+    if(_i == 2) {
+        t->metaData.configurationVersion.majorVersion = 30;
+        t->metaData.configurationVersion.minorVersion = 31;
+    }
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+
+    /* A client that saw A at position zero must never remove B. */
+    UA_UInt32 index = 0;
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &r.configurationVersion,
+                         &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
+    UA_Variant_setArray(&input[1], &index, 1, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_CallMethodRequest request = {0};
+    request.objectId = id;
+    request.methodId = UA_NS0ID(PUBLISHEDDATAITEMSTYPE_REMOVEVARIABLES);
+    request.inputArgumentsSize = 2;
+    request.inputArguments = input;
+    UA_CallMethodResult result = UA_Server_call(server, &request);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_BADINVALIDSTATE);
+    UA_CallMethodResult_clear(&result);
+    UA_DataSetMetaDataType md;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &md), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(md.fieldsSize, 2);
+    ck_assert(UA_FieldMetaData_equal(&md.fields[0], &fields[0]));
+    ck_assert(UA_FieldMetaData_equal(&md.fields[1], &fields[1]));
+    if(_i == 2) {
+        ck_assert(UA_ConfigurationVersionDataType_equal(&md.configurationVersion,
+                                                       &t->metaData.configurationVersion));
+    } else {
+        ck_assert_uint_gt(md.configurationVersion.majorVersion, 12);
+        ck_assert_uint_eq(md.configurationVersion.minorVersion, md.configurationVersion.majorVersion);
+    }
+    UA_DataSetMetaDataType_clear(&md);
+    UA_NodeId_clear(&id);
+} END_TEST
+
 START_TEST(PublishedItemsTemplatePreservesContract) {
     UA_PublishedVariableDataType variable = {0};
     UA_VariableAttributes attr = UA_VariableAttributes_default;
@@ -3174,6 +3253,7 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
     ck_assert(UA_equal(&actual, metadata, &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]));
     UA_DataSetMetaDataType_clear(&actual);
     metadata->configurationVersion.majorVersion = 789;
+    metadata->configurationVersion.minorVersion = 789;
     ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &actual), UA_STATUSCODE_GOOD);
     ck_assert(UA_equal(&actual, metadata, &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]));
@@ -3196,6 +3276,12 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
     for(size_t i = 0; i < 2; i++) {
         ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config), UA_STATUSCODE_GOOD);
         ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &actual), UA_STATUSCODE_GOOD);
+        if(i == 0) {
+            ck_assert_uint_gt(actual.configurationVersion.majorVersion, 789);
+            ck_assert_uint_eq(actual.configurationVersion.minorVersion,
+                              actual.configurationVersion.majorVersion);
+            metadata->configurationVersion = actual.configurationVersion;
+        }
         ck_assert(UA_equal(&actual, metadata, &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]));
         UA_DataSetMetaDataType_clear(&actual);
     }
@@ -3205,6 +3291,10 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
     config.config.itemsTemplate.variablesToAdd = &variable;
     ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &actual), UA_STATUSCODE_GOOD);
+    /* Appending to the unchanged empty schema only changes the minor version. */
+    ck_assert_uint_gt(actual.configurationVersion.minorVersion,
+                      metadata->configurationVersion.minorVersion);
+    metadata->configurationVersion.minorVersion = actual.configurationVersion.minorVersion;
     ck_assert(UA_equal(&actual, metadata, &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]));
     UA_DataSetMetaDataType_clear(&actual);
     ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, id), UA_STATUSCODE_GOOD);
@@ -3639,6 +3729,7 @@ int main(void) {
     tcase_add_loop_test(tc_local, AddConnectionOwnsMethodInputs, 0, 4);
     tcase_add_loop_test(tc_local, MethodReaderPublisherFilter, 0, 4);
     tcase_add_test(tc_local, MethodReaderMetaDataChangesDuringCreation);
+    tcase_add_loop_test(tc_local, TemplateReorderRejectsStaleRemoval, 0, 3);
 #ifndef UA_ENABLE_JSON_ENCODING
     tcase_add_test(tc_local, DisabledJsonRejectsMethodGroup);
 #endif

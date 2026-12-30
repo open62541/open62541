@@ -234,6 +234,9 @@ START_TEST(PublishedDataSetSessionUpdate) {
                       UA_STATUSCODE_GOOD);
     ck_assert(UA_NodeId_isNull(&config.sessionId));
 
+    UA_NodeId fieldId = TAILQ_FIRST(&pds->fields)->identifier;
+    int context = 42;
+    config.context = &context;
     /* The config retains an unresolved id for later lookups. */
     config.sessionId = UA_NODEID_STRING_ALLOC(1, "unknown");
     ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
@@ -241,6 +244,8 @@ START_TEST(PublishedDataSetSessionUpdate) {
     UA_PublishedDataSetConfig_clear(&config);
     ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
                       UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(config.context, &context);
+    ck_assert(UA_NodeId_equal(&TAILQ_FIRST(&pds->fields)->identifier, &fieldId));
     UA_NodeId unknown = UA_NODEID_STRING(1, "unknown");
     ck_assert(UA_NodeId_equal(&config.sessionId, &unknown));
     ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);

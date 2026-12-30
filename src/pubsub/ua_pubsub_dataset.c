@@ -204,9 +204,31 @@ completeFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
 }
 
 static UA_UInt32
-currentVersionTime(UA_PubSubManager *psm) {
+lastVersionTime(const UA_ConfigurationVersionDataType *v) {
+    return (v->majorVersion > v->minorVersion) ? v->majorVersion : v->minorVersion;
+}
+
+/* Part 4, VersionTime: seconds since 2000-01-01 UTC. Multiple edits in a
+ * second and imported versions ahead of the clock still have to advance.
+ * Zero is reserved for an unknown version, never wrap a live one to zero. */
+static UA_StatusCode
+advanceConfigurationVersion(UA_PubSubManager *psm, const UA_PublishedDataSet *pds,
+                            UA_ConfigurationVersionDataType *v, UA_Boolean majorChange) {
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
-    return UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
+    UA_DateTime now = el->dateTime_now(el);
+    const UA_DateTime epoch = UA_DateTime_fromUnixTime(946684800);
+    UA_Int64 seconds = (now > epoch) ? (now - epoch) / UA_DATETIME_SEC : 0;
+    UA_UInt32 last = lastVersionTime(v);
+    if(last == UA_UINT32_MAX || seconds > (UA_Int64)UA_UINT32_MAX) {
+        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                     "PublishedDataSet \"%S\": No newer ConfigurationVersion can be represented",
+                     pds->config.name);
+        return UA_STATUSCODE_BADOUTOFRANGE;
+    }
+    v->minorVersion = (seconds > last) ? (UA_UInt32)seconds : last + 1;
+    if(majorChange)
+        v->majorVersion = v->minorVersion;
+    return UA_STATUSCODE_GOOD;
 }
 
 /* Sampling can continue after the configuring session closes. Check the
@@ -341,10 +363,14 @@ UA_DataSetField_create(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
         return result;
     }
 
-    /* Recheck the live limits after all source callbacks */
+    /* Recheck the live limits and version after all source callbacks.
+     * Appending preserves positions, so only the minor version advances. */
     UA_DataSetMetaDataType *md = &pds->dataSetMetaData;
+    UA_ConfigurationVersionDataType version = md->configurationVersion;
     result.result = pds->head.deleteFlag ?
         UA_STATUSCODE_BADNOTFOUND : canAppendField(psm, pds);
+    if(result.result == UA_STATUSCODE_GOOD)
+        result.result = advanceConfigurationVersion(psm, pds, &version, false);
     if(result.result == UA_STATUSCODE_GOOD)
         result.result = UA_Array_append((void**)&md->fields, &md->fieldsSize,
                                         &entry, &UA_TYPES[UA_TYPES_FIELDMETADATA]);
@@ -355,8 +381,8 @@ UA_DataSetField_create(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
     }
     linkField(pds, field);
     psm->configChanges++;
-    md->configurationVersion.majorVersion = currentVersionTime(psm);
-    result.configurationVersion = md->configurationVersion;
+    md->configurationVersion = version;
+    result.configurationVersion = version;
     if(out)
         *out = field;
     return result;
@@ -373,6 +399,9 @@ UA_PublishedDataSet_removeFields(UA_PubSubManager *psm, UA_PublishedDataSet *pds
     }
 
     UA_DataSetMetaDataType *md = &pds->dataSetMetaData;
+    UA_ConfigurationVersionDataType version = md->configurationVersion;
+    UA_StatusCode res = advanceConfigurationVersion(psm, pds, &version, true);
+    UA_CHECK_STATUS(res, return res);
 
     /* FieldIds can repeat. Walk the original positions once and move the
      * surviving metadata in publication order, without allocating. */
@@ -402,7 +431,8 @@ UA_PublishedDataSet_removeFields(UA_PubSubManager *psm, UA_PublishedDataSet *pds
         md->fields = NULL;
     }
 
-    md->configurationVersion.majorVersion = currentVersionTime(psm);
+    /* A removal changes the layout. Advance both versions together. */
+    md->configurationVersion = version;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -587,13 +617,18 @@ initDataSetContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
     UA_CHECK_STATUS(res, return res);
     if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE)
         items = &config->config.itemsTemplate;
-    if(items)
-        return initPublishedItems(psm, pds, items);
+    if(items) {
+        res = initPublishedItems(psm, pds, items);
+        UA_CHECK_STATUS(res, return res);
+        /* Zero is an unknown version. Subscribers do not check it. */
+        UA_ConfigurationVersionDataType *v = &pds->dataSetMetaData.configurationVersion;
+        return v->majorVersion ? UA_STATUSCODE_GOOD :
+            advanceConfigurationVersion(psm, pds, v, true);
+    }
 
     /* Plain PublishedItems start with an empty schema named after the DataSet. */
-    pds->dataSetMetaData.configurationVersion.majorVersion = currentVersionTime(psm);
-    pds->dataSetMetaData.configurationVersion.minorVersion =
-        pds->dataSetMetaData.configurationVersion.majorVersion;
+    res = advanceConfigurationVersion(psm, pds, &pds->dataSetMetaData.configurationVersion, true);
+    UA_CHECK_STATUS(res, return res);
     pds->dataSetMetaData.description = UA_LOCALIZEDTEXT_ALLOC("", "");
     return UA_String_copy(&config->name, &pds->dataSetMetaData.name);
 }
@@ -983,6 +1018,71 @@ moveFields(UA_PublishedDataSet *from, UA_PublishedDataSet *to) {
     }
 }
 
+typedef enum {
+    DATASET_UNCHANGED,
+    DATASET_APPENDED,
+    DATASET_REPLACED
+} DataSetChange;
+
+/* An append is compatible only if the previous contract and every source
+ * remain an exact prefix. Compare borrowed views without the version stamp. */
+static DataSetChange
+classifyDataSetChange(const UA_PublishedDataSet *pds, const UA_PublishedDataSetConfig *config) {
+    if(config->publishedDataSetType != pds->config.publishedDataSetType)
+        return DATASET_REPLACED;
+    if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS)
+        return DATASET_UNCHANGED;
+
+    const UA_PublishedDataItemsTemplateConfig *t = &config->config.itemsTemplate;
+    const UA_DataSetMetaDataType *old = &pds->dataSetMetaData;
+    if(t->variablesToAddSize != t->metaData.fieldsSize ||
+       t->variablesToAddSize < old->fieldsSize ||
+       (t->variablesToAddSize && (!t->variablesToAdd || !t->metaData.fields)))
+        return DATASET_REPLACED;
+
+    UA_DataSetMetaDataType prefix = t->metaData;
+    prefix.configurationVersion = old->configurationVersion;
+    prefix.fieldsSize = old->fieldsSize;
+    if(!prefix.fieldsSize)
+        prefix.fields = old->fields;
+    if(!UA_DataSetMetaDataType_equal(old, &prefix))
+        return DATASET_REPLACED;
+
+    size_t i = 0;
+    const UA_DataSetField *field;
+    TAILQ_FOREACH(field, &pds->fields, listEntry) {
+        if(!UA_PublishedVariableDataType_equal(&field->config.field.variable.publishParameters,
+                                              &t->variablesToAdd[i++]))
+            return DATASET_REPLACED;
+    }
+    return t->variablesToAddSize == old->fieldsSize ? DATASET_UNCHANGED : DATASET_APPENDED;
+}
+
+/* A new layout needs a new major version. Otherwise the major version can stay
+ * if the supplied minor version advances past the last edit. The minor version
+ * is never older than a new major version. */
+static UA_Boolean
+acceptTemplateVersion(DataSetChange change, const UA_ConfigurationVersionDataType *old,
+                      const UA_ConfigurationVersionDataType *proposed) {
+    UA_UInt32 last = lastVersionTime(old);
+    if(proposed->majorVersion == old->majorVersion)
+        return change != DATASET_REPLACED && proposed->minorVersion > last;
+    return proposed->majorVersion > last &&
+        proposed->minorVersion >= proposed->majorVersion;
+}
+
+/* Source callbacks may have enabled a writer or edited the same DataSet. */
+static UA_Boolean
+canUpdateDataSet(const UA_PubSubManager *psm, const UA_PublishedDataSet *pds,
+                 const UA_ConfigurationVersionDataType *version) {
+    if(!pds->head.deleteFlag && !pds->configurationFreezeCounter &&
+       UA_ConfigurationVersionDataType_equal(&pds->dataSetMetaData.configurationVersion, version))
+        return true;
+    UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                          "Update failed: The PublishedDataSet was changed by a callback");
+    return false;
+}
+
 /* Stage and validate a replacement before touching the existing dataset. */
 UA_StatusCode
 UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
@@ -1002,14 +1102,43 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
         res = UA_STATUSCODE_BADINVALIDARGUMENT; goto done;
     }
 
-    if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
-       current->config.publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS) {
-        /* Keep the existing fields when only the execution session changes. */
+    const UA_PublishedDataItemsTemplateConfig *t =
+        config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE ?
+        &config->config.itemsTemplate : NULL;
+    DataSetChange change = classifyDataSetChange(current, config);
+    UA_ConfigurationVersionDataType old = current->dataSetMetaData.configurationVersion;
+    UA_ConfigurationVersionDataType version = old;
+    UA_Boolean supplied =
+        t && acceptTemplateVersion(change, &old, &t->metaData.configurationVersion);
+    if(supplied)
+        version = t->metaData.configurationVersion;
+    else if(t && t->metaData.configurationVersion.majorVersion &&
+            !UA_ConfigurationVersionDataType_equal(&old, &t->metaData.configurationVersion))
+        UA_LOG_WARNING_PUBSUB(psm->logging, current,
+                              "Ignoring the supplied ConfigurationVersion %" PRIu32 ".%" PRIu32,
+                              t->metaData.configurationVersion.majorVersion,
+                              t->metaData.configurationVersion.minorVersion);
+
+    if(change == DATASET_UNCHANGED) {
+        /* Recheck the supplied sources in the caller's session. */
+        if(t) {
+            for(size_t i = 0; i < t->variablesToAddSize; i++) {
+                res = checkPublishedVariable(server, &t->variablesToAdd[i]);
+                UA_CHECK_STATUS(res, goto done);
+            }
+        }
+        if(!canUpdateDataSet(psm, current, &old)) {
+            res = UA_STATUSCODE_BADINVALIDSTATE;
+            goto done;
+        }
+        /* Keep the existing fields when updating the session and context. */
         UA_NodeId sessionId;
         res = UA_NodeId_copy(&config->sessionId, &sessionId);
         if(res == UA_STATUSCODE_GOOD) {
             UA_NodeId_clear(&current->config.sessionId);
             current->config.sessionId = sessionId;
+            current->config.context = config->context;
+            current->dataSetMetaData.configurationVersion = version;
         }
         goto done;
     }
@@ -1017,10 +1146,12 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
     /* Validate without registering another DataSet or creating model nodes. */
     UA_PublishedDataSet staged;
     res = initDataSetContent(psm, &staged, config, NULL);
-    /* The source reads can remove the DataSet or enable a writer */
-    if(res == UA_STATUSCODE_GOOD &&
-       (current->head.deleteFlag || current->configurationFreezeCounter))
+    /* The source reads can edit or remove the DataSet or enable a writer */
+    if(res == UA_STATUSCODE_GOOD && !canUpdateDataSet(psm, current, &old))
         res = UA_STATUSCODE_BADINVALIDSTATE;
+    if(res == UA_STATUSCODE_GOOD && !supplied)
+        res = advanceConfigurationVersion(psm, current, &version,
+                                          change == DATASET_REPLACED);
     if(res != UA_STATUSCODE_GOOD) {
         clearDataSetContent(&staged);
         goto done;
@@ -1036,6 +1167,7 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
     clearDataSetContent(current);
     current->config = staged.config;
     current->dataSetMetaData = staged.dataSetMetaData;
+    current->dataSetMetaData.configurationVersion = version;
     current->promotedFieldsCount = staged.promotedFieldsCount;
     moveFields(&staged, current);
  done:

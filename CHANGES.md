@@ -80,6 +80,9 @@ returned by `UA_Server_addDataSetField`.
 The fields of a template have to match the type and ArrayDimensions of their
 variables. A PublishedDataSet has at most 65535 fields.
 
+The ConfigurationVersion now follows the standard. Adding fields only advances
+the minor version, removing or reordering them advances both.
+
 ### Removing PubSub components
 
 Removal asks for the approval of all affected components before disabling them.

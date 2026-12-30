@@ -569,7 +569,8 @@ UA_Server_getPublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
 
 /* Update the settings of a disabled dataset in place. Name and NodeId are
  * immutable. Disable attached writers/readers before updating and restore
- * their states afterwards. Plain PublishedItems fields are retained. */
+ * their states afterwards. Updating only the session or context preserves
+ * the fields. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
                                        const UA_PublishedDataSetConfig *config);
@@ -596,6 +597,7 @@ UA_Server_removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
  * handling process. */
 
 typedef struct {
+    /* Not used. See the metadata of the PublishedDataSet. */
     UA_ConfigurationVersionDataType configurationVersion;
     UA_String fieldNameAlias;
     UA_Boolean promotedField;
