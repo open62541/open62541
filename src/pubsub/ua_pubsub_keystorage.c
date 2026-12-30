@@ -44,6 +44,9 @@ detachSksClientConfigPlugins(UA_ClientConfig *config) {
     config->certificateVerification.context = NULL;
     config->logging = NULL;
     config->customDataTypes = NULL;
+#ifdef UA_ENABLE_KEYLOG
+    memset(&config->keyLog, 0, sizeof(UA_KeyLog));
+#endif
 }
 
 static void

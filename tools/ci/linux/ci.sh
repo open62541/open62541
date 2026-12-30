@@ -885,6 +885,7 @@ function build_option_coverage {
     # Debug instrumentation
     build_option_cfg "UA_DEBUG"                -DUA_DEBUG=ON -DUA_DEBUG_FILE_LINE_INFO=ON
     build_option_cfg "UA_DEBUG_DUMP_PKGS"      -DUA_DEBUG_DUMP_PKGS=ON
+    build_option_cfg "UA_ENABLE_KEYLOG"        -DUA_ENABLE_KEYLOG=ON
     # Defines UA_DEBUG_DUMP_PKGS_FILE and builds the corpus generator
     build_option_cfg "UA_BUILD_FUZZING_CORPUS"  -DUA_BUILD_FUZZING_CORPUS=ON
 

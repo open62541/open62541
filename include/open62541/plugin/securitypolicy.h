@@ -622,6 +622,44 @@ struct UA_PubSubSecurityPolicy {
     void (*clear)(UA_PubSubSecurityPolicy *policy);
 };
 
+#ifdef UA_ENABLE_KEYLOG
+
+/**
+ * Key Logging
+ * -----------
+ * Export symmetric keys of SecureChannels to decrypt and analyuze captured
+ * traffic, for example in Wireshark. **/
+
+/* The keys for one direction of a SecureChannel under one SecurityToken */
+typedef struct {
+    UA_UInt32 channelId;
+    UA_UInt32 tokenId;
+    UA_Boolean fromClient; /* The keys secure the messages sent by the client
+                            * (true) or by the server (false) */
+    UA_String securityPolicyUri;
+    UA_ByteString encryptingKey;
+    UA_ByteString iv;
+    size_t signatureSize;  /* Length of the symmetric signature in bytes */
+} UA_KeyLogEntry;
+
+typedef struct {
+    void *context;
+
+    /* Called when new symmetric keys are put in place for a SecureChannel with
+     * the SecurityMode SignAndEncrypt. This happens for each direction and for
+     * each SecurityToken.
+     *
+     * The entry and the memory it points to are only valid during the callback.
+     * The callback is made from within the server/client. It must not call into
+     * the API of the server/client. */
+    void (*log)(void *context, const UA_KeyLogEntry *entry);
+
+    /* Clean up the context. Can be NULL. */
+    void (*clear)(void *context);
+} UA_KeyLog;
+
+#endif /* UA_ENABLE_KEYLOG */
+
 _UA_END_DECLS
 
 #endif /* UA_PLUGIN_SECURITYPOLICY_H_ */

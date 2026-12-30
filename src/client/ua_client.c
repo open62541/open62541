@@ -136,6 +136,9 @@ UA_ClientConfig_copy(UA_ClientConfig const *src, UA_ClientConfig *dst){
     dst->securityPolicyHistory = src->securityPolicyHistory;
     dst->authSecurityPolicies = src->authSecurityPolicies;
     dst->authSecurityPoliciesSize = src->authSecurityPoliciesSize;
+#ifdef UA_ENABLE_KEYLOG
+    dst->keyLog = src->keyLog;
+#endif
 #ifdef UA_ENABLE_ENCRYPTION
     dst->privateKeyPasswordCallback = src->privateKeyPasswordCallback;
 #endif
@@ -149,6 +152,9 @@ cleanup:
         dst->logging = NULL;
         dst->securityPolicies = NULL;
         dst->securityPolicyHistory = NULL;
+#ifdef UA_ENABLE_KEYLOG
+        memset(&dst->keyLog, 0, sizeof(UA_KeyLog));
+#endif
         UA_ClientConfig_clear(dst);
     }
     return retval;
@@ -166,6 +172,10 @@ UA_Client_newWithConfig(const UA_ClientConfig *config) {
 
     UA_SecureChannel_init(&client->channel);
     client->channel.config = client->config.localConnectionConfig;
+#ifdef UA_ENABLE_KEYLOG
+    client->channel.keyLog = &client->config.keyLog;
+    client->channel.isClient = true;
+#endif
     client->connectStatus = UA_STATUSCODE_GOOD;
 
 #if UA_MULTITHREADING >= 100
@@ -251,6 +261,12 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
         UA_free(previous->policies);
         UA_free(previous);
     }
+
+#ifdef UA_ENABLE_KEYLOG
+    if(config->keyLog.clear)
+        config->keyLog.clear(config->keyLog.context);
+    memset(&config->keyLog, 0, sizeof(UA_KeyLog));
+#endif
 
     /* Logging */
     if(config->logging != NULL && config->logging->clear != NULL)

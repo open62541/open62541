@@ -21,6 +21,9 @@
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/plugin/certificategroup_default.h>
 #include <open62541/plugin/securitypolicy_default.h>
+#ifdef UA_ENABLE_KEYLOG
+#include <open62541/plugin/keylog_file.h>
+#endif
 #include <open62541/server_config_default.h>
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
@@ -32,6 +35,9 @@
 #endif
 
 #include <stdio.h>
+#ifdef UA_ENABLE_KEYLOG
+# include <stdlib.h> /* getenv */
+#endif
 #ifdef UA_ARCHITECTURE_WIN32
 # include <winsock2.h>
 #else
@@ -52,6 +58,28 @@ static UA_INLINE UA_DurationRange
 UA_DURATIONRANGE(UA_Duration min, UA_Duration max) {
     UA_DurationRange range = {min, max};
     return range;
+}
+#endif
+
+/* Log the SecureChannel keys in the predefined format to the file named in the
+ * environment variable UA_KEYLOG_FILE. */
+#ifdef UA_ENABLE_KEYLOG
+static void
+setKeyLogFromEnvironment(UA_KeyLog *keyLog, const UA_Logger *logging) {
+    if(keyLog->log)
+        return;
+    const char *path = getenv("UA_KEYLOG_FILE");
+    if(!path || path[0] == '\0')
+        return;
+    UA_StatusCode res = UA_KeyLog_file(keyLog, path);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_LOG_ERROR(logging, UA_LOGCATEGORY_SECURITYPOLICY,
+                     "Cannot open the UA_KEYLOG_FILE %s", path);
+        return;
+    }
+    UA_LOG_WARNING(logging, UA_LOGCATEGORY_SECURITYPOLICY,
+                   "INSECURE: The keys of all encrypted SecureChannels are "
+                   "written to %s", path);
 }
 #endif
 
@@ -290,6 +318,10 @@ setDefaultConfig(UA_ServerConfig *conf, UA_UInt16 portNumber) {
     /* Logging */
     if(conf->logging == NULL)
         conf->logging = UA_Log_Stdout_new(UA_LOGLEVEL_INFO);
+
+#ifdef UA_ENABLE_KEYLOG
+    setKeyLogFromEnvironment(&conf->keyLog, conf->logging);
+#endif
 
     /* EventLoop */
     if(conf->eventLoop == NULL) {
@@ -2199,6 +2231,10 @@ UA_ClientConfig_setDefault(UA_ClientConfig *config) {
 
     if(config->logging == NULL)
         config->logging = UA_Log_Stdout_new(UA_LOGLEVEL_INFO);
+
+#ifdef UA_ENABLE_KEYLOG
+    setKeyLogFromEnvironment(&config->keyLog, config->logging);
+#endif
 
     /* EventLoop */
     if(config->eventLoop == NULL) {

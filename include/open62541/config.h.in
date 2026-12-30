@@ -93,6 +93,7 @@
 #cmakedefine UA_DEBUG
 #cmakedefine UA_DEBUG_DUMP_PKGS
 #cmakedefine UA_DEBUG_FILE_LINE_INFO
+#cmakedefine UA_ENABLE_KEYLOG
 
 /**
  * Function Export

@@ -3277,6 +3277,10 @@ UA_Client_startListeningForReverseConnect(UA_Client *client,
 
     UA_SecureChannel_init(&client->channel);
     client->channel.config = client->config.localConnectionConfig;
+#ifdef UA_ENABLE_KEYLOG
+    client->channel.keyLog = &client->config.keyLog;
+    client->channel.isClient = true;
+#endif
     client->channel.processOPNHeader = verifyClientSecureChannelHeader;
     client->channel.processOPNHeaderApplication = client;
     client->channel.connectionId = 0;

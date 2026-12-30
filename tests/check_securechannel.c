@@ -259,6 +259,104 @@ START_TEST(SecureChannel_IKM_failedDerivationDoesNotPublish) {
     ck_assert_uint_eq(ikmCalls, 1);
 } END_TEST
 
+#ifdef UA_ENABLE_KEYLOG
+static UA_KeyLogEntry keyLogEntries[4];
+static size_t keyLogCalls;
+
+static void
+recordKeyLog(void *context, const UA_KeyLogEntry *entry) {
+    ck_assert_ptr_eq(context, &keyLogCalls);
+    ck_assert_uint_lt(keyLogCalls, 4);
+
+    /* The key material is laid out as signing key | encrypting key | IV and
+     * filled with increasing numbers */
+    ck_assert_uint_eq(entry->encryptingKey.length, DEFAULT_SYM_ENCRYPTION_KEY_LENGTH);
+    for(size_t i = 0; i < entry->encryptingKey.length; i++)
+        ck_assert_uint_eq(entry->encryptingKey.data[i],
+                          DEFAULT_SYM_SIGNING_KEY_LENGTH + i);
+    ck_assert_uint_eq(entry->iv.length, DEFAULT_SYM_ENCRYPTION_BLOCK_SIZE);
+    for(size_t i = 0; i < entry->iv.length; i++)
+        ck_assert_uint_eq(entry->iv.data[i], DEFAULT_SYM_SIGNING_KEY_LENGTH +
+                          DEFAULT_SYM_ENCRYPTION_KEY_LENGTH + i);
+    ck_assert_uint_eq(entry->signatureSize, DEFAULT_SYM_SIGNATURE_SIZE);
+    ck_assert(UA_String_equal(&entry->securityPolicyUri, &dummyPolicy.policyUri));
+
+    keyLogEntries[keyLogCalls++] = *entry;
+}
+
+static UA_StatusCode
+generateIncreasingKey(const UA_SecurityPolicy *policy,
+                      void *channelContext, UA_KeyDerivationDirection direction,
+                      const UA_ByteString *localNonce, const UA_ByteString *remoteNonce,
+                      UA_ByteString *ikmInOut, UA_ByteString *out) {
+    for(size_t i = 0; i < out->length; i++)
+        out->data[i] = (UA_Byte)i;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+failGenerateKey(const UA_SecurityPolicy *policy,
+                void *channelContext, UA_KeyDerivationDirection direction,
+                const UA_ByteString *localNonce, const UA_ByteString *remoteNonce,
+                UA_ByteString *ikmInOut, UA_ByteString *out) {
+    return UA_STATUSCODE_BADINTERNALERROR;
+}
+
+static const UA_KeyLog testKeyLog = {&keyLogCalls, recordKeyLog, NULL};
+
+static void
+setupKeyLog(UA_Boolean isClient, UA_MessageSecurityMode mode) {
+    keyLogCalls = 0;
+    dummyPolicy.generateKey = generateIncreasingKey;
+    testChannel.keyLog = &testKeyLog;
+    testChannel.isClient = isClient;
+    testChannel.securityMode = mode;
+    testChannel.securityToken.channelId = 7;
+    testChannel.securityToken.tokenId = 42;
+}
+
+/* The local/remote keys are mapped to the client/server direction */
+START_TEST(SecureChannel_keyLog_direction) {
+    UA_Boolean isClient = (_i != 0);
+    setupKeyLog(isClient, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+    ck_assert_uint_eq(UA_SecureChannel_generateLocalKeys(&testChannel),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(keyLogCalls, 1);
+    ck_assert_uint_eq(generateRemoteKeys(&testChannel), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(keyLogCalls, 2);
+    ck_assert(keyLogEntries[0].fromClient == isClient);
+    ck_assert(keyLogEntries[1].fromClient == !isClient);
+    for(size_t i = 0; i < 2; i++) {
+        ck_assert_uint_eq(keyLogEntries[i].channelId, 7);
+        ck_assert_uint_eq(keyLogEntries[i].tokenId, 42);
+    }
+} END_TEST
+
+/* Without encryption there is nothing to decrypt */
+START_TEST(SecureChannel_keyLog_onlySignAndEncrypt) {
+    setupKeyLog(false, UA_MESSAGESECURITYMODE_SIGN);
+    ck_assert_uint_eq(UA_SecureChannel_generateLocalKeys(&testChannel),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(generateRemoteKeys(&testChannel), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(keyLogCalls, 0);
+} END_TEST
+
+/* Keys that are never used must not be logged */
+START_TEST(SecureChannel_keyLog_notInstalled) {
+    setupKeyLog(false, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+    dummyPolicy.secretLength = 32;
+    testChannel.enhancedSecurity = true;
+    ck_assert_uint_eq(UA_SecureChannel_advanceIKM(&testChannel), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(keyLogCalls, 0);
+
+    dummyPolicy.generateKey = failGenerateKey;
+    ck_assert_uint_ne(UA_SecureChannel_generateLocalKeys(&testChannel),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(generateRemoteKeys(&testChannel), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(keyLogCalls, 0);
+} END_TEST
+#endif /* UA_ENABLE_KEYLOG */
+
 START_TEST(SecureChannel_initAndDelete) {
     TestingPolicy(&dummyPolicy, dummyCertificate, &fCalled, &keySizes);
     UA_StatusCode retval;
@@ -934,6 +1032,27 @@ START_TEST(SecureChannel_renewalTokenTransition) {
                       UA_STATUSCODE_BADSECURECHANNELTOKENUNKNOWN);
     ck_assert(!fCalled.generateKey);
 } END_TEST
+
+#ifdef UA_ENABLE_KEYLOG
+/* The keys must be logged with the new token and not with the previous one */
+START_TEST(SecureChannel_keyLog_renewal) {
+    UA_Boolean isClient = (_i != 0);
+    setupKeyLog(isClient, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+    setupRenewedTokens(isClient);
+    UA_DateTime now = 800 * UA_DATETIME_MSEC;
+    ck_assert_uint_eq(checkSymHeader(&testChannel, 42, now), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(keyLogCalls, 0);
+    ck_assert_uint_eq(checkSymHeader(&testChannel, 43, now), UA_STATUSCODE_GOOD);
+
+    /* The client has already set the local keys when the OPN response arrived */
+    ck_assert_uint_eq(keyLogCalls, isClient ? 1 : 2);
+    for(size_t i = 0; i < keyLogCalls; i++) {
+        ck_assert_uint_eq(keyLogEntries[i].channelId, 1);
+        ck_assert_uint_eq(keyLogEntries[i].tokenId, 43);
+    }
+    ck_assert(!keyLogEntries[0].fromClient);
+} END_TEST
+#endif
 
 START_TEST(SecureChannel_renewalExpiredOldToken) {
     setupRenewedTokens(_i != 0);
@@ -1845,6 +1964,12 @@ testSuite_SecureChannel(void) {
                         sizeof(keyLengthCases) / sizeof(keyLengthCases[0]));
     tcase_add_loop_test(tc_keys, SecureChannel_IKM_explicitCallback, 0, 3);
     tcase_add_loop_test(tc_keys, SecureChannel_IKM_failedDerivationDoesNotPublish, 0, 2);
+#ifdef UA_ENABLE_KEYLOG
+    tcase_add_loop_test(tc_keys, SecureChannel_keyLog_direction, 0, 2);
+    tcase_add_test(tc_keys, SecureChannel_keyLog_onlySignAndEncrypt);
+    tcase_add_test(tc_keys, SecureChannel_keyLog_notInstalled);
+    tcase_add_loop_test(tc_keys, SecureChannel_keyLog_renewal, 0, 2);
+#endif
     suite_add_tcase(s, tc_keys);
 
     TCase *tc_open = tcase_create("OpenSecureChannel security modes");

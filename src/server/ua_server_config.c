@@ -97,6 +97,12 @@ UA_ServerConfig_clear(UA_ServerConfig *config) {
     }
 #endif /* UA_ENABLE_PUBSUB */
 
+#ifdef UA_ENABLE_KEYLOG
+    if(config->keyLog.clear)
+        config->keyLog.clear(config->keyLog.context);
+    memset(&config->keyLog, 0, sizeof(UA_KeyLog));
+#endif
+
     /* Logger */
     if(config->logging != NULL && config->logging->clear != NULL)
         config->logging->clear(config->logging);
