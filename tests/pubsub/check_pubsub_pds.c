@@ -92,6 +92,353 @@ START_TEST(AddPDSWithUnsupportedType){
     ck_assert_int_eq(retVal, UA_STATUSCODE_BADINVALIDARGUMENT);
 } END_TEST
 
+START_TEST(TemplateFieldsShareContractWithUniqueHandles) {
+    UA_PublishedVariableDataType variables[2] = {0};
+    UA_FieldMetaData fields[2];
+    for(size_t i = 0; i < 2; i++) {
+        variables[i].publishedVariable = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+        variables[i].attributeId = UA_ATTRIBUTEID_VALUE;
+        UA_FieldMetaData_init(&fields[i]);
+        fields[i].name = UA_STRING(i ? "Second" : "First");
+        fields[i].dataSetFieldId = UA_Guid_random();
+        fields[i].dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_UINT32);
+        fields[i].builtInType = UA_NS0ID_UINT32;
+        fields[i].valueRank = UA_VALUERANK_SCALAR;
+    }
+    UA_PublishedDataSetConfig config = {0};
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    config.config.itemsTemplate.variablesToAddSize = 2;
+    config.config.itemsTemplate.variablesToAdd = variables;
+    config.config.itemsTemplate.metaData.fieldsSize = 2;
+    config.config.itemsTemplate.metaData.fields = fields;
+    UA_NodeId handles[4];
+    for(size_t i = 0; i < 2; i++) {
+        config.name = UA_STRING(i ? "Second" : "First");
+        UA_NodeId id;
+        ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &config, &id).addResult,
+                          UA_STATUSCODE_GOOD);
+        UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+        ck_assert(UA_DataSetMetaDataType_equal(&pds->dataSetMetaData, &config.config.itemsTemplate.metaData));
+        UA_DataSetField *field = TAILQ_FIRST(&pds->fields);
+        for(size_t j = 0; j < 2; j++) {
+            ck_assert_ptr_nonnull(field);
+            ck_assert(UA_FieldMetaData_equal(&pds->dataSetMetaData.fields[j], &fields[j]));
+            UA_DataSetFieldConfig restored;
+            ck_assert_uint_eq(UA_Server_getDataSetFieldConfig(server, field->identifier,
+                                                             &restored), UA_STATUSCODE_GOOD);
+            ck_assert(UA_Guid_equal(&restored.field.variable.dataSetFieldId,
+                                    &fields[j].dataSetFieldId));
+            UA_DataSetFieldConfig_clear(&restored);
+            handles[i * 2 + j] = field->identifier;
+            for(size_t k = 0; k < i * 2 + j; k++)
+                ck_assert(!UA_NodeId_equal(&handles[k], &field->identifier));
+            ck_assert_ptr_eq(UA_DataSetField_find(getPSM(server), field->identifier), field);
+            field = TAILQ_NEXT(field, listEntry);
+        }
+    }
+    ck_assert_uint_eq(UA_Server_removeDataSetField(server, handles[3]).result, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_nonnull(UA_DataSetField_find(getPSM(server), handles[1]));
+} END_TEST
+
+static UA_NodeId
+addTemplate(UA_PublishedVariableDataType *variable) {
+    variable->publishedVariable =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    variable->attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_FieldMetaData field = {0};
+    field.name = UA_STRING("Countdown");
+    field.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_UINT32);
+    field.builtInType = UA_NS0ID_UINT32;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Template");
+    config.sessionId = UA_NODEID_STRING(1, "session");
+    config.context = variable;
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 1;
+    t->variablesToAdd = variable;
+    t->metaData.name = UA_STRING("Schema");
+    t->metaData.fieldsSize = 1;
+    t->metaData.fields = &field;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &config, &id).addResult,
+                      UA_STATUSCODE_GOOD);
+    return id;
+}
+
+START_TEST(TemplateReflectsFieldEdits) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    UA_NodeId old = TAILQ_FIRST(&pds->fields)->identifier;
+    /* A null id in a supplied schema stays null. */
+    UA_DataSetFieldConfig restored;
+    ck_assert_uint_eq(UA_Server_getDataSetFieldConfig(server, old, &restored), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Guid_equal(&restored.field.variable.dataSetFieldId, &UA_GUID_NULL));
+    UA_DataSetFieldConfig_clear(&restored);
+    ck_assert_uint_eq(UA_Server_removeDataSetField(server, old).result, UA_STATUSCODE_GOOD);
+
+    /* A read-modify-write of the session must not resurrect a removed field. */
+    UA_PublishedDataSetConfig config;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&config.sessionId);
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_PublishedDataSetConfig_clear(&config);
+    UA_DataSetMetaDataType metadata;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &metadata),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(metadata.fieldsSize, 0);
+    UA_DataSetMetaDataType_clear(&metadata);
+
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    variable.samplingIntervalHint = 42;
+    field.field.variable.publishParameters = variable;
+    field.field.variable.fieldNameAlias = UA_STRING("New");
+    UA_NodeId handle;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, id, &field, &handle).result,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    ck_assert_uint_eq(t->variablesToAddSize, 1);
+    ck_assert(UA_PublishedVariableDataType_equal(&variable, t->variablesToAdd));
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &metadata),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_DataSetMetaDataType_equal(&metadata, &t->metaData));
+
+    /* A local append generates one FieldId for both public views. */
+    ck_assert_uint_eq(UA_Server_getDataSetFieldConfig(server, handle, &restored),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Guid_equal(&field.field.variable.dataSetFieldId, &UA_GUID_NULL));
+    ck_assert(!UA_Guid_equal(&metadata.fields[0].dataSetFieldId, &UA_GUID_NULL));
+    ck_assert(UA_Guid_equal(&restored.field.variable.dataSetFieldId,
+                            &metadata.fields[0].dataSetFieldId));
+    UA_DataSetFieldConfig_clear(&restored);
+    UA_DataSetMetaDataType_clear(&metadata);
+    UA_PublishedDataSetConfig_clear(&config);
+} END_TEST
+
+START_TEST(TemplateArrayContract) {
+    /* Rank zero allows concrete array ranks. Zero lengths are wildcards. */
+    UA_UInt32 values[2] = {11, 22};
+    UA_UInt32 limit = (_i == 1) ? 0 : 2;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_UINT32].typeId;
+    attr.valueRank = (_i == 0 || _i == 3) ?
+        UA_VALUERANK_ONE_OR_MORE_DIMENSIONS : UA_VALUERANK_ONE_DIMENSION;
+    if(attr.valueRank == UA_VALUERANK_ONE_DIMENSION) {
+        attr.arrayDimensionsSize = 1;
+        attr.arrayDimensions = &limit;
+    }
+    UA_Variant_setArray(&attr.value, values, 2, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_NodeId source;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER), UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "Array"), UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &source), UA_STATUSCODE_GOOD);
+
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSetConfig config;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_GOOD);
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAdd[0].publishedVariable = source;
+    UA_FieldMetaData *field = t->metaData.fields;
+    if(_i != 3)
+        field->valueRank = UA_VALUERANK_ONE_DIMENSION;
+    /* Without ArrayDimensions in the schema only the rank is checked */
+    if(_i < 3) {
+        field->arrayDimensions = UA_UInt32_new();
+        ck_assert_ptr_nonnull(field->arrayDimensions);
+        field->arrayDimensionsSize = 1;
+        field->arrayDimensions[0] = (_i == 2) ? 3 : 2;
+    }
+    UA_StatusCode expected = (_i < 2 || _i == 4) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADTYPEMISMATCH;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config), expected);
+    UA_DataSetMetaDataType actual;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &actual),
+                      UA_STATUSCODE_GOOD);
+    if(expected == UA_STATUSCODE_GOOD)
+        ck_assert(UA_DataSetMetaDataType_equal(&actual, &t->metaData));
+    else
+        ck_assert_int_eq(actual.fields[0].valueRank, UA_VALUERANK_SCALAR);
+    UA_DataSetMetaDataType_clear(&actual);
+    UA_PublishedDataSetConfig_clear(&config);
+} END_TEST
+
+START_TEST(TemplateToPlainPreservesIdentity) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, id);
+    UA_NodeId old = TAILQ_FIRST(&pds->fields)->identifier;
+    UA_PublishedDataSetConfig plain = {0};
+    plain.name = UA_STRING("Template");
+    plain.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &plain),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(UA_PublishedDataSet_find(psm, id), pds);
+    ck_assert_uint_eq(psm->publishedDataSetsSize, 1);
+    ck_assert_ptr_null(UA_DataSetField_find(psm, old));
+    UA_DataSetMetaDataType metadata;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &metadata),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&metadata.name, &plain.name));
+    ck_assert_uint_eq(metadata.fieldsSize, 0);
+    UA_DataSetMetaDataType_clear(&metadata);
+} END_TEST
+
+START_TEST(PublishedDataSetFieldLimit) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    UA_DataSetField *first = TAILQ_FIRST(&pds->fields);
+
+    /* Reject the count before reading or copying any fields. */
+    UA_PublishedDataSetConfig oversized = {0};
+    oversized.name = UA_STRING("Template");
+    oversized.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &oversized.config.itemsTemplate;
+    t->variablesToAddSize = (size_t)UA_UINT16_MAX + 1;
+    t->metaData.fieldsSize = t->variablesToAddSize;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &oversized),
+                      UA_STATUSCODE_BADOUTOFRANGE);
+    ck_assert_ptr_eq(TAILQ_FIRST(&pds->fields), first);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);
+
+    /* Exercise the incremental limit without creating 65535 nodes. */
+    UA_PublishedDataSet full;
+    memset(&full, 0, sizeof(full));
+    full.config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
+    full.dataSetMetaData.fieldsSize = UA_UINT16_MAX;
+    lockServer(server);
+    UA_DataSetFieldResult result =
+        UA_DataSetField_create(getPSM(server), &full, &first->config, NULL);
+    unlockServer(server);
+    ck_assert_uint_eq(result.result, UA_STATUSCODE_BADOUTOFRANGE);
+    ck_assert_uint_eq(full.dataSetMetaData.fieldsSize, UA_UINT16_MAX);
+} END_TEST
+
+START_TEST(TemplateCopyOwnsItsMembers) {
+    UA_PublishedVariableDataType variable = {0};
+    variable.indexRange = UA_STRING("0:1");
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    UA_PublishedDataSetConfig dst;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &dst), UA_STATUSCODE_GOOD);
+    ck_assert_ptr_eq(dst.context, &variable);
+    ck_assert(UA_NodeId_equal(&dst.sessionId, &pds->config.sessionId));
+    ck_assert_ptr_ne(dst.sessionId.identifier.string.data, pds->config.sessionId.identifier.string.data);
+    UA_PublishedDataItemsTemplateConfig *copy = &dst.config.itemsTemplate;
+    ck_assert_ptr_ne(copy->metaData.name.data, pds->dataSetMetaData.name.data);
+    ck_assert_uint_eq(copy->variablesToAddSize, 1);
+    ck_assert_ptr_ne(copy->variablesToAdd->indexRange.data,
+                     TAILQ_FIRST(&pds->fields)->config.field.variable.publishParameters.indexRange.data);
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(server, id), UA_STATUSCODE_GOOD);
+    UA_String schema = UA_STRING("Schema");
+    ck_assert(UA_String_equal(&copy->metaData.name, &schema));
+    ck_assert(UA_String_equal(&copy->variablesToAdd->indexRange, &variable.indexRange));
+    ck_assert_ptr_ne(copy->variablesToAdd->indexRange.data, variable.indexRange.data);
+    UA_PublishedDataSetConfig_clear(&dst);
+} END_TEST
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+static void *
+failVariableArray(size_t count, size_t size) {
+    if(size == sizeof(UA_PublishedVariableDataType))
+        return NULL;
+    return calloc(count, size);
+}
+
+static void *
+failMetadataAppend(void *ptr, size_t size) {
+    if(size == 2 * sizeof(UA_FieldMetaData))
+        return NULL;
+    return realloc(ptr, size);
+}
+
+START_TEST(TemplateDoesNotAppendMetadata) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    UA_DataSetField *first = TAILQ_FIRST(&pds->fields);
+    UA_PublishedVariableDataType variables[2] = {variable, variable};
+    UA_FieldMetaData fields[2] = {pds->dataSetMetaData.fields[0], pds->dataSetMetaData.fields[0]};
+    fields[1].name = UA_STRING("Second");
+    fields[1].fieldFlags = UA_DATASETFIELDFLAGS_PROMOTEDFIELD;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Template");
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 2;
+    t->variablesToAdd = variables;
+    t->metaData.fieldsSize = 2;
+    t->metaData.fields = fields;
+    t->metaData.configurationVersion.majorVersion = 31;
+    t->metaData.configurationVersion.minorVersion = 45;
+
+    /* A rejected second field must leave the original contract intact. */
+    fields[1].builtInType = UA_NS0ID_BOOLEAN;
+    ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                      UA_STATUSCODE_BADTYPEMISMATCH);
+    ck_assert_ptr_eq(TAILQ_FIRST(&pds->fields), first);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);
+    fields[1].builtInType = UA_NS0ID_UINT32;
+    void *(*saved)(void*, size_t) = UA_reallocSingleton;
+    UA_reallocSingleton = failMetadataAppend;
+    UA_StatusCode res = UA_Server_updatePublishedDataSetConfig(server, id, &config);
+    UA_reallocSingleton = saved;
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 2);
+    ck_assert_uint_eq(pds->promotedFieldsCount, 1);
+    ck_assert(UA_ConfigurationVersionDataType_equal(&pds->dataSetMetaData.configurationVersion,
+                                                   &t->metaData.configurationVersion));
+    UA_String second = UA_STRING("Second");
+    ck_assert(UA_String_equal(&pds->dataSetMetaData.fields[1].name, &second));
+} END_TEST
+
+START_TEST(MetadataAppendFailurePreservesFields) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    UA_DataSetField *first = TAILQ_FIRST(&pds->fields);
+    UA_DataSetFieldConfig field = first->config;
+    field.field.variable.promotedField = true;
+    void *(*saved)(void*, size_t) = UA_reallocSingleton;
+    UA_reallocSingleton = failMetadataAppend;
+    UA_DataSetFieldResult result = UA_Server_addDataSetField(server, id, &field, NULL);
+    UA_reallocSingleton = saved;
+    ck_assert_uint_eq(result.result, UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);
+    ck_assert_uint_eq(pds->promotedFieldsCount, 0);
+    ck_assert_ptr_eq(TAILQ_FIRST(&pds->fields), first);
+    ck_assert_ptr_null(TAILQ_NEXT(first, listEntry));
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, id, &field, NULL).result,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 2);
+    ck_assert_uint_eq(pds->promotedFieldsCount, 1);
+} END_TEST
+
+START_TEST(TemplateCopyFailureLeavesSourceIntact) {
+    UA_PublishedVariableDataType variable = {0};
+    UA_NodeId id = addTemplate(&variable);
+    UA_PublishedDataSetConfig dst;
+    void *(*saved)(size_t, size_t) = UA_callocSingleton;
+    UA_callocSingleton = failVariableArray;
+    UA_StatusCode res = UA_Server_getPublishedDataSetConfig(server, id, &dst);
+    UA_callocSingleton = saved;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADOUTOFMEMORY);
+    UA_PublishedDataSetConfig_clear(&dst);
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetConfig(server, id, &dst), UA_STATUSCODE_GOOD);
+    UA_PublishedDataSetConfig_clear(&dst);
+} END_TEST
+#endif
+
 START_TEST(GetPDSConfigurationAndCompareValues){
     UA_PubSubManager *psm = getPSM(server);
     UA_StatusCode retVal = UA_STATUSCODE_GOOD;
@@ -166,6 +513,64 @@ START_TEST(DefaultFieldShape) {
     UA_Variant_clear(&value);
 } END_TEST
 
+/* Only the runtime handle identifies which of these fields to remove.
+ * Exercise both a shared explicit FieldId and an omitted template FieldId. */
+START_TEST(RemoveFieldWithRepeatedId) {
+    UA_PublishedVariableDataType variables[3];
+    UA_FieldMetaData fields[3];
+    UA_Guid shared = _i ? UA_Guid_random() : UA_GUID_NULL;
+    for(size_t i = 0; i < 3; i++) {
+        UA_PublishedVariableDataType_init(&variables[i]);
+        variables[i].publishedVariable =
+            UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+        variables[i].attributeId = UA_ATTRIBUTEID_VALUE;
+        UA_FieldMetaData_init(&fields[i]);
+        fields[i].name = UA_STRING(i == 0 ? "A" : (i == 1 ? "B" : "C"));
+        fields[i].dataSetFieldId = shared;
+        fields[i].dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_UINT32);
+        fields[i].builtInType = UA_NS0ID_UINT32;
+        fields[i].valueRank = UA_VALUERANK_SCALAR;
+    }
+    fields[1].fieldFlags = UA_DATASETFIELDFLAGS_PROMOTEDFIELD;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Repeated");
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 3;
+    t->variablesToAdd = variables;
+    t->metaData.fieldsSize = 3;
+    t->metaData.fields = fields;
+    UA_NodeId id;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &config, &id).addResult,
+                      UA_STATUSCODE_GOOD);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), id);
+    if(_i == 2) {
+        /* After replacement only the committed fields can be removed. The
+         * staged DataSet is gone and the live DataSet retains its address. */
+        UA_NodeId old = TAILQ_FIRST(&pds->fields)->identifier;
+        fields[0].name = UA_STRING("Replacement");
+        ck_assert_uint_eq(UA_Server_updatePublishedDataSetConfig(server, id, &config),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_ptr_eq(UA_PublishedDataSet_find(getPSM(server), id), pds);
+        ck_assert_uint_eq(UA_Server_removeDataSetField(server, old).result,
+                          UA_STATUSCODE_BADNOTFOUND);
+        UA_DataSetField *field;
+        TAILQ_FOREACH(field, &pds->fields, listEntry)
+            ck_assert_ptr_eq(field->publishedDataSet, pds);
+    }
+    UA_DataSetField *first = TAILQ_FIRST(&pds->fields);
+    UA_NodeId middle = TAILQ_NEXT(first, listEntry)->identifier;
+    ck_assert_uint_eq(UA_Server_removeDataSetField(server, middle).result, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(pds->promotedFieldsCount, 0);
+    UA_DataSetMetaDataType remaining;
+    ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &remaining),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(remaining.fieldsSize, 2);
+    ck_assert(UA_FieldMetaData_equal(&remaining.fields[0], &fields[0]));
+    ck_assert(UA_FieldMetaData_equal(&remaining.fields[1], &fields[2]));
+    UA_DataSetMetaDataType_clear(&remaining);
+} END_TEST
+
 START_TEST(DataSetFieldAddRemoveSlotReuse) {
     UA_PubSubManager *psm = getPSM(server);
     UA_PublishedDataSetConfig pdsConfig;
@@ -178,7 +583,7 @@ START_TEST(DataSetFieldAddRemoveSlotReuse) {
     ck_assert_int_eq(rv, UA_STATUSCODE_GOOD);
     UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, pdsId);
     ck_assert_ptr_ne(pds, NULL);
-    ck_assert_uint_eq(pds->fieldSize, 0);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 0);
 
     UA_DataSetFieldConfig f;
     memset(&f, 0, sizeof(f));
@@ -197,16 +602,16 @@ START_TEST(DataSetFieldAddRemoveSlotReuse) {
     f.field.variable.fieldNameAlias = UA_STRING("alias3");
     rv = UA_Server_addDataSetField(server, pdsId, &f, &f3).result;
     ck_assert_int_eq(rv, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(pds->fieldSize, 3);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 3);
 
-    /* Remove middle field, then re-add → fieldSize round-trips */
+    /* Remove middle field, then re-add → the count round-trips */
     rv = UA_Server_removeDataSetField(server, f2).result;
     ck_assert_int_eq(rv, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(pds->fieldSize, 2);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 2);
     f.field.variable.fieldNameAlias = UA_STRING("alias2-new");
     rv = UA_Server_addDataSetField(server, pdsId, &f, &f2).result;
     ck_assert_int_eq(rv, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(pds->fieldSize, 3);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 3);
 
     /* Remove on an unknown nodeid */
     rv = UA_Server_removeDataSetField(server,
@@ -391,6 +796,109 @@ addTestWriter(UA_NodeId wgId, UA_NodeId pdsId, const char *name, UA_UInt16 id) {
     ck_assert_int_eq(rv, UA_STATUSCODE_GOOD);
     return dswId;
 }
+
+static UA_NodeId
+addReadSource(void *context, UA_ValueSourceNotifications n) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_NS0ID(INT32);
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    UA_Int32 initial = 10;
+    UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId source;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Source"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), attr, context, &source), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, source, NULL, &n),
+                      UA_STATUSCODE_GOOD);
+    return source;
+}
+
+static void
+createDataSetOnRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                    const UA_NodeId *nodeId, void *nodeContext,
+                    const UA_NumericRange *range, const UA_DataValue *value) {
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Nested");
+    UA_NodeId *id = (UA_NodeId*)nodeContext;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(s, &config, id).addResult, UA_STATUSCODE_GOOD);
+}
+
+START_TEST(ReentrantTemplateCreation) {
+    UA_NodeId nested = UA_NODEID_NULL;
+    UA_ValueSourceNotifications n = {createDataSetOnRead, NULL};
+    UA_PublishedVariableDataType var = {0};
+    var.publishedVariable = addReadSource(&nested, n);
+    var.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_FieldMetaData schema = {0};
+    schema.dataType = UA_NS0ID(INT32);
+    schema.builtInType = UA_NS0ID_INT32;
+    schema.valueRank = UA_VALUERANK_SCALAR;
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Nested");
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+    UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+    t->variablesToAddSize = 1;
+    t->variablesToAdd = &var;
+    t->metaData.fieldsSize = 1;
+    t->metaData.fields = &schema;
+
+    /* The source read registers a DataSet before the template is ready. */
+    UA_NodeId session;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_AddPublishedDataSetResult r = UA_Server_addPublishedDataSet(server, &config, NULL);
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(r.addResult, UA_STATUSCODE_BADBROWSENAMEDUPLICATED);
+    ck_assert_uint_eq(getPSM(server)->publishedDataSetsSize, 1);
+    ck_assert_ptr_nonnull(UA_PublishedDataSet_find(getPSM(server), nested));
+} END_TEST
+
+static void
+removeDataSetOnRead(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+                    const UA_NodeId *nodeId, void *nodeContext,
+                    const UA_NumericRange *range, const UA_DataValue *value) {
+    ck_assert_uint_eq(UA_Server_removePublishedDataSet(s, *(UA_NodeId*)nodeContext),
+                      UA_STATUSCODE_GOOD);
+}
+
+/* The source read removes the DataSet that is being edited */
+START_TEST(RemoveDataSetDuringFieldAppend) {
+    UA_PublishedDataSetConfig config = {0};
+    config.name = UA_STRING("Removed");
+    UA_NodeId id, out = UA_NODEID_NULL, session;
+    ck_assert_uint_eq(UA_Server_addPublishedDataSet(server, &config, &id).addResult,
+                      UA_STATUSCODE_GOOD);
+    UA_ValueSourceNotifications n = {removeDataSetOnRead, NULL};
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.fieldNameAlias = UA_STRING("Outer");
+    field.field.variable.publishParameters.publishedVariable = addReadSource(&id, n);
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), UA_STATUSCODE_GOOD);
+    UA_StatusCode res;
+    if(_i == 0) {
+        res = UA_Server_addDataSetField(server, id, &field, &out).result;
+    } else {
+        UA_FieldMetaData schema = {0};
+        schema.dataType = UA_NS0ID(INT32);
+        schema.builtInType = UA_NS0ID_INT32;
+        schema.valueRank = UA_VALUERANK_SCALAR;
+        config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE;
+        UA_PublishedDataItemsTemplateConfig *t = &config.config.itemsTemplate;
+        t->variablesToAddSize = 1;
+        t->variablesToAdd = &field.field.variable.publishParameters;
+        t->metaData.fieldsSize = 1;
+        t->metaData.fields = &schema;
+        res = UA_Server_updatePublishedDataSetConfig(server, id, &config);
+    }
+    ck_assert_uint_eq(UA_Server_popSession(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, _i ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADNOTFOUND);
+    ck_assert(UA_NodeId_isNull(&out));
+    ck_assert_ptr_null(UA_PublishedDataSet_find(getPSM(server), id));
+} END_TEST
 
 /* A disabled writer in an enabled WriterGroup does not freeze the PDS, but it
  * cannot be removed. The PDS must then stay, the writer keeps pointing to it. */
@@ -958,6 +1466,19 @@ int main(void) {
     TCase *tc_add_pubsub_pds_handling_utils = tcase_create("PubSub PublishedDataSet handling");
     tcase_add_checked_fixture(tc_add_pubsub_pds_handling_utils, setup, teardown);
     tcase_add_test(tc_add_pubsub_pds_handling_utils, GetPDSConfigurationAndCompareValues);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateReflectsFieldEdits);
+    tcase_add_loop_test(tc_add_pubsub_pds_handling_utils, TemplateArrayContract, 0, 5);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, ReentrantTemplateCreation);
+    tcase_add_loop_test(tc_add_pubsub_pds_handling_utils, RemoveDataSetDuringFieldAppend, 0, 2);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateToPlainPreservesIdentity);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, PublishedDataSetFieldLimit);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateCopyOwnsItsMembers);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateFieldsShareContractWithUniqueHandles);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateCopyFailureLeavesSourceIntact);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, MetadataAppendFailurePreservesFields);
+    tcase_add_test(tc_add_pubsub_pds_handling_utils, TemplateDoesNotAppendMetadata);
+#endif
     //tcase_add_test(tc_add_pubsub_connections_maximal_config, GetMaximalConnectionConfigurationAndCompareValues);
 
     TCase *tc_pds_extra = tcase_create("PubSub PDS extra coverage");
@@ -966,6 +1487,7 @@ int main(void) {
     tcase_add_test(tc_pds_extra, RemovePublishedDataSetUnknownReturnsBadNotFound);
     tcase_add_test(tc_pds_extra, DefaultFieldShape);
     tcase_add_test(tc_pds_extra, DataSetFieldAddRemoveSlotReuse);
+    tcase_add_loop_test(tc_pds_extra, RemoveFieldWithRepeatedId, 0, 3);
     tcase_add_test(tc_pds_extra, AddDataSetFieldEventTypeRejected);
     tcase_add_test(tc_pds_extra, AddDataSetFieldNullConfigReturnsBadInvalidArgument);
     tcase_add_test(tc_pds_extra, AddDataSetFieldVariableInvalidSourceNodeReturnsError);

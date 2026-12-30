@@ -552,8 +552,8 @@ UA_PublishedDataSetConfig_clear(UA_PublishedDataSetConfig *pdsConfig);
 
 typedef struct {
     UA_StatusCode addResult;
-    size_t fieldAddResultsSize;
-    UA_StatusCode *fieldAddResults;
+    size_t fieldAddResultsSize;     /* Reserved, always zero */
+    UA_StatusCode *fieldAddResults; /* Reserved, always NULL */
     UA_ConfigurationVersionDataType configurationVersion;
 } UA_AddPublishedDataSetResult;
 
@@ -629,6 +629,8 @@ typedef struct {
     UA_ConfigurationVersionDataType configurationVersion;
 } UA_DataSetFieldResult;
 
+/* A PublishedDataSet supports at most 65535 fields, including those supplied
+ * by a template. Exceeding this limit returns BadOutOfRange. */
 UA_EXPORT UA_DataSetFieldResult UA_THREADSAFE
 UA_Server_addDataSetField(UA_Server *server,
                           const UA_NodeId publishedDataSet,

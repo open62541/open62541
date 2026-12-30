@@ -644,7 +644,7 @@ collectPromotedFields(const UA_DataSetWriter *dsw, UA_NetworkMessage *nm) {
      * omit unchanged fields, but the writer retains the complete image. */
     const UA_DataSetMessage *dsm = nm->payload.dataSetMessages;
     UA_Boolean keyFrame = dsm->header.dataSetMessageType == UA_DATASETMESSAGE_DATAKEYFRAME;
-    if((keyFrame ? dsm->fieldCount : dsw->lastSamplesCount) != pds->fieldSize)
+    if((keyFrame ? dsm->fieldCount : dsw->lastSamplesCount) != pds->dataSetMetaData.fieldsSize)
         return UA_STATUSCODE_BADCONFIGURATIONERROR;
 
     nm->promotedFields = (UA_Variant*)

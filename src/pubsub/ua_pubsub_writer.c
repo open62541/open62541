@@ -312,11 +312,12 @@ readFields(UA_PubSubManager *psm, UA_DataSetWriter *dsw, UA_DataSetMessage *dsm)
     if(!pds)
         return UA_STATUSCODE_GOOD; /* Heartbeat */
 
+    size_t fieldsSize = pds->dataSetMetaData.fieldsSize;
     dsm->data.keyFrameFields = (UA_DataValue*)
-        UA_Array_new(pds->fieldSize, &UA_TYPES[UA_TYPES_DATAVALUE]);
+        UA_Array_new(fieldsSize, &UA_TYPES[UA_TYPES_DATAVALUE]);
     if(!dsm->data.keyFrameFields)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    dsm->fieldCount = pds->fieldSize;
+    dsm->fieldCount = (UA_UInt16)fieldsSize;
 
     size_t counter = 0;
     UA_DataSetField *field;
@@ -325,7 +326,7 @@ readFields(UA_PubSubManager *psm, UA_DataSetWriter *dsw, UA_DataSetMessage *dsm)
             break; /* Added in a callback */
         UA_PubSubDataSetField_sampleValue(psm, field, &dsm->data.keyFrameFields[counter++]);
     }
-    return (pds->fieldSize == dsm->fieldCount) ?
+    return (pds->dataSetMetaData.fieldsSize == dsm->fieldCount) ?
         UA_STATUSCODE_GOOD : UA_STATUSCODE_GOODNODATA;
 }
 
@@ -335,6 +336,7 @@ prepareKeyFrame(UA_PubSubManager *psm, const UA_DataSetWriter *dsw,
     UA_PublishedDataSet *pds = dsw->connectedDataSet;
     if(!pds)
         return UA_STATUSCODE_GOOD; /* Heartbeat */
+    const UA_DataSetMetaDataType *metadata = &pds->dataSetMetaData;
 
     /* Loop over the fields */
     size_t counter = 0;
@@ -352,12 +354,12 @@ prepareKeyFrame(UA_PubSubManager *psm, const UA_DataSetWriter *dsw,
          * Uncertain because it cannot carry an uncertain field status. */
         UA_StatusCode fieldStatus = dfv->hasStatus ? dfv->status : UA_STATUSCODE_GOOD;
         if(raw && (UA_StatusCode_isBad(fieldStatus) ||
-                   !matchesRawType(&dsf->fieldMetaData, dfv->value.type))) {
+                   !matchesRawType(&metadata->fields[counter], dfv->value.type))) {
             badFields++;
             /* RawData has no per-field status. Keep the declared type and
              * shape for an unusable sample (Part 14, Table 34). */
             UA_StatusCode res = UA_PubSubField_defaultValue(
-                psm->drv.server, &dsf->fieldMetaData, &dfv->value);
+                psm->drv.server, &metadata->fields[counter], &dfv->value);
             if(res != UA_STATUSCODE_GOOD)
                 return res;
             dfv->hasValue = true;
@@ -372,7 +374,7 @@ prepareKeyFrame(UA_PubSubManager *psm, const UA_DataSetWriter *dsw,
     /* Summarize substituted RawData fields: all Bad yields Bad; a mixture of
      * usable and substituted fields yields UncertainSubNormal. */
     if(badFields > 0)
-        dataSetMessage->header.status = (badFields == pds->fieldSize) ?
+        dataSetMessage->header.status = (badFields == metadata->fieldsSize) ?
             UA_STATUSCODE_BAD : UA_STATUSCODE_UNCERTAINSUBNORMAL;
     return UA_STATUSCODE_GOOD;
 }
@@ -538,7 +540,7 @@ static UA_Boolean
 usesDeltaFrames(const UA_PubSubManager *psm, const UA_DataSetWriter *dsw,
                 const UA_DataSetMessageHeader *header) {
     return psm->drv.server->config.pubSubConfig.enableDeltaFrames &&
-        dsw->connectedDataSet && dsw->connectedDataSet->fieldSize > 1 &&
+        dsw->connectedDataSet && dsw->connectedDataSet->dataSetMetaData.fieldsSize > 1 &&
         dsw->config.keyFrameCount > 1 &&
         dsw->linkedWriterGroup->config.encodingMimeType == UA_PUBSUB_ENCODING_UADP &&
         header->fieldEncoding != UA_FIELDENCODING_RAWDATA;
@@ -577,11 +579,9 @@ prepareFrame(UA_PubSubManager *psm, UA_DataSetWriter *dsw,
 
     /* A metadata change or a new period requires a fresh baseline. */
     if(!dsw->intervalsUntilKeyFrame ||
-       dsw->lastSamplesCount != pds->fieldSize ||
-       dsw->connectedDataSetVersion.majorVersion !=
-           pds->dataSetMetaData.configurationVersion.majorVersion ||
-       dsw->connectedDataSetVersion.minorVersion !=
-           pds->dataSetMetaData.configurationVersion.minorVersion) {
+       dsw->lastSamplesCount != pds->dataSetMetaData.fieldsSize ||
+       !UA_ConfigurationVersionDataType_equal(&dsw->connectedDataSetVersion,
+                                              &pds->dataSetMetaData.configurationVersion)) {
         UA_StatusCode res = prepareKeyFrame(psm, dsw, dsm);
         return res == UA_STATUSCODE_GOOD ? storeKeyFrameBaseline(dsw, dsm) : res;
     }

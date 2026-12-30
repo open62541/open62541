@@ -398,23 +398,11 @@ ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
                                         &UA_TYPES[UA_TYPES_UINT16]);
     case UA_NS0ID_PUBLISHEDDATAITEMSTYPE_PUBLISHEDDATA: {
         UA_PublishedDataSet *pds = (UA_PublishedDataSet*)component;
-        UA_PublishedVariableDataType *vars = (UA_PublishedVariableDataType*)
-            UA_Array_new(pds->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
-        if(!vars)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
-        size_t i = 0;
-        UA_DataSetField *field;
-        TAILQ_FOREACH(field, &pds->fields, listEntry) {
-            vars[i].attributeId = UA_ATTRIBUTEID_VALUE;
-            UA_StatusCode res = UA_NodeId_copy(&field->config.field.variable.publishParameters.publishedVariable,
-                                               &vars[i].publishedVariable);
-            if(res != UA_STATUSCODE_GOOD) {
-                UA_Array_delete(vars, pds->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
-                return res;
-            }
-            i++;
-        }
-        UA_Variant_setArray(&value->value, vars, pds->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+        size_t count;
+        UA_PublishedVariableDataType *vars;
+        UA_StatusCode res = UA_PublishedDataSet_getPublishedVariables(pds, &count, &vars);
+        UA_CHECK_STATUS(res, return res);
+        UA_Variant_setArray(&value->value, vars, count, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
         return UA_STATUSCODE_GOOD;
     }
     case UA_NS0ID_PUBLISHEDDATASETTYPE_DATASETMETADATA:
@@ -1142,11 +1130,10 @@ addPublishedDataItemsAction(UA_Server *server,
     publishedDataSetConfig.name = *((UA_String *) input[0].data);
     publishedDataSetConfig.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
 
-    UA_NodeId dataSetItemsNodeId;
+    UA_PublishedDataSet *pds;
     UA_PubSubManager *psm = getPSM(server);
     UA_AddPublishedDataSetResult pdsResult =
-        UA_Server_addPublishedDataSet(server, &publishedDataSetConfig,
-                                      &dataSetItemsNodeId);
+        UA_PublishedDataSet_create(psm, &publishedDataSetConfig, NULL, &pds);
     retVal = pdsResult.addResult;
     if(retVal != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
@@ -1157,7 +1144,7 @@ addPublishedDataItemsAction(UA_Server *server,
     UA_StatusCode *addResults = (UA_StatusCode*)
         UA_calloc(variablesToAddSize, sizeof(UA_StatusCode));
     if(variablesToAddSize > 0 && !addResults) {
-        removePublishedDataSet(server, dataSetItemsNodeId);
+        UA_PubSubComponent_remove(psm, &pds->head);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     UA_ConfigurationVersionDataType version = pdsResult.configurationVersion;
@@ -1171,27 +1158,20 @@ addPublishedDataItemsAction(UA_Server *server,
         if(fieldFlags[j] == UA_DATASETFIELDFLAGS_PROMOTEDFIELD)
             dataSetFieldConfig.field.variable.promotedField = true;
         UA_DataSetFieldResult fieldResult =
-            UA_DataSetField_create(psm, dataSetItemsNodeId,
-                                      &dataSetFieldConfig, NULL);
+            UA_DataSetField_create(psm, pds, &dataSetFieldConfig, NULL);
         addResults[j] = fieldResult.result;
         if(fieldResult.result == UA_STATUSCODE_GOOD)
             version = fieldResult.configurationVersion;
     }
 
-    retVal = UA_Variant_setScalarCopy(&output[0], &dataSetItemsNodeId,
+    pds->head.registered = true;
+    retVal = UA_Variant_setScalarCopy(&output[0], &pds->head.identifier,
                                       &UA_TYPES[UA_TYPES_NODEID]);
     retVal |= UA_Variant_setScalarCopy(&output[1], &version,
         &UA_TYPES[UA_TYPES_CONFIGURATIONVERSIONDATATYPE]);
     UA_Variant_setArray(&output[2], addResults, variablesToAddSize,
                         &UA_TYPES[UA_TYPES_STATUSCODE]);
     return retVal;
-}
-
-static UA_Boolean
-configurationVersionEqual(const UA_ConfigurationVersionDataType *a,
-                          const UA_ConfigurationVersionDataType *b) {
-    return (a->majorVersion == b->majorVersion &&
-            a->minorVersion == b->minorVersion);
 }
 
 static UA_StatusCode
@@ -1225,8 +1205,8 @@ addVariablesAction(UA_Server *server,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_ConfigurationVersionDataType *requested =
         (UA_ConfigurationVersionDataType*)input[0].data;
-    if(!configurationVersionEqual(requested,
-                                  &pds->dataSetMetaData.configurationVersion))
+    if(!UA_ConfigurationVersionDataType_equal(requested,
+                                             &pds->dataSetMetaData.configurationVersion))
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     /* Keep one result per requested field so individual failures can be
@@ -1251,7 +1231,7 @@ addVariablesAction(UA_Server *server,
         config.field.variable.promotedField = promoted[i];
         config.field.variable.publishParameters = variables[i];
         UA_DataSetFieldResult fieldResult =
-            UA_DataSetField_create(psm, *objectId, &config, NULL);
+            UA_DataSetField_create(psm, pds, &config, NULL);
         results[i] = fieldResult.result;
         if(fieldResult.result == UA_STATUSCODE_GOOD)
             version = fieldResult.configurationVersion;
@@ -1294,8 +1274,8 @@ removeVariablesAction(UA_Server *server,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_ConfigurationVersionDataType *requested =
         (UA_ConfigurationVersionDataType*)input[0].data;
-    if(!configurationVersionEqual(requested,
-                                  &pds->dataSetMetaData.configurationVersion))
+    if(!UA_ConfigurationVersionDataType_equal(requested,
+                                             &pds->dataSetMetaData.configurationVersion))
         return UA_STATUSCODE_BADINVALIDSTATE;
 
     size_t count = input[1].arrayLength;
@@ -1319,11 +1299,9 @@ removeVariablesAction(UA_Server *server,
             results[i] = UA_STATUSCODE_BADINDEXRANGEINVALID;
             continue;
         }
-        UA_DataSetFieldResult fieldResult =
-            UA_DataSetField_remove(psm, field);
-        results[i] = fieldResult.result;
-        if(fieldResult.result == UA_STATUSCODE_GOOD)
-            version = fieldResult.configurationVersion;
+        results[i] = UA_PublishedDataSet_removeFields(psm, pds, field, NULL);
+        if(results[i] == UA_STATUSCODE_GOOD)
+            version = pds->dataSetMetaData.configurationVersion;
     }
 
     /* Return the resulting version and transfer the per-field results to the
