@@ -27,7 +27,9 @@ equalBrowseName(UA_String *bn, char *n) {
 static void
 fillSubscriptionDiagnostics(UA_Subscription *sub,
                             UA_SubscriptionDiagnosticsDataType *diag) {
-    UA_NodeId_copy(&sub->session->sessionId, &diag->sessionId); /* ignore status */
+    /* A detached Subscription has no Session. Leave the SessionId null. */
+    if(sub->session)
+        UA_NodeId_copy(&sub->session->sessionId, &diag->sessionId); /* ignore status */
     diag->subscriptionId = sub->subscriptionId;
     diag->priority = sub->priority;
     diag->publishingInterval = sub->publishingInterval;
