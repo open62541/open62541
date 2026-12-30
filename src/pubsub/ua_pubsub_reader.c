@@ -509,6 +509,12 @@ applyReaderConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
 }
 
 UA_StatusCode
+UA_DataSetReader_restoreConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                               UA_SubscribedDataSet *linked, UA_DataSetReaderConfig *config) {
+    return applyReaderConfig(psm, dsr, linked, config);
+}
+
+UA_StatusCode
 UA_DataSetReader_create(UA_PubSubManager *psm, UA_ReaderGroup *rg,
                         const UA_DataSetReaderConfig *dataSetReaderConfig,
                         const UA_TargetVariablesDataType *methodTargets,

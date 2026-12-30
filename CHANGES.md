@@ -58,11 +58,28 @@ Adding a writer for a PublishedDataSet that does not exist returns BadNotFound.
 Files can contain heartbeat writers without a DataSet name. Previously loading
 them failed.
 
+### PubSub configuration with the DataTypes of Part 14
+
+`UA_Server_getPubSubConfiguration` returns the complete PubSub configuration as a
+`UA_PubSubConfiguration2DataType`. `UA_Server_updatePubSubConfiguration` adds,
+matches, modifies and removes individual elements while all other components
+continue to run. The rules are those of the CloseAndUpdate Method. If required,
+the update is only applied when all operations succeed.
+`UA_Server_decodePubSubConfiguration` reads the configuration from a file.
+
 ### Saved PubSub configurations
 
+`UA_Server_writePubSubConfigurationToByteString` now writes a
+`UA_PubSubConfiguration2DataType` with the namespaces of the server. This
+includes the standalone SubscribedDataSets. Older versions cannot read this
+file. `UA_Server_loadPubSubConfigFromByteString` reads both formats.
+
 Saving and reloading a configuration now preserves the order of components, the
-PublisherId filters and the message encodings. Files with secured groups still
-cannot be loaded, as the SecurityPolicy is not saved.
+PublisherId filters and the message encodings.
+
+The SecurityPolicy is not saved. A group with message security that is configured
+with a file or a Method uses the PubSub SecurityPolicy of the server if there is
+exactly one. Previously these groups were always rejected.
 
 PubSub that was disabled with `UA_Server_disableAllPubSubComponents` stays
 disabled when the server restarts.

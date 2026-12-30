@@ -1037,6 +1037,42 @@ moveFields(UA_PublishedDataSet *from, UA_PublishedDataSet *to) {
     }
 }
 
+static void
+moveDataSetContent(UA_PublishedDataSet *from, UA_PublishedDataSet *to) {
+    to->config = from->config;
+    to->dataSetMetaData = from->dataSetMetaData;
+    to->promotedFieldsCount = from->promotedFieldsCount;
+    moveFields(from, to);
+    memset(&from->config, 0, sizeof(from->config));
+    UA_DataSetMetaDataType_init(&from->dataSetMetaData);
+    from->promotedFieldsCount = 0;
+}
+
+/* The caller of a source callback can still use the fields */
+void
+UA_PublishedDataSet_discardContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds) {
+    UA_DataSetField *field;
+    while((field = TAILQ_FIRST(&pds->fields))) {
+        TAILQ_REMOVE(&pds->fields, field, listEntry);
+        UA_PubSubManager_addDeletedField(psm, field);
+    }
+    clearDataSetContent(pds);
+}
+
+void
+UA_PublishedDataSet_restoreContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                                   UA_PublishedDataSet *previous) {
+    /* Every DataSet has a name. Without it only the version was changed. */
+    if(UA_String_isEmpty(&previous->config.name)) {
+        pds->dataSetMetaData.configurationVersion =
+            previous->dataSetMetaData.configurationVersion;
+        return;
+    }
+    UA_PublishedDataSet_discardContent(psm, pds);
+    moveDataSetContent(previous, pds);
+    psm->configChanges++;
+}
+
 typedef enum {
     DATASET_UNCHANGED,
     DATASET_APPENDED,
@@ -1106,7 +1142,8 @@ canUpdateDataSet(const UA_PubSubManager *psm, const UA_PublishedDataSet *pds,
 UA_StatusCode
 UA_PublishedDataSet_update(UA_PubSubManager *psm, UA_PublishedDataSet *current,
                            const UA_PublishedDataSetConfig *config,
-                           const UA_PublishedDataItemsTemplateConfig *items) {
+                           const UA_PublishedDataItemsTemplateConfig *items,
+                           UA_PublishedDataSet *previous) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     if(current->head.deleteFlag || current->configurationFreezeCounter) {
         UA_LOG_WARNING_PUBSUB(psm->logging, current, "Update failed: The PublishedDataSet "
@@ -1152,6 +1189,8 @@ UA_PublishedDataSet_update(UA_PubSubManager *psm, UA_PublishedDataSet *current,
             current->config.sessionId = sessionId;
             current->config.context = config->context;
             current->dataSetMetaData.configurationVersion = version;
+            if(previous)
+                previous->dataSetMetaData.configurationVersion = old;
         }
         return res;
     }
@@ -1172,17 +1211,13 @@ UA_PublishedDataSet_update(UA_PubSubManager *psm, UA_PublishedDataSet *current,
 
     /* Commit without allocations. Writers retain their pointer to the live
      * DataSet and the new fields are rebound to it in publication order. */
-    UA_DataSetField *field;
-    while((field = TAILQ_FIRST(&current->fields))) {
-        TAILQ_REMOVE(&current->fields, field, listEntry);
-        UA_PubSubManager_addDeletedField(psm, field);
-    }
-    clearDataSetContent(current);
-    current->config = staged.config;
-    current->dataSetMetaData = staged.dataSetMetaData;
+    if(previous)
+        moveDataSetContent(current, previous);
+    else
+        UA_PublishedDataSet_discardContent(psm, current);
+    moveDataSetContent(&staged, current);
     current->dataSetMetaData.configurationVersion = version;
-    current->promotedFieldsCount = staged.promotedFieldsCount;
-    moveFields(&staged, current);
+    psm->configChanges++;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1195,7 +1230,7 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
     UA_PubSubManager *psm = getPSM(server);
     UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, id);
     UA_StatusCode res = pds ?
-        UA_PublishedDataSet_update(psm, pds, config, NULL) : UA_STATUSCODE_BADNOTFOUND;
+        UA_PublishedDataSet_update(psm, pds, config, NULL, NULL) : UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
     return res;
 }
@@ -1206,6 +1241,17 @@ sameSubscribedMapping(const UA_SubscribedDataSetConfig *a,
     return UA_DataSetMetaDataType_equal(&a->dataSetMetaData, &b->dataSetMetaData) &&
         UA_TargetVariablesDataType_equal(&a->subscribedDataSet.target,
                                           &b->subscribedDataSet.target);
+}
+
+void
+UA_SubscribedDataSet_restoreConfig(UA_SubscribedDataSet *sds, UA_SubscribedDataSetConfig *config,
+                                   UA_DataSetReader *reader, UA_DataSetReaderConfig *readerConfig) {
+    UA_Boolean changed = !sameSubscribedMapping(&sds->config, config);
+    UA_SubscribedDataSetConfig_clear(&sds->config);
+    sds->config = *config;
+    memset(config, 0, sizeof(UA_SubscribedDataSetConfig));
+    if(reader && changed && reader->connectedDataSet == sds)
+        UA_DataSetReader_commitConfig(reader, sds, readerConfig);
 }
 
 UA_StatusCode

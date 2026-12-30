@@ -1096,8 +1096,8 @@ START_TEST(FileConfigurationReaderEncodingHint) {
     ck_assert_uint_eq(UA_ExtensionObject_decodeBinary(&saved, &offset, &wrapper), UA_STATUSCODE_GOOD);
     ck_assert(UA_ExtensionObject_hasDecodedType(&wrapper, &UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE]));
     UA_UABinaryFileDataType *file = (UA_UABinaryFileDataType*)wrapper.content.decoded.data;
-    ck_assert(UA_Variant_hasScalarType(&file->body, &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]));
-    UA_PubSubConfigurationDataType *config = (UA_PubSubConfigurationDataType*)file->body.data;
+    ck_assert(UA_Variant_hasScalarType(&file->body, &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATION2DATATYPE]));
+    UA_PubSubConfiguration2DataType *config = (UA_PubSubConfiguration2DataType*)file->body.data;
     ck_assert_uint_eq(config->connectionsSize, 1);
     ck_assert_uint_eq(config->connections[0].readerGroupsSize, 1);
     UA_ReaderGroupDataType *stored = config->connections[0].readerGroups;

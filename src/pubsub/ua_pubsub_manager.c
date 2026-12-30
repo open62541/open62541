@@ -444,6 +444,26 @@ startIfReady(UA_PubSubManager *psm) {
 }
 
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+static void
+removeTopLevelFields(UA_PubSubManager *psm) {
+    UA_KeyValueMap_clear(&psm->configurationProperties);
+    UA_Array_delete(psm->defaultSecurityKeyServices, psm->defaultSecurityKeyServicesSize,
+                    &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    psm->defaultSecurityKeyServices = NULL;
+    psm->defaultSecurityKeyServicesSize = 0;
+}
+
+/* DataSets have nothing to activate */
+static void
+registerDataSets(UA_PubSubManager *psm) {
+    UA_PublishedDataSet *pds;
+    TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry)
+        pds->head.registered = true;
+    UA_SubscribedDataSet *sds;
+    TAILQ_FOREACH(sds, &psm->subscribedDataSets, listEntry)
+        sds->head.registered = true;
+}
+
 static UA_StatusCode
 registerAdded(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
     if(head->registered)
@@ -463,9 +483,7 @@ resumeSuspended(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
 
 void
 UA_PubSubManager_completeUpdate(UA_PubSubManager *psm) {
-    UA_PublishedDataSet *pds;
-    TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry)
-        pds->head.registered = true;
+    registerDataSets(psm);
     UA_PubSubConnection *c;
     TAILQ_FOREACH(c, &psm->connections, listEntry)
         visitSubtree(psm, &c->head, registerAdded, NULL);
@@ -481,9 +499,14 @@ registerDisabled(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
 
 UA_StatusCode
 UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
-                                      const UA_PubSubConfigurationDataType *config) {
+                                      const UA_PubSubConfiguration2DataType *config) {
     UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
 
+    if(psm->updatingConfiguration) {
+        UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB, "The configuration cannot be "
+                       "replaced by a callback of its own update");
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    }
     if(psm->drv.state == UA_LIFECYCLESTATE_STOPPING) {
         UA_LOG_WARNING(psm->logging, UA_LOGCATEGORY_PUBSUB,
                        "PubSub is still stopping. Load the configuration once the "
@@ -505,7 +528,9 @@ UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
 
     /* The old configuration was removed normally. From here on one
      * rollback covers the entire new hierarchy, including earlier siblings. */
+    psm->updatingConfiguration = true;
     res = UA_PubSubConfig_createComponents(psm, config);
+    psm->updatingConfiguration = false;
     UA_CHECK_STATUS(res, goto rollback);
 
     /* A globally disabled file retains its settings for export without
@@ -513,9 +538,7 @@ UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
     psm->enabled = config->enabled;
     if(!psm->enabled)
         UA_PubSubManager_asyncStop(psm);
-    UA_PublishedDataSet *pds, *nextPds;
-    TAILQ_FOREACH(pds, &psm->publishedDataSets, listEntry)
-        pds->head.registered = true;
+    registerDataSets(psm);
     startIfReady(psm);
     UA_PubSubConnection *c, *next;
     TAILQ_FOREACH(c, &psm->connections, listEntry)
@@ -531,10 +554,17 @@ UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
         if(!c->head.registered)
             UA_PubSubComponent_remove(psm, &c->head);
     }
+    UA_PublishedDataSet *pds, *nextPds;
     TAILQ_FOREACH_SAFE(pds, &psm->publishedDataSets, listEntry, nextPds) {
         if(!pds->head.registered)
             UA_PubSubComponent_remove(psm, &pds->head);
     }
+    UA_SubscribedDataSet *sds, *nextSds;
+    TAILQ_FOREACH_SAFE(sds, &psm->subscribedDataSets, listEntry, nextSds) {
+        if(!sds->head.registered)
+            UA_PubSubComponent_remove(psm, &sds->head);
+    }
+    removeTopLevelFields(psm);
     return res;
 }
 #endif
@@ -655,15 +685,21 @@ UA_ReserveId_new(UA_UInt16 id, UA_String transportProfileUri,
     return reserveId;
 }
 
-static UA_Boolean
-UA_ReserveId_isFree(UA_PubSubManager *psm, UA_UInt16 id, UA_String transportProfileUri,
-                    UA_ReserveIdType reserveIdType) {
-    /* Is the id already in use? */
+static UA_ReserveId *
+findReservation(UA_PubSubManager *psm, UA_UInt16 id, UA_String transportProfileUri,
+                UA_ReserveIdType reserveIdType) {
     UA_ReserveId compare;
     compare.id = id;
     compare.reserveIdType = reserveIdType;
     compare.transportProfileUri = transportProfileUri;
-    if(ZIP_FIND(UA_ReserveIdTree, &psm->reserveIds, &compare))
+    return ZIP_FIND(UA_ReserveIdTree, &psm->reserveIds, &compare);
+}
+
+static UA_Boolean
+UA_ReserveId_isFree(UA_PubSubManager *psm, UA_UInt16 id, UA_String transportProfileUri,
+                    UA_ReserveIdType reserveIdType) {
+    /* Is the id already in use? */
+    if(findReservation(psm, id, transportProfileUri, reserveIdType))
         return false;
 
     UA_PubSubConnection *tmpConnection;
@@ -688,6 +724,30 @@ UA_ReserveId_isFree(UA_PubSubManager *psm, UA_UInt16 id, UA_String transportProf
         }
     }
     return true;
+}
+
+UA_Boolean
+UA_PubSubManager_isReservedByOther(UA_PubSubManager *psm, UA_UInt16 id,
+                                   UA_String transportProfileUri,
+                                   UA_ReserveIdType reserveIdType) {
+    /* The reservations of closed sessions are not removed immediately */
+    UA_Server *server = psm->drv.server;
+    UA_ReserveId *r = findReservation(psm, id, transportProfileUri, reserveIdType);
+    return r && !UA_NodeId_equal(&r->sessionId, &currentSession(server)->sessionId) &&
+        findSessionById(server, &r->sessionId);
+}
+
+void
+UA_PubSubManager_endReservation(UA_PubSubManager *psm, UA_UInt16 id,
+                                UA_String transportProfileUri,
+                                UA_ReserveIdType reserveIdType) {
+    UA_ReserveId *r = findReservation(psm, id, transportProfileUri, reserveIdType);
+    if(!r)
+        return;
+    ZIP_REMOVE(UA_ReserveIdTree, &psm->reserveIds, r);
+    psm->reserveIdsSize--;
+    UA_String_clear(&r->transportProfileUri);
+    UA_free(r);
 }
 
 UA_UInt16
@@ -1686,6 +1746,18 @@ visitConfiguration(UA_PubSubManager *psm, ComponentAction before, ComponentActio
     return UA_STATUSCODE_GOOD;
 }
 
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+static UA_StatusCode
+checkRegistered(UA_PubSubManager *psm, UA_PubSubComponentHead *head) {
+    return head->registered ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINVALIDSTATE;
+}
+
+UA_Boolean
+UA_PubSubManager_isCreating(UA_PubSubManager *psm) {
+    return visitConfiguration(psm, checkRegistered, NULL) != UA_STATUSCODE_GOOD;
+}
+#endif
+
 /* A callback can add components during the removal. They have not been approved
  * for removal. */
 static UA_StatusCode
@@ -1728,6 +1800,10 @@ UA_PubSubManager_removeConfiguration(UA_PubSubManager *psm) {
                        "Components were added while the configuration was removed");
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
+
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+    removeTopLevelFields(psm);
+#endif
 
     /* Remove the ReserveIds*/
     ZIP_ITER(UA_ReserveIdTree, &psm->reserveIds, removeReserveId, NULL);

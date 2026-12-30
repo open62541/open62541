@@ -1141,32 +1141,163 @@ UA_Server_setReaderGroupEncryptionKeys(UA_Server *server,
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
 
 /**
- * Stored PubSub Configuration
- * ---------------------------
- * The PubSub configuration can be saved to and loaded from the binary
- * format defined in Part 14. */
+ * PubSub Configuration
+ * --------------------
+ * The complete PubSub configuration is a ``UA_PubSubConfiguration2DataType``
+ * (Part 14, 6.2.12.4). The functions below get, update, load and save it. They
+ * need ``UA_ENABLE_PUBSUB_FILE_CONFIG``, but not the information model. The
+ * PubSub Configuration driver (see :doc:`driver_pubsub_configuration`) uses them
+ * to give clients access to the configuration.
+ *
+ * The ``enabled`` flags of the components are the configured ones. They do not
+ * change when a component is enabled or disabled at runtime. The top-level flag
+ * is the global setting of UA_Server_enableAllPubSubComponents and
+ * UA_Server_disableAllPubSubComponents. If it is false, loading the configuration
+ * does not enable any component. An update does not change it.
+ *
+ * Some settings are not part of the configuration. The DataTypes do not name the
+ * SecurityPolicy of a group. A group with message security uses the PubSub
+ * SecurityPolicy of the server if there is exactly one. Otherwise it is
+ * rejected. The DataSetFolders and ExtensionFields of DataSets, the security
+ * settings of DataSetReaders, the SecurityGroups and the PubSubKeyPushTargets
+ * are ignored. PublishedEvents and the SubscribedDataSetMirror are not
+ * supported. A DataSetReader that is linked to a standalone SubscribedDataSet,
+ * but has its own targets, is returned with these targets and without the link.
+ *
+ * PublishedItems templates are returned as ordinary PublishedItems with their
+ * current fields. Session ids are not returned. The group properties
+ * ``0:__max-encapsulated-dataset-message-count`` and ``0:__reader-encoding`` are
+ * reserved for settings that the DataTypes cannot express. */
 
-/* Load a binary PubSub configuration, replacing the current configuration.
- * Disable all components with UA_Server_disableAllPubSubComponents before
- * loading. Loading returns BadInvalidState while the PubSub driver is still
- * stopping. Wait for its channels to close first.
+/* Get the current configuration. The ConfigurationVersion changes whenever the
+ * returned content differs from the previous call or the loaded file, except for
+ * the top-level enabled flag. Release the configuration with
+ * UA_PubSubConfiguration2DataType_clear. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_getPubSubConfiguration(UA_Server *server,
+                                 UA_PubSubConfiguration2DataType *config);
+
+/* The output arguments of the CloseAndUpdate Method (Part 14, 9.1.3.7.6) */
+typedef struct {
+    UA_Boolean changesApplied;
+
+    /* The result for every reference */
+    size_t referencesResultsSize;
+    UA_StatusCode *referencesResults;
+
+    /* The names and identifiers of the added and matched components that had no
+     * name or identifier in the configuration */
+    size_t configurationValuesSize;
+    UA_PubSubConfigurationValueDataType *configurationValues;
+
+    /* The component for every reference. Null if the operation failed or if the
+     * component was removed. */
+    size_t configurationObjectsSize;
+    UA_NodeId *configurationObjects;
+} UA_PubSubConfigurationUpdateResult;
+
+UA_EXPORT void
+UA_PubSubConfigurationUpdateResult_clear(UA_PubSubConfigurationUpdateResult *result);
+
+/**
+ * Update of Elements
+ * ~~~~~~~~~~~~~~~~~~
+ * An update adds, matches, modifies and removes individual elements with the
+ * rules of the CloseAndUpdate Method (Part 14, 9.1.3.7.6). Every reference
+ * selects an element of the configuration by its index and the operation for it.
+ * An index that is not used has to be zero. All other elements are ignored,
+ * including those below the selected element. Only their name is used to find the
+ * parent. The components are identified by their name. A name that is used more
+ * than once below the same parent is not found. If the update also adds or
+ * matches the parent, this has to succeed.
+ *
+ * - Elements are removed first. Then DataSets and parents are processed before
+ *   their users and children. The order of the references is only relevant for
+ *   elements of the same type. There, every operation has to be valid on its own.
+ *   For example, two DataSetWriters of a group cannot swap their ids.
+ * - ``ElementAdd`` assigns a missing name, PublisherId, WriterGroupId and
+ *   DataSetWriterId. A new WriterGroupId or DataSetWriterId has to be unique for
+ *   the PublisherId and transport profile. An id from the ReserveIds Method can
+ *   only be used by the same session. The C API itself does not check this.
+ * - ``ElementMatch`` finds a connection or group with the same settings.
+ * - ``ElementModify`` replaces the settings. Fields without a counterpart in the
+ *   DataTypes keep their value, for example the context and the custom state
+ *   machine. Missing identifiers keep their value as well. A changed ``enabled``
+ *   flag also enables or disables the component. The ConfigurationVersion of a
+ *   PublishedDataSet always advances if its fields change. The DataSet of a
+ *   DataSetWriter cannot be changed. If the DataSetReader or its standalone
+ *   SubscribedDataSet is modified, targets that the reader had in addition to the
+ *   link are lost.
+ * - ``ElementRemove`` includes the children. Removing a DataSet removes its
+ *   DataSetWriters or its DataSetReader.
+ *
+ * Changing a component disables it. Adding and removing writers and readers
+ * disables their group. In the end, the components are enabled again, together
+ * with the added ones. All other components continue to run.
+ *
+ * The callbacks of the PubSub configuration are called as usual. So the
+ * ``componentLifecycleCallback`` can reject the operation. An update from a
+ * callback returns BadInvalidState if it was called during another update, the
+ * loading of a configuration or the creation of a component.
+ *
+ * From the top-level fields, the ``defaultSecurityKeyServices`` are replaced if
+ * there are any. The ``configurationProperties`` are merged. A property without
+ * a value is deleted. */
+
+/* With requireCompleteUpdate, a failed operation reverts the entire update. The
+ * previous configuration is not validated again. The components keep their
+ * NodeId and are enabled again. The other references then still have a Good
+ * result.
+ *
+ * Returns Good if the update was processed, even if all operations failed.
+ * Returns BadNothingToDo without references. The result can be NULL. Then the
+ * first failed operation is returned instead. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_updatePubSubConfiguration(UA_Server *server,
+                                    const UA_PubSubConfiguration2DataType *config,
+                                    size_t referencesSize,
+                                    const UA_PubSubConfigurationRefDataType *references,
+                                    UA_Boolean requireCompleteUpdate,
+                                    UA_PubSubConfigurationUpdateResult *result);
+
+/**
+ * Configuration File
+ * ~~~~~~~~~~~~~~~~~~
+ * The binary format of the file is defined in Part 5, 12.36. The file lists the
+ * namespaces of the server. All of them need to have the same index when the file
+ * is read. Only loading a complete configuration ignores the first entry, which
+ * is the namespace of the local application. So several servers can load the
+ * same file. */
+
+/* Load a file, replacing the current configuration. Disable all components with
+ * UA_Server_disableAllPubSubComponents before loading. Loading returns
+ * BadInvalidState while the PubSub driver is still stopping. Wait for its
+ * channels to close first.
  *
  * First the old configuration is removed. Then all new components are
  * registered. If this fails, the incomplete new configuration is discarded and
  * the old one is not restored. Last, the enabled components are activated from
  * parents to children. Children of disabled parents wait in PAUSED. Activation
- * errors only show up in the component states. */
+ * errors only show up in the component states.
+ *
+ * Also reads files with the older PubSubConfigurationDataType. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_loadPubSubConfigFromByteString(UA_Server *server,
                                          const UA_ByteString buffer);
 
-/* Save the current PubSub configuration. PublishedItems templates become
- * ordinary PublishedItems. Session ids and links to standalone
- * SubscribedDataSets are not saved. The SecurityPolicy is not saved either, so
- * files with secured groups cannot be loaded. */
+/* Save the current configuration as a file. Logs a warning for secured groups
+ * whose SecurityPolicy would not be selected when the file is loaded. */
 UA_EXPORT UA_StatusCode UA_THREADSAFE
 UA_Server_writePubSubConfigurationToByteString(UA_Server *server,
                                                UA_ByteString *buffer);
+
+/* Decode a file without changing the server, for example to update individual
+ * elements from it. Returns BadTypeMismatch if the content is not a
+ * PubSubConfiguration2DataType with the namespaces of this server. */
+UA_EXPORT UA_StatusCode UA_THREADSAFE
+UA_Server_decodePubSubConfiguration(UA_Server *server, const UA_ByteString file,
+                                    UA_PubSubConfiguration2DataType *config);
+
 #endif /* UA_ENABLE_PUBSUB_FILE_CONFIG */
 
 #ifdef UA_ENABLE_PUBSUB_SKS

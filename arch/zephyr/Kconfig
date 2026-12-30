@@ -99,7 +99,7 @@ config OPEN62541_ENABLE_PUBSUB_FILE_CONFIG
     bool "Enable pubsub file config"
     default n
     help
-        Enable loading PubSub Config from file extension
+        Enable access to the PubSub configuration as a DataType and file
 config OPEN62541_ENABLE_MQTT
     bool "Enable mqtt"
     default n
