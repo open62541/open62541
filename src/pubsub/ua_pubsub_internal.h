@@ -316,6 +316,13 @@ UA_PublishedDataSet_create(UA_PubSubManager *psm,
                            const UA_PublishedDataItemsTemplateConfig *items,
                            UA_PublishedDataSet **out);
 
+/* Replace the settings and fields, but keep the identity. The caller supplies
+ * the fields in the same way as for the creation. */
+UA_StatusCode
+UA_PublishedDataSet_update(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                           const UA_PublishedDataSetConfig *config,
+                           const UA_PublishedDataItemsTemplateConfig *items);
+
 UA_StatusCode
 removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
 
@@ -337,6 +344,12 @@ typedef struct UA_SubscribedDataSet {
 UA_StatusCode
 UA_SubscribedDataSetConfig_copy(const UA_SubscribedDataSetConfig *src,
                                 UA_SubscribedDataSetConfig *dst);
+
+/* The caller registers the DataSet with UA_PubSubComponent_completeAdd */
+UA_StatusCode
+UA_SubscribedDataSet_create(UA_PubSubManager *psm,
+                            const UA_SubscribedDataSetConfig *sdsConfig,
+                            UA_SubscribedDataSet **out);
 
 UA_SubscribedDataSet *
 UA_SubscribedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
@@ -1121,6 +1134,11 @@ UA_PubSubManager_generateUniqueNodeId(UA_PubSubManager *psm, UA_NodeId *nodeId);
 
 UA_Guid
 UA_PubSubManager_generateUniqueGuid(UA_PubSubManager *psm);
+
+/* Set the version to the current VersionTime. It always increases. Fails if no
+ * newer version can be represented. */
+UA_StatusCode
+UA_PubSubManager_advanceVersionTime(UA_PubSubManager *psm, UA_UInt32 *version);
 
 /* Check that the encoding is available and the SecurityPolicy is complete. For
  * ReaderGroups and WriterGroups. Logs the reason with the prefix of logHead. */
