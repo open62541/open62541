@@ -565,6 +565,117 @@ START_TEST(nodeLocks) {
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
 } END_TEST
 
+/* Only the owner can change the references of a node with locked references */
+START_TEST(nodeLockReferences) {
+    UA_NodeId locked = UA_NODEID_NUMERIC(1, 80001);
+    UA_NodeId other = UA_NODEID_NUMERIC(1, 80003);
+    UA_NodeId child = UA_NODEID_NUMERIC(1, 80020);
+    UA_NodeId objects = UA_NS0ID(OBJECTSFOLDER);
+    UA_NodeId organizes = UA_NS0ID(ORGANIZES);
+    UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
+    UA_ExpandedNodeId lockedEx = UA_NODEID2EXPANDEDNODEID(locked);
+    UA_ExpandedNodeId otherEx = UA_NODEID2EXPANDEDNODEID(other);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, locked, UA_NODELOCK_ADDREFERENCES |
+                                             UA_NODELOCK_DELETEREFERENCES),
+                      UA_STATUSCODE_GOOD);
+
+    /* The application owns the node. Move the node to the server. */
+    ck_assert_uint_eq(UA_Server_addReference(server, other, hasComponent, lockedEx, true),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, other, hasComponent, true,
+                                                lockedEx, true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, locked, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+
+    /* As the source and as the target, in both directions */
+    for(size_t i = 0; i < 2; i++) {
+        UA_Boolean forward = (i == 0);
+        ck_assert_uint_eq(UA_Server_addReference(server, locked, hasComponent, otherEx, forward),
+                          UA_STATUSCODE_BADREFERENCENOTALLOWED);
+        ck_assert_uint_eq(UA_Server_addReference(server, other, hasComponent, lockedEx, forward),
+                          UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    }
+    ck_assert_uint_eq(UA_Server_deleteReference(server, objects, organizes, true,
+                                                lockedEx, true),
+                      UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, locked, organizes, false,
+                                                UA_NS0EXID(OBJECTSFOLDER), false),
+                      UA_STATUSCODE_BADREFERENCENOTALLOWED);
+
+    /* A failed AddNodes leaves nothing behind */
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, child, locked, hasComponent,
+                          UA_QUALIFIEDNAME(1, "Child"), UA_NS0ID(BASEDATAVARIABLETYPE),
+                          UA_VariableAttributes_default, NULL, NULL),
+                      UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, child, &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+
+    /* The same for clients */
+    UA_Client *client = connectClient();
+    ck_assert_uint_eq(UA_Client_addReference(client, other, hasComponent, true, UA_STRING_NULL,
+                                             lockedEx, UA_NODECLASS_VARIABLE),
+                      UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    ck_assert_uint_eq(UA_Client_deleteReference(client, objects, organizes, true, lockedEx, true),
+                      UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+
+    /* The owner is not restricted. The owner of the other end can delete the
+     * reference, but not add it again. */
+    for(size_t i = 0; i < 2; i++) {
+        ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_addReference(server, other, hasComponent, lockedEx, true),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+        if(i == 1)
+            break;
+        ck_assert_uint_eq(UA_Server_deleteReference(server, other, hasComponent, true,
+                                                    lockedEx, true), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_addReference(server, other, hasComponent, lockedEx, true),
+                          UA_STATUSCODE_BADREFERENCENOTALLOWED);
+    }
+
+    /* Deleting a node removes the references to it */
+    ck_assert_uint_eq(UA_Server_deleteNode(server, other, true), UA_STATUSCODE_GOOD);
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = locked;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = hasComponent;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(br.referencesSize, 0);
+    UA_BrowseResult_clear(&br);
+} END_TEST
+
+/* Each lock on its own */
+START_TEST(nodeLockReferences_separate) {
+    UA_NodeId locked = UA_NODEID_NUMERIC(1, 80001);
+    UA_NodeId objects = UA_NS0ID(OBJECTSFOLDER);
+    UA_NodeId organizes = UA_NS0ID(ORGANIZES);
+    UA_NodeId hasComponent = UA_NS0ID(HASCOMPONENT);
+    UA_ExpandedNodeId lockedEx = UA_NODEID2EXPANDEDNODEID(locked);
+    UA_ExpandedNodeId otherEx = UA_NODEID2EXPANDEDNODEID(UA_NODEID_NUMERIC(1, 80003));
+    UA_Boolean lockAdd = (_i == 0);
+
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, locked, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, locked, lockAdd ?
+                          UA_NODELOCK_ADDREFERENCES : UA_NODELOCK_DELETEREFERENCES),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+
+    /* The application owns the other node, but not the Objects folder */
+    ck_assert_uint_eq(UA_Server_addReference(server, locked, hasComponent, otherEx, true),
+                      lockAdd ? UA_STATUSCODE_BADREFERENCENOTALLOWED : UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteReference(server, objects, organizes, true, lockedEx, true),
+                      lockAdd ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADREFERENCENOTALLOWED);
+} END_TEST
+
 /* === addMethodNodeEx === */
 START_TEST(addMethodNodeEx_test) {
     UA_Argument inputArg;
@@ -1031,6 +1142,8 @@ static Suite *testSuite_nodeManagement(void) {
     tcase_add_test(tc_ctx, deleteChildTransferredByAccessHook);
     tcase_add_test(tc_ctx, ownershipOfMethodArguments);
     tcase_add_test(tc_ctx, nodeLocks);
+    tcase_add_test(tc_ctx, nodeLockReferences);
+    tcase_add_loop_test(tc_ctx, nodeLockReferences_separate, 0, 2);
     tcase_add_test(tc_ctx, nodeContext_getSet);
     tcase_add_test(tc_ctx, nodeContext_badNode);
     tcase_add_test(tc_ctx, setDynamic);

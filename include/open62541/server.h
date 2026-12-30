@@ -1689,6 +1689,12 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
  * ``UA_Server_deleteNode``. Local deletion by the admin session during server
  * shutdown ignores this bit.
  *
+ * ``UA_NODELOCK_ADDREFERENCES`` lets only the owner add references from or to
+ * the node. Don't set it for types that others instantiate.
+ * ``UA_NODELOCK_DELETEREFERENCES`` lets only the owner of either end delete a
+ * reference. Deleting a node still removes its references. Violations return
+ * ``BadReferenceNotAllowed``. Clients count as the application.
+ *
  * ``UA_Server_setNodeLocks`` replaces the entire mask. To unlock only the
  * callbacks, read the mask with ``UA_Server_getNodeLocks`` and clear
  * ``UA_NODELOCK_CALLBACKS`` before setting it again. Passing zero clears all
@@ -1700,9 +1706,11 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
  * context and its lock. An application replacing either field must keep the
  * callback and context compatible. */
 typedef UA_Byte UA_NodeLockMask;
-#define UA_NODELOCK_CONTEXT   0x01u
-#define UA_NODELOCK_CALLBACKS 0x02u
-#define UA_NODELOCK_DELETE    0x04u
+#define UA_NODELOCK_CONTEXT          0x01u
+#define UA_NODELOCK_CALLBACKS        0x02u
+#define UA_NODELOCK_DELETE           0x04u
+#define UA_NODELOCK_ADDREFERENCES    0x08u
+#define UA_NODELOCK_DELETEREFERENCES 0x10u
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask locks);

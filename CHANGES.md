@@ -3,6 +3,12 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Node locks for references
+
+`UA_NODELOCK_ADDREFERENCES` lets only the owner add references from or to a
+node. `UA_NODELOCK_DELETEREFERENCES` lets only the owner of either end delete a
+reference.
+
 ### AccessControl: check for received Events
 
 `UA_AccessControl` has the new callback `allowReceiveEvents` to deny Events for

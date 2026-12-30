@@ -54,7 +54,8 @@ getNodeContext(UA_Server *server, UA_NodeId nodeId,
 
 static UA_StatusCode
 validateNodeLocks(UA_NodeClass nodeClass, UA_NodeLockMask locks) {
-    if(locks & ~(UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS | UA_NODELOCK_DELETE))
+    if(locks & ~(UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS | UA_NODELOCK_DELETE |
+                 UA_NODELOCK_ADDREFERENCES | UA_NODELOCK_DELETEREFERENCES))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if((locks & UA_NODELOCK_CALLBACKS) &&
        !(nodeClass & (UA_NODECLASS_METHOD | UA_NODECLASS_VARIABLE |
@@ -2757,6 +2758,36 @@ editSingleReference(UA_Server *server, const UA_NodeId *nodeId, UA_Byte ri,
     return res;
 }
 
+/* Only the owner can add references to a locked node. This is checked for both
+ * ends, as every end stores its direction of the reference. So it is not enough
+ * to own the other end. */
+static UA_Boolean
+addReferenceLocked(const UA_Server *server, const UA_NodeHead *head) {
+    return nodeHasAnyLock(head, UA_NODELOCK_ADDREFERENCES) &&
+        head->ownerIndex != server->currentOwner;
+}
+
+/* If one end is locked, the caller has to own one of both ends */
+static UA_Boolean
+deleteReferenceLocked(UA_Server *server, const UA_DeleteReferencesItem *item) {
+    UA_Boolean locked = false;
+    UA_Boolean owned = false;
+    const UA_NodeId *ends[2] = {&item->sourceNodeId, &item->targetNodeId.nodeId};
+    size_t endsSize = UA_ExpandedNodeId_isLocal(&item->targetNodeId) ? 2 : 1;
+    for(size_t i = 0; i < endsSize; i++) {
+        const UA_Node *node =
+            UA_NODESTORE_GET_SELECTIVE(server, ends[i], UA_NODEATTRIBUTESMASK_NONE,
+                                       UA_REFERENCETYPESET_NONE,
+                                       UA_BROWSEDIRECTION_INVALID);
+        if(!node)
+            continue;
+        locked |= nodeHasAnyLock(&node->head, UA_NODELOCK_DELETEREFERENCES);
+        owned |= (node->head.ownerIndex == server->currentOwner);
+        UA_NODESTORE_RELEASE(server, node);
+    }
+    return locked && !owned;
+}
+
 static void
 Operation_addReference_inner(UA_Server *server, UA_Session *session,
                              const UA_AddReferencesItem *item, UA_StatusCode *retval) {
@@ -2872,6 +2903,13 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
             UA_NODESTORE_RELEASE(server, targetNode);
         *retval = UA_STATUSCODE_BADSOURCENODEIDINVALID;
         return;
+    }
+
+    /* The caller has to own every locked end. The target can be remote. */
+    if(addReferenceLocked(server, &sourceNode->head) ||
+       (targetNode && addReferenceLocked(server, &targetNode->head))) {
+        *retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+        goto cleanup;
     }
 
     /* A cycle of same-driver parents could keep an entire subtree alive
@@ -3103,7 +3141,13 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
 
     // TODO: Check consistency constraints, remove the references.
 
+    /* The references of a deleted node are always removed. Otherwise the lock of
+     * another node could leave dangling references behind. */
     if(!deletingNode) {
+        if(deleteReferenceLocked(server, item)) {
+            *retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+            return;
+        }
         *retval = checkDriverReference(server, item, refTypeIndex);
         if(*retval != UA_STATUSCODE_GOOD)
             return;
