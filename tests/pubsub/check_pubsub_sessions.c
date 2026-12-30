@@ -243,7 +243,7 @@ START_TEST(PublishedDataSetSessionUpdate) {
                       UA_STATUSCODE_GOOD);
     UA_NodeId unknown = UA_NODEID_STRING(1, "unknown");
     ck_assert(UA_NodeId_equal(&config.sessionId, &unknown));
-    ck_assert_uint_eq(pds->fieldSize, 1);
+    ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);
     UA_NodeId_clear(&config.sessionId);
     createExecutionSession();
     config.sessionId = expectedSession;
@@ -284,7 +284,8 @@ START_TEST(DirectWriterSampling) {
     UA_NodeId *variable = &field->config.field.variable.publishParameters.publishedVariable;
     UA_NodeId_clear(variable);
     *variable = UA_NODEID_NUMERIC(1, 999999);
-    field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
+    writer->connectedDataSet->dataSetMetaData.fields[0].dataType =
+        UA_NODEID_NUMERIC(1, 999999);
     writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
     ck_assert_uint_eq(UA_DataSetWriter_generateDataSetMessage(getPSM(server), writer, &msg),
                       UA_STATUSCODE_BADTYPEMISMATCH);

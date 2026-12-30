@@ -336,14 +336,25 @@ extractPubSubConfig(const UA_ExtensionObject *src,
 }
 
 static UA_StatusCode
-createPublishedDataSet(UA_PubSubManager *psm,
-                       const UA_PublishedDataSetDataType *publishedDataSetParameters,
-                       UA_NodeId *publishedDataSetIdent);
+createPublishedDataSet(UA_PubSubManager *psm, const UA_PublishedDataSetDataType *src) {
+    const UA_ExtensionObject *source = &src->dataSetSource;
+    if(UA_ExtensionObject_hasDecodedType(source, &UA_TYPES[UA_TYPES_PUBLISHEDEVENTSDATATYPE]))
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
+    if(!UA_ExtensionObject_hasDecodedType(source, &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]))
+        return UA_STATUSCODE_BADINTERNALERROR;
 
-static UA_StatusCode
-createDataSetFields(UA_PubSubManager *psm,
-                    const UA_NodeId *publishedDataSetIdent,
-                    const UA_PublishedDataSetDataType *publishedDataSetParameters);
+    UA_PublishedDataSetConfig config = {0};
+    config.name = src->name;
+    config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
+    const UA_PublishedDataItemsDataType *items =
+        (const UA_PublishedDataItemsDataType*)source->content.decoded.data;
+    if(items->publishedDataSize != src->dataSetMetaData.fieldsSize)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    UA_PublishedDataItemsTemplateConfig initial = {
+        src->dataSetMetaData, items->publishedDataSize, items->publishedData
+    };
+    return UA_PublishedDataSet_create(psm, &config, &initial, NULL).addResult;
+}
 
 /* Configures with given PubSubConfigurationDataType object */
 static UA_StatusCode
@@ -370,9 +381,8 @@ updatePubSubConfig(UA_PubSubManager *psm,
     UA_PubSubConnection *c, *next;
     UA_PublishedDataSet *pds, *nextPds;
     for(size_t i = 0; i < configurationParameters->publishedDataSetsSize; i++) {
-        UA_NodeId id;
         const UA_PublishedDataSetDataType *params = &configurationParameters->publishedDataSets[i];
-        res = createPublishedDataSet(psm, params, &id);
+        res = createPublishedDataSet(psm, params);
         UA_CHECK_STATUS(res, creationFailed(psm, "PublishedDataSet", params->name, res);
                         goto rollback);
     }
@@ -400,170 +410,6 @@ updatePubSubConfig(UA_PubSubManager *psm,
             UA_PubSubComponent_remove(psm, &pds->head);
     }
     return res;
-}
-
-/* Determines whether PublishedDataSet is of type PublishedItems or PublishedEvents.
- * (PublishedEvents are currently not supported!)
- *
- * @param publishedDataSetParameters PublishedDataSet parameters
- * @param config PublishedDataSet configuration object */
-static UA_StatusCode
-setPublishedDataSetType(UA_PubSubManager *psm,
-                        const UA_PublishedDataSetDataType *pdsParams,
-                        UA_PublishedDataSetConfig *config) {
-    if(pdsParams->dataSetSource.encoding != UA_EXTENSIONOBJECT_DECODED)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    const UA_DataType *sourceType = pdsParams->dataSetSource.content.decoded.type;
-    if(sourceType == &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]) {
-        config->publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDITEMS;
-        return UA_STATUSCODE_GOOD;
-    } else if(sourceType == &UA_TYPES[UA_TYPES_PUBLISHEDEVENTSDATATYPE]) {
-        /* config.publishedDataSetType = UA_PUBSUB_DATASET_PUBLISHEDEVENTS; */
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_setPublishedDataSetType] Published events not supported.");
-        return UA_STATUSCODE_BADNOTIMPLEMENTED;
-    }
-
-    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                 "[UA_PubSubManager_setPublishedDataSetType] Invalid DataSetSourceDataType.");
-    return UA_STATUSCODE_BADINTERNALERROR;
-}
-
-/* Creates PublishedDataSetConfig object from PublishedDataSet object
- *
- * @param psm PubSubManager that shall be configured
- * @param pdsParams publishedDataSet configuration
- * @param pdsIdent NodeId of the publishedDataSet */
-static UA_StatusCode
-createPublishedDataSet(UA_PubSubManager *psm,
-                       const UA_PublishedDataSetDataType *pdsParams,
-                       UA_NodeId *pdsIdent) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_PublishedDataSetConfig config;
-    memset(&config, 0, sizeof(UA_PublishedDataSetConfig));
-
-    config.name = pdsParams->name;
-    UA_StatusCode res = setPublishedDataSetType(psm, pdsParams, &config);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-
-    res = UA_PublishedDataSet_create(psm, &config, pdsIdent).addResult;
-    UA_CHECK_STATUS(res, return res);
-
-    /* DataSetField configuration for this publishedDataSet: */
-    res = createDataSetFields(psm, pdsIdent, pdsParams);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, *pdsIdent);
-        if(pds)
-            UA_PubSubComponent_remove(psm, &pds->head);
-    }
-
-    return res;
-}
-
-/* Adds DataSetField Variables bound to a certain PublishedDataSet. This method does NOT
- * check, whether the PublishedDataSet actually contains Variables instead of Events!
- *
- * @param psm PubSubManager that shall be configured
- * @param pdsIdent NodeId of the publishedDataSet, the DataSetField belongs to
- * @param publishedDataSetParameters publishedDataSet configuration */
-static UA_StatusCode
-addDataSetFieldVariables(UA_PubSubManager *psm, const UA_NodeId *pdsIdent,
-                         const UA_PublishedDataSetDataType *pdsParams) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    UA_PublishedDataItemsDataType *pdItems = (UA_PublishedDataItemsDataType *)
-        pdsParams->dataSetSource.content.decoded.data;
-    if(pdItems->publishedDataSize != pdsParams->dataSetMetaData.fieldsSize)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    for(size_t i = 0; i < pdItems->publishedDataSize; i++) {
-        UA_DataSetFieldConfig fc;
-        memset(&fc, 0, sizeof(UA_DataSetFieldConfig));
-        fc.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
-        fc.field.variable.configurationVersion =
-            pdsParams->dataSetMetaData.configurationVersion;
-        fc.field.variable.fieldNameAlias = pdsParams->dataSetMetaData.fields[i].name;
-        fc.field.variable.promotedField = pdsParams->dataSetMetaData.
-            fields[i].fieldFlags & 0x0001;
-        fc.field.variable.publishParameters = pdItems->publishedData[i];
-        fc.field.variable.maxStringLength =
-            pdsParams->dataSetMetaData.fields[i].maxStringLength;
-        fc.field.variable.description =
-            pdsParams->dataSetMetaData.fields[i].description;
-        fc.field.variable.dataSetFieldId =
-            pdsParams->dataSetMetaData.fields[i].dataSetFieldId;
-
-        UA_NodeId fieldIdent;
-        UA_StatusCode res = UA_DataSetField_create(psm, *pdsIdent, &fc, &fieldIdent).result;
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                         "[UA_PubSubManager_addDataSetFieldVariables] "
-                         "Adding DataSetField Variable failed.");
-            return res;
-        }
-
-        /* The public field configuration does not carry every FieldMetaData
-         * member. Preserve the serialized schema verbatim after validating
-         * that the source node can be used to create the field. */
-        UA_DataSetField *field = UA_DataSetField_find(psm, fieldIdent);
-        if(!field)
-            return UA_STATUSCODE_BADINTERNALERROR;
-        UA_FieldMetaData_clear(&field->fieldMetaData);
-        res = UA_FieldMetaData_copy(&pdsParams->dataSetMetaData.fields[i],
-                                    &field->fieldMetaData);
-        if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
-    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, *pdsIdent);
-    if(!pds)
-        return UA_STATUSCODE_BADINTERNALERROR;
-    UA_DataSetMetaDataType replacement;
-    UA_DataSetMetaDataType_init(&replacement);
-    UA_StatusCode res = UA_DataSetMetaDataType_copy(&pdsParams->dataSetMetaData,
-                                                    &replacement);
-    if(res != UA_STATUSCODE_GOOD)
-        return res;
-    UA_DataSetMetaDataType_clear(&pds->dataSetMetaData);
-    pds->dataSetMetaData = replacement;
-
-    return UA_STATUSCODE_GOOD;
-}
-
-/* Checks if PublishedDataSet contains event or variable fields and calls the
- * corresponding method to add these fields.
- *
- * @param psm PubSubManager that shall be configured
- * @param pdsIdent NodeId of the publishedDataSet, the DataSetFields belongs to
- * @param pdsParams publishedDataSet configuration */
-static UA_StatusCode
-createDataSetFields(UA_PubSubManager *psm, const UA_NodeId *pdsIdent,
-                    const UA_PublishedDataSetDataType *pdsParams) {
-    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
-
-    if(pdsParams->dataSetSource.encoding != UA_EXTENSIONOBJECT_DECODED)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    if(pdsParams->dataSetSource.content.decoded.type ==
-       &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE])
-        return addDataSetFieldVariables(psm, pdsIdent, pdsParams);
-
-    /* TODO: Implement Routine for adding Event DataSetFields */
-    if(pdsParams->dataSetSource.content.decoded.type ==
-       &UA_TYPES[UA_TYPES_PUBLISHEDEVENTSDATATYPE]) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "[UA_PubSubManager_createDataSetFields] "
-                     "Published events not supported.");
-        return UA_STATUSCODE_BADNOTIMPLEMENTED;
-    }
-
-    UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                 "[UA_PubSubManager_createDataSetFields] "
-                 "Invalid DataSetSourceDataType.");
-    return UA_STATUSCODE_BADINTERNALERROR;
 }
 
 UA_StatusCode
@@ -663,7 +509,7 @@ generatePublishedDataSetDataType(UA_PubSubManager *psm,
     }
 
     size_t index = 0;
-    tmp->publishedDataSize = src->fieldSize;
+    tmp->publishedDataSize = src->dataSetMetaData.fieldsSize;
     if(tmp->publishedDataSize > 0) {
         tmp->publishedData = (UA_PublishedVariableDataType*)
             UA_Array_new(tmp->publishedDataSize,

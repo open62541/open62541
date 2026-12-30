@@ -415,10 +415,10 @@ START_TEST(AddDataSetFieldWithValidConfiguration){
         UA_NodeId localDataSetField;
         UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, publishedDataSet1);
         ck_assert_ptr_ne(pds, NULL);
-        ck_assert_uint_eq(pds->fieldSize, 0);
+        ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 0);
         retVal = UA_Server_addDataSetField(server, publishedDataSet1, &fieldConfig, &localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds->fieldSize, 1);
+        ck_assert_uint_eq(pds->dataSetMetaData.fieldsSize, 1);
     } END_TEST
 
 START_TEST(AddRemoveAddDataSetFieldWithValidConfiguration){
@@ -435,14 +435,14 @@ START_TEST(AddRemoveAddDataSetFieldWithValidConfiguration){
         UA_NodeId localDataSetField;
         UA_PublishedDataSet *pds1 = UA_PublishedDataSet_find(psm, publishedDataSet1);
         ck_assert_ptr_ne(pds1, NULL);
-        ck_assert_uint_eq(pds1->fieldSize, 0);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 0);
 
         // Add "field 1"
         fieldConfig.field.variable.fieldNameAlias = UA_STRING("field 1");
         fieldConfig.field.variable.dataSetFieldId = UA_PubSubManager_generateUniqueGuid(psm);
         retVal = UA_Server_addDataSetField(server, publishedDataSet1, &fieldConfig, &localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds1->fieldSize, 1);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 1);
 
         // Add "field 2"
         fieldConfig.field.variable.fieldNameAlias = UA_STRING("field 2");
@@ -450,29 +450,29 @@ START_TEST(AddRemoveAddDataSetFieldWithValidConfiguration){
         fieldConfig.field.variable.dataSetFieldId = field2Id;
         retVal = UA_Server_addDataSetField(server, publishedDataSet1, &fieldConfig, &localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds1->fieldSize, 2);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 2);
 
         // Remove "field 2"
         retVal = UA_Server_removeDataSetField(server, localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds1->fieldSize, 1);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 1);
         // Check that the correct field was removed - "field 1" should still be there
         UA_String compareString = UA_STRING("field 1");
-        ck_assert(UA_String_equal(&pds1->fields.tqh_first->fieldMetaData.name, &compareString));
+        ck_assert(UA_String_equal(&pds1->dataSetMetaData.fields[0].name, &compareString));
 
         // Add "field 2" again
         fieldConfig.field.variable.fieldNameAlias = UA_STRING("field 2");
         fieldConfig.field.variable.dataSetFieldId = field2Id;
         retVal = UA_Server_addDataSetField(server, publishedDataSet1, &fieldConfig, &localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds1->fieldSize, 2);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 2);
 
         // Add "field 3"
         fieldConfig.field.variable.fieldNameAlias = UA_STRING("field 3");
         fieldConfig.field.variable.dataSetFieldId = UA_PubSubManager_generateUniqueGuid(psm);
         retVal = UA_Server_addDataSetField(server, publishedDataSet1, &fieldConfig, &localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds1->fieldSize, 3);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 3);
 
         UA_PublishedDataSet *pds2 = UA_PublishedDataSet_find(psm, publishedDataSet2);
         ck_assert_ptr_ne(pds2, NULL);
@@ -482,7 +482,7 @@ START_TEST(AddRemoveAddDataSetFieldWithValidConfiguration){
         fieldConfig.field.variable.dataSetFieldId = UA_PubSubManager_generateUniqueGuid(psm);
         retVal = UA_Server_addDataSetField(server, publishedDataSet2, &fieldConfig, &localDataSetField).result;
         ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
-        ck_assert_uint_eq(pds2->fieldSize, 1);
+        ck_assert_uint_eq(pds2->dataSetMetaData.fieldsSize, 1);
     } END_TEST
 
 START_TEST(AddDataSetFieldWithNullConfig){
@@ -494,7 +494,7 @@ START_TEST(AddDataSetFieldWithNullConfig){
         setupDataSetFieldTestEnvironment();
         UA_PublishedDataSet *pds1 = UA_PublishedDataSet_find(psm, publishedDataSet1);
         ck_assert_ptr_ne(pds1, NULL);
-        ck_assert_uint_eq(pds1->fieldSize, 0);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 0);
     } END_TEST
 
 START_TEST(AddDataSetFieldWithInvalidPDSId){
@@ -512,7 +512,7 @@ START_TEST(AddDataSetFieldWithInvalidPDSId){
         ck_assert_int_ne(retVal, UA_STATUSCODE_GOOD);
         UA_PublishedDataSet *pds1 = UA_PublishedDataSet_find(psm, publishedDataSet1);
         ck_assert_ptr_ne(pds1, NULL);
-        ck_assert_uint_eq(pds1->fieldSize, 0);
+        ck_assert_uint_eq(pds1->dataSetMetaData.fieldsSize, 0);
     } END_TEST
 
 START_TEST(GetDataSetFieldConfigurationAndCompareValues){
@@ -542,7 +542,7 @@ START_TEST(GetDataSetFieldConfigurationAndCompareValues){
         UA_PublishedDataSet *pds1 = UA_PublishedDataSet_find(psm, publishedDataSet1);
         ck_assert_ptr_ne(pds1, NULL);
         // Make sure that the DataSetFieldId in the MetaData was not generated, but the one from configuration was used
-        ck_assert(UA_Guid_equal(&pds1->fields.tqh_first->fieldMetaData.dataSetFieldId, &fieldConfig.field.variable.dataSetFieldId));
+        ck_assert(UA_Guid_equal(&pds1->dataSetMetaData.fields[0].dataSetFieldId, &fieldConfig.field.variable.dataSetFieldId));
 
         UA_DataSetFieldConfig_clear(&fieldConfigCopy);
     } END_TEST
@@ -1014,11 +1014,12 @@ START_TEST(RawFieldsMatchTheMetadataType) {
     UA_NodeId *source = &field->config.field.variable.publishParameters.publishedVariable;
     UA_NodeId_clear(source);
     *source = node;
-    UA_NodeId_clear(&field->fieldMetaData.dataType);
-    ck_assert_uint_eq(UA_NodeId_copy(&metaType->typeId, &field->fieldMetaData.dataType),
+    UA_FieldMetaData *fmd = &pds->dataSetMetaData.fields[0];
+    UA_NodeId_clear(&fmd->dataType);
+    ck_assert_uint_eq(UA_NodeId_copy(&metaType->typeId, &fmd->dataType),
                       UA_STATUSCODE_GOOD);
-    field->fieldMetaData.builtInType = cases[_i].builtInType;
-    field->fieldMetaData.valueRank = UA_VALUERANK_SCALAR;
+    fmd->builtInType = cases[_i].builtInType;
+    fmd->valueRank = UA_VALUERANK_SCALAR;
     ctx.dsw->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
 
     UA_DataSetMessage dsm;

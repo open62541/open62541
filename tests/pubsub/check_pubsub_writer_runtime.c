@@ -613,6 +613,39 @@ START_TEST(WriterRestartAfterStackFailure) {
     clearCapture(&restart);
 } END_TEST
 
+/* A bad RawData read must use the declared type at the field's current
+ * position, even after removing a preceding field of a different type. */
+START_TEST(RawDataFallbackAfterFieldRemoval) {
+    UA_WriterGroup *wg = createPublisher(1, 0);
+    UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
+    writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
+    UA_PublishedDataSet *pds = writer->connectedDataSet;
+    UA_NodeId first = TAILQ_FIRST(&pds->fields)->identifier;
+    UA_DataSetFieldConfig field;
+    memset(&field, 0, sizeof(field));
+    field.field.variable.publishParameters.publishedVariable =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN);
+    /* Executable is unavailable on a Variable. */
+    field.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_EXECUTABLE;
+    ck_assert_uint_eq(UA_Server_addDataSetField(server, pds->head.identifier, &field, NULL).result,
+                      UA_STATUSCODE_GOOD);
+    for(size_t count = 2; count > 0; count--) {
+        UA_DataSetMessage msg;
+        lockServer(server);
+        UA_StatusCode res = UA_DataSetWriter_sampleKeyFrame(getPSM(server), writer, &msg);
+        unlockServer(server);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(msg.fieldCount, count);
+        UA_Variant *value = &msg.data.keyFrameFields[count - 1].value;
+        ck_assert(UA_Variant_hasScalarType(value, &UA_TYPES[UA_TYPES_UINT32]));
+        ck_assert_uint_eq(*(UA_UInt32*)value->data, 0);
+        UA_DataSetMessage_clear(&msg);
+        if(count == 2)
+            ck_assert_uint_eq(UA_Server_removeDataSetField(server, first).result,
+                              UA_STATUSCODE_GOOD);
+    }
+} END_TEST
+
 START_TEST(DeltaHistoryLifetime) {
     server->config.pubSubConfig.enableDeltaFrames = true;
     UA_WriterGroup *wg = createPublisher(1, 0);
@@ -1223,7 +1256,8 @@ START_TEST(RemoveFailedWriter) {
     UA_NodeId *variable = &field->config.field.variable.publishParameters.publishedVariable;
     UA_NodeId_clear(variable);
     *variable = UA_NODEID_NUMERIC(1, 999999);
-    field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
+    failing->connectedDataSet->dataSetMetaData.fields[0].dataType =
+        UA_NODEID_NUMERIC(1, 999999);
     failing->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
     if(_i > 2)
         sibling->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
@@ -1793,9 +1827,9 @@ disableConnectionDuringSecondRead(UA_Server *s, const UA_NodeId *sessionId, void
 START_TEST(PauseAfterFailedSample) {
     UA_WriterGroup *wg = createPublisher(2, 0);
     UA_DataSetWriter *writer = LIST_FIRST(&wg->writers);
-    UA_DataSetField *field = TAILQ_FIRST(&writer->connectedDataSet->fields);
-    field->fieldMetaData.builtInType = 0;
-    field->fieldMetaData.dataType = UA_NODEID_NUMERIC(1, 999999);
+    UA_FieldMetaData *field = &writer->connectedDataSet->dataSetMetaData.fields[0];
+    field->builtInType = 0;
+    field->dataType = UA_NODEID_NUMERIC(1, 999999);
     writer->config.dataSetFieldContentMask = UA_DATASETFIELDCONTENTMASK_RAWDATA;
     wg->linkedConnection->head.state = UA_PUBSUBSTATE_OPERATIONAL;
     sendingConnection = wg->linkedConnection->head.identifier;
@@ -2153,6 +2187,7 @@ int main(void) {
     tcase_add_loop_test(tc, DisableDuringFailedSend, 0, 4);
     tcase_add_loop_test(tc, PauseAfterFailedSample, 0, 2);
     tcase_add_test(tc, WriterRestartAfterStackFailure);
+    tcase_add_test(tc, RawDataFallbackAfterFieldRemoval);
     tcase_add_loop_test(tc, DeltaHistoryLifetime, 0, 3);
     tcase_add_loop_test(tc, DeltaFrameSizeBoundary, 0, 2);
     tcase_add_loop_test(tc, UnassignedWriterSizes, 0, 2);

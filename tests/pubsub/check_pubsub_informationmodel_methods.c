@@ -3137,6 +3137,10 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
         attr, NULL, NULL), UA_STATUSCODE_GOOD);
     variable.publishedVariable = UA_NODEID_NUMERIC(1, 9001);
     variable.attributeId = UA_ATTRIBUTEID_VALUE;
+    variable.samplingIntervalHint = 50;
+    variable.deadbandType = UA_DEADBANDTYPE_ABSOLUTE;
+    variable.deadbandValue = 0.5;
+    UA_Variant_setScalar(&variable.substituteValue, &initial, &UA_TYPES[UA_TYPES_DOUBLE]);
     UA_FieldMetaData field = {0};
     field.name = UA_STRING("Clock");
     field.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_DOUBLE);
@@ -3158,6 +3162,13 @@ START_TEST(PublishedItemsTemplatePreservesContract) {
     UA_NodeId id = UA_NODEID_NULL;
     UA_AddPublishedDataSetResult result = UA_Server_addPublishedDataSet(server, &config, &id);
     ck_assert_uint_eq(result.addResult, UA_STATUSCODE_GOOD);
+    UA_Variant published = {0};
+    ck_assert_uint_eq(UA_Server_readObjectProperty(server, id, UA_QUALIFIEDNAME(0, "PublishedData"),
+                                                  &published), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&published, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]));
+    ck_assert_uint_eq(published.arrayLength, 1);
+    ck_assert(UA_PublishedVariableDataType_equal(&variable, (UA_PublishedVariableDataType*)published.data));
+    UA_Variant_clear(&published);
     UA_DataSetMetaDataType actual = {0};
     ck_assert_uint_eq(UA_Server_getPublishedDataSetMetaData(server, id, &actual), UA_STATUSCODE_GOOD);
     ck_assert(UA_equal(&actual, metadata, &UA_TYPES[UA_TYPES_DATASETMETADATATYPE]));

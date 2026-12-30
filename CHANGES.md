@@ -72,6 +72,14 @@ a component that is still being registered returns BadInvalidState.
 Computing the offsets of a WriterGroup returns BadInvalidState if a callback
 changes the configuration of the publishers or removes a component.
 
+### PublishedDataSet fields
+
+The NodeId of a DataSetField is now always generated. Use the identifier
+returned by `UA_Server_addDataSetField`.
+
+The fields of a template have to match the type and ArrayDimensions of their
+variables. A PublishedDataSet has at most 65535 fields.
+
 ### Removing PubSub components
 
 Removal asks for the approval of all affected components before disabling them.

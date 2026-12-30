@@ -21,52 +21,46 @@ void
 UA_DataSetField_delete(UA_DataSetField *field) {
     UA_DataSetFieldConfig_clear(&field->config);
     UA_NodeId_clear(&field->identifier);
-    UA_NodeId_clear(&field->publishedDataSet);
-    UA_FieldMetaData_clear(&field->fieldMetaData);
     UA_free(field);
 }
 
-UA_StatusCode
-UA_PublishedDataSetConfig_copy(const UA_PublishedDataSetConfig *src,
-                               UA_PublishedDataSetConfig *dst) {
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    memcpy(dst, src, sizeof(UA_PublishedDataSetConfig));
-    res |= UA_String_copy(&src->name, &dst->name);
-    res |= UA_NodeId_copy(&src->sessionId, &dst->sessionId);
-    switch(src->publishedDataSetType) {
-        case UA_PUBSUB_DATASET_PUBLISHEDITEMS:
-            /* no additional items */
-            break;
-
-        case UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE:
-            if(src->config.itemsTemplate.variablesToAddSize > 0) {
-                dst->config.itemsTemplate.variablesToAdd = (UA_PublishedVariableDataType *)
-                    UA_calloc(src->config.itemsTemplate.variablesToAddSize,
-                              sizeof(UA_PublishedVariableDataType));
-                if(!dst->config.itemsTemplate.variablesToAdd) {
-                    res = UA_STATUSCODE_BADOUTOFMEMORY;
-                    break;
-                }
-                dst->config.itemsTemplate.variablesToAddSize =
-                    src->config.itemsTemplate.variablesToAddSize;
-            }
-
-            for(size_t i = 0; i < src->config.itemsTemplate.variablesToAddSize; i++) {
-                res |= UA_PublishedVariableDataType_copy(&src->config.itemsTemplate.variablesToAdd[i],
-                                                         &dst->config.itemsTemplate.variablesToAdd[i]);
-            }
-            res |= UA_DataSetMetaDataType_copy(&src->config.itemsTemplate.metaData,
-                                               &dst->config.itemsTemplate.metaData);
-            break;
-
-        default:
-            res = UA_STATUSCODE_BADINVALIDARGUMENT;
-            break;
-    }
-
+/* Templates describe the initial fields. The live fields and metadata own
+ * the resulting contract, so keep only the common settings on the DataSet. */
+static UA_StatusCode
+copyDataSetSettings(const UA_PublishedDataSetConfig *src, UA_PublishedDataSetConfig *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->publishedDataSetType = src->publishedDataSetType;
+    dst->context = src->context;
+    UA_StatusCode res = UA_String_copy(&src->name, &dst->name);
+    UA_CHECK_STATUS(res, return res);
+    res = UA_NodeId_copy(&src->sessionId, &dst->sessionId);
     if(res != UA_STATUSCODE_GOOD)
-        UA_PublishedDataSetConfig_clear(dst);
+        UA_String_clear(&dst->name);
     return res;
+}
+
+UA_StatusCode
+UA_PublishedDataSet_getPublishedVariables(const UA_PublishedDataSet *pds, size_t *size,
+                                          UA_PublishedVariableDataType **variables) {
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE];
+    size_t count = pds->dataSetMetaData.fieldsSize;
+    UA_PublishedVariableDataType *vars = (UA_PublishedVariableDataType*)UA_Array_new(count, type);
+    if(!vars)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
+    size_t i = 0;
+    const UA_DataSetField *field;
+    TAILQ_FOREACH(field, &pds->fields, listEntry) {
+        UA_StatusCode res = UA_PublishedVariableDataType_copy(
+            &field->config.field.variable.publishParameters, &vars[i++]);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_Array_delete(vars, count, type);
+            return res;
+        }
+    }
+    *variables = vars;
+    *size = count;
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_PublishedDataSet *
@@ -95,51 +89,24 @@ UA_PublishedDataSet_findByName(UA_PubSubManager *psm, const UA_String name) {
 
 void
 UA_PublishedDataSetConfig_clear(UA_PublishedDataSetConfig *pdsConfig) {
-    /* delete pds config */
     UA_String_clear(&pdsConfig->name);
     UA_NodeId_clear(&pdsConfig->sessionId);
-    switch (pdsConfig->publishedDataSetType){
-        case UA_PUBSUB_DATASET_PUBLISHEDITEMS:
-            /* no additional items */
-            break;
-        case UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE:
-            if(pdsConfig->config.itemsTemplate.variablesToAddSize > 0){
-                for(size_t i = 0; i < pdsConfig->config.itemsTemplate.variablesToAddSize; i++){
-                    UA_PublishedVariableDataType_clear(&pdsConfig->config.itemsTemplate.variablesToAdd[i]);
-                }
-                UA_free(pdsConfig->config.itemsTemplate.variablesToAdd);
-            }
-            UA_DataSetMetaDataType_clear(&pdsConfig->config.itemsTemplate.metaData);
-            break;
-        default:
-            break;
+    if(pdsConfig->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
+        UA_PublishedDataItemsTemplateConfig *t = &pdsConfig->config.itemsTemplate;
+        UA_Array_delete(t->variablesToAdd, t->variablesToAddSize,
+                        &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+        UA_DataSetMetaDataType_clear(&t->metaData);
     }
+    memset(pdsConfig, 0, sizeof(*pdsConfig));
 }
 
-/* The fieldMetaData variable has to be cleaned up external in case of an error */
+/* Read the live type and shape for ordinary fields and template validation.
+ * File imports also check that the source attributes are readable, but keep
+ * the complete serialized layout supplied by the engineering tool. */
 static UA_StatusCode
-generateFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
-                      UA_DataSetField *field) {
-    if(field->config.dataSetFieldType != UA_PUBSUB_DATASETFIELD_VARIABLE)
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-
-    UA_FieldMetaData *fmd = &field->fieldMetaData;
-    const UA_DataSetVariableConfig *var = &field->config.field.variable;
-
-    /* Name */
-    UA_StatusCode res = UA_String_copy(&var->fieldNameAlias, &fmd->name);
-    UA_CHECK_STATUS(res, return res);
-
-    /* Description */
-    res = UA_LocalizedText_copy(&var->description, &fmd->description);
-    UA_CHECK_STATUS(res, return res);
-
-    /* FieldFlags */
-    if(var->promotedField)
-        fmd->fieldFlags = UA_DATASETFIELDFLAGS_PROMOTEDFIELD;
-    else
-        fmd->fieldFlags = UA_DATASETFIELDFLAGS_NONE;
-
+readFieldType(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+              const UA_DataSetVariableConfig *var, UA_FieldMetaData *fmd) {
+    UA_StatusCode res;
     /* DataType */
     res = readAttribute(psm->drv.server, &var->publishParameters.publishedVariable,
                         UA_ATTRIBUTEID_DATATYPE, &fmd->dataType);
@@ -203,11 +170,25 @@ generateFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
     value.arrayLength = 0;
     UA_Variant_clear(&value);
 
+    return UA_STATUSCODE_GOOD;
+}
+
+/* Complete a new field's metadata only for a local append. */
+static UA_StatusCode
+completeFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                      UA_DataSetVariableConfig *var, UA_FieldMetaData *fmd) {
+    UA_StatusCode res = UA_String_copy(&var->fieldNameAlias, &fmd->name);
+    UA_CHECK_STATUS(res, return res);
+    res = UA_LocalizedText_copy(&var->description, &fmd->description);
+    UA_CHECK_STATUS(res, return res);
+    if(var->promotedField)
+        fmd->fieldFlags = UA_DATASETFIELDFLAGS_PROMOTEDFIELD;
+
     /* MaxStringLength */
-    if(field->config.field.variable.maxStringLength > 0) {
+    if(var->maxStringLength > 0) {
         if(fmd->builtInType - 1 == UA_DATATYPEKIND_BYTESTRING ||
            fmd->builtInType - 1 == UA_DATATYPEKIND_STRING) {
-            fmd->maxStringLength = field->config.field.variable.maxStringLength;
+            fmd->maxStringLength = var->maxStringLength;
         } else {
             UA_LOG_ERROR_PUBSUB(psm->logging, pds,
                                 "PubSub meta data generation: MaxStringLength with "
@@ -215,195 +196,214 @@ generateFieldMetaData(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
         }
     }
 
-    /* DataSetFieldId */
-    if(!UA_Guid_equal(&var->dataSetFieldId, &UA_GUID_NULL)) {
-        fmd->dataSetFieldId = var->dataSetFieldId;
-    } else {
-        fmd->dataSetFieldId = UA_PubSubManager_generateUniqueGuid(psm);
-    }
-
-    /* Properties */
-    fmd->properties = NULL;
-    fmd->propertiesSize = 0;
+    if(UA_Guid_equal(&var->dataSetFieldId, &UA_GUID_NULL))
+        var->dataSetFieldId = UA_PubSubManager_generateUniqueGuid(psm);
+    fmd->dataSetFieldId = var->dataSetFieldId;
 
     return UA_STATUSCODE_GOOD;
 }
 
+static UA_UInt32
+currentVersionTime(UA_PubSubManager *psm) {
+    UA_EventLoop *el = psm->drv.server->config.eventLoop;
+    return UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
+}
+
+/* Sampling can continue after the configuring session closes. Check the
+ * caller's access even when an existing template needs no new fields. */
+static UA_StatusCode
+checkPublishedVariable(UA_Server *server, const UA_PublishedVariableDataType *source) {
+    if(currentSession(server) == &server->adminSession)
+        return UA_STATUSCODE_GOOD;
+    UA_ReadValueId item;
+    UA_ReadValueId_init(&item);
+    item.nodeId = source->publishedVariable;
+    item.attributeId = source->attributeId;
+    item.indexRange = source->indexRange;
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    readNoAsync(server, UA_TIMESTAMPSTORETURN_NEITHER, &item, &dv);
+    UA_StatusCode res = dv.hasStatus ? dv.status : UA_STATUSCODE_GOOD;
+    UA_DataValue_clear(&dv);
+    return UA_StatusCode_isBad(res) ? res : UA_STATUSCODE_GOOD;
+}
+
+/* A schema without ArrayDimensions leaves the lengths open */
+static UA_Boolean
+compatibleFieldType(const UA_FieldMetaData *schema, const UA_FieldMetaData *actual) {
+    return UA_NodeId_equal(&schema->dataType, &actual->dataType) &&
+        schema->builtInType == actual->builtInType &&
+        compatibleValueRanks(schema->valueRank, actual->valueRank) &&
+        (schema->arrayDimensionsSize == 0 ||
+         compatibleArrayDimensions(actual->arrayDimensionsSize, actual->arrayDimensions,
+                                   schema->arrayDimensionsSize, schema->arrayDimensions));
+}
+
+/* Prepare a detached field. Source reads may call back into the server and
+ * edit the same DataSet. Do not reserve a position or a version here. */
+static UA_StatusCode
+prepareField(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+             const UA_DataSetFieldConfig *config, const UA_FieldMetaData *schema,
+             UA_FieldMetaData *entry, UA_DataSetField **out) {
+    if(config->dataSetFieldType != UA_PUBSUB_DATASETFIELD_VARIABLE)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    UA_StatusCode res =
+        checkPublishedVariable(psm->drv.server, &config->field.variable.publishParameters);
+    UA_CHECK_STATUS(res, return res);
+
+    UA_DataSetField *field = (UA_DataSetField*)UA_calloc(1, sizeof(UA_DataSetField));
+    if(!field)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    res = UA_DataSetFieldConfig_copy(config, &field->config);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_free(field);
+        return res;
+    }
+
+    UA_DataSetVariableConfig *var = &field->config.field.variable;
+    res = readFieldType(psm, pds, var, entry);
+    if(res == UA_STATUSCODE_GOOD) {
+        if(!schema)
+            res = completeFieldMetaData(psm, pds, var, entry);
+        else if(pds->config.publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE &&
+                !compatibleFieldType(schema, entry)) {
+            UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                         "PublishedDataSet \"%S\": The metadata of the field \"%S\" "
+                         "does not match its variable", pds->config.name, schema->name);
+            res = UA_STATUSCODE_BADTYPEMISMATCH;
+        }
+    }
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_DataSetField_delete(field);
+        return res;
+    }
+
+    /* Runtime handles are independent of shared or missing schema FieldIds. */
+    field->identifier = UA_NODEID_GUID(1, UA_PubSubManager_generateUniqueGuid(psm));
+    *out = field;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+linkField(UA_PublishedDataSet *pds, UA_DataSetField *field) {
+    field->publishedDataSet = pds;
+    TAILQ_INSERT_TAIL(&pds->fields, field, listEntry);
+    if(field->config.field.variable.promotedField)
+        pds->promotedFieldsCount++;
+}
+
+static UA_StatusCode
+canAppendField(const UA_PubSubManager *psm, const UA_PublishedDataSet *pds) {
+    if(pds->configurationFreezeCounter) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                              "Adding DataSetField failed: PublishedDataSet already in use");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+    /* The field count is encoded as a UInt16. Part 14 names Bad_TooManyVariables
+     * for AddVariables, but StatusCode.csv assigns it no wire value. */
+    if(pds->dataSetMetaData.fieldsSize >= UA_UINT16_MAX) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                              "Adding DataSetField failed: Too many fields");
+        return UA_STATUSCODE_BADOUTOFRANGE;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_DataSetFieldResult
-UA_DataSetField_create(UA_PubSubManager *psm, const UA_NodeId publishedDataSet,
+UA_DataSetField_create(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
                        const UA_DataSetFieldConfig *fieldConfig,
-                       UA_NodeId *fieldIdentifier) {
-    UA_DataSetFieldResult result;
-    memset(&result, 0, sizeof(UA_DataSetFieldResult));
+                       UA_DataSetField **out) {
+    UA_DataSetFieldResult result = {0};
     if(!fieldConfig) {
         result.result = UA_STATUSCODE_BADINVALIDARGUMENT;
         return result;
     }
-
-    UA_PublishedDataSet *currDS =
-        UA_PublishedDataSet_find(psm, publishedDataSet);
-    if(!currDS) {
-        result.result = UA_STATUSCODE_BADNOTFOUND;
-        return result;
-    }
-
-    if(currDS->configurationFreezeCounter > 0) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, currDS,
-                              "Adding DataSetField failed: PublishedDataSet already in use");
-        result.result = UA_STATUSCODE_BADCONFIGURATIONERROR;
-        return result;
-    }
-
-    if(currDS->config.publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
-       currDS->config.publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
-        result.result = UA_STATUSCODE_BADNOTIMPLEMENTED;
-        return result;
-    }
-
-    /* Sampling can continue after the configuring session closes. */
-    if(currentSession(psm->drv.server) != &psm->drv.server->adminSession &&
-       fieldConfig->dataSetFieldType == UA_PUBSUB_DATASETFIELD_VARIABLE) {
-        const UA_PublishedVariableDataType *source = &fieldConfig->field.variable.publishParameters;
-        UA_ReadValueId item;
-        UA_ReadValueId_init(&item);
-        item.nodeId = source->publishedVariable;
-        item.attributeId = source->attributeId;
-        item.indexRange = source->indexRange;
-        UA_DataValue dv;
-        UA_DataValue_init(&dv);
-        readNoAsync(psm->drv.server, UA_TIMESTAMPSTORETURN_NEITHER, &item, &dv);
-        result.result = dv.hasStatus ? dv.status : UA_STATUSCODE_GOOD;
-        UA_DataValue_clear(&dv);
-        if(UA_StatusCode_isBad(result.result))
-            return result;
-    }
-
-    UA_DataSetField *newField = (UA_DataSetField*)UA_calloc(1, sizeof(UA_DataSetField));
-    if(!newField) {
-        result.result = UA_STATUSCODE_BADINTERNALERROR;
-        return result;
-    }
-
-    result.result = UA_DataSetFieldConfig_copy(fieldConfig, &newField->config);
-    if(result.result != UA_STATUSCODE_GOOD) {
-        UA_free(newField);
-        return result;
-    }
-
-    result.result = UA_NodeId_copy(&currDS->head.identifier, &newField->publishedDataSet);
-    if(result.result != UA_STATUSCODE_GOOD) {
-        UA_DataSetField_delete(newField);
-        return result;
-    }
-
-    /* Initialize the field metadata. Also generates a FieldId, if not given in config */
-    result.result = generateFieldMetaData(psm, currDS, newField);
-    if(result.result != UA_STATUSCODE_GOOD) {
-        UA_DataSetField_delete(newField);
-        return result;
-    }
-
-    /* Append to the metadata fields array. Point of last return. */
-    result.result = UA_Array_appendCopy((void**)&currDS->dataSetMetaData.fields,
-                                        &currDS->dataSetMetaData.fieldsSize,
-                                        &newField->fieldMetaData,
-                                        &UA_TYPES[UA_TYPES_FIELDMETADATA]);
-    if(result.result != UA_STATUSCODE_GOOD) {
-        UA_DataSetField_delete(newField);
-        return result;
-    }
-
-    /* Copy the identifier from the metadata. Cannot fail with a guid NodeId. */
-    newField->identifier = UA_NODEID_GUID(1, newField->fieldMetaData.dataSetFieldId);
-    if(fieldIdentifier)
-        UA_NodeId_copy(&newField->identifier, fieldIdentifier);
-
-    /* Register the field. The order of DataSetFields should be the same in both
-     * creating and publishing. So adding DataSetFields at the the end of the
-     * DataSets using the TAILQ structure. */
-    TAILQ_INSERT_TAIL(&currDS->fields, newField, listEntry);
-    currDS->fieldSize++;
-    psm->configChanges++;
-
-    if(newField->config.field.variable.promotedField)
-        currDS->promotedFieldsCount++;
-
-    /* Update major version of parent published data set */
-    UA_EventLoop *el = psm->drv.server->config.eventLoop;
-    currDS->dataSetMetaData.configurationVersion.majorVersion =
-        UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
-
-    result.configurationVersion.majorVersion =
-        currDS->dataSetMetaData.configurationVersion.majorVersion;
-    result.configurationVersion.minorVersion =
-        currDS->dataSetMetaData.configurationVersion.minorVersion;
-
-    return result;
-}
-
-UA_DataSetFieldResult
-UA_DataSetField_remove(UA_PubSubManager *psm, UA_DataSetField *currentField) {
-    UA_DataSetFieldResult result;
-    memset(&result, 0, sizeof(UA_DataSetFieldResult));
-
-    if(!currentField) {
-        result.result = UA_STATUSCODE_BADNOTFOUND;
-        return result;
-    }
-
-    UA_PublishedDataSet *pds =
-        UA_PublishedDataSet_find(psm, currentField->publishedDataSet);
     if(!pds) {
         result.result = UA_STATUSCODE_BADNOTFOUND;
         return result;
     }
-
-    if(pds->configurationFreezeCounter > 0) {
-        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
-                              "Remove DataSetField failed: PublishedDataSet is in use");
-        result.result = UA_STATUSCODE_BADCONFIGURATIONERROR;
+    if(pds->config.publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
+       pds->config.publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
+        result.result = UA_STATUSCODE_BADNOTIMPLEMENTED;
         return result;
     }
 
-    /* Reduce the counters before the config is cleaned up */
-    if(currentField->config.field.variable.promotedField)
-        pds->promotedFieldsCount--;
+    result.result = canAppendField(psm, pds);
+    UA_CHECK_STATUS(result.result, return result);
 
-    /* Remove field from DataSetMetaData */
-    pds->dataSetMetaData.fieldsSize--;
-    if(pds->dataSetMetaData.fieldsSize == 0) {
-        UA_FieldMetaData_delete(pds->dataSetMetaData.fields);
-        pds->dataSetMetaData.fields = NULL;
-    } else {
-        /* Clear entry and move later fields to fill the gap */
-        size_t i = 0;
-        for(; i < pds->dataSetMetaData.fieldsSize + 1; i++) {
-            if(UA_Guid_equal(&currentField->fieldMetaData.dataSetFieldId,
-                             &pds->dataSetMetaData.fields[i].dataSetFieldId))
-                break;
-        }
-        UA_FieldMetaData_clear(&pds->dataSetMetaData.fields[i]);
-        for(; i < pds->dataSetMetaData.fieldsSize; i++) {
-            pds->dataSetMetaData.fields[i] = pds->dataSetMetaData.fields[i+1];
-        }
+    UA_FieldMetaData entry;
+    UA_FieldMetaData_init(&entry);
+    UA_DataSetField *field = NULL;
+    /* The source read can re-enter PubSub, edit the DataSet and remove it */
+    result.result = prepareField(psm, pds, fieldConfig, NULL, &entry, &field);
+    if(result.result != UA_STATUSCODE_GOOD) {
+        UA_FieldMetaData_clear(&entry);
+        return result;
     }
 
-    /* Remove */
-    pds->fieldSize--;
-    TAILQ_REMOVE(&pds->fields, currentField, listEntry);
-    UA_PubSubManager_addDeletedField(psm, currentField);
-
-    /* Update major version of PublishedDataSet */
-    UA_EventLoop *el = psm->drv.server->config.eventLoop;
-    pds->dataSetMetaData.configurationVersion.majorVersion =
-        UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
-
-    result.configurationVersion.majorVersion =
-        pds->dataSetMetaData.configurationVersion.majorVersion;
-    result.configurationVersion.minorVersion =
-        pds->dataSetMetaData.configurationVersion.minorVersion;
-
+    /* Recheck the live limits after all source callbacks */
+    UA_DataSetMetaDataType *md = &pds->dataSetMetaData;
+    result.result = pds->head.deleteFlag ?
+        UA_STATUSCODE_BADNOTFOUND : canAppendField(psm, pds);
+    if(result.result == UA_STATUSCODE_GOOD)
+        result.result = UA_Array_append((void**)&md->fields, &md->fieldsSize,
+                                        &entry, &UA_TYPES[UA_TYPES_FIELDMETADATA]);
+    if(result.result != UA_STATUSCODE_GOOD) {
+        UA_FieldMetaData_clear(&entry);
+        UA_DataSetField_delete(field);
+        return result;
+    }
+    linkField(pds, field);
+    psm->configChanges++;
+    md->configurationVersion.majorVersion = currentVersionTime(psm);
+    result.configurationVersion = md->configurationVersion;
+    if(out)
+        *out = field;
     return result;
+}
+
+UA_StatusCode
+UA_PublishedDataSet_removeFields(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                                 UA_DataSetField *single, const UA_Boolean *selected) {
+    UA_assert((single != NULL) != (selected != NULL));
+    if(pds->configurationFreezeCounter > 0) {
+        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                              "Remove DataSetField failed: PublishedDataSet is in use");
+        return UA_STATUSCODE_BADCONFIGURATIONERROR;
+    }
+
+    UA_DataSetMetaDataType *md = &pds->dataSetMetaData;
+
+    /* FieldIds can repeat. Walk the original positions once and move the
+     * surviving metadata in publication order, without allocating. */
+    size_t src = 0, dst = 0;
+    UA_DataSetField *field, *next;
+    TAILQ_FOREACH_SAFE(field, &pds->fields, listEntry, next) {
+        if(selected ? selected[src] : field == single) {
+            single = NULL;
+            UA_FieldMetaData_clear(&md->fields[src]);
+            if(field->config.field.variable.promotedField)
+                pds->promotedFieldsCount--;
+            TAILQ_REMOVE(&pds->fields, field, listEntry);
+            UA_PubSubManager_addDeletedField(psm, field);
+        } else {
+            if(dst != src)
+                md->fields[dst] = md->fields[src];
+            dst++;
+        }
+        src++;
+    }
+    UA_assert(src == md->fieldsSize);
+    if(dst == src)
+        return UA_STATUSCODE_GOOD;
+    md->fieldsSize = dst;
+    if(dst == 0) {
+        UA_free(md->fields);
+        md->fields = NULL;
+    }
+
+    md->configurationVersion.majorVersion = currentVersionTime(psm);
+    return UA_STATUSCODE_GOOD;
 }
 
 UA_StatusCode
@@ -521,105 +521,118 @@ UA_PubSubDataSetField_sampleValue(UA_PubSubManager *psm, UA_DataSetField *field,
     }
 }
 
+/* Construct the fields in schema order before registration. A failed
+ * construction is cleared with the rest of the private DataSet. */
+static UA_StatusCode
+initPublishedItems(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                   const UA_PublishedDataItemsTemplateConfig *items) {
+    const UA_DataSetMetaDataType *metadata = &items->metaData;
+    size_t count = items->variablesToAddSize;
+    if(count > UA_UINT16_MAX)
+        return UA_STATUSCODE_BADOUTOFRANGE;
+    if(count != metadata->fieldsSize || (count && (!items->variablesToAdd || !metadata->fields)))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    for(size_t i = 0; i < count; i++) {
+        const UA_FieldMetaData *schema = &metadata->fields[i];
+        UA_DataSetFieldConfig fc;
+        memset(&fc, 0, sizeof(fc));
+        fc.field.variable.dataSetFieldId = schema->dataSetFieldId;
+        fc.field.variable.configurationVersion = metadata->configurationVersion;
+        fc.field.variable.fieldNameAlias = schema->name;
+        fc.field.variable.description = schema->description;
+        fc.field.variable.promotedField =
+            (schema->fieldFlags & UA_DATASETFIELDFLAGS_PROMOTEDFIELD) != 0;
+        fc.field.variable.maxStringLength = schema->maxStringLength;
+        fc.field.variable.publishParameters = items->variablesToAdd[i];
+        UA_FieldMetaData actual;
+        UA_FieldMetaData_init(&actual);
+        UA_DataSetField *field;
+        UA_StatusCode res = prepareField(psm, pds, &fc, schema, &actual, &field);
+        UA_FieldMetaData_clear(&actual);
+        UA_CHECK_STATUS(res, return res);
+        linkField(pds, field);
+    }
+    return UA_DataSetMetaDataType_copy(metadata, &pds->dataSetMetaData);
+}
+
+/* The component head and registration belong to the live DataSet. Only the
+ * fields, settings and metadata are replaced by a configuration update. */
+static void
+clearDataSetContent(UA_PublishedDataSet *pds) {
+    UA_DataSetField *field, *tmpField;
+    TAILQ_FOREACH_SAFE(field, &pds->fields, listEntry, tmpField) {
+        TAILQ_REMOVE(&pds->fields, field, listEntry);
+        UA_DataSetField_delete(field);
+    }
+    UA_PublishedDataSetConfig_clear(&pds->config);
+    UA_DataSetMetaDataType_clear(&pds->dataSetMetaData);
+}
+
+/* Prepare a private DataSet. On failure the caller clears the partial content. */
+static UA_StatusCode
+initDataSetContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                   const UA_PublishedDataSetConfig *config,
+                   const UA_PublishedDataItemsTemplateConfig *items) {
+    memset(pds, 0, sizeof(*pds));
+    TAILQ_INIT(&pds->fields);
+    if(config->publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
+       config->publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
+        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
+                     "PublishedDataSet \"%S\": Unsupported PublishedDataSet type",
+                     config->name);
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    }
+
+    UA_StatusCode res = copyDataSetSettings(config, &pds->config);
+    UA_CHECK_STATUS(res, return res);
+    if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE)
+        items = &config->config.itemsTemplate;
+    if(items)
+        return initPublishedItems(psm, pds, items);
+
+    /* Plain PublishedItems start with an empty schema named after the DataSet. */
+    pds->dataSetMetaData.configurationVersion.majorVersion = currentVersionTime(psm);
+    pds->dataSetMetaData.configurationVersion.minorVersion =
+        pds->dataSetMetaData.configurationVersion.majorVersion;
+    pds->dataSetMetaData.description = UA_LOCALIZEDTEXT_ALLOC("", "");
+    return UA_String_copy(&config->name, &pds->dataSetMetaData.name);
+}
+
 UA_AddPublishedDataSetResult
-UA_PublishedDataSet_create(UA_PubSubManager *psm,
-                           const UA_PublishedDataSetConfig *publishedDataSetConfig,
-                           UA_NodeId *pdsIdentifier) {
+UA_PublishedDataSet_create(UA_PubSubManager *psm, const UA_PublishedDataSetConfig *config,
+                           const UA_PublishedDataItemsTemplateConfig *items,
+                           UA_PublishedDataSet **out) {
     UA_AddPublishedDataSetResult result = {UA_STATUSCODE_BADINVALIDARGUMENT, 0, NULL, {0, 0}};
     if(!psm) {
         result.addResult = UA_STATUSCODE_BADINTERNALERROR;
         return result;
     }
-
-    if(!publishedDataSetConfig) {
+    if(!config || UA_String_isEmpty(&config->name)) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "PublishedDataSet creation failed. No config passed in.");
+                     "PublishedDataSet creation failed. A name is required.");
         return result;
     }
 
-    if(publishedDataSetConfig->publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
-       publishedDataSetConfig->publishedDataSetType != UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "PublishedDataSet creation failed. Unsupported PublishedDataSet type.");
-        return result;
-    }
-
-    if(UA_String_isEmpty(&publishedDataSetConfig->name)) {
-        /* DataSet has to have a valid name */
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "PublishedDataSet creation failed. Invalid name.");
-        return result;
-    }
-
-    if(UA_PublishedDataSet_findByName(psm, publishedDataSetConfig->name)) {
-        /* DataSet name has to be unique in the publisher */
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "PublishedDataSet creation failed. DataSet with the same name already exists.");
-        result.addResult = UA_STATUSCODE_BADBROWSENAMEDUPLICATED;
-        return result;
-    }
-
-    /* Allocate the published dataset and attach its owned configuration. */
-    UA_PublishedDataSet *newPDS = (UA_PublishedDataSet *)
-        UA_calloc(1, sizeof(UA_PublishedDataSet));
+    UA_PublishedDataSet *newPDS = (UA_PublishedDataSet*)UA_malloc(sizeof(UA_PublishedDataSet));
     if(!newPDS) {
-        UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "PublishedDataSet creation failed. Out of Memory.");
         result.addResult = UA_STATUSCODE_BADOUTOFMEMORY;
         return result;
     }
-    TAILQ_INIT(&newPDS->fields);
-
-    newPDS->head.componentType = UA_PUBSUBCOMPONENT_PUBLISHEDDATASET;
-
-    UA_PublishedDataSetConfig *newConfig = &newPDS->config;
-
-    /* Deep copy the given connection config */
-    UA_StatusCode res = UA_PublishedDataSetConfig_copy(publishedDataSetConfig, newConfig);
-    if(res != UA_STATUSCODE_GOOD){
-        UA_free(newPDS);
+    result.addResult = initDataSetContent(psm, newPDS, config, items);
+    /* Check uniqueness after all source callbacks and before registration. */
+    if(result.addResult == UA_STATUSCODE_GOOD &&
+       UA_PublishedDataSet_findByName(psm, newPDS->config.name)) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
-                     "PublishedDataSet creation failed. Configuration copy failed.");
-        result.addResult = UA_STATUSCODE_BADINTERNALERROR;
-        return result;
+                     "PublishedDataSet creation failed. DataSet with the same name already exists.");
+        result.addResult = UA_STATUSCODE_BADBROWSENAMEDUPLICATED;
     }
-
-    /* Fill the DataSetMetaData */
-    UA_EventLoop *el = psm->drv.server->config.eventLoop;
-    result.configurationVersion.majorVersion =
-        UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
-    result.configurationVersion.minorVersion =
-        UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
-    switch(newConfig->publishedDataSetType) {
-    case UA_PUBSUB_DATASET_PUBLISHEDEVENTS_TEMPLATE:
-    case UA_PUBSUB_DATASET_PUBLISHEDEVENTS:
-        res = UA_STATUSCODE_BADNOTSUPPORTED;
-        break;
-    case UA_PUBSUB_DATASET_PUBLISHEDITEMS:
-        newPDS->dataSetMetaData.configurationVersion.majorVersion =
-            UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
-        newPDS->dataSetMetaData.configurationVersion.minorVersion =
-            UA_PubSubConfigurationVersionTimeDifference(el->dateTime_now(el));
-        newPDS->dataSetMetaData.description = UA_LOCALIZEDTEXT_ALLOC("", "");
-        newPDS->dataSetMetaData.dataSetClassId = UA_GUID_NULL;
-        res = UA_String_copy(&newConfig->name, &newPDS->dataSetMetaData.name);
-        break;
-    case UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE:
-        if(newConfig->config.itemsTemplate.metaData.fieldsSize !=
-           newConfig->config.itemsTemplate.variablesToAddSize)
-            res = UA_STATUSCODE_BADINVALIDARGUMENT;
-        break;
-    default:
-        res = UA_STATUSCODE_BADINTERNALERROR;
-    }
-
-    /* Abort? */
-    result.addResult = res;
     if(result.addResult != UA_STATUSCODE_GOOD) {
-        UA_PublishedDataSetConfig_clear(newConfig);
+        clearDataSetContent(newPDS);
         UA_free(newPDS);
         return result;
     }
+    newPDS->head.componentType = UA_PUBSUBCOMPONENT_PUBLISHEDDATASET;
+    result.configurationVersion = newPDS->dataSetMetaData.configurationVersion;
 
     /* Insert into the queue of the manager */
     TAILQ_INSERT_TAIL(&psm->publishedDataSets, newPDS, listEntry);
@@ -645,74 +658,14 @@ UA_PublishedDataSet_create(UA_PubSubManager *psm,
 
     UA_LOG_INFO_PUBSUB(psm->logging, newPDS, "DataSet created");
 
-    /* A template supplies both the field contract and the published variables.
-     * Build and validate every field before exposing the completed dataset. */
-    if(newConfig->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
-        UA_PublishedDataItemsTemplateConfig *t = &newConfig->config.itemsTemplate;
-        for(size_t i = 0; i < t->variablesToAddSize; i++) {
-            UA_FieldMetaData *metadata = &t->metaData.fields[i];
-            UA_DataSetFieldConfig fc;
-            memset(&fc, 0, sizeof(fc));
-            fc.dataSetFieldType = UA_PUBSUB_DATASETFIELD_VARIABLE;
-            fc.field.variable.fieldNameAlias = metadata->name;
-            fc.field.variable.description = metadata->description;
-            fc.field.variable.promotedField =
-                (metadata->fieldFlags & UA_DATASETFIELDFLAGS_PROMOTEDFIELD) != 0;
-            fc.field.variable.maxStringLength = metadata->maxStringLength;
-            fc.field.variable.publishParameters = t->variablesToAdd[i];
-            result.addResult = UA_DataSetField_create(psm, newPDS->head.identifier,
-                                                      &fc, NULL).result;
-            if(result.addResult != UA_STATUSCODE_GOOD)
-                break;
-            UA_DataSetField *field = TAILQ_FIRST(&newPDS->fields);
-            while(TAILQ_NEXT(field, listEntry))
-                field = TAILQ_NEXT(field, listEntry);
-            if(!UA_NodeId_equal(&metadata->dataType, &field->fieldMetaData.dataType) ||
-               metadata->builtInType != field->fieldMetaData.builtInType ||
-               (field->fieldMetaData.valueRank != UA_VALUERANK_ANY &&
-                !(field->fieldMetaData.valueRank == UA_VALUERANK_SCALAR_OR_ONE_DIMENSION &&
-                  (metadata->valueRank == UA_VALUERANK_SCALAR || metadata->valueRank == 1)) &&
-                metadata->valueRank != field->fieldMetaData.valueRank)) {
-                result.addResult = UA_STATUSCODE_BADTYPEMISMATCH;
-                break;
-            }
-            UA_FieldMetaData_clear(&field->fieldMetaData);
-            result.addResult = UA_FieldMetaData_copy(metadata, &field->fieldMetaData);
-            if(result.addResult != UA_STATUSCODE_GOOD)
-                break;
-            /* The contract's FieldId can be shared by multiple datasets.
-             * Keep the generated native component identifier globally unique. */
-        }
-        if(result.addResult == UA_STATUSCODE_GOOD) {
-            UA_DataSetMetaDataType_clear(&newPDS->dataSetMetaData);
-            result.addResult = UA_DataSetMetaDataType_copy(&t->metaData,
-                                                          &newPDS->dataSetMetaData);
-        }
-        if(result.addResult != UA_STATUSCODE_GOOD) {
-            UA_PubSubComponent_remove(psm, &newPDS->head);
-            return result;
-        }
-        result.configurationVersion = t->metaData.configurationVersion;
-    }
-
-    /* Return the created identifier */
-    if(pdsIdentifier) {
-        result.addResult = UA_NodeId_copy(&newPDS->head.identifier, pdsIdentifier);
-        if(result.addResult != UA_STATUSCODE_GOOD)
-            UA_PubSubComponent_remove(psm, &newPDS->head);
-    }
+    if(out)
+        *out = newPDS;
     return result;
 }
 
 void
 UA_PublishedDataSet_clear(UA_PublishedDataSet *pds) {
-    UA_DataSetField *field, *tmpField;
-    TAILQ_FOREACH_SAFE(field, &pds->fields, listEntry, tmpField) {
-        TAILQ_REMOVE(&pds->fields, field, listEntry);
-        UA_DataSetField_delete(field);
-    }
-    UA_PublishedDataSetConfig_clear(&pds->config);
-    UA_DataSetMetaDataType_clear(&pds->dataSetMetaData);
+    clearDataSetContent(pds);
 }
 
 UA_SubscribedDataSet *
@@ -851,8 +804,18 @@ UA_Server_getPublishedDataSetConfig(UA_Server *server, const UA_NodeId pdsId,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
     UA_PublishedDataSet *pds = UA_PublishedDataSet_find(getPSM(server), pdsId);
-    UA_StatusCode res = (pds) ?
-        UA_PublishedDataSetConfig_copy(&pds->config, config) : UA_STATUSCODE_BADNOTFOUND;
+    UA_StatusCode res = pds ? copyDataSetSettings(&pds->config, config) : UA_STATUSCODE_BADNOTFOUND;
+    if(res == UA_STATUSCODE_GOOD &&
+       config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE) {
+        /* Include fields added or removed since the original template was applied. */
+        UA_PublishedDataItemsTemplateConfig *t = &config->config.itemsTemplate;
+        res = UA_PublishedDataSet_getPublishedVariables(pds, &t->variablesToAddSize,
+                                                       &t->variablesToAdd);
+        if(res == UA_STATUSCODE_GOOD)
+            res = UA_DataSetMetaDataType_copy(&pds->dataSetMetaData, &t->metaData);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_PublishedDataSetConfig_clear(config);
+    }
     unlockServer(server);
     return res;
 }
@@ -881,23 +844,33 @@ UA_Server_addDataSetField(UA_Server *server, const UA_NodeId publishedDataSet,
         return res;
     }
     lockServer(server);
-    res = UA_DataSetField_create(getPSM(server), publishedDataSet, fieldConfig, fieldIdentifier);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, publishedDataSet);
+    UA_DataSetField *field;
+    res = UA_DataSetField_create(psm, pds, fieldConfig, &field);
+    if(res.result == UA_STATUSCODE_GOOD && fieldIdentifier)
+        *fieldIdentifier = field->identifier; /* Guid NodeId, no allocation */
     unlockServer(server);
     return res;
 }
 
 UA_DataSetFieldResult
 UA_Server_removeDataSetField(UA_Server *server, const UA_NodeId dsf) {
-    UA_DataSetFieldResult res;
+    UA_DataSetFieldResult res = {0};
     if(!server) {
-        memset(&res, 0, sizeof(UA_DataSetFieldResult));
         res.result = UA_STATUSCODE_BADINVALIDARGUMENT;
         return res;
     }
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
     UA_DataSetField *field = UA_DataSetField_find(psm, dsf);
-    res = UA_DataSetField_remove(psm, field);
+    res.result = UA_STATUSCODE_BADNOTFOUND;
+    if(field) {
+        UA_PublishedDataSet *pds = field->publishedDataSet;
+        res.result = UA_PublishedDataSet_removeFields(psm, pds, field, NULL);
+        if(res.result == UA_STATUSCODE_GOOD)
+            res.configurationVersion = pds->dataSetMetaData.configurationVersion;
+    }
     unlockServer(server);
     return res;
 }
@@ -927,16 +900,10 @@ UA_Server_addPublishedDataSet(UA_Server *server,
     }
     lockServer(server);
     UA_PubSubManager *psm = getPSM(server);
-    UA_NodeId id;
-    res = UA_PublishedDataSet_create(psm, publishedDataSetConfig, &id);
-    if(res.addResult == UA_STATUSCODE_GOOD) {
-        UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, id);
-        pds->head.registered = true;
-        if(pdsIdentifier)
-            *pdsIdentifier = id;
-        else
-            UA_NodeId_clear(&id);
-    }
+    UA_PublishedDataSet *pds;
+    res = UA_PublishedDataSet_create(psm, publishedDataSetConfig, NULL, &pds);
+    if(res.addResult == UA_STATUSCODE_GOOD)
+        res.addResult = UA_PubSubComponent_completeAdd(psm, &pds->head, pdsIdentifier);
     unlockServer(server);
     return res;
 }
@@ -1005,6 +972,17 @@ UA_Server_getSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
     return res;
 }
 
+/* Move fields in publication order and rebind them to their new owner. */
+static void
+moveFields(UA_PublishedDataSet *from, UA_PublishedDataSet *to) {
+    UA_DataSetField *field;
+    while((field = TAILQ_FIRST(&from->fields))) {
+        TAILQ_REMOVE(&from->fields, field, listEntry);
+        field->publishedDataSet = to;
+        TAILQ_INSERT_TAIL(&to->fields, field, listEntry);
+    }
+}
+
 /* Stage and validate a replacement before touching the existing dataset. */
 UA_StatusCode
 UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
@@ -1023,6 +1001,7 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
     if(!UA_String_equal(&config->name, &current->config.name)) {
         res = UA_STATUSCODE_BADINVALIDARGUMENT; goto done;
     }
+
     if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS &&
        current->config.publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS) {
         /* Keep the existing fields when only the execution session changes. */
@@ -1035,77 +1014,30 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
         goto done;
     }
 
-    /* Create a replacement under a temporary name so validation and
-     * allocation can fail without changing the live dataset. */
-    UA_PublishedDataSetConfig stagedConfig = *config;
-    char name[64];
-    UA_Guid guid = UA_Guid_random();
-    int nameLength = mp_snprintf(name, sizeof(name), "update-" UA_PRINTF_GUID_FORMAT,
-                                 UA_PRINTF_GUID_DATA(guid));
-    if(nameLength < 0 || (size_t)nameLength >= sizeof(name)) {
-        res = UA_STATUSCODE_BADINTERNALERROR;
+    /* Validate without registering another DataSet or creating model nodes. */
+    UA_PublishedDataSet staged;
+    res = initDataSetContent(psm, &staged, config, NULL);
+    /* The source reads can remove the DataSet or enable a writer */
+    if(res == UA_STATUSCODE_GOOD &&
+       (current->head.deleteFlag || current->configurationFreezeCounter))
+        res = UA_STATUSCODE_BADINVALIDSTATE;
+    if(res != UA_STATUSCODE_GOOD) {
+        clearDataSetContent(&staged);
         goto done;
     }
-    stagedConfig.name = UA_STRING(name);
-    UA_NodeId stagedId = UA_NODEID_NULL;
-    res = UA_PublishedDataSet_create(psm, &stagedConfig, &stagedId).addResult;
-    if(res != UA_STATUSCODE_GOOD)
-        goto done;
-    UA_PublishedDataSet *staged = UA_PublishedDataSet_find(psm, stagedId);
 
-    /* Prepare the new parent ids for both sets of fields before moving them. */
-    size_t count = (size_t)current->fieldSize + staged->fieldSize;
-    UA_NodeId *parents = (UA_NodeId*)UA_Array_new(count, &UA_TYPES[UA_TYPES_NODEID]);
-    if(!parents) { res = UA_STATUSCODE_BADOUTOFMEMORY; goto cleanup; }
-    for(size_t i = 0; i < count; i++) {
-        res = UA_NodeId_copy(i < current->fieldSize ? &stagedId : &id, &parents[i]);
-        if(res != UA_STATUSCODE_GOOD) {
-            UA_Array_delete(parents, count, &UA_TYPES[UA_TYPES_NODEID]);
-            goto cleanup;
-        }
-    }
-
-    /* Exchange the field lists and transfer each prepared parent id into its
-     * field. The temporary dataset takes ownership of the old fields. */
-    UA_PublishedDataSet temporary;
-    TAILQ_INIT(&temporary.fields);
+    /* Commit without allocations. Writers retain their pointer to the live
+     * DataSet and the new fields are rebound to it in publication order. */
     UA_DataSetField *field;
-    size_t index = 0;
     while((field = TAILQ_FIRST(&current->fields))) {
         TAILQ_REMOVE(&current->fields, field, listEntry);
-        UA_NodeId_clear(&field->publishedDataSet);
-        field->publishedDataSet = parents[index++];
-        TAILQ_INSERT_TAIL(&temporary.fields, field, listEntry);
+        UA_PubSubManager_addDeletedField(psm, field);
     }
-    while((field = TAILQ_FIRST(&staged->fields))) {
-        TAILQ_REMOVE(&staged->fields, field, listEntry);
-        UA_NodeId_clear(&field->publishedDataSet);
-        field->publishedDataSet = parents[index++];
-        TAILQ_INSERT_TAIL(&current->fields, field, listEntry);
-    }
-    while((field = TAILQ_FIRST(&temporary.fields))) {
-        TAILQ_REMOVE(&temporary.fields, field, listEntry);
-        TAILQ_INSERT_TAIL(&staged->fields, field, listEntry);
-    }
-    /* NodeId ownership moved into the fields. Also handle the empty-array sentinel. */
-    UA_Array_delete(parents, 0, &UA_TYPES[UA_TYPES_NODEID]);
-
-    /* Exchange configuration and metadata while preserving each dataset's
-     * name. */
-#define SWAP_DATASET_MEMBER(member, type) do { \
-    type tmp = current->member; current->member = staged->member; staged->member = tmp; \
-} while(0)
-    SWAP_DATASET_MEMBER(config, UA_PublishedDataSetConfig);
-    SWAP_DATASET_MEMBER(config.name, UA_String); /* Keep each dataset's identity. */
-    SWAP_DATASET_MEMBER(dataSetMetaData, UA_DataSetMetaDataType);
-    SWAP_DATASET_MEMBER(fieldSize, UA_UInt16);
-    SWAP_DATASET_MEMBER(promotedFieldsCount, UA_UInt16);
-#undef SWAP_DATASET_MEMBER
- cleanup:
-    /* Remove the staged dataset, which owns the old content after a
-     * successful exchange or the uncommitted replacement after a failure. */
-    UA_PubSubComponent_remove(psm, &staged->head);
-    UA_NodeId_clear(&stagedId);
+    clearDataSetContent(current);
+    current->config = staged.config;
+    current->dataSetMetaData = staged.dataSetMetaData;
+    current->promotedFieldsCount = staged.promotedFieldsCount;
+    moveFields(&staged, current);
  done:
     unlockServer(server);
     return res;

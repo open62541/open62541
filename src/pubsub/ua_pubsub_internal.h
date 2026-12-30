@@ -274,10 +274,10 @@ UA_PubSubComponentHead_clear(UA_PubSubComponentHead *psch);
 typedef struct UA_PublishedDataSet {
     UA_PubSubComponentHead head;
     TAILQ_ENTRY(UA_PublishedDataSet) listEntry;
+    /* One field per metadata entry, in publication order. */
     TAILQ_HEAD(, UA_DataSetField) fields;
     UA_PublishedDataSetConfig config;
     UA_DataSetMetaDataType dataSetMetaData;
-    UA_UInt16 fieldSize;
     UA_UInt16 promotedFieldsCount;
 
     /* The counter is required because the PDS has not state.
@@ -286,8 +286,8 @@ typedef struct UA_PublishedDataSet {
 } UA_PublishedDataSet;
 
 UA_StatusCode
-UA_PublishedDataSetConfig_copy(const UA_PublishedDataSetConfig *src,
-                               UA_PublishedDataSetConfig *dst);
+UA_PublishedDataSet_getPublishedVariables(const UA_PublishedDataSet *pds, size_t *size,
+                                          UA_PublishedVariableDataType **variables);
 
 UA_PublishedDataSet *
 UA_PublishedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
@@ -295,10 +295,12 @@ UA_PublishedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
 UA_PublishedDataSet *
 UA_PublishedDataSet_findByName(UA_PubSubManager *psm, const UA_String name);
 
+/* File imports may supply initial fields for ordinary PublishedItems. */
 UA_AddPublishedDataSetResult
 UA_PublishedDataSet_create(UA_PubSubManager *psm,
                            const UA_PublishedDataSetConfig *publishedDataSetConfig,
-                           UA_NodeId *pdsIdentifier);
+                           const UA_PublishedDataItemsTemplateConfig *items,
+                           UA_PublishedDataSet **out);
 
 UA_StatusCode
 removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
@@ -624,10 +626,7 @@ typedef struct UA_DataSetField {
     UA_DataSetFieldConfig config;
     TAILQ_ENTRY(UA_DataSetField) listEntry;
     UA_NodeId identifier;
-    UA_NodeId publishedDataSet;     /* parent pds */
-    UA_FieldMetaData fieldMetaData; /* contains the dataSetFieldId */
-    UA_UInt64 sampleCallbackId;
-    UA_Boolean sampleCallbackIsRegistered;
+    UA_PublishedDataSet *publishedDataSet; /* Non-owning parent */
 } UA_DataSetField;
 
 UA_StatusCode
@@ -640,13 +639,15 @@ UA_DataSetField_delete(UA_DataSetField *field);
 UA_DataSetField *
 UA_DataSetField_find(UA_PubSubManager *psm, const UA_NodeId id);
 
-UA_DataSetFieldResult
-UA_DataSetField_remove(UA_PubSubManager *psm, UA_DataSetField *currentField);
+/* Remove one native handle or a selection indexed by original field position. */
+UA_StatusCode
+UA_PublishedDataSet_removeFields(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                                 UA_DataSetField *single, const UA_Boolean *selected);
 
 UA_DataSetFieldResult
-UA_DataSetField_create(UA_PubSubManager *psm, const UA_NodeId publishedDataSet,
+UA_DataSetField_create(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
                        const UA_DataSetFieldConfig *fieldConfig,
-                       UA_NodeId *fieldIdentifier);
+                       UA_DataSetField **out);
 
 UA_StatusCode
 UA_PubSubField_defaultValue(UA_Server *server, const UA_FieldMetaData *fmd,
