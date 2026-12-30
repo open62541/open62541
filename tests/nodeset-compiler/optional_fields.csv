@@ -1,0 +1,5 @@
+Person,ns=2;i=3001,DataType
+Teacher,ns=2;i=3002,DataType
+Student,ns=2;i=3003,DataType
+Assistant,ns=2;i=3004,DataType
+Course,ns=2;i=3005,DataType
