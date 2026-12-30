@@ -67,6 +67,9 @@ continue to run. The rules are those of the CloseAndUpdate Method. If required,
 the update is only applied when all operations succeed.
 `UA_Server_decodePubSubConfiguration` reads the configuration from a file.
 
+The new driver `UA_PubSubConfigurationDriver_new` gives clients access with the
+standard PubSubConfiguration Object. It needs the full Namespace Zero.
+
 ### Saved PubSub configurations
 
 `UA_Server_writePubSubConfigurationToByteString` now writes a

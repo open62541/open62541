@@ -632,6 +632,10 @@ if(UA_ENABLE_PUBSUB)
         ua_add_test(pubsub/check_pubsub_activation.c)
         ua_add_test(pubsub/check_pubsub_configuration_lifecycle.c)
         ua_add_test(pubsub/check_pubsub_configuration_update.c)
+        if(UA_ENABLE_DRIVER_FILE_TRANSFER AND UA_ENABLE_PUBSUB_INFORMATIONMODEL AND
+           UA_NAMESPACE_ZERO STREQUAL "FULL")
+            ua_add_test(pubsub/check_pubsub_configuration_driver.c)
+        endif()
         target_compile_definitions(check_pubsub_configuration PRIVATE
             UA_TEST_PUBSUB_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/pubsub/")
         if(TARGET server_pubsub_file_configuration AND UNIX AND NOT CMAKE_CROSSCOMPILING)
