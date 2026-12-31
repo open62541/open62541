@@ -98,10 +98,10 @@ UA_EventLoopZephyr_removeDelayedCallback(UA_EventLoop *public_el,
                                          UA_DelayedCallback *dc) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr *)public_el;
     UA_LOCK(&el->elMutex);
-    UA_DelayedCallback **prev = &el->delayedCallbacks;
+    UA_atomic(UA_DelayedCallback *) *prev = &el->delayedCallbacks;
     while(*prev) {
         if(*prev == dc) {
-            *prev = (*prev)->next;
+            UA_atomic_store(prev, UA_atomic_load(&dc->next));
             UA_UNLOCK(&el->elMutex);
             return;
         }
@@ -121,8 +121,8 @@ processDelayed(UA_EventLoopZephyr *el) {
     /* First empty the linked list in the el. So a delayed callback can add
      * (itself) to the list. New entries are then processed during the next
      * iteration. */
-    UA_DelayedCallback *dc = el->delayedCallbacks, *next = NULL;
-    el->delayedCallbacks = NULL;
+    UA_DelayedCallback *dc = NULL, *next = NULL;
+    UA_atomic_xchg(&el->delayedCallbacks, NULL, &dc);
 
     for(; dc; dc = next) {
         next = dc->next;
