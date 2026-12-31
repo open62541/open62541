@@ -436,6 +436,61 @@ START_TEST(encryption_connect_crl_revoked) {
 }
 END_TEST
 
+/* Verify the client certificate with an (empty) CRL and forged copies of it. The
+ * copies have different signatures, as equal entries are added to the TrustList
+ * only once. */
+static UA_StatusCode
+verifyWithCrls(size_t crlsSize) {
+    UA_ByteString ca = {CRL_CA_CERT_DER_LENGTH, CRL_CA_CERT_DER_DATA};
+    UA_ByteString cert = {CRL_CLIENT_CERT_DER_LENGTH, CRL_CLIENT_CERT_DER_DATA};
+    UA_ByteString *crls = (UA_ByteString*)
+        UA_Array_new(crlsSize, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    ck_assert_ptr_ne(crls, NULL);
+    for(size_t i = 0; i < crlsSize; i++) {
+        UA_StatusCode res2 =
+            UA_ByteString_allocBuffer(&crls[i], CRL_CA_EMPTY_CRL_DER_LENGTH);
+        ck_assert_uint_eq(res2, UA_STATUSCODE_GOOD);
+        memcpy(crls[i].data, CRL_CA_EMPTY_CRL_DER_DATA, CRL_CA_EMPTY_CRL_DER_LENGTH);
+        crls[i].data[CRL_CA_EMPTY_CRL_DER_LENGTH - 2] ^= (UA_Byte)(i >> 8);
+        crls[i].data[CRL_CA_EMPTY_CRL_DER_LENGTH - 1] ^= (UA_Byte)i;
+    }
+
+    UA_TrustListDataType trustList;
+    UA_TrustListDataType_init(&trustList);
+    trustList.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES |
+        UA_TRUSTLISTMASKS_TRUSTEDCRLS;
+    trustList.trustedCertificates = &ca;
+    trustList.trustedCertificatesSize = 1;
+    trustList.trustedCrls = crls;
+    trustList.trustedCrlsSize = crlsSize;
+
+    UA_CertificateGroup group;
+    memset(&group, 0, sizeof(UA_CertificateGroup));
+    UA_NodeId groupId =
+        UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_UInt32 maxTrustListSize = 0; /* No limit */
+    UA_KeyValuePair param;
+    param.key = UA_QUALIFIEDNAME(0, "max-trust-listsize");
+    UA_Variant_setScalar(&param.value, &maxTrustListSize, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_KeyValueMap params = {1, &param};
+    UA_StatusCode res =
+        UA_CertificateGroup_Memorystore(&group, &groupId, &trustList, NULL, &params);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = group.verifyCertificate(&group, &cert);
+    group.clear(&group);
+    UA_Array_delete(crls, crlsSize, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    return res;
+}
+
+/* The signature checks of the revocation lists are bounded together with the
+ * search for the issuer. The certificate is rejected if the bound is reached. */
+START_TEST(verify_bounded_crl_signature_checks) {
+    ck_assert_uint_eq(verifyWithCrls(1), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(verifyWithCrls(1001),
+                      UA_STATUSCODE_BADCERTIFICATEREVOCATIONUNKNOWN);
+}
+END_TEST
+
 static Suite* testSuite_encryption(void) {
     Suite *s = suite_create("Certificate Revocation List");
     TCase *tc_encryption_valid = tcase_create("Certificate Revocation Valid");
@@ -451,7 +506,9 @@ static Suite* testSuite_encryption(void) {
     tcase_add_checked_fixture(tc_encryption_forged_first, setupForgedCrlFirst, teardown);
     TCase *tc_encryption_ca_revoked = tcase_create("Certificate Revocation CA CRL");
     tcase_add_checked_fixture(tc_encryption_ca_revoked, setupRevokingCrl, teardown);
+    TCase *tc_bounded = tcase_create("Certificate Revocation Bounded");
 #ifdef UA_ENABLE_ENCRYPTION
+    tcase_add_test(tc_bounded, verify_bounded_crl_signature_checks);
     tcase_add_test(tc_encryption_valid, encryption_connect_valid);
     tcase_add_test(tc_encryption_revoked, encryption_connect_revoked);
     tcase_add_test(tc_encryption_revoked2, encryption_connect_issuer_revoked);
@@ -465,6 +522,7 @@ static Suite* testSuite_encryption(void) {
     suite_add_tcase(s,tc_encryption_forged);
     suite_add_tcase(s,tc_encryption_forged_first);
     suite_add_tcase(s,tc_encryption_ca_revoked);
+    suite_add_tcase(s,tc_bounded);
     return s;
 }
 

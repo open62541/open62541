@@ -197,9 +197,14 @@ initUserTokenPolicy(UA_Client *client, const UA_UserTokenPolicy **outUtp,
                 "%s: Using UserTokenPolicy %S", logPrefix, utp->policyId);
 
     /* If not specifically defined in the UserTokenPolicy, then the
-     * SecurityPolicy of the underlying endpoint (SecureChannel) is used. */
-    UA_String tokenSecurityPolicyUri = (utp->securityPolicyUri.length > 0) ?
-        utp->securityPolicyUri : client->endpoint.securityPolicyUri;
+     * SecurityPolicy of the underlying endpoint (SecureChannel) is used (Part 4
+     * v1.05, 7.41). Do the same for the anonymous token. It has no credentials
+     * (Part 4 v1.05, 7.40.3) and is neither signed nor encrypted. So don't
+     * require the SecurityPolicy that some servers define for it. */
+    UA_String tokenSecurityPolicyUri = client->endpoint.securityPolicyUri;
+    if(utp->tokenType != UA_USERTOKENTYPE_ANONYMOUS &&
+       utp->securityPolicyUri.length > 0)
+        tokenSecurityPolicyUri = utp->securityPolicyUri;
 
     /* Get the SecurityPolicy for the UserIdentityToken. X509 tokens sign with
      * a private key, so they must use an authSecurityPolicy (matched by
@@ -1036,6 +1041,20 @@ extractEphemeralKeyFromAddHeader(UA_Client *client, UA_ExtensionObject *ah) {
     /* TODO: Validate the signature of the ephemeral key */
 }
 
+/* The session nonce is the application nonce (32 to 128 bytes, Part 4 v1.05,
+ * 5.7.2.2 and 5.7.3.2), independent of the SecurityPolicy's SecureChannel nonce
+ * length (e.g. the 64-byte ECC ephemeral key). It is only used for signing and
+ * encryption, and its exchange may be optional depending on the SecurityPolicy
+ * (Part 4 v1.05, 5.7.2.1). So don't reject servers that return a shorter nonce
+ * when neither the SecureChannel nor the UserIdentityToken is secured. */
+static UA_Boolean
+checkSessionNonceLength(const UA_Client *client, const UA_ByteString *nonce) {
+    if(client->channel.securityMode == UA_MESSAGESECURITYMODE_NONE &&
+       client->utpSp->policyType == UA_SECURITYPOLICYTYPE_NONE)
+        return true;
+    return (nonce->length >= 32);
+}
+
 static void
 responseActivateSession(UA_Client *client, void *userdata,
                         UA_UInt32 requestId, void *response) {
@@ -1074,10 +1093,7 @@ responseActivateSession(UA_Client *client, void *userdata,
         return;
     }
 
-    /* Check the (session) nonce length. The session nonce is the application
-     * nonce (>= 32 bytes), independent of the SecurityPolicy's SecureChannel
-     * nonce length (e.g. the 64-byte ECC ephemeral key). */
-    if(ar->serverNonce.length < 32) {
+    if(!checkSessionNonceLength(client, &ar->serverNonce)) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                      "Session cannot be activated with a nonce "
                      "that is too short");
@@ -1973,10 +1989,7 @@ createSessionCallback(UA_Client *client, void *userdata,
     UA_NodeId_clear(&client->sessionId);
     res |= UA_NodeId_copy(&csr->sessionId, &client->sessionId);
 
-    /* Check the (session) nonce length. The session nonce is the application
-     * nonce (>= 32 bytes), independent of the SecurityPolicy's SecureChannel
-     * nonce length (e.g. the 64-byte ECC ephemeral key). */
-    if(csr->serverNonce.length < 32) {
+    if(!checkSessionNonceLength(client, &csr->serverNonce)) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                      "Session cannot be created with a nonce "
                      "that is too short");

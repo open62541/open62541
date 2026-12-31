@@ -471,6 +471,8 @@ typedef UA_StatusCode
 (*UA_ClientNodeIteratorCallback)(UA_NodeId childId, UA_Boolean isInverse,
                                  UA_NodeId referenceTypeId, void *handle);
 
+/* Returns the first error from browsing or from the callback. If browsing fails,
+ * the callback is still called for the references received so far. */
 UA_StatusCode UA_EXPORT
 UA_Client_forEachChildNodeCall(
     UA_Client *client, UA_NodeId parentNodeId,

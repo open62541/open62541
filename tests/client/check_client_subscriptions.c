@@ -2940,6 +2940,83 @@ START_TEST(Client_subscription_detach) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_DIAGNOSTICS
+/* A detached Subscription has no Session. Its diagnostics remain readable for
+ * other clients. */
+START_TEST(Client_subscription_detach_diagnostics) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+    UA_Client *reader = UA_Client_newForUnitTest();
+    ck_assert_uint_eq(UA_Client_connect(reader, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+
+    UA_CreateSubscriptionResponse response =
+        UA_Client_Subscriptions_create(client, UA_CreateSubscriptionRequest_default(),
+                                       NULL, NULL, NULL);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+
+    /* Find the diagnostics node of the Subscription */
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NODEID_NUMERIC(0,
+        UA_NS0ID_SERVER_SERVERDIAGNOSTICS_SUBSCRIPTIONDIAGNOSTICSARRAY);
+    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT);
+    UA_BrowseRequest browseRequest;
+    UA_BrowseRequest_init(&browseRequest);
+    browseRequest.nodesToBrowse = &bd;
+    browseRequest.nodesToBrowseSize = 1;
+    UA_BrowseResponse browseResponse = UA_Client_Service_browse(reader, browseRequest);
+    ck_assert_uint_eq(browseResponse.resultsSize, 1);
+    ck_assert_uint_eq(browseResponse.results[0].referencesSize, 1);
+    UA_NodeId diagId;
+    UA_NodeId_copy(&browseResponse.results[0].references[0].nodeId.nodeId, &diagId);
+    UA_BrowseResponse_clear(&browseResponse);
+
+    /* Close the session but detach the subscription */
+    UA_CloseSessionRequest closeRequest;
+    UA_CloseSessionRequest_init(&closeRequest);
+    closeRequest.deleteSubscriptions = false;
+    UA_CloseSessionResponse closeResponse;
+    __UA_Client_Service(client,
+                        &closeRequest, &UA_TYPES[UA_TYPES_CLOSESESSIONREQUEST],
+                        &closeResponse, &UA_TYPES[UA_TYPES_CLOSESESSIONRESPONSE]);
+    ck_assert_uint_eq(closeResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_CloseSessionResponse_clear(&closeResponse);
+
+    /* The SessionId is null */
+    UA_Variant value;
+    UA_Variant_init(&value);
+    ck_assert_uint_eq(UA_Client_readValueAttribute(reader, diagId, &value),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&value,
+                                       &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]));
+    UA_SubscriptionDiagnosticsDataType *diag =
+        (UA_SubscriptionDiagnosticsDataType*)value.data;
+    ck_assert_uint_eq(diag->subscriptionId, response.subscriptionId);
+    ck_assert(UA_NodeId_isNull(&diag->sessionId));
+    UA_Variant_clear(&value);
+    UA_NodeId_clear(&diagId);
+
+    /* The detached Subscription is also contained in the array */
+    ck_assert_uint_eq(UA_Client_readValueAttribute(reader, bd.nodeId, &value),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&value,
+                                      &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]));
+    ck_assert_uint_eq(value.arrayLength, 1);
+    diag = (UA_SubscriptionDiagnosticsDataType*)value.data;
+    ck_assert_uint_eq(diag->subscriptionId, response.subscriptionId);
+    ck_assert(UA_NodeId_isNull(&diag->sessionId));
+    UA_Variant_clear(&value);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+    UA_Client_disconnect(reader);
+    UA_Client_delete(reader);
+}
+END_TEST
+#endif
+
 START_TEST(Client_subscription_without_notification) {
     UA_Client *client = UA_Client_newForUnitTest();
     UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
@@ -4531,6 +4608,9 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client, Client_subscription_statusChangeDeleteInCallback);
     tcase_add_test(tc_client, Client_subscription_timeout);
     tcase_add_test(tc_client, Client_subscription_detach);
+#ifdef UA_ENABLE_DIAGNOSTICS
+    tcase_add_test(tc_client, Client_subscription_detach_diagnostics);
+#endif
     tcase_add_test(tc_client, Client_subscription_connectionClose);
     tcase_add_test(tc_client, Client_subscription_publishCounterAfterSessionClosed);
     tcase_add_test(tc_client, Client_subscription_createDataChanges);

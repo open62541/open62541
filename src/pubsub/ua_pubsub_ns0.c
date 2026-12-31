@@ -215,8 +215,11 @@ pubSubStateVariableDataSourceRead(UA_Server *server, const UA_NodeId *sessionId,
         return res;
 
     UA_PubSubState state = head ? head->state : UA_PubSubManager_getPubSubState(getPSM(server));
+    res = UA_Variant_setScalarCopy(&value->value, &state, &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     value->hasValue = true;
-    return UA_Variant_setScalarCopy(&value->value, &state, &UA_TYPES[UA_TYPES_PUBSUBSTATE]);
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
@@ -367,17 +370,11 @@ propertyComponent(UA_Server *server, const UA_NodeId *id, const PropertyInfo *in
 }
 
 static UA_StatusCode
-ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
-             const UA_NodeId *nodeid, void *context, UA_Boolean includeSourceTimeStamp,
-             const UA_NumericRange *range, UA_DataValue *value) {
-    UA_LOCK_ASSERT(&server->serviceMutex);
-
-    const PropertyInfo *info = (const PropertyInfo*)context;
+readProperty(UA_Server *server, const UA_NodeId *nodeid,
+             const PropertyInfo *info, UA_Variant *out) {
     UA_PubSubComponentHead *component = propertyComponent(server, nodeid, info);
     if(!component)
         return UA_STATUSCODE_BADNOTFOUND;
-    value->hasValue = true;
-    UA_Variant *out = &value->value;
     if(info->offset > 0)
         return UA_Variant_setScalarCopy(out, (const void*)((uintptr_t)component + info->offset),
                                         &UA_TYPES[info->type]);
@@ -431,6 +428,20 @@ ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext
     default:
         return UA_STATUSCODE_BADINTERNALERROR;
     }
+}
+
+static UA_StatusCode
+ReadCallback(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
+             const UA_NodeId *nodeid, void *context, UA_Boolean includeSourceTimeStamp,
+             const UA_NumericRange *range, UA_DataValue *value) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+
+    UA_StatusCode res = readProperty(server, nodeid, (const PropertyInfo*)context,
+                                     &value->value);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    value->hasValue = true;
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
