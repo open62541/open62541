@@ -49,7 +49,7 @@ static const TrustListIds userList = TRUSTLISTIDS(DEFAULTUSERTOKENGROUP);
 
 static UA_Server *server;
 static UA_GDSReceiver *receiver;
-static const UA_NodeId otherSession = {1, UA_NODEIDTYPE_NUMERIC, {4711}};
+static UA_NodeId otherSession;
 
 static UA_ByteString
 intermediateCa(void) {
@@ -87,6 +87,8 @@ startServer(UA_Boolean acceptAll) {
     ck_assert_ptr_nonnull(receiver);
     ck_assert_uint_eq(UA_Server_addDriver(server, &receiver->drv), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &otherSession),
+                      UA_STATUSCODE_GOOD);
 }
 
 static void

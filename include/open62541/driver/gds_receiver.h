@@ -26,6 +26,10 @@
  * PushManagement additionally requires encryption, the Method service set
  * and the full Namespace Zero.
  *
+ * The Methods return Bad_SecurityModeInsufficient for a Client on an unsigned
+ * SecureChannel. UpdateCertificate and CreateSigningRequest require encryption
+ * (Part 12, 7.8.2 and 7.10). Local Sessions are not restricted.
+ *
  * Two file transfer drivers, registered while the receiver is started, serve
  * the TrustList Objects of the DefaultApplicationGroup and the
  * DefaultUserTokenGroup with the FileType Methods and Properties. Like every

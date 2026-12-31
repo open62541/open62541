@@ -3,6 +3,15 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### GDS Receiver: PushManagement requires a secured SecureChannel
+
+The PushManagement Methods return BadSecurityModeInsufficient for a Client on
+an unsigned SecureChannel. UpdateCertificate and CreateSigningRequest require
+encryption. Calls of the local application are not restricted.
+
+The new read-only Session attribute `0:secureChannelId` identifies the
+SecureChannel of a Session.
+
 ### PubSub: skip single target writes
 
 `UA_PubSubConfiguration` has the new optional callback `allowTargetWrite`. It is
