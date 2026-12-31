@@ -87,11 +87,13 @@ testClientNotificationCallback(UA_Client *client,
                                const UA_KeyValueMap payload) {
 }
 
-UA_Client *
-UA_Client_newForUnitTest(void) {
+static UA_Client *
+newClientForUnitTest(UA_EventLoop *externalEventLoop) {
     UA_ClientConfig cc;
     memset(&cc, 0, sizeof(UA_ClientConfig));
     cc.logging = UA_Log_Stdout_new(TESTING_LOGLEVEL);
+    cc.eventLoop = externalEventLoop;
+    cc.externalEventLoop = (externalEventLoop != NULL);
     UA_ClientConfig_setDefault(&cc);
     UA_Client *client = UA_Client_newWithConfig(&cc);
     if(!client)
@@ -111,6 +113,16 @@ UA_Client_newForUnitTest(void) {
     config->globalNotificationCallback = testClientNotificationCallback;
 
     return client;
+}
+
+UA_Client *
+UA_Client_newForUnitTest(void) {
+    return newClientForUnitTest(NULL);
+}
+
+UA_Client *
+UA_Client_newForUnitTestWithServer(UA_Server *server) {
+    return newClientForUnitTest(UA_Server_getConfig(server)->eventLoop);
 }
 
 UA_StatusCode
