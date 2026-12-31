@@ -568,13 +568,13 @@ generateShortNonce(const UA_SecurityPolicy *policy, void *channelContext,
 
 static void
 useShortNonce(size_t length) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     shortNonceLength = length;
     UA_ServerConfig *config = UA_Server_getConfig(server);
     for(size_t i = 0; i < config->securityPoliciesSize; i++)
         config->securityPolicies[i].generateNonce = generateShortNonce;
-    running = true;
+    UA_atomic_store(&running, true);
     THREAD_CREATE(server_thread, serverloop);
 }
 

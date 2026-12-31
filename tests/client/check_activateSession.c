@@ -185,13 +185,13 @@ generateShortNonce(const UA_SecurityPolicy *policy, void *channelContext,
 
 static void
 useShortNonce(size_t length) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
     shortNonceLength = length;
     UA_ServerConfig *config = UA_Server_getConfig(server);
     for(size_t i = 0; i < config->securityPoliciesSize; i++)
         config->securityPolicies[i].generateNonce = generateShortNonce;
-    running = true;
+    UA_atomic_store(&running, true);
     THREAD_CREATE(server_thread, serverloop);
 }
 
@@ -597,7 +597,7 @@ END_TEST
 /* Some servers define a SecurityPolicy for the anonymous token. It is not used
  * and the client does not need to have it (Part 4 v1.05, 7.40.3 and 7.41). */
 START_TEST(Client_activateSession_anonymousUnknownSecurityPolicy) {
-    running = false;
+    UA_atomic_store(&running, false);
     THREAD_JOIN(server_thread);
 
     /* Neither the client nor the server have the SecurityPolicy */
@@ -619,7 +619,7 @@ START_TEST(Client_activateSession_anonymousUnknownSecurityPolicy) {
         ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
     }
 
-    running = true;
+    UA_atomic_store(&running, true);
     THREAD_CREATE(server_thread, serverloop);
 
     UA_Client *client = UA_Client_newForUnitTest();
