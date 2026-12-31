@@ -676,6 +676,31 @@ START_TEST(nodeLockReferences_separate) {
                       lockAdd ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADREFERENCENOTALLOWED);
 } END_TEST
 
+/* The server can remove its own nodes despite the lock. But not others. */
+START_TEST(deleteServerNode_locked) {
+    UA_NodeId locked = UA_NODEID_NUMERIC(1, 80001);
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, locked, UA_NODELOCK_DELETE),
+                      UA_STATUSCODE_GOOD);
+    lockServer(server);
+    UA_StatusCode res = deleteServerNode(server, locked);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADNODELETERIGHTS);
+
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, locked, NULL),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_deleteNode(server, locked, true),
+                      UA_STATUSCODE_BADNODELETERIGHTS);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    lockServer(server);
+    res = deleteServerNode(server, locked);
+    unlockServer(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, locked, &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
 /* === addMethodNodeEx === */
 START_TEST(addMethodNodeEx_test) {
     UA_Argument inputArg;
@@ -1144,6 +1169,7 @@ static Suite *testSuite_nodeManagement(void) {
     tcase_add_test(tc_ctx, nodeLocks);
     tcase_add_test(tc_ctx, nodeLockReferences);
     tcase_add_loop_test(tc_ctx, nodeLockReferences_separate, 0, 2);
+    tcase_add_test(tc_ctx, deleteServerNode_locked);
     tcase_add_test(tc_ctx, nodeContext_getSet);
     tcase_add_test(tc_ctx, nodeContext_badNode);
     tcase_add_test(tc_ctx, setDynamic);

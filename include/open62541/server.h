@@ -1686,8 +1686,8 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
  * These locks do not prevent value writes or Method calls.
  *
  * ``UA_NODELOCK_DELETE`` prevents deletion through DeleteNodes and
- * ``UA_Server_deleteNode``. Local deletion by the admin session during server
- * shutdown ignores this bit.
+ * ``UA_Server_deleteNode``. The server ignores this bit during shutdown and when
+ * it removes its own nodes.
  *
  * ``UA_NODELOCK_ADDREFERENCES`` lets only the owner add references from or to
  * the node. Don't set it for types that others instantiate.

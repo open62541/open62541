@@ -898,6 +898,11 @@ UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences);
 
+/* Remove a node of the server and its children. Their delete locks only hold
+ * back others. */
+UA_StatusCode
+deleteServerNode(UA_Server *server, const UA_NodeId nodeId);
+
 UA_StatusCode
 addReference(UA_Server *server, const UA_NodeId sourceId,
              const UA_NodeId refTypeId,

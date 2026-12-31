@@ -896,7 +896,8 @@ addInterfaceChildren(UA_Server *server, const UA_NodeId *nodeId) {
 typedef enum {
     DELETE_CHECK,    /* Validate without running destructors */
     DELETE_NORMAL,
-    DELETE_ROLLBACK  /* Discard an unfinished root and skip locked children */
+    DELETE_ROLLBACK, /* Discard an unfinished root and skip locked children */
+    DELETE_SERVER    /* The server removes its own nodes, also if locked */
 } DeleteMode;
 
 void
@@ -2412,6 +2413,7 @@ struct DeleteChildrenContext {
     UA_Boolean rollback;
     UA_StatusCode res;
     UA_Boolean survivingParent;
+    UA_Boolean serverDelete; /* Ignore the delete locks of server nodes */
 };
 
 static void *
@@ -2565,7 +2567,12 @@ buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
 
         UA_StatusCode res;
         UA_Boolean used;
-        if(!ctx->rollback && !shutdown && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE))
+        /* The server can remove its own nodes despite the lock. Checking the
+         * owner of the root is enough. Children with a different owner have been
+         * skipped above. */
+        UA_Boolean ignoreLock = ctx->rollback || shutdown ||
+            (ctx->serverDelete && ctx->owner == UA_NODEOWNER_SERVER);
+        if(!ignoreLock && nodeHasAnyLock(&node->head, UA_NODELOCK_DELETE))
             res = UA_STATUSCODE_BADNODELETERIGHTS;
         else
             res = hasSubTypeOrInstances(server, &node->head, &used);
@@ -2605,7 +2612,8 @@ deleteNodeOperation_inner(UA_Server *server, UA_Session *session,
         return res;
 
     struct DeleteChildrenContext ctx = {server, &refs, &tree, NULL, UA_NODEOWNER_APPLICATION,
-                                        mode == DELETE_ROLLBACK, UA_STATUSCODE_GOOD, false};
+                                        mode == DELETE_ROLLBACK, UA_STATUSCODE_GOOD, false,
+                                        mode == DELETE_SERVER};
     res = buildDeleteNodeSet(&ctx, session, item, driver);
     if(res == UA_STATUSCODE_GOOD && mode != DELETE_CHECK && tree.size > 0) {
         deconstructNodeSet(server, session, ctx.owner, &tree);
@@ -2726,6 +2734,11 @@ UA_StatusCode
 deleteNode(UA_Server *server, const UA_NodeId nodeId,
            UA_Boolean deleteReferences) {
     return deleteNodeInternal(server, nodeId, deleteReferences, DELETE_NORMAL, NULL);
+}
+
+UA_StatusCode
+deleteServerNode(UA_Server *server, const UA_NodeId nodeId) {
+    return deleteNodeInternal(server, nodeId, true, DELETE_SERVER, NULL);
 }
 
 /******************/
@@ -3097,7 +3110,7 @@ checkDriverReference(UA_Server *server, const UA_DeleteReferencesItem *item,
         return UA_STATUSCODE_GOOD;
     if(node->head.ownerIndex == owner) {
         struct DeleteChildrenContext ctx = {server, &refs, NULL, parent, owner,
-                                             false, UA_STATUSCODE_GOOD, false};
+                                             false, UA_STATUSCODE_GOOD, false, false};
         if(item->deleteBidirectional)
             res = checkSurvivingParent(&ctx, &node->head);
         if(res == UA_STATUSCODE_GOOD && !ctx.survivingParent)
