@@ -10,6 +10,7 @@
 #include <open62541/server_config_default.h>
 
 #include "ua_server_internal.h"
+#include "client/ua_client_internal.h"
 
 #include <check.h>
 #include <stdio.h>
@@ -95,12 +96,47 @@ START_TEST(none_policy_connect_fail) {
 }
 END_TEST
 
+/* An unusable client certificate is ignored for SecurityPolicy None. Also if the
+ * server has an encrypted SecurityPolicy to protect the UserIdentityToken. */
+START_TEST(none_policy_ignore_certificate) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval =
+        UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CreateSessionRequest createReq;
+    UA_CreateSessionResponse createRes;
+    UA_CreateSessionRequest_init(&createReq);
+    createReq.clientCertificate = UA_BYTESTRING("certificate");
+    createReq.clientDescription.applicationUri = UA_STRING("urn:wrong:uri");
+    __UA_Client_Service(client, &createReq, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST],
+                        &createRes, &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE]);
+    ck_assert_uint_eq(createRes.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+
+    /* The server certificate is returned to encrypt the UserIdentityToken */
+    ck_assert_uint_gt(createRes.serverCertificate.length, 0);
+
+    /* The unusable certificate is not used later on */
+    lockServer(server);
+    UA_Session *session = getSessionById(server, &createRes.sessionId);
+    ck_assert_ptr_ne(session, NULL);
+    ck_assert_uint_eq(session->clientCertificate.length, 0);
+    ck_assert_ptr_eq(session->sessionSpContext, NULL);
+    unlockServer(server);
+
+    UA_CreateSessionResponse_clear(&createRes);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 static Suite* testSuite_encryption(void) {
     Suite *s = suite_create("NoneClientWithEncryptionServer");
     TCase *tc_encryption = tcase_create("Client without certificate and server with certificate");
     tcase_add_checked_fixture(tc_encryption, setup, teardown);
     tcase_add_test(tc_encryption, none_policy_connect);
     tcase_add_test(tc_encryption, none_policy_connect_fail);
+    tcase_add_test(tc_encryption, none_policy_ignore_certificate);
     suite_add_tcase(s,tc_encryption);
     return s;
 }

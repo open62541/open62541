@@ -51,16 +51,27 @@ logCategoryName(UA_LogCategory category) {
     return logCategoryNames[category];
 }
 
-/* Protect crosstalk during logging via global lock. Use a spinlock as we cannot
- * statically initialize a global lock across all platforms. */
+/* Protect crosstalk during logging via a global lock. The lock is held during
+ * the (potentially blocking) write to stdout. So waiting threads have to sleep.
+ * Otherwise they can starve the thread holding the lock if both compete for the
+ * same CPU. Notably Valgrind executes only one thread at a time. */
 #if UA_MULTITHREADING >= 100
-static void *logSpinLock = NULL;
-static UA_INLINE void spinLock(void) {
-    while(UA_atomic_cmpxchg(&logSpinLock, NULL, (void*)0x1) != NULL) {}
+# if defined(UA_ARCHITECTURE_WIN32)
+static SRWLOCK logLock = SRWLOCK_INIT;
+static UA_INLINE void lockLog(void) { AcquireSRWLockExclusive(&logLock); }
+static UA_INLINE void unlockLog(void) { ReleaseSRWLockExclusive(&logLock); }
+# elif defined(UA_ARCHITECTURE_POSIX)
+static pthread_mutex_t logLock = PTHREAD_MUTEX_INITIALIZER;
+static UA_INLINE void lockLog(void) { pthread_mutex_lock(&logLock); }
+static UA_INLINE void unlockLog(void) { pthread_mutex_unlock(&logLock); }
+# else
+/* No static initialization of a lock available. Fall back to a spinlock. */
+static void *logLock = NULL;
+static UA_INLINE void lockLog(void) {
+    while(UA_atomic_cmpxchg(&logLock, NULL, (void*)0x1) != NULL) {}
 }
-static UA_INLINE void spinUnLock(void) {
-    UA_atomic_xchg(&logSpinLock, NULL);
-}
+static UA_INLINE void unlockLog(void) { UA_atomic_xchg(&logLock, NULL); }
+# endif
 #endif
 
 #ifdef __clang__
@@ -83,7 +94,7 @@ UA_Log_Stdout_log(void *context, UA_LogLevel level, UA_LogCategory category,
 
     /* Lock */
 #if UA_MULTITHREADING >= 100
-    spinLock();
+    lockLog();
 #endif
 
 #define STDOUT_LOGBUFSIZE 512
@@ -100,7 +111,7 @@ UA_Log_Stdout_log(void *context, UA_LogLevel level, UA_LogCategory category,
 
     /* Unlock */
 #if UA_MULTITHREADING >= 100
-    spinUnLock();
+    unlockLog();
 #endif
 }
 

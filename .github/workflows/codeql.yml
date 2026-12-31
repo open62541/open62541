@@ -1,7 +1,7 @@
 name: "Code Scanning"
 
 on:
-  push: 
+  push:
     branches: [ master, 1.* ]
   pull_request:
     branches: [ master, 1.* ]
@@ -14,8 +14,8 @@ on:
 jobs:
   CodeQL-Build:
     name: Analyze
-    # CodeQL runs on ubuntu-latest, windows-latest, and macos-latest
-    runs-on: ubuntu-latest
+    # Keep the pinned nodesetLoader compatible with the system libxml2 headers.
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
@@ -30,22 +30,24 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-      
+
       - name: Install Dependencies
+        if: matrix.language == 'cpp'
         run: |
           sudo apt-get update
-          sudo apt-get install -y -qq python3-sphinx check
+          sudo apt-get install -y -qq python3-sphinx check libcap2-bin libxml2-dev pkg-config
           sudo apt-get install -y -qq libmbedtls-dev openssl libpcap-dev
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
-      
+
       - name: Debug Build
+        if: matrix.language == 'cpp'
         run: source tools/ci/linux/ci.sh && unit_tests
         env:
           ETHERNET_INTERFACE: lo
-      
+
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4

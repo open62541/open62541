@@ -316,6 +316,60 @@ START_TEST(Connection_StateChangeCallbackIsInvoked) {
     ck_assert_uint_gt(stateChangeConnectionCount, prev);
 } END_TEST
 
+/* DataSetReader: the receive timeout must also be removed with a custom state
+ * machine. It would outlive the removal of the reader. */
+START_TEST(DataSetReader_CustomStateMachine_RemovesTimeout) {
+    addMinimalConnection();
+
+    UA_ReaderGroupConfig rgCfg;
+    memset(&rgCfg, 0, sizeof(UA_ReaderGroupConfig));
+    rgCfg.name = UA_STRING("StateMachine-Extra RG");
+    UA_NodeId rgId;
+    UA_StatusCode res =
+        UA_Server_addReaderGroup(server, connectionIdent, &rgCfg, &rgId);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_DataSetReaderConfig cfg;
+    memset(&cfg, 0, sizeof(UA_DataSetReaderConfig));
+    cfg.name = UA_STRING("StateMachine-Extra DSR");
+    cfg.publisherId.idType = UA_PUBLISHERIDTYPE_UINT16;
+    cfg.publisherId.id.uint16 = 2234;
+    cfg.writerGroupId = 1;
+    cfg.dataSetWriterId = 1;
+    cfg.messageReceiveTimeout = 100.0;
+    cfg.customStateMachine = customStateMachineDsw;
+    UA_NodeId dsrId;
+    res = UA_Server_addDataSetReader(server, rgId, &cfg, &dsrId);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_PubSubManager *psm = getPSM(server);
+    UA_DataSetReader *dsr = UA_DataSetReader_find(psm, dsrId);
+    ck_assert_ptr_ne(dsr, NULL);
+
+    /* A received heartbeat starts the timeout. Assert only after unlocking. */
+    lockServer(server);
+    UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_OPERATIONAL,
+                                    UA_STATUSCODE_GOOD);
+    UA_DataSetMessage msg;
+    memset(&msg, 0, sizeof(UA_DataSetMessage));
+    msg.header.dataSetMessageValid = true;
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    UA_DataSetReader_process(psm, dsr, &msg);
+    UA_UInt64 timerBefore = dsr->msgRcvTimeoutTimerId;
+
+    UA_DataSetReader_setPubSubState(psm, dsr, UA_PUBSUBSTATE_DISABLED,
+                                    UA_STATUSCODE_GOOD);
+    UA_UInt64 timerAfter = dsr->msgRcvTimeoutTimerId;
+    unlockServer(server);
+    ck_assert_uint_ne(timerBefore, 0);
+    ck_assert_uint_eq(timerAfter, 0);
+
+    res = UA_Server_removeDataSetReader(server, dsrId);
+    ck_assert_int_eq(res, UA_STATUSCODE_GOOD);
+    UA_fakeSleep(200);
+    UA_Server_run_iterate(server, false);
+} END_TEST
+
 /* DataSetWriter: the beforeStateChangeCallback must be invoked. */
 START_TEST(DataSetWriter_BeforeStateChangeCallbackIsInvoked) {
     addMinimalConnection();
@@ -580,6 +634,10 @@ stateMachineExtraSuite(void) {
     tcase_add_test(tc_dsw, DataSetWriter_StateChangeCallbackIsInvoked);
     tcase_add_test(tc_dsw, DataSetWriter_InvalidArguments_Rejected);
 
+    TCase *tc_dsr = tcase_create("DataSetReader state-machine branches");
+    tcase_add_checked_fixture(tc_dsr, setup, teardown);
+    tcase_add_test(tc_dsr, DataSetReader_CustomStateMachine_RemovesTimeout);
+
     TCase *tc_wg = tcase_create("WriterGroup create-time validation");
     tcase_add_checked_fixture(tc_wg, setup, teardown);
     tcase_add_test(tc_wg, WriterGroup_Create_InvalidEncodingMimeType_Fails);
@@ -602,6 +660,7 @@ stateMachineExtraSuite(void) {
 
     suite_add_tcase(s, tc_conn);
     suite_add_tcase(s, tc_dsw);
+    suite_add_tcase(s, tc_dsr);
     suite_add_tcase(s, tc_wg);
     suite_add_tcase(s, tc_pds);
     suite_add_tcase(s, tc_api);

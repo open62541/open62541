@@ -41,7 +41,9 @@ countDisabledMonitoredItemsVisitor(void *context, UA_MonitoredItem *mon) {
 static void
 fillSubscriptionDiagnostics(UA_Subscription *sub,
                             UA_SubscriptionDiagnosticsDataType *diag) {
-    UA_NodeId_copy(&sub->session->sessionId, &diag->sessionId); /* ignore status */
+    /* A detached Subscription has no Session. Leave the SessionId null. */
+    if(sub->session)
+        UA_NodeId_copy(&sub->session->sessionId, &diag->sessionId); /* ignore status */
     diag->subscriptionId = sub->subscriptionId;
     diag->priority = sub->priority;
     diag->publishingInterval = sub->publishingInterval;
@@ -134,7 +136,8 @@ readSubscriptionDiagnostics(UA_Server *server,
     return res;
 }
 
-/* Return all subscriptions in the server. */
+/* Return all subscriptions in the server. This includes detached Subscriptions
+ * that currently have no Session. */
 UA_StatusCode
 readSubscriptionDiagnosticsArray(UA_Server *server,
                                  const UA_NodeId *sessionId, void *sessionContext,
@@ -143,14 +146,8 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
                                  const UA_NumericRange *range, UA_DataValue *value) {
     lockServer(server);
 
-    /* Get the current session */
-    size_t sdSize = 0;
-    session_list_entry *sentry;
-    LIST_FOREACH(sentry, &server->sessions, pointers) {
-        sdSize += sentry->session.subscriptionsSize;
-    }
-
     /* Allocate the output array */
+    size_t sdSize = server->subscriptionsSize;
     UA_SubscriptionDiagnosticsDataType *sd = (UA_SubscriptionDiagnosticsDataType*)
         UA_Array_new(sdSize, &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]);
     if(!sd) {
@@ -161,11 +158,10 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
     /* Collect the statistics */
     size_t i = 0;
     UA_Subscription *sub;
-    LIST_FOREACH(sentry, &server->sessions, pointers) {
-        TAILQ_FOREACH(sub, &sentry->session.subscriptions, sessionListEntry) {
-            fillSubscriptionDiagnostics(sub, &sd[i]);
-            i++;
-        }
+    LIST_FOREACH(sub, &server->subscriptions, serverListEntry) {
+        UA_assert(i < sdSize);
+        fillSubscriptionDiagnostics(sub, &sd[i]);
+        i++;
     }
 
     /* Set the output */

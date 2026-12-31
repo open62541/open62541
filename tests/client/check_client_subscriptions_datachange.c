@@ -581,6 +581,54 @@ START_TEST(client_getRemoteDataTypes_browse) {
 }
 END_TEST
 
+/* All unknown DataTypes are found if the server splits the browse result */
+#define SPLIT_TYPES_SIZE 5
+
+START_TEST(client_getRemoteDataTypes_browse_split) {
+    /* Add DataTypes that are unknown to the client. Use a modified copy of an
+     * existing structure. */
+    static UA_DataType types[SPLIT_TYPES_SIZE];
+    static UA_DataTypeArray typesArray = {NULL, SPLIT_TYPES_SIZE, types, false};
+    for(UA_UInt32 i = 0; i < SPLIT_TYPES_SIZE; i++) {
+        types[i] = UA_TYPES[UA_TYPES_RANGE];
+        types[i].typeId = UA_NODEID_NUMERIC(1, 50000 + i);
+        types[i].binaryEncodingId = UA_NODEID_NUMERIC(1, 51000 + i);
+        types[i].xmlEncodingId = UA_NODEID_NUMERIC(1, 52000 + i);
+    }
+    UA_Server_getConfig(server)->customDataTypes = &typesArray;
+
+    for(size_t i = 0; i < SPLIT_TYPES_SIZE; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "SplitType%u", (unsigned)i);
+        UA_DataTypeAttributes attr = UA_DataTypeAttributes_default;
+        attr.displayName = UA_LOCALIZEDTEXT("", name);
+        UA_StatusCode res =
+            UA_Server_addDataTypeNode(server, types[i].typeId,
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_STRUCTURE),
+                                      UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE),
+                                      UA_QUALIFIEDNAME(1, name), attr, NULL, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+
+    UA_Client *client = connectClient();
+    UA_Server_getConfig(server)->maxReferencesPerNode = 2;
+
+    UA_DataTypeArray *customTypes = NULL;
+    UA_StatusCode retval =
+        UA_Client_getRemoteDataTypes(client, 0, NULL, &customTypes);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_ptr_ne(customTypes, NULL);
+
+    for(size_t i = 0; i < SPLIT_TYPES_SIZE; i++)
+        ck_assert_ptr_ne(UA_findDataTypeWithCustom(&types[i].typeId, customTypes), NULL);
+
+    UA_ClientConfig *cc = UA_Client_getConfig(client);
+    customTypes->next = cc->customDataTypes;
+    cc->customDataTypes = customTypes;
+    disconnectClient(client);
+}
+END_TEST
+
 START_TEST(client_getRemoteDataTypes_explicit) {
     /* Test with explicit NodeIds — use a known DataType node e.g. Range */
     UA_Client *client = connectClient();
@@ -649,6 +697,7 @@ static Suite *testSuite_clientSubExt2(void) {
     tcase_add_checked_fixture(tc_util, setup, teardown);
     tcase_set_timeout(tc_util, 30);
     tcase_add_test(tc_util, client_getRemoteDataTypes_browse);
+    tcase_add_test(tc_util, client_getRemoteDataTypes_browse_split);
     tcase_add_test(tc_util, client_getRemoteDataTypes_explicit);
     tcase_add_test(tc_util, client_getRemoteDataTypes_nullArg);
     suite_add_tcase(s, tc_util);

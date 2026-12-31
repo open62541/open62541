@@ -60,6 +60,11 @@ browseDataTypesRecursive(UA_Client *client, NodeIdTree *tree,
 
     /* Browse */
     UA_BrowseResult br = UA_Client_browse(client, NULL, 0, &bd);
+
+    /* Fetch all subtypes if the server splits the result. Do this before
+     * recursing to not accumulate open continuation points. */
+    __Client_browseRemaining(client, &br, UA_MAX_REMOTE_DATATYPE_NODES);
+
     UA_StatusCode res = br.statusCode;
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,

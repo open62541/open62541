@@ -54,6 +54,54 @@ UA_Client_NamespaceGetIndex(UA_Client *client, UA_String *namespaceUri,
     return retval;
 }
 
+void
+__Client_browseRemaining(UA_Client *client, UA_BrowseResult *br,
+                         size_t maxReferences) {
+    while(!UA_StatusCode_isBad(br->statusCode) && br->continuationPoint.length > 0) {
+        /* Too many references. Release the continuation point in the server. */
+        if(maxReferences > 0 && br->referencesSize > maxReferences) {
+            UA_BrowseResult release =
+                UA_Client_browseNext(client, true, br->continuationPoint);
+            UA_BrowseResult_clear(&release);
+            UA_ByteString_clear(&br->continuationPoint);
+            br->statusCode = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+            return;
+        }
+
+        UA_BrowseNextRequest req;
+        UA_BrowseNextRequest_init(&req);
+        req.continuationPoints = &br->continuationPoint;
+        req.continuationPointsSize = 1;
+        UA_BrowseNextResponse resp = UA_Client_Service_browseNext(client, req);
+        UA_ByteString_clear(&br->continuationPoint);
+
+        UA_StatusCode res = resp.responseHeader.serviceResult;
+        if(res == UA_STATUSCODE_GOOD && resp.resultsSize != 1)
+            res = UA_STATUSCODE_BADUNEXPECTEDERROR;
+
+        /* Move the references and the new continuation point */
+        if(res == UA_STATUSCODE_GOOD) {
+            UA_BrowseResult *next = &resp.results[0];
+            size_t oldSize = br->referencesSize;
+            res = UA_Array_resize((void**)&br->references, &br->referencesSize,
+                                  oldSize + next->referencesSize,
+                                  &UA_TYPES[UA_TYPES_REFERENCEDESCRIPTION]);
+            if(res == UA_STATUSCODE_GOOD) {
+                for(size_t i = 0; i < next->referencesSize; i++) {
+                    br->references[oldSize + i] = next->references[i];
+                    UA_ReferenceDescription_init(&next->references[i]);
+                }
+                br->continuationPoint = next->continuationPoint;
+                UA_ByteString_init(&next->continuationPoint);
+                res = next->statusCode;
+            }
+        }
+        if(res != UA_STATUSCODE_GOOD)
+            br->statusCode = res;
+        UA_BrowseNextResponse_clear(&resp);
+    }
+}
+
 UA_StatusCode
 UA_Client_forEachChildNodeCall(UA_Client *client, UA_NodeId parentNodeId,
                                UA_NodeIteratorCallback callback, void *handle) {
@@ -73,10 +121,17 @@ UA_Client_forEachChildNodeCall(UA_Client *client, UA_NodeId parentNodeId,
     UA_StatusCode retval = bResp.responseHeader.serviceResult;
     if(retval == UA_STATUSCODE_GOOD) {
         for(size_t i = 0; i < bResp.resultsSize; ++i) {
+            /* Fetch all references first, so the callback can browse or change
+             * the nodes without affecting an open continuation point */
+            __Client_browseRemaining(client, &bResp.results[i], 0);
+            if(retval == UA_STATUSCODE_GOOD)
+                retval = bResp.results[i].statusCode;
             for(size_t j = 0; j < bResp.results[i].referencesSize; ++j) {
                 UA_ReferenceDescription *ref = &bResp.results[i].references[j];
-                retval |= callback(ref->nodeId.nodeId, !ref->isForward,
-                                   ref->referenceTypeId, handle);
+                UA_StatusCode res = callback(ref->nodeId.nodeId, !ref->isForward,
+                                             ref->referenceTypeId, handle);
+                if(retval == UA_STATUSCODE_GOOD)
+                    retval = res; /* Return the first error */
             }
         }
     }
