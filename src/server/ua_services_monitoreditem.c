@@ -419,6 +419,12 @@ Operation_CreateMonitoredItem(UA_Server *server,
     UA_MonitoredItemCreateResult *result = (UA_MonitoredItemCreateResult*)response;
     UA_LOCK_ASSERT(&server->serviceMutex);
 
+    /* Free the capacity held by detached Subscriptions if the server-wide limit
+     * is reached */
+    while(!cmc->localMon && server->config.maxMonitoredItems != 0 &&
+          server->monitoredItemsSize >= server->config.maxMonitoredItems &&
+          UA_Server_deleteOldestDetachedSubscription(server)) {}
+
     /* Check available capacity */
     UA_Boolean serverLimitReached =
         (server->config.maxMonitoredItems != 0 &&
@@ -525,6 +531,13 @@ Operation_CreateMonitoredItem(UA_Server *server,
 
     const UA_DataType *valueType = v.value.type;
     UA_DataValue_clear(&v);
+
+    /* An application callback (e.g. the notification when a detached
+     * Subscription is removed above) can delete the Subscription */
+    if(cmc->sub->state == UA_SUBSCRIPTIONSTATE_REMOVING) {
+        result->statusCode = UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
+        return;
+    }
 
     /* Allocate the MonitoredItem */
     UA_MonitoredItem *newMon = NULL;

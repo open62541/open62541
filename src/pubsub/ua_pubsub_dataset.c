@@ -124,6 +124,10 @@ readFieldType(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
         /* (1) Abstract types always have the built-in type Variant since they
          * can result in different concrete types in a DataSetMessage. */
         fmd->builtInType = UA_DATATYPEKIND_VARIANT;
+        UA_LOG_WARNING_PUBSUB(psm->logging, pds,
+                              "PubSub meta data generation: No description found "
+                              "for the DataType %N. Using the BuiltInType Variant.",
+                              fmd->dataType);
     } else if(type->typeKind == UA_DATATYPEKIND_ENUM) {
         /* (2) Enumeration DataTypes are encoded as Int32. */
         fmd->builtInType = UA_DATATYPEKIND_INT32;

@@ -61,9 +61,17 @@ detectVariantDeadband(const UA_Variant *value, const UA_Variant *oldValue,
     uintptr_t oldData = (uintptr_t)oldValue->data;
     UA_UInt32 memSize = value->type->memSize;
     for(size_t i = 0; i < length; ++i) {
+        /* Report entry into and recovery from NaN, but suppress repeated NaNs
+         * (Part 4, Table 130). UA_order considers two NaN as equal. The
+         * difference is NaN if only one of the values is. Then the negated
+         * comparison is true. Equal infinities, whose difference is also NaN,
+         * are suppressed beforehand. */
         UA_Double difference;
-        if(UA_numericDifference((const void*)data, (const void*)oldData,
-                                value->type, &difference) && difference > deadbandValue)
+        if(UA_order((const void*)data, (const void*)oldData,
+                    value->type) != UA_ORDER_EQ &&
+           UA_numericDifference((const void*)data, (const void*)oldData,
+                                value->type, &difference) &&
+           !(difference <= deadbandValue))
             return true;
         data += memSize;
         oldData += memSize;

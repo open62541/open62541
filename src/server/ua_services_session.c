@@ -952,6 +952,22 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
             createCheckSessionAuthSecurityPolicyContext(server, newSession,
                                                         sessionSp, "CreateSession",
                                                         request->clientCertificate);
+
+        /* The client certificate is ignored for SecurityPolicy None. So an
+         * unusable certificate must not reject the Session. Continue as if no
+         * certificate was sent. The RSA-based policies that are selected on top
+         * of SecurityPolicy None don't need it to decrypt the
+         * UserIdentityToken. */
+        if(rh->serviceResult != UA_STATUSCODE_GOOD &&
+           rh->serviceResult != UA_STATUSCODE_BADOUTOFMEMORY &&
+           channel->securityPolicy->policyType == UA_SECURITYPOLICYTYPE_NONE) {
+            UA_LOG_WARNING_SESSION(server->config.logging, newSession,
+                                   "CreateSession: Ignoring the unusable client "
+                                   "certificate on SecurityPolicy None");
+            UA_ByteString_clear(&newSession->clientCertificate);
+            rh->serviceResult = UA_STATUSCODE_GOOD;
+        }
+
         if(rh->serviceResult != UA_STATUSCODE_GOOD) {
             UA_Session_remove(server, newSession, UA_SHUTDOWNREASON_REJECT);
             return;
@@ -1203,7 +1219,11 @@ selectTokenPolicy(UA_Server *server, UA_SecureChannel *channel,
              * even when they contain a '#'. */
             if(!UA_String_equal(&token->policyId, &pol->policyId))
                 continue;
-            candidateSp = pol->securityPolicyUri.length > 0 ?
+            /* The anonymous token has no credentials and is neither signed nor
+             * encrypted (Part 4 v1.05, 7.40.3). So don't require the
+             * SecurityPolicy that can be defined for it. */
+            candidateSp = (pol->securityPolicyUri.length > 0 &&
+                           pol->tokenType != UA_USERTOKENTYPE_ANONYMOUS) ?
                 getSecurityPolicyByUri(server, &pol->securityPolicyUri) :
                 channel->securityPolicy;
         } else {

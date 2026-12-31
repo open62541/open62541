@@ -170,6 +170,52 @@ START_TEST(Client_activateSession) {
 }
 END_TEST
 
+/* Session nonces shorter than the 32 bytes of the specification */
+static size_t shortNonceLength;
+
+static UA_StatusCode
+generateShortNonce(const UA_SecurityPolicy *policy, void *channelContext,
+                   UA_ByteString *out) {
+    if(out->length > shortNonceLength)
+        out->length = shortNonceLength;
+    for(size_t i = 0; i < out->length; i++)
+        out->data[i] = (UA_Byte)i;
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+useShortNonce(size_t length) {
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
+    shortNonceLength = length;
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    for(size_t i = 0; i < config->securityPoliciesSize; i++)
+        config->securityPolicies[i].generateNonce = generateShortNonce;
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
+}
+
+/* The session nonce is not used without security. Accept servers that return a
+ * short nonce or none at all. */
+START_TEST(Client_activateSession_shortNonce) {
+    const size_t lengths[] = {0, 1, 31};
+    for(size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        useShortNonce(lengths[i]);
+
+        UA_Client *client = UA_Client_newForUnitTest();
+        UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(client->serverSessionNonce.length, lengths[i]);
+
+        retval = UA_Client_activateCurrentSession(client);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+        UA_Client_disconnect(client);
+        UA_Client_delete(client);
+    }
+}
+END_TEST
+
 START_TEST(Client_activateSession_username) {
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     sc->allowNonePolicyPassword = true;
@@ -548,6 +594,51 @@ START_TEST(Client_activateSession_nullToken) {
 }
 END_TEST
 
+/* Some servers define a SecurityPolicy for the anonymous token. It is not used
+ * and the client does not need to have it (Part 4 v1.05, 7.40.3 and 7.41). */
+START_TEST(Client_activateSession_anonymousUnknownSecurityPolicy) {
+    UA_atomic_store(&running, false);
+    THREAD_JOIN(server_thread);
+
+    /* Neither the client nor the server have the SecurityPolicy */
+    UA_UserTokenPolicy anonymous;
+    UA_UserTokenPolicy_init(&anonymous);
+    anonymous.tokenType = UA_USERTOKENTYPE_ANONYMOUS;
+    anonymous.policyId = UA_STRING("anonymous#None");
+    anonymous.securityPolicyUri =
+        UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256");
+
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    for(size_t i = 0; i < sc->endpointsSize; i++) {
+        UA_EndpointDescription *ed = &sc->endpoints[i];
+        ck_assert_uint_eq(ed->userIdentityTokensSize, 0);
+        UA_StatusCode res =
+            UA_Array_appendCopy((void**)&ed->userIdentityTokens,
+                                &ed->userIdentityTokensSize, &anonymous,
+                                &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+
+    UA_atomic_store(&running, true);
+    THREAD_CREATE(server_thread, serverloop);
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* The client has received the SecurityPolicy defined by the server */
+    ck_assert_uint_eq(client->endpoint.userIdentityTokensSize, 1);
+    ck_assert(UA_String_equal(&client->endpoint.userIdentityTokens[0].securityPolicyUri,
+                              &anonymous.securityPolicyUri));
+
+    retval = UA_Client_activateCurrentSession(client);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 START_TEST(Client_activateSessionClose) {
     // restart server
     teardown();
@@ -677,6 +768,7 @@ static Suite* testSuite_Client(void) {
     TCase *tc_client = tcase_create("Client Basic");
     tcase_add_checked_fixture(tc_client, setup, teardown);
     tcase_add_test(tc_client, Client_activateSession);
+    tcase_add_test(tc_client, Client_activateSession_shortNonce);
     tcase_add_test(tc_client, Client_activateSession_username);
     tcase_add_test(tc_client, Client_activateSession_sameUserAllowed);
     tcase_add_test(tc_client, Client_activateSession_userChangeRejected);
@@ -688,6 +780,7 @@ static Suite* testSuite_Client(void) {
 #endif
 
     tcase_add_test(tc_client, Client_activateSession_nullToken);
+    tcase_add_test(tc_client, Client_activateSession_anonymousUnknownSecurityPolicy);
     tcase_add_test(tc_client, Client_activateSessionClose);
     tcase_add_test(tc_client, Client_activateSessionTimeout);
     tcase_add_test(tc_client, Client_activateSessionLocaleIds);
