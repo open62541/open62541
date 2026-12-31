@@ -266,6 +266,7 @@ function unit_tests {
           -DUA_BUILD_EXAMPLES=ON \
           -DUA_BUILD_UNIT_TESTS=ON \
           -DUA_ENABLE_COVERAGE=${COVERAGE} \
+          -DUA_ENABLE_MALLOC_SINGLETON=${COVERAGE} \
           -DUA_ENABLE_SUBSCRIPTIONS_EVENTS=ON \
           -DUA_ENABLE_JSON_ENCODING=ON \
           -DUA_ENABLE_XML_ENCODING=ON \
@@ -667,14 +668,16 @@ function unit_tests_pubsub_sks {
           -DUA_ENABLE_ENCRYPTION=$1 \
           -DUA_ENABLE_PUBSUB=ON \
           -DUA_ENABLE_PUBSUB_INFORMATIONMODEL=ON \
+          -DUA_ENABLE_PUBSUB_FILE_CONFIG=ON \
           -DUA_ENABLE_PUBSUB_SKS=ON \
           -DUA_ENABLE_UNIT_TESTS_MEMCHECK=ON \
           -DUA_FORCE_WERROR=ON \
           ..
     make ${MAKEOPTS}
-    # Never sharded: "-I" would index into the unfiltered list, not into "-R sks"
+    # The driver for the PubSub configuration needs the full Namespace Zero.
+    # Never sharded: "-I" would index into the unfiltered list, not into "-R"
     local args; args="$(CTEST_SHARDS=1 ctest_args)"
-    sudo -E bash -c "make test ARGS=\"${args} -R sks\""
+    sudo -E bash -c "make test ARGS=\"${args} -R 'sks|pubsub_configuration'\""
     make gcov
 }
 

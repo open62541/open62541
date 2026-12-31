@@ -1622,6 +1622,8 @@ UA_Server_updateWriterGroupConfig(UA_Server *server, const UA_NodeId wgId,
     if(config->encodingMimeType != wg->config.encodingMimeType) {
         UA_DataSetWriter *writer;
         LIST_FOREACH(writer, &wg->writers, listEntry) {
+            if(writer->head.removalPrepared)
+                continue;
             res = UA_DataSetWriter_validateMessageSettings(
                 &writer->config.messageSettings, config->encodingMimeType);
             if(res != UA_STATUSCODE_GOOD) {

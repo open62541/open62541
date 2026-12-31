@@ -411,9 +411,11 @@ PubSub Build Options
    PubSub UDP multicast plugin. Enabled by default.
 
 **UA_ENABLE_PUBSUB_FILE_CONFIG**
-   Enable loading OPC UA PubSub configuration from File/ByteString. Enabling
-   PubSub informationmodel methods also will add a method to the
-   Publish/Subscribe object which allows configuring PubSub at runtime. Disabled by default.
+   Enable access to the complete PubSub configuration as a DataType and as a
+   file (Part 14, 6.2.12). It can be loaded, saved and updated element by
+   element. With the PubSub information model, the PublishSubscribe Object also
+   has vendor-specific Methods to load a file and to delete the configuration.
+   Disabled by default.
 
 **UA_ENABLE_PUBSUB_INFORMATIONMODEL**
    Enable the information model representation of the PubSub configuration. For

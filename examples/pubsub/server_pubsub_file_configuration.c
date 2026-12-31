@@ -9,9 +9,11 @@
  * The enabled flags in the file decide what is started. The file contains a flag
  * for every component and one for PubSub as a whole. If the latter is not set,
  * no component starts. A client can enable PubSub and the components later.
- * Without an input file, the server can be configured through the methods of the
- * information model. */
+ * Without an input file, the server can be configured through the information
+ * model. If available, the PubSubConfiguration object gives clients access to the
+ * whole configuration. This example does not restrict it to authorized users. */
 
+#include <open62541/driver/pubsub_configuration.h>
 #include <open62541/server.h>
 #include <open62541/server_pubsub.h>
 
@@ -120,6 +122,11 @@ int main(int argc, char **argv) {
     config->context = &ctx;
 
     UA_StatusCode res = addVariables(server);
+#if defined(UA_ENABLE_PUBSUB_INFORMATIONMODEL) && defined(UA_ENABLE_DRIVER_FILE_TRANSFER) && \
+    defined(UA_GENERATED_NAMESPACE_ZERO_FULL)
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_Server_addDriver(server, UA_PubSubConfigurationDriver_new());
+#endif
     if(res == UA_STATUSCODE_GOOD && argc >= 2) {
         UA_ByteString input = loadFile(argv[1]);
         res = input.length ? UA_Server_loadPubSubConfigFromByteString(server, input) :

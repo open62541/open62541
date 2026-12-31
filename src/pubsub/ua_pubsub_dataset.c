@@ -81,7 +81,7 @@ UA_PublishedDataSet_findByName(UA_PubSubManager *psm, const UA_String name) {
         return NULL;
     UA_PublishedDataSet *tmpPDS = NULL;
     TAILQ_FOREACH(tmpPDS, &psm->publishedDataSets, listEntry) {
-        if(UA_String_equal(&name, &tmpPDS->config.name))
+        if(!tmpPDS->head.removalPrepared && UA_String_equal(&name, &tmpPDS->config.name))
             break;
     }
     return tmpPDS;
@@ -211,21 +211,29 @@ lastVersionTime(const UA_ConfigurationVersionDataType *v) {
 /* Part 4, VersionTime: seconds since 2000-01-01 UTC. Multiple edits in a
  * second and imported versions ahead of the clock still have to advance.
  * Zero is reserved for an unknown version, never wrap a live one to zero. */
-static UA_StatusCode
-advanceConfigurationVersion(UA_PubSubManager *psm, const UA_PublishedDataSet *pds,
-                            UA_ConfigurationVersionDataType *v, UA_Boolean majorChange) {
+UA_StatusCode
+UA_PubSubManager_advanceVersionTime(UA_PubSubManager *psm, UA_UInt32 *version) {
     UA_EventLoop *el = psm->drv.server->config.eventLoop;
     UA_DateTime now = el->dateTime_now(el);
     const UA_DateTime epoch = UA_DateTime_fromUnixTime(946684800);
     UA_Int64 seconds = (now > epoch) ? (now - epoch) / UA_DATETIME_SEC : 0;
-    UA_UInt32 last = lastVersionTime(v);
-    if(last == UA_UINT32_MAX || seconds > (UA_Int64)UA_UINT32_MAX) {
+    if(*version == UA_UINT32_MAX || seconds > (UA_Int64)UA_UINT32_MAX)
+        return UA_STATUSCODE_BADOUTOFRANGE;
+    *version = (seconds > *version) ? (UA_UInt32)seconds : *version + 1;
+    return UA_STATUSCODE_GOOD;
+}
+
+static UA_StatusCode
+advanceConfigurationVersion(UA_PubSubManager *psm, const UA_PublishedDataSet *pds,
+                            UA_ConfigurationVersionDataType *v, UA_Boolean majorChange) {
+    UA_UInt32 version = lastVersionTime(v);
+    if(UA_PubSubManager_advanceVersionTime(psm, &version) != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR(psm->logging, UA_LOGCATEGORY_PUBSUB,
                      "PublishedDataSet \"%S\": No newer ConfigurationVersion can be represented",
                      pds->config.name);
         return UA_STATUSCODE_BADOUTOFRANGE;
     }
-    v->minorVersion = (seconds > last) ? (UA_UInt32)seconds : last + 1;
+    v->minorVersion = version;
     if(majorChange)
         v->majorVersion = v->minorVersion;
     return UA_STATUSCODE_GOOD;
@@ -731,7 +739,7 @@ UA_SubscribedDataSet_findByName(UA_PubSubManager *psm, const UA_String name) {
         return NULL;
     UA_SubscribedDataSet *sds;
     TAILQ_FOREACH(sds, &psm->subscribedDataSets, listEntry) {
-        if(UA_String_equal(&name, &sds->config.name))
+        if(!sds->head.removalPrepared && UA_String_equal(&name, &sds->config.name))
             return sds;
     }
     return NULL;
@@ -786,10 +794,10 @@ validateSubscribedDataSetConfig(UA_PubSubManager *psm,
     return checkTargetVariables(psm->drv.server, &config->subscribedDataSet.target);
 }
 
-static UA_StatusCode
-addSubscribedDataSet(UA_PubSubManager *psm,
-                     const UA_SubscribedDataSetConfig *sdsConfig,
-                     UA_NodeId *sdsIdentifier) {
+UA_StatusCode
+UA_SubscribedDataSet_create(UA_PubSubManager *psm,
+                            const UA_SubscribedDataSetConfig *sdsConfig,
+                            UA_SubscribedDataSet **out) {
     if(!psm)
         return UA_STATUSCODE_BADINTERNALERROR;
 
@@ -830,11 +838,8 @@ addSubscribedDataSet(UA_PubSubManager *psm,
     UA_PubSubManager_generateUniqueNodeId(psm, &sds->head.identifier);
 #endif
 
-    sds->head.registered = true;
-
-    if(sdsIdentifier)
-        UA_NodeId_copy(&sds->head.identifier, sdsIdentifier);
-
+    if(out)
+        *out = sds;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -985,7 +990,11 @@ UA_Server_addSubscribedDataSet(UA_Server *server,
     if(!server || !sdsConfig)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_StatusCode res = addSubscribedDataSet(getPSM(server), sdsConfig, sdsIdentifier);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_SubscribedDataSet *sds;
+    UA_StatusCode res = UA_SubscribedDataSet_create(psm, sdsConfig, &sds);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_PubSubComponent_completeAdd(psm, &sds->head, sdsIdentifier);
     unlockServer(server);
     return res;
 }
@@ -1028,6 +1037,42 @@ moveFields(UA_PublishedDataSet *from, UA_PublishedDataSet *to) {
     }
 }
 
+static void
+moveDataSetContent(UA_PublishedDataSet *from, UA_PublishedDataSet *to) {
+    to->config = from->config;
+    to->dataSetMetaData = from->dataSetMetaData;
+    to->promotedFieldsCount = from->promotedFieldsCount;
+    moveFields(from, to);
+    memset(&from->config, 0, sizeof(from->config));
+    UA_DataSetMetaDataType_init(&from->dataSetMetaData);
+    from->promotedFieldsCount = 0;
+}
+
+/* The caller of a source callback can still use the fields */
+void
+UA_PublishedDataSet_discardContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds) {
+    UA_DataSetField *field;
+    while((field = TAILQ_FIRST(&pds->fields))) {
+        TAILQ_REMOVE(&pds->fields, field, listEntry);
+        UA_PubSubManager_addDeletedField(psm, field);
+    }
+    clearDataSetContent(pds);
+}
+
+void
+UA_PublishedDataSet_restoreContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                                   UA_PublishedDataSet *previous) {
+    /* Every DataSet has a name. Without it only the version was changed. */
+    if(UA_String_isEmpty(&previous->config.name)) {
+        pds->dataSetMetaData.configurationVersion =
+            previous->dataSetMetaData.configurationVersion;
+        return;
+    }
+    UA_PublishedDataSet_discardContent(psm, pds);
+    moveDataSetContent(previous, pds);
+    psm->configChanges++;
+}
+
 typedef enum {
     DATASET_UNCHANGED,
     DATASET_APPENDED,
@@ -1037,13 +1082,13 @@ typedef enum {
 /* An append is compatible only if the previous contract and every source
  * remain an exact prefix. Compare borrowed views without the version stamp. */
 static DataSetChange
-classifyDataSetChange(const UA_PublishedDataSet *pds, const UA_PublishedDataSetConfig *config) {
+classifyDataSetChange(const UA_PublishedDataSet *pds, const UA_PublishedDataSetConfig *config,
+                      const UA_PublishedDataItemsTemplateConfig *t) {
     if(config->publishedDataSetType != pds->config.publishedDataSetType)
         return DATASET_REPLACED;
-    if(config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS)
+    if(!t)
         return DATASET_UNCHANGED;
 
-    const UA_PublishedDataItemsTemplateConfig *t = &config->config.itemsTemplate;
     const UA_DataSetMetaDataType *old = &pds->dataSetMetaData;
     if(t->variablesToAddSize != t->metaData.fieldsSize ||
        t->variablesToAddSize < old->fieldsSize ||
@@ -1095,29 +1140,24 @@ canUpdateDataSet(const UA_PubSubManager *psm, const UA_PublishedDataSet *pds,
 
 /* Stage and validate a replacement before touching the existing dataset. */
 UA_StatusCode
-UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
-                                      const UA_PublishedDataSetConfig *config) {
-    if(!server || !config)
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    lockServer(server);
-    UA_PubSubManager *psm = getPSM(server);
-    UA_PublishedDataSet *current = UA_PublishedDataSet_find(psm, id);
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    if(!current) { res = UA_STATUSCODE_BADNOTFOUND; goto done; }
+UA_PublishedDataSet_update(UA_PubSubManager *psm, UA_PublishedDataSet *current,
+                           const UA_PublishedDataSetConfig *config,
+                           const UA_PublishedDataItemsTemplateConfig *items,
+                           UA_PublishedDataSet *previous) {
+    UA_LOCK_ASSERT(&psm->drv.server->serviceMutex);
     if(current->head.deleteFlag || current->configurationFreezeCounter) {
         UA_LOG_WARNING_PUBSUB(psm->logging, current, "Update failed: The PublishedDataSet "
                               "is in use or being removed");
-        res = UA_STATUSCODE_BADINVALIDSTATE;
-        goto done;
+        return UA_STATUSCODE_BADINVALIDSTATE;
     }
-    if(!UA_String_equal(&config->name, &current->config.name)) {
-        res = UA_STATUSCODE_BADINVALIDARGUMENT; goto done;
-    }
+    if(!UA_String_equal(&config->name, &current->config.name))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
 
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
     const UA_PublishedDataItemsTemplateConfig *t =
         config->publishedDataSetType == UA_PUBSUB_DATASET_PUBLISHEDITEMS_TEMPLATE ?
-        &config->config.itemsTemplate : NULL;
-    DataSetChange change = classifyDataSetChange(current, config);
+        &config->config.itemsTemplate : items;
+    DataSetChange change = classifyDataSetChange(current, config, t);
     UA_ConfigurationVersionDataType old = current->dataSetMetaData.configurationVersion;
     UA_ConfigurationVersionDataType version = old;
     UA_Boolean supplied =
@@ -1135,14 +1175,12 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
         /* Recheck the supplied sources in the caller's session. */
         if(t) {
             for(size_t i = 0; i < t->variablesToAddSize; i++) {
-                res = checkPublishedVariable(server, &t->variablesToAdd[i]);
-                UA_CHECK_STATUS(res, goto done);
+                res = checkPublishedVariable(psm->drv.server, &t->variablesToAdd[i]);
+                UA_CHECK_STATUS(res, return res);
             }
         }
-        if(!canUpdateDataSet(psm, current, &old)) {
-            res = UA_STATUSCODE_BADINVALIDSTATE;
-            goto done;
-        }
+        if(!canUpdateDataSet(psm, current, &old))
+            return UA_STATUSCODE_BADINVALIDSTATE;
         /* Keep the existing fields when updating the session and context. */
         UA_NodeId sessionId;
         res = UA_NodeId_copy(&config->sessionId, &sessionId);
@@ -1151,13 +1189,15 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
             current->config.sessionId = sessionId;
             current->config.context = config->context;
             current->dataSetMetaData.configurationVersion = version;
+            if(previous)
+                previous->dataSetMetaData.configurationVersion = old;
         }
-        goto done;
+        return res;
     }
 
     /* Validate without registering another DataSet or creating model nodes. */
     UA_PublishedDataSet staged;
-    res = initDataSetContent(psm, &staged, config, NULL);
+    res = initDataSetContent(psm, &staged, config, items);
     /* The source reads can edit or remove the DataSet or enable a writer */
     if(res == UA_STATUSCODE_GOOD && !canUpdateDataSet(psm, current, &old))
         res = UA_STATUSCODE_BADINVALIDSTATE;
@@ -1166,23 +1206,31 @@ UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
                                           change == DATASET_REPLACED);
     if(res != UA_STATUSCODE_GOOD) {
         clearDataSetContent(&staged);
-        goto done;
+        return res;
     }
 
     /* Commit without allocations. Writers retain their pointer to the live
      * DataSet and the new fields are rebound to it in publication order. */
-    UA_DataSetField *field;
-    while((field = TAILQ_FIRST(&current->fields))) {
-        TAILQ_REMOVE(&current->fields, field, listEntry);
-        UA_PubSubManager_addDeletedField(psm, field);
-    }
-    clearDataSetContent(current);
-    current->config = staged.config;
-    current->dataSetMetaData = staged.dataSetMetaData;
+    if(previous)
+        moveDataSetContent(current, previous);
+    else
+        UA_PublishedDataSet_discardContent(psm, current);
+    moveDataSetContent(&staged, current);
     current->dataSetMetaData.configurationVersion = version;
-    current->promotedFieldsCount = staged.promotedFieldsCount;
-    moveFields(&staged, current);
- done:
+    psm->configChanges++;
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_Server_updatePublishedDataSetConfig(UA_Server *server, const UA_NodeId id,
+                                      const UA_PublishedDataSetConfig *config) {
+    if(!server || !config)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PublishedDataSet *pds = UA_PublishedDataSet_find(psm, id);
+    UA_StatusCode res = pds ?
+        UA_PublishedDataSet_update(psm, pds, config, NULL, NULL) : UA_STATUSCODE_BADNOTFOUND;
     unlockServer(server);
     return res;
 }
@@ -1193,6 +1241,17 @@ sameSubscribedMapping(const UA_SubscribedDataSetConfig *a,
     return UA_DataSetMetaDataType_equal(&a->dataSetMetaData, &b->dataSetMetaData) &&
         UA_TargetVariablesDataType_equal(&a->subscribedDataSet.target,
                                           &b->subscribedDataSet.target);
+}
+
+void
+UA_SubscribedDataSet_restoreConfig(UA_SubscribedDataSet *sds, UA_SubscribedDataSetConfig *config,
+                                   UA_DataSetReader *reader, UA_DataSetReaderConfig *readerConfig) {
+    UA_Boolean changed = !sameSubscribedMapping(&sds->config, config);
+    UA_SubscribedDataSetConfig_clear(&sds->config);
+    sds->config = *config;
+    memset(config, 0, sizeof(UA_SubscribedDataSetConfig));
+    if(reader && changed && reader->connectedDataSet == sds)
+        UA_DataSetReader_commitConfig(reader, sds, readerConfig);
 }
 
 UA_StatusCode
@@ -1212,6 +1271,8 @@ UA_Server_updateSubscribedDataSetConfig(UA_Server *server, const UA_NodeId id,
     UA_SubscribedDataSet *dataset = UA_SubscribedDataSet_find(psm, id);
     if(!dataset) { res = UA_STATUSCODE_BADNOTFOUND; goto done; }
     UA_DataSetReader *reader = dataset->connectedReader;
+    if(reader && reader->head.removalPrepared)
+        reader = NULL; /* Does not use the new mapping anymore */
     if(dataset->head.deleteFlag) {
         res = UA_STATUSCODE_BADINVALIDSTATE;
         goto done;

@@ -196,6 +196,8 @@ typedef struct UA_PubSubComponentHead {
     UA_Boolean registered; /* Accepted by the enclosing add or file load */
     UA_Boolean activationPending; /* The enabled flag was not applied yet */
     UA_Boolean deleteFlag; /* Being removed, or removed and in the delete list */
+    UA_Boolean removalPrepared; /* Approved and disabled, but still in its list */
+    UA_Boolean suspended; /* Disabled until the end of the configuration update */
     UA_Byte stateChangeDepth; /* Bounded by the session stack */
     struct UA_PubSubComponentHead *nextDeleted;
 } UA_PubSubComponentHead;
@@ -244,6 +246,18 @@ UA_PubSubComponent_checkUsable(UA_PubSubManager *psm, const UA_PubSubComponentHe
  * not ask the application. Used directly to roll back a creation. */
 UA_StatusCode
 UA_PubSubComponent_remove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+/* A configuration update has to be able to go back until the last change
+ * succeeded. So everything that can reject the removal comes first: the checks,
+ * the approval and disabling the component with its children. Afterwards, new
+ * components can take over the names, ids and the SubscribedDataSet. Complete
+ * the removal with _remove, which can no longer fail. _cancelRemove keeps the
+ * components, but suspended. */
+UA_StatusCode
+UA_PubSubComponent_prepareRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
+
+void
+UA_PubSubComponent_cancelRemove(UA_PubSubManager *psm, UA_PubSubComponentHead *head);
 
 #define UA_LOG_PUBSUB_INTERNAL(LOGGER, LEVEL, COMPONENT, MSG, ...)      \
     if(UA_LOGLEVEL <= UA_LOGLEVEL_##LEVEL) {                            \
@@ -302,6 +316,23 @@ UA_PublishedDataSet_create(UA_PubSubManager *psm,
                            const UA_PublishedDataItemsTemplateConfig *items,
                            UA_PublishedDataSet **out);
 
+/* Replace the settings and fields, but keep the identity. The caller supplies
+ * the fields in the same way as for the creation. The optional previous has to
+ * be empty. It receives the replaced content, which has to be either restored
+ * or discarded. Restoring it cannot fail. */
+UA_StatusCode
+UA_PublishedDataSet_update(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                           const UA_PublishedDataSetConfig *config,
+                           const UA_PublishedDataItemsTemplateConfig *items,
+                           UA_PublishedDataSet *previous);
+
+void
+UA_PublishedDataSet_restoreContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds,
+                                   UA_PublishedDataSet *previous);
+
+void
+UA_PublishedDataSet_discardContent(UA_PubSubManager *psm, UA_PublishedDataSet *pds);
+
 UA_StatusCode
 removePublishedDataSet(UA_Server *server, const UA_NodeId pdsId);
 
@@ -323,6 +354,19 @@ typedef struct UA_SubscribedDataSet {
 UA_StatusCode
 UA_SubscribedDataSetConfig_copy(const UA_SubscribedDataSetConfig *src,
                                 UA_SubscribedDataSetConfig *dst);
+
+/* The caller registers the DataSet with UA_PubSubComponent_completeAdd */
+UA_StatusCode
+UA_SubscribedDataSet_create(UA_PubSubManager *psm,
+                            const UA_SubscribedDataSetConfig *sdsConfig,
+                            UA_SubscribedDataSet **out);
+
+/* Undo an update without another validation. This includes the metadata and
+ * targets of the linked reader. Takes the content of both configurations. */
+void
+UA_SubscribedDataSet_restoreConfig(UA_SubscribedDataSet *sds, UA_SubscribedDataSetConfig *config,
+                                   UA_DataSetReader *reader,
+                                   UA_DataSetReaderConfig *readerConfig);
 
 UA_SubscribedDataSet *
 UA_SubscribedDataSet_find(UA_PubSubManager *psm, const UA_NodeId id);
@@ -766,6 +810,12 @@ UA_StatusCode
 UA_DataSetReader_updateConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                               const UA_DataSetReaderConfig *config);
 
+/* Undo an update without another validation. Only changing the link in the
+ * information model can fail. Takes the content of the configuration. */
+UA_StatusCode
+UA_DataSetReader_restoreConfig(UA_PubSubManager *psm, UA_DataSetReader *dsr,
+                               UA_SubscribedDataSet *linked, UA_DataSetReaderConfig *config);
+
 UA_StatusCode
 removePubSubConnection(UA_Server *server, const UA_NodeId cId);
 
@@ -1005,6 +1055,17 @@ struct UA_PubSubManager {
     TAILQ_HEAD(, UA_SecurityGroup) securityGroups;
 #endif
 
+#ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
+    UA_Boolean updatingConfiguration; /* Refuse a nested update or load */
+    /* Top-level fields of the PubSubConfiguration2DataType without a
+     * component. Stored, but not evaluated. */
+    UA_UInt32 configurationVersion;
+    UA_UInt32 configurationHash; /* Detect changes with the C API and Methods */
+    UA_KeyValueMap configurationProperties;
+    size_t defaultSecurityKeyServicesSize;
+    UA_EndpointDescription *defaultSecurityKeyServices;
+#endif
+
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 #ifdef UA_ENABLE_PUBSUB_FILE_CONFIG
     UA_NodeId loadConfigMethod, deleteConfigMethod;
@@ -1037,11 +1098,21 @@ UA_PubSubManager_setEnabled(UA_PubSubManager *psm, UA_Boolean enabled);
  * rollback and activation of the complete hierarchy. */
 UA_StatusCode
 UA_PubSubConfig_createComponents(UA_PubSubManager *psm,
-                                 const UA_PubSubConfigurationDataType *config);
+                                 const UA_PubSubConfiguration2DataType *config);
 
 UA_StatusCode
 UA_PubSubManager_replaceConfiguration(UA_PubSubManager *psm,
-                                      const UA_PubSubConfigurationDataType *config);
+                                      const UA_PubSubConfiguration2DataType *config);
+
+/* The creation of a component is not complete. For example, the application is
+ * asked for its approval. */
+UA_Boolean
+UA_PubSubManager_isCreating(UA_PubSubManager *psm);
+
+/* Register the components that were added by a configuration update. Then
+ * activate them and the suspended components, parents before children. */
+void
+UA_PubSubManager_completeUpdate(UA_PubSubManager *psm);
 #endif
 
 /* Both groups pause until the server and their connection are ready. */
@@ -1084,6 +1155,17 @@ UA_PubSubManager_reserveIds(UA_PubSubManager *psm, UA_NodeId sessionId,
 void
 UA_PubSubManager_freeIds(UA_PubSubManager *psm);
 
+/* An id that is neither used nor reserved for the transport profile. Zero if
+ * there is none. */
+UA_UInt16
+UA_PubSubManager_findFreeId(UA_PubSubManager *psm, UA_String transportProfileUri,
+                            UA_ReserveIdType type);
+
+/* The default for the transport profile. The variant borrows from the server. */
+void
+UA_PubSubManager_defaultPublisherId(UA_PubSubManager *psm, UA_String transportProfileUri,
+                                    UA_Variant *publisherId);
+
 #ifndef UA_ENABLE_PUBSUB_INFORMATIONMODEL
 void
 UA_PubSubManager_generateUniqueNodeId(UA_PubSubManager *psm, UA_NodeId *nodeId);
@@ -1091,6 +1173,23 @@ UA_PubSubManager_generateUniqueNodeId(UA_PubSubManager *psm, UA_NodeId *nodeId);
 
 UA_Guid
 UA_PubSubManager_generateUniqueGuid(UA_PubSubManager *psm);
+
+/* The reservation of an id is for one session and ends when the id is used
+ * (Part 14, 9.1.3.7.5) */
+UA_Boolean
+UA_PubSubManager_isReservedByOther(UA_PubSubManager *psm, UA_UInt16 id,
+                                   UA_String transportProfileUri,
+                                   UA_ReserveIdType reserveIdType);
+
+void
+UA_PubSubManager_endReservation(UA_PubSubManager *psm, UA_UInt16 id,
+                                UA_String transportProfileUri,
+                                UA_ReserveIdType reserveIdType);
+
+/* Set the version to the current VersionTime. It always increases. Fails if no
+ * newer version can be represented. */
+UA_StatusCode
+UA_PubSubManager_advanceVersionTime(UA_PubSubManager *psm, UA_UInt32 *version);
 
 /* Check that the encoding is available and the SecurityPolicy is complete. For
  * ReaderGroups and WriterGroups. Logs the reason with the prefix of logHead. */
@@ -1122,6 +1221,7 @@ UA_PubSubSecurityPolicy_releaseContext(UA_PubSubSecurityPolicy *policy, void **c
  * execution state. The caller owns rollback if a child fails to install. */
 typedef enum {
     UA_PUBSUB_CONFIG_FILE,
+    UA_PUBSUB_CONFIG_ELEMENT, /* As in a file, but without the elements below */
     UA_PUBSUB_CONFIG_METHOD
 } UA_PubSubConfigSource;
 
