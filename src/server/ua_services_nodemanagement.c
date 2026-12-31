@@ -52,33 +52,27 @@ getNodeContext(UA_Server *server, UA_NodeId nodeId,
     return UA_STATUSCODE_GOOD;
 }
 
-static UA_StatusCode
-validateNodeLocks(UA_NodeClass nodeClass, UA_NodeLockMask locks) {
-    if(locks & ~(UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS | UA_NODELOCK_DELETE |
-                 UA_NODELOCK_ADDREFERENCES | UA_NODELOCK_DELETEREFERENCES))
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    if((locks & UA_NODELOCK_CALLBACKS) &&
-       !(nodeClass & (UA_NODECLASS_METHOD | UA_NODECLASS_VARIABLE |
-                      UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE)))
-        return UA_STATUSCODE_BADNODECLASSINVALID;
-    return UA_STATUSCODE_GOOD;
-}
+/* Undefined bits are rejected. So they can get a meaning later on without
+ * affecting existing applications. */
+#define UA_NODELOCK_ALL                                                   \
+    (UA_NODELOCK_CONTEXT | UA_NODELOCK_CALLBACKS | UA_NODELOCK_DELETE |   \
+     UA_NODELOCK_ADDREFERENCES | UA_NODELOCK_DELETEREFERENCES |           \
+     UA_NODELOCK_OWNERBITS)
 
 UA_StatusCode
 UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask locks) {
-    if(!server)
+    if(!server || (locks & ~UA_NODELOCK_ALL))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     lockServer(server);
-    UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &nodeId, UA_NODEATTRIBUTESMASK_NODECLASS,
+    UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &nodeId, UA_NODEATTRIBUTESMASK_NONE,
                                                     UA_REFERENCETYPESET_NONE,
                                                     UA_BROWSEDIRECTION_INVALID);
     UA_StatusCode res = UA_STATUSCODE_BADNODEIDUNKNOWN;
     if(node) {
         res = UA_STATUSCODE_BADINVALIDSTATE;
         if(node->head.ownerIndex == server->currentOwner) {
-            res = validateNodeLocks(node->head.nodeClass, locks);
-            if(res == UA_STATUSCODE_GOOD)
-                node->head.lockMask = locks;
+            node->head.lockMask = locks;
+            res = UA_STATUSCODE_GOOD;
         }
         UA_NODESTORE_RELEASE(server, node);
     }
@@ -166,6 +160,9 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
             retainNodeOwner(server, next);
             releaseNodeOwner(server, old);
             node->head.ownerIndex = next;
+            /* The new owner would interpret the bits differently */
+            if(old != next)
+                node->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_OWNERBITS;
             res = UA_STATUSCODE_GOOD;
         }
         UA_NODESTORE_RELEASE(server, node);

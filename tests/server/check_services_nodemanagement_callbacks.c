@@ -503,6 +503,27 @@ START_TEST(ownershipOfMethodArguments) {
     UA_NodeId_clear(&method);
 } END_TEST
 
+START_TEST(nodeLocks_ownerBits) {
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 80001);
+    UA_NodeLockMask locks = UA_NODELOCK_OWNERBITS | UA_NODELOCK_DELETE;
+    UA_NodeLockMask mask = 0;
+    ck_assert_uint_eq(UA_Server_setNodeLocks(server, id, locks), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, id, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, locks);
+
+    /* No change of the owner */
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, id, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, id, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, locks);
+
+    /* A new owner keeps only the locks */
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_transferNodeOwnership(server, id, NULL), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_getNodeLocks(server, id, &mask), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(mask, UA_NODELOCK_DELETE);
+} END_TEST
+
 START_TEST(nodeLocks) {
     UA_NodeId var = UA_NODEID_NUMERIC(1, 80001);
     UA_NodeId method = UA_NODEID_NUMERIC(1, 80002);
@@ -555,11 +576,12 @@ START_TEST(nodeLocks) {
         ck_assert_uint_eq(UA_Server_setNodeTypeLifecycle(server, types[i], lifecycle),
                           UA_STATUSCODE_BADNOTWRITABLE);
     }
+    /* No effect without callbacks, but not an error */
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, UA_NS0ID(OBJECTSFOLDER), both),
-                      UA_STATUSCODE_BADNODECLASSINVALID);
+                      UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_getNodeLocks(server, UA_NS0ID(OBJECTSFOLDER), &mask),
                       UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(mask, 0);
+    ck_assert_uint_eq(mask, both);
     ck_assert_uint_eq(UA_Server_popNodeOwner(server), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(UA_Server_setNodeLocks(server, UA_NODEID_NULL, both),
                       UA_STATUSCODE_BADNODEIDUNKNOWN);
@@ -1167,6 +1189,7 @@ static Suite *testSuite_nodeManagement(void) {
     tcase_add_test(tc_ctx, deleteChildTransferredByAccessHook);
     tcase_add_test(tc_ctx, ownershipOfMethodArguments);
     tcase_add_test(tc_ctx, nodeLocks);
+    tcase_add_test(tc_ctx, nodeLocks_ownerBits);
     tcase_add_test(tc_ctx, nodeLockReferences);
     tcase_add_loop_test(tc_ctx, nodeLockReferences_separate, 0, 2);
     tcase_add_test(tc_ctx, deleteServerNode_locked);

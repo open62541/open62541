@@ -9,6 +9,9 @@ refactorings and bug fixes are not reported here.
 node. `UA_NODELOCK_DELETEREFERENCES` lets only the owner of either end delete a
 reference.
 
+`UA_NodeLockMask` has 16 bits. Applications and drivers can use the upper 8 bits
+(`UA_NODELOCK_OWNERBITS`) freely for their own nodes.
+
 ### AccessControl: check for received Events
 
 `UA_AccessControl` has the new callback `allowReceiveEvents` to deny Events for
