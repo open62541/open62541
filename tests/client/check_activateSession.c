@@ -632,6 +632,31 @@ START_TEST(Client_activateSession_anonymousUnknownSecurityPolicy) {
 }
 END_TEST
 
+/* The NamespaceIndex of the token is not in the NamespaceArray of the server */
+START_TEST(Client_authenticationToken_unknownNamespace) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(client->channel.namespaceMapping != NULL);
+
+    running = false;
+    THREAD_JOIN(server_thread);
+    LIST_FIRST(&server->sessions)->session.authenticationToken.namespaceIndex = 5;
+    client->authenticationToken.namespaceIndex = 5;
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
+    UA_Variant val;
+    UA_Variant_init(&val);
+    retval = UA_Client_readValueAttribute(client, UA_NS0ID(SERVER_NAMESPACEARRAY), &val);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&val);
+
+    UA_Client_delete(client);
+    ck_assert_uint_eq(server->sessionCount, 0);
+}
+END_TEST
+
 START_TEST(Client_activateSessionClose) {
     // restart server
     teardown();
@@ -774,6 +799,7 @@ static Suite* testSuite_Client(void) {
 
     tcase_add_test(tc_client, Client_activateSession_nullToken);
     tcase_add_test(tc_client, Client_activateSession_anonymousUnknownSecurityPolicy);
+    tcase_add_test(tc_client, Client_authenticationToken_unknownNamespace);
     tcase_add_test(tc_client, Client_activateSessionClose);
     tcase_add_test(tc_client, Client_activateSessionTimeout);
     tcase_add_test(tc_client, Client_activateSessionLocaleIds);

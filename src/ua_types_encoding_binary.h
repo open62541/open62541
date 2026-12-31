@@ -29,6 +29,9 @@ typedef struct {
 
     UA_DecodeBinaryOptions opts;
 
+    /* Excluded from the namespace mapping */
+    const UA_NodeId *authenticationToken;
+
     UA_exchangeEncodeBuffer exchangeBufferCallback;
     void *exchangeBufferCallbackHandle;
 } Ctx;
