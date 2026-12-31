@@ -344,6 +344,20 @@ logAddNode(UA_Server *server, const UA_NodeId *nodeId, const char *msg) {
                         "AddNode (%N): %s", *nodeId, msg);
 }
 
+/* Returns NULL also for nodes that are hidden from the Session */
+static const UA_Node *
+getVisibleNode(UA_Server *server, const UA_Session *session,
+               const UA_NodeId *id, UA_UInt32 attributeMask) {
+    const UA_Node *node =
+        UA_NODESTORE_GET_SELECTIVE(server, id, attributeMask, UA_REFERENCETYPESET_NONE,
+                                   UA_BROWSEDIRECTION_INVALID);
+    if(node && !isNodeVisibleTo(server, &node->head, session)) {
+        UA_NODESTORE_RELEASE(server, node);
+        return NULL;
+    }
+    return node;
+}
+
 /* Check if the requested parent node exists, has the right node class and is
  * referenced with an allowed (hierarchical) reference type. For "type" nodes,
  * only hasSubType references are allowed. */
@@ -375,14 +389,17 @@ checkParentReference(UA_Server *server, const UA_NodeHead *head,
         return UA_STATUSCODE_GOOD;
     }
 
-    /* See if the parent exists. Only its NodeClass is used. */
-    UA_NodeClass parentNodeClass;
-    if(getNodeClass(server, parentNodeId, &parentNodeClass, NULL) != UA_STATUSCODE_GOOD) {
+    /* See if the parent exists and is visible. Only its NodeClass is used. */
+    const UA_Node *parent = getVisibleNode(server, session, parentNodeId,
+                                           UA_NODEATTRIBUTESMASK_NODECLASS);
+    if(!parent) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
                             "AddNode (%N): Parent node %N not found",
                             head->nodeId, *parentNodeId);
         return UA_STATUSCODE_BADPARENTNODEIDINVALID;
     }
+    UA_NodeClass parentNodeClass = parent->head.nodeClass;
+    UA_NODESTORE_RELEASE(server, parent);
 
     /* Check the referencetype exists. NodeClass, IsAbstract and the
      * reference type index are used. */
@@ -2540,6 +2557,16 @@ buildDeleteNodeSet(struct DeleteChildrenContext *ctx, UA_Session *session,
         const UA_Node *node = UA_NODESTORE_GET_SELECTIVE(server, &current.nodeId,
             UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
             refs, UA_BROWSEDIRECTION_BOTH);
+        /* The first node was requested by the caller. It is reported as missing
+         * if hidden. The following nodes are its children. Deleting them
+         * silently would affect nodes that the caller cannot see. So the entire
+         * operation fails. Drivers can always remove their own nodes. */
+        if(node && !driver && !isNodeVisibleTo(server, &node->head, session)) {
+            UA_NODESTORE_RELEASE(server, node);
+            if(pos > 0)
+                return UA_STATUSCODE_BADUSERACCESSDENIED; /* Keep hidden children */
+            node = NULL; /* Don't reveal that the node exists */
+        }
         if(!node) {
             if(pos == 0 && !driver)
                 return UA_STATUSCODE_BADNODEIDUNKNOWN;
@@ -2777,11 +2804,15 @@ addReferenceLocked(const UA_Server *server, const UA_NodeHead *head) {
         head->ownerIndex != server->currentOwner;
 }
 
-/* If one end is locked, the caller has to own one of both ends */
-static UA_Boolean
-deleteReferenceLocked(UA_Server *server, const UA_DeleteReferencesItem *item) {
+/* If one end is locked, the caller has to own one of both ends. Hidden nodes are
+ * handled like missing nodes. */
+static UA_StatusCode
+checkDeleteReference(UA_Server *server, const UA_DeleteReferencesItem *item) {
+    /* Collect the state of both ends. The target can be remote. */
     UA_Boolean locked = false;
     UA_Boolean owned = false;
+    UA_Boolean found[2] = {false, false};
+    UA_Boolean hidden = false;
     const UA_NodeId *ends[2] = {&item->sourceNodeId, &item->targetNodeId.nodeId};
     size_t endsSize = UA_ExpandedNodeId_isLocal(&item->targetNodeId) ? 2 : 1;
     for(size_t i = 0; i < endsSize; i++) {
@@ -2791,11 +2822,25 @@ deleteReferenceLocked(UA_Server *server, const UA_DeleteReferencesItem *item) {
                                        UA_BROWSEDIRECTION_INVALID);
         if(!node)
             continue;
-        locked |= nodeHasAnyLock(&node->head, UA_NODELOCK_DELETEREFERENCES);
-        owned |= (node->head.ownerIndex == server->currentOwner);
+        /* The locks of a hidden node are not considered. The StatusCode would
+         * reveal that the node exists. The reference is not deleted anyway. */
+        if(isNodeVisible(server, &node->head)) {
+            found[i] = true;
+            locked |= nodeHasAnyLock(&node->head, UA_NODELOCK_DELETEREFERENCES);
+            owned |= (node->head.ownerIndex == server->currentOwner);
+        } else {
+            hidden = true;
+        }
         UA_NODESTORE_RELEASE(server, node);
     }
-    return locked && !owned;
+    if(locked && !owned)
+        return UA_STATUSCODE_BADREFERENCENOTALLOWED;
+    /* The source is missing or hidden */
+    if(!found[0])
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    /* Only the target can be hidden here. Return the same StatusCode as for a
+     * reference that does not exist. */
+    return hidden ? UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED : UA_STATUSCODE_GOOD;
 }
 
 static void
@@ -2860,11 +2905,8 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
         /* Local self-references are not supported. Check existence before
          * rejecting them. */
         if(UA_NodeId_equal(&item->targetNodeId.nodeId, &item->sourceNodeId)) {
-            const UA_Node *node =
-                UA_NODESTORE_GET_SELECTIVE(server, &item->sourceNodeId,
-                                           UA_NODEATTRIBUTESMASK_NONE,
-                                           UA_REFERENCETYPESET_NONE,
-                                           UA_BROWSEDIRECTION_INVALID);
+            const UA_Node *node = getVisibleNode(server, session, &item->sourceNodeId,
+                                                 UA_NODEATTRIBUTESMASK_NONE);
             if(!node) {
                 UA_LOG_DEBUG_SESSION(server->config.logging, session,
                                      "Cannot add reference - source/target %N does not exist",
@@ -2879,11 +2921,9 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
             *retval = UA_STATUSCODE_BADINVALIDSELFREFERENCE;
             return;
         }
-        targetNode =
-            UA_NODESTORE_GET_SELECTIVE(server, &item->targetNodeId.nodeId,
-                                       UA_NODEATTRIBUTESMASK_BROWSENAME |
-                                       UA_NODEATTRIBUTESMASK_NODECLASS,
-                                       UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+        targetNode = getVisibleNode(server, session, &item->targetNodeId.nodeId,
+                                    UA_NODEATTRIBUTESMASK_BROWSENAME |
+                                    UA_NODEATTRIBUTESMASK_NODECLASS);
         if(!targetNode) {
             UA_LOG_DEBUG_SESSION(server->config.logging, session,
                                  "Cannot add reference - target %N does not exist",
@@ -2904,10 +2944,8 @@ Operation_addReference_inner(UA_Server *server, UA_Session *session,
         }
     }
 
-    const UA_Node *sourceNode =
-        UA_NODESTORE_GET_SELECTIVE(server, &item->sourceNodeId,
-                                   UA_NODEATTRIBUTESMASK_BROWSENAME,
-                                   UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    const UA_Node *sourceNode = getVisibleNode(server, session, &item->sourceNodeId,
+                                               UA_NODEATTRIBUTESMASK_BROWSENAME);
     if(!sourceNode) {
         if(targetNode)
             UA_NODESTORE_RELEASE(server, targetNode);
@@ -3154,10 +3192,9 @@ Operation_deleteReference_inner(UA_Server *server, UA_Session *session,
     /* The references of a deleted node are always removed. Otherwise the lock of
      * another node could leave dangling references behind. */
     if(!deletingNode) {
-        if(deleteReferenceLocked(server, item)) {
-            *retval = UA_STATUSCODE_BADREFERENCENOTALLOWED;
+        *retval = checkDeleteReference(server, item);
+        if(*retval != UA_STATUSCODE_GOOD)
             return;
-        }
         *retval = checkDriverReference(server, item, refTypeIndex);
         if(*retval != UA_STATUSCODE_GOOD)
             return;

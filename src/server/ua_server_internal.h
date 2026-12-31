@@ -1093,9 +1093,58 @@ UA_BrowsePathResult
 browseSimplifiedBrowsePath(UA_Server *server, const UA_NodeId origin,
                            size_t browsePathSize, const UA_QualifiedName *browsePath);
 
+/* Internal bit from UA_NODELOCK_OWNERBITS. Only used for nodes owned by the
+ * server. The access to the node can depend on the Session. This is decided by
+ * filterNodePermissions before asking the AccessControl plugin. The plugin can
+ * restrict the access further. Other nodes only pay for the bit test.
+ *
+ * For hidden nodes, the services return the same StatusCodes as for missing
+ * nodes. The exceptions are AddNodes with the NodeId of a hidden node and
+ * DeleteNodes for the parent of a hidden node. Both fail. Without RBAC, Events
+ * are still received if a hidden node is their source. Don't hide type nodes.
+ * They are used without this check. */
+#define UA_NODELOCK_ACCESS 0x0100u
+
 static UA_INLINE UA_Boolean
 nodeHasAnyLock(const UA_NodeHead *head, UA_NodeLockMask locks) {
     return (head->lockMask & locks) != 0;
+}
+
+/* Adjusts the permissions of the Session for the node. Without Browse, the node
+ * is hidden. Without Read, the Value attribute can neither be read nor
+ * written. */
+static UA_INLINE UA_PermissionType
+filterNodePermissions(UA_Server *server, const UA_NodeHead *head,
+                      const UA_Session *session, UA_PermissionType permissions) {
+    /* The bit has no internal meaning if the node has a different owner. The
+     * local admin is never restricted. */
+    if(UA_LIKELY(!nodeHasAnyLock(head, UA_NODELOCK_ACCESS)) ||
+       head->ownerIndex != UA_NODEOWNER_SERVER || session == &server->adminSession)
+        return permissions;
+    return 0; /* Hidden from all clients */
+}
+
+/* Can the Session know that the node exists? The filter is asked with the Browse
+ * permission set. So this does not consider the RolePermissions or the
+ * AccessControl plugin. They are checked separately. */
+static UA_INLINE UA_Boolean
+isNodeVisibleTo(UA_Server *server, const UA_NodeHead *head, const UA_Session *session) {
+    return (filterNodePermissions(server, head, session, UA_PERMISSIONTYPE_BROWSE) &
+            UA_PERMISSIONTYPE_BROWSE) != 0;
+}
+
+/* For the Session that calls the current service */
+static UA_INLINE UA_Boolean
+isNodeVisible(UA_Server *server, const UA_NodeHead *head) {
+    return isNodeVisibleTo(server, head, currentSession(server));
+}
+
+/* A visible node can still have a protected value. The result applies for both
+ * reading and writing. */
+static UA_INLINE UA_Boolean
+isNodeValueAccessible(UA_Server *server, const UA_NodeHead *head) {
+    return (filterNodePermissions(server, head, currentSession(server),
+                                  UA_PERMISSIONTYPE_READ) & UA_PERMISSIONTYPE_READ) != 0;
 }
 
 UA_StatusCode

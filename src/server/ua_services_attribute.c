@@ -105,6 +105,9 @@ getUserAccessLevel(UA_Server *server, const UA_VariableNode *node) {
     const UA_Session *session = currentSession(server);
     if(session == &server->adminSession)
         return 0xFF; /* the local admin user has all rights */
+    /* The plugin cannot override this */
+    if(!isNodeValueAccessible(server, &node->head))
+        return 0;
     UA_Byte rights = node->accessLevel;
     UA_SESSION_CALLBACK(server,
         rights &= server->config.accessControl.
@@ -674,6 +677,13 @@ Operation_ReadWithNode(UA_Server *server, const UA_Node *node,
     UA_LOG_TRACE_SESSION(server->config.logging, session,
                          "Read attribute %"PRIi32 " of Node %N",
                          id->attributeId, node->head.nodeId);
+
+    /* Don't reveal that the node exists. Same as for a missing node. */
+    if(!isNodeVisible(server, &node->head)) {
+        v->hasStatus = true;
+        v->status = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return true;
+    }
 
     /* Only Binary Encoding is supported */
     if(id->dataEncoding.name.length > 0 &&
@@ -2476,6 +2486,13 @@ Operation_Write(UA_Server *server, const UA_WriteValue *wv, UA_StatusCode *resul
         return true;
     }
 
+    /* Don't reveal that the node exists */
+    if(!isNodeVisible(server, &node->head)) {
+        UA_NODESTORE_RELEASE(server, node);
+        *result = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return true;
+    }
+
     UA_Boolean done = Operation_WriteWithNode(server, node, wv, result, origin);
     UA_NODESTORE_RELEASE(server, node);
     return done;
@@ -2633,6 +2650,44 @@ UA_Server_writeAccessRestrictions(UA_Server *server, const UA_NodeId nodeId,
 }
 
 #ifdef UA_ENABLE_HISTORIZING
+/* Returns false for missing nodes. They are left to the history backend. */
+static UA_Boolean
+isNodeIdHidden(UA_Server *server, const UA_NodeId *id) {
+    const UA_Node *node =
+        UA_NODESTORE_GET_SELECTIVE(server, id, UA_NODEATTRIBUTESMASK_NONE,
+                                   UA_REFERENCETYPESET_NONE,
+                                   UA_BROWSEDIRECTION_INVALID);
+    if(!node)
+        return false;
+    UA_Boolean hidden = !isNodeVisible(server, &node->head);
+    UA_NODESTORE_RELEASE(server, node);
+    return hidden;
+}
+
+/* The history backend decides about the StatusCode of missing nodes. So replace
+ * hidden nodes with the null NodeId, which never exists. The members of the
+ * returned array are not copied. *out is NULL if no node is hidden. */
+static UA_StatusCode
+maskHiddenHistoryNodes(UA_Server *server, const UA_HistoryReadRequest *request,
+                       UA_HistoryReadValueId **out) {
+    *out = NULL;
+    for(size_t i = 0; i < request->nodesToReadSize; i++) {
+        if(!isNodeIdHidden(server, &request->nodesToRead[i].nodeId))
+            continue;
+        /* Copy the array when the first hidden node is found. The request itself
+         * must not be modified. */
+        if(!*out) {
+            size_t size = request->nodesToReadSize * sizeof(UA_HistoryReadValueId);
+            *out = (UA_HistoryReadValueId*)UA_malloc(size);
+            if(!*out)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
+            memcpy(*out, request->nodesToRead, size);
+        }
+        UA_NodeId_init(&(*out)[i].nodeId);
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 UA_Boolean
 Service_HistoryRead(UA_Server *server,
                     const void *request_, void *response_) {
@@ -2740,13 +2795,25 @@ Service_HistoryRead(UA_Server *server,
                                     data, historyDataType);
         historyData[i] = data;
     }
+
+    /* The backend gets all nodes in a single call. Hide the nodes that the
+     * Session must not see. The results keep their position. */
+    UA_HistoryReadValueId *masked;
+    response->responseHeader.serviceResult =
+        maskHiddenHistoryNodes(server, request, &masked);
+    if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
+        UA_free(historyData);
+        return true;
+    }
+    const UA_HistoryReadValueId *nodesToRead = masked ? masked : request->nodesToRead;
+
 #define CALL_HISTORY_READ(FUNC, DETAILS, DATA)                               \
     UA_SESSION_CALLBACK(server,                                             \
     FUNC(server, server->config.historyDatabase.context,                    \
          &session->sessionId, session->context, &request->requestHeader,    \
          (const DETAILS*)request->historyReadDetails.content.decoded.data,  \
          request->timestampsToReturn, request->releaseContinuationPoints,   \
-         request->nodesToReadSize, request->nodesToRead, response,          \
+         request->nodesToReadSize, nodesToRead, response,                   \
          (DATA * const * const)historyData))
 
     switch(readKind) {
@@ -2773,6 +2840,7 @@ Service_HistoryRead(UA_Server *server,
     }
 
 #undef CALL_HISTORY_READ
+    UA_free(masked);
     UA_free(historyData);
 
     return true;
@@ -2820,12 +2888,21 @@ Service_HistoryUpdate(UA_Server *server,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
+            /* The backend gets a shallow copy without the NodeId if the node is
+             * hidden. Otherwise it gets the details from the request. */
+            UA_UpdateDataDetails masked;
+            UA_UpdateDataDetails *details = (UA_UpdateDataDetails*)updateDetailsData;
+            if(isNodeIdHidden(server, &details->nodeId)) {
+                masked = *details;
+                UA_NodeId_init(&masked.nodeId); /* Same as for a missing node */
+                details = &masked;
+            }
             UA_SESSION_CALLBACK(server,
                 server->config.historyDatabase.
                     updateData(server, server->config.historyDatabase.context,
                                &session->sessionId, session->context,
                                &request->requestHeader,
-                               (UA_UpdateDataDetails*)updateDetailsData,
+                               details,
                                &response->results[i]));
             continue;
         }
@@ -2835,12 +2912,19 @@ Service_HistoryUpdate(UA_Server *server,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
+            UA_DeleteRawModifiedDetails masked;
+            UA_DeleteRawModifiedDetails *details = (UA_DeleteRawModifiedDetails*)updateDetailsData;
+            if(isNodeIdHidden(server, &details->nodeId)) {
+                masked = *details;
+                UA_NodeId_init(&masked.nodeId); /* Same as for a missing node */
+                details = &masked;
+            }
             UA_SESSION_CALLBACK(server,
                 server->config.historyDatabase.
                     deleteRawModified(server, server->config.historyDatabase.context,
                                       &session->sessionId, session->context,
                                       &request->requestHeader,
-                                      (UA_DeleteRawModifiedDetails*)updateDetailsData,
+                                      details,
                                       &response->results[i]));
             continue;
         }
@@ -2850,12 +2934,19 @@ Service_HistoryUpdate(UA_Server *server,
                 response->results[i].statusCode = UA_STATUSCODE_BADNOTSUPPORTED;
                 continue;
             }
+            UA_DeleteEventDetails masked;
+            UA_DeleteEventDetails *details = (UA_DeleteEventDetails*)updateDetailsData;
+            if(isNodeIdHidden(server, &details->nodeId)) {
+                masked = *details;
+                UA_NodeId_init(&masked.nodeId); /* Same as for a missing node */
+                details = &masked;
+            }
             UA_SESSION_CALLBACK(server,
                 server->config.historyDatabase.
                     deleteEvent(server, server->config.historyDatabase.context,
                                 &session->sessionId, session->context,
                                 &request->requestHeader,
-                                (UA_DeleteEventDetails*)updateDetailsData,
+                                details,
                                 &response->results[i]));
             continue;
         }
