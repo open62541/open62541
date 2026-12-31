@@ -618,6 +618,29 @@ browseService(void) {
     UA_AttributeOperand_clear(&ao);
 }
 
+/* Fetch all references, also if the server splits the result */
+static UA_BrowseResult
+browseAll(const UA_BrowseDescription *bd) {
+    UA_BrowseResult br = UA_Client_browse(client, NULL, 0, bd);
+    while(br.statusCode == UA_STATUSCODE_GOOD && br.continuationPoint.length > 0) {
+        UA_BrowseResult next =
+            UA_Client_browseNext(client, false, br.continuationPoint);
+        UA_ByteString_clear(&br.continuationPoint);
+        br.continuationPoint = next.continuationPoint;
+        UA_ByteString_init(&next.continuationPoint);
+        br.statusCode = next.statusCode;
+        for(size_t i = 0; i < next.referencesSize &&
+                br.statusCode == UA_STATUSCODE_GOOD; i++) {
+            br.statusCode =
+                UA_Array_appendCopy((void**)&br.references, &br.referencesSize,
+                                    &next.references[i],
+                                    &UA_TYPES[UA_TYPES_REFERENCEDESCRIPTION]);
+        }
+        UA_BrowseResult_clear(&next);
+    }
+    return br;
+}
+
 static char *nodeClassNames[] = {
     "Unspecified  ",
     "Object       ",
@@ -652,7 +675,7 @@ exploreRecursive(char *pathString, size_t pos, const UA_NodeId current,
     bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
     bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME | UA_BROWSERESULTMASK_NODECLASS;
 
-    UA_BrowseResult br = UA_Client_browse(client, NULL, 0, &bd);
+    UA_BrowseResult br = browseAll(&bd);
 
     for(size_t i = 0; i < br.referencesSize; i++) {
         UA_ReferenceDescription *rd = &br.references[i];

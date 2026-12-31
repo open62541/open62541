@@ -509,15 +509,17 @@ UA_DataSetReader_setPubSubState(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         break;
     }
 
-    /* Only keep the timeout callback if the reader is operational */
+ finalize_state_machine:
+
+    /* Only keep the timeout callback if the reader is operational. The timeout
+     * is also started for readers with a custom state machine. It must not
+     * outlive the reader. */
     if(dsr->head.state != UA_PUBSUBSTATE_OPERATIONAL &&
        dsr->msgRcvTimeoutTimerId != 0) {
         UA_EventLoop *el = psm->sc.server->config.eventLoop;
         el->removeTimer(el, dsr->msgRcvTimeoutTimerId);
         dsr->msgRcvTimeoutTimerId = 0;
     }
-
- finalize_state_machine:
 
     /* No state change has happened */
     if(dsr->head.state == oldState)

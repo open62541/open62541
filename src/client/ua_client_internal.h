@@ -248,6 +248,14 @@ __UA_Client_Service(UA_Client *client, const void *request,
 UA_StatusCode
 __Client_renewSecureChannel(UA_Client *client);
 
+/* Append the references that did not fit into the first response with
+ * BrowseNext. The status of the result is only replaced by a non-good status.
+ * Fails with BADENCODINGLIMITSEXCEEDED if there are more than maxReferences (0
+ * -> unlimited). */
+void
+__Client_browseRemaining(UA_Client *client, UA_BrowseResult *br,
+                         size_t maxReferences);
+
 UA_StatusCode
 processServiceResponse(UA_Client *client, UA_SecureChannel *channel,
                        UA_MessageType messageType, UA_UInt32 requestId,

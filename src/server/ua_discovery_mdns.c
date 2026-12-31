@@ -896,7 +896,7 @@ MulticastDiscoveryCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     mdnsAddConnection(dm, connectionId, recv);
 
-    if(msg.length == 0)
+    if(msg.length == 0 || msg.length > MAX_PACKET_LEN)
         return;
 
     /* Prepare the sockaddrinfo */
@@ -917,16 +917,27 @@ MulticastDiscoveryCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     if(res != 0)
         return;
 
+    /* message_parse has no length argument and expects MAX_PACKET_LEN bytes.
+     * Copy the message, so that a malformed packet cannot make it read stale
+     * data or beyond a smaller receive buffer. */
+    unsigned char *packet = (unsigned char*)UA_calloc(1, MAX_PACKET_LEN);
+    if(!packet) {
+        freeaddrinfo(infoptr);
+        return;
+    }
+    memcpy(packet, msg.data, msg.length);
+
     /* Parse and process the message */
     struct message mm;
     memset(&mm, 0, sizeof(struct message));
-    int rr = message_parse(&mm, (unsigned char*)msg.data);
+    int rr = message_parse(&mm, packet);
     if(rr == 0) { /* 0 = success in new mdnsd API */
         inet_addr_t from;
         memset(&from, 0, sizeof(from));
         memcpy(&from, infoptr->ai_addr, infoptr->ai_addrlen);
         mdnsd_in(mdnsPrivateData.mdnsDaemon, &mm, &from);
     }
+    UA_free(packet);
     freeaddrinfo(infoptr);
 }
 
