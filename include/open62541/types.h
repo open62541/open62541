@@ -294,7 +294,29 @@ UA_Int64 UA_EXPORT UA_DateTime_localTimeUtcOffset(void);
  * not absolute time. */
 UA_DateTime UA_EXPORT UA_DateTime_nowMonotonic(void);
 
-/* Parse the humand-readable DateTime format */
+/* Parse the human-readable DateTime format. The canonical format (used also for
+ * the JSON and XML encoding) is the ISO 8601 / xs:dateTime format in UTC:
+ *
+ *   2025-03-04T12:30:45.1234567Z
+ *
+ * The parser is lenient and accepts all variants with an unambiguous meaning:
+ *
+ * - Omitted components are set to the beginning of the period (2025-03-04T12:30Z,
+ *   2025-03-04, 2025-03, 2025).
+ * - The basic format without separators (20250304T123045Z).
+ * - Zone offsets (+01:00, +0100, +01). A missing time zone is taken as UTC.
+ * - A space or a lowercase t between date and time. A lowercase z for UTC.
+ * - A dot or comma before the fraction. Digits below the 100ns resolution of the
+ *   DateTime are truncated.
+ * - 24:00:00 for the end of the day.
+ * - Leap seconds (23:59:60). As the DateTime cannot represent them, they are
+ *   converted to the following instant.
+ * - Expanded years with more than four digits and/or a sign (+12025-03-04).
+ * - Surrounding whitespace.
+ *
+ * Returns UA_STATUSCODE_BADDECODINGERROR for everything else. This includes
+ * dates that don't exist in the calendar (2025-02-29) and ISO 8601 week dates,
+ * ordinal dates and fractions of hours or minutes. */
 UA_StatusCode UA_EXPORT
 UA_DateTime_parse(UA_DateTime *dst, const UA_String str);
 

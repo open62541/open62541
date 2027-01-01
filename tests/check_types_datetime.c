@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/* Representations of the DateTime in ISO 8601-1 and xs:dateTime */
+/* Representations of the DateTime in ISO 8601-1 and xs:dateTime. We accept all
+ * variants with an unambiguous meaning. */
 
 #include <open62541/types.h>
 #include <open62541/types_generated.h>
@@ -31,10 +32,15 @@ typedef struct {
 static const DateTimeVariant variants[] = {
     /* Canonical format and separators */
     VALID("2025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("20250304T123045Z", 2025, 3, 4, 12, 30, 45, 0),
     VALID("2025-03-04T123045Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("20250304T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
     VALID("2025-0304T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
     VALID("2025-03-04T12:3045Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("20250304T123045+0100", 2025, 3, 4, 11, 30, 45, 0),
     VALID("2025-03-04t12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04t12:30:45z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T12:30:45z", 2025, 3, 4, 12, 30, 45, 0),
     VALID("2025-03-04 12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
     INVALID("2025-03-04_12:30:45Z"),
     INVALID("2025-01-01X00:00:00Z"),
@@ -42,10 +48,22 @@ static const DateTimeVariant variants[] = {
     INVALID("202503-04T12:30:45Z"), /* year 202503 or March 2025 */
 
     /* Surrounding whitespace */
+    VALID(" 2025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T12:30:45Z ", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("  2025-03-04  ", 2025, 3, 4, 0, 0, 0, 0),
     INVALID("2025-03-04T12:30:45 Z"),
     INVALID("2025-03-04  12:30:45Z"),
 
     /* Reduced precision of the time */
+    VALID("2025-03-04T12:30Z", 2025, 3, 4, 12, 30, 0, 0),
+    VALID("2025-03-04T12:30", 2025, 3, 4, 12, 30, 0, 0),
+    VALID("2025-03-04T1230Z", 2025, 3, 4, 12, 30, 0, 0),
+    VALID("20250304T1230Z", 2025, 3, 4, 12, 30, 0, 0),
+    VALID("2025-03-04T12:30+01:00", 2025, 3, 4, 11, 30, 0, 0),
+    VALID("2025-03-04T12Z", 2025, 3, 4, 12, 0, 0, 0),
+    VALID("2025-03-04T12", 2025, 3, 4, 12, 0, 0, 0),
+    VALID("20250304T12Z", 2025, 3, 4, 12, 0, 0, 0),
+    VALID("2025-03-04T12+01:00", 2025, 3, 4, 11, 0, 0, 0),
     INVALID("2025-03-04T"),
     INVALID("2025-03-04T12:"),
     INVALID("2025-03-04T12:30:"),
@@ -55,8 +73,13 @@ static const DateTimeVariant variants[] = {
     INVALID("2025-03-04T12:30.5Z"),
 
     /* Date without the time */
-    INVALID("2025-03-04"),
-    INVALID("2025"),
+    VALID("2025-03-04", 2025, 3, 4, 0, 0, 0, 0),
+    VALID("20250304", 2025, 3, 4, 0, 0, 0, 0),
+    VALID("2025-03-04Z", 2025, 3, 4, 0, 0, 0, 0),
+    VALID("2025-03-04+01:00", 2025, 3, 3, 23, 0, 0, 0),
+    VALID("2025-03-04-01:00", 2025, 3, 4, 1, 0, 0, 0),
+    VALID("2025-03", 2025, 3, 1, 0, 0, 0, 0),
+    VALID("2025", 2025, 1, 1, 0, 0, 0, 0),
     INVALID("2025-"),
     INVALID("2025-03-"),
     INVALID("202503"),    /* YYYYMM or YYMMDD */
@@ -117,6 +140,7 @@ static const DateTimeVariant variants[] = {
     VALID("2025-12-31T24:00:00Z", 2026, 1, 1, 0, 0, 0, 0),
     VALID("2025-03-04T24:00:00.0Z", 2025, 3, 5, 0, 0, 0, 0),
     VALID("2025-03-04T24:00:00.000Z", 2025, 3, 5, 0, 0, 0, 0),
+    VALID("2025-03-04T24:00Z", 2025, 3, 5, 0, 0, 0, 0),
     VALID("9999-12-31T24:00:00Z", 10000, 1, 1, 0, 0, 0, 0),
     INVALID("2025-03-04T24:00:00.1Z"),
     INVALID("2025-03-04T24:00:00.00000001Z"), /* below the DateTime resolution */
@@ -159,6 +183,7 @@ static const DateTimeVariant variants[] = {
     VALID("+12025-03-04T12:30:45Z", 12025, 3, 4, 12, 30, 45, 0),
     VALID("12025-03-04T12:30:45Z", 12025, 3, 4, 12, 30, 45, 0),
     VALID("12025-01-01T00:00:00Z", 12025, 1, 1, 0, 0, 0, 0),
+    VALID("+002025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
     VALID("02025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
     INVALID("25-03-04T12:30:45Z"), /* 2025 or the year 25 */
     INVALID("99999-01-01T00:00:00Z"), /* out of range */
@@ -292,6 +317,14 @@ START_TEST(xml_variants) {
 START_TEST(xml_limits) {
     checkLimits(decodeXml);
 } END_TEST
+
+/* xs:dateTime collapses whitespace including line breaks */
+START_TEST(xml_whitespace) {
+    UA_DateTime out = 0;
+    ck_assert_uint_eq(decodeXml("\n\t 2025-03-04T12:30:45Z\r\n", &out),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(out, UA_DATETIME("2025-03-04T12:30:45Z"));
+} END_TEST
 #endif
 
 static Suite *testSuite_datetime(void) {
@@ -306,6 +339,7 @@ static Suite *testSuite_datetime(void) {
     TCase *tc_xml = tcase_create("XML");
     tcase_add_test(tc_xml, xml_variants);
     tcase_add_test(tc_xml, xml_limits);
+    tcase_add_test(tc_xml, xml_whitespace);
     suite_add_tcase(s, tc_xml);
 #endif
 

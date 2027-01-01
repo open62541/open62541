@@ -3,6 +3,14 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Lenient parsing of DateTime strings
+
+`UA_DateTime_parse` now accepts all ISO 8601 and xs:dateTime variants with an
+unambiguous meaning. For example `2025-03-04T12:30Z`, `2025-03-04`,
+`20250304T123045Z` and leap seconds such as `2016-12-31T23:59:60Z`. Dates that
+don't exist in the calendar are rejected instead of being normalized to a
+different day. See the description in `types.h` for the details.
+
 ### Client service notifications add status-code
 
 The client service notifications (`SERVICE_BEGIN`/`SERVICE_END`) now
