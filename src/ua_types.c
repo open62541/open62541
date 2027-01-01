@@ -581,7 +581,7 @@ dtDigits(UA_String *s, size_t n, int *out) {
 
 static UA_Boolean
 dtDate(UA_String *s, struct musl_tm *tm) {
-    /* The ISO standard asks for a year with four digits. But we accept up to
+    /* The ISO standard asks for a year with four digits. But we accept three to
      * five with an optional plus or minus in front due to the range of the
      * DateTime 64bit integer. But then the year and the month have to be
      * separated by a '-'. Otherwise we cannot know where the month starts. */
@@ -592,7 +592,7 @@ dtDate(UA_String *s, struct musl_tm *tm) {
     size_t digits = 0;
     while(digits < s->length && s->data[digits] >= '0' && s->data[digits] <= '9')
         digits++;
-    if(digits < 1 || digits > 5)
+    if(digits < 3 || digits > 5)
         return false;
 
     int year, month, day;
@@ -607,7 +607,20 @@ dtDate(UA_String *s, struct musl_tm *tm) {
     if(!dtDigits(s, 2, &day))
         return false;
 
-    tm->tm_year = (UA_Int16)year - 1900;
+    /* Is this an actual day in the calendar? Otherwise the conversion to
+     * seconds normalizes to a different day. */
+    if(month < 1 || month > 12 || day < 1)
+        return false;
+    /* 30 and 31 days alternate. The order flips between July and August. */
+    int days = 30 + ((month + (month >> 3)) & 1);
+    if(month == 2) {
+        UA_Boolean leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        days = leap ? 29 : 28;
+    }
+    if(day > days)
+        return false;
+
+    tm->tm_year = year - 1900;
     tm->tm_mon = month - 1;
     tm->tm_mday = day;
     return true;
@@ -626,6 +639,7 @@ dtTime(UA_String *s, struct musl_tm *tm, UA_DateTime *fraction) {
         return false;
 
     /* Parse the fraction of the second */
+    UA_Boolean hasFraction = false;
     if(dtChar(s, '.') || dtChar(s, ',')) {
         double frac = 0.0;
         double denom = 0.1;
@@ -633,10 +647,21 @@ dtTime(UA_String *s, struct musl_tm *tm, UA_DateTime *fraction) {
         while(dtDigits(s, 1, &digit)) {
             frac += denom * digit;
             denom *= 0.1;
+            if(digit != 0)
+                hasFraction = true;
         }
         frac += 0.00000005; /* Correct rounding when converting to integer */
         *fraction = (UA_DateTime)(frac * UA_DATETIME_SEC);
     }
+
+    /* 24:00:00 is the end of the day. A second of 60 is a leap second. The
+     * DateTime cannot represent leap seconds. Both are normalized to the
+     * following instant in musl_tm_to_secs. We don't keep a table of the actual
+     * leap seconds. So they are accepted for every minute. */
+    if(hour > 24 || min > 59 || sec > 60)
+        return false;
+    if(hour == 24 && (min != 0 || sec != 0 || hasFraction))
+        return false;
 
     tm->tm_hour = hour;
     tm->tm_min = min;
@@ -662,6 +687,9 @@ dtZone(UA_String *s, long long *offset) {
         if(!dtDigits(s, 2, &min))
             return false;
     }
+    if(hour > 23 || min > 59)
+        return false;
+
     *offset = (hour * 3600) + (min * 60);
     if(neg)
         *offset = -*offset;
@@ -676,10 +704,10 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
     UA_DateTime fraction = 0;
     long long offset = 0;
 
-    if(!dtDate(&s, &tm) || s.length == 0)
+    if(!dtDate(&s, &tm))
         return UA_STATUSCODE_BADDECODINGERROR;
-    s.data++; /* The separator between the date and the time */
-    s.length--;
+    if(!dtChar(&s, 'T') && !dtChar(&s, 't') && !dtChar(&s, ' '))
+        return UA_STATUSCODE_BADDECODINGERROR;
     if(!dtTime(&s, &tm, &fraction) || !dtZone(&s, &offset))
         return UA_STATUSCODE_BADDECODINGERROR;
 
