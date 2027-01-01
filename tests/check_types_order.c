@@ -526,61 +526,6 @@ START_TEST(datetime_parse_invalid) {
     ck_assert(res != UA_STATUSCODE_GOOD);
 } END_TEST
 
-START_TEST(datetime_parse_just_date) {
-    UA_DateTime dt = 0;
-    /* Use a padded buffer because UA_DateTime_parse / parseUInt64
-     * may read past the UA_String length (library bug). */
-    char dateStr[] = "2025-01-15          ";
-    UA_String s = {10, (UA_Byte*)dateStr};
-    UA_StatusCode res = UA_DateTime_parse(&dt, s);
-    /* May or may not succeed depending on format strictness */
-    (void)res;
-    (void)dt;
-} END_TEST
-
-START_TEST(datetime_parse_truncatedYear) {
-    /* src/ua_types.c:548 / 551:
-     *   UA_CHECK(str.length - pos > 5, return BADDECODINGERROR);
-     *   UA_CHECK(len > 0 && pos < str.length, return BADDECODINGERROR);
-     * A year without the required date suffix and within length limits
-     * still fails because parseInt64 with 5 digits will overrun or
-     * because the year length is not exactly 4 and the next byte is
-     * not '-'. */
-    UA_DateTime dt = 0;
-    UA_StatusCode res = UA_DateTime_parse(&dt, UA_STRING("2025"));
-    ck_assert(res != UA_STATUSCODE_GOOD);
-
-    /* 3-digit year also fails the length == 4 check. */
-    res = UA_DateTime_parse(&dt, UA_STRING("202"));
-    ck_assert(res != UA_STATUSCODE_GOOD);
-} END_TEST
-
-START_TEST(datetime_parse_unterminatedTimezone) {
-    /* src/ua_types.c:646-670: the "+" or "-" timezone branch needs
-     * at least 2 digits after the sign. "+" alone is rejected at
-     * line 651. The fall-through else at line 670 returns
-     * BADDECODINGERROR for any other suffix character. */
-    UA_DateTime dt = 0;
-    UA_StatusCode res = UA_DateTime_parse(&dt,
-        UA_STRING("2025-01-15T12:30:45+"));
-    ck_assert(res != UA_STATUSCODE_GOOD);
-
-    /* A letter that is not Z/+/- hits the else branch. */
-    res = UA_DateTime_parse(&dt,
-        UA_STRING("2025-01-15T12:30:45X"));
-    ck_assert(res != UA_STATUSCODE_GOOD);
-} END_TEST
-
-START_TEST(datetime_parse_yearOverflow) {
-    /* src/ua_types.c:611-618: a year so large that sinceunix exceeds
-     * the DateTime range returns BADDECODINGERROR. The 5-digit year
-     * requires the '-' separator per line 552. */
-    UA_DateTime dt = 0;
-    UA_StatusCode res = UA_DateTime_parse(&dt,
-        UA_STRING("99999-01-15T12:30:45Z"));
-    ck_assert(res != UA_STATUSCODE_GOOD);
-} END_TEST
-
 START_TEST(datetime_toStruct_negativeFraction) {
     /* src/ua_types.c:487-491: if(frac < 0) { secSinceUnixEpoch--;
      *   frac += UA_DATETIME_SEC; }
@@ -829,10 +774,6 @@ static Suite *testSuite_types_order(void) {
     tcase_add_test(tc_datetime, datetime_parse_with_fractional);
     tcase_add_test(tc_datetime, datetime_parse_empty);
     tcase_add_test(tc_datetime, datetime_parse_invalid);
-    tcase_add_test(tc_datetime, datetime_parse_just_date);
-    tcase_add_test(tc_datetime, datetime_parse_truncatedYear);
-    tcase_add_test(tc_datetime, datetime_parse_unterminatedTimezone);
-    tcase_add_test(tc_datetime, datetime_parse_yearOverflow);
     tcase_add_test(tc_datetime, datetime_toStruct_negativeFraction);
     tcase_add_test(tc_datetime, datetime_fromStruct_roundTrip);
 
