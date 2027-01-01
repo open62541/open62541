@@ -1801,9 +1801,15 @@ DECODE_JSON(DataValue) {
     CHECK_NULL_SKIP; /* Treat a null value as an empty DataValue */
     CHECK_OBJECT;
 
-    /* Decode the Variant in-situ */
+    /* Decode the Variant in-situ. The value is optional. But if any of the
+     * Variant members is present, then they have to form a valid Variant. */
+    status ret = UA_STATUSCODE_GOOD;
     size_t beginIndex = ctx->index;
-    status ret = decodeJSONVariant(ctx, &dst->value);
+    size_t memberIndex = 0;
+    if(lookAheadForKey(ctx, UA_JSONKEY_TYPE, &memberIndex) == UA_STATUSCODE_GOOD ||
+       lookAheadForKey(ctx, UA_JSONKEY_VALUE, &memberIndex) == UA_STATUSCODE_GOOD ||
+       lookAheadForKey(ctx, UA_JSONKEY_DIMENSIONS, &memberIndex) == UA_STATUSCODE_GOOD)
+        ret = decodeJSONVariant(ctx, &dst->value);
     ctx->index = beginIndex;
     dst->hasValue = (dst->value.type != NULL);
     if(ret != UA_STATUSCODE_GOOD)

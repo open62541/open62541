@@ -862,6 +862,77 @@ START_TEST(json_decode_datavalue_with_timestamps) {
     UA_DataValue_clear(&dv);
 } END_TEST
 
+/* The value of the DataValue is optional */
+START_TEST(json_decode_datavalue_without_value) {
+    UA_DataValue dv;
+    UA_StatusCode res =
+        decode("{\"SourceTimestamp\":\"2024-01-01T00:00:00Z\"}",
+               &dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(!dv.hasValue);
+    ck_assert(!dv.hasStatus);
+    ck_assert(dv.hasSourceTimestamp);
+    ck_assert(!dv.hasServerTimestamp);
+    ck_assert_int_eq(dv.sourceTimestamp, UA_DATETIME("2024-01-01T00:00:00Z"));
+    UA_DataValue_clear(&dv);
+
+    res = decode("{}", &dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(!dv.hasValue);
+    ck_assert(!dv.hasSourceTimestamp);
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* DataValues without a value in an array. The index has to continue with the
+ * next element. */
+START_TEST(json_roundtrip_datavalue_without_value) {
+    UA_DataValue src[3];
+    for(size_t i = 0; i < 3; i++)
+        UA_DataValue_init(&src[i]);
+    src[0].hasStatus = true;
+    src[0].status = UA_STATUSCODE_BADNODEIDUNKNOWN;
+    src[1].hasSourceTimestamp = true;
+    src[1].sourceTimestamp = UA_DATETIME("2024-01-01T00:00:00Z");
+    src[1].hasServerTimestamp = true;
+    src[1].serverTimestamp = UA_DATETIME("2024-01-01T00:00:01Z");
+    UA_Int32 value = 42;
+    src[2].hasValue = true;
+    UA_Variant_setScalar(&src[2].value, &value, &UA_TYPES[UA_TYPES_INT32]);
+
+    UA_ReadResponse rr, out;
+    UA_ReadResponse_init(&rr);
+    rr.results = src;
+    rr.resultsSize = 3;
+
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res =
+        UA_encodeJson(&rr, &UA_TYPES[UA_TYPES_READRESPONSE], &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_READRESPONSE], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(out.resultsSize, 3);
+    for(size_t i = 0; i < 3; i++)
+        ck_assert(UA_equal(&src[i], &out.results[i], &UA_TYPES[UA_TYPES_DATAVALUE]));
+    UA_ReadResponse_clear(&out);
+    UA_ByteString_clear(&buf);
+} END_TEST
+
+#ifndef UA_ENABLE_JSON_ENCODING_LEGACY
+/* An incomplete value is still an error and not silently ignored */
+START_TEST(json_decode_datavalue_incomplete_value) {
+    const char *invalid[] = {
+        "{\"Value\":42,\"SourceTimestamp\":\"2024-01-01T00:00:00Z\"}",
+        "{\"Dimensions\":[2,2],\"SourceTimestamp\":\"2024-01-01T00:00:00Z\"}",
+        "{\"UaType\":\"abc\",\"SourceTimestamp\":\"2024-01-01T00:00:00Z\"}"
+    };
+    for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        UA_DataValue dv;
+        UA_StatusCode res = decode(invalid[i], &dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+        ck_assert_msg(res != UA_STATUSCODE_GOOD, "%s was not rejected", invalid[i]);
+    }
+} END_TEST
+#endif
+
 /* DataValue null -> empty */
 START_TEST(json_decode_datavalue_null) {
     const char *json = "null";
@@ -1051,6 +1122,11 @@ int main(void) {
 
     TCase *tc_extra = tcase_create("Extra");
     tcase_add_test(tc_extra, json_decode_datavalue_with_timestamps);
+    tcase_add_test(tc_extra, json_decode_datavalue_without_value);
+    tcase_add_test(tc_extra, json_roundtrip_datavalue_without_value);
+#ifndef UA_ENABLE_JSON_ENCODING_LEGACY
+    tcase_add_test(tc_extra, json_decode_datavalue_incomplete_value);
+#endif
     tcase_add_test(tc_extra, json_decode_datavalue_null);
     tcase_add_test(tc_extra, json_decode_invalid_json);
     tcase_add_test(tc_extra, json_decode_truncated_json);
