@@ -1,0 +1,288 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+/* Representations of the DateTime in ISO 8601-1 and xs:dateTime */
+
+#include <open62541/types.h>
+#include <open62541/types_generated.h>
+#include <open62541/util.h>
+
+#include <check.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const char *input;
+    UA_Boolean valid;
+    UA_Int16 year;
+    UA_UInt16 month;
+    UA_UInt16 day;
+    UA_UInt16 hour;
+    UA_UInt16 min;
+    UA_UInt16 sec;
+    UA_UInt32 fraction; /* in 100ns */
+} DateTimeVariant;
+
+#define VALID(INPUT, Y, MO, D, H, MI, S, F) {INPUT, true, Y, MO, D, H, MI, S, F}
+#define INVALID(INPUT) {INPUT, false, 0, 0, 0, 0, 0, 0, 0}
+
+static const DateTimeVariant variants[] = {
+    /* Canonical format and separators */
+    VALID("2025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T123045Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-0304T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T12:3045Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04t12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04 12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    INVALID("2025-03-04T12-30-45Z"),
+    INVALID("202503-04T12:30:45Z"), /* year 202503 or March 2025 */
+
+    /* Surrounding whitespace */
+    INVALID("2025-03-04T12:30:45 Z"),
+    INVALID("2025-03-04  12:30:45Z"),
+
+    /* Reduced precision of the time */
+    INVALID("2025-03-04T"),
+    INVALID("2025-03-04T12:"),
+    INVALID("2025-03-04T12:30:"),
+
+    /* Fractions of hours and minutes are not supported */
+    INVALID("2025-03-04T12.5Z"),
+    INVALID("2025-03-04T12:30.5Z"),
+
+    /* Date without the time */
+    INVALID("2025-03-04"),
+    INVALID("2025"),
+    INVALID("2025-"),
+    INVALID("2025-03-"),
+    INVALID("202503"),    /* YYYYMM or YYMMDD */
+    INVALID("202503-04"), /* year 202503 or March 2025 */
+    INVALID("202"),
+    INVALID("20"),
+    INVALID(""),
+
+    /* Week dates and ordinal dates are not supported */
+    INVALID("2025-W10-2"),
+    INVALID("2025-W10-2T12:30:45Z"),
+    INVALID("2025-063"),
+    INVALID("2025063"),
+    INVALID("2025-063T12:30:45Z"),
+
+    /* Components with missing digits */
+    INVALID("2025-3-4T12:30:45Z"),
+    INVALID("2025-03-04T1:02:03Z"),
+    INVALID("2025-03-04T-1:30:45Z"),
+
+    /* Fraction of the second */
+    VALID("2025-03-04T12:30:45.5Z", 2025, 3, 4, 12, 30, 45, 5000000),
+    VALID("2025-03-04T12:30:45,5Z", 2025, 3, 4, 12, 30, 45, 5000000),
+    VALID("2025-03-04T12:30:45.5", 2025, 3, 4, 12, 30, 45, 5000000),
+    VALID("2025-03-04T12:30:45.500Z", 2025, 3, 4, 12, 30, 45, 5000000),
+    VALID("2025-03-04T12:30:45.1234567Z", 2025, 3, 4, 12, 30, 45, 1234567),
+    VALID("2025-03-04T12:30:45.Z", 2025, 3, 4, 12, 30, 45, 0),
+
+    /* Time zone. A missing time zone is taken as UTC. */
+    VALID("2025-03-04T12:30:45", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T12:30:45+01:00", 2025, 3, 4, 11, 30, 45, 0),
+    VALID("2025-03-04T12:30:45+0100", 2025, 3, 4, 11, 30, 45, 0),
+    VALID("2025-03-04T12:30:45+00:00", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T12:30:45-00:00", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("2025-03-04T12:30:45+14:00", 2025, 3, 3, 22, 30, 45, 0),
+    VALID("2025-03-04T12:30:45+14:01", 2025, 3, 3, 22, 29, 45, 0),
+    VALID("2025-03-04T12:30:45+23:59", 2025, 3, 3, 12, 31, 45, 0),
+    VALID("2002-10-10T00:00:00+05:00", 2002, 10, 9, 19, 0, 0, 0), /* Part 6 */
+    VALID("2002-10-09T19:00:00Z", 2002, 10, 9, 19, 0, 0, 0),
+    VALID("2002-10-09T19:00:00", 2002, 10, 9, 19, 0, 0, 0),
+    INVALID("2025-03-04T12:30:45+1"),
+    INVALID("2025-03-04T12:30:45+01:"),
+    INVALID("2025-03-04T12:30:45+"),
+    INVALID("2025-03-04T12:30:45Z+01:00"),
+    INVALID("2025-03-04T12:30:45UTC"),
+    INVALID("2025-03-04T12:30:45X"),
+
+    /* End of the day */
+    VALID("2025-03-04T24:00:00Z", 2025, 3, 5, 0, 0, 0, 0),
+    VALID("2025-12-31T24:00:00Z", 2026, 1, 1, 0, 0, 0, 0),
+    VALID("2025-03-04T24:00:00.0Z", 2025, 3, 5, 0, 0, 0, 0),
+    VALID("2025-03-04T24:00:00.000Z", 2025, 3, 5, 0, 0, 0, 0),
+    VALID("9999-12-31T24:00:00Z", 10000, 1, 1, 0, 0, 0, 0),
+
+    /* Leap seconds are converted to the next instant */
+    VALID("2016-12-31T23:59:60Z", 2017, 1, 1, 0, 0, 0, 0),
+    VALID("2016-12-31T23:59:60.5Z", 2017, 1, 1, 0, 0, 0, 5000000),
+    VALID("2017-01-01T05:29:60+05:30", 2017, 1, 1, 0, 0, 0, 0),
+    VALID("2025-03-04T12:30:60Z", 2025, 3, 4, 12, 31, 0, 0),
+
+    /* Calendar */
+    VALID("2024-02-29T00:00:00Z", 2024, 2, 29, 0, 0, 0, 0),
+    VALID("2000-02-29T00:00:00Z", 2000, 2, 29, 0, 0, 0, 0),
+    INVALID("99999-13-01T00:00:00Z"),
+
+    /* Years */
+    VALID("1500-01-01T00:00:00Z", 1500, 1, 1, 0, 0, 0, 0),
+    VALID("1601-01-01T00:00:00Z", 1601, 1, 1, 0, 0, 0, 0),
+    VALID("0000-01-01T00:00:00Z", 0, 1, 1, 0, 0, 0, 0),
+    VALID("-0000-01-01T00:00:00Z", 0, 1, 1, 0, 0, 0, 0),
+    VALID("-0001-01-01T00:00:00Z", -1, 1, 1, 0, 0, 0, 0),
+    VALID("-0044-03-15T00:00:00Z", -44, 3, 15, 0, 0, 0, 0),
+    VALID("999-01-01T00:00:00Z", 999, 1, 1, 0, 0, 0, 0),
+    VALID("+2025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    VALID("+12025-03-04T12:30:45Z", 12025, 3, 4, 12, 30, 45, 0),
+    VALID("12025-03-04T12:30:45Z", 12025, 3, 4, 12, 30, 45, 0),
+    VALID("12025-01-01T00:00:00Z", 12025, 1, 1, 0, 0, 0, 0),
+    VALID("02025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
+    INVALID("99999-01-01T00:00:00Z"), /* out of range */
+    INVALID("--2025-03-04T12:30:45Z"),
+
+    /* Not a DateTime */
+    INVALID("2025-03-04T12:30:45Zjunk"),
+    INVALID("2025/03/04T12:30:45Z"),
+    INVALID("04.03.2025"),
+    INVALID("1741091445"),
+    INVALID("2025-03-04T12:30:45Z/2025-03-05T12:30:45Z"),
+    INVALID("P1D"),
+    INVALID("T12:30:45Z"),
+    INVALID("not-a-date")
+};
+
+#define VARIANTS_SIZE (sizeof(variants) / sizeof(variants[0]))
+
+/* Around the limits of the Int64 */
+typedef struct {
+    const char *input;
+    UA_DateTime value;
+} DateTimeLimit;
+
+static const DateTimeLimit limits[] = {
+    {"30828-09-14T02:48:05.4775806Z", UA_INT64_MAX - 1},
+    {"30828-09-14T02:48:05.4775807Z", UA_INT64_MAX},
+    {"-27627-04-19T21:11:54.5224193Z", UA_INT64_MIN + 1},
+    {"-27627-04-19T21:11:54.5224192Z", UA_INT64_MIN}
+};
+
+#define LIMITS_SIZE (sizeof(limits) / sizeof(limits[0]))
+
+typedef UA_StatusCode (*DecodeFunc)(const char *input, UA_DateTime *out);
+
+/* Use a buffer with the exact length. So that memory sanitizers detect when the
+ * parsing continues beyond the end. */
+static UA_ByteString
+exactBuffer(const char *prefix, const char *input, const char *suffix) {
+    size_t pre = strlen(prefix), in = strlen(input), suf = strlen(suffix);
+    UA_ByteString buf;
+    UA_StatusCode res = UA_ByteString_allocBuffer(&buf, pre + in + suf);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    if(buf.length == 0)
+        return buf;
+    memcpy(buf.data, prefix, pre);
+    memcpy(buf.data + pre, input, in);
+    memcpy(buf.data + pre + in, suffix, suf);
+    return buf;
+}
+
+static UA_StatusCode
+decodeParse(const char *input, UA_DateTime *out) {
+    UA_ByteString buf = exactBuffer("", input, "");
+    UA_StatusCode res = UA_DateTime_parse(out, buf);
+    UA_ByteString_clear(&buf);
+    return res;
+}
+
+#ifdef UA_ENABLE_XML_ENCODING
+static UA_StatusCode
+decodeXml(const char *input, UA_DateTime *out) {
+    UA_ByteString buf = exactBuffer("<DateTime>", input, "</DateTime>");
+    UA_StatusCode res = UA_decodeXml(&buf, out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+    UA_ByteString_clear(&buf);
+    return res;
+}
+#endif
+
+static UA_DateTime
+expectedDateTime(const DateTimeVariant *v) {
+    UA_DateTimeStruct dts;
+    memset(&dts, 0, sizeof(UA_DateTimeStruct));
+    dts.year = v->year;
+    dts.month = v->month;
+    dts.day = v->day;
+    dts.hour = v->hour;
+    dts.min = v->min;
+    dts.sec = v->sec;
+    return UA_DateTime_fromStruct(dts) + (UA_DateTime)v->fraction;
+}
+
+static void
+checkVariants(DecodeFunc decode) {
+    for(size_t i = 0; i < VARIANTS_SIZE; i++) {
+        const DateTimeVariant *v = &variants[i];
+        UA_DateTime out = 0;
+        UA_StatusCode res = decode(v->input, &out);
+        if(!v->valid) {
+            ck_assert_msg(res == UA_STATUSCODE_BADDECODINGERROR,
+                          "'%s' was not rejected", v->input);
+            continue;
+        }
+        ck_assert_msg(res == UA_STATUSCODE_GOOD, "'%s' was rejected", v->input);
+        ck_assert_msg(out == expectedDateTime(v),
+                      "'%s' was decoded as %lld instead of %lld", v->input,
+                      (long long)out, (long long)expectedDateTime(v));
+    }
+}
+
+static void
+checkLimits(DecodeFunc decode) {
+    for(size_t i = 0; i < LIMITS_SIZE; i++) {
+        UA_DateTime out = 1;
+        UA_StatusCode res = decode(limits[i].input, &out);
+        ck_assert_msg(res == UA_STATUSCODE_GOOD, "'%s' was rejected", limits[i].input);
+        ck_assert_msg(out == limits[i].value, "'%s' was decoded as %lld instead of %lld",
+                      limits[i].input, (long long)out, (long long)limits[i].value);
+    }
+}
+
+START_TEST(parse_variants) {
+    checkVariants(decodeParse);
+} END_TEST
+
+START_TEST(parse_limits) {
+    checkLimits(decodeParse);
+} END_TEST
+
+#ifdef UA_ENABLE_XML_ENCODING
+START_TEST(xml_variants) {
+    checkVariants(decodeXml);
+} END_TEST
+
+START_TEST(xml_limits) {
+    checkLimits(decodeXml);
+} END_TEST
+#endif
+
+static Suite *testSuite_datetime(void) {
+    Suite *s = suite_create("DateTime Representations");
+
+    TCase *tc_parse = tcase_create("Parse");
+    tcase_add_test(tc_parse, parse_variants);
+    tcase_add_test(tc_parse, parse_limits);
+    suite_add_tcase(s, tc_parse);
+
+#ifdef UA_ENABLE_XML_ENCODING
+    TCase *tc_xml = tcase_create("XML");
+    tcase_add_test(tc_xml, xml_variants);
+    tcase_add_test(tc_xml, xml_limits);
+    suite_add_tcase(s, tc_xml);
+#endif
+
+    return s;
+}
+
+int main(void) {
+    SRunner *sr = srunner_create(testSuite_datetime());
+    srunner_set_fork_status(sr, CK_NOFORK);
+    srunner_run_all(sr, CK_NORMAL);
+    int number_failed = srunner_ntests_failed(sr);
+    srunner_free(sr);
+    return (number_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+}

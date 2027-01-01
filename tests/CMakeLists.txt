@@ -235,6 +235,7 @@ endif()
 ua_add_test(check_types_memory.c)
 ua_add_test(check_types_range.c)
 ua_add_test(check_types_parse.c)
+ua_add_test(check_types_datetime.c)
 
 if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
     ua_add_test(server/check_eventfilter_parser.c)
