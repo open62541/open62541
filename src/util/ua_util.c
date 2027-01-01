@@ -382,6 +382,30 @@ printNum(i32 n, char *pos, u8 min_digits) {
     return len;
 }
 
+/* The JSON and XML encoding uses two special values (Part 6, 5.3.1.6 and
+ * 5.4.2.6). 0001-01-01T00:00:00Z is the null DateTime. 9999-12-31T23:59:59Z is
+ * the latest DateTime. */
+#define UA_DATETIME_TEXT_MIN (-50491123200LL * UA_DATETIME_SEC)
+#define UA_DATETIME_TEXT_MAX (265046774399LL * UA_DATETIME_SEC)
+
+UA_StatusCode
+decodeDateTime(const UA_String str, UA_DateTime *dst) {
+    UA_DateTime dt = 0;
+    UA_StatusCode res = UA_DateTime_parse(&dt, str);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
+    /* Some platforms use 9999-12-31T23:59:59.9999999Z for the latest DateTime.
+     * So consider the entire last second. */
+    if(dt == UA_DATETIME_TEXT_MIN)
+        dt = 0;
+    else if(dt >= UA_DATETIME_TEXT_MAX && dt < UA_DATETIME_TEXT_MAX + UA_DATETIME_SEC)
+        dt = UA_INT64_MAX;
+
+    *dst = dt;
+    return UA_STATUSCODE_GOOD;
+}
+
 #define UA_DATETIME_LENGTH 40
 
 UA_StatusCode
