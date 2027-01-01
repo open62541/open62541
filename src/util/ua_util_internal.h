@@ -143,6 +143,12 @@ sao_parseWithDefaultNsIdx(UA_SimpleAttributeOperand *sao,
 UA_StatusCode
 encodeDateTime(const UA_DateTime dt, UA_String *output);
 
+/* Parse the DateTime from the JSON or XML encoding. In addition to
+ * UA_DateTime_parse, this converts the values with a special meaning for the
+ * earliest (null) and the latest DateTime. */
+UA_StatusCode
+decodeDateTime(const UA_String str, UA_DateTime *dst);
+
 /***************/
 /* Log Helpers */
 /***************/

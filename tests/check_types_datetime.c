@@ -231,6 +231,27 @@ static const DateTimeLimit limits[] = {
 
 #define LIMITS_SIZE (sizeof(limits) / sizeof(limits[0]))
 
+/* Values with a special meaning in the JSON and XML encoding */
+typedef struct {
+    const char *input;
+    UA_DateTime parsed;  /* UA_DateTime_parse */
+    UA_DateTime decoded; /* JSON and XML */
+} DateTimeSpecial;
+
+#define YEAR_ONE (-50491123200LL * UA_DATETIME_SEC)
+#define END_OF_9999 (265046774399LL * UA_DATETIME_SEC)
+
+static const DateTimeSpecial specials[] = {
+    {"0001-01-01T00:00:00Z", YEAR_ONE, 0},
+    {"0001-01-01", YEAR_ONE, 0},
+    {"0001-01-01T00:00:00.0000001Z", YEAR_ONE + 1, YEAR_ONE + 1},
+    {"9999-12-31T23:59:58.9999999Z", END_OF_9999 - 1, END_OF_9999 - 1},
+    {"9999-12-31T23:59:59Z", END_OF_9999, UA_INT64_MAX},
+    {"9999-12-31T23:59:59.9999999Z", END_OF_9999 + 9999999, UA_INT64_MAX}
+};
+
+#define SPECIALS_SIZE (sizeof(specials) / sizeof(specials[0]))
+
 typedef UA_StatusCode (*DecodeFunc)(const char *input, UA_DateTime *out);
 
 /* Use a buffer with the exact length. So that memory sanitizers detect when the
@@ -319,12 +340,28 @@ checkLimits(DecodeFunc decode) {
     }
 }
 
+static void
+checkSpecials(DecodeFunc decode, UA_Boolean literal) {
+    for(size_t i = 0; i < SPECIALS_SIZE; i++) {
+        UA_DateTime out = 1;
+        UA_DateTime expected = literal ? specials[i].parsed : specials[i].decoded;
+        UA_StatusCode res = decode(specials[i].input, &out);
+        ck_assert_msg(res == UA_STATUSCODE_GOOD, "'%s' was rejected", specials[i].input);
+        ck_assert_msg(out == expected, "'%s' was decoded as %lld instead of %lld",
+                      specials[i].input, (long long)out, (long long)expected);
+    }
+}
+
 START_TEST(parse_variants) {
     checkVariants(decodeParse);
 } END_TEST
 
 START_TEST(parse_limits) {
     checkLimits(decodeParse);
+} END_TEST
+
+START_TEST(parse_specials) {
+    checkSpecials(decodeParse, true);
 } END_TEST
 
 #ifdef UA_ENABLE_XML_ENCODING
@@ -334,6 +371,10 @@ START_TEST(xml_variants) {
 
 START_TEST(xml_limits) {
     checkLimits(decodeXml);
+} END_TEST
+
+START_TEST(xml_specials) {
+    checkSpecials(decodeXml, false);
 } END_TEST
 
 /* xs:dateTime collapses whitespace including line breaks */
@@ -353,6 +394,10 @@ START_TEST(json_variants) {
 START_TEST(json_limits) {
     checkLimits(decodeJson);
 } END_TEST
+
+START_TEST(json_specials) {
+    checkSpecials(decodeJson, false);
+} END_TEST
 #endif
 
 static Suite *testSuite_datetime(void) {
@@ -361,12 +406,14 @@ static Suite *testSuite_datetime(void) {
     TCase *tc_parse = tcase_create("Parse");
     tcase_add_test(tc_parse, parse_variants);
     tcase_add_test(tc_parse, parse_limits);
+    tcase_add_test(tc_parse, parse_specials);
     suite_add_tcase(s, tc_parse);
 
 #ifdef UA_ENABLE_XML_ENCODING
     TCase *tc_xml = tcase_create("XML");
     tcase_add_test(tc_xml, xml_variants);
     tcase_add_test(tc_xml, xml_limits);
+    tcase_add_test(tc_xml, xml_specials);
     tcase_add_test(tc_xml, xml_whitespace);
     suite_add_tcase(s, tc_xml);
 #endif
@@ -375,6 +422,7 @@ static Suite *testSuite_datetime(void) {
     TCase *tc_json = tcase_create("JSON");
     tcase_add_test(tc_json, json_variants);
     tcase_add_test(tc_json, json_limits);
+    tcase_add_test(tc_json, json_specials);
     suite_add_tcase(s, tc_json);
 #endif
 
