@@ -565,6 +565,11 @@ dtChar(UA_String *s, char c) {
     return true;
 }
 
+static UA_Boolean
+dtIsSpace(UA_Byte c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 /* Exactly n decimal digits */
 static UA_Boolean
 dtDigits(UA_String *s, size_t n, int *out) {
@@ -581,31 +586,45 @@ dtDigits(UA_String *s, size_t n, int *out) {
 
 static UA_Boolean
 dtDate(UA_String *s, struct musl_tm *tm) {
-    /* The ISO standard asks for a year with four digits. But we accept three to
-     * five with an optional plus or minus in front due to the range of the
-     * DateTime 64bit integer. But then the year and the month have to be
-     * separated by a '-'. Otherwise we cannot know where the month starts. */
+    /* The ISO standard asks for a year with four digits. But we accept expanded
+     * years with a different length and/or a sign. They have to be followed by a
+     * '-' separator. Otherwise we cannot know where the month starts. */
     UA_Boolean neg = dtChar(s, '-');
-    if(!neg)
-        dtChar(s, '+');
+    UA_Boolean expanded = neg || dtChar(s, '+');
 
     size_t digits = 0;
     while(digits < s->length && s->data[digits] >= '0' && s->data[digits] <= '9')
         digits++;
-    if(digits < 3 || digits > 5)
-        return false;
 
-    int year, month, day;
-    dtDigits(s, digits, &year);
-    if(neg)
-        year = -year;
-    if(!dtChar(s, '-'))
-        return false;
-    if(!dtDigits(s, 2, &month))
-        return false;
-    dtChar(s, '-');
-    if(!dtDigits(s, 2, &day))
-        return false;
+    int year, month = 1, day = 1;
+    if(digits == 8 && !expanded) {
+        dtDigits(s, 4, &year); /* Basic format YYYYMMDD */
+    } else {
+        if(digits < 3 || digits > 6)
+            return false;
+        if(digits != 4)
+            expanded = true;
+        if(expanded && (digits == s->length || s->data[digits] != '-'))
+            return false;
+        dtDigits(s, digits, &year);
+        if(neg)
+            year = -year;
+    }
+
+    /* The month and day can be omitted. This is ambiguous for expanded years.
+     * For example 202503-04 could also be a day in March 2025. */
+    if(s->length > 0) {
+        dtChar(s, '-');
+        if(!dtDigits(s, 2, &month))
+            return false;
+        if(s->length > 0) {
+            dtChar(s, '-');
+            if(!dtDigits(s, 2, &day))
+                return false;
+        } else if(expanded) {
+            return false;
+        }
+    }
 
     /* Is this an actual day in the calendar? Otherwise the conversion to
      * seconds normalizes to a different day. */
@@ -628,19 +647,24 @@ dtDate(UA_String *s, struct musl_tm *tm) {
 
 static UA_Boolean
 dtTime(UA_String *s, struct musl_tm *tm, UA_DateTime *fraction) {
-    int hour, min, sec;
+    /* The seconds or the minutes and seconds can be omitted */
+    int hour, min = 0, sec = 0;
+    UA_Boolean hasSeconds = false;
     if(!dtDigits(s, 2, &hour))
         return false;
-    dtChar(s, ':');
-    if(!dtDigits(s, 2, &min))
-        return false;
-    dtChar(s, ':');
-    if(!dtDigits(s, 2, &sec))
-        return false;
+    if(dtChar(s, ':') || dtIsDigit(s)) {
+        if(!dtDigits(s, 2, &min))
+            return false;
+        if(dtChar(s, ':') || dtIsDigit(s)) {
+            if(!dtDigits(s, 2, &sec))
+                return false;
+            hasSeconds = true;
+        }
+    }
 
     /* Parse the fraction of the second. Truncate to the 100ns resolution. */
     UA_Boolean hasFraction = false;
-    if(dtChar(s, '.') || dtChar(s, ',')) {
+    if(hasSeconds && (dtChar(s, '.') || dtChar(s, ','))) {
         int digitValue = (int)(UA_DATETIME_SEC / 10); /* No 64bit division */
         int digit;
         while(dtDigits(s, 1, &digit)) {
@@ -669,7 +693,7 @@ dtTime(UA_String *s, struct musl_tm *tm, UA_DateTime *fraction) {
 /* A missing time zone is interpreted as UTC */
 static UA_Boolean
 dtZone(UA_String *s, long long *offset) {
-    if(s->length == 0 || dtChar(s, 'Z'))
+    if(s->length == 0 || dtChar(s, 'Z') || dtChar(s, 'z'))
         return true;
 
     UA_Boolean neg = dtChar(s, '-');
@@ -701,11 +725,21 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
     UA_DateTime fraction = 0;
     long long offset = 0;
 
+    /* Skip surrounding whitespace */
+    while(s.length > 0 && dtIsSpace(s.data[0])) {
+        s.data++;
+        s.length--;
+    }
+    while(s.length > 0 && dtIsSpace(s.data[s.length-1]))
+        s.length--;
+
     if(!dtDate(&s, &tm))
         return UA_STATUSCODE_BADDECODINGERROR;
-    if(!dtChar(&s, 'T') && !dtChar(&s, 't') && !dtChar(&s, ' '))
-        return UA_STATUSCODE_BADDECODINGERROR;
-    if(!dtTime(&s, &tm, &fraction) || !dtZone(&s, &offset))
+    if(dtChar(&s, 'T') || dtChar(&s, 't') || dtChar(&s, ' ')) {
+        if(!dtTime(&s, &tm, &fraction))
+            return UA_STATUSCODE_BADDECODINGERROR;
+    }
+    if(!dtZone(&s, &offset))
         return UA_STATUSCODE_BADDECODINGERROR;
 
     /* We must be at the end of the string */
