@@ -638,20 +638,17 @@ dtTime(UA_String *s, struct musl_tm *tm, UA_DateTime *fraction) {
     if(!dtDigits(s, 2, &sec))
         return false;
 
-    /* Parse the fraction of the second */
+    /* Parse the fraction of the second. Truncate to the 100ns resolution. */
     UA_Boolean hasFraction = false;
     if(dtChar(s, '.') || dtChar(s, ',')) {
-        double frac = 0.0;
-        double denom = 0.1;
+        int digitValue = (int)(UA_DATETIME_SEC / 10); /* No 64bit division */
         int digit;
         while(dtDigits(s, 1, &digit)) {
-            frac += denom * digit;
-            denom *= 0.1;
+            *fraction += (UA_DateTime)digit * digitValue;
+            digitValue /= 10;
             if(digit != 0)
                 hasFraction = true;
         }
-        frac += 0.00000005; /* Correct rounding when converting to integer */
-        *fraction = (UA_DateTime)(frac * UA_DATETIME_SEC);
     }
 
     /* 24:00:00 is the end of the day. A second of 60 is a leap second. The
