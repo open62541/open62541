@@ -3,6 +3,13 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### QualifiedNames with a NamespaceUri
+
+`UA_QualifiedName_printEx` and the JSON encoding now use the standard form
+`nsu=<uri>;<name>` with a percent-encoded uri if a namespace mapping is defined.
+The `nsu=` was missing before. Parsing accepts both forms. But older releases do
+not understand the new output.
+
 ### QualifiedNames in namespace zero
 
 Printing and parsing a QualifiedName in namespace zero now returns an error if

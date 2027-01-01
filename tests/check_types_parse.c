@@ -596,6 +596,47 @@ START_TEST(parseQualifiedNameWithNamespaceIndexMapping) {
     UA_QualifiedName_clear(&qn);
 } END_TEST
 
+/* The standard form with nsu= and a percent-escaped NamespaceUri */
+START_TEST(printParseQualifiedNameNsu) {
+    UA_NamespaceMapping nsMapping;
+    memset(&nsMapping, 0, sizeof(UA_NamespaceMapping));
+    UA_String uris[3];
+    uris[0] = UA_STRING("http://opcfoundation.org/UA/");
+    uris[1] = UA_STRING("http://widgets.com/schemas/hello");
+    uris[2] = UA_STRING("tag:acme.com,2023:schemas:data#off;");
+    nsMapping.namespaceUris = uris;
+    nsMapping.namespaceUrisSize = 3;
+
+    UA_QualifiedName names[2];
+    names[0] = UA_QUALIFIEDNAME(1, "Hello;World");
+    names[1] = UA_QUALIFIEDNAME(2, "Boiler2");
+    const char *expected[2] = {
+        "nsu=http://widgets.com/schemas/hello;Hello;World",
+        "nsu=tag:acme.com,2023:schemas:data#off%3b;Boiler2"};
+    for(size_t i = 0; i < 2; i++) {
+        UA_String str = UA_STRING_NULL;
+        UA_StatusCode res = UA_QualifiedName_printEx(&names[i], &str, &nsMapping);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_String exp = UA_STRING((char*)(uintptr_t)expected[i]);
+        ck_assert(UA_String_equal(&str, &exp));
+
+        UA_QualifiedName out;
+        res = UA_QualifiedName_parseEx(&out, str, &nsMapping);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_QualifiedName_equal(&names[i], &out));
+        UA_QualifiedName_clear(&out);
+        UA_String_clear(&str);
+    }
+
+    /* The entire string becomes the name if the NamespaceUri is unknown */
+    UA_QualifiedName unknown = UA_QUALIFIEDNAME(0, "nsu=urn:unknown;Name");
+    UA_QualifiedName out;
+    UA_StatusCode res = UA_QualifiedName_parseEx(&out, unknown.name, &nsMapping);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_QualifiedName_equal(&unknown, &out));
+    UA_QualifiedName_clear(&out);
+} END_TEST
+
 /* Names in namespace zero must not look like they have a NamespaceIndex prefix */
 START_TEST(printParseQualifiedNameNamespaceZeroPrefix) {
     /* Valid names */
@@ -675,6 +716,7 @@ int main(void) {
     tcase_add_test(tc, parseQualifiedNameWithSemicolon);
     tcase_add_test(tc, parseQualifiedNameWithNamespaceUri);
     tcase_add_test(tc, parseQualifiedNameWithNamespaceIndexMapping);
+    tcase_add_test(tc, printParseQualifiedNameNsu);
     tcase_add_test(tc, printParseQualifiedNameNamespaceZeroPrefix);
     tcase_add_test(tc, parseQualifiedNameNamespaceZeroMapping);
     suite_add_tcase(s, tc);

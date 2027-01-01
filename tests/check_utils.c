@@ -901,7 +901,7 @@ START_TEST(qualifiedNameNsUri) {
     UA_String str = UA_STRING_NULL;
 
     UA_QualifiedName_printEx(&qn, &str, &nsMapping);
-    assertNodeIdString(&str, "ns2;name");
+    assertNodeIdString(&str, "nsu=ns2;name");
 
     UA_QualifiedName qn2;
     UA_QualifiedName_parseEx(&qn2, str, &nsMapping);
