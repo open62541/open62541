@@ -67,6 +67,13 @@ struct UA_Session {
      * (secureChannelEnhancements). */
     UA_ByteString clientNonce;
 
+    /* Security of the SecureChannel that created the Session. ActivateSession
+     * compares it when the Session is moved to a different SecureChannel. The
+     * (leaf) certificate is empty for SecurityPolicy#None. */
+    const UA_SecurityPolicy *channelSp;
+    UA_MessageSecurityMode channelSecurityMode;
+    UA_ByteString channelCertificate;
+
     UA_ApplicationDescription clientDescription;
     UA_ByteString clientCertificate; /* Must be the same as for the
                                       * SecureChannel. If the SecureChannel is

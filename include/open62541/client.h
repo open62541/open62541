@@ -236,6 +236,9 @@ UA_Client_activateCurrentSessionAsync(UA_Client *client);
  * original activation of the Session. The UserIdentityToken is set in the
  * client configuration.
  *
+ * The SecureChannel must use the same client certificate, SecurityPolicy and
+ * SecurityMode as the SecureChannel on which the Session was created.
+ *
  * Note the noNewSession option if there should not be a new Session
  * automatically created when this one closes. */
 UA_StatusCode UA_EXPORT UA_THREADSAFE

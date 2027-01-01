@@ -793,6 +793,29 @@ applicationCertificateBoundToSecureChannel(const UA_SecureChannel *channel) {
     return channel->transport == UA_SECURECHANNEL_TRANSPORT_UACP;
 }
 
+/* The client certificate that authenticates the SecureChannel. Empty for
+ * SecurityPolicy#None, where a certificate sent by the client is not used. */
+static UA_ByteString
+getChannelCertificate(const UA_SecureChannel *channel) {
+    if(!UA_SecureChannel_hasApplicationSecurity(channel))
+        return UA_BYTESTRING_NULL;
+    return getLeafCertificate(channel->remoteCertificate);
+}
+
+/* Part 4, 5.7.3.1: When a Session is moved to a different SecureChannel, the
+ * Certificate, SecurityPolicy and SecurityMode have to be the same as for the
+ * original SecureChannel. */
+static UA_StatusCode
+checkNewSecureChannel(const UA_Session *session, const UA_SecureChannel *channel) {
+    if(channel->securityPolicy != session->channelSp ||
+       channel->securityMode != session->channelSecurityMode)
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    UA_ByteString certificate = getChannelCertificate(channel);
+    if(!UA_ByteString_equal(&certificate, &session->channelCertificate))
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    return UA_STATUSCODE_GOOD;
+}
+
 static void
 Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
                             const UA_CreateSessionRequest *request,
@@ -914,6 +937,14 @@ Service_CreateSession_inner(UA_Server *server, UA_SecureChannel *channel,
     if(channel->remoteCertificate.length == 0)
         rh->serviceResult |= UA_ByteString_copy(&request->clientCertificate,
                                                 &newSession->clientCertificate);
+
+    /* Retain the security of the SecureChannel for ActivateSession on a
+     * different SecureChannel */
+    newSession->channelSp = sp;
+    newSession->channelSecurityMode = channel->securityMode;
+    UA_ByteString channelCertificate = getChannelCertificate(channel);
+    rh->serviceResult |= UA_ByteString_copy(&channelCertificate,
+                                            &newSession->channelCertificate);
 
     /* Retain the clientNonce for the v1.05.07 channel-bound
      * ActivateSession ClientSignature verification
@@ -1462,14 +1493,6 @@ getClientUserId(const UA_ExtensionObject *userIdentityToken,
     return UA_STATUSCODE_GOOD;
 }
 
-/* TODO: Check all of the following: The Server shall verify that the
- * Certificate the Client used to create the new SecureChannel is the same as
- * the Certificate used to create the original SecureChannel. In addition, the
- * Server shall verify that the Client supplied a UserIdentityToken that is
- * identical to the token currently associated with the Session. Once the Server
- * accepts the new SecureChannel it shall reject requests sent via the old
- * SecureChannel. */
-
 #define UA_SESSION_REJECT                                               \
     do {                                                                \
         UA_String_clear(&clientUserId);                                  \
@@ -1516,6 +1539,18 @@ Service_ActivateSession_inner(UA_Server *server, UA_SecureChannel *channel,
                              "activated on the SecureChannel that created it");
         rh->serviceResult = UA_STATUSCODE_BADSESSIONIDINVALID;
         UA_SESSION_REJECT;
+    }
+
+    /* Is the Session moved to a SecureChannel with different security? */
+    if(session->channel != channel) {
+        rh->serviceResult = checkNewSecureChannel(session, channel);
+        if(rh->serviceResult != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR_CHANNEL(server->config.logging, channel,
+                                 "ActivateSession: The Session was created on a "
+                                 "SecureChannel with a different Certificate, "
+                                 "SecurityPolicy or SecurityMode");
+            UA_SECURITY_REJECT;
+        }
     }
 
     /* Has the session timed out? */

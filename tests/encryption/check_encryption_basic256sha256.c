@@ -12,6 +12,8 @@
 #include <open62541/plugin/securitypolicy.h>
 #include <open62541/plugin/securitypolicy_default.h>
 #include <open62541/plugin/certificategroup_default.h>
+#include <open62541/plugin/create_certificate.h>
+#include <open62541/plugin/log_stdout.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
 
@@ -216,7 +218,6 @@ START_TEST(encryption_connect) {
 }
 END_TEST
 
-#ifdef UA_ENABLE_SUBSCRIPTIONS
 static UA_Client *
 connectAnonymous(UA_Boolean secure) {
     UA_Client *client = UA_Client_newForUnitTest();
@@ -236,6 +237,7 @@ connectAnonymous(UA_Boolean secure) {
     return client;
 }
 
+#ifdef UA_ENABLE_SUBSCRIPTIONS
 static UA_StatusCode
 transferSubscription(UA_Client *client, UA_UInt32 subscriptionId) {
     UA_TransferSubscriptionsRequest req;
@@ -297,6 +299,101 @@ START_TEST(transfer_detached_subscription_anonymous) {
 }
 END_TEST
 #endif /* UA_ENABLE_SUBSCRIPTIONS */
+
+static UA_StatusCode
+readServerState(UA_Client *client) {
+    UA_Variant val;
+    UA_Variant_init(&val);
+    UA_StatusCode res = UA_Client_readValueAttribute(
+        client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &val);
+    UA_Variant_clear(&val);
+    return res;
+}
+
+/* Connect only the SecureChannel */
+static UA_Client *
+connectChannel(UA_MessageSecurityMode mode, const UA_ByteString certificate,
+               const UA_ByteString privateKey) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert(client != NULL);
+    UA_ClientConfig *cc = UA_Client_getConfig(client);
+    if(mode != UA_MESSAGESECURITYMODE_NONE) {
+        ck_assert_uint_eq(UA_ClientConfig_setDefaultEncryption(
+            cc, certificate, privateKey, NULL, 0, NULL, 0), UA_STATUSCODE_GOOD);
+        UA_CertificateGroup_AcceptAll(&cc->certificateVerification);
+        cc->securityPolicyUri =
+            UA_STRING_ALLOC("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
+    }
+    cc->securityMode = mode;
+    cc->noNewSession = true;
+    ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+    return client;
+}
+
+/* Try to activate the Session of the client on a different SecureChannel. The
+ * Session stays on the SecureChannel of the client. */
+static void
+rejectOtherChannel(UA_Client *client, UA_Client *other, UA_StatusCode expected) {
+    UA_NodeId token;
+    UA_ByteString nonce;
+    ck_assert_uint_eq(UA_Client_getSessionAuthenticationToken(client, &token, &nonce),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Client_activateSession(other, token, nonce), expected);
+    ck_assert_uint_eq(readServerState(client), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&token);
+    UA_ByteString_clear(&nonce);
+    UA_Client_delete(other);
+}
+
+/* A Session can only be moved to a SecureChannel with the same Certificate,
+ * SecurityPolicy and SecurityMode as the original one (Part 4, 5.7.3.1). */
+START_TEST(activateSession_differentSecureChannel) {
+    const UA_ByteString certificate = {CERT_DER_LENGTH, CERT_DER_DATA};
+    const UA_ByteString privateKey = {KEY_DER_LENGTH, KEY_DER_DATA};
+
+    /* A different certificate for the same ApplicationUri */
+    UA_String subject[2] = {UA_STRING_STATIC("C=DE"),
+                            UA_STRING_STATIC("CN=OtherClient@localhost")};
+    UA_String altName[2] = {UA_STRING_STATIC("DNS:localhost"),
+        UA_STRING_STATIC("URI:urn:open62541.unconfigured.application")};
+    UA_ByteString otherCertificate = UA_BYTESTRING_NULL;
+    UA_ByteString otherKey = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_CreateCertificate(
+        UA_Log_Stdout, subject, 2, altName, 2, UA_CERTIFICATEFORMAT_DER, NULL,
+        &otherKey, &otherCertificate), UA_STATUSCODE_GOOD);
+
+    UA_Client *client = connectAnonymous(true);
+    rejectOtherChannel(client, connectChannel(UA_MESSAGESECURITYMODE_NONE,
+                                              UA_BYTESTRING_NULL, UA_BYTESTRING_NULL),
+                       UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    rejectOtherChannel(client, connectChannel(UA_MESSAGESECURITYMODE_SIGN,
+                                              certificate, privateKey),
+                       UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    rejectOtherChannel(client, connectChannel(UA_MESSAGESECURITYMODE_SIGNANDENCRYPT,
+                                              otherCertificate, otherKey),
+                       UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+
+    /* The same security. Also when the original SecureChannel is gone. */
+    UA_NodeId token;
+    UA_ByteString nonce;
+    ck_assert_uint_eq(UA_Client_getSessionAuthenticationToken(client, &token, &nonce),
+                      UA_STATUSCODE_GOOD);
+    UA_Client *other = connectChannel(UA_MESSAGESECURITYMODE_SIGNANDENCRYPT,
+                                      certificate, privateKey);
+    ck_assert_uint_eq(UA_Client_disconnectSecureChannel(client), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Client_activateSession(other, token, nonce), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(readServerState(other), UA_STATUSCODE_GOOD);
+
+    UA_Client_delete(client);
+    UA_Client_disconnect(other);
+    UA_Client_delete(other);
+    UA_NodeId_clear(&token);
+    UA_ByteString_clear(&nonce);
+    UA_ByteString_clear(&otherCertificate);
+    UA_ByteString_clear(&otherKey);
+}
+END_TEST
 
 START_TEST(encryption_connect_pem) {
     UA_Client *client = NULL;
@@ -479,6 +576,7 @@ static Suite* testSuite_encryption(void) {
 #ifdef UA_ENABLE_ENCRYPTION
     tcase_add_test(tc_encryption, encryption_connect);
     tcase_add_test(tc_encryption, encryption_connect_pem);
+    tcase_add_test(tc_encryption, activateSession_differentSecureChannel);
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     tcase_add_test(tc_encryption, transfer_detached_subscription_anonymous);
 #endif
