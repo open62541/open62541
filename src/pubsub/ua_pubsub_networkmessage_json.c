@@ -10,6 +10,7 @@
 
 #include "ua_pubsub_networkmessage.h"
 #include "../ua_types_encoding_json.h"
+#include "itoa.h"
 
 /* Json keys for dsm */
 static const char * UA_DECODEKEY_MESSAGES = "Messages";
@@ -518,13 +519,18 @@ decodePublisherIdJsonInternal(ParseCtx *ctx, void *UA_RESTRICT dst,
         return decodeJsonJumpTable[UA_DATATYPEKIND_UINT32](ctx, &p->id.uint32, NULL);
     } else if(currentTokenType(ctx) == CJ5_TOKEN_STRING) {
         /* Part 14 encodes both numeric and string PublisherIds as JSON
-         * strings. Recover numeric ids when the complete token is a UInt64;
-         * non-numeric strings remain string PublisherIds. */
+         * strings. Recover numeric ids when the complete token is a UInt64
+         * in the form that is used by the encoder. Everything else, also with
+         * leading zeros, remains a string PublisherId. */
         size_t index = ctx->index;
         UA_UInt64 numeric = 0;
         status res = decodeJsonJumpTable[UA_DATATYPEKIND_UINT64]
             (ctx, &numeric, &UA_TYPES[UA_TYPES_UINT64]);
-        if(res == UA_STATUSCODE_GOOD) {
+        char buf[24];
+        size_t len = itoaUnsigned(numeric, buf, 10);
+        const cj5_token *token = &ctx->tokens[index];
+        if(res == UA_STATUSCODE_GOOD && len == getTokenLength(token) &&
+           memcmp(buf, &ctx->json5[token->start], len) == 0) {
             p->idType = UA_PUBLISHERIDTYPE_UINT64;
             p->id.uint64 = numeric;
             return UA_STATUSCODE_GOOD;
