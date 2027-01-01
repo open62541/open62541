@@ -880,6 +880,54 @@ START_TEST(json_roundtrip_qualifiedname_null) {
     UA_ByteString_clear(&buf);
 } END_TEST
 
+/* Names in namespace zero must not look like they have a NamespaceIndex prefix.
+ * The legacy encoding has separate fields for the name and the namespace. */
+#ifndef UA_ENABLE_JSON_ENCODING_LEGACY
+START_TEST(json_qualifiedname_ns0_prefix) {
+    const UA_DataType *type = &UA_TYPES[UA_TYPES_QUALIFIEDNAME];
+
+    /* Valid names */
+    const char *valid[5] = {"3DVector", "12", ":x", "a:b", "a;b"};
+    for(size_t i = 0; i < 5; i++) {
+        UA_QualifiedName src = UA_QUALIFIEDNAME(0, (char*)(uintptr_t)valid[i]);
+        UA_ByteString buf = UA_BYTESTRING_NULL;
+        UA_StatusCode res = UA_encodeJson(&src, type, &buf, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_QualifiedName out;
+        res = UA_decodeJson(&buf, &out, type, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_QualifiedName_equal(&src, &out));
+        UA_QualifiedName_clear(&out);
+        UA_ByteString_clear(&buf);
+    }
+
+    /* Invalid names cannot be encoded */
+    UA_QualifiedName inv = UA_QUALIFIEDNAME(0, "800:x");
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_encodeJson(&inv, type, &buf, NULL);
+    ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&buf);
+
+    /* Invalid names cannot be decoded */
+    const char *invalid[2] = {"\"0:800:x\"", "\"65536:800:x\""};
+    for(size_t i = 0; i < 2; i++) {
+        UA_ByteString in = UA_BYTESTRING((char*)(uintptr_t)invalid[i]);
+        UA_QualifiedName out;
+        res = UA_decodeJson(&in, &out, type, NULL);
+        ck_assert_uint_ne(res, UA_STATUSCODE_GOOD);
+    }
+
+    /* The explicit prefix for namespace zero is accepted */
+    UA_ByteString in = UA_BYTESTRING("\"0:http://opcfoundation.org/UA/\"");
+    UA_QualifiedName expected = UA_QUALIFIEDNAME(0, "http://opcfoundation.org/UA/");
+    UA_QualifiedName out;
+    res = UA_decodeJson(&in, &out, type, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_QualifiedName_equal(&expected, &out));
+    UA_QualifiedName_clear(&out);
+} END_TEST
+#endif /* UA_ENABLE_JSON_ENCODING_LEGACY */
+
 /* Null strings are encoded as a JSON null. They are different from empty
  * strings. */
 START_TEST(json_roundtrip_string_null) {
@@ -1301,6 +1349,9 @@ int main(void) {
     TCase *tc_extra = tcase_create("Extra");
     tcase_add_test(tc_extra, json_decode_datavalue_with_timestamps);
     tcase_add_test(tc_extra, json_roundtrip_qualifiedname_null);
+#ifndef UA_ENABLE_JSON_ENCODING_LEGACY
+    tcase_add_test(tc_extra, json_qualifiedname_ns0_prefix);
+#endif
     tcase_add_test(tc_extra, json_roundtrip_string_null);
     tcase_add_test(tc_extra, json_decode_datavalue_without_value);
     tcase_add_test(tc_extra, json_roundtrip_datavalue_without_value);
