@@ -1712,6 +1712,7 @@ DECODE_JSON(LocalizedText) {
 }
 
 DECODE_JSON(QualifiedName) {
+    CHECK_NULL_SKIP; /* Treat null as the null QualifiedName */
     CHECK_OBJECT;
 
     DecodeEntry entries[2] = {
