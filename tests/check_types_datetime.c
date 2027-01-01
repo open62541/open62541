@@ -545,6 +545,84 @@ START_TEST(json_reencode) {
 START_TEST(json_encode) {
     checkEncode(decodeJson, encodeJson);
 } END_TEST
+
+/* The v1.05 JSON encoding writes null DateTimes as a JSON null */
+START_TEST(json_decode_null) {
+    UA_DateTime out = 1;
+    UA_ByteString buf = UA_STRING("null");
+    UA_StatusCode res = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(out, 0);
+
+    /* As a structure field */
+    UA_ViewDescription vd;
+    buf = UA_STRING("{\"Timestamp\":null,\"ViewVersion\":5}");
+    res = UA_decodeJson(&buf, &vd, &UA_TYPES[UA_TYPES_VIEWDESCRIPTION], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(vd.timestamp, 0);
+    ck_assert_uint_eq(vd.viewVersion, 5);
+    UA_ViewDescription_clear(&vd);
+
+    /* In a DataValue */
+    UA_DataValue dv;
+#ifdef UA_ENABLE_JSON_ENCODING_LEGACY
+    buf = UA_STRING("{\"Value\":{\"Type\":1,\"Body\":true},\"SourceTimestamp\":null,"
+                    "\"ServerTimestamp\":\"1970-01-01T00:00:00Z\"}");
+#else
+    buf = UA_STRING("{\"UaType\":1,\"Value\":true,\"SourceTimestamp\":null,"
+                    "\"ServerTimestamp\":\"1970-01-01T00:00:00Z\"}");
+#endif
+    res = UA_decodeJson(&buf, &dv, &UA_TYPES[UA_TYPES_DATAVALUE], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(dv.sourceTimestamp, 0);
+    ck_assert_int_eq(dv.serverTimestamp, UA_DATETIME_UNIX_EPOCH);
+    UA_DataValue_clear(&dv);
+
+    /* As an array element */
+    UA_Variant var;
+#ifdef UA_ENABLE_JSON_ENCODING_LEGACY
+    buf = UA_STRING("{\"Type\":13,\"Body\":[null,\"1970-01-01T00:00:00Z\",null]}");
+#else
+    buf = UA_STRING("{\"UaType\":13,\"Value\":[null,\"1970-01-01T00:00:00Z\",null]}");
+#endif
+    res = UA_decodeJson(&buf, &var, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&var, &UA_TYPES[UA_TYPES_DATETIME]));
+    ck_assert_uint_eq(var.arrayLength, 3);
+    ck_assert_int_eq(((UA_DateTime*)var.data)[0], 0);
+    ck_assert_int_eq(((UA_DateTime*)var.data)[1], UA_DATETIME_UNIX_EPOCH);
+    ck_assert_int_eq(((UA_DateTime*)var.data)[2], 0);
+    UA_Variant_clear(&var);
+} END_TEST
+
+/* But we always write the full date. Other implementations might rely on it. */
+START_TEST(json_encode_null) {
+    UA_DateTime values[2] = {0, UA_DATETIME_UNIX_EPOCH};
+    UA_Variant var;
+    UA_Variant_init(&var);
+    UA_Variant_setArray(&var, values, 2, &UA_TYPES[UA_TYPES_DATETIME]);
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_encodeJson(&var, &UA_TYPES[UA_TYPES_VARIANT], &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+#ifdef UA_ENABLE_JSON_ENCODING_LEGACY
+    UA_String expected = UA_STRING("{\"Type\":13,\"Body\":[\"0001-01-01T00:00:00Z\","
+                                   "\"1970-01-01T00:00:00Z\"]}");
+#else
+    UA_String expected = UA_STRING("{\"UaType\":13,\"Value\":[\"0001-01-01T00:00:00Z\","
+                                   "\"1970-01-01T00:00:00Z\"]}");
+#endif
+    ck_assert(UA_String_equal(&buf, &expected));
+    UA_ByteString_clear(&buf);
+
+    UA_ViewDescription vd;
+    UA_ViewDescription_init(&vd);
+    res = UA_encodeJson(&vd, &UA_TYPES[UA_TYPES_VIEWDESCRIPTION], &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    char encoded[256];
+    snprintf(encoded, sizeof(encoded), "%.*s", (int)buf.length, (char*)buf.data);
+    ck_assert_ptr_ne(strstr(encoded, "\"Timestamp\":\"0001-01-01T00:00:00Z\""), NULL);
+    UA_ByteString_clear(&buf);
+} END_TEST
 #endif
 
 static Suite *testSuite_datetime(void) {
@@ -574,6 +652,8 @@ static Suite *testSuite_datetime(void) {
     tcase_add_test(tc_json, json_specials);
     tcase_add_test(tc_json, json_reencode);
     tcase_add_test(tc_json, json_encode);
+    tcase_add_test(tc_json, json_decode_null);
+    tcase_add_test(tc_json, json_encode_null);
     suite_add_tcase(s, tc_json);
 #endif
 
