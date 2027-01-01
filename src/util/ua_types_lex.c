@@ -839,6 +839,8 @@ yy51:
     res = UA_String_copy(&str, &qn->name);
     if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
         res = UA_String_unescape(&qn->name, false, escName);
+    if(UA_LIKELY(res == UA_STATUSCODE_GOOD) && !isValidQualifiedName(qn))
+        res = UA_STATUSCODE_BADDECODINGERROR;
     return res;
 }
 

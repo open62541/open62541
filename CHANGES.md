@@ -3,6 +3,12 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### QualifiedNames in namespace zero
+
+Printing and parsing a QualifiedName in namespace zero now returns an error if
+the name begins with digits followed by a colon, for example `800:Name`. Part 6
+does not allow such names, as they look like they have a NamespaceIndex prefix.
+
 ### PubSub: skip single target writes
 
 `UA_PubSubConfiguration` has the new optional callback `allowTargetWrite`. It is

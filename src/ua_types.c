@@ -447,9 +447,24 @@ UA_QualifiedName_hash(const UA_QualifiedName *q) {
                               q->name.data, q->name.length);
 }
 
+UA_Boolean
+isValidQualifiedName(const UA_QualifiedName *qn) {
+    if(qn->namespaceIndex != 0)
+        return true;
+    size_t pos = 0;
+    while(pos < qn->name.length &&
+          qn->name.data[pos] >= '0' && qn->name.data[pos] <= '9')
+        pos++;
+    return (pos == 0 || pos == qn->name.length || qn->name.data[pos] != ':');
+}
+
 UA_StatusCode
 UA_QualifiedName_printEx(const UA_QualifiedName *qn, UA_String *output,
                          const UA_NamespaceMapping *nsMapping) {
+    /* The printed name would be parsed with a different NamespaceIndex */
+    if(!isValidQualifiedName(qn))
+        return UA_STATUSCODE_BADENCODINGERROR;
+
     /* Start tracking the output length */
     size_t len = qn->name.length;
 

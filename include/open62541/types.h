@@ -650,7 +650,9 @@ UA_QualifiedName_hash(const UA_QualifiedName *q);
 
 /* Print the human-readable QualifiedName format. QualifiedNames can be printed
  * with either the integer NamespaceIndex or using the NamespaceUri.
- * The Namespace 0 is always omitted.
+ * The Namespace 0 is always omitted. Names in Namespace 0 that begin with digits
+ * followed by a colon are not allowed (Part 6, 5.1.12). They cannot be
+ * distinguished from the NamespaceIndex Form and return an error.
  *
  * The extended printing tries to translate the NamespaceIndex to the
  * NamespaceUri from the mapping table. When the mapping fails, the integer
