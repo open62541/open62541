@@ -349,6 +349,34 @@ START_TEST(SubscribeJson) {
     ck_assert_int_eq(receiveJson(stringId("publisher"), 62541, 4, target), 1);
 } END_TEST
 
+/* The original type of the PublisherId is not visible in JSON */
+START_TEST(SubscribeJsonSmallNumericPublisherId) {
+    UA_PublisherId id;
+    memset(&id, 0, sizeof(id));
+    id.idType = UA_PUBLISHERIDTYPE_UINT16;
+    id.id.uint16 = 2234;
+    const UA_NodeId target = addJsonReader(id);
+    ck_assert_int_eq(receiveJson(id, 62541, 1, target), 1);
+    ck_assert_int_eq(receiveJson(numericId(2234), 62541, 2, target), 2);
+    ck_assert_int_eq(receiveJson(stringId("2234"), 62541, 3, target), 3);
+    ck_assert_int_eq(receiveJson(numericId(2234 + 65536), 62541, 4, target), 3);
+    ck_assert_int_eq(receiveJson(stringId("02234"), 62541, 5, target), 3);
+} END_TEST
+
+START_TEST(SubscribeJsonStringPublisherId) {
+    const UA_NodeId target = addJsonReader(stringId("2234"));
+    ck_assert_int_eq(receiveJson(stringId("2234"), 62541, 1, target), 1);
+    ck_assert_int_eq(receiveJson(numericId(2234), 62541, 2, target), 2);
+    ck_assert_int_eq(receiveJson(stringId("02234"), 62541, 3, target), 2);
+    ck_assert_int_eq(receiveJson(stringId("publisher"), 62541, 4, target), 2);
+} END_TEST
+
+START_TEST(SubscribeJsonLeadingZeroPublisherId) {
+    const UA_NodeId target = addJsonReader(stringId("02234"));
+    ck_assert_int_eq(receiveJson(stringId("02234"), 62541, 1, target), 1);
+    ck_assert_int_eq(receiveJson(stringId("2234"), 62541, 2, target), 1);
+} END_TEST
+
 int main(void) {
     TCase *tc_pubsub_publish = tcase_create("PubSub publish");
     tcase_add_checked_fixture(tc_pubsub_publish, setup, teardown);
@@ -361,6 +389,9 @@ int main(void) {
     TCase *tc_pubsub_subscribe = tcase_create("PubSub subscribe");
     tcase_add_checked_fixture(tc_pubsub_subscribe, setup, teardown);
     tcase_add_test(tc_pubsub_subscribe, SubscribeJson);
+    tcase_add_test(tc_pubsub_subscribe, SubscribeJsonSmallNumericPublisherId);
+    tcase_add_test(tc_pubsub_subscribe, SubscribeJsonStringPublisherId);
+    tcase_add_test(tc_pubsub_subscribe, SubscribeJsonLeadingZeroPublisherId);
 
     Suite *s = suite_create("PubSub publishing json via udp");
     suite_add_tcase(s, tc_pubsub_publish);

@@ -15,12 +15,42 @@
 #ifdef UA_ENABLE_PUBSUB /* conditional compilation */
 
 #include "ua_pubsub_networkmessage.h"
+#include "itoa.h"
+
+#define PUBLISHERID_BUFSIZE 24 /* Enough for the digits of an UInt64 */
+
+/* The PublisherId as it is written in JSON messages */
+static UA_String
+publisherIdToJsonString(const UA_PublisherId *id, char *buf) {
+    UA_UInt64 num;
+    switch(id->idType) {
+        case UA_PUBLISHERIDTYPE_BYTE:   num = id->id.byte; break;
+        case UA_PUBLISHERIDTYPE_UINT16: num = id->id.uint16; break;
+        case UA_PUBLISHERIDTYPE_UINT32: num = id->id.uint32; break;
+        case UA_PUBLISHERIDTYPE_UINT64: num = id->id.uint64; break;
+        case UA_PUBLISHERIDTYPE_STRING: return id->id.string;
+        default: return UA_STRING_NULL;
+    }
+    UA_String out = {itoaUnsigned(num, buf, 10), (UA_Byte*)buf};
+    return out;
+}
 
 static UA_Boolean
-publisherIdIsMatching(UA_NetworkMessage *msg, UA_PublisherId *idB) {
+publisherIdIsMatching(UA_NetworkMessage *msg, UA_PublisherId *idB, UA_Boolean json) {
     if(!msg->publisherIdEnabled)
         return true;
     UA_PublisherId *idA = &msg->publisherId;
+
+    /* The PublisherId is always a string in JSON. The original type is unknown.
+     * So compare the string representation. */
+    if(json) {
+        char bufA[PUBLISHERID_BUFSIZE];
+        char bufB[PUBLISHERID_BUFSIZE];
+        UA_String strA = publisherIdToJsonString(idA, bufA);
+        UA_String strB = publisherIdToJsonString(idB, bufB);
+        return UA_String_equal(&strA, &strB);
+    }
+
     if(idA->idType != idB->idType)
         return false;
     switch(idA->idType) {
@@ -51,7 +81,9 @@ printPublisherId(char *out, size_t size, UA_PublisherId *id) {
 UA_StatusCode
 UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
                                  UA_NetworkMessage *msg) {
-    if(!publisherIdIsMatching(msg, &dsr->config.publisherId)) {
+    UA_Boolean json = (dsr->linkedReaderGroup->config.encodingMimeType ==
+                       UA_PUBSUB_ENCODING_JSON);
+    if(!publisherIdIsMatching(msg, &dsr->config.publisherId, json)) {
 #if UA_LOGLEVEL <= 200
         char idAStr[512];
         char idBStr[512];
