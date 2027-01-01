@@ -9,7 +9,9 @@ refactorings and bug fixes are not reported here.
 unambiguous meaning. For example `2025-03-04T12:30Z`, `2025-03-04`,
 `20250304T123045Z` and leap seconds such as `2016-12-31T23:59:60Z`. Dates that
 don't exist in the calendar are rejected instead of being normalized to a
-different day. See the description in `types.h` for the details.
+different day. Dates outside of the DateTime range are converted to the
+earliest/latest DateTime instead of returning an error. See the description in
+`types.h` for the details.
 
 ### Client service notifications add status-code
 
