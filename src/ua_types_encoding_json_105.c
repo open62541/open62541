@@ -44,6 +44,10 @@ encodeJsonStructureContent(CtxJson *ctx, const void *src, const UA_DataType *typ
 static status
 decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type);
 
+static status
+decodeJsonStructureExtensionObject(ParseCtx *ctx, void *dst,
+                                   const UA_DataType *type);
+
 #define ENCODE_JSON(TYPE) static status \
     TYPE##_encodeJson(CtxJson *ctx, const UA_##TYPE *src, const UA_DataType *type)
 
@@ -1647,7 +1651,7 @@ Array_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void **dst, const UA_DataTy
         UA_assert(ctx->tokens[ctx->index].type == CJ5_TOKEN_OBJECT);
         if(type->typeKind == UA_DATATYPEKIND_STRUCTURE) {
             /* Decode structure in-situ in the ExtensionObject */
-            ret = decodeJsonStructure(ctx, (void*)ptr, type);
+            ret = decodeJsonStructureExtensionObject(ctx, (void*)ptr, type);
         } else {
             /* Get the body field and decode it */
             DecodeEntry entries[3] = {
@@ -2018,6 +2022,10 @@ DECODE_JSON(ExtensionObject) {
         return ret;
     }
 
+    /* Structures are encoded in-situ next to the UaTypeId */
+    if(type->typeKind == UA_DATATYPEKIND_STRUCTURE)
+        return decodeJsonStructureExtensionObject(ctx, dst->content.decoded.data, type);
+
     return decodeJsonJumpTable[type->typeKind](ctx, dst->content.decoded.data, type);
 }
 
@@ -2258,7 +2266,8 @@ Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type) {
 }
 
 static status
-decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type) {
+decodeJsonStructureInternal(ParseCtx *ctx, void *dst, const UA_DataType *type,
+                            UA_Boolean extensionObject) {
     /* Check the recursion limit */
     if(ctx->depth >= UA_JSON_ENCODING_MAX_RECURSION - 1)
         return UA_STATUSCODE_BADENCODINGERROR;
@@ -2266,9 +2275,9 @@ decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type) {
 
     uintptr_t ptr = (uintptr_t)dst;
     status ret = UA_STATUSCODE_GOOD;
-    u8 membersSize = type->membersSize;
-    UA_STACKARRAY(DecodeEntry, entries, membersSize);
-    for(size_t i = 0; i < membersSize; ++i) {
+    size_t entriesSize = (size_t)type->membersSize + 1;
+    UA_STACKARRAY(DecodeEntry, entries, entriesSize);
+    for(size_t i = 0; i < type->membersSize; ++i) {
         const UA_DataTypeMember *m = &type->members[i];
         const UA_DataType *mt = m->memberType;
         entries[i].type = mt;
@@ -2288,12 +2297,31 @@ decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type) {
         }
     }
 
-    ret = decodeFields(ctx, entries, membersSize);
+    /* The UaTypeId was already evaluated to get the type. Only jump over it. */
+    if(extensionObject) {
+        DecodeEntry typeIdEntry = {UA_JSONKEY_TYPEID, NULL, NULL, false, NULL};
+        entries[type->membersSize] = typeIdEntry;
+    } else {
+        entriesSize--;
+    }
+
+    ret = decodeFields(ctx, entries, entriesSize);
 
     if(ctx->depth == 0)
         return UA_STATUSCODE_BADENCODINGERROR;
     ctx->depth--;
     return ret;
+}
+
+static status
+decodeJsonStructure(ParseCtx *ctx, void *dst, const UA_DataType *type) {
+    return decodeJsonStructureInternal(ctx, dst, type, false);
+}
+
+static status
+decodeJsonStructureExtensionObject(ParseCtx *ctx, void *dst,
+                                   const UA_DataType *type) {
+    return decodeJsonStructureInternal(ctx, dst, type, true);
 }
 
 static status

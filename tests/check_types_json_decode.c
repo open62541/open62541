@@ -919,6 +919,136 @@ START_TEST(json_roundtrip_datavalue_without_value) {
 } END_TEST
 
 #ifndef UA_ENABLE_JSON_ENCODING_LEGACY
+/* A structure where the fields have the same name as the members of the
+ * DataValue and Variant */
+typedef struct {
+    UA_Int32 value;
+    UA_Int32 dimensions;
+} ValueStruct;
+
+static UA_DataTypeMember valueStructMembers[2] = {
+    {UA_TYPENAME("Value") &UA_TYPES[UA_TYPES_INT32], 0, false, false},
+    {UA_TYPENAME("Dimensions") &UA_TYPES[UA_TYPES_INT32], 0, false, false}
+};
+
+static UA_DataType valueStructType = {
+    UA_TYPENAME("ValueStruct")
+    {1, UA_NODEIDTYPE_NUMERIC, {5000}},
+    {1, UA_NODEIDTYPE_NUMERIC, {5001}},
+    {1, UA_NODEIDTYPE_NUMERIC, {5002}},
+    sizeof(ValueStruct),
+    UA_DATATYPEKIND_STRUCTURE,
+    true, false, 2,
+    valueStructMembers
+};
+
+static UA_DataTypeArray valueStructTypes = {NULL, 1, &valueStructType, false};
+
+static UA_StatusCode
+decodeCustom(const char *json, void *dst, const UA_DataType *type) {
+    UA_DecodeJsonOptions options;
+    memset(&options, 0, sizeof(UA_DecodeJsonOptions));
+    options.customTypes = &valueStructTypes;
+    UA_ByteString buf = UA_STRING((char*)(uintptr_t)json);
+    return UA_decodeJson(&buf, dst, type, &options);
+}
+
+static void
+checkRoundtrip(const void *src, const UA_DataType *type) {
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_encodeJson(src, type, &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_DecodeJsonOptions options;
+    memset(&options, 0, sizeof(UA_DecodeJsonOptions));
+    options.customTypes = &valueStructTypes;
+    void *dst = UA_new(type);
+    ck_assert_ptr_ne(dst, NULL);
+    res = UA_decodeJson(&buf, dst, type, &options);
+    ck_assert_msg(res == UA_STATUSCODE_GOOD, "Could not decode %.*s",
+                  (int)buf.length, (char*)buf.data);
+    ck_assert_msg(UA_equal(src, dst, type), "Different value for %.*s",
+                  (int)buf.length, (char*)buf.data);
+    UA_delete(dst, type);
+    UA_ByteString_clear(&buf);
+}
+
+/* The fields of the structure are next to the UaTypeId (Part 6, 5.4.2.16) */
+START_TEST(json_roundtrip_structure_insitu) {
+    ValueStruct vs[4] = {{7, 9}, {1, 2}, {3, 4}, {5, 6}};
+    checkRoundtrip(&vs[0], &valueStructType);
+
+    UA_ExtensionObject eo;
+    UA_ExtensionObject_setValue(&eo, &vs[0], &valueStructType);
+    checkRoundtrip(&eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+
+    /* Scalar, array and matrix. In a Variant and in a DataValue. */
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    dv.hasValue = true;
+    dv.hasSourceTimestamp = true;
+    dv.sourceTimestamp = UA_DATETIME_UNIX_EPOCH;
+    UA_Variant_setScalar(&dv.value, &vs[0], &valueStructType);
+    checkRoundtrip(&dv.value, &UA_TYPES[UA_TYPES_VARIANT]);
+    checkRoundtrip(&dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+
+    UA_Variant_setArray(&dv.value, vs, 4, &valueStructType);
+    checkRoundtrip(&dv.value, &UA_TYPES[UA_TYPES_VARIANT]);
+    checkRoundtrip(&dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+
+    UA_UInt32 dims[2] = {2, 2};
+    dv.value.arrayDimensions = dims;
+    dv.value.arrayDimensionsSize = 2;
+    checkRoundtrip(&dv.value, &UA_TYPES[UA_TYPES_VARIANT]);
+    checkRoundtrip(&dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+
+    /* A Variant nested in a structure */
+    UA_KeyValuePair kvp;
+    UA_KeyValuePair_init(&kvp);
+    kvp.key = UA_QUALIFIEDNAME(0, "key");
+    UA_Variant_setScalar(&kvp.value, &vs[0], &valueStructType);
+    UA_Variant_setScalar(&dv.value, &kvp, &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    checkRoundtrip(&dv, &UA_TYPES[UA_TYPES_DATAVALUE]);
+
+    /* A DataValue in the Value field of a structure */
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    wv.value.hasStatus = true;
+    wv.value.status = UA_STATUSCODE_BADNODEIDUNKNOWN;
+    checkRoundtrip(&wv, &UA_TYPES[UA_TYPES_WRITEVALUE]);
+    wv.value.hasValue = true;
+    UA_Variant_setScalar(&wv.value.value, &vs[0], &valueStructType);
+    checkRoundtrip(&wv, &UA_TYPES[UA_TYPES_WRITEVALUE]);
+} END_TEST
+
+START_TEST(json_decode_structure_insitu) {
+    /* The UaTypeId can be at any position */
+    UA_ExtensionObject eo;
+    UA_StatusCode res =
+        decodeCustom("{\"Value\":7,\"UaTypeId\":\"ns=1;i=5000\",\"Dimensions\":9}",
+                     &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(eo.content.decoded.type == &valueStructType);
+    ck_assert_int_eq(((ValueStruct*)eo.content.decoded.data)->value, 7);
+    ck_assert_int_eq(((ValueStruct*)eo.content.decoded.data)->dimensions, 9);
+    UA_ExtensionObject_clear(&eo);
+
+    /* Duplicate UaTypeId and unknown fields are rejected */
+    res = decodeCustom("{\"UaTypeId\":\"ns=1;i=5000\",\"UaTypeId\":\"ns=1;i=5000\"}",
+                       &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+    res = decodeCustom("{\"UaTypeId\":\"ns=1;i=5000\",\"Unknown\":1}",
+                       &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+
+    /* The UaTypeId is not part of the structure itself */
+    ValueStruct vs;
+    res = decodeCustom("{\"UaTypeId\":\"ns=1;i=5000\",\"Value\":7}",
+                       &vs, &valueStructType);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+} END_TEST
+
 /* An incomplete value is still an error and not silently ignored */
 START_TEST(json_decode_datavalue_incomplete_value) {
     const char *invalid[] = {
@@ -1126,6 +1256,8 @@ int main(void) {
     tcase_add_test(tc_extra, json_decode_datavalue_without_value);
     tcase_add_test(tc_extra, json_roundtrip_datavalue_without_value);
 #ifndef UA_ENABLE_JSON_ENCODING_LEGACY
+    tcase_add_test(tc_extra, json_roundtrip_structure_insitu);
+    tcase_add_test(tc_extra, json_decode_structure_insitu);
     tcase_add_test(tc_extra, json_decode_datavalue_incomplete_value);
 #endif
     tcase_add_test(tc_extra, json_decode_datavalue_null);
