@@ -26,6 +26,7 @@
  * Changing the feature options has no effect on a pre-compiled library. */
 
 #define UA_LOGLEVEL ${UA_LOGLEVEL}
+#cmakedefine UA_FORCE_ANSI_COLORS
 #cmakedefine UA_ENABLE_AMALGAMATION
 #cmakedefine UA_ENABLE_NODEMANAGEMENT
 #cmakedefine UA_ENABLE_SUBSCRIPTIONS
