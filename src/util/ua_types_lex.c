@@ -821,7 +821,7 @@ yy51:
        tmp > UA_UINT16_MAX)
         return UA_STATUSCODE_BADDECODINGERROR;
     qn->namespaceIndex = (UA_UInt16)tmp;
-    if(nsMapping)
+    if(nsMapping && qn->namespaceIndex > 0) /* Namespace zero is never mapped */
         qn->namespaceIndex =
             UA_NamespaceMapping_remote2Local(nsMapping, qn->namespaceIndex);
     goto match_name;

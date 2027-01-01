@@ -596,6 +596,19 @@ START_TEST(parseQualifiedNameWithNamespaceIndexMapping) {
     UA_QualifiedName_clear(&qn);
 } END_TEST
 
+/* Namespace zero is never mapped. Also if there is no remote2local table. */
+START_TEST(parseQualifiedNameNamespaceZeroMapping) {
+    UA_NamespaceMapping nsMapping;
+    memset(&nsMapping, 0, sizeof(UA_NamespaceMapping));
+
+    UA_QualifiedName qn;
+    UA_StatusCode res = UA_QualifiedName_parseEx(&qn, UA_STRING("0:MyName"), &nsMapping);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_QualifiedName expected = UA_QUALIFIEDNAME(0, "MyName");
+    ck_assert(UA_QualifiedName_equal(&qn, &expected));
+    UA_QualifiedName_clear(&qn);
+} END_TEST
+
 int main(void) {
     Suite *s  = suite_create("Test Builtin Type Parsing");
     TCase *tc = tcase_create("test cases");
@@ -628,6 +641,7 @@ int main(void) {
     tcase_add_test(tc, parseQualifiedNameWithSemicolon);
     tcase_add_test(tc, parseQualifiedNameWithNamespaceUri);
     tcase_add_test(tc, parseQualifiedNameWithNamespaceIndexMapping);
+    tcase_add_test(tc, parseQualifiedNameNamespaceZeroMapping);
     suite_add_tcase(s, tc);
 
     SRunner *sr = srunner_create(s);
