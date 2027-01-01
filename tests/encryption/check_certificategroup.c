@@ -18,6 +18,12 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <limits.h>
+#endif
 #ifdef __linux__
 #include <sys/stat.h>
 #include <unistd.h>
@@ -843,6 +849,48 @@ START_TEST(filestore_uses_crl_issuer_in_filename) {
     group.clear(&group);
 }
 END_TEST
+
+/* UA_NodeId_print does not NUL-terminate. Building the store path from that
+ * string used to read past the heap allocation. */
+START_TEST(filestore_accepts_custom_group_nodeid) {
+    UA_CertificateGroup group;
+    memset(&group, 0, sizeof(group));
+    UA_NodeId groupId = UA_NODEID_NUMERIC(1, 12345);
+    UA_String storePath = UA_STRING("pki-custom-group-test");
+    UA_StatusCode retval = UA_CertificateGroup_Filestore(
+        &group, &groupId, storePath, UA_Log_Stdout, NULL);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    group.clear(&group);
+}
+END_TEST
+
+/* A store path that leaves no room for the group suffix must be rejected
+ * before the path is treated as a C string. */
+START_TEST(filestore_rejects_store_path_without_room_for_suffix) {
+    UA_CertificateGroup group;
+    memset(&group, 0, sizeof(group));
+    UA_NodeId groupId = UA_NS0ID(
+        SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+
+#ifdef _WIN32
+    const size_t pathMax = MAX_PATH;
+#else
+    const size_t pathMax = PATH_MAX;
+#endif
+    char *longPath = (char*)malloc(pathMax);
+    ck_assert_ptr_ne(longPath, NULL);
+    memset(longPath, 'A', pathMax - 1);
+    longPath[pathMax - 1] = '\0';
+
+    UA_String storePath;
+    storePath.length = pathMax - 1;
+    storePath.data = (UA_Byte*)longPath;
+    UA_StatusCode retval = UA_CertificateGroup_Filestore(
+        &group, &groupId, storePath, UA_Log_Stdout, NULL);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+    free(longPath);
+}
+END_TEST
 #endif
 
 #ifdef UA_ENABLE_ENCRYPTION
@@ -1361,6 +1409,8 @@ static Suite* testSuite_encryption(void) {
     defined(__APPLE__) || defined(__OpenBSD__)
     TCase *tc_filestore_filename = tcase_create("CertificateGroup filenames");
     tcase_add_test(tc_filestore_filename, filestore_uses_crl_issuer_in_filename);
+    tcase_add_test(tc_filestore_filename, filestore_accepts_custom_group_nodeid);
+    tcase_add_test(tc_filestore_filename, filestore_rejects_store_path_without_room_for_suffix);
     suite_add_tcase(s, tc_filestore_filename);
 #endif
     return s;
