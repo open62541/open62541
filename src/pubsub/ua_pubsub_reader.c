@@ -63,20 +63,6 @@ UA_DataSetReader_checkIdentifier(UA_PubSubManager *psm, UA_DataSetReader *dsr,
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
-    UA_ReaderGroup *rg = dsr->linkedReaderGroup;
-    if(rg->config.encodingMimeType == UA_PUBSUB_ENCODING_JSON) {
-        // TODO
-        /* if(dsr->config.dataSetWriterId == */
-        /*    *msg->payloadHeader.dataSetPayloadHeader.dataSetWriterIds) { */
-        /*     return UA_STATUSCODE_GOOD; */
-        /* } */
-
-        /* UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "DataSetWriterId does not match. " */
-        /*                     "Expected %u, received %u", dsr->config.dataSetWriterId, */
-        /*                     *msg->payloadHeader.dataSetPayloadHeader.dataSetWriterIds); */
-        return UA_STATUSCODE_BADNOTFOUND;
-    }
-
     if(msg->groupHeaderEnabled && msg->groupHeader.writerGroupIdEnabled) {
         if(dsr->config.writerGroupId != msg->groupHeader.writerGroupId) {
             UA_LOG_DEBUG_PUBSUB(psm->logging, dsr, "WriterGroupId does not match. "
