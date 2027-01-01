@@ -596,6 +596,40 @@ START_TEST(parseQualifiedNameWithNamespaceIndexMapping) {
     UA_QualifiedName_clear(&qn);
 } END_TEST
 
+/* Names in namespace zero must not look like they have a NamespaceIndex prefix */
+START_TEST(printParseQualifiedNameNamespaceZeroPrefix) {
+    /* Valid names */
+    const char *valid[5] = {"3DVector", "12", ":x", "a:b", "a;b"};
+    for(size_t i = 0; i < 5; i++) {
+        UA_QualifiedName src = UA_QUALIFIEDNAME(0, (char*)(uintptr_t)valid[i]);
+        UA_String str = UA_STRING_NULL;
+        UA_StatusCode res = UA_QualifiedName_print(&src, &str);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_QualifiedName out;
+        res = UA_QualifiedName_parse(&out, str);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert(UA_QualifiedName_equal(&src, &out));
+        UA_QualifiedName_clear(&out);
+        UA_String_clear(&str);
+    }
+
+    /* Invalid names */
+    UA_QualifiedName src = UA_QUALIFIEDNAME(0, "800:x");
+    UA_String str = UA_STRING_NULL;
+    UA_StatusCode res = UA_QualifiedName_print(&src, &str);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADENCODINGERROR);
+    UA_QualifiedName out;
+    res = UA_QualifiedName_parse(&out, UA_STRING("0:800:x"));
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADDECODINGERROR);
+
+    /* The explicit prefix for namespace zero is accepted */
+    UA_QualifiedName expected = UA_QUALIFIEDNAME(0, "http://opcfoundation.org/UA/");
+    res = UA_QualifiedName_parse(&out, UA_STRING("0:http://opcfoundation.org/UA/"));
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_QualifiedName_equal(&expected, &out));
+    UA_QualifiedName_clear(&out);
+} END_TEST
+
 /* Namespace zero is never mapped. Also if there is no remote2local table. */
 START_TEST(parseQualifiedNameNamespaceZeroMapping) {
     UA_NamespaceMapping nsMapping;
@@ -641,6 +675,7 @@ int main(void) {
     tcase_add_test(tc, parseQualifiedNameWithSemicolon);
     tcase_add_test(tc, parseQualifiedNameWithNamespaceUri);
     tcase_add_test(tc, parseQualifiedNameWithNamespaceIndexMapping);
+    tcase_add_test(tc, printParseQualifiedNameNamespaceZeroPrefix);
     tcase_add_test(tc, parseQualifiedNameNamespaceZeroMapping);
     suite_add_tcase(s, tc);
 
