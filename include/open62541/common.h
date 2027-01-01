@@ -367,7 +367,10 @@ typedef uint64_t UA_ApplicationNotificationType;
  *    Request/Response correlation identifier. On the server this is zero for
  *    transports that do not carry a RequestId.
  * 0:service-type [NodeId]
- *    DataType identifier for the Request (server) or Response (client). */
+ *    DataType identifier for the Request (server) or Response (client).
+ * 0:status-code [StatusCode]
+ *    ServiceResult of the Response header. Only set for client-side
+ *    notifications. */
 #define UA_APPLICATIONNOTIFICATIONTYPE_SERVICE       \
     (0x08ULL << 32)
 #define UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN \

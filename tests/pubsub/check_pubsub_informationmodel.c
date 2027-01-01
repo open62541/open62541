@@ -596,6 +596,50 @@ START_TEST(AddSinglePublishedDataSetAndCheckInformationModelRepresentation){
     UA_QualifiedName_clear(&browseName);
     } END_TEST
 
+/* Read the value attribute with an IndexRange */
+static UA_StatusCode
+readRange(const UA_NodeId id, char *range, UA_Variant *out) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = id;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    rvi.indexRange = UA_STRING(range);
+    UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    UA_StatusCode res = dv.hasStatus ? dv.status : UA_STATUSCODE_GOOD;
+    ck_assert(dv.hasValue == (res == UA_STATUSCODE_GOOD));
+    *out = dv.value;
+    return res;
+}
+
+/* The IndexRange is applied to the values generated from the configuration */
+START_TEST(ReadPublishedDataWithIndexRange) {
+    addPublishedDataSet(UA_STRING("PDS 1"), &publishedDataSet1);
+    addDataSetField(publishedDataSet1);
+    addDataSetField(publishedDataSet1);
+    UA_NodeId publishedData =
+        findSingleChildNode(server, UA_QUALIFIEDNAME(0, "PublishedData"),
+                            UA_NS0ID(HASPROPERTY), publishedDataSet1);
+
+    UA_Variant value;
+    ck_assert_uint_eq(UA_Server_readValue(server, publishedData, &value),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(value.arrayLength, 2);
+    UA_Variant_clear(&value);
+
+    ck_assert_uint_eq(readRange(publishedData, "1", &value), UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasArrayType(&value, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]));
+    ck_assert_uint_eq(value.arrayLength, 1);
+    UA_Variant_clear(&value);
+
+    ck_assert_uint_eq(readRange(publishedData, "2", &value),
+                      UA_STATUSCODE_BADINDEXRANGENODATA);
+
+    /* No IndexRange for scalar values */
+    UA_NodeId state = UA_NS0ID(PUBLISHSUBSCRIBE_STATUS_STATE);
+    ck_assert_uint_eq(readRange(state, "0", &value),
+                      UA_STATUSCODE_BADINDEXRANGENODATA);
+} END_TEST
+
 START_TEST(AddRemoveAddSinglePublishedDataSetAndCheckInformationModelRepresentation){
     UA_String pdsName = UA_STRING("PDS 1");
     addPublishedDataSet(pdsName, &publishedDataSet1);
@@ -1269,6 +1313,7 @@ int main(void) {
     tcase_add_test(tc_add_pubsub_informationmodel, AddSignlePubSubConnectionAndCheckInformationModelRepresentation);
     tcase_add_test(tc_add_pubsub_informationmodel, AddRemoveAddSignlePubSubConnectionAndCheckInformationModelRepresentation);
     tcase_add_test(tc_add_pubsub_informationmodel, AddSinglePublishedDataSetAndCheckInformationModelRepresentation);
+    tcase_add_test(tc_add_pubsub_informationmodel, ReadPublishedDataWithIndexRange);
     tcase_add_test(tc_add_pubsub_informationmodel, AddRemoveAddSinglePublishedDataSetAndCheckInformationModelRepresentation);
     tcase_add_test(tc_add_pubsub_informationmodel, AddSingleWriterGroupAndCheckInformationModelRepresentation);
     tcase_add_test(tc_add_pubsub_informationmodel, AddRemoveAddSingleWriterGroupAndCheckInformationModelRepresentation);

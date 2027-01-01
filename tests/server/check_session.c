@@ -145,6 +145,41 @@ START_TEST(Session_close_before_activate) {
     UA_Client_delete(client);
 } END_TEST
 
+static size_t verifyCertificateCount;
+
+static UA_StatusCode
+rejectCertificate(UA_CertificateGroup *certGroup, const UA_ByteString *certificate) {
+    verifyCertificateCount++;
+    return UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
+}
+
+/* The client certificate is ignored for SecurityPolicy None */
+START_TEST(Session_ignoreCertificate_policyNone) {
+    verifyCertificateCount = 0;
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    config->secureChannelPKI.verifyCertificate = rejectCertificate;
+    config->sessionPKI.verifyCertificate = rejectCertificate;
+
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CreateSessionRequest createReq;
+    UA_CreateSessionResponse createRes;
+    UA_CreateSessionRequest_init(&createReq);
+    createReq.clientCertificate = UA_BYTESTRING("certificate");
+    createReq.clientDescription.applicationUri = UA_STRING("urn:wrong:uri");
+    __UA_Client_Service(client, &createReq, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST],
+                        &createRes, &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE]);
+    ck_assert_uint_eq(createRes.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(verifyCertificateCount, 0);
+
+    UA_CreateSessionResponse_clear(&createRes);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 START_TEST(Session_init_ShallWork) {
     UA_Session session;
     UA_Session_init(&session);
@@ -1606,6 +1641,7 @@ static Suite* testSuite_Session(void) {
     tcase_add_test(tc_session, Session_invalidAttributesPreservePendingClient);
     tcase_add_test(tc_local, Session_localBeforeStartup);
     tcase_add_test(tc_local, Session_nestedContext);
+    tcase_add_test(tc_session, Session_ignoreCertificate_policyNone);
     tcase_add_test(tc_session, Session_notificationCallback);
     tcase_add_test(tc_local, Session_notificationAtStackLimit);
     tcase_add_test(tc_session,

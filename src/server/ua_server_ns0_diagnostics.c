@@ -41,7 +41,9 @@ countDisabledMonitoredItemsVisitor(void *context, UA_MonitoredItem *mon) {
 static void
 fillSubscriptionDiagnostics(UA_Subscription *sub,
                             UA_SubscriptionDiagnosticsDataType *diag) {
-    UA_NodeId_copy(&sub->session->sessionId, &diag->sessionId); /* ignore status */
+    /* A detached Subscription has no Session. Leave the SessionId null. */
+    if(sub->session)
+        UA_NodeId_copy(&sub->session->sessionId, &diag->sessionId); /* ignore status */
     diag->subscriptionId = sub->subscriptionId;
     diag->priority = sub->priority;
     diag->publishingInterval = sub->publishingInterval;
@@ -124,15 +126,18 @@ readSubscriptionDiagnostics(UA_Server *server,
 
     void *content = (void*)(((uintptr_t)&sddt) + memberOffset);
     res = UA_Variant_setScalarCopy(&value->value, content, memberType);
-    if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
+    if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
         value->hasValue = true;
+        res = applyIndexRange(value, range);
+    }
 
     UA_SubscriptionDiagnosticsDataType_clear(&sddt);
     UA_QualifiedName_clear(&bn);
     return res;
 }
 
-/* Return all subscriptions in the server. */
+/* Return all subscriptions in the server. This includes detached Subscriptions
+ * that currently have no Session. */
 UA_StatusCode
 readSubscriptionDiagnosticsArray(UA_Server *server,
                                  const UA_NodeId *sessionId, void *sessionContext,
@@ -141,14 +146,8 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
                                  const UA_NumericRange *range, UA_DataValue *value) {
     UA_LOCK_ASSERT(&server->serviceMutex);
 
-    /* Count subscriptions across all sessions */
-    size_t sdSize = 0;
-    session_list_entry *sentry;
-    LIST_FOREACH(sentry, &server->sessions, pointers) {
-        sdSize += sentry->session.subscriptionsSize;
-    }
-
     /* Allocate the output array */
+    size_t sdSize = server->subscriptionsSize;
     UA_SubscriptionDiagnosticsDataType *sd = (UA_SubscriptionDiagnosticsDataType*)
         UA_Array_new(sdSize, &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]);
     if(!sd)
@@ -157,11 +156,10 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
     /* Collect the statistics */
     size_t i = 0;
     UA_Subscription *sub;
-    LIST_FOREACH(sentry, &server->sessions, pointers) {
-        TAILQ_FOREACH(sub, &sentry->session.subscriptions, sessionListEntry) {
-            fillSubscriptionDiagnostics(sub, &sd[i]);
-            i++;
-        }
+    LIST_FOREACH(sub, &server->subscriptions, serverListEntry) {
+        UA_assert(i < sdSize);
+        fillSubscriptionDiagnostics(sub, &sd[i]);
+        i++;
     }
 
     /* Set the output */
@@ -169,7 +167,7 @@ readSubscriptionDiagnosticsArray(UA_Server *server,
     UA_Variant_setArray(&value->value, sd, sdSize,
                         &UA_TYPES[UA_TYPES_SUBSCRIPTIONDIAGNOSTICSDATATYPE]);
 
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 void
@@ -350,7 +348,7 @@ readSessionDiagnosticsArray(UA_Server *server,
     UA_Variant_setArray(&value->value, sd, server->sessionCount,
                         &UA_TYPES[UA_TYPES_SESSIONDIAGNOSTICSDATATYPE]);
 
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 static void
@@ -451,8 +449,10 @@ readSessionDiagnostics(UA_Server *server,
         content = *(void**)((uintptr_t)content + sizeof(size_t));
         res = UA_Variant_setArrayCopy(&value->value, content, len, type);
     }
-    if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
+    if(UA_LIKELY(res == UA_STATUSCODE_GOOD)) {
         value->hasValue = true;
+        res = applyIndexRange(value, range);
+    }
 
     if(securityDiagnostics)
         UA_SessionSecurityDiagnosticsDataType_clear(&data.ssddt);
@@ -492,7 +492,7 @@ readSessionSecurityDiagnostics(UA_Server *server,
     UA_Variant_setArray(&value->value, sd, server->sessionCount,
                         &UA_TYPES[UA_TYPES_SESSIONSECURITYDIAGNOSTICSDATATYPE]);
 
-    return UA_STATUSCODE_GOOD;
+    return applyIndexRange(value, range);
 }
 
 void
@@ -552,12 +552,6 @@ UA_StatusCode
 readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                 const UA_NodeId *nodeId, void *nodeContext, UA_Boolean sourceTimestamp,
                 const UA_NumericRange *range, UA_DataValue *value) {
-    if(range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
-
     if(sourceTimestamp) {
         UA_EventLoop *el = server->config.eventLoop;
         value->hasSourceTimestamp = true;
@@ -619,8 +613,10 @@ readDiagnostics(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
     }
 
     UA_StatusCode res = UA_Variant_setScalarCopy(&value->value, data, type);
-    if(res == UA_STATUSCODE_GOOD)
+    if(res == UA_STATUSCODE_GOOD) {
         value->hasValue = true;
+        res = applyIndexRange(value, range);
+    }
 
     return res;
 }

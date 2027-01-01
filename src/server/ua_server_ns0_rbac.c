@@ -61,9 +61,11 @@ readRoleIdentities(UA_Server *server, const UA_NodeId *sessionId,
     res = UA_Variant_setArrayCopy(&value->value, role.identityMappingRules,
                                   role.identityMappingRulesSize,
                                   &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]);
-    value->hasValue = (res == UA_STATUSCODE_GOOD);
     UA_Role_clear(&role);
-    return res;
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    value->hasValue = true;
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
@@ -80,9 +82,11 @@ readRoleApplications(UA_Server *server, const UA_NodeId *sessionId,
 
     res = UA_Variant_setArrayCopy(&value->value, role.applications, role.applicationsSize,
                                   &UA_TYPES[UA_TYPES_STRING]);
-    value->hasValue = (res == UA_STATUSCODE_GOOD);
     UA_Role_clear(&role);
-    return res;
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    value->hasValue = true;
+    return applyIndexRange(value, range);
 }
 
 static UA_StatusCode
@@ -99,9 +103,11 @@ readRoleEndpoints(UA_Server *server, const UA_NodeId *sessionId,
 
     res = UA_Variant_setArrayCopy(&value->value, role.endpoints, role.endpointsSize,
                                   &UA_TYPES[UA_TYPES_ENDPOINTTYPE]);
-    value->hasValue = (res == UA_STATUSCODE_GOOD);
     UA_Role_clear(&role);
-    return res;
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    value->hasValue = true;
+    return applyIndexRange(value, range);
 }
 
 /* Standard roles can be present without an Identities property. */

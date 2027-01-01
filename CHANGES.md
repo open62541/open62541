@@ -12,6 +12,12 @@ reference.
 `UA_NodeLockMask` has 16 bits. Applications and drivers can use the upper 8 bits
 (`UA_NODELOCK_OWNERBITS`) freely for their own nodes.
 
+### Client service notifications add status-code
+
+The client service notifications (`SERVICE_BEGIN`/`SERVICE_END`) now
+include a `status-code` entry in the payload with the ServiceResult of
+the response.
+
 ### AccessControl: check for received Events
 
 `UA_AccessControl` has the new callback `allowReceiveEvents` to deny Events for

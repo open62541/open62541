@@ -1089,6 +1089,30 @@ START_TEST(wellKnownRoles_identitiesFromRegistry) {
 }
 END_TEST
 
+/* The IndexRange is applied to the identity mapping rules */
+START_TEST(wellKnownRoles_identitiesIndexRange) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = UA_NS0ID(WELLKNOWNROLE_ANONYMOUS_IDENTITIES);
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+    rvi.indexRange = UA_STRING("1");
+    UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(dv.hasValue);
+    ck_assert(UA_Variant_hasArrayType(&dv.value, &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]));
+    ck_assert_uint_eq(dv.value.arrayLength, 1);
+    ck_assert_uint_eq(((UA_IdentityMappingRuleType*)dv.value.data)->criteriaType,
+                      UA_IDENTITYCRITERIATYPE_AUTHENTICATEDUSER);
+    UA_DataValue_clear(&dv);
+
+    rvi.indexRange = UA_STRING("2");
+    dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(!dv.hasValue);
+    ck_assert(dv.hasStatus);
+    ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADINDEXRANGENODATA);
+    UA_DataValue_clear(&dv);
+}
+END_TEST
+
 /* A remote parent of a role property must not resolve to the local role with
  * the same NodeId. */
 START_TEST(wellKnownRoles_identitiesIgnoreRemoteParent) {
@@ -2650,6 +2674,7 @@ static Suite *testSuite_InformationModel(void) {
 #ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
     tcase_add_test(tc, wellKnownRoles_nodeFields);
     tcase_add_test(tc, wellKnownRoles_identitiesFromRegistry);
+    tcase_add_test(tc, wellKnownRoles_identitiesIndexRange);
     tcase_add_test(tc, wellKnownRoles_identitiesIgnoreRemoteParent);
 #endif /* UA_GENERATED_NAMESPACE_ZERO_FULL */
     tcase_add_test(tc, addedRole_ns0NodeFields);

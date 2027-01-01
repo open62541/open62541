@@ -113,6 +113,18 @@ Service_CreateSubscription(UA_Server *server,
         return true;
     }
 
+    /* Free the capacity held by a detached Subscription if the server-wide limit
+     * is reached */
+    if(server->config.maxSubscriptions != 0 &&
+       server->subscriptionsSize >= server->config.maxSubscriptions)
+        UA_Server_deleteOldestDetachedSubscription(server);
+
+    /* An application callback above can close the Session */
+    if(session->state != UA_SESSIONSTATE_ACTIVATED) {
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADSESSIONCLOSED;
+        return true;
+    }
+
     /* Check limits for the number of subscriptions */
     if(((server->config.maxSubscriptions != 0) &&
         (server->subscriptionsSize >= server->config.maxSubscriptions)) ||

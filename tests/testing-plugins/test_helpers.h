@@ -35,10 +35,19 @@ UA_Server_newForUnitTestWithSecurityPolicies_Filestore(UA_UInt16 portNumber,
 
 UA_Client * UA_Client_newForUnitTest(void);
 
-/* Share the server's EventLoop so synchronous client calls also drive the
- * server. Delete the client before the server. */
-UA_Client *
-UA_Client_newForUnitTestWithServer(UA_Server *server);
+/* The client uses the EventLoop (and the fake clock) of the server. So a
+ * blocking client call also drives the server and no server thread is needed.
+ * All processing happens in the calling thread, in a reproducible order.
+ *
+ * Time only advances with UA_fakeSleep. Use UA_Server_run_iterate or
+ * UA_Client_run_iterate (both drive the same EventLoop) to process timers and
+ * network events outside of blocking client calls. Note that this drives all
+ * clients of the server. Set config->noReconnect for clients that shall not
+ * reconnect in the background after their connection was closed.
+ *
+ * The client has to be deleted before the server is shut down. Blocking client
+ * calls must not be made from within a callback of the EventLoop. */
+UA_Client * UA_Client_newForUnitTestWithServer(UA_Server *server);
 
 UA_StatusCode
 UA_ClientConfig_newForUnitTestWithEncryption(UA_ClientConfig *config,

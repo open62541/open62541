@@ -1535,6 +1535,12 @@ UA_StatusCode initNS0_dataSources(UA_Server *server);
  * ApplicationDescription of the server config */
 UA_StatusCode writeNs0ApplicationDescription(UA_Server *server);
 
+/* Reduce the full value to the elements selected by the IndexRange. No-op if
+ * the range is NULL. The value is cleared if an error is returned, e.g.
+ * BadIndexRangeNoData if the range selects nothing (Part 4, 7.27). */
+UA_StatusCode
+applyIndexRange(UA_DataValue *value, const UA_NumericRange *range);
+
 /* Copy the configured profile declarations into the AddressSpace. During
  * startup, an empty declaration is reported. */
 UA_StatusCode writeNs0ServerProfileArray(UA_Server *server, UA_Boolean startup);

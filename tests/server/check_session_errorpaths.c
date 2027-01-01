@@ -30,39 +30,12 @@
 #include <check.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
-#include "thread_wrapper.h"
-
+/* The clients use the EventLoop of the server. So the server is driven by the
+ * blocking client calls. There is no server thread. */
 static UA_Server *server;
-static UA_Boolean running;
-static THREAD_HANDLE server_thread;
-/* Protect callback installation even in single-threaded library builds. */
-static MUTEX_HANDLE fixtureMutex;
-
-THREAD_CALLBACK(serverloop) {
-    for(;;) {
-        (void)MUTEX_LOCK(fixtureMutex);
-        if(!running) {
-            (void)MUTEX_UNLOCK(fixtureMutex);
-            break;
-        }
-        UA_Server_run_iterate(server, false);
-        (void)MUTEX_UNLOCK(fixtureMutex);
-        /* Wait outside the fixture lock so the test thread can acquire it. */
-#ifdef UA_ARCHITECTURE_WIN32
-        Sleep(1);
-#else
-        struct timespec delay = {0, 1000000};
-        nanosleep(&delay, NULL);
-#endif
-    }
-    return 0;
-}
 
 static void setup(void) {
-    ck_assert(MUTEX_INIT(fixtureMutex));
-    running = true;
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     /* Cap the number of sessions so the over-limit path is reachable
@@ -70,22 +43,14 @@ static void setup(void) {
     UA_ServerConfig *cfg = UA_Server_getConfig(server);
     cfg->maxSessions = 2;
     UA_Server_run_startup(server);
-    THREAD_CREATE(server_thread, serverloop);
 }
 
 static void teardown(void) {
-    (void)MUTEX_LOCK(fixtureMutex);
-    running = false;
-    (void)MUTEX_UNLOCK(fixtureMutex);
-    THREAD_JOIN(server_thread);
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
-    (void)MUTEX_DESTROY(fixtureMutex);
 }
 
 static void setup_channelLimit(void) {
-    ck_assert(MUTEX_INIT(fixtureMutex));
-    running = true;
     server = UA_Server_newForUnitTest();
     ck_assert(server != NULL);
     /* Cap the number of SecureChannels so the purge path is reachable
@@ -93,7 +58,6 @@ static void setup_channelLimit(void) {
     UA_ServerConfig *cfg = UA_Server_getConfig(server);
     cfg->maxSecureChannels = 2;
     UA_Server_run_startup(server);
-    THREAD_CREATE(server_thread, serverloop);
 }
 
 /* ==== Helpers ==== */
@@ -141,9 +105,9 @@ closeSession(UA_Client *client) {
  * ua_services_session.c). The reclaimed Session is gone for good: its
  * authenticationToken no longer resolves to anything. */
 START_TEST(Session_maxSessions_limit_purgesOldestUnactivated) {
-    UA_Client *c1 = UA_Client_newForUnitTest();
-    UA_Client *c2 = UA_Client_newForUnitTest();
-    UA_Client *c3 = UA_Client_newForUnitTest();
+    UA_Client *c1 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *c2 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *c3 = UA_Client_newForUnitTestWithServer(server);
 
     UA_CreateSessionResponse r1, r2, r3;
     UA_CreateSessionResponse_init(&r1);
@@ -181,9 +145,9 @@ START_TEST(Session_maxSessions_limit_purgesOldestUnactivated) {
  * them can be reclaimed and a third CreateSession must still fail with
  * BADTOOMANYSESSIONS — the limit is not silently disabled by the purge. */
 START_TEST(Session_maxSessions_limit_rejectsWhenAllActivated) {
-    UA_Client *c1 = UA_Client_newForUnitTest();
-    UA_Client *c2 = UA_Client_newForUnitTest();
-    UA_Client *c3 = UA_Client_newForUnitTest();
+    UA_Client *c1 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *c2 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *c3 = UA_Client_newForUnitTestWithServer(server);
 
     UA_CreateSessionResponse r1, r2, r3;
     UA_CreateSessionResponse_init(&r1);
@@ -258,7 +222,7 @@ START_TEST(Session_attribute_unknownSession) {
  * matching and mismatching types. This exercises the variant type-check
  * path in getSessionAttribute_scalar. */
 START_TEST(Session_attribute_scalar_helpers) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -327,7 +291,7 @@ START_TEST(Session_attribute_scalar_helpers) {
 /* Activate then close twice: the second CloseSession must fail with
  * BADSESSIONIDINVALID because the session is already gone. */
 START_TEST(Session_closeTwiceFails) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -348,7 +312,7 @@ START_TEST(Session_closeTwiceFails) {
 /* ActivateSession with a syntactically wrong authentication token must
  * fail with BADSESSIONIDINVALID (line 1240-1242 path). */
 START_TEST(Session_activateWithBadToken) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -386,13 +350,11 @@ sessionNotifyCb(UA_Server *srv, UA_ApplicationNotificationType type,
 }
 
 START_TEST(Session_notificationCallback_fires) {
-    (void)MUTEX_LOCK(fixtureMutex);
     UA_ServerConfig *cfg = UA_Server_getConfig(server);
     sessionCreated = sessionClosed = false;
     cfg->sessionNotificationCallback = sessionNotifyCb;
-    (void)MUTEX_UNLOCK(fixtureMutex);
 
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
     UA_CreateSessionResponse res;
@@ -403,30 +365,15 @@ START_TEST(Session_notificationCallback_fires) {
     closeSession(client);
 
     /* CloseSession can reply before its delayed close notification runs. */
-    UA_Boolean sawCreate = false, sawClose = false;
-    for(unsigned i = 0; i < 1000; i++) {
-        (void)MUTEX_LOCK(fixtureMutex);
-        sawCreate = sessionCreated;
-        sawClose = sessionClosed;
-        (void)MUTEX_UNLOCK(fixtureMutex);
-        if(sawClose)
-            break;
-#ifdef UA_ARCHITECTURE_WIN32
-        Sleep(10);
-#else
-        struct timespec delay = {0, 10000000};
-        nanosleep(&delay, NULL);
-#endif
-    }
-    ck_assert(sawCreate);
-    ck_assert(sawClose);
+    for(size_t i = 0; i < 50 && !sessionClosed; i++)
+        UA_Server_run_iterate(server, false);
+    ck_assert(sessionCreated);
+    ck_assert(sessionClosed);
 
     UA_CreateSessionResponse_clear(&res);
     UA_Client_disconnect(client);
     UA_Client_delete(client);
-    (void)MUTEX_LOCK(fixtureMutex);
     cfg->sessionNotificationCallback = NULL;
-    (void)MUTEX_UNLOCK(fixtureMutex);
 } END_TEST
 
 /* Service_CloseSession with deleteSubscriptions=false must close the
@@ -435,7 +382,7 @@ START_TEST(Session_notificationCallback_fires) {
  * returns GOOD with deleteSubscriptions=false and that the session is
  * actually gone. */
 START_TEST(Session_close_preserveSubscriptions_flag) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -469,7 +416,7 @@ START_TEST(Session_close_preserveSubscriptions_flag) {
  * This test exercises the get-protected-attribute code path in
  * getSessionAttribute. */
 START_TEST(Session_protectedAttributes) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -523,7 +470,7 @@ START_TEST(Session_protectedAttributes) {
  * the code path that gets called by interop tests, the json config
  * file, and the access control plugin. */
 START_TEST(Server_closeSession_helper) {
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -559,7 +506,7 @@ START_TEST(Session_activate_withLocaleIds_succeeds) {
      * None of the existing tests passes localeIds in the
      * ActivateSessionRequest. The default code path is the
      * `localeIdsSize == 0` early-skip. */
-    UA_Client *client = UA_Client_newForUnitTest();
+    UA_Client *client = UA_Client_newForUnitTestWithServer(server);
     ck_assert_uint_eq(UA_Client_connectSecureChannel(client, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
 
@@ -601,17 +548,13 @@ START_TEST(Session_activate_withLocaleIds_succeeds) {
  * that only carries an un-activated session instead of treating it as
  * pinned (createServerSecureChannel / purgeFirstUascChannelWithoutSession). */
 START_TEST(Session_unactivated_doesNotPinChannel) {
-    UA_Client *c1 = UA_Client_newForUnitTest();
-    UA_Client *c2 = UA_Client_newForUnitTest();
-    /* c3 uses a real (non-fake) clock and a short timeout: without the fix
-     * the server never accepts a third channel, and a client on the fake
-     * unit-test clock would retry forever since its timeout deadline is
-     * computed from a clock that never advances on its own. */
-    UA_Client *c3 = UA_Client_new();
-    ck_assert(c3 != NULL);
-    ck_assert_uint_eq(UA_ClientConfig_setDefault(UA_Client_getConfig(c3)),
-                     UA_STATUSCODE_GOOD);
-    UA_Client_getConfig(c3)->timeout = 1000;
+    UA_Client *c1 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *c2 = UA_Client_newForUnitTestWithServer(server);
+    UA_Client *c3 = UA_Client_newForUnitTestWithServer(server);
+
+    /* The purged client must not reconnect and in turn purge the next channel */
+    UA_Client_getConfig(c1)->noReconnect = true;
+    UA_Client_getConfig(c2)->noReconnect = true;
 
     ck_assert_uint_eq(UA_Client_connectSecureChannel(c1, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
@@ -629,9 +572,13 @@ START_TEST(Session_unactivated_doesNotPinChannel) {
 
     /* maxSecureChannels is reached. A new channel must still be obtainable
      * by purging one of the two above, since neither session was
-     * activated. */
-    ck_assert_uint_eq(UA_Client_connectSecureChannel(c3, "opc.tcp://localhost:4840"),
+     * activated. Bound the number of iterations. A blocking connect would
+     * retry forever on the fake clock if the server refuses the channel. */
+    ck_assert_uint_eq(UA_Client_connectSecureChannelAsync(c3, "opc.tcp://localhost:4840"),
                      UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 50 && !isFullyConnected(c3); i++)
+        UA_Server_run_iterate(server, true);
+    ck_assert(isFullyConnected(c3));
     ck_assert_uint_eq(createSession(c3, &r3), UA_STATUSCODE_GOOD);
 
     UA_CreateSessionResponse_clear(&r3);
@@ -647,12 +594,9 @@ START_TEST(Session_unactivated_doesNotPinChannel) {
 static Suite* testSuite_SessionErrorPaths(void) {
     Suite *s = suite_create("Session Error Paths");
     TCase *tc = tcase_create("error paths");
-    /* Tests in this suite connect to a running server, so they need
-     * a higher per-test timeout — the default of 4s is too tight once
-     * the test binary runs under Valgrind or a sanitizer. The
-     * Session_maxSessions_limit_* tests in particular open three
-     * clients and create three sessions, which is slow under
-     * Valgrind even with the faked clock. */
+    /* The tests do not depend on wall-clock time. The timeout only catches a
+     * hanging test. Creating the server alone takes more than the default 4s
+     * under Valgrind. */
     tcase_set_timeout(tc, 60);
     tcase_add_checked_fixture(tc, setup, teardown);
     tcase_add_test(tc, Session_maxSessions_limit_purgesOldestUnactivated);
