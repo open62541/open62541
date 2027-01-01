@@ -766,6 +766,17 @@ writeTargetValue(UA_Server *server, const UA_WriteValue *wv, UA_WriteOrigin orig
     return res;
 }
 
+static UA_Boolean
+allowTargetWrite(UA_Server *server, UA_NodeId readerId,
+                 const UA_FieldTargetDataType *target) {
+    UA_LOCK_ASSERT(&server->serviceMutex);
+    UA_PubSubConfiguration *pub = &server->config.pubSubConfig;
+    UA_Boolean allowed = true;
+    if(pub->allowTargetWrite)
+        UA_SESSION_CALLBACK(server, allowed = pub->allowTargetWrite(server, readerId, target));
+    return allowed;
+}
+
 static UA_StatusCode
 writeTargetFallback(UA_Server *server, UA_FieldTargetDataType *target, UA_WriteValue *wv) {
     wv->nodeId = target->targetNodeId;
@@ -794,6 +805,8 @@ updateTargetValues(UA_PubSubManager *psm, UA_DataSetReader *dsr,
      * temporary values and continue with other targets if a write fails. A
      * callback can replace the targets. So write from a copy. */
     for(size_t i = 0; i < tvs->targetVariablesSize; i++) {
+        if(!allowTargetWrite(psm->drv.server, dsr->head.identifier, &tvs->targetVariables[i]))
+            continue;
         UA_WriteValue wv;
         UA_WriteValue_init(&wv);
         UA_FieldTargetDataType target;
@@ -1188,7 +1201,11 @@ deliverMessage(UA_PubSubManager *psm, UA_DataSetReader *dsr, UA_DataSetMessage *
         size_t index = deltaFrame ? msg->data.deltaFrameFields[i].index : i;
         const UA_DataValue *field = deltaFrame ? &msg->data.deltaFrameFields[i].value :
             &msg->data.keyFrameFields[i];
-        UA_StatusCode res = writeTarget(psm, dsr, index, &msg->header, field);
+        /* A denied target leaves the other targets and the reader untouched */
+        UA_StatusCode res = UA_STATUSCODE_GOOD;
+        if(allowTargetWrite(psm->drv.server, dsr->head.identifier,
+                            &tvs->targetVariables[index]))
+            res = writeTarget(psm, dsr, index, &msg->header, field);
         if(!dsr->processing)
             return false;
         if(res != UA_STATUSCODE_GOOD) {
