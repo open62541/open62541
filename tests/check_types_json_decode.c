@@ -798,12 +798,13 @@ START_TEST(json_decode_datetime_comma_fraction) {
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 } END_TEST
 
-/* DateTime missing Z suffix -> error */
+/* DateTime missing Z suffix -> UTC */
 START_TEST(json_decode_datetime_missing_z) {
     const char *json = "\"2024-01-15T10:30:00\"";
     UA_DateTime dt = 0;
     UA_StatusCode res = decode(json, &dt, &UA_TYPES[UA_TYPES_DATETIME]);
-    ck_assert(res != UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(dt, UA_DATETIME("2024-01-15T10:30:00Z"));
 } END_TEST
 
 /* DateTime empty string -> error */
