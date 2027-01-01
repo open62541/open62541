@@ -584,6 +584,8 @@ dtDigits(UA_String *s, size_t n, int *out) {
     return true;
 }
 
+#define DATETIME_YEAR_SATURATE 1000000
+
 static UA_Boolean
 dtDate(UA_String *s, struct musl_tm *tm) {
     /* The ISO standard asks for a year with four digits. But we accept expanded
@@ -600,13 +602,19 @@ dtDate(UA_String *s, struct musl_tm *tm) {
     if(digits == 8 && !expanded) {
         dtDigits(s, 4, &year); /* Basic format YYYYMMDD */
     } else {
-        if(digits < 3 || digits > 6)
+        if(digits < 3)
             return false;
         if(digits != 4)
             expanded = true;
         if(expanded && (digits == s->length || s->data[digits] != '-'))
             return false;
-        dtDigits(s, digits, &year);
+        /* Saturate the year. It is far outside of the DateTime range then. */
+        year = 0;
+        for(int digit; dtDigits(s, 1, &digit);) {
+            year = (year * 10) + digit;
+            if(year > DATETIME_YEAR_SATURATE)
+                year = DATETIME_YEAR_SATURATE;
+        }
         if(neg)
             year = -year;
     }
@@ -757,17 +765,18 @@ UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
         fraction -= UA_DATETIME_SEC;
     }
 
-    /* Are we within the range that can be represented? */
+    /* Values that cannot be represented are converted to the earliest or latest
+     * DateTime (Part 6, 5.3.1.6) */
     const long long maxSecs = (long long)(UA_INT64_MAX / UA_DATETIME_SEC);
     const long long minSecs = (long long)(UA_INT64_MIN / UA_DATETIME_SEC);
     if(secs > maxSecs ||
        (secs == maxSecs && fraction > UA_INT64_MAX % UA_DATETIME_SEC))
-        return UA_STATUSCODE_BADDECODINGERROR;
-    if(secs < minSecs ||
-       (secs == minSecs && fraction < UA_INT64_MIN % UA_DATETIME_SEC))
-        return UA_STATUSCODE_BADDECODINGERROR;
-
-    *dst = ((UA_DateTime)secs * UA_DATETIME_SEC) + fraction;
+        *dst = UA_INT64_MAX;
+    else if(secs < minSecs ||
+            (secs == minSecs && fraction < UA_INT64_MIN % UA_DATETIME_SEC))
+        *dst = UA_INT64_MIN;
+    else
+        *dst = ((UA_DateTime)secs * UA_DATETIME_SEC) + fraction;
     return UA_STATUSCODE_GOOD;
 }
 

@@ -314,6 +314,9 @@ UA_DateTime UA_EXPORT UA_DateTime_nowMonotonic(void);
  * - Expanded years with more than four digits and/or a sign (+12025-03-04).
  * - Surrounding whitespace.
  *
+ * Dates outside of the DateTime range are converted to the earliest/latest
+ * possible DateTime (UA_INT64_MIN/UA_INT64_MAX).
+ *
  * Returns UA_STATUSCODE_BADDECODINGERROR for everything else. This includes
  * dates that don't exist in the calendar (2025-02-29) and ISO 8601 week dates,
  * ordinal dates and fractions of hours or minutes. */
