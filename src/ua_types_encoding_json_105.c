@@ -592,9 +592,25 @@ ENCODE_JSON(LocalizedText) {
     return ret | writeJsonObjEnd(ctx);
 }
 
+/* Names in namespace zero must not begin with digits followed by a colon
+ * (Part 6, 5.1.12). Otherwise they look like they have a NamespaceIndex prefix
+ * and get decoded with a different NamespaceIndex. */
+static UA_Boolean
+isValidQualifiedName(const UA_QualifiedName *qn) {
+    if(qn->namespaceIndex != 0)
+        return true;
+    size_t pos = 0;
+    while(pos < qn->name.length &&
+          qn->name.data[pos] >= '0' && qn->name.data[pos] <= '9')
+        pos++;
+    return (pos == 0 || pos == qn->name.length || qn->name.data[pos] != ':');
+}
+
 ENCODE_JSON(QualifiedName) {
     if(src->namespaceIndex == 0 && src->name.data == NULL)
         return writeChars(ctx, "null", 4);
+    if(!isValidQualifiedName(src))
+        return UA_STATUSCODE_BADENCODINGERROR;
     UA_String out = UA_STRING_NULL;
     UA_StatusCode ret = UA_QualifiedName_printEx(src, &out, ctx->namespaceMapping);
     ret |= ENCODE_DIRECT_JSON(&out, String);
@@ -1444,6 +1460,8 @@ DECODE_JSON(QualifiedName) {
     if(res == UA_STATUSCODE_GOOD)
         res = UA_QualifiedName_parseEx(dst, str, ctx->namespaceMapping);
     UA_String_clear(&str);
+    if(res == UA_STATUSCODE_GOOD && !isValidQualifiedName(dst))
+        return UA_STATUSCODE_BADDECODINGERROR; /* dst is cleaned up by the caller */
     return res;
 }
 
