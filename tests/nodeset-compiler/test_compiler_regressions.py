@@ -139,11 +139,30 @@ def test_datatype_array_order(tmp):
     assert 'UA_TYPES_ORDERED_ORDER[] = {1, 0}' in source
 
 
+def test_quoted_nodeid_csv(tmp):
+    ids = tmp / 'nodeids.csv'
+    output = tmp / 'nodeids'
+    for delimiter in (',', ';', '\t'):
+        with ids.open('w', encoding='utf-8-sig', newline='') as f:
+            writer = csv.writer(f, delimiter=delimiter, quoting=csv.QUOTE_ALL)
+            writer.writerow(['Name', 'NodeId', 'NodeClass'])
+            writer.writerow(['ExampleType', 123, 'ObjectType'])
+            writer.writerow([456, 'ExampleValue', 'Variable'])
+        subprocess.run([sys.executable, str(ROOT / 'tools/generate_nodeid_header.py'),
+                        str(ids), str(output), 'TEST'], check=True)
+        lines = output.with_suffix('.h').read_text().splitlines()
+        assert [line for line in lines if line.startswith('#define UA_TESTID_')] == [
+            '#define UA_TESTID_EXAMPLETYPE 123 /* ObjectType */',
+            '#define UA_TESTID_EXAMPLEVALUE 456 /* Variable */',
+        ]
+
+
 def main():
     test_literals_and_opaque_metadata()
     test_c_literals_and_identifiers()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        test_quoted_nodeid_csv(tmp)
         test_datatype_array_order(tmp)
         test_reference_dependencies(tmp)
         test_embedded_standard_structures(tmp)
