@@ -3,6 +3,13 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### PubSub: skip single target writes
+
+`UA_PubSubConfiguration` has the new optional callback `allowTargetWrite`. It is
+called before a DataSetReader writes a received or fallback value. Returning
+`false` skips this target. The other targets are still written and the reader
+keeps its state.
+
 ### Node locks for references
 
 `UA_NODELOCK_ADDREFERENCES` lets only the owner add references from or to a

@@ -20,6 +20,134 @@ START_TEST(FallbackQualityAndInitialDefault) {
     assertTarget(true, 50, UA_STATUSCODE_GOOD);
 } END_TEST
 
+static unsigned gateCalls;
+
+static UA_Boolean
+denyTarget(UA_Server *s, UA_NodeId id, const UA_FieldTargetDataType *target) {
+    ck_assert_ptr_eq(s, server);
+    ck_assert(UA_NodeId_equal(&id, &reader->head.identifier));
+    ck_assert(UA_NodeId_equal(&targetId, &target->targetNodeId));
+    gateCalls++;
+    return false;
+}
+
+START_TEST(TargetPolicyAppliesToDataAndFallback) {
+    setMode(0);
+    processValue(42, UA_STATUSCODE_GOOD);
+    gateCalls = 0;
+    UA_Server_getConfig(server)->pubSubConfig.allowTargetWrite = denyTarget;
+    processValue(43, UA_STATUSCODE_GOOD);
+    processValue(44, UA_STATUSCODE_BADNOCOMMUNICATION);
+    ck_assert_uint_eq(reader->head.state, UA_PUBSUBSTATE_OPERATIONAL);
+    ck_assert_uint_eq(UA_Server_disableDataSetReader(server, reader->head.identifier), 0);
+    ck_assert_uint_eq(gateCalls, 3);
+    assertTarget(true, 42, UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->pubSubConfig.allowTargetWrite = NULL;
+} END_TEST
+
+static UA_Boolean
+observeTargetScope(UA_Server *s, UA_NodeId id, const UA_FieldTargetDataType *target) {
+    UA_NodeId current;
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(s, &current), 0);
+    ck_assert(UA_NodeId_equal(&current, &reader->config.sessionId));
+    gateCalls++;
+    UA_NodeId_clear(&current);
+    ck_assert_ptr_null(UA_Server_getCurrentNodeOwner(s));
+    ck_assert_uint_eq(UA_Server_popSession(s), UA_STATUSCODE_BADINVALIDSTATE);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(s), UA_STATUSCODE_BADINVALIDSTATE);
+    /* Both unbalanced pushes must be local to this callback. */
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(s, NULL), 0);
+    ck_assert_uint_eq(UA_Server_pushNullSession(s), 0);
+    return false;
+}
+
+START_TEST(TargetPolicyRestoresCaller) {
+    setMode(0);
+    UA_NodeId session, after;
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL,
+                                              &reader->config.sessionId), 0);
+    ck_assert_uint_eq(UA_Server_createSession(server, NULL, NULL, &session), 0);
+    ck_assert_uint_eq(UA_Server_pushSession(server, &session), 0);
+    ck_assert_uint_eq(UA_Server_pushNodeOwner(server, server), 0);
+    UA_Server_getConfig(server)->pubSubConfig.allowTargetWrite = observeTargetScope;
+    gateCalls = 0;
+    processValue(42, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(gateCalls, 1);
+    UA_Server_getConfig(server)->pubSubConfig.allowTargetWrite = NULL;
+    ck_assert_uint_eq(UA_Server_getCurrentSessionId(server, &after), 0);
+    ck_assert(UA_NodeId_equal(&after, &session));
+    ck_assert_ptr_eq(UA_Server_getCurrentNodeOwner(server), server);
+    UA_NodeId_clear(&after);
+    ck_assert_uint_eq(UA_Server_popNodeOwner(server), 0);
+    ck_assert_uint_eq(UA_Server_popSession(server), 0);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &session), 0);
+    ck_assert_uint_eq(UA_Server_closeSession(server, &reader->config.sessionId), 0);
+    UA_NodeId_clear(&session);
+} END_TEST
+
+static UA_Boolean
+skipFirstTarget(UA_Server *s, UA_NodeId id, const UA_FieldTargetDataType *target) {
+    return !UA_NodeId_equal(&targetId, &target->targetNodeId);
+}
+
+START_TEST(TargetPolicyChangesBetweenFrames) {
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    UA_Int32 value = 12;
+    UA_Variant_setScalar(&attr.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId other;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, UA_NODEID_NULL,
+        UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "other"),
+        UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, &other), 0);
+    UA_TargetVariablesDataType *targets = &reader->config.subscribedDataSet.target;
+    UA_TargetVariablesDataType_clear(targets);
+    targets->targetVariables = (UA_FieldTargetDataType*)
+        UA_Array_new(2, &UA_TYPES[UA_TYPES_FIELDTARGETDATATYPE]);
+    ck_assert_ptr_nonnull(targets->targetVariables);
+    targets->targetVariablesSize = 2;
+    ck_assert_uint_eq(UA_NodeId_copy(&targetId, &targets->targetVariables[0].targetNodeId), 0);
+    targets->targetVariables[1].targetNodeId = other;
+    reader->config.keyFrameCount = 3;
+    UA_DataValue fields[2];
+    memset(fields, 0, sizeof(fields));
+    for(size_t i = 0; i < 2; i++) {
+        targets->targetVariables[i].attributeId = UA_ATTRIBUTEID_VALUE;
+        fields[i].hasValue = true;
+        UA_Variant_setScalar(&fields[i].value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    }
+    UA_DataSetMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.header.dataSetMessageValid = true;
+    msg.fieldCount = 2;
+    msg.data.keyFrameFields = fields;
+    UA_NetworkMessage nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.messageCount = 1;
+    nm.payload.dataSetMessages = &msg;
+    UA_Server_getConfig(server)->pubSubConfig.allowTargetWrite = skipFirstTarget;
+    value = 42;
+    lockServer(server);
+    ck_assert(UA_DataSetReader_process(getPSM(server), reader, &nm, 0));
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+    UA_Variant result;
+    ck_assert_uint_eq(UA_Server_readValue(server, other, &result), 0);
+    ck_assert_int_eq(*(UA_Int32*)result.data, 42);
+    UA_Variant_clear(&result);
+    UA_DataSetMessage_DeltaFrameField delta;
+    memset(&delta, 0, sizeof(delta));
+    delta.value = fields[0];
+    msg.header.dataSetMessageType = UA_DATASETMESSAGE_DATADELTAFRAME;
+    msg.fieldCount = 1;
+    msg.data.deltaFrameFields = &delta;
+    ck_assert(UA_DataSetReader_process(getPSM(server), reader, &nm, 0));
+    assertTarget(true, 123, UA_STATUSCODE_GOOD);
+    UA_Server_getConfig(server)->pubSubConfig.allowTargetWrite = NULL;
+    ck_assert(UA_DataSetReader_process(getPSM(server), reader, &nm, 0));
+    assertTarget(true, 42, UA_STATUSCODE_GOOD);
+    unlockServer(server);
+} END_TEST
+
 static unsigned readerNotifications;
 
 static void
@@ -1611,6 +1739,9 @@ int main(void) {
     tcase_add_loop_test(tc, EnableAllFirstError, 0, 4);
     tcase_add_loop_test(tc, EnableAllPropagation, 0, 3);
     tcase_add_loop_test(tc, FallbackQualityAndInitialDefault, 0, 3);
+    tcase_add_test(tc, TargetPolicyAppliesToDataAndFallback);
+    tcase_add_test(tc, TargetPolicyRestoresCaller);
+    tcase_add_test(tc, TargetPolicyChangesBetweenFrames);
     tcase_add_loop_test(tc, StateChangesUpdateTargetsOnce, 0, 9);
     tcase_add_loop_test(tc, UadpReaderFiltersAreEnforced, 0, 3);
     tcase_add_test(tc, SharedMessageTimestamp);

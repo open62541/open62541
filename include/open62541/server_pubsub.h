@@ -385,6 +385,15 @@ typedef struct {
     void (*stateChangeCallback)(UA_Server *server, const UA_NodeId id,
                                 UA_PubSubState state, UA_StatusCode status);
 
+    /* Optional. Called before a DataSetReader writes to a target, both for
+     * received fields and for the fallback values of an inactive reader. Return
+     * false to skip this target. The reader still writes its other targets and
+     * keeps its state. Access control is checked separately. The callback runs
+     * in the reader's execution session and must not change the PubSub
+     * configuration. */
+    UA_Boolean (*allowTargetWrite)(UA_Server *server, const UA_NodeId readerId,
+                                   const UA_FieldTargetDataType *target);
+
     UA_Boolean enableDeltaFrames;
 
 #ifdef UA_ENABLE_PUBSUB_INFORMATIONMODEL
