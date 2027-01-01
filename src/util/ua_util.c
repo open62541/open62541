@@ -359,27 +359,14 @@ UA_ByteString_fromBase64(UA_ByteString *bs,
     return UA_STATUSCODE_GOOD;
 }
 
-static u8
-printNum(i32 n, char *pos, u8 min_digits) {
-    char digits[10];
-    u8 len = 0;
-    /* Handle negative values */
-    if(n < 0) {
-        pos[len++] = '-';
-        n = -n;
-    }
-
-    /* Extract the digits */
-    u8 i = 0;
-    for(; i < min_digits || n > 0; i++) {
-        digits[i] = (char)((n % 10) + '0');
+/* Print with a fixed number of digits. Returns the position after the number. */
+static char *
+printDigits(char *pos, u32 n, size_t digits) {
+    for(size_t i = digits; i > 0; i--) {
+        pos[i-1] = (char)((n % 10) + '0');
         n /= 10;
     }
-
-    /* Print in reverse order and return */
-    for(; i > 0; i--)
-        pos[len++] = digits[i-1];
-    return len;
+    return pos + digits;
 }
 
 /* The JSON and XML encoding uses two special values (Part 6, 5.3.1.6 and
@@ -429,21 +416,21 @@ encodeDateTime(const UA_DateTime dt, UA_String *output) {
 
     /* Format: yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS'Z'. Max 30 bytes. */
     UA_DateTimeStruct tSt = UA_DateTime_toStruct(limited);
-    pos += printNum(tSt.year, pos, 4);
+    pos = printDigits(pos, (u32)tSt.year, 4);
     *(pos++) = '-';
-    pos += printNum(tSt.month, pos, 2);
+    pos = printDigits(pos, tSt.month, 2);
     *(pos++) = '-';
-    pos += printNum(tSt.day, pos, 2);
+    pos = printDigits(pos, tSt.day, 2);
     *(pos++) = 'T';
-    pos += printNum(tSt.hour, pos, 2);
+    pos = printDigits(pos, tSt.hour, 2);
     *(pos++) = ':';
-    pos += printNum(tSt.min, pos, 2);
+    pos = printDigits(pos, tSt.min, 2);
     *(pos++) = ':';
-    pos += printNum(tSt.sec, pos, 2);
+    pos = printDigits(pos, tSt.sec, 2);
     *(pos++) = '.';
-    pos += printNum(tSt.milliSec, pos, 3);
-    pos += printNum(tSt.microSec, pos, 3);
-    pos += printNum(tSt.nanoSec, pos, 3);
+    pos = printDigits(pos, tSt.milliSec, 3);
+    pos = printDigits(pos, tSt.microSec, 3);
+    pos = printDigits(pos, tSt.nanoSec, 3);
 
     /* Remove trailing zeros */
     pos--;
