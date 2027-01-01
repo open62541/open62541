@@ -654,14 +654,14 @@ dtZone(UA_String *s, long long *offset) {
     if(!neg && !dtChar(s, '+'))
         return false;
 
-    int hour, min;
+    int hour, min = 0;
     if(!dtDigits(s, 2, &hour))
         return false;
-    if(s->length == 0) /* Allow missing minutes */
-        return true;
-    dtChar(s, ':');
-    if(!dtDigits(s, 2, &min))
-        return false;
+    if(s->length > 0) { /* The minutes are optional */
+        dtChar(s, ':');
+        if(!dtDigits(s, 2, &min))
+            return false;
+    }
     *offset = (hour * 3600) + (min * 60);
     if(neg)
         *offset = -*offset;
