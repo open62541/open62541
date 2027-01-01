@@ -1497,6 +1497,7 @@ DECODE_JSON(ExpandedNodeId) {
 
 DECODE_JSON(DateTime) {
     CHECK_TOKEN_BOUNDS;
+    CHECK_NULL_SKIP; /* Treat null as the null DateTime */
     CHECK_STRING;
     GET_TOKEN;
 
