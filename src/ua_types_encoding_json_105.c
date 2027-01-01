@@ -1500,10 +1500,6 @@ DECODE_JSON(DateTime) {
     CHECK_STRING;
     GET_TOKEN;
 
-    /* The v1.05 JSON encoding requires a UTC timestamp. */
-    if(tokenSize == 0 || tokenData[tokenSize-1] != 'Z')
-        return UA_STATUSCODE_BADDECODINGERROR;
-
     UA_ByteString input = {tokenSize, (UA_Byte*)(uintptr_t)tokenData};
     UA_StatusCode res = UA_DateTime_parse(dst, input);
     if(UA_LIKELY(res == UA_STATUSCODE_GOOD))

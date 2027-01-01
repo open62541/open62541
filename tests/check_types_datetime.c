@@ -267,6 +267,16 @@ decodeXml(const char *input, UA_DateTime *out) {
 }
 #endif
 
+#ifdef UA_ENABLE_JSON_ENCODING
+static UA_StatusCode
+decodeJson(const char *input, UA_DateTime *out) {
+    UA_ByteString buf = exactBuffer("\"", input, "\"");
+    UA_StatusCode res = UA_decodeJson(&buf, out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+    UA_ByteString_clear(&buf);
+    return res;
+}
+#endif
+
 static UA_DateTime
 expectedDateTime(const DateTimeVariant *v) {
     UA_DateTimeStruct dts;
@@ -335,6 +345,16 @@ START_TEST(xml_whitespace) {
 } END_TEST
 #endif
 
+#ifdef UA_ENABLE_JSON_ENCODING
+START_TEST(json_variants) {
+    checkVariants(decodeJson);
+} END_TEST
+
+START_TEST(json_limits) {
+    checkLimits(decodeJson);
+} END_TEST
+#endif
+
 static Suite *testSuite_datetime(void) {
     Suite *s = suite_create("DateTime Representations");
 
@@ -349,6 +369,13 @@ static Suite *testSuite_datetime(void) {
     tcase_add_test(tc_xml, xml_limits);
     tcase_add_test(tc_xml, xml_whitespace);
     suite_add_tcase(s, tc_xml);
+#endif
+
+#ifdef UA_ENABLE_JSON_ENCODING
+    TCase *tc_json = tcase_create("JSON");
+    tcase_add_test(tc_json, json_variants);
+    tcase_add_test(tc_json, json_limits);
+    suite_add_tcase(s, tc_json);
 #endif
 
     return s;
