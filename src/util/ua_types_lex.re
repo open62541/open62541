@@ -357,6 +357,10 @@ parse_qn(UA_QualifiedName *qn, const u8 *pos, const u8 *end,
  match_uri:
     str.length = (size_t)(pos - 1 - begin);
     str.data = (UA_Byte*)(uintptr_t)begin;
+    if(str.length >= 4 && memcmp(str.data, "nsu=", 4) == 0) {
+        str.length -= 4; /* Also accept the legacy form without the nsu= */
+        str.data += 4;
+    }
     res = escapedUri2Index(str, &qn->namespaceIndex, nsMapping);
     if(res != UA_STATUSCODE_GOOD)
         pos = begin; /* Use the entire string for the name */

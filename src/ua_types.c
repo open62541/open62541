@@ -473,7 +473,7 @@ UA_QualifiedName_printEx(const UA_QualifiedName *qn, UA_String *output,
     if(qn->namespaceIndex > 0 && nsMapping) {
         UA_NamespaceMapping_index2Uri(nsMapping, qn->namespaceIndex, &nsUri);
         if(nsUri.length > 0)
-            len += nsUri.length + 1;
+            len += 5 + UA_String_escapedSize(nsUri, UA_ESCAPING_PERCENT); /* nsu=; */
     }
 
     /* Print the NamespaceIndex */
@@ -498,8 +498,9 @@ UA_QualifiedName_printEx(const UA_QualifiedName *qn, UA_String *output,
     /* Print the namespace */
     u8 *pos = output->data;
     if(nsUri.length > 0) {
-        memcpy(pos, nsUri.data, nsUri.length);
-        pos += nsUri.length;
+        memcpy(pos, "nsu=", 4);
+        pos += 4;
+        pos += UA_String_escapeInsert(pos, nsUri, UA_ESCAPING_PERCENT);
         *pos++ = ';';
     } else if(qn->namespaceIndex > 0) {
         memcpy(pos, nsStr, nsStrSize);
