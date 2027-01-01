@@ -173,7 +173,9 @@ addDataSetReader(UA_Server *server) {
     readerConfig.publisherId.id.uint16 = publisherIdentifier;
     readerConfig.writerGroupId    = 100;
     readerConfig.dataSetWriterId  = 62541;
-    readerConfig.messageReceiveTimeout = 10;
+    /* In ms. Must be longer than the publishing interval. Otherwise the reader
+     * goes into the error state between two messages. */
+    readerConfig.messageReceiveTimeout = 5000;
 
     /* Setting up Meta data configuration in DataSetReader */
     fillTestDataSetMetaData(&readerConfig.dataSetMetaData);
@@ -226,8 +228,10 @@ addSubscribedVariables (UA_Server *server, UA_NodeId dataSetReaderId) {
         vAttr.displayName.text = readerConfig.dataSetMetaData.fields[i].name;
         vAttr.dataType = readerConfig.dataSetMetaData.fields[i].dataType;
 
+        /* The server assigns NodeIds from 50000 upwards. Use a lower NodeId to
+         * avoid a collision with the nodes of the PubSub information model. */
         UA_NodeId newNode;
-        UA_Server_addVariableNode(server, UA_NODEID_NUMERIC(1, (UA_UInt32)i + 50000),
+        UA_Server_addVariableNode(server, UA_NODEID_NUMERIC(1, (UA_UInt32)i + 1000),
                                   folderId, UA_NS0ID(HASCOMPONENT),
                                   UA_QUALIFIEDNAME(1, (char *)readerConfig.dataSetMetaData.fields[i].name.data),
                                   UA_NS0ID(BASEDATAVARIABLETYPE),
@@ -257,10 +261,9 @@ fillTestDataSetMetaData(UA_DataSetMetaDataType *pMetaData) {
     UA_DataSetMetaDataType_init (pMetaData);
     pMetaData->name = UA_STRING ("DataSet 1");
 
-    /* Static definition of number of fields size to 4 to create four different
-     * targetVariables of distinct datatype
-     * Currently the publisher sends only DateTime data type */
-    pMetaData->fieldsSize = 4;
+    /* The publisher sends a single field with the DateTime data type. The number
+     * of fields and target variables has to match the received DataSet. */
+    pMetaData->fieldsSize = 1;
     pMetaData->fields = (UA_FieldMetaData*)UA_Array_new (pMetaData->fieldsSize,
                                                          &UA_TYPES[UA_TYPES_FIELDMETADATA]);
 
@@ -269,32 +272,8 @@ fillTestDataSetMetaData(UA_DataSetMetaDataType *pMetaData) {
     UA_NodeId_copy (&UA_TYPES[UA_TYPES_DATETIME].typeId,
                     &pMetaData->fields[0].dataType);
     pMetaData->fields[0].builtInType = UA_NS0ID_DATETIME;
-    pMetaData->fields[0].name =  UA_STRING ("DateTime");
+    pMetaData->fields[0].name =  UA_STRING ("Server localtime");
     pMetaData->fields[0].valueRank = -1; /* scalar */
-
-    /* Int32 DataType */
-    UA_FieldMetaData_init (&pMetaData->fields[1]);
-    UA_NodeId_copy(&UA_TYPES[UA_TYPES_INT32].typeId,
-                   &pMetaData->fields[1].dataType);
-    pMetaData->fields[1].builtInType = UA_NS0ID_INT32;
-    pMetaData->fields[1].name =  UA_STRING ("Int32");
-    pMetaData->fields[1].valueRank = -1; /* scalar */
-
-    /* Int64 DataType */
-    UA_FieldMetaData_init (&pMetaData->fields[2]);
-    UA_NodeId_copy(&UA_TYPES[UA_TYPES_INT64].typeId,
-                   &pMetaData->fields[2].dataType);
-    pMetaData->fields[2].builtInType = UA_NS0ID_INT64;
-    pMetaData->fields[2].name =  UA_STRING ("Int64");
-    pMetaData->fields[2].valueRank = -1; /* scalar */
-
-    /* Boolean DataType */
-    UA_FieldMetaData_init (&pMetaData->fields[3]);
-    UA_NodeId_copy (&UA_TYPES[UA_TYPES_BOOLEAN].typeId,
-                    &pMetaData->fields[3].dataType);
-    pMetaData->fields[3].builtInType = UA_NS0ID_BOOLEAN;
-    pMetaData->fields[3].name =  UA_STRING ("BoolToggle");
-    pMetaData->fields[3].valueRank = -1; /* scalar */
 }
 
 static void usage(void) {
