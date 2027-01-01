@@ -241,6 +241,25 @@ UA_NetworkMessage_encodeJsonInternal(PubSubEncodeJsonCtx *ctx,
     return rv;
 }
 
+void
+PubSubEncodeJsonCtx_init(PubSubEncodeJsonCtx *ctx,
+                         const UA_NetworkMessage_EncodingOptions *eo,
+                         const UA_EncodeJsonOptions *jo) {
+    memset(ctx, 0, sizeof(PubSubEncodeJsonCtx));
+    ctx->ctx.useReversible = true; /* default */
+    if(eo)
+        ctx->eo = *eo;
+    if(jo) {
+        ctx->ctx.useReversible = jo->useReversible;
+        ctx->ctx.namespaceMapping = jo->namespaceMapping;
+        ctx->ctx.serverUrisSize = jo->serverUrisSize;
+        ctx->ctx.serverUris = jo->serverUris;
+        ctx->ctx.prettyPrint = jo->prettyPrint;
+        ctx->ctx.unquotedKeys = jo->unquotedKeys;
+        ctx->ctx.stringNodeIds = jo->stringNodeIds;
+    }
+}
+
 UA_StatusCode
 UA_NetworkMessage_encodeJson(const UA_NetworkMessage *src,
                              UA_ByteString *outBuf,
@@ -259,21 +278,10 @@ UA_NetworkMessage_encodeJson(const UA_NetworkMessage *src,
 
     /* Set up the context */
     PubSubEncodeJsonCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    PubSubEncodeJsonCtx_init(&ctx, eo, jo);
     ctx.ctx.pos = outBuf->data;
     ctx.ctx.end = outBuf->data + outBuf->length;
     ctx.ctx.calcOnly = false;
-    if(eo)
-        ctx.eo = *eo;
-    if(jo) {
-        ctx.ctx.useReversible = jo->useReversible;
-        ctx.ctx.namespaceMapping = jo->namespaceMapping;
-        ctx.ctx.serverUrisSize = jo->serverUrisSize;
-        ctx.ctx.serverUris = jo->serverUris;
-        ctx.ctx.prettyPrint = jo->prettyPrint;
-        ctx.ctx.unquotedKeys = jo->unquotedKeys;
-        ctx.ctx.stringNodeIds = jo->stringNodeIds;
-    }
 
     ret = UA_NetworkMessage_encodeJsonInternal(&ctx, src);
 
@@ -293,20 +301,9 @@ UA_NetworkMessage_calcSizeJson(const UA_NetworkMessage *src,
                                const UA_EncodeJsonOptions *jo) {
     /* Set up the context */
     PubSubEncodeJsonCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    PubSubEncodeJsonCtx_init(&ctx, eo, jo);
     ctx.ctx.end = (const UA_Byte*)(uintptr_t)SIZE_MAX;
     ctx.ctx.calcOnly = true;
-    if(eo)
-        ctx.eo = *eo;
-    if(jo) {
-        ctx.ctx.useReversible = jo->useReversible;
-        ctx.ctx.namespaceMapping = jo->namespaceMapping;
-        ctx.ctx.serverUrisSize = jo->serverUrisSize;
-        ctx.ctx.serverUris = jo->serverUris;
-        ctx.ctx.prettyPrint = jo->prettyPrint;
-        ctx.ctx.unquotedKeys = jo->unquotedKeys;
-        ctx.ctx.stringNodeIds = jo->stringNodeIds;
-    }
 
     status ret = UA_NetworkMessage_encodeJsonInternal(&ctx, src);
     if(ret != UA_STATUSCODE_GOOD)

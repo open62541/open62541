@@ -684,7 +684,7 @@ sendNetworkMessageJson(UA_PubSubManager *psm, UA_PubSubConnection *connection, U
         nm.dataSetWriterIds[i] = writerIds[i];
 
     PubSubEncodeJsonCtx ctx;
-    memset(&ctx, 0, sizeof(PubSubEncodeJsonCtx));
+    PubSubEncodeJsonCtx_init(&ctx, NULL, NULL);
 
     /* Prepare the metadata to encode the DataSetMessages */
     size_t i = 0;

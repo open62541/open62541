@@ -157,6 +157,13 @@ UA_NetworkMessage_signEncrypt(UA_NetworkMessage *nm,
                               UA_Byte *sigStart);
 
 #ifdef UA_ENABLE_JSON_ENCODING
+/* Resets the context and sets the (default) options. The output buffer has to be
+ * set afterwards. */
+void
+PubSubEncodeJsonCtx_init(PubSubEncodeJsonCtx *ctx,
+                         const UA_NetworkMessage_EncodingOptions *eo,
+                         const UA_EncodeJsonOptions *jo);
+
 UA_StatusCode
 UA_NetworkMessage_encodeJsonInternal(PubSubEncodeJsonCtx *ctx,
                                      const UA_NetworkMessage *src);

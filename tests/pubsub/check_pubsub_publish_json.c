@@ -61,6 +61,30 @@ static void teardown(void) {
     UA_Server_delete(server);
 }
 
+/* Keep a copy of the last message that was sent */
+static UA_ByteString lastMessage;
+static UA_StatusCode
+(*originalSend)(UA_ConnectionManager *cm, uintptr_t connectionId,
+                const UA_KeyValueMap *params, UA_ByteString *buf);
+
+static UA_StatusCode
+captureSend(UA_ConnectionManager *cm, uintptr_t connectionId,
+            const UA_KeyValueMap *params, UA_ByteString *buf) {
+    UA_ByteString_clear(&lastMessage);
+    UA_ByteString_copy(buf, &lastMessage);
+    return originalSend(cm, connectionId, params, buf);
+}
+
+static UA_Boolean
+contains(const UA_ByteString *msg, const char *needle) {
+    size_t len = strlen(needle);
+    for(size_t i = 0; i + len <= msg->length; i++) {
+        if(memcmp(&msg->data[i], needle, len) == 0)
+            return true;
+    }
+    return false;
+}
+
 START_TEST(SinglePublishDataSetField){
     UA_WriterGroupConfig writerGroupConfig;
     memset(&writerGroupConfig, 0, sizeof(writerGroupConfig));
@@ -104,7 +128,7 @@ START_TEST(SinglePublishDataSetField){
     dataSetFieldConfig.field.variable.fieldNameAlias = UA_STRING("Server localtime");
     dataSetFieldConfig.field.variable.promotedField = UA_FALSE;
     dataSetFieldConfig.field.variable.publishParameters.publishedVariable =
-        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE);
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME);
     dataSetFieldConfig.field.variable.publishParameters.attributeId = UA_ATTRIBUTEID_VALUE;
     UA_DataSetFieldResult dsFieldResult =
         UA_Server_addDataSetField(server, publishedDataSet1, &dataSetFieldConfig, NULL);
@@ -130,7 +154,18 @@ START_TEST(SinglePublishDataSetField){
     UA_PubSubManager *psm = getPSM(server);
     UA_WriterGroup *wg = UA_WriterGroup_find(psm, writerGroup1);
     ck_assert(wg != 0);
+    UA_ConnectionManager *cm = wg->linkedConnection->cm;
+    ck_assert_ptr_ne(cm, NULL);
+    originalSend = cm->sendWithConnection;
+    cm->sendWithConnection = captureSend;
     UA_WriterGroup_publishCallback(psm, wg);
+    cm->sendWithConnection = originalSend;
+
+    /* The published field contains the type (DateTime) and the value. The member is
+     * called UaType or (in the legacy encoding) Type. */
+    ck_assert(contains(&lastMessage, "\"Server localtime\":{"));
+    ck_assert(contains(&lastMessage, "Type\":13,"));
+    UA_ByteString_clear(&lastMessage);
 
     UA_PubSubState state;
     retVal = UA_Server_WriterGroup_getState(server, writerGroup1, &state);
