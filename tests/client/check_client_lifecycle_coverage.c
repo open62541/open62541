@@ -39,11 +39,13 @@
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/types.h>
 
+#include "client/ua_client_internal.h"
 #include "test_helpers.h"
 
 #include <check.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef ck_assert_ptr_null
 # define ck_assert_ptr_null(p) ck_assert_msg((p) == NULL, #p " is not NULL")
@@ -171,12 +173,62 @@ START_TEST(Client_disconnect_notConnected_isSafe) {
     UA_Client_delete(client);
 } END_TEST
 
+/* Time for 2000 new RequestIds in clock ticks */
+static clock_t
+timeRequestIds(UA_Client *client) {
+    lockClient(client);
+    clock_t start = clock();
+    for(size_t i = 0; i < 2000; i++)
+        __Client_nextRequestId(client);
+    clock_t elapsed = clock() - start;
+    unlockClient(client);
+    return elapsed;
+}
+
+/* A new RequestId must not cost a walk over all pending calls. Only after the
+ * counter has started over can an id be in use already. Then it is skipped. */
+START_TEST(Client_requestId_withManyPendingCalls) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_ptr_nonnull(client);
+
+    const size_t pendingSize = 50000;
+    AsyncServiceCall *pending = (AsyncServiceCall*)
+        UA_calloc(pendingSize, sizeof(AsyncServiceCall));
+    ck_assert_ptr_nonnull(pending);
+    lockClient(client);
+    for(size_t i = 0; i < pendingSize; i++) {
+        pending[i].requestId = (UA_UInt32)i + 1;
+        LIST_INSERT_HEAD(&client->asyncServiceCalls, &pending[i], pointers);
+    }
+    client->requestId = (UA_UInt32)pendingSize;
+    unlockClient(client);
+
+    /* Walking the list takes 10^8 steps in total, some hundred milliseconds on
+     * a fast machine. Without it, this is a matter of microseconds. */
+    ck_assert_int_lt(timeRequestIds(client), CLOCKS_PER_SEC / 50);
+
+    /* Started over: the ids 1 to pendingSize are all taken */
+    lockClient(client);
+    client->requestId = UA_UINT32_MAX - 1;
+    ck_assert_uint_eq(__Client_nextRequestId(client), UA_UINT32_MAX);
+    for(size_t i = 100; i < pendingSize; i++)
+        LIST_REMOVE(&pending[i], pointers);
+    ck_assert_uint_eq(__Client_nextRequestId(client), 101);
+    ck_assert_uint_eq(__Client_nextRequestId(client), 102);
+    LIST_INIT(&client->asyncServiceCalls);
+    unlockClient(client);
+
+    UA_free(pending);
+    UA_Client_delete(client);
+} END_TEST
+
 static Suite *testSuite(void) {
     TCase *tc = tcase_create("ClientLifecycle");
     tcase_add_test(tc, Client_run_iterate_noEventLoop_returnsInternalError);
     tcase_add_test(tc, Client_getSessionAuthenticationToken_noSession_returnsBadSessionClosed);
     tcase_add_test(tc, Client_activateCurrentSession_notConnected_returnsBadSessionClosed);
     tcase_add_test(tc, Client_disconnect_notConnected_isSafe);
+    tcase_add_test(tc, Client_requestId_withManyPendingCalls);
 
     Suite *s = suite_create("Client Lifecycle Coverage");
     suite_add_tcase(s, tc);

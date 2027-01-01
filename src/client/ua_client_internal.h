@@ -232,6 +232,7 @@ struct UA_Client {
     /* SecureChannel */
     UA_SecureChannel channel;
     UA_UInt32 requestId; /* Unique, internally defined for each request */
+    UA_Boolean requestIdWrapped; /* The counter has started over at least once */
     UA_DateTime nextChannelRenewal;
     UA_UInt32 httpChannelGeneration;
 
