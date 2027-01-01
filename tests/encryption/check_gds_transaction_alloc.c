@@ -95,16 +95,25 @@ teardown(void) {
 /* Returns the number of allocations of the call */
 static size_t
 createTransactionCertGroup(size_t failure) {
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_GDSCertificateGroupInfo info;
+    memset(&info, 0, sizeof(info));
+    info.hasTrustList = true;
+    info.certGroup = &config->secureChannelPKI;
+    info.maxTrustListSize = config->maxTrustListSize;
+
+    const UA_NodeId configurationId = UA_NS0ID(SERVERCONFIGURATION);
     UA_GDSTransaction transaction;
     memset(&transaction, 0, sizeof(transaction));
-    UA_StatusCode res = UA_GDSTransaction_init(&transaction, server, UA_NODEID_NULL);
+    UA_StatusCode res =
+        UA_GDSTransaction_init(&transaction, UA_NODEID_NULL, &configurationId);
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 
     long before = liveAllocations;
     allocationIndex = 0;
     failingAllocation = failure;
     UA_CertificateGroup *group = UA_GDSTransaction_getCertificateGroup(
-        &transaction, &UA_Server_getConfig(server)->secureChannelPKI);
+        &transaction, server, &info.certGroup->certificateGroupId, &info);
     failingAllocation = (size_t)-1;
     size_t allocations = allocationIndex;
 
