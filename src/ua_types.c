@@ -548,170 +548,167 @@ UA_DateTime_fromStruct(UA_DateTimeStruct ts) {
     return t;
 }
 
-UA_StatusCode
-UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
-    if(str.length == 0)
-        return UA_STATUSCODE_BADDECODINGERROR;
+/* Helpers for UA_DateTime_parse. They consume the parsed characters from the
+ * beginning of the string. */
 
-    struct musl_tm dts;
-    memset(&dts, 0, sizeof(dts));
+static UA_Boolean
+dtIsDigit(const UA_String *s) {
+    return s->length > 0 && s->data[0] >= '0' && s->data[0] <= '9';
+}
 
-    /* Parse the year. The ISO standard asks for four digits. But we accept up
-     * to five with an optional plus or minus in front due to the range of the
-     * DateTime 64bit integer. But in that case we require the year and the
-     * month to be separated by a '-'. Otherwise we cannot know where the month
-     * starts. */
-    size_t pos = 0;
-    if(str.data[0] == '-' || str.data[0] == '+')
-        pos++;
-    UA_UInt64 yearDigits = 0;
-    UA_CHECK(str.length - pos > 5, return UA_STATUSCODE_BADDECODINGERROR);
-    /* The optional sign has already been consumed. */
-    size_t len = parseUInt64((char*)&str.data[pos], 5, &yearDigits);
-    pos += len;
-    UA_CHECK(len > 0 && pos < str.length, return UA_STATUSCODE_BADDECODINGERROR);
-    UA_CHECK(len == 4 || str.data[pos] == '-', return UA_STATUSCODE_BADDECODINGERROR);
-    UA_Int64 year = (UA_Int64)yearDigits; /* At most five digits */
-    if(str.data[0] == '-')
+static UA_Boolean
+dtChar(UA_String *s, char c) {
+    if(s->length == 0 || s->data[0] != (UA_Byte)c)
+        return false;
+    s->data++;
+    s->length--;
+    return true;
+}
+
+/* Exactly n decimal digits */
+static UA_Boolean
+dtDigits(UA_String *s, size_t n, int *out) {
+    *out = 0;
+    for(; n > 0; n--) {
+        if(!dtIsDigit(s))
+            return false;
+        *out = (*out * 10) + (s->data[0] - '0');
+        s->data++;
+        s->length--;
+    }
+    return true;
+}
+
+static UA_Boolean
+dtDate(UA_String *s, struct musl_tm *tm) {
+    /* The ISO standard asks for a year with four digits. But we accept up to
+     * five with an optional plus or minus in front due to the range of the
+     * DateTime 64bit integer. But then the year and the month have to be
+     * separated by a '-'. Otherwise we cannot know where the month starts. */
+    UA_Boolean neg = dtChar(s, '-');
+    if(!neg)
+        dtChar(s, '+');
+
+    size_t digits = 0;
+    while(digits < s->length && s->data[digits] >= '0' && s->data[digits] <= '9')
+        digits++;
+    if(digits < 1 || digits > 5)
+        return false;
+
+    int year, month, day;
+    dtDigits(s, digits, &year);
+    if(neg)
         year = -year;
-    dts.tm_year = (UA_Int16)year - 1900;
-    if(str.data[pos] == '-')
-        pos++;
+    if(!dtChar(s, '-'))
+        return false;
+    if(!dtDigits(s, 2, &month))
+        return false;
+    dtChar(s, '-');
+    if(!dtDigits(s, 2, &day))
+        return false;
 
-    /* Parse the month */
-    UA_UInt64 month = 0;
-    UA_CHECK(str.length - pos > 2, return UA_STATUSCODE_BADDECODINGERROR);
-    len = parseUInt64((char*)&str.data[pos], 2, &month);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_mon = (UA_UInt16)month - 1;
-    if(str.data[pos] == '-')
-        pos++;
+    tm->tm_year = (UA_Int16)year - 1900;
+    tm->tm_mon = month - 1;
+    tm->tm_mday = day;
+    return true;
+}
 
-    /* Parse the day and check the T between date and time */
-    UA_UInt64 day = 0;
-    UA_CHECK(str.length - pos > 2, return UA_STATUSCODE_BADDECODINGERROR);
-    len = parseUInt64((char*)&str.data[pos], 2, &day);
-    pos += len;
-    UA_CHECK(len == 2 || str.data[pos] != 'T',
-             return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_mday = (UA_UInt16)day;
-    pos++;
+static UA_Boolean
+dtTime(UA_String *s, struct musl_tm *tm, UA_DateTime *fraction) {
+    int hour, min, sec;
+    if(!dtDigits(s, 2, &hour))
+        return false;
+    dtChar(s, ':');
+    if(!dtDigits(s, 2, &min))
+        return false;
+    dtChar(s, ':');
+    if(!dtDigits(s, 2, &sec))
+        return false;
 
-    /* Parse the hour */
-    UA_UInt64 hour = 0;
-    UA_CHECK(str.length - pos > 2, return UA_STATUSCODE_BADDECODINGERROR);
-    len = parseUInt64((char*)&str.data[pos], 2, &hour);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_hour = (UA_UInt16)hour;
-    if(str.data[pos] == ':')
-        pos++;
-
-    /* Parse the minute */
-    UA_UInt64 min = 0;
-    UA_CHECK(str.length - pos > 2, return UA_STATUSCODE_BADDECODINGERROR);
-    len = parseUInt64((char*)&str.data[pos], 2, &min);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_min = (UA_UInt16)min;
-    if(str.data[pos] == ':')
-        pos++;
-
-    /* Parse the second */
-    UA_UInt64 sec = 0;
-    UA_CHECK(str.length - pos >= 2, return UA_STATUSCODE_BADDECODINGERROR);
-    len = parseUInt64((char*)&str.data[pos], 2, &sec);
-    pos += len;
-    UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
-    dts.tm_sec = (UA_UInt16)sec;
-
-    /* Compute the seconds since the Unix epoch */
-    long long sinceunix = musl_tm_to_secs(&dts);
-
-    /* Are we within the range that can be represented? */
-    long long sinceunix_min =
-        (long long)(UA_INT64_MIN / UA_DATETIME_SEC) -
-        (long long)(UA_DATETIME_UNIX_EPOCH / UA_DATETIME_SEC) -
-        (long long)1; /* manual correction due to rounding */
-    long long sinceunix_max = (long long)
-        ((UA_INT64_MAX - UA_DATETIME_UNIX_EPOCH) / UA_DATETIME_SEC);
-    if(sinceunix < sinceunix_min || sinceunix > sinceunix_max)
-        return UA_STATUSCODE_BADDECODINGERROR;
-
-    /* Convert to DateTime. Add or subtract one extra second here to prevent
-     * underflow/overflow. This is reverted once the fractional part has been
-     * added. Keep the shift in its own variable: reading the sign of sinceunix
-     * again at the end would look at the already-shifted value, and the shift
-     * moves 0 to 1 and 1 to 0 -- the two instants whose sign it changes. */
-    long long shift = (sinceunix > 0) ? 1 : -1;
-    sinceunix -= shift;
-    UA_DateTime dt = (UA_DateTime)
-        (sinceunix + (UA_DATETIME_UNIX_EPOCH / UA_DATETIME_SEC)) * UA_DATETIME_SEC;
-
-    /* Parse the fraction of the second if defined */
-    UA_CHECK(pos < str.length, goto finish);
-    if(str.data[pos] == ',' || str.data[pos] == '.') {
-        pos++;
+    /* Parse the fraction of the second */
+    if(dtChar(s, '.') || dtChar(s, ',')) {
         double frac = 0.0;
         double denom = 0.1;
-        while(pos < str.length && str.data[pos] >= '0' && str.data[pos] <= '9') {
-            frac += denom * (str.data[pos] - '0');
+        int digit;
+        while(dtDigits(s, 1, &digit)) {
+            frac += denom * digit;
             denom *= 0.1;
-            pos++;
         }
         frac += 0.00000005; /* Correct rounding when converting to integer */
-        dt += (UA_DateTime)(frac * UA_DATETIME_SEC);
+        *fraction = (UA_DateTime)(frac * UA_DATETIME_SEC);
     }
 
-    /* Time zone handling */
-    UA_CHECK(pos < str.length, goto finish);
-    if(str.data[pos] == 'Z') {
-        pos++;
-    } else if(str.data[pos] == '+' || str.data[pos] == '-') {
-        UA_UInt64 tzHour = 0, tzMin = 0;
-        UA_Int64 offsetSeconds = 0;
-        UA_Byte tzSign = str.data[pos++];
+    tm->tm_hour = hour;
+    tm->tm_min = min;
+    tm->tm_sec = sec;
+    return true;
+}
 
-        UA_CHECK(str.length - pos >= 2, return UA_STATUSCODE_BADDECODINGERROR);
-        len = parseUInt64((char*)&str.data[pos], 2, &tzHour);
-        pos += len;
-        UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
+/* A missing time zone is interpreted as UTC */
+static UA_Boolean
+dtZone(UA_String *s, long long *offset) {
+    if(s->length == 0 || dtChar(s, 'Z'))
+        return true;
 
-        UA_CHECK(str.length > pos, goto finish); /* Allow missing tz minutes */
-        if(str.data[pos] == ':')
-            pos++;
+    UA_Boolean neg = dtChar(s, '-');
+    if(!neg && !dtChar(s, '+'))
+        return false;
 
-        UA_CHECK(str.length - pos >= 2, return UA_STATUSCODE_BADDECODINGERROR);
-        len = parseUInt64((char*)&str.data[pos], 2, &tzMin);
-        pos += len;
-        UA_CHECK(len == 2, return UA_STATUSCODE_BADDECODINGERROR);
+    int hour, min;
+    if(!dtDigits(s, 2, &hour))
+        return false;
+    if(s->length == 0) /* Allow missing minutes */
+        return true;
+    dtChar(s, ':');
+    if(!dtDigits(s, 2, &min))
+        return false;
+    *offset = (hour * 3600) + (min * 60);
+    if(neg)
+        *offset = -*offset;
+    return true;
+}
 
-        offsetSeconds = (tzHour * 3600) + (tzMin * 60);
-        if(tzSign == '-')
-            offsetSeconds = -offsetSeconds;
-        dt -= (UA_DateTime)(offsetSeconds * UA_DATETIME_SEC);
-    } else {
+UA_StatusCode
+UA_DateTime_parse(UA_DateTime *dst, const UA_String str) {
+    UA_String s = str;
+    struct musl_tm tm;
+    memset(&tm, 0, sizeof(struct musl_tm));
+    UA_DateTime fraction = 0;
+    long long offset = 0;
+
+    if(!dtDate(&s, &tm) || s.length == 0)
         return UA_STATUSCODE_BADDECODINGERROR;
-    }
-
- finish:
-    /* Remove the underflow/overflow protection (see above) */
-    if(shift > 0) {
-        if(dt > UA_INT64_MAX - UA_DATETIME_SEC)
-            return UA_STATUSCODE_BADDECODINGERROR;
-        dt += UA_DATETIME_SEC;
-    } else {
-        if(dt < UA_INT64_MIN + UA_DATETIME_SEC)
-            return UA_STATUSCODE_BADDECODINGERROR;
-        dt -= UA_DATETIME_SEC;
-    }
+    s.data++; /* The separator between the date and the time */
+    s.length--;
+    if(!dtTime(&s, &tm, &fraction) || !dtZone(&s, &offset))
+        return UA_STATUSCODE_BADDECODINGERROR;
 
     /* We must be at the end of the string */
-    if(pos != str.length)
+    if(s.length > 0)
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    *dst = dt;
+    /* Seconds since the DateTime epoch (1601-01-01) */
+    long long secs = musl_tm_to_secs(&tm) - offset +
+        (long long)(UA_DATETIME_UNIX_EPOCH / UA_DATETIME_SEC);
+
+    /* Let the fraction have the same sign as the seconds. Then the intermediate
+     * results below cannot overflow if the final result is in the range. */
+    if(secs < 0 && fraction > 0) {
+        secs++;
+        fraction -= UA_DATETIME_SEC;
+    }
+
+    /* Are we within the range that can be represented? */
+    const long long maxSecs = (long long)(UA_INT64_MAX / UA_DATETIME_SEC);
+    const long long minSecs = (long long)(UA_INT64_MIN / UA_DATETIME_SEC);
+    if(secs > maxSecs ||
+       (secs == maxSecs && fraction > UA_INT64_MAX % UA_DATETIME_SEC))
+        return UA_STATUSCODE_BADDECODINGERROR;
+    if(secs < minSecs ||
+       (secs == minSecs && fraction < UA_INT64_MIN % UA_DATETIME_SEC))
+        return UA_STATUSCODE_BADDECODINGERROR;
+
+    *dst = ((UA_DateTime)secs * UA_DATETIME_SEC) + fraction;
     return UA_STATUSCODE_GOOD;
 }
 

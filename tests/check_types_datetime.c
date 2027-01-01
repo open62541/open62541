@@ -73,6 +73,8 @@ static const DateTimeVariant variants[] = {
     /* Components with missing digits */
     INVALID("2025-3-4T12:30:45Z"),
     INVALID("2025-03-04T1:02:03Z"),
+    INVALID("2025-01-1-00:00:00Z"),
+    INVALID("2025-01-:12:00:00Z"),
     INVALID("2025-03-04T-1:30:45Z"),
 
     /* Fraction of the second */
@@ -135,6 +137,8 @@ static const DateTimeVariant variants[] = {
     VALID("02025-03-04T12:30:45Z", 2025, 3, 4, 12, 30, 45, 0),
     INVALID("99999-01-01T00:00:00Z"), /* out of range */
     INVALID("--2025-03-04T12:30:45Z"),
+    INVALID("0x123-01-01T00:00:00Z"),
+    INVALID("0x12-01-02T01:02:03Z"),
 
     /* Not a DateTime */
     INVALID("2025-03-04T12:30:45Zjunk"),
@@ -158,8 +162,10 @@ typedef struct {
 static const DateTimeLimit limits[] = {
     {"30828-09-14T02:48:05.4775806Z", UA_INT64_MAX - 1},
     {"30828-09-14T02:48:05.4775807Z", UA_INT64_MAX},
+    {"30828-09-14T03:48:05.4775807+01:00", UA_INT64_MAX},
     {"-27627-04-19T21:11:54.5224193Z", UA_INT64_MIN + 1},
-    {"-27627-04-19T21:11:54.5224192Z", UA_INT64_MIN}
+    {"-27627-04-19T21:11:54.5224192Z", UA_INT64_MIN},
+    {"-27627-04-19T20:11:54.5224192-01:00", UA_INT64_MIN}
 };
 
 #define LIMITS_SIZE (sizeof(limits) / sizeof(limits[0]))
