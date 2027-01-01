@@ -52,6 +52,17 @@ detectVariantDeadband(const UA_Variant *value, const UA_Variant *oldValue,
     if(UA_Variant_isScalar(value) != UA_Variant_isScalar(oldValue))
         return true;
 
+    /* Part 4, 7.22.2: a reshape can leave all elements unchanged.
+     * A single implicit dimension is already covered by arrayLength. */
+    if(value->arrayDimensionsSize > 1 || oldValue->arrayDimensionsSize > 1) {
+        if(value->arrayDimensionsSize != oldValue->arrayDimensionsSize)
+            return true;
+        for(size_t i = 0; i < value->arrayDimensionsSize; ++i) {
+            if(value->arrayDimensions[i] != oldValue->arrayDimensions[i])
+                return true;
+        }
+    }
+
     /* Treat scalars as an array of length 1 and iterate */
     size_t length = 1;
     if(!UA_Variant_isScalar(value))
