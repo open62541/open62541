@@ -29,6 +29,64 @@ START_TEST(binaryQualifiedName) {
     UA_ByteString_clear(&bytes);
 } END_TEST
 
+/* Known, known, unknown and unknown index where the mapping is not reversible */
+static const UA_UInt16 tokenIndices[] = {1, 2, 5, 65534};
+
+START_TEST(binaryRequestAuthenticationToken) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = UA_NODEID_NUMERIC(2, 42);
+    UA_ReadRequest request;
+    UA_ReadRequest_init(&request);
+    request.requestHeader.authenticationToken =
+        UA_NODEID_NUMERIC(tokenIndices[_i], 1234);
+    request.nodesToRead = &rvi;
+    request.nodesToReadSize = 1;
+
+    UA_EncodeBinaryOptions encode;
+    memset(&encode, 0, sizeof(encode));
+    encode.namespaceMapping = &mapping;
+    UA_ByteString bytes = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_encodeBinary(&request, &UA_TYPES[UA_TYPES_READREQUEST],
+                                      &bytes, &encode), UA_STATUSCODE_GOOD);
+
+    /* Decode without the mapping, as the server does */
+    UA_ReadRequest output;
+    ck_assert_uint_eq(UA_decodeBinary(&bytes, &output, &UA_TYPES[UA_TYPES_READREQUEST],
+                                      NULL), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&output.requestHeader.authenticationToken,
+                              &request.requestHeader.authenticationToken));
+    ck_assert_uint_eq(output.nodesToRead[0].nodeId.namespaceIndex, 1);
+    UA_ReadRequest_clear(&output);
+    UA_ByteString_clear(&bytes);
+} END_TEST
+
+START_TEST(binaryCreateSessionResponseAuthenticationToken) {
+    UA_CreateSessionResponse response;
+    UA_CreateSessionResponse_init(&response);
+    response.sessionId = UA_NODEID_NUMERIC(1, 42);
+    response.authenticationToken = UA_NODEID_NUMERIC(tokenIndices[_i], 1234);
+
+    /* Encode without the mapping, as the server does */
+    UA_ByteString bytes = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(UA_encodeBinary(&response,
+                                      &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE],
+                                      &bytes, NULL), UA_STATUSCODE_GOOD);
+
+    UA_DecodeBinaryOptions decode;
+    memset(&decode, 0, sizeof(decode));
+    decode.namespaceMapping = &mapping;
+    UA_CreateSessionResponse output;
+    ck_assert_uint_eq(UA_decodeBinary(&bytes, &output,
+                                      &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE],
+                                      &decode), UA_STATUSCODE_GOOD);
+    ck_assert(UA_NodeId_equal(&output.authenticationToken,
+                              &response.authenticationToken));
+    ck_assert_uint_eq(output.sessionId.namespaceIndex, 2);
+    UA_CreateSessionResponse_clear(&output);
+    UA_ByteString_clear(&bytes);
+} END_TEST
+
 #ifdef UA_ENABLE_XML_ENCODING
 START_TEST(xmlBinaryBody) {
     typedef struct { UA_NodeId id; } Child;
@@ -95,6 +153,8 @@ int main(void) {
     Suite *s = suite_create("Codec namespace mapping");
     TCase *tc = tcase_create("Mapping and nested custom types");
     tcase_add_test(tc, binaryQualifiedName);
+    tcase_add_loop_test(tc, binaryRequestAuthenticationToken, 0, 4);
+    tcase_add_loop_test(tc, binaryCreateSessionResponseAuthenticationToken, 0, 4);
 #ifdef UA_ENABLE_XML_ENCODING
     tcase_add_loop_test(tc, xmlBinaryBody, 0, 2);
 #endif

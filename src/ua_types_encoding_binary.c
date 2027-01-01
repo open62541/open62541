@@ -623,7 +623,7 @@ NodeId_encodeBinaryWithEncodingMask(Ctx *ctx, UA_NodeId const *src, u8 encoding)
 
     /* Mapping of the namespace index */
     UA_UInt16 nsIndex = src->namespaceIndex;
-    if(ctx->opts.namespaceMapping)
+    if(ctx->opts.namespaceMapping && src != ctx->authenticationToken)
         nsIndex = UA_NamespaceMapping_local2Remote(ctx->opts.namespaceMapping,
                                                    nsIndex);
 
@@ -737,7 +737,7 @@ FUNC_DECODE_BINARY(NodeId) {
     }
 
     /* Mapping of the namespace index */
-    if(ctx->opts.namespaceMapping)
+    if(ctx->opts.namespaceMapping && dst != ctx->authenticationToken)
         dst->namespaceIndex =
             UA_NamespaceMapping_remote2Local(ctx->opts.namespaceMapping,
                                              dst->namespaceIndex);
@@ -1779,6 +1779,19 @@ const encodeBinarySignature encodeBinaryJumpTable[UA_DATATYPEKINDS] = {
     encodeBinaryStruct /* BitfieldCluster */
 };
 
+/* The SessionAuthenticationToken is opaque for the client. Its NamespaceIndex has
+ * a server-specific meaning and is not mapped (Part 4, 7.35). */
+static const UA_NodeId *
+getAuthenticationToken(const void *p, const UA_DataType *type) {
+    if(type == &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE])
+        return &((const UA_CreateSessionResponse*)p)->authenticationToken;
+    if(type == &UA_TYPES[UA_TYPES_REQUESTHEADER] ||
+       (type->membersSize > 0 &&
+        type->members[0].memberType == &UA_TYPES[UA_TYPES_REQUESTHEADER]))
+        return &((const UA_RequestHeader*)p)->authenticationToken;
+    return NULL;
+}
+
 status
 UA_encodeBinaryInternal(const void *src, const UA_DataType *type,
                         u8 **bufPos, const u8 **bufEnd,
@@ -1798,6 +1811,8 @@ UA_encodeBinaryInternal(const void *src, const UA_DataType *type,
     ctx.exchangeBufferCallbackHandle = exchangeHandle;
     if(options)
         ctx.opts.namespaceMapping = options->namespaceMapping;
+    if(ctx.opts.namespaceMapping)
+        ctx.authenticationToken = getAuthenticationToken(src, type);
 
     /* Encode */
     status ret = encodeWithExchangeBuffer(&ctx, src, type);
@@ -2020,6 +2035,9 @@ UA_decodeBinaryInternal(const UA_ByteString *src, size_t *offset,
         ctx.opts = *options;
     else
         memset(&ctx.opts, 0, sizeof(UA_DecodeBinaryOptions));
+    ctx.authenticationToken = NULL;
+    if(ctx.opts.namespaceMapping)
+        ctx.authenticationToken = getAuthenticationToken(dst, type);
 
     /* Decode */
     memset(dst, 0, type->memSize); /* Initialize the value */
