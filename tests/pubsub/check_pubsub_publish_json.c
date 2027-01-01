@@ -210,6 +210,145 @@ START_TEST(PublishManyDataSetWritersOnSmallStack) {
 }
 END_TEST
 
+/* Process a JSON message in the connection. Returns the value of the target
+ * variable. */
+static UA_Int32
+receiveJson(UA_PublisherId publisherId, UA_UInt16 writerId, UA_Int32 value,
+            const UA_NodeId target) {
+    UA_FieldMetaData field;
+    UA_FieldMetaData_init(&field);
+    field.name = UA_STRING("Field");
+    UA_DataSetMessage_EncodingMetaData emd = {0};
+    emd.dataSetWriterId = writerId;
+    emd.fields = &field;
+    emd.fieldsSize = 1;
+    UA_NetworkMessage_EncodingOptions eo = {0};
+    eo.metaData = &emd;
+    eo.metaDataSize = 1;
+
+    UA_DataValue dv;
+    UA_DataValue_init(&dv);
+    UA_Variant_setScalar(&dv.value, &value, &UA_TYPES[UA_TYPES_INT32]);
+    dv.hasValue = true;
+    UA_DataSetMessage dsm = {0};
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.header.fieldEncoding = UA_FIELDENCODING_VARIANT;
+    dsm.fieldCount = 1;
+    dsm.data.keyFrameFields = &dv;
+    UA_NetworkMessage nm = {0};
+    nm.version = 1;
+    nm.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    nm.publisherIdEnabled = true;
+    nm.publisherId = publisherId;
+    nm.payloadHeaderEnabled = true;
+    nm.messageCount = 1;
+    nm.dataSetWriterIds[0] = writerId;
+    nm.payload.dataSetMessages = &dsm;
+
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_NetworkMessage_encodeJson(&nm, &buf, &eo, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    lockServer(server);
+    UA_PubSubManager *psm = getPSM(server);
+    UA_PubSubConnection *c = UA_PubSubConnection_find(psm, connection1);
+    ck_assert_ptr_ne(c, NULL);
+    UA_PubSubConnection_process(psm, c, buf);
+    unlockServer(server);
+    UA_ByteString_clear(&buf);
+
+    UA_Variant out;
+    UA_Variant_init(&out);
+    res = UA_Server_readValue(server, target, &out);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_Variant_hasScalarType(&out, &UA_TYPES[UA_TYPES_INT32]));
+    UA_Int32 received = *(UA_Int32*)out.data;
+    UA_Variant_clear(&out);
+    return received;
+}
+
+/* Add a DataSetReader for JSON messages. Returns the target variable. */
+static UA_NodeId
+addJsonReader(UA_PublisherId publisherId) {
+    /* Add the target variable */
+    UA_Int32 initial = 0;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
+    UA_NodeId target;
+    UA_StatusCode res =
+        UA_Server_addVariableNode(server, UA_NODEID_NULL, UA_NS0ID(OBJECTSFOLDER),
+                                  UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "Target"),
+                                  UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, &target);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_ReaderGroupConfig rgConfig;
+    memset(&rgConfig, 0, sizeof(rgConfig));
+    rgConfig.name = UA_STRING("ReaderGroup");
+    rgConfig.encodingMimeType = UA_PUBSUB_ENCODING_JSON;
+    UA_NodeId readerGroup;
+    res = UA_Server_addReaderGroup(server, connection1, &rgConfig, &readerGroup);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+
+    UA_FieldMetaData field;
+    UA_FieldMetaData_init(&field);
+    field.name = UA_STRING("Field");
+    field.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+    field.builtInType = UA_NS0ID_INT32;
+    field.valueRank = UA_VALUERANK_SCALAR;
+    UA_FieldTargetDataType targetField;
+    UA_FieldTargetDataType_init(&targetField);
+    targetField.attributeId = UA_ATTRIBUTEID_VALUE;
+    targetField.targetNodeId = target;
+
+    UA_DataSetReaderConfig dsrConfig;
+    memset(&dsrConfig, 0, sizeof(dsrConfig));
+    dsrConfig.name = UA_STRING("DataSetReader");
+    dsrConfig.publisherId = publisherId;
+    dsrConfig.writerGroupId = 100;
+    dsrConfig.dataSetWriterId = 62541;
+    dsrConfig.dataSetMetaData.fields = &field;
+    dsrConfig.dataSetMetaData.fieldsSize = 1;
+    dsrConfig.subscribedDataSetType = UA_PUBSUB_SDS_TARGET;
+    dsrConfig.subscribedDataSet.target.targetVariables = &targetField;
+    dsrConfig.subscribedDataSet.target.targetVariablesSize = 1;
+    UA_NodeId dataSetReader;
+    res = UA_Server_addDataSetReader(server, readerGroup, &dsrConfig, &dataSetReader);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    res = UA_Server_enableAllPubSubComponents(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    return target;
+}
+
+static UA_PublisherId
+numericId(UA_UInt64 value) {
+    UA_PublisherId id;
+    memset(&id, 0, sizeof(id));
+    id.idType = UA_PUBLISHERIDTYPE_UINT64;
+    id.id.uint64 = value;
+    return id;
+}
+
+static UA_PublisherId
+stringId(char *value) {
+    UA_PublisherId id;
+    memset(&id, 0, sizeof(id));
+    id.idType = UA_PUBLISHERIDTYPE_STRING;
+    id.id.string = UA_STRING(value);
+    return id;
+}
+
+START_TEST(SubscribeJson) {
+    const UA_NodeId target = addJsonReader(numericId(2234));
+    ck_assert_int_eq(receiveJson(numericId(2234), 62541, 1, target), 1);
+
+    /* Messages for another reader are ignored */
+    ck_assert_int_eq(receiveJson(numericId(2234), 62542, 2, target), 1);
+    ck_assert_int_eq(receiveJson(numericId(2235), 62541, 3, target), 1);
+    ck_assert_int_eq(receiveJson(stringId("publisher"), 62541, 4, target), 1);
+} END_TEST
+
 int main(void) {
     TCase *tc_pubsub_publish = tcase_create("PubSub publish");
     tcase_add_checked_fixture(tc_pubsub_publish, setup, teardown);
@@ -219,9 +358,14 @@ int main(void) {
     tcase_add_checked_fixture(tc_stack_hardening, setup, teardown);
     tcase_add_test(tc_stack_hardening, PublishManyDataSetWritersOnSmallStack);
 
+    TCase *tc_pubsub_subscribe = tcase_create("PubSub subscribe");
+    tcase_add_checked_fixture(tc_pubsub_subscribe, setup, teardown);
+    tcase_add_test(tc_pubsub_subscribe, SubscribeJson);
+
     Suite *s = suite_create("PubSub publishing json via udp");
     suite_add_tcase(s, tc_pubsub_publish);
     suite_add_tcase(s, tc_stack_hardening);
+    suite_add_tcase(s, tc_pubsub_subscribe);
 
     SRunner *sr = srunner_create(s);
     srunner_set_fork_status(sr, CK_NOFORK);
