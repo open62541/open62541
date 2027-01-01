@@ -342,6 +342,22 @@ decodingFieldIndex(const UA_DataSetMessage_EncodingMetaData *emd,
     return origIndex;
 }
 
+static status
+decodeDataSetField(ParseCtx *ctx, UA_DataValue *dst) {
+#ifdef UA_ENABLE_JSON_ENCODING_LEGACY
+    /* The field is either a Variant or a DataValue. Only the Variant has a Type
+     * member. In the v1.05 encoding the members of the Variant are also members
+     * of the DataValue. So there is no need to tell them apart. */
+    size_t typeIndex = 0;
+    if(currentTokenType(ctx) == CJ5_TOKEN_OBJECT &&
+       lookAheadForKey(ctx, "Type", &typeIndex) == UA_STATUSCODE_GOOD) {
+        dst->hasValue = true;
+        return decodeJsonJumpTable[UA_DATATYPEKIND_VARIANT](ctx, &dst->value, NULL);
+    }
+#endif
+    return decodeJsonJumpTable[UA_DATATYPEKIND_DATAVALUE](ctx, dst, NULL);
+}
+
 struct PayloadData {
     UA_NetworkMessage *nm;
     size_t dsmIndex;
@@ -395,8 +411,7 @@ DataSetPayload_decodeJsonInternal(PubSubDecodeJsonCtx *ctx, void *data, const UA
         }
         UA_DataValue_clear(&dsm->data.keyFrameFields[index]);
         UA_String_clear(&fieldName);
-        ret = decodeJsonJumpTable[UA_DATATYPEKIND_DATAVALUE]
-            (&ctx->ctx, &dsm->data.keyFrameFields[index], NULL);
+        ret = decodeDataSetField(&ctx->ctx, &dsm->data.keyFrameFields[index]);
         UA_CHECK_STATUS(ret, return ret);
     }
 
