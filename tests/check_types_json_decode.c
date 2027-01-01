@@ -863,6 +863,24 @@ START_TEST(json_decode_datavalue_with_timestamps) {
     UA_DataValue_clear(&dv);
 } END_TEST
 
+/* The null QualifiedName is encoded as a JSON null */
+START_TEST(json_roundtrip_qualifiedname_null) {
+    UA_QualifiedName src;
+    UA_QualifiedName_init(&src);
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res =
+        UA_encodeJson(&src, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    UA_String expected = UA_STRING("null");
+    ck_assert(UA_String_equal(&buf, &expected));
+
+    UA_QualifiedName out;
+    res = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_QUALIFIEDNAME], NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_QualifiedName_isNull(&out));
+    UA_ByteString_clear(&buf);
+} END_TEST
+
 /* The value of the DataValue is optional */
 START_TEST(json_decode_datavalue_without_value) {
     UA_DataValue dv;
@@ -1253,6 +1271,7 @@ int main(void) {
 
     TCase *tc_extra = tcase_create("Extra");
     tcase_add_test(tc_extra, json_decode_datavalue_with_timestamps);
+    tcase_add_test(tc_extra, json_roundtrip_qualifiedname_null);
     tcase_add_test(tc_extra, json_decode_datavalue_without_value);
     tcase_add_test(tc_extra, json_roundtrip_datavalue_without_value);
 #ifndef UA_ENABLE_JSON_ENCODING_LEGACY

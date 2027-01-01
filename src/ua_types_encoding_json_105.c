@@ -1435,6 +1435,7 @@ DECODE_JSON(LocalizedText) {
 }
 
 DECODE_JSON(QualifiedName) {
+    CHECK_NULL_SKIP; /* Treat null as the null QualifiedName */
     UA_String str;
     UA_String_init(&str);
     status res = String_decodeJson(ctx, &str, NULL);
