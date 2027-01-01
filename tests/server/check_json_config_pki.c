@@ -223,10 +223,32 @@ START_TEST(server_from_json_with_ecc_nistp256_policy) {
 END_TEST
 #endif
 
+/* A pkiFolder that leaves no room for the "/ApplCerts" suffix used to make
+ * the filestore read past a stack buffer while measuring the path. */
+START_TEST(server_from_json_rejects_overlong_pkifolder) {
+    const size_t pathLen = TEST_PATH_MAX - 1;
+    char *json = (char*)UA_malloc(pathLen + 32);
+    ck_assert_ptr_ne(json, NULL);
+    memcpy(json, "{\"pkiFolder\":\"", 14);
+    memset(json + 14, 'A', pathLen);
+    memcpy(json + 14 + pathLen, "\"}", 2);
+
+    UA_ByteString jsonBytes;
+    jsonBytes.length = 14 + pathLen + 2;
+    jsonBytes.data = (UA_Byte*)json;
+
+    UA_ServerConfig config;
+    UA_StatusCode retval = UA_ServerConfig_loadFromFile(&config, jsonBytes);
+    ck_assert_uint_ne(retval, UA_STATUSCODE_GOOD);
+    UA_free(json);
+}
+END_TEST
+
 static Suite *testSuite_pki_from_json(void) {
     Suite *s = suite_create("Load server from json config with pkiFolder");
     TCase *tc_new = tcase_create("pki_regression");
     tcase_add_test(tc_new, server_from_json_with_pkifolder);
+    tcase_add_test(tc_new, server_from_json_rejects_overlong_pkifolder);
 #ifdef UA_ENABLE_ENCRYPTION_OPENSSL
     tcase_add_test(tc_new, server_from_json_with_ecc_nistp256_policy);
 #endif

@@ -13,6 +13,8 @@
 #include "ua_filestore_common.h"
 #include "mp_printf.h"
 
+#include <string.h>
+
 #ifdef UA_ENABLE_ENCRYPTION
 
 #if defined(__linux__) || defined(UA_ARCHITECTURE_WIN32) || defined(__APPLE__) || defined(__OpenBSD__)
@@ -446,6 +448,19 @@ FileCertStore_setupStorePath(char *directory, char *rootDirectory,
     return UA_STATUSCODE_GOOD;
 }
 
+/* Append suffix to a NUL-terminated path. The result must still fit in
+ * UA_PATH_MAX together with the terminating NUL. */
+static UA_StatusCode
+appendPathSuffix(char *path, size_t *pathSize,
+                 const char *suffix, size_t suffixLen) {
+    if(*pathSize >= UA_PATH_MAX || suffixLen >= UA_PATH_MAX - *pathSize)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    memcpy(path + *pathSize, suffix, suffixLen);
+    *pathSize += suffixLen;
+    path[*pathSize] = '\0';
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode
 FileCertStore_createPkiDirectory(UA_CertificateGroup *certGroup, const UA_String directory) {
     if(certGroup == NULL)
@@ -472,20 +487,32 @@ FileCertStore_createPkiDirectory(UA_CertificateGroup *certGroup, const UA_String
     UA_NodeId userTokenCertGroup =
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP);
 
+    UA_StatusCode appendRes = UA_STATUSCODE_GOOD;
     if(UA_NodeId_equal(&certGroup->certificateGroupId, &applCertGroup)) {
-        strncpy(&rootDirectory[rootDirectorySize], "/ApplCerts", UA_PATH_MAX - rootDirectorySize);
+        appendRes = appendPathSuffix(rootDirectory, &rootDirectorySize,
+                                     "/ApplCerts", strlen("/ApplCerts"));
     } else if(UA_NodeId_equal(&certGroup->certificateGroupId, &httpCertGroup)) {
-        strncpy(&rootDirectory[rootDirectorySize], "/HttpCerts", UA_PATH_MAX - rootDirectorySize);
+        appendRes = appendPathSuffix(rootDirectory, &rootDirectorySize,
+                                     "/HttpCerts", strlen("/HttpCerts"));
     } else if(UA_NodeId_equal(&certGroup->certificateGroupId, &userTokenCertGroup)) {
-        strncpy(&rootDirectory[rootDirectorySize], "/UserTokenCerts", UA_PATH_MAX - rootDirectorySize);
+        appendRes = appendPathSuffix(rootDirectory, &rootDirectorySize,
+                                     "/UserTokenCerts", strlen("/UserTokenCerts"));
     } else {
-        UA_String nodeIdStr;
-        UA_String_init(&nodeIdStr);
-        UA_NodeId_print(&certGroup->certificateGroupId, &nodeIdStr);
-        strncpy(&rootDirectory[rootDirectorySize], (char *)nodeIdStr.data, UA_PATH_MAX - rootDirectorySize);
+        UA_String nodeIdStr = UA_STRING_NULL;
+        UA_StatusCode printRes =
+            UA_NodeId_print(&certGroup->certificateGroupId, &nodeIdStr);
+        if(printRes != UA_STATUSCODE_GOOD || nodeIdStr.length == 0 || !nodeIdStr.data) {
+            UA_String_clear(&nodeIdStr);
+            return (printRes != UA_STATUSCODE_GOOD) ?
+                printRes : UA_STATUSCODE_BADINTERNALERROR;
+        }
+        /* UA_NodeId_print does not NUL-terminate the allocated buffer. */
+        appendRes = appendPathSuffix(rootDirectory, &rootDirectorySize,
+                                     (const char*)nodeIdStr.data, nodeIdStr.length);
         UA_String_clear(&nodeIdStr);
     }
-    rootDirectorySize = UA_strnlen(rootDirectory, UA_PATH_MAX);
+    if(appendRes != UA_STATUSCODE_GOOD)
+        return appendRes;
 
     context->rootFolder = UA_STRING_ALLOC(rootDirectory);
 
