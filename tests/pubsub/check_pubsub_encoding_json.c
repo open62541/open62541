@@ -668,6 +668,72 @@ START_TEST(UA_Networkmessage_json_publisherid_roundtrip) {
 }
 END_TEST
 
+/* The fields are encoded as a Variant or as a DataValue */
+START_TEST(UA_Networkmessage_json_field_encoding_roundtrip) {
+    UA_FieldMetaData fields[2];
+    memset(fields, 0, sizeof(fields));
+    fields[0].name = UA_STRING("Scalar");
+    fields[1].name = UA_STRING("Array");
+    UA_DataSetMessage_EncodingMetaData emd = {0};
+    emd.dataSetWriterId = 1;
+    emd.fields = fields;
+    emd.fieldsSize = 2;
+    UA_NetworkMessage_EncodingOptions eo = {0};
+    eo.metaData = &emd;
+    eo.metaDataSize = 1;
+
+    UA_DateTime scalar = UA_DATETIME_UNIX_EPOCH;
+    UA_Int32 array[3] = {1, 2, 3};
+    UA_DataValue values[2];
+    UA_DataValue_init(&values[0]);
+    UA_DataValue_init(&values[1]);
+    UA_Variant_setScalar(&values[0].value, &scalar, &UA_TYPES[UA_TYPES_DATETIME]);
+    UA_Variant_setArray(&values[1].value, array, 3, &UA_TYPES[UA_TYPES_INT32]);
+    values[0].hasValue = true;
+    values[1].hasValue = true;
+
+    UA_DataSetMessage dsm = {0};
+    dsm.header.dataSetMessageValid = true;
+    dsm.header.dataSetMessageType = UA_DATASETMESSAGE_DATAKEYFRAME;
+    dsm.header.statusEnabled = true;
+    dsm.fieldCount = 2;
+    dsm.data.keyFrameFields = values;
+
+    UA_NetworkMessage message = {0};
+    message.version = 1;
+    message.networkMessageType = UA_NETWORKMESSAGE_DATASET;
+    message.payloadHeaderEnabled = true;
+    message.messageCount = 1;
+    message.dataSetWriterIds[0] = 1;
+    message.payload.dataSetMessages = &dsm;
+
+    const UA_FieldEncoding encodings[2] =
+        {UA_FIELDENCODING_VARIANT, UA_FIELDENCODING_DATAVALUE};
+    for(size_t i = 0; i < 2; i++) {
+        dsm.header.fieldEncoding = encodings[i];
+        if(encodings[i] == UA_FIELDENCODING_DATAVALUE) {
+            values[0].hasSourceTimestamp = true;
+            values[0].sourceTimestamp = UA_DATETIME_UNIX_EPOCH + UA_DATETIME_SEC;
+        }
+
+        UA_ByteString encoded = UA_BYTESTRING_NULL;
+        UA_StatusCode res = UA_NetworkMessage_encodeJson(&message, &encoded, &eo, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_NetworkMessage decoded;
+        res = UA_NetworkMessage_decodeJson(&encoded, &decoded, &eo, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(decoded.messageCount, 1);
+        ck_assert_uint_eq(decoded.payload.dataSetMessages[0].fieldCount, 2);
+        for(size_t j = 0; j < 2; j++)
+            ck_assert(UA_equal(&values[j],
+                               &decoded.payload.dataSetMessages[0].data.keyFrameFields[j],
+                               &UA_TYPES[UA_TYPES_DATAVALUE]));
+        UA_NetworkMessage_clear(&decoded);
+        UA_ByteString_clear(&encoded);
+    }
+}
+END_TEST
+
 static Suite *testSuite_networkmessage(void) {
     Suite *s = suite_create("Built-in Data Types 62541-6 Json");
     TCase *tc_json_networkmessage = tcase_create("networkmessage_json");
@@ -684,6 +750,8 @@ static Suite *testSuite_networkmessage(void) {
                    UA_Networkmessage_json_uint32_and_datavalue_roundtrip);
     tcase_add_test(tc_json_networkmessage,
                    UA_Networkmessage_json_publisherid_roundtrip);
+    tcase_add_test(tc_json_networkmessage,
+                   UA_Networkmessage_json_field_encoding_roundtrip);
     tcase_add_test(tc_json_networkmessage, UA_NetworkMessage_largeFieldName_json_encode);
 
     suite_add_tcase(s, tc_json_networkmessage);
