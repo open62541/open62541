@@ -383,12 +383,11 @@ UA_CreateCertificate(const UA_Logger *logger, const UA_String *subject,
         errRet = UA_STATUSCODE_BADINTERNALERROR;
         goto cleanup;
     }
-    serial[0] &= 0x7f; /* Keep the ASN.1 INTEGER positive. */
-    UA_Boolean serialIsZero = true;
-    for(size_t i = 0; i < sizeof(serial); i++)
-        serialIsZero &= (serial[i] == 0);
-    if(serialIsZero)
-        serial[sizeof(serial) - 1] = 1;
+    /* Keep the ASN.1 INTEGER positive and in its shortest form. mbedTLS writes
+     * the bytes as they are. A leading zero that is not needed for the sign is
+     * not valid DER (X.690, 8.3.2) and makes other implementations, such as
+     * OpenSSL, reject the entire certificate. */
+    serial[0] = (unsigned char)((serial[0] & 0x7f) | 0x40);
     if(mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof(serial)) != 0) {
         UA_LOG_ERROR(logger, UA_LOGCATEGORY_SECURECHANNEL,
                      "Setting the certificate serial number failed.");
