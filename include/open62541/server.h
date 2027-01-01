@@ -1686,8 +1686,18 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
  * These locks do not prevent value writes or Method calls.
  *
  * ``UA_NODELOCK_DELETE`` prevents deletion through DeleteNodes and
- * ``UA_Server_deleteNode``. Local deletion by the admin session during server
- * shutdown ignores this bit.
+ * ``UA_Server_deleteNode``. The server ignores this bit during shutdown and when
+ * it removes its own nodes.
+ *
+ * ``UA_NODELOCK_ADDREFERENCES`` lets only the owner add references from or to
+ * the node. Don't set it for types that others instantiate.
+ * ``UA_NODELOCK_DELETEREFERENCES`` lets only the owner of either end delete a
+ * reference. Deleting a node still removes its references. Violations return
+ * ``BadReferenceNotAllowed``. Clients count as the application.
+ *
+ * ``UA_NODELOCK_OWNERBITS`` can be used freely by applications and drivers for
+ * their own nodes. They are reserved for nodes owned by the server. Changing
+ * the owner clears them.
  *
  * ``UA_Server_setNodeLocks`` replaces the entire mask. To unlock only the
  * callbacks, read the mask with ``UA_Server_getNodeLocks`` and clear
@@ -1699,10 +1709,13 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
  * on a node with an application-supplied context, the driver preserves the
  * context and its lock. An application replacing either field must keep the
  * callback and context compatible. */
-typedef UA_Byte UA_NodeLockMask;
-#define UA_NODELOCK_CONTEXT   0x01u
-#define UA_NODELOCK_CALLBACKS 0x02u
-#define UA_NODELOCK_DELETE    0x04u
+typedef UA_UInt16 UA_NodeLockMask;
+#define UA_NODELOCK_CONTEXT          0x01u
+#define UA_NODELOCK_CALLBACKS        0x02u
+#define UA_NODELOCK_DELETE           0x04u
+#define UA_NODELOCK_ADDREFERENCES    0x08u
+#define UA_NODELOCK_DELETEREFERENCES 0x10u
+#define UA_NODELOCK_OWNERBITS        0xff00u
 
 UA_StatusCode UA_EXPORT UA_THREADSAFE
 UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask locks);

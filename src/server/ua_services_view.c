@@ -478,6 +478,9 @@ canBrowseNode(UA_Server *server, const UA_Node *node) {
         return false;
     if(session == &server->adminSession)
         return true;
+    /* The plugin cannot override this */
+    if(!isNodeVisible(server, &node->head))
+        return false;
     UA_Boolean allowed;
     UA_SESSION_CALLBACK(server,
         allowed = server->config.accessControl.allowBrowseNode(server, &server->config.accessControl,
@@ -984,6 +987,12 @@ browseResolvedNode(struct BrowseContext *bc, const UA_Node *node) {
     }
 
     UA_assert(UA_NodeId_equal(&node->head.nodeId, &descr->nodeId));
+
+    /* Don't reveal that the node exists */
+    if(!isNodeVisible(bc->server, &node->head)) {
+        bc->status = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return;
+    }
 
     /* Check AccessControl rights */
     if(!canBrowseNode(bc->server, node)) {
@@ -1554,7 +1563,13 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
             result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
             return;
         }
+        /* Handle a hidden starting node like a missing node */
+        UA_Boolean visible = isNodeVisible(server, &node->head);
         UA_NODESTORE_RELEASE(server, node);
+        if(!visible) {
+            result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
+            return;
+        }
     }
 
     /* Create two RefTrees that are alternated between path elements */

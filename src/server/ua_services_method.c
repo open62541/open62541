@@ -1003,6 +1003,10 @@ callWithMethodAndObject(UA_Server *server,
     if(res == UA_STATUSCODE_GOOD && resolved != callMethod)
         res = checkMethodInTypeHierarchy(server, &callObject->head.nodeId,
                                          &callMethod->head);
+    /* The resolved Method can be a different node than the requested Method. The
+     * visibility of the latter was already checked. */
+    if(res == UA_STATUSCODE_GOOD && !isNodeVisible(server, &resolved->head))
+        res = UA_STATUSCODE_BADNOTFOUND;
     if(res == UA_STATUSCODE_BADNOTFOUND)
         res = UA_STATUSCODE_BADMETHODINVALID;
     if(res == UA_STATUSCODE_GOOD)
@@ -1031,6 +1035,10 @@ Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
                                    UA_NODEATTRIBUTESMASK_EXECUTABLE,
                                    UA_REFERENCETYPESET_NONE,
                                    UA_BROWSEDIRECTION_INVALID);
+    if(method && !isNodeVisible(server, &method->head)) {
+        UA_NODESTORE_RELEASE(server, method);
+        method = NULL; /* Don't reveal that the node exists */
+    }
     if(!method) {
         result->statusCode = UA_STATUSCODE_BADMETHODINVALID;
         return true;
@@ -1042,6 +1050,10 @@ Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
                                    UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
                                    UA_REFERENCETYPESET_ALL,
                                    UA_BROWSEDIRECTION_FORWARD);
+    if(object && !isNodeVisible(server, &object->head)) {
+        UA_NODESTORE_RELEASE(server, object);
+        object = NULL; /* Don't reveal that the node exists */
+    }
     if(!object) {
         result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
         UA_NODESTORE_RELEASE(server, method);

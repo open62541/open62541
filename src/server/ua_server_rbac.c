@@ -2224,7 +2224,11 @@ computeEffectivePermissions(UA_Server *server, const UA_Node *node, const UA_Ses
         }
     }
 
-    return sessionRolePermissions(server, session, entries, entriesSize);
+    /* For some nodes of the server, the access also depends on the Session and
+     * not only on its Roles */
+    UA_PermissionType permissions =
+        sessionRolePermissions(server, session, entries, entriesSize);
+    return filterNodePermissions(server, &node->head, session, permissions);
 }
 
 /* Access-control callbacks normally query the caller already on the stack. */
@@ -2254,12 +2258,17 @@ UA_Server_getEffectivePermissions(UA_Server *server, const UA_NodeId *sessionId,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     }
 
+    /* Hidden nodes are handled like missing nodes */
+    UA_StatusCode res = UA_STATUSCODE_BADNODEIDUNKNOWN;
     const UA_Session *session = getSessionForPermissions(server, sessionId);
-    *effectivePermissions = computeEffectivePermissions(server, node, session);
+    if(isNodeVisibleTo(server, &node->head, session)) {
+        *effectivePermissions = computeEffectivePermissions(server, node, session);
+        res = UA_STATUSCODE_GOOD;
+    }
     UA_NODESTORE_RELEASE(server, node);
 
     unlockServer(server);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_StatusCode
