@@ -419,9 +419,16 @@ encodeDateTime(const UA_DateTime dt, UA_String *output) {
         pos = (char*)output->data;
     }
 
-    /* Format: -yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS'Z' is used. max 31 bytes.
-     * Note the optional minus for negative years. */
-    UA_DateTimeStruct tSt = UA_DateTime_toStruct(dt);
+    /* Limit to the values that can be encoded. This leaves only years with four
+     * digits. The null DateTime is encoded as the earliest value. */
+    UA_DateTime limited = dt;
+    if(dt == 0 || dt < UA_DATETIME_TEXT_MIN)
+        limited = UA_DATETIME_TEXT_MIN;
+    else if(dt > UA_DATETIME_TEXT_MAX)
+        limited = UA_DATETIME_TEXT_MAX;
+
+    /* Format: yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS'Z'. Max 30 bytes. */
+    UA_DateTimeStruct tSt = UA_DateTime_toStruct(limited);
     pos += printNum(tSt.year, pos, 4);
     *(pos++) = '-';
     pos += printNum(tSt.month, pos, 2);
