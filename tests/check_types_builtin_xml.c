@@ -966,7 +966,7 @@ START_TEST(UA_DateTime_xml_encode_null) {
     status s = UA_encodeXml((void*)&src, type, &buf, NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
-    char *result = "<DateTime>1601-01-01T00:00:00Z</DateTime>";
+    char *result = "<DateTime>0001-01-01T00:00:00Z</DateTime>";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
 

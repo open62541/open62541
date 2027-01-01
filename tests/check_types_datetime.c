@@ -3,7 +3,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /* Representations of the DateTime in ISO 8601-1 and xs:dateTime. We accept all
- * variants with an unambiguous meaning. */
+ * variants with an unambiguous meaning in UA_DateTime_parse and in the XML and
+ * JSON decoding. But we encode only the canonical representation. */
 
 #include <open62541/types.h>
 #include <open62541/types_generated.h>
@@ -252,7 +253,35 @@ static const DateTimeSpecial specials[] = {
 
 #define SPECIALS_SIZE (sizeof(specials) / sizeof(specials[0]))
 
+/* The DateTime values and their expected encoding */
+typedef struct {
+    UA_DateTime value;
+    const char *encoded;
+    UA_Boolean exact; /* Decoding returns the original value */
+} DateTimeEncoding;
+
+static const DateTimeEncoding encodings[] = {
+    {0, "0001-01-01T00:00:00Z", true},
+    {1, "1601-01-01T00:00:00.0000001Z", true},
+    {-1, "1600-12-31T23:59:59.9999999Z", true},
+    {UA_DATETIME_UNIX_EPOCH, "1970-01-01T00:00:00Z", true},
+    {UA_DATETIME_UNIX_EPOCH + 5000000, "1970-01-01T00:00:00.5Z", true},
+    {UA_DATETIME_UNIX_EPOCH + 1234567, "1970-01-01T00:00:00.1234567Z", true},
+    {UA_DATETIME_UNIX_EPOCH + 10 * UA_DATETIME_SEC, "1970-01-01T00:00:10Z", true},
+    {YEAR_ONE, "0001-01-01T00:00:00Z", false},
+    {YEAR_ONE - 1, "0001-01-01T00:00:00Z", false},
+    {YEAR_ONE + 1, "0001-01-01T00:00:00.0000001Z", true},
+    {UA_INT64_MIN, "0001-01-01T00:00:00Z", false},
+    {END_OF_9999 - 1, "9999-12-31T23:59:58.9999999Z", true},
+    {END_OF_9999, "9999-12-31T23:59:59Z", false},
+    {END_OF_9999 + 1, "9999-12-31T23:59:59Z", false},
+    {UA_INT64_MAX, "9999-12-31T23:59:59Z", true}
+};
+
+#define ENCODINGS_SIZE (sizeof(encodings) / sizeof(encodings[0]))
+
 typedef UA_StatusCode (*DecodeFunc)(const char *input, UA_DateTime *out);
+typedef void (*EncodeFunc)(UA_DateTime value, char *out, size_t outSize);
 
 /* Use a buffer with the exact length. So that memory sanitizers detect when the
  * parsing continues beyond the end. */
@@ -286,6 +315,19 @@ decodeXml(const char *input, UA_DateTime *out) {
     UA_ByteString_clear(&buf);
     return res;
 }
+
+static void
+encodeXml(UA_DateTime value, char *out, size_t outSize) {
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_encodeXml(&value, &UA_TYPES[UA_TYPES_DATETIME], &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    /* Remove <DateTime> and </DateTime> */
+    ck_assert_uint_gt(buf.length, 21);
+    ck_assert_int_eq(memcmp(buf.data, "<DateTime>", 10), 0);
+    ck_assert_int_eq(memcmp(buf.data + buf.length - 11, "</DateTime>", 11), 0);
+    snprintf(out, outSize, "%.*s", (int)(buf.length - 21), (char*)buf.data + 10);
+    UA_ByteString_clear(&buf);
+}
 #endif
 
 #ifdef UA_ENABLE_JSON_ENCODING
@@ -295,6 +337,18 @@ decodeJson(const char *input, UA_DateTime *out) {
     UA_StatusCode res = UA_decodeJson(&buf, out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     UA_ByteString_clear(&buf);
     return res;
+}
+
+static void
+encodeJson(UA_DateTime value, char *out, size_t outSize) {
+    UA_ByteString buf = UA_BYTESTRING_NULL;
+    UA_StatusCode res = UA_encodeJson(&value, &UA_TYPES[UA_TYPES_DATETIME], &buf, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    /* Remove the quotation marks */
+    ck_assert_uint_gt(buf.length, 2);
+    ck_assert(buf.data[0] == '"' && buf.data[buf.length-1] == '"');
+    snprintf(out, outSize, "%.*s", (int)(buf.length - 2), (char*)buf.data + 1);
+    UA_ByteString_clear(&buf);
 }
 #endif
 
@@ -329,6 +383,63 @@ checkVariants(DecodeFunc decode) {
     }
 }
 
+/* Is this the xs:dateTime format with four digits for the year, UTC and no
+ * trailing zeros in the fraction? */
+static UA_Boolean
+isCanonical(const char *str) {
+    const char *format = "dddd-dd-ddTdd:dd:dd";
+    size_t len = strlen(str), pos = 0;
+    for(; format[pos] != 0; pos++) {
+        if(pos >= len)
+            return false;
+        if(format[pos] == 'd' ? (str[pos] < '0' || str[pos] > '9')
+                              : (str[pos] != format[pos]))
+            return false;
+    }
+    if(strncmp(str, "0001", 4) < 0 || strncmp(&str[17], "59", 2) > 0)
+        return false;
+    if(str[pos] == '.') {
+        size_t digits = strspn(&str[pos+1], "0123456789");
+        if(digits < 1 || digits > 7 || str[pos+digits] == '0')
+            return false;
+        pos += digits + 1;
+    }
+    return strcmp(&str[pos], "Z") == 0;
+}
+
+/* Be lenient when decoding, but always encode the canonical format */
+static void
+checkReencode(DecodeFunc decode, EncodeFunc encode) {
+    for(size_t i = 0; i < VARIANTS_SIZE; i++) {
+        const DateTimeVariant *v = &variants[i];
+        if(!v->valid)
+            continue;
+        UA_DateTime out = 0;
+        ck_assert_uint_eq(decode(v->input, &out), UA_STATUSCODE_GOOD);
+
+        char encoded[64];
+        encode(out, encoded, sizeof(encoded));
+        ck_assert_msg(isCanonical(encoded), "'%s' was encoded as '%s'",
+                      v->input, encoded);
+
+        /* Same value after the roundtrip? This excludes the null DateTime and
+         * the years that cannot be encoded. */
+        if(v->year < 1 || v->year > 9999)
+            continue;
+        UA_DateTime out2 = 1;
+        ck_assert_uint_eq(decode(encoded, &out2), UA_STATUSCODE_GOOD);
+        ck_assert_msg(out == out2, "'%s' has changed with the encoding '%s'",
+                      v->input, encoded);
+    }
+
+    /* The leap second is encoded as the new year */
+    UA_DateTime leap = 0;
+    char encoded[64];
+    ck_assert_uint_eq(decode("2016-12-31T23:59:60Z", &leap), UA_STATUSCODE_GOOD);
+    encode(leap, encoded, sizeof(encoded));
+    ck_assert_str_eq(encoded, "2017-01-01T00:00:00Z");
+}
+
 static void
 checkLimits(DecodeFunc decode) {
     for(size_t i = 0; i < LIMITS_SIZE; i++) {
@@ -349,6 +460,26 @@ checkSpecials(DecodeFunc decode, UA_Boolean literal) {
         ck_assert_msg(res == UA_STATUSCODE_GOOD, "'%s' was rejected", specials[i].input);
         ck_assert_msg(out == expected, "'%s' was decoded as %lld instead of %lld",
                       specials[i].input, (long long)out, (long long)expected);
+    }
+}
+
+static void
+checkEncode(DecodeFunc decode, EncodeFunc encode) {
+    for(size_t i = 0; i < ENCODINGS_SIZE; i++) {
+        char encoded[64];
+        encode(encodings[i].value, encoded, sizeof(encoded));
+        ck_assert_str_eq(encoded, encodings[i].encoded);
+        ck_assert(isCanonical(encoded));
+
+        UA_DateTime out = 1;
+        ck_assert_uint_eq(decode(encoded, &out), UA_STATUSCODE_GOOD);
+        if(encodings[i].exact)
+            ck_assert_int_eq(out, encodings[i].value);
+
+        /* The encoding is stable */
+        char encoded2[64];
+        encode(out, encoded2, sizeof(encoded2));
+        ck_assert_str_eq(encoded, encoded2);
     }
 }
 
@@ -377,6 +508,14 @@ START_TEST(xml_specials) {
     checkSpecials(decodeXml, false);
 } END_TEST
 
+START_TEST(xml_reencode) {
+    checkReencode(decodeXml, encodeXml);
+} END_TEST
+
+START_TEST(xml_encode) {
+    checkEncode(decodeXml, encodeXml);
+} END_TEST
+
 /* xs:dateTime collapses whitespace including line breaks */
 START_TEST(xml_whitespace) {
     UA_DateTime out = 0;
@@ -398,6 +537,14 @@ START_TEST(json_limits) {
 START_TEST(json_specials) {
     checkSpecials(decodeJson, false);
 } END_TEST
+
+START_TEST(json_reencode) {
+    checkReencode(decodeJson, encodeJson);
+} END_TEST
+
+START_TEST(json_encode) {
+    checkEncode(decodeJson, encodeJson);
+} END_TEST
 #endif
 
 static Suite *testSuite_datetime(void) {
@@ -414,6 +561,8 @@ static Suite *testSuite_datetime(void) {
     tcase_add_test(tc_xml, xml_variants);
     tcase_add_test(tc_xml, xml_limits);
     tcase_add_test(tc_xml, xml_specials);
+    tcase_add_test(tc_xml, xml_reencode);
+    tcase_add_test(tc_xml, xml_encode);
     tcase_add_test(tc_xml, xml_whitespace);
     suite_add_tcase(s, tc_xml);
 #endif
@@ -423,6 +572,8 @@ static Suite *testSuite_datetime(void) {
     tcase_add_test(tc_json, json_variants);
     tcase_add_test(tc_json, json_limits);
     tcase_add_test(tc_json, json_specials);
+    tcase_add_test(tc_json, json_reencode);
+    tcase_add_test(tc_json, json_encode);
     suite_add_tcase(s, tc_json);
 #endif
 

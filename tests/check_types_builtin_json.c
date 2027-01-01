@@ -1100,7 +1100,7 @@ START_TEST(UA_DateTime_json_encode_null) {
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
     // then
-    char* result = "\"1601-01-01T00:00:00Z\"";
+    char* result = "\"0001-01-01T00:00:00Z\"";
     buf.data[size] = 0; /* zero terminate */
     ck_assert_str_eq(result, (char*)buf.data);
     UA_ByteString_clear(&buf);
@@ -4186,18 +4186,10 @@ END_TEST
 
 START_TEST(UA_DateTime_json_decode_min) {
     UA_DateTime dt_min = (UA_DateTime)UA_INT64_MIN;
-    const UA_DataType *type = &UA_TYPES[UA_TYPES_DATETIME];
-
-    UA_Byte data[128];
-    UA_ByteString buf;
-    buf.data = data;
-    buf.length = 128;
-
-    status s = UA_encodeJson((void *)&dt_min, type, &buf, NULL);
-    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
+    UA_ByteString buf = UA_STRING("\"-27627-04-19T21:11:54.5224192Z\"");
 
     UA_DateTime out;
-    s = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+    UA_StatusCode s = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
 
     ck_assert_int_eq(dt_min, out);
@@ -4218,18 +4210,10 @@ END_TEST
 
 START_TEST(UA_DateTime_json_decode_max) {
     UA_DateTime dt_max = (UA_DateTime)UA_INT64_MAX;
-    const UA_DataType *type = &UA_TYPES[UA_TYPES_DATETIME];
-
-    UA_Byte data[128];
-    UA_ByteString buf;
-    buf.data = data;
-    buf.length = 128;
-
-    status s = UA_encodeJson((void *)&dt_max, type, &buf, NULL);
-    ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
+    UA_ByteString buf = UA_STRING("\"30828-09-14T02:48:05.4775807Z\"");
 
     UA_DateTime out;
-    s = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
+    UA_StatusCode s = UA_decodeJson(&buf, &out, &UA_TYPES[UA_TYPES_DATETIME], NULL);
     ck_assert_int_eq(s, UA_STATUSCODE_GOOD);
     ck_assert_int_eq(dt_max, out);
 

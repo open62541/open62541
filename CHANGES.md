@@ -3,6 +3,14 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Limits of the DateTime in the JSON and XML encoding
+
+The null DateTime is now encoded as `0001-01-01T00:00:00Z` instead of
+`1601-01-01T00:00:00Z`. Values outside of the years 1 to 9999 are encoded as
+`0001-01-01T00:00:00Z` and `9999-12-31T23:59:59Z`. These strings are decoded as
+the null DateTime and `UA_INT64_MAX`. This is required in Part 6 of the OPC UA
+specification.
+
 ### Lenient parsing of DateTime strings
 
 `UA_DateTime_parse` now accepts all ISO 8601 and xs:dateTime variants with an
