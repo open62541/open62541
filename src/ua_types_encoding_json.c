@@ -1580,6 +1580,7 @@ DECODE_JSON(Guid) {
 
 DECODE_JSON(String) {
     CHECK_TOKEN_BOUNDS;
+    CHECK_NULL_SKIP; /* Treat null as the null String */
     CHECK_STRING;
     GET_TOKEN;
     (void)tokenData;
@@ -1624,6 +1625,7 @@ DECODE_JSON(String) {
 
 DECODE_JSON(ByteString) {
     CHECK_TOKEN_BOUNDS;
+    CHECK_NULL_SKIP; /* Treat null as the null ByteString */
     CHECK_STRING;
     GET_TOKEN;
 

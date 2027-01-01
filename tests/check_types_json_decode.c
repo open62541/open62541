@@ -881,6 +881,36 @@ START_TEST(json_roundtrip_qualifiedname_null) {
     UA_ByteString_clear(&buf);
 } END_TEST
 
+/* Null strings are encoded as a JSON null. They are different from empty
+ * strings. */
+START_TEST(json_roundtrip_string_null) {
+    const UA_DataType *types[3] = {&UA_TYPES[UA_TYPES_STRING],
+                                   &UA_TYPES[UA_TYPES_BYTESTRING],
+                                   &UA_TYPES[UA_TYPES_XMLELEMENT]};
+    for(size_t i = 0; i < 3; i++) {
+        UA_String src = UA_STRING_NULL;
+        UA_ByteString buf = UA_BYTESTRING_NULL;
+        UA_StatusCode res = UA_encodeJson(&src, types[i], &buf, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        UA_String expected = UA_STRING("null");
+        ck_assert(UA_String_equal(&buf, &expected));
+
+        UA_String out;
+        res = UA_decodeJson(&buf, &out, types[i], NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(out.length, 0);
+        ck_assert_ptr_eq(out.data, NULL);
+        UA_ByteString_clear(&buf);
+
+        buf = UA_STRING("\"\"");
+        res = UA_decodeJson(&buf, &out, types[i], NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(out.length, 0);
+        ck_assert_ptr_ne(out.data, NULL);
+        UA_clear(&out, types[i]);
+    }
+} END_TEST
+
 /* The value of the DataValue is optional */
 START_TEST(json_decode_datavalue_without_value) {
     UA_DataValue dv;
@@ -1272,6 +1302,7 @@ int main(void) {
     TCase *tc_extra = tcase_create("Extra");
     tcase_add_test(tc_extra, json_decode_datavalue_with_timestamps);
     tcase_add_test(tc_extra, json_roundtrip_qualifiedname_null);
+    tcase_add_test(tc_extra, json_roundtrip_string_null);
     tcase_add_test(tc_extra, json_decode_datavalue_without_value);
     tcase_add_test(tc_extra, json_roundtrip_datavalue_without_value);
 #ifndef UA_ENABLE_JSON_ENCODING_LEGACY
