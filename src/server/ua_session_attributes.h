@@ -12,6 +12,7 @@ typedef enum {
     SESSIONATTR_CLIENTDESCRIPTION,
     SESSIONATTR_SESSIONNAME,
     SESSIONATTR_CLIENTUSERID,
+    SESSIONATTR_SECURECHANNELID,
 #ifdef UA_ENABLE_RBAC
     SESSIONATTR_ROLES,
 #endif
@@ -29,6 +30,7 @@ static const struct {
     [SESSIONATTR_CLIENTDESCRIPTION] = {{0, UA_STRING_STATIC("clientDescription")}, true},
     [SESSIONATTR_SESSIONNAME] = {{0, UA_STRING_STATIC("sessionName")}, true},
     [SESSIONATTR_CLIENTUSERID] = {{0, UA_STRING_STATIC("clientUserId")}, true},
+    [SESSIONATTR_SECURECHANNELID] = {{0, UA_STRING_STATIC("secureChannelId")}, true},
 #ifdef UA_ENABLE_RBAC
     [SESSIONATTR_ROLES] = {{0, UA_STRING_STATIC("roles")}, false},
 #endif

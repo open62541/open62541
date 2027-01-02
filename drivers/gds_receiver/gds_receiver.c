@@ -265,6 +265,32 @@ UA_GDSReceiver_transactionPending(UA_GDSReceiverContext *ctx) {
 }
 
 UA_StatusCode
+UA_GDSReceiver_checkSecurityMode(UA_Server *server, const UA_NodeId *sessionId,
+                                 UA_Boolean encrypted) {
+    UA_UInt32 channelId = 0;
+    UA_StatusCode res =
+        UA_Server_getSessionAttribute_scalar(server, sessionId,
+                                             UA_QUALIFIEDNAME(0, "secureChannelId"),
+                                             &UA_TYPES[UA_TYPES_UINT32], &channelId);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(channelId == 0)
+        return UA_STATUSCODE_GOOD;
+
+    UA_MessageSecurityMode mode = UA_MESSAGESECURITYMODE_INVALID;
+    res = UA_Server_getSecureChannelAttribute_scalar(server, channelId,
+                                                     UA_QUALIFIEDNAME(0, "security-mode"),
+                                                     &UA_TYPES[UA_TYPES_MESSAGESECURITYMODE],
+                                                     &mode);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    if(mode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
+       (mode == UA_MESSAGESECURITYMODE_SIGN && !encrypted))
+        return UA_STATUSCODE_GOOD;
+    return UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+}
+
+UA_StatusCode
 UA_GDSReceiver_applyChangesForSession(UA_GDSReceiverContext *ctx,
                                      const UA_NodeId *sessionId) {
     UA_GDSTransaction *transaction = &ctx->transaction;

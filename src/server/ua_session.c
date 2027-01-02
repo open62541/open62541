@@ -449,6 +449,7 @@ getSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
         return UA_STATUSCODE_BADSESSIONIDINVALID;
 
     UA_Variant localAttr;
+    static const UA_UInt32 noChannelId = 0;
     const UA_Variant *attr = &localAttr;
     switch(sessionAttributeId(&key)) {
     case SESSIONATTR_LOCALEIDS:
@@ -465,6 +466,11 @@ getSessionAttribute(UA_Server *server, const UA_NodeId *sessionId,
     case SESSIONATTR_CLIENTUSERID:
         UA_Variant_setScalar(&localAttr, &session->clientUserIdOfSession,
                              &UA_TYPES[UA_TYPES_STRING]);
+        break;
+    case SESSIONATTR_SECURECHANNELID:
+        UA_Variant_setScalar(&localAttr, (void*)(uintptr_t)
+                             (session->channel ? &session->channel->securityToken.channelId :
+                              &noChannelId), &UA_TYPES[UA_TYPES_UINT32]);
         break;
 #ifdef UA_ENABLE_RBAC
     case SESSIONATTR_ROLES:

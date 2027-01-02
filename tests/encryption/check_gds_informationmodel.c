@@ -222,15 +222,16 @@ openTrustListWithMask(UA_Client *client, UA_UInt32 mask, UA_Variant* fileHandler
 
     UA_CallResponse response = UA_Client_Service_call(client, callOpenTrustListWithMask);
     ck_assert_uint_eq(1, response.resultsSize);
-    ck_assert_int_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(1, response.results[0].outputArgumentsSize);
-
-    UA_Variant_copy(&response.results[0].outputArguments[0], fileHandler);
+    UA_StatusCode res = response.results[0].statusCode;
+    if(res == UA_STATUSCODE_GOOD) {
+        ck_assert_uint_eq(1, response.results[0].outputArgumentsSize);
+        UA_Variant_copy(&response.results[0].outputArguments[0], fileHandler);
+    }
 
     UA_free(inputArguments);
     UA_CallResponse_clear(&response);
 
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -401,15 +402,16 @@ closeAndUpdateTrustList(UA_Client *client, UA_UInt32 fileHandler, UA_Variant* ap
 
     UA_CallResponse response = UA_Client_Service_call(client, callCloseTrustList);
     ck_assert_uint_eq(1, response.resultsSize);
-    ck_assert_int_eq(response.results[0].statusCode, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(1, response.results[0].outputArgumentsSize);
-
-    UA_Variant_copy(&response.results[0].outputArguments[0], applyRequired);
+    UA_StatusCode res = response.results[0].statusCode;
+    if(res == UA_STATUSCODE_GOOD) {
+        ck_assert_uint_eq(1, response.results[0].outputArgumentsSize);
+        UA_Variant_copy(&response.results[0].outputArguments[0], applyRequired);
+    }
 
     UA_free(inputArguments);
     UA_CallResponse_clear(&response);
 
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -2259,6 +2261,71 @@ START_TEST(create_signing_request_reject_transaction_pending) {
 }
 END_TEST
 
+static UA_StatusCode
+callGetRejectedList(UA_Client *client) {
+    size_t outputSize = 0;
+    UA_Variant *output = NULL;
+    UA_StatusCode res =
+        UA_Client_call(client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
+                       UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST),
+                       0, NULL, &outputSize, &output);
+    UA_Array_delete(output, outputSize, &UA_TYPES[UA_TYPES_VARIANT]);
+    return res;
+}
+
+/* Part 12, 7.8.2 and 7.10: The Methods require an authenticated SecureChannel */
+START_TEST(methods_reject_unsecured_channel) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+
+    UA_StatusCode insufficient = UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+    UA_ByteString cert = {APPLICATION_CERT_DER_LENGTH, APPLICATION_CERT_DER_DATA};
+    UA_String thumbprint = UA_STRING("0000000000000000000000000000000000000000");
+    UA_Variant output;
+    UA_Variant_init(&output);
+    ck_assert_uint_eq(callUpdateCertificate(client), insufficient);
+    ck_assert_uint_eq(callCreateSigningRequest(client), insufficient);
+    ck_assert_uint_eq(callGetRejectedList(client), insufficient);
+    ck_assert_uint_eq(callAddCertificate(client, &cert, true), insufficient);
+    ck_assert_uint_eq(callRemoveCertificate(client, &thumbprint, true), insufficient);
+    ck_assert_uint_eq(openTrustList(client, UA_OPENFILEMODE_READ, &output), insufficient);
+    ck_assert_uint_eq(openTrustList(client, UA_OPENFILEMODE_WRITE |
+                                    UA_OPENFILEMODE_ERASEEXISTING, &output), insufficient);
+    ck_assert_uint_eq(openTrustListWithMask(client, UA_TRUSTLISTMASKS_ALL, &output),
+                      insufficient);
+    ck_assert_uint_eq(closeAndUpdateTrustList(client, 1, &output), insufficient);
+    ck_assert_uint_eq(applyChanges(client), insufficient);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+/* A signed SecureChannel is not enough for a PrivateKey and for its Nonce */
+START_TEST(methods_reject_signed_channel_for_keys) {
+    UA_ByteString certificate = {APPLICATION_CERT_DER_LENGTH, APPLICATION_CERT_DER_DATA};
+    UA_ByteString privateKey = {APPLICATION_KEY_DER_LENGTH, APPLICATION_KEY_DER_DATA};
+    UA_Client *client = newSecureClient(certificate, privateKey);
+    UA_Client_getConfig(client)->securityMode = UA_MESSAGESECURITYMODE_SIGN;
+    ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+
+    ck_assert_uint_eq(callUpdateCertificate(client),
+                      UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT);
+    ck_assert_uint_eq(callCreateSigningRequest(client),
+                      UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT);
+    ck_assert_uint_eq(callGetRejectedList(client), UA_STATUSCODE_GOOD);
+    UA_TrustListDataType trustList;
+    readTrustListWithMask(client, UA_TRUSTLISTMASKS_ALL, &trustList);
+    UA_TrustListDataType_clear(&trustList);
+    ck_assert_uint_eq(applyChanges(client), UA_STATUSCODE_BADNOTHINGTODO);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
 START_TEST(read_trustlist_reject_negative_length) {
     UA_Client *client = createSecureClient();
 
@@ -2605,6 +2672,8 @@ static Suite* testSuite_create_certificate(void) {
     tcase_add_test(tc_cert, apply_changes_without_transaction);
     tcase_add_test(tc_cert, open_continues_transaction);
     tcase_add_test(tc_cert, gds_callback_argument_counts);
+    tcase_add_test(tc_cert, methods_reject_unsecured_channel);
+    tcase_add_test(tc_cert, methods_reject_signed_channel_for_keys);
     tcase_add_test(tc_cert, read_trustlist_reject_negative_length);
     tcase_add_test(tc_cert, add_certificate_requires_two_arguments);
     tcase_add_test(tc_cert, update_certificate_reject_unparseable);

@@ -435,6 +435,9 @@ UA_Server_setSessionContext(UA_Server *server, const UA_NodeId *sessionId,
  *   client.
  * - ``0:clientUserId`` (String, read-only) identifies the user who activated
  *   the session.
+ * - ``0:secureChannelId`` (UInt32, read-only) identifies the SecureChannel to
+ *   which the session is bound. Zero for a local session and for a session
+ *   without a SecureChannel.
  * - ``0:roles`` (NodeId array, read/write with RBAC enabled) contains the roles
  *   assigned to the session. Writing replaces the entire list. Each NodeId must
  *   identify a registered role. Deleting the attribute clears the assignment.

@@ -129,6 +129,10 @@ gdsTrustListOpen(UA_FileTransferFileBackend *b, const UA_String path, UA_Byte mo
         return UA_STATUSCODE_BADNOTFOUND;
     if(ctx->drv.state != UA_LIFECYCLESTATE_STARTED)
         return UA_STATUSCODE_BADINVALIDSTATE;
+    UA_StatusCode res =
+        UA_GDSReceiver_checkSecurityMode(ctx->drv.server, sessionId, false);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     /* A TrustList is read or replaced completely (Part 12, 7.8.2.2) */
     if(mode != UA_OPENFILEMODE_READ && mode != GDS_TRUSTLIST_WRITEMODE)
         return UA_STATUSCODE_BADNOTSUPPORTED;
@@ -150,7 +154,6 @@ gdsTrustListOpen(UA_FileTransferFileBackend *b, const UA_String path, UA_Byte mo
         UA_calloc(1, sizeof(UA_GDSTrustListHandle));
     if(!h)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(mode == UA_OPENFILEMODE_READ) {
         /* The reads of a handle see the TrustList at the time of the Open. The
          * CertificateGroup returns only the lists of the masks (Part 12,

@@ -1081,7 +1081,8 @@ START_TEST(Session_builtinAttributes) {
         {{0, UA_STRING_STATIC("localeIds")}, &UA_TYPES[UA_TYPES_STRING], true},
         {{0, UA_STRING_STATIC("clientDescription")}, &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION], false},
         {{0, UA_STRING_STATIC("sessionName")}, &UA_TYPES[UA_TYPES_STRING], false},
-        {{0, UA_STRING_STATIC("clientUserId")}, &UA_TYPES[UA_TYPES_STRING], false}
+        {{0, UA_STRING_STATIC("clientUserId")}, &UA_TYPES[UA_TYPES_STRING], false},
+        {{0, UA_STRING_STATIC("secureChannelId")}, &UA_TYPES[UA_TYPES_UINT32], false}
     };
     UA_Variant value;
     for(size_t i = 0; i < sizeof(readOnly) / sizeof(readOnly[0]); i++) {

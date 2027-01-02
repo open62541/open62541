@@ -188,6 +188,12 @@ writeLastUpdateVariable(UA_GDSReceiverContext *ctx, UA_GDSTrustList *tl);
 UA_Boolean
 UA_GDSReceiver_transactionPending(UA_GDSReceiverContext *ctx);
 
+/* The PushManagement Methods require an authenticated SecureChannel, some of
+ * them an encrypted one (Part 12, 7.8.2 and 7.10). Local calls have none. */
+UA_StatusCode
+UA_GDSReceiver_checkSecurityMode(UA_Server *server, const UA_NodeId *sessionId,
+                                 UA_Boolean encrypted);
+
 UA_StatusCode
 UA_GDSReceiver_applyChangesForSession(UA_GDSReceiverContext *ctx,
                                      const UA_NodeId *sessionId);

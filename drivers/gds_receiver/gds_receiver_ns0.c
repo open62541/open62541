@@ -165,6 +165,9 @@ updateCertificateAction(UA_Server *server,
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 6, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, true);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     /* Check for input types */
     if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]) || /*CertificateGroupId*/
@@ -208,6 +211,9 @@ createSigningRequestAction(UA_Server *server,
                            size_t inputSize, const UA_Variant *input,
                            size_t outputSize, UA_Variant *output) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 5, outputSize, 1);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, true);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
@@ -260,6 +266,9 @@ getRejectedListAction(UA_Server *server,
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 1);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, false);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
 
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
     return UA_GDSReceiver_getRejectedList(ctx, outputSize, output);
@@ -275,6 +284,9 @@ applyChangesAction(UA_Server *server,
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 0, outputSize, 0);
     if(res != UA_STATUSCODE_GOOD)
         return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, false);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     UA_GDSReceiverContext *ctx = (UA_GDSReceiverContext*)methodContext;
     return UA_GDSReceiver_applyChangesForSession(ctx, sessionId);
 }
@@ -287,6 +299,9 @@ addCertificateAction(UA_Server *server,
                      size_t inputSize, const UA_Variant *input,
                      size_t outputSize, UA_Variant *output) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, false);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Check input types */
@@ -317,6 +332,9 @@ removeCertificateAction(UA_Server *server,
                         size_t inputSize, const UA_Variant *input,
                         size_t outputSize, UA_Variant *output) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 2, outputSize, 0);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, false);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     /* Check input types */
@@ -368,6 +386,9 @@ closeAndUpdateTrustListAction(UA_Server *server,
                               size_t inputSize, const UA_Variant *input,
                               size_t outputSize, UA_Variant *output) {
     UA_StatusCode res = checkGDSMethodArguments(inputSize, 1, outputSize, 1);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = UA_GDSReceiver_checkSecurityMode(server, sessionId, false);
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
