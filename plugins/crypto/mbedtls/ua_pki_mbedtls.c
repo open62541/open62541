@@ -19,6 +19,7 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/version.h>
+#include <errno.h>
 #include <string.h>
 
 #define UA_MBEDTLS_MAX_CHAIN_LENGTH 10
@@ -128,6 +129,8 @@ fileNamesFromFolder(const UA_String *folder, size_t *pathsSize, UA_String **path
     char *res = realpath(buf, buf2);
     if(!res) {
         closedir(dir);
+        UA_free(*paths);
+        *paths = NULL;
         return UA_STATUSCODE_BADINTERNALERROR;
     }
     size_t pathlen = strlen(buf2);
@@ -172,8 +175,13 @@ reloadCertificates(const UA_CertificateVerification *cv, CertInfo *ci) {
         } else {
             char errBuff[300];
             mbedtls_strerror(err, errBuff, 300);
-            UA_LOG_INFO(cv->logging, UA_LOGCATEGORY_SERVER,
-                        "Failed to load certificate from %s, mbedTLS error: %s (error code: %d)", f, errBuff, err);
+            if(err < 0)
+                UA_LOG_ERROR(cv->logging, UA_LOGCATEGORY_SERVER,
+                             "Failed to read the trust-list folder %s, mbedTLS error: %s (error code: %d)",
+                             f, errBuff, err);
+            else
+                UA_LOG_WARNING(cv->logging, UA_LOGCATEGORY_SERVER,
+                               "Failed to load %d certificate(s) from %s", err, f);
             internalErrorFlag = 1;
         }
     }
@@ -184,8 +192,13 @@ reloadCertificates(const UA_CertificateVerification *cv, CertInfo *ci) {
         size_t pathsSize = 0;
         UA_String *paths = NULL;
         retval = fileNamesFromFolder(&ci->revocationListFolder, &pathsSize, &paths);
-        if(retval != UA_STATUSCODE_GOOD)
+        if(retval != UA_STATUSCODE_GOOD) {
+            UA_LOG_ERROR(cv->logging, UA_LOGCATEGORY_SERVER,
+                         "Failed to read the revocation-list folder %.*s",
+                         (int)ci->revocationListFolder.length,
+                         ci->revocationListFolder.data);
             return retval;
+        }
         mbedtls_x509_crl_free(&ci->certificateRevocationList);
         mbedtls_x509_crl_init(&ci->certificateRevocationList);
         for(size_t i = 0; i < pathsSize; i++) {
@@ -200,9 +213,9 @@ reloadCertificates(const UA_CertificateVerification *cv, CertInfo *ci) {
             } else {
                 char errBuff[300];
                 mbedtls_strerror(err, errBuff, 300);
-                UA_LOG_INFO(cv->logging, UA_LOGCATEGORY_SERVER,
-                            "Failed to load certificate from %.*s, mbedTLS error: %s (error code: %d)",
-                            (int)paths[i].length, paths[i].data, errBuff, err);
+                UA_LOG_WARNING(cv->logging, UA_LOGCATEGORY_SERVER,
+                               "Failed to load the revocation file %.*s, mbedTLS error: %s (error code: %d)",
+                               (int)paths[i].length, paths[i].data, errBuff, err);
                 internalErrorFlag = 1;
             }
         }
@@ -226,9 +239,13 @@ reloadCertificates(const UA_CertificateVerification *cv, CertInfo *ci) {
         } else {
             char errBuff[300];
             mbedtls_strerror(err, errBuff, 300);
-            UA_LOG_INFO(cv->logging, UA_LOGCATEGORY_SERVER,
-                        "Failed to load certificate from %s, mbedTLS error: %s (error code: %d)",
-                        f, errBuff, err);
+            if(err < 0)
+                UA_LOG_ERROR(cv->logging, UA_LOGCATEGORY_SERVER,
+                             "Failed to read the issuer-list folder %s, mbedTLS error: %s (error code: %d)",
+                             f, errBuff, err);
+            else
+                UA_LOG_WARNING(cv->logging, UA_LOGCATEGORY_SERVER,
+                               "Failed to load %d certificate(s) from %s", err, f);
             internalErrorFlag = 1;
         }
     }
@@ -528,10 +545,23 @@ certificateVerification_verify(const UA_CertificateVerification *cv,
             memcpy(rejectedFullFileName, ci->rejectedListFolder.data, ci->rejectedListFolder.length);
             rejectedFullFileName[ci->rejectedListFolder.length] = '/';
             memcpy(&rejectedFullFileName[ci->rejectedListFolder.length + 1], rejectedFileName, strlen(rejectedFileName));
+            /* Failing to save the rejected certificate does not change the
+             * verification result. But log it, as the rejected folder is
+             * otherwise silently left empty. */
             FILE * fp_rejectedFile = fopen(rejectedFullFileName, "wb");
             if(fp_rejectedFile) {
-                fwrite(certificate->data, sizeof(certificate->data[0]), certificate->length, fp_rejectedFile);
-                fclose(fp_rejectedFile);
+                size_t written = fwrite(certificate->data, sizeof(certificate->data[0]),
+                                        certificate->length, fp_rejectedFile);
+                int closed = fclose(fp_rejectedFile);
+                if(written != certificate->length || closed != 0)
+                    UA_LOG_ERROR(cv->logging, UA_LOGCATEGORY_SERVER,
+                                 "Failed to write the rejected certificate %s",
+                                 rejectedFullFileName);
+            } else {
+                int openErr = errno;
+                UA_LOG_ERROR(cv->logging, UA_LOGCATEGORY_SERVER,
+                             "Failed to save the rejected certificate %s (%s)",
+                             rejectedFullFileName, strerror(openErr));
             }
             free(rejectedFullFileName);
     }
