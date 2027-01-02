@@ -269,15 +269,16 @@ UA_SecureChannel_clear(UA_SecureChannel *channel) {
     UA_ChannelSecurityToken_clear(&channel->securityToken);
     UA_ChannelSecurityToken_clear(&channel->altSecurityToken);
 
-    /* Clean up certificate and nonces */
+    /* Clean up certificate and nonces. The symmetric keys of the RSA policies
+     * are derived from the nonces only. */
     UA_ByteString_clear(&channel->remoteCertificate);
-    UA_ByteString_clear(&channel->localNonce);
-    UA_ByteString_clear(&channel->remoteNonce);
+    UA_ByteString_clearSecret(&channel->localNonce);
+    UA_ByteString_clearSecret(&channel->remoteNonce);
 
     /* Clean up the v1.05.07 SecureChannel elements */
     UA_ByteString_clear(&channel->firstRequestSignature);
-    UA_ByteString_clear(&channel->currentIKM);
-    UA_ByteString_clear(&channel->nextIKM);
+    UA_ByteString_clearSecret(&channel->currentIKM);
+    UA_ByteString_clearSecret(&channel->nextIKM);
     UA_ByteString_clear(&channel->channelThumbprint);
 
     /* Clean up endpointUrl and remoteAddress */

@@ -84,6 +84,10 @@ typedef struct {
     EVP_CIPHER_CTX *remoteTag;
 } UA_OpenSSL_SymContexts;
 
+/* Wipe a secret before releasing it */
+void
+UA_OpenSSL_clearSecret(UA_ByteString *secret);
+
 void
 UA_OpenSSL_SymContexts_init(UA_OpenSSL_SymContexts *sym);
 

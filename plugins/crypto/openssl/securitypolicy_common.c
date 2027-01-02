@@ -692,6 +692,13 @@ UA_OpenSSL_SymContexts_init(UA_OpenSSL_SymContexts *sym) {
     memset(sym, 0, sizeof(*sym));
 }
 
+void
+UA_OpenSSL_clearSecret(UA_ByteString *secret) {
+    if(secret->data)
+        OPENSSL_cleanse(secret->data, secret->length);
+    UA_ByteString_clear(secret);
+}
+
 static void
 freeCipherCtx(EVP_CIPHER_CTX **ctx) {
     EVP_CIPHER_CTX_free(*ctx);
@@ -722,7 +729,7 @@ UA_OpenSSL_Sym_setSigningKey(UA_OpenSSL_SymContexts *sym, UA_Boolean local,
                              UA_ByteString *stored, const UA_ByteString *key) {
     clearHmacState(local ? &sym->localMac : &sym->remoteMac);
     freeCipherCtx(local ? &sym->localTag : &sym->remoteTag);
-    UA_ByteString_clear(stored);
+    UA_OpenSSL_clearSecret(stored);
     return UA_ByteString_copy(key, stored);
 }
 
@@ -732,7 +739,7 @@ UA_OpenSSL_Sym_setEncryptingKey(UA_OpenSSL_SymContexts *sym, UA_Boolean local,
     freeCipherCtx(local ? &sym->localCipher : &sym->remoteCipher);
     /* Some AEAD policies compute the tags with the encrypting key */
     freeCipherCtx(local ? &sym->localTag : &sym->remoteTag);
-    UA_ByteString_clear(stored);
+    UA_OpenSSL_clearSecret(stored);
     return UA_ByteString_copy(key, stored);
 }
 
@@ -2101,14 +2108,6 @@ errout:
 }
 #endif
 
-/* Wipe a secret before releasing it */
-static void
-clearSecret(UA_ByteString *s) {
-    if(s->data)
-        OPENSSL_cleanse(s->data, s->length);
-    UA_ByteString_clear(s);
-}
-
 /* IKM chaining, OPC UA Part 6 v1.05.07 6.8.1 step 2 "Extract":
  * IKM_n = IKM_n-1 XOR ss_n.
  *
@@ -2206,9 +2205,9 @@ eccDeriveKeys(const int curveID, const char *hashAlgorithm,
     }
 
 errout:
-    clearSecret(&sharedSecret);
+    UA_OpenSSL_clearSecret(&sharedSecret);
     UA_ByteString_clear(&salt);
-    clearSecret(&ikm);
+    UA_OpenSSL_clearSecret(&ikm);
 
     return ret;
 }
@@ -2860,9 +2859,9 @@ xdheDeriveKeys(int keyType, const char *hashAlgorithm,
     ret = UA_OpenSSL_HKDF((char*)(uintptr_t)hashAlgorithm, secret, &salt, &salt, out);
 
 errout:
-    clearSecret(&sharedSecret);
+    UA_OpenSSL_clearSecret(&sharedSecret);
     UA_ByteString_clear(&salt);
-    clearSecret(&ikm);
+    UA_OpenSSL_clearSecret(&ikm);
     return ret;
 }
 

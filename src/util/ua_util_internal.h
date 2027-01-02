@@ -54,6 +54,14 @@ UA_numericDifference(const void *a, const void *b, const UA_DataType *type,
 void
 adjustType(UA_Variant *value, const UA_DataType *targetType);
 
+/* Wipe a secret before releasing it */
+static UA_INLINE void
+UA_ByteString_clearSecret(UA_ByteString *secret) {
+    if(secret->length > 0)
+        UA_ByteString_memZero(secret);
+    UA_ByteString_clear(secret);
+}
+
 /* Short names for integer. These are not exposed on the public API, since many
  * user-applications make the same definitions in their headers. */
 typedef UA_Byte u8;

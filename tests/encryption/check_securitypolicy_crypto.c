@@ -11,7 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ua_securechannel.h"
+
 #include "certificates.h"
+#include "test_helpers.h"
 
 typedef UA_StatusCode (*PolicyInit)(UA_SecurityPolicy *policy,
                                     const UA_ByteString localCertificate,
@@ -431,6 +434,114 @@ START_TEST(basic128rsa15_reports_distinct_local_and_remote_key_sizes) {
     UA_ByteString_clear(&remotePrivateKey);
 } END_TEST
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+
+#ifdef UA_ENABLE_ENCRYPTION_OPENSSL
+/* Chains the key material over the SecurityTokens */
+static UA_StatusCode
+initEccNistP256AesGcm(UA_SecurityPolicy *policy, const UA_ByteString certificate,
+                      const UA_ByteString privateKey, const UA_Logger *logger) {
+    (void)certificate;
+    (void)privateKey;
+    UA_ByteString eccCertificate = {CERT_P256_DER_LENGTH, CERT_P256_DER_DATA};
+    UA_ByteString eccKey = {KEY_P256_DER_LENGTH, KEY_P256_DER_DATA};
+    return UA_SecurityPolicy_EccNistP256AesGcm(policy, UA_APPLICATIONTYPE_SERVER,
+                                               eccCertificate, eccKey, logger);
+}
+#endif
+
+static const PolicyInit channelPolicies[] = {
+    UA_SecurityPolicy_Basic128Rsa15,
+    UA_SecurityPolicy_Basic256,
+    UA_SecurityPolicy_Basic256Sha256,
+    UA_SecurityPolicy_Aes128Sha256RsaOaep,
+    UA_SecurityPolicy_Aes256Sha256RsaPss,
+#ifdef UA_ENABLE_ENCRYPTION_OPENSSL
+    initEccNistP256AesGcm,
+#endif
+};
+
+/* Derive the keys of the next SecurityToken outside of the SecureChannel */
+static void
+trackDerivedKeys(const UA_SecureChannel *channel, UA_KeyDerivationDirection direction) {
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    void *cc = channel->channelContext;
+    UA_Byte keys[128];
+    UA_Byte accumulator[128] = {0};
+    const UA_SecurityPolicyEncryptionAlgorithm *ea = &sp->symEncryptionAlgorithm;
+    size_t signingKeyLength =
+        sp->symSignatureAlgorithm.getLocalKeyLength(sp, cc);
+    size_t encryptingKeyLength = ea->getLocalKeyLength(sp, cc);
+    size_t ivLength = ea->getLocalIvLength ?
+        ea->getLocalIvLength(sp, cc) : ea->getRemoteBlockSize(sp, cc);
+    UA_ByteString derived = {signingKeyLength + encryptingKeyLength + ivLength, keys};
+    UA_ByteString ikm = {sp->secretLength, accumulator};
+    ck_assert_uint_le(derived.length, sizeof(keys));
+    ck_assert_uint_le(ikm.length, sizeof(accumulator));
+    if(channel->nextIKM.length > 0)
+        memcpy(ikm.data, channel->nextIKM.data, ikm.length);
+
+    ck_assert_uint_eq(sp->generateKey(sp, cc, direction, &channel->localNonce,
+                                      &channel->remoteNonce,
+                                      channel->enhancedSecurity ? &ikm : NULL,
+                                      &derived), UA_STATUSCODE_GOOD);
+    if(signingKeyLength > 0)
+        addTrackedSecret(keys, signingKeyLength);
+    addTrackedSecret(&keys[signingKeyLength], encryptingKeyLength);
+    if(channel->enhancedSecurity)
+        addTrackedSecret(ikm.data, ikm.length);
+}
+
+/* No key of a SecureChannel is left in the released memory */
+START_TEST(channel_wipes_secrets) {
+    UA_ByteString cert = makeCert();
+    UA_SecurityPolicy policy;
+    ck_assert_uint_eq(channelPolicies[_i](&policy, cert, makeKey(), UA_Log_Stdout),
+                      UA_STATUSCODE_GOOD);
+
+    startTrackingSecrets();
+    UA_SecureChannel channel, peer;
+    UA_SecureChannel_init(&channel);
+    UA_SecureChannel_init(&peer);
+    ck_assert_uint_eq(UA_SecureChannel_setSecurityPolicy(
+                          &channel, &policy, &policy.localCertificate),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_SecureChannel_setSecurityPolicy(
+                          &peer, &policy, &policy.localCertificate),
+                      UA_STATUSCODE_GOOD);
+
+    /* Open the channel and renew it twice */
+    for(size_t i = 0; i < 3; i++) {
+        ck_assert_uint_eq(UA_SecureChannel_generateLocalNonce(&channel),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_SecureChannel_generateLocalNonce(&peer),
+                          UA_STATUSCODE_GOOD);
+        UA_ByteString_clearSecret(&channel.remoteNonce);
+        ck_assert_uint_eq(UA_ByteString_copy(&peer.localNonce, &channel.remoteNonce),
+                          UA_STATUSCODE_GOOD);
+
+        /* The nonces of the ECC policies are public keys */
+        if(policy.policyType == UA_SECURITYPOLICYTYPE_RSA) {
+            addTrackedSecret(channel.localNonce.data, channel.localNonce.length);
+            addTrackedSecret(channel.remoteNonce.data, channel.remoteNonce.length);
+        }
+        trackDerivedKeys(&channel, UA_KEYDERIVATION_LOCAL);
+        trackDerivedKeys(&channel, UA_KEYDERIVATION_REMOTE);
+
+        ck_assert_uint_eq(UA_SecureChannel_generateLocalKeys(&channel),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(generateRemoteKeys(&channel), UA_STATUSCODE_GOOD);
+    }
+
+    UA_SecureChannel_clear(&channel);
+    UA_SecureChannel_clear(&peer);
+    size_t released = stopTrackingSecrets();
+    policy.clear(&policy);
+    ck_assert_uint_eq(released, 0);
+} END_TEST
+
+#endif /* UA_ENABLE_MALLOC_SINGLETON */
+
 static Suite *
 testSuite_SecurityPolicyCrypto(void) {
     Suite *s = suite_create("SecurityPolicy Crypto");
@@ -444,6 +555,10 @@ testSuite_SecurityPolicyCrypto(void) {
                    basic128rsa15_reports_distinct_local_and_remote_key_sizes);
     tcase_add_loop_test(tc, rsa_policies_declare_their_parameters, 0,
                         sizeof(rsaPolicyRows) / sizeof(rsaPolicyRows[0]));
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_loop_test(tc, channel_wipes_secrets, 0,
+                        sizeof(channelPolicies) / sizeof(channelPolicies[0]));
+#endif
     suite_add_tcase(s, tc);
     return s;
 }
