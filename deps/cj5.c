@@ -125,8 +125,11 @@ cj5__parse_string(cj5__parser *parser) {
             return;
         }
 
-        // Unescaped newlines are forbidden
-        if(c == '\n') {
+        // Unescaped control characters are forbidden. This includes the
+        // newline. cj5_get_str rejects the same set in the second pass. But
+        // the raw token content is also read without unescaping (for numbers
+        // that are encoded as a string). So reject them already here.
+        if((unsigned char)c < ' ' || (unsigned char)c == 127) {
             parser->error = CJ5_ERROR_INVALID;
             return;
         }
@@ -575,7 +578,8 @@ cj5_get_float(const cj5_result *r, unsigned int tok_index, double *out) {
     // There must only be whitespace between the end of the parsed number and
     // the end of the token
     for(size_t i = parsed; i < toksize; i++) {
-        if(tokstr[i] != ' ' && tokstr[i] -'\t' >= 5)
+        unsigned char c = (unsigned char)tokstr[i];
+        if(c != ' ' && (c < '\t' || c > '\r'))
             return CJ5_ERROR_INVALID;
     }
 

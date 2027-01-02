@@ -2627,6 +2627,20 @@ START_TEST(UA_Int32_Max_xml_decode) {
 }
 END_TEST
 
+START_TEST(UA_Int32_TrailingControlByte_xml_decode) {
+    UA_Int32 out;
+    UA_Int32_init(&out);
+    /* 0x01 is not whitespace and must not be skipped after the digits */
+    UA_ByteString buf = UA_STRING("<Int32>12\x01</Int32>");
+
+    UA_StatusCode retval = UA_decodeXml(&buf, &out, &UA_TYPES[UA_TYPES_INT32], NULL);
+
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADDECODINGERROR);
+
+    UA_Int32_clear(&out);
+}
+END_TEST
+
 /* UInt32 */
 START_TEST(UA_UInt32_Min_xml_decode) {
     UA_UInt32 out;
@@ -4852,6 +4866,7 @@ static Suite *testSuite_builtin_xml(void) {
 
     tcase_add_test(tc_xml_decode, UA_Int32_Min_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Int32_Max_xml_decode);
+    tcase_add_test(tc_xml_decode, UA_Int32_TrailingControlByte_xml_decode);
 
     tcase_add_test(tc_xml_decode, UA_Int64_Min_xml_decode);
     tcase_add_test(tc_xml_decode, UA_Int64_Max_xml_decode);

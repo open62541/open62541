@@ -1460,7 +1460,8 @@ parseUnsignedInteger(const char *tokenData, size_t tokenSize, UA_UInt64 *dst) {
     /* There must only be whitespace between the end of the parsed number and
      * the end of the token */
     for(size_t i = len; i < tokenSize; i++) {
-        if(tokenData[i] != ' ' && tokenData[i] -'\t' >= 5)
+        UA_Byte c = (UA_Byte)tokenData[i];
+        if(c != ' ' && (c < '\t' || c > '\r'))
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
@@ -1476,7 +1477,8 @@ parseSignedInteger(const char *tokenData, size_t tokenSize, UA_Int64 *dst) {
     /* There must only be whitespace between the end of the parsed number and
      * the end of the token */
     for(size_t i = len; i < tokenSize; i++) {
-        if(tokenData[i] != ' ' && tokenData[i] -'\t' >= 5)
+        UA_Byte c = (UA_Byte)tokenData[i];
+        if(c != ' ' && (c < '\t' || c > '\r'))
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
@@ -1642,7 +1644,8 @@ DECODE_JSON(Double) {
     /* There must only be whitespace between the end of the parsed number and
      * the end of the token */
     for(size_t i = len; i < tokenSize; i++) {
-        if(tokenData[i] != ' ' && tokenData[i] -'\t' >= 5)
+        UA_Byte c = (UA_Byte)tokenData[i];
+        if(c != ' ' && (c < '\t' || c > '\r'))
             return UA_STATUSCODE_BADDECODINGERROR;
     }
 
