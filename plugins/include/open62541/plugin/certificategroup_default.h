@@ -95,6 +95,11 @@ UA_CertificateGroup_Memorystore(UA_CertificateGroup *certGroup,
  * │       ├── certs
  * │       └── crl
  *
+ * The store holds the application instance private key and the trust anchors
+ * of the application. Its folders are created without access for the group and
+ * for others, so a permissive umask does not open them up. Windows has no mode
+ * bits here; the folders inherit the ACL of the store path.
+ *
  */
 UA_EXPORT UA_StatusCode
 UA_CertificateGroup_Filestore(UA_CertificateGroup *certGroup,

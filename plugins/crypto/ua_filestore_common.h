@@ -58,6 +58,14 @@ _UA_END_DECLS
 #include "../../arch/posix/eventloop_posix.h"
 #endif
 
+/* Mode for the folders of the PKI filestore. The store keeps the application
+ * instance private key next to the trust anchors of the application, so it is
+ * only for the process that owns it: a world-readable key folder discloses the
+ * private key, and a world-writable trusted-certificates folder lets any local
+ * user add a trust anchor. Windows has no mode argument for _mkdir, where the
+ * folders inherit the ACL of their parent. */
+#define UA_PKI_FOLDER_MODE 0700
+
 UA_StatusCode
 readFileToByteString(const char *const path,
                      UA_ByteString *data);
@@ -65,6 +73,12 @@ readFileToByteString(const char *const path,
 UA_StatusCode
 writeByteStringToFile(const char *const path,
                       const UA_ByteString *data);
+
+/* Like writeByteStringToFile, but the file is created without access for the
+ * group and for others. Use it for private keys. */
+UA_StatusCode
+writeSecretToFile(const char *const path,
+                  const UA_ByteString *data);
 
 #endif /* defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32) || defined(__APPLE__) */
 
