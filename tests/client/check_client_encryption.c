@@ -191,7 +191,9 @@ START_TEST(encryption_setDefaultEncryption_whileConnected_doesNotCrash) {
     UA_String_clear(&cc->securityPolicyUri);
     cc->securityPolicyUri =
         UA_STRING_ALLOC("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
-    UA_Client_disconnectSecureChannel(client);
+    /* The Session was created with SecurityPolicy None and cannot be moved to
+     * an encrypted SecureChannel. Disconnect to create a new Session. */
+    UA_Client_disconnect(client);
     retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     retval = UA_Client_readValueAttribute(client, nodeId, &val);
