@@ -348,12 +348,15 @@ pack754(long double f, unsigned bits, unsigned expbits) {
     uint64_t sign;
     if(f < 0) { sign = 1; fnorm = -f; }
     else { sign = 0; fnorm = f; }
-    int shift = 0;
-    while(fnorm >= 2.0) { fnorm /= 2.0; ++shift; }
-    while(fnorm < 1.0) { fnorm *= 2.0; --shift; }
-    fnorm = fnorm - 1.0;
+    uint64_t exponent = (1ULL << (expbits - 1)) - 1;
+    while(fnorm >= 2.0) { fnorm /= 2.0; ++exponent; }
+    while(fnorm < 1.0 && exponent > 1) { fnorm *= 2.0; --exponent; }
+    /* Subnormals use the minimum normal scale without the implicit one. */
+    if(fnorm < 1.0)
+        exponent = 0;
+    else
+        fnorm -= 1.0;
     uint64_t significand = (uint64_t)(fnorm * ((float)(1ULL<<significandbits) + 0.5f));
-    uint64_t exponent = (uint64_t)(shift + ((1<<(expbits-1)) - 1));
     return (sign<<(bits-1)) | (exponent<<(bits-expbits-1)) | significand;
 }
 
@@ -362,9 +365,11 @@ unpack754(uint64_t i, unsigned bits, unsigned expbits) {
     unsigned significandbits = bits - expbits - 1;
     long double result = (long double)(i&(uint64_t)((1LL<<significandbits)-1));
     result /= (long double)(1LL<<significandbits);
-    result += 1.0f;
-    unsigned bias = (unsigned)(1<<(expbits-1)) - 1;
-    long long shift = (long long)((i>>significandbits) & (uint64_t)((1LL<<expbits)-1)) - bias;
+    const int bias = (1 << (expbits - 1)) - 1;
+    const int exponent = (int)((i >> significandbits) & ((1ULL << expbits) - 1));
+    if(exponent != 0)
+        result += 1.0;
+    int shift = (exponent == 0 ? 1 : exponent) - bias;
     while(shift > 0) { result *= 2.0; --shift; }
     while(shift < 0) { result /= 2.0; ++shift; }
     result *= ((i>>(bits-1))&1)? -1.0: 1.0;
