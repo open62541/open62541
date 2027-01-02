@@ -38,6 +38,7 @@ static UA_atomic(uintptr_t) running;
 THREAD_HANDLE server_thread;
 static UA_Server *server;
 static size_t clientCounter;
+static UA_UInt32 limitMaxNodesPerMethodCall = 0;
 static UA_UInt64 lastTimedCallback;
 static UA_StatusCode closeFromReadResult;
 static UA_Boolean closeAtServiceAsync;
@@ -258,6 +259,8 @@ static void setup(void) {
     UA_ServerConfig *config = UA_Server_getConfig(server);
     config->asyncOperationTimeout = 2000.0; /* 2 seconds */
     config->asyncOperationCancelCallback = asyncOperationCancelCallback;
+    if(limitMaxNodesPerMethodCall != 0)
+        config->maxNodesPerMethodCall = limitMaxNodesPerMethodCall;
 
     UA_MethodAttributes methodAttr = UA_MethodAttributes_default;
     methodAttr.executable = true;
@@ -322,6 +325,13 @@ static void setup(void) {
 
     UA_Server_run_startup(server);
     THREAD_CREATE(server_thread, serverloop);
+}
+
+static void
+setupLimitedMethodCalls(void) {
+    limitMaxNodesPerMethodCall = 2;
+    setup();
+    limitMaxNodesPerMethodCall = 0;
 }
 
 static void teardown(void) {
@@ -1177,6 +1187,63 @@ START_TEST(Async_service_read_toomanyoperations) {
     UA_ReadResponse_clear(&rr);
 
     config->maxNodesPerRead = oldMaxNodesPerRead;
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
+
+static void
+initSyncMethodCalls(UA_CallMethodRequest *calls, size_t count) {
+    for(size_t i = 0; i < count; i++) {
+        UA_CallMethodRequest_init(&calls[i]);
+        calls[i].objectId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+        calls[i].methodId = UA_NODEID_STRING(1, "method");
+    }
+}
+
+/* The fixture configures maxNodesPerMethodCall = 2 before server startup. */
+START_TEST(Async_service_call_toomanyoperations) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CallMethodRequest calls[3];
+    initSyncMethodCalls(calls, 3);
+
+    UA_CallRequest req;
+    UA_CallRequest_init(&req);
+    req.methodsToCallSize = 3; /* exceeds the configured limit of 2 */
+    req.methodsToCall = calls;
+
+    UA_CallResponse resp = UA_Client_Service_call(client, req);
+    ck_assert_uint_eq(resp.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADTOOMANYOPERATIONS);
+    ck_assert_uint_eq(resp.resultsSize, 0);
+    UA_CallResponse_clear(&resp);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
+
+START_TEST(Async_service_call_at_limit) {
+    UA_Client *client = UA_Client_newForUnitTest();
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CallMethodRequest calls[2];
+    initSyncMethodCalls(calls, 2);
+
+    UA_CallRequest req;
+    UA_CallRequest_init(&req);
+    req.methodsToCallSize = 2; /* equal to the configured limit of 2 */
+    req.methodsToCall = calls;
+
+    UA_CallResponse resp = UA_Client_Service_call(client, req);
+    ck_assert_uint_eq(resp.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(resp.resultsSize, 2);
+    ck_assert_uint_eq(resp.results[0].statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(resp.results[1].statusCode, UA_STATUSCODE_GOOD);
+    UA_CallResponse_clear(&resp);
 
     UA_Client_disconnect(client);
     UA_Client_delete(client);
@@ -2693,6 +2760,12 @@ static Suite* method_async_suite(void) {
     tcase_add_loop_test(tc_workers, Async_concurrent_worker_ownership, 0, 12);
     tcase_add_loop_test(tc_workers, Async_local_worker_ownership, 0, 3);
     suite_add_tcase(s, tc_workers);
+
+    TCase* tc_call_limit = tcase_create("AsyncMethodCallLimit");
+    tcase_add_checked_fixture(tc_call_limit, setupLimitedMethodCalls, teardown);
+    tcase_add_test(tc_call_limit, Async_service_call_toomanyoperations);
+    tcase_add_test(tc_call_limit, Async_service_call_at_limit);
+    suite_add_tcase(s, tc_call_limit);
 
     TCase* tc_manager = tcase_create("AsyncMethod");
     tcase_add_checked_fixture(tc_manager, setup, teardown);
