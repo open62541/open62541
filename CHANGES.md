@@ -12,6 +12,19 @@ encryption. Calls of the local application are not restricted.
 The new read-only Session attribute `0:secureChannelId` identifies the
 SecureChannel of a Session.
 
+### QualifiedNames with a NamespaceUri
+
+`UA_QualifiedName_printEx` and the JSON encoding now use the standard form
+`nsu=<uri>;<name>` with a percent-encoded uri if a namespace mapping is defined.
+The `nsu=` was missing before. Parsing accepts both forms. But older releases do
+not understand the new output.
+
+### QualifiedNames in namespace zero
+
+Printing and parsing a QualifiedName in namespace zero now returns an error if
+the name begins with digits followed by a colon, for example `800:Name`. Part 6
+does not allow such names, as they look like they have a NamespaceIndex prefix.
+
 ### PubSub: skip single target writes
 
 `UA_PubSubConfiguration` has the new optional callback `allowTargetWrite`. It is

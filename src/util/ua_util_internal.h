@@ -76,6 +76,11 @@ lookupRefType(UA_Server *server, UA_QualifiedName *qn, UA_NodeId *outRefTypeId);
 UA_StatusCode
 getRefTypeBrowseName(const UA_NodeId *refTypeId, UA_String *outBN);
 
+/* Names in namespace zero must not begin with digits followed by a colon (Part 6,
+ * 5.1.12). Otherwise they look like they have a NamespaceIndex prefix. */
+UA_Boolean
+isValidQualifiedName(const UA_QualifiedName *qn);
+
 typedef enum {
     UA_ESCAPING_NONE = 0,
     UA_ESCAPING_AND,

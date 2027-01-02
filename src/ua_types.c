@@ -447,9 +447,24 @@ UA_QualifiedName_hash(const UA_QualifiedName *q) {
                               q->name.data, q->name.length);
 }
 
+UA_Boolean
+isValidQualifiedName(const UA_QualifiedName *qn) {
+    if(qn->namespaceIndex != 0)
+        return true;
+    size_t pos = 0;
+    while(pos < qn->name.length &&
+          qn->name.data[pos] >= '0' && qn->name.data[pos] <= '9')
+        pos++;
+    return (pos == 0 || pos == qn->name.length || qn->name.data[pos] != ':');
+}
+
 UA_StatusCode
 UA_QualifiedName_printEx(const UA_QualifiedName *qn, UA_String *output,
                          const UA_NamespaceMapping *nsMapping) {
+    /* The printed name would be parsed with a different NamespaceIndex */
+    if(!isValidQualifiedName(qn))
+        return UA_STATUSCODE_BADENCODINGERROR;
+
     /* Start tracking the output length */
     size_t len = qn->name.length;
 
@@ -458,7 +473,7 @@ UA_QualifiedName_printEx(const UA_QualifiedName *qn, UA_String *output,
     if(qn->namespaceIndex > 0 && nsMapping) {
         UA_NamespaceMapping_index2Uri(nsMapping, qn->namespaceIndex, &nsUri);
         if(nsUri.length > 0)
-            len += nsUri.length + 1;
+            len += 5 + UA_String_escapedSize(nsUri, UA_ESCAPING_PERCENT); /* nsu=; */
     }
 
     /* Print the NamespaceIndex */
@@ -483,8 +498,9 @@ UA_QualifiedName_printEx(const UA_QualifiedName *qn, UA_String *output,
     /* Print the namespace */
     u8 *pos = output->data;
     if(nsUri.length > 0) {
-        memcpy(pos, nsUri.data, nsUri.length);
-        pos += nsUri.length;
+        memcpy(pos, "nsu=", 4);
+        pos += 4;
+        pos += UA_String_escapeInsert(pos, nsUri, UA_ESCAPING_PERCENT);
         *pos++ = ';';
     } else if(qn->namespaceIndex > 0) {
         memcpy(pos, nsStr, nsStrSize);

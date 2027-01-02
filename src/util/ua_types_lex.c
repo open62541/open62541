@@ -821,7 +821,7 @@ yy51:
        tmp > UA_UINT16_MAX)
         return UA_STATUSCODE_BADDECODINGERROR;
     qn->namespaceIndex = (UA_UInt16)tmp;
-    if(nsMapping)
+    if(nsMapping && qn->namespaceIndex > 0) /* Namespace zero is never mapped */
         qn->namespaceIndex =
             UA_NamespaceMapping_remote2Local(nsMapping, qn->namespaceIndex);
     goto match_name;
@@ -829,6 +829,10 @@ yy51:
  match_uri:
     str.length = (size_t)(pos - 1 - begin);
     str.data = (UA_Byte*)(uintptr_t)begin;
+    if(str.length >= 4 && memcmp(str.data, "nsu=", 4) == 0) {
+        str.length -= 4; /* Also accept the legacy form without the nsu= */
+        str.data += 4;
+    }
     res = escapedUri2Index(str, &qn->namespaceIndex, nsMapping);
     if(res != UA_STATUSCODE_GOOD)
         pos = begin; /* Use the entire string for the name */
@@ -839,6 +843,8 @@ yy51:
     res = UA_String_copy(&str, &qn->name);
     if(UA_LIKELY(res == UA_STATUSCODE_GOOD))
         res = UA_String_unescape(&qn->name, false, escName);
+    if(UA_LIKELY(res == UA_STATUSCODE_GOOD) && !isValidQualifiedName(qn))
+        res = UA_STATUSCODE_BADDECODINGERROR;
     return res;
 }
 
