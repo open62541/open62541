@@ -3,6 +3,12 @@ refactorings and bug fixes are not reported here.
 
 # Development
 
+### Browse options for iterating over child nodes in the client
+
+`UA_Client_forEachChildNodeCallEx` takes `UA_BrowseOptions` to select the
+direction, the reference type and the node classes. The behavior of
+`UA_Client_forEachChildNodeCall` is unchanged.
+
 ### GDS Receiver: PushManagement requires a secured SecureChannel
 
 The PushManagement Methods return BadSecurityModeInsufficient for a Client on

@@ -1181,6 +1181,89 @@ START_TEST(Highlevel_ReadWriteAccessLevelEx) {
 END_TEST
 #endif
 
+typedef struct {
+    size_t forward;
+    size_t inverse;
+    size_t hasProperty;
+} ChildCount;
+
+static UA_StatusCode
+countChild(UA_NodeId childId, UA_Boolean isInverse,
+           UA_NodeId referenceTypeId, void *handle) {
+    ChildCount *count = (ChildCount*)handle;
+    UA_NodeId hasProperty = UA_NS0ID(HASPROPERTY);
+    if(isInverse)
+        count->inverse++;
+    else
+        count->forward++;
+    if(UA_NodeId_equal(&referenceTypeId, &hasProperty))
+        count->hasProperty++;
+    return UA_STATUSCODE_GOOD;
+}
+
+static ChildCount
+countChildren(const UA_BrowseOptions *options) {
+    ChildCount count = {0, 0, 0};
+    UA_StatusCode res =
+        UA_Client_forEachChildNodeCallEx(client, UA_NS0ID(SERVER),
+                                         countChild, &count, options);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    return count;
+}
+
+START_TEST(Highlevel_ForEachChildNode_Options) {
+    /* No options is the same as the function without options */
+    ChildCount all = {0, 0, 0};
+    UA_StatusCode res =
+        UA_Client_forEachChildNodeCall(client, UA_NS0ID(SERVER), countChild, &all);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(all.inverse, 0);
+    ck_assert_uint_gt(all.hasProperty, 0);
+    ck_assert_uint_gt(all.forward, all.hasProperty);
+    ChildCount count = countChildren(NULL);
+    ck_assert_uint_eq(count.forward, all.forward);
+    ck_assert_uint_eq(count.inverse, all.inverse);
+
+    /* Zeroed out options select all forward references */
+    UA_BrowseOptions options;
+    memset(&options, 0, sizeof(UA_BrowseOptions));
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.forward, all.forward);
+    ck_assert_uint_eq(count.inverse, 0);
+
+    options.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.forward, 0);
+    ck_assert_uint_eq(count.inverse, all.inverse);
+
+    /* Select the reference type */
+    options.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    options.referenceTypeId = UA_NS0ID(HASPROPERTY);
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.forward, all.hasProperty);
+    ck_assert_uint_eq(count.hasProperty, all.hasProperty);
+
+    /* HasProperty is a subtype of Aggregates */
+    options.referenceTypeId = UA_NS0ID(AGGREGATES);
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.forward, 0);
+    options.includeSubtypes = true;
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.hasProperty, all.hasProperty);
+    ck_assert_uint_gt(count.forward, all.hasProperty);
+
+    /* Select the node class. The Server Object has no child that is a View. */
+    size_t aggregates = count.forward;
+    options.nodeClassMask = UA_NODECLASS_VARIABLE;
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.hasProperty, all.hasProperty);
+    ck_assert_uint_lt(count.forward, aggregates);
+    options.nodeClassMask = UA_NODECLASS_VIEW;
+    count = countChildren(&options);
+    ck_assert_uint_eq(count.forward, 0);
+}
+END_TEST
+
 START_TEST(Highlevel_ForEachChildNode_InvalidNode) {
     /* forEachChildNodeCall with non-existent node — exercises the browse path.
      * The server may return GOOD with empty results for unknown nodes. */
@@ -1471,6 +1554,7 @@ static Suite *testSuite_Client(void) {
     tcase_add_test(tc_ext, Highlevel_ReadWriteAccessLevelEx);
 #endif
     tcase_add_test(tc_ext, Highlevel_ForEachChildNode_InvalidNode);
+    tcase_add_test(tc_ext, Highlevel_ForEachChildNode_Options);
     tcase_add_test(tc_ext, Highlevel_WriteRead_Direct);
     tcase_add_test(tc_ext, Highlevel_BrowseSimplified);
     tcase_add_test(tc_ext, Highlevel_browse_nullDescription);
