@@ -50,7 +50,7 @@ UA_SecureChannel_generateLocalNonce(UA_SecureChannel *channel) {
         return UA_STATUSCODE_GOOD;
 
     if(channel->localNonce.length != nonceLength) {
-        UA_ByteString_clear(&channel->localNonce);
+        UA_ByteString_clearSecret(&channel->localNonce);
         UA_StatusCode res = UA_ByteString_allocBuffer(&channel->localNonce, nonceLength);
         UA_CHECK_STATUS(res, return res);
     }
@@ -90,7 +90,7 @@ static void
 promoteIKM(UA_SecureChannel *channel) {
     if(channel->nextIKM.length == 0)
         return;
-    UA_ByteString_clear(&channel->currentIKM);
+    UA_ByteString_clearSecret(&channel->currentIKM);
     channel->currentIKM = channel->nextIKM;
     UA_ByteString_init(&channel->nextIKM);
 }
@@ -161,7 +161,7 @@ deriveLocalKeys(UA_SecureChannel *channel, UA_Boolean install) {
     /* Park the successful result. The remote-keys pass still needs currentIKM
      * from before this OPN; promotion happens at the next local-keys pass. */
     if(channel->enhancedSecurity) {
-        UA_ByteString_clear(&channel->nextIKM);
+        UA_ByteString_clearSecret(&channel->nextIKM);
         channel->nextIKM = ikm;
         ikm = UA_BYTESTRING_NULL;
     }
@@ -179,9 +179,8 @@ deriveLocalKeys(UA_SecureChannel *channel, UA_Boolean install) {
                              "Could not generate local keys (%s)",
                              UA_StatusCode_name(res));
     }
-    UA_ByteString_clear(&buf);
-    UA_ByteString_memZero(&ikm);
-    UA_ByteString_clear(&ikm);
+    UA_ByteString_clearSecret(&buf);
+    UA_ByteString_clearSecret(&ikm);
     return res;
 }
 
@@ -248,9 +247,8 @@ generateRemoteKeys(UA_SecureChannel *channel) {
                                "Could not generate remote keys (%s)",
                                UA_StatusCode_name(res));
     }
-    UA_ByteString_clear(&buf);
-    UA_ByteString_memZero(&ikm);
-    UA_ByteString_clear(&ikm);
+    UA_ByteString_clearSecret(&buf);
+    UA_ByteString_clearSecret(&ikm);
     return res;
 }
 

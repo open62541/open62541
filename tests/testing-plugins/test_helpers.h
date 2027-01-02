@@ -58,6 +58,12 @@ UA_ClientConfig_newForUnitTestWithEncryption(UA_ClientConfig *config,
 /* Track the net number of allocations on this thread until the matching stop. */
 void startCountingAllocations(void);
 long stopCountingAllocations(void);
+
+/* Track the allocations on this thread until the matching stop. Returns how
+ * many of them were released while they still contained an added secret. */
+void startTrackingSecrets(void);
+void addTrackedSecret(const UA_Byte *secret, size_t length);
+size_t stopTrackingSecrets(void);
 #endif
 
 _UA_END_DECLS

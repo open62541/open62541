@@ -206,4 +206,115 @@ stopCountingAllocations(void) {
     UA_freeSingleton = savedFree;
     return liveAllocations;
 }
+
+#define MAX_TRACKED_BLOCKS 512
+#define MAX_TRACKED_SECRETS 32
+#define TRACKED_SECRET_LENGTH 12 /* The leading bytes identify a secret */
+
+static UA_TEST_THREAD_LOCAL struct {
+    UA_Byte *data;
+    size_t size;
+} trackedBlocks[MAX_TRACKED_BLOCKS];
+static UA_TEST_THREAD_LOCAL UA_Byte
+    trackedSecrets[MAX_TRACKED_SECRETS][TRACKED_SECRET_LENGTH];
+static UA_TEST_THREAD_LOCAL size_t trackedSecretsSize;
+static UA_TEST_THREAD_LOCAL size_t releasedSecrets;
+
+static void
+trackBlock(void *ptr, size_t size) {
+    if(!ptr)
+        return;
+    for(size_t i = 0; i < MAX_TRACKED_BLOCKS; i++) {
+        if(trackedBlocks[i].data)
+            continue;
+        trackedBlocks[i].data = (UA_Byte*)ptr;
+        trackedBlocks[i].size = size;
+        return;
+    }
+    releasedSecrets++; /* Too many blocks. Don't let the test pass. */
+}
+
+static UA_Boolean
+containsSecret(const UA_Byte *data, size_t size) {
+    for(size_t pos = 0; pos + TRACKED_SECRET_LENGTH <= size; pos++) {
+        for(size_t i = 0; i < trackedSecretsSize; i++) {
+            if(memcmp(&data[pos], trackedSecrets[i], TRACKED_SECRET_LENGTH) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void
+untrackBlock(void *ptr) {
+    for(size_t i = 0; ptr && i < MAX_TRACKED_BLOCKS; i++) {
+        if(trackedBlocks[i].data != ptr)
+            continue;
+        if(containsSecret(trackedBlocks[i].data, trackedBlocks[i].size))
+            releasedSecrets++;
+        trackedBlocks[i].data = NULL;
+        return;
+    }
+}
+
+static void *
+trackMalloc(size_t size) {
+    void *p = savedMalloc(size);
+    trackBlock(p, size);
+    return p;
+}
+
+static void *
+trackCalloc(size_t nelem, size_t elsize) {
+    void *p = savedCalloc(nelem, elsize);
+    trackBlock(p, nelem * elsize);
+    return p;
+}
+
+static void *
+trackRealloc(void *ptr, size_t size) {
+    untrackBlock(ptr);
+    void *p = savedRealloc(ptr, size);
+    trackBlock(p, size);
+    return p;
+}
+
+static void
+trackFree(void *ptr) {
+    untrackBlock(ptr);
+    savedFree(ptr);
+}
+
+void
+startTrackingSecrets(void) {
+    memset(trackedBlocks, 0, sizeof(trackedBlocks));
+    trackedSecretsSize = 0;
+    releasedSecrets = 0;
+    savedMalloc = UA_mallocSingleton;
+    savedCalloc = UA_callocSingleton;
+    savedRealloc = UA_reallocSingleton;
+    savedFree = UA_freeSingleton;
+    UA_mallocSingleton = trackMalloc;
+    UA_callocSingleton = trackCalloc;
+    UA_reallocSingleton = trackRealloc;
+    UA_freeSingleton = trackFree;
+}
+
+void
+addTrackedSecret(const UA_Byte *secret, size_t length) {
+    if(length < TRACKED_SECRET_LENGTH || trackedSecretsSize >= MAX_TRACKED_SECRETS) {
+        releasedSecrets++; /* Cannot be tracked. Don't let the test pass. */
+        return;
+    }
+    memcpy(trackedSecrets[trackedSecretsSize++], secret, TRACKED_SECRET_LENGTH);
+}
+
+size_t
+stopTrackingSecrets(void) {
+    UA_mallocSingleton = savedMalloc;
+    UA_callocSingleton = savedCalloc;
+    UA_reallocSingleton = savedRealloc;
+    UA_freeSingleton = savedFree;
+    return releasedSecrets;
+}
 #endif

@@ -190,7 +190,7 @@ Service_OpenSecureChannel_inner(UA_Server *server, UA_SecureChannel *channel,
             sc->maxSecurityTokenLifetime;
 
     /* Set the nonces. The remote nonce will be "rotated in" when it is first used. */
-    UA_ByteString_clear(&channel->remoteNonce);
+    UA_ByteString_clearSecret(&channel->remoteNonce);
     channel->remoteNonce = request->clientNonce;
     UA_ByteString_init(&request->clientNonce);
 

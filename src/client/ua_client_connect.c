@@ -707,7 +707,7 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
     }
 
     /* Move the nonce out of the response */
-    UA_ByteString_clear(&client->channel.remoteNonce);
+    UA_ByteString_clearSecret(&client->channel.remoteNonce);
     client->channel.remoteNonce = response.serverNonce;
     UA_ByteString_init(&response.serverNonce);
     UA_ResponseHeader_clear(&response.responseHeader);

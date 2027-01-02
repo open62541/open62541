@@ -175,11 +175,11 @@ EccNistP256_Delete_Context(const UA_SecurityPolicy *policy,
         (Channel_Context_EccNistP256 *)channelContext;
     X509_free(cc->remoteCertificateX509);
     UA_ByteString_clear(&cc->remoteCertificate);
-    UA_ByteString_clear(&cc->localSymSigningKey);
-    UA_ByteString_clear(&cc->localSymEncryptingKey);
+    UA_OpenSSL_clearSecret(&cc->localSymSigningKey);
+    UA_OpenSSL_clearSecret(&cc->localSymEncryptingKey);
     UA_ByteString_clear(&cc->localSymIv);
-    UA_ByteString_clear(&cc->remoteSymSigningKey);
-    UA_ByteString_clear(&cc->remoteSymEncryptingKey);
+    UA_OpenSSL_clearSecret(&cc->remoteSymSigningKey);
+    UA_OpenSSL_clearSecret(&cc->remoteSymEncryptingKey);
     UA_ByteString_clear(&cc->remoteSymIv);
     EVP_PKEY_free(cc->localEphemeralKeyPair);
     UA_OpenSSL_SymContexts_clear(&cc->sym);
