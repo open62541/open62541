@@ -182,6 +182,13 @@ struct UA_SecureChannel {
     UA_Boolean enhancedSecurity;      /* SecurityPolicy.secureChannelEnhancements */
     UA_Boolean legacySequenceNumbers; /* Cached from the SecurityPolicy */
 
+#ifdef UA_ENABLE_KEYLOG
+    /* Points into the server/client config. Set after _init. The role is needed
+     * to map the local/remote keys to the client/server direction. */
+    const UA_KeyLog *keyLog;
+    UA_Boolean isClient;
+#endif
+
     /* OPC UA Part 6 v1.05.07 §6.7.5 "ChannelThumbprint" for
      * SecurityPolicies with secureChannelEnhancements = true.
      * The first OPN request signature is appended to the data signed by

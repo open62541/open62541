@@ -731,6 +731,10 @@ struct UA_ClientConfig {
     size_t securityPoliciesSize;
     UA_SecurityPolicy *securityPolicies;
 
+#ifdef UA_ENABLE_KEYLOG
+    UA_KeyLog keyLog; /* Export the SecureChannel keys. */
+#endif
+
     /* Certificate Verification Plugin */
     UA_CertificateGroup certificateVerification;
 

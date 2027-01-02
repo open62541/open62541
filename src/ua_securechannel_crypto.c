@@ -110,6 +110,34 @@ derivedKeyMaterialLength(const UA_SecureChannel *channel, size_t signKL,
     return totalLength;
 }
 
+#ifdef UA_ENABLE_KEYLOG
+/* Forward the keys that were just set in the channel context to the KeyLog.
+ * They belong to the current channel->securityToken. */
+static void
+logSymmetricKeys(const UA_SecureChannel *channel, UA_Boolean local,
+                 const UA_ByteString *encryptingKey, const UA_ByteString *iv) {
+    const UA_KeyLog *kl = channel->keyLog;
+    if(!kl || !kl->log ||
+       channel->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return;
+
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    const UA_SecurityPolicySignatureAlgorithm *sa = &sp->symSignatureAlgorithm;
+    const void *cc = channel->channelContext;
+
+    UA_KeyLogEntry entry;
+    entry.channelId = channel->securityToken.channelId;
+    entry.tokenId = channel->securityToken.tokenId;
+    entry.fromClient = (local == channel->isClient);
+    entry.securityPolicyUri = sp->policyUri;
+    entry.encryptingKey = *encryptingKey;
+    entry.iv = *iv;
+    entry.signatureSize = (local) ?
+        sa->getLocalSignatureSize(sp, cc) : sa->getRemoteSignatureSize(sp, cc);
+    kl->log(kl->context, &entry);
+}
+#endif
+
 /* The local-keys pass of an OPN generation. With install = false, only the IKM
  * accumulator advances and the derived keys are discarded. */
 static UA_StatusCode
@@ -171,6 +199,10 @@ deriveLocalKeys(UA_SecureChannel *channel, UA_Boolean install) {
         res |= sp->setLocalSymSigningKey(sp, cc, &localSigningKey);
         res |= sp->setLocalSymEncryptingKey(sp, cc, &localEncryptingKey);
         res |= sp->setLocalSymIv(sp, cc, &localIv);
+#ifdef UA_ENABLE_KEYLOG
+        if(res == UA_STATUSCODE_GOOD)
+            logSymmetricKeys(channel, true, &localEncryptingKey, &localIv);
+#endif
     }
 
  error:
@@ -241,6 +273,10 @@ generateRemoteKeys(UA_SecureChannel *channel) {
     res |= sp->setRemoteSymSigningKey(sp, cc, &remoteSigningKey);
     res |= sp->setRemoteSymEncryptingKey(sp, cc, &remoteEncryptingKey);
     res |= sp->setRemoteSymIv(sp, cc, &remoteIv);
+#ifdef UA_ENABLE_KEYLOG
+    if(res == UA_STATUSCODE_GOOD)
+        logSymmetricKeys(channel, false, &remoteEncryptingKey, &remoteIv);
+#endif
 
  error:
     if(res != UA_STATUSCODE_GOOD) {

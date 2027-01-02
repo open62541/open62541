@@ -431,6 +431,19 @@ This group contains build options mainly useful for development of the library i
 **UA_DEBUG_DUMP_PKGS**
    Dump every package received by the server as hexdump format
 
+**UA_ENABLE_KEYLOG**
+   Allow the symmetric keys of SecureChannels to be exported in order to decrypt
+   captured traffic. Disabled by default.
+
+   With the default configuration, servers and clients append their keys to the
+   file named in the environment variable ``UA_KEYLOG_FILE``. Alternatively, set
+   the ``keyLog`` in the server or client configuration, either to
+   ``UA_KeyLog_file`` or to a custom callback. Capturing and analyzing encrypted
+   traffic can then be done as follows::
+
+      UA_KEYLOG_FILE=keys.txt ./my_server
+      tshark -o opcua.debug_file:keys.txt -r capture.pcapng
+
 Minimizing the binary size
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -432,6 +432,12 @@ endif()
 option(UA_DEBUG_DUMP_PKGS "Dump every package received by the server as hexdump format" OFF)
 mark_as_advanced(UA_DEBUG_DUMP_PKGS)
 
+option(UA_ENABLE_KEYLOG "Enable logging of the symmetric SecureChannel keys to decrypt captured traffic (INSECURE - NOT FOR PRODUCTION)" OFF)
+mark_as_advanced(UA_ENABLE_KEYLOG)
+if(UA_ENABLE_KEYLOG)
+    message(WARNING "UA_ENABLE_KEYLOG is enabled. The keys of SecureChannels can be exported. Do not use in production.")
+endif()
+
 if(CMAKE_VERSION VERSION_GREATER 3.6)
     set(UA_ENABLE_STATIC_ANALYZER "OFF" CACHE STRING "Enable installed static analyzer during build process (off/minimal/reduced/full)")
     mark_as_advanced(UA_ENABLE_STATIC_ANALYZER)
@@ -1315,6 +1321,12 @@ endif()
 if(UNIX)
     list(APPEND plugin_headers ${PROJECT_SOURCE_DIR}/plugins/include/open62541/plugin/log_syslog.h)
     list(APPEND plugin_sources ${PROJECT_SOURCE_DIR}/plugins/ua_log_syslog.c)
+endif()
+
+# Write the SecureChannel keys to a file for debugging
+if(UA_ENABLE_KEYLOG)
+    list(APPEND plugin_headers ${PROJECT_SOURCE_DIR}/plugins/include/open62541/plugin/keylog_file.h)
+    list(APPEND plugin_sources ${PROJECT_SOURCE_DIR}/plugins/ua_keylog_file.c)
 endif()
 
 # Always include encryption plugins into the amalgamation

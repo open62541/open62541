@@ -555,6 +555,10 @@ createServerSecureChannel(UA_Server *server,
     channel->config = connConfig;
     channel->processOPNHeader = processOPN_AsymHeader;
     channel->processOPNHeaderApplication = server;
+#ifdef UA_ENABLE_KEYLOG
+    channel->keyLog = &config->keyLog;
+    channel->isClient = false;
+#endif
     channel->connectionManager = cm;
     channel->connectionId = connectionId;
 
